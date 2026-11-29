@@ -29,12 +29,26 @@
   "paste_confirm_above": 500,
   "pen_barrel_button": "middle_click",
   "pen_lower_button": "off",
+  "pen_notice_pending": true,
   "pen_upper_button": "right_click",
   "performance_mode": "standard",
   "remote_ui_scale_percent": 150,
   "security_mode": "low",
   "tablet_input_enabled": false,
-  "tablet_mode_requested": "disabled_mouse_compat",
+  "tablet_mode_requested": "wacom_usb_bridge",
   "typing_mode": "keys",
-  "version": 2
+  "usb_forward": {
+    "product_id": 39,
+    "tablet": true,
+    "vendor_id": 1386
+  },
+  "usb_forward_devices": [
+    {
+      "product_id": 39,
+      "tablet": true,
+      "vendor_id": 1386
+    }
+  ],
+  "usb_forward_mode": "wacom_usb_bridge",
+  "version": 4
 }

@@ -1935,6 +1935,14 @@ fn negotiate_native_tablet(
     let device = client_hello.and_then(|hello| hello.usb_hard_device.as_ref());
     let authorization =
         (requested && offer.is_ok()).then(|| crate::bridged_tablet::authorize(device));
+    if let Some(authorization) = authorization.as_ref() {
+        arcen_observability::usb_forward::admission(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            arcen_usb_bridge::forward_trace::ForwardRoute::IoHidUserDevice,
+            device,
+            authorization.as_ref().map(|_| ()).map_err(String::as_str),
+        );
+    }
     tracing::info!(
         target: arcen_telemetry::names::target::HID,
         requested = ?tablet.requested,
@@ -4020,6 +4028,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            serial_number: None,
         };
         let hello = |product_id, positions| ClientHelloMsg {
             usb_hard_v1: true,
@@ -4154,6 +4163,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            serial_number: None,
         };
         let client = ClientHelloMsg {
             usb_hard_v1: true,

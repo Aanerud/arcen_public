@@ -2594,7 +2594,7 @@ pub async fn stream(
                         Incoming::PeerLeft => break,
                     }
                 }
-                output = native_tablet.next(), if native_tablet.is_active() => {
+                output = native_tablet.next(), if native_tablet.needs_next() => {
                     send_tablet_output(&priority, output, input.as_mut(), host_pen_pointer.as_mut()).await?;
                 }
                 notice = next_keymap_notice(keymap_watch.as_mut()), if keymap_watch.is_some() => {
@@ -3370,7 +3370,7 @@ pub async fn stream_multi(
                         Incoming::PeerLeft => break,
                     }
                 }
-                output = native_tablet.next(), if native_tablet.is_active() => {
+                output = native_tablet.next(), if native_tablet.needs_next() => {
                     send_tablet_output(&priority, output, input.as_mut(), None).await?;
                 }
                 notice = next_keymap_notice(keymap_watch.as_mut()), if keymap_watch.is_some() => {

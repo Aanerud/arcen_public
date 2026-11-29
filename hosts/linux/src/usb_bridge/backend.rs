@@ -18,7 +18,10 @@
 use super::kmod::vhci_hcd_facts;
 use super::usbip::UsbipHcd;
 use super::vhci::{FetchedWork, PortState, VhciController, VhciError};
-use arcen_usb_bridge::{SetupPacket, TransferDirection, TransferKind, UrbStatus, UsbSpeed};
+use arcen_usb_bridge::{
+    linux_errno, linux_urb_status, SetupPacket, TransferDirection, TransferKind, UrbStatus,
+    UsbSpeed,
+};
 use std::path::Path;
 use std::time::Duration;
 
@@ -208,19 +211,6 @@ pub(crate) fn open(
     }
 }
 
-/// The negative Linux errno a host USB core expects for `status`.
-pub(crate) const fn status_to_errno(status: UrbStatus) -> i32 {
-    match status {
-        UrbStatus::Success => 0,
-        UrbStatus::Cancelled => -nix::libc::ECONNRESET,
-        UrbStatus::TimedOut => -nix::libc::ETIMEDOUT,
-        UrbStatus::Stall => -nix::libc::EPIPE,
-        UrbStatus::Disconnected => -nix::libc::ENODEV,
-        UrbStatus::Protocol => -nix::libc::EPROTO,
-        UrbStatus::Io => -nix::libc::EIO,
-    }
-}
-
 /// The out-of-tree `usb-vhci` controller (lab fallback), one port.
 struct UsbVhciHcd {
     controller: VhciController,
@@ -317,13 +307,13 @@ impl VirtualHcd for UsbVhciHcd {
         data: &[u8],
     ) -> Result<(), String> {
         self.controller
-            .giveback(handle, status_to_errno(status), data)
+            .giveback(handle, linux_urb_status(status), data)
             .map_err(|error| error.to_string())
     }
 
     fn acknowledge_cancel(&mut self, handle: u64) -> Result<(), String> {
         self.controller
-            .giveback(handle, -nix::libc::ECONNRESET, &[])
+            .giveback(handle, -linux_errno::ECONNRESET, &[])
             .map_err(|error| error.to_string())
     }
 

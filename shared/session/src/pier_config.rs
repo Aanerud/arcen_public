@@ -66,7 +66,7 @@ impl PrivacyConfig {
 }
 
 /// USB bridging policy (`usb`).
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UsbConfig {
     /// `enabled`: the Pier offers Native tablet — a Deck's physical pen
@@ -75,6 +75,30 @@ pub struct UsbConfig {
     /// never offered. An administrator opt-in because it attaches a
     /// Deck-supplied USB device to the host kernel.
     pub native_tablet: Option<NativeTabletSetting>,
+    /// Device forwarding: which of a Deck's HID devices (colour panels, game
+    /// controllers, 3D mice, button boxes) the bridge carries beside a pen
+    /// tablet (ADR 0030). Absent: **on**, for every device the shared
+    /// classifier admits, with nothing to set up. Present:
+    /// `{"enabled": bool, "allow": [...], "deny": [...], "max_devices": n}`,
+    /// every key optional: `enabled: false` turns forwarding off; `allow`,
+    /// when written, forwards only what it names; an entry is a class
+    /// (`game_controller`, `multi_axis`, `consumer`, `vendor`), `vvvv:pppp`
+    /// or `vvvv:*`; `deny` wins; `max_devices` (default and ceiling 16, a
+    /// resource bound) bounds the devices attached at once. Keyboards, mice
+    /// and pens are never forwarded, whatever the lists say: they reach the
+    /// host through Arcen's own input. A malformed value fails configuration
+    /// loading. See [`arcen_usb_bridge::HidForwardPolicy`] and
+    /// [`Self::hid_forward_policy`].
+    pub hid_devices: Option<arcen_usb_bridge::HidForwardPolicy>,
+}
+
+impl UsbConfig {
+    /// The effective device-forwarding policy: `usb.hid_devices` as
+    /// written, or forwarding on when it is absent.
+    #[must_use]
+    pub fn hid_forward_policy(&self) -> arcen_usb_bridge::HidForwardPolicy {
+        arcen_usb_bridge::HidForwardPolicy::resolve(self.hid_devices.as_ref())
+    }
 }
 
 /// The administrator's Native tablet choice.
@@ -850,6 +874,75 @@ mod tests {
         .expect("parse");
         assert!(!muted_but_disabled.audio.enabled);
         assert!(muted_but_disabled.audio.local_playback.requires_mute());
+    }
+
+    #[test]
+    fn device_forwarding_is_on_unless_an_administrator_turns_it_off() {
+        let parse = |usb: &str| {
+            serde_json::from_str::<PierConfig<TestPlatform>>(&format!(
+                r#"{{"usb":{usb},"audio":{{"enabled":false,"compressed":false}},
+                    "microphone_input":{{"enabled":false}},
+                    "platform":{{"name":"test"}}}}"#
+            ))
+        };
+        let absent = parse("{}").expect("empty usb").usb;
+        assert!(absent.hid_devices.is_none());
+        let policy = absent.hid_forward_policy();
+        assert!(policy.enabled());
+        assert_eq!(policy.allow(), None);
+        assert_eq!(
+            policy.max_devices(),
+            arcen_usb_bridge::MAX_HID_FORWARD_DEVICES
+        );
+        assert!(
+            !parse(r#"{"hid_devices":{"enabled":false}}"#)
+                .expect("off")
+                .usb
+                .hid_forward_policy()
+                .enabled()
+        );
+        let configured = parse(
+            r#"{"native_tablet":"enabled","hid_devices":{"allow":["1edb:da0f","054c:*",
+                "game_controller"],"deny":["vendor"],"max_devices":2}}"#,
+        )
+        .expect("a complete policy parses");
+        let policy = configured.usb.hid_forward_policy();
+        assert_eq!(policy.allow().map(<[_]>::len), Some(3));
+        assert_eq!(policy.deny().len(), 1);
+        assert_eq!(policy.max_devices(), 2);
+        assert_eq!(
+            configured.usb.native_tablet,
+            Some(NativeTabletSetting::Enabled)
+        );
+        for (usb, max) in [
+            (r#"{"hid_devices":{"allow":["vendor"]}}"#, 16),
+            (r#"{"hid_devices":{}}"#, 16),
+            (r#"{"hid_devices":{"deny":["vendor"],"max_devices":9}}"#, 9),
+        ] {
+            assert_eq!(
+                parse(usb)
+                    .expect(usb)
+                    .usb
+                    .hid_forward_policy()
+                    .max_devices(),
+                max,
+                "{usb}"
+            );
+        }
+        for bad in [
+            r#"{"hid_devices":{"allow":[]}}"#,
+            r#"{"hid_devices":{"allow":["keyboard"]}}"#,
+            r#"{"hid_devices":{"allow":["1edb-da0f"]}}"#,
+            r#"{"hid_devices":{"allow":["vendor"],"deny":["mouse"]}}"#,
+            r#"{"hid_devices":{"allow":["vendor"],"max_devices":0}}"#,
+            r#"{"hid_devices":{"allow":["vendor"],"max_devices":17}}"#,
+            r#"{"hid_devices":{"allow":["vendor"],"max_device":1}}"#,
+            r#"{"hid_devices":{"enabled":"no"}}"#,
+            r#"{"hid_devices":true}"#,
+            r#"{"hid_devices":{"allow":"vendor"}}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad} must fail configuration loading");
+        }
     }
 
     #[test]

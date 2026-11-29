@@ -530,6 +530,14 @@ fn handle_client(
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = drain.join();
     let _ = pump.join();
+    // The Deck's and the Pier's logs carry the same counters
+    // (`usb.forward.summary`); this is the device's side of them.
+    eprintln!(
+        "arcen-usb-helper: forwarding counters {:04x}:{:04x}: {}",
+        identity.vendor_id,
+        identity.product_id,
+        device.forward_counters().tokens()
+    );
     outcome
 }
 

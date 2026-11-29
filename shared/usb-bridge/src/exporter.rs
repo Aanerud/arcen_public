@@ -26,6 +26,7 @@ use crate::backend::{
     BackendRefusal, BackendStatus, CapturedDeviceFacts, CapturedUsbDevice, CompletionSink,
     ControlOperation, PendingCompletion, ReleaseOutcome, ReleaseReason,
 };
+use crate::forward_trace::{ForwardCounters, ForwardSide, ForwardTracer};
 use crate::{
     AlternateSetting, AttachmentGeneration, DeviceProfile, DeviceSnapshot, EndpointAddress,
     HardUsbTabletDenial, InFlightLedger, InterfaceNumber, InterfaceRule, LedgerError,
@@ -365,7 +366,6 @@ impl CompletionSink for QueueSink {
 }
 
 /// In-flight bookkeeping. Held only briefly; nothing blocks under it.
-#[derive(Default)]
 struct LedgerState {
     generation: Option<AttachmentGeneration>,
     ledger: InFlightLedger,
@@ -374,9 +374,21 @@ struct LedgerState {
     flags: BTreeMap<UrbId, Arc<AtomicBool>>,
     /// Cancelled transfers whose late completion has not arrived yet.
     tombstones: BTreeSet<UrbId>,
+    /// The forwarding counters as the device saw the traffic.
+    trace: ForwardTracer,
 }
 
 impl LedgerState {
+    fn new(device: crate::UsbDeviceId) -> Self {
+        Self {
+            generation: None,
+            ledger: InFlightLedger::default(),
+            flags: BTreeMap::new(),
+            tombstones: BTreeSet::new(),
+            trace: ForwardTracer::new(ForwardSide::Deck, device),
+        }
+    }
+
     fn bind_generation(&mut self, generation: AttachmentGeneration) -> Result<(), ExporterError> {
         match self.generation {
             None => {
@@ -473,6 +485,8 @@ impl LedgerState {
         } else {
             (raw.status.urb_status(), raw.data)
         };
+        self.trace
+            .complete(generation, raw.urb, status, &data, Instant::now(), false);
         Some(ExportedCompletion {
             generation,
             urb_id: raw.urb,
@@ -546,7 +560,6 @@ impl UsbExporter {
             std::sync::mpsc::sync_channel(MAX_IN_FLIGHT_URBS.saturating_mul(2));
         Ok(Self {
             device: Mutex::new(Some(device)),
-            facts,
             profile,
             sink: Arc::new(QueueSink {
                 sender,
@@ -555,7 +568,8 @@ impl UsbExporter {
             completions: Mutex::new(receiver),
             stopping: AtomicBool::new(false),
             ended: Arc::new(Mutex::new(None)),
-            state: Mutex::new(LedgerState::default()),
+            state: Mutex::new(LedgerState::new(facts.snapshot.id)),
+            facts,
         })
     }
 
@@ -563,6 +577,18 @@ impl UsbExporter {
     #[must_use]
     pub const fn facts(&self) -> &CapturedDeviceFacts {
         &self.facts
+    }
+
+    /// The forwarding counters of this attachment as the device saw them:
+    /// on a healthy bridge equal to the Deck's and the Pier's
+    /// (`crate::forward_trace`).
+    #[must_use]
+    pub fn forward_counters(&self) -> ForwardCounters {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trace
+            .counters()
     }
 
     /// The pen-tablet classification the device was admitted with.
@@ -614,7 +640,13 @@ impl UsbExporter {
             return Err(ExporterError::TransferTooLarge);
         }
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.lock_state()?.admit(&submission, &cancelled)?;
+        {
+            let mut state = self.lock_state()?;
+            state.admit(&submission, &cancelled)?;
+            state
+                .trace
+                .submit(&submission, payload, Instant::now(), false);
+        }
         self.sink.outstanding.fetch_add(1, Ordering::AcqRel);
         let completion = PendingCompletion::new(
             submission.urb_id,
@@ -723,7 +755,11 @@ impl UsbExporter {
         generation: AttachmentGeneration,
         urb_id: UrbId,
     ) -> Result<ExportedCompletion, ExporterError> {
-        let recorded = self.lock_state()?.record_cancellation(generation, urb_id);
+        let recorded = {
+            let mut state = self.lock_state()?;
+            state.trace.cancel(generation, urb_id);
+            state.record_cancellation(generation, urb_id)
+        };
         // Tombstone exhaustion ends the session, but the transfer it refused
         // to tombstone was in flight and is already flagged: abort it too.
         let in_flight = matches!(recorded, Ok(true) | Err(ExporterError::TombstoneLimit));
@@ -734,6 +770,14 @@ impl UsbExporter {
             }
         }
         recorded?;
+        self.lock_state()?.trace.complete(
+            generation,
+            urb_id,
+            UrbStatus::Cancelled,
+            &[],
+            Instant::now(),
+            false,
+        );
         Ok(ExportedCompletion {
             generation,
             urb_id,

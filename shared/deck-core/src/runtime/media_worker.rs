@@ -438,6 +438,9 @@ pub struct SharedMediaState<M: MediaPlatform> {
     pub served_source_fps: Option<u32>,
     pub cursor_mode_result: Option<CursorModeResultMsg>,
     pub tablet_mode_result: Option<TabletModeResultMsg>,
+    /// What the session learnt about its forwarded devices since the UI
+    /// last took it, oldest first (bounded).
+    pub usb_news: Vec<crate::session_devices::UsbDeviceNews>,
     pub pending_cursor_shape: Option<arcen_protocol::messages::CursorShapeKind>,
     /// Host reports on committed text the UI has not shown yet.
     pub text_commit_results: Vec<TextCommitResultMsg>,
@@ -660,6 +663,7 @@ impl<M: MediaPlatform> Default for SharedMediaState<M> {
             served_source_fps: Default::default(),
             cursor_mode_result: Default::default(),
             tablet_mode_result: Default::default(),
+            usb_news: Vec::new(),
             pending_cursor_shape: Default::default(),
             text_commit_results: Default::default(),
             host_keymap: Default::default(),
@@ -1174,6 +1178,17 @@ pub fn spawn_media_worker<M, F>(
                                     state.tablet_mode_result = Some(result);
                                 }
                             }
+                            Some(arcen_protocol::messages::USB_DEVICE_RESULT) => {
+                                if let Ok(result) = serde_json::from_value::<
+                                    arcen_protocol::messages::UsbDeviceResultMsg,
+                                >(value)
+                                {
+                                    push_usb_news(
+                                        &mut state.usb_news,
+                                        crate::session_devices::UsbDeviceNews::HostResult(result),
+                                    );
+                                }
+                            }
                             Some(DISPLAY_UPDATE_RESULT) => {
                                 if let Ok(result) =
                                     serde_json::from_value::<DisplayUpdateResultMsg>(value)
@@ -1319,6 +1334,13 @@ pub fn spawn_media_worker<M, F>(
                             .connection_status_hint = hint;
                         repaint.request_repaint();
                     }
+                    SessionEvent::UsbDevice(news) => {
+                        push_usb_news(
+                            &mut shared.lock().expect("media state poisoned").usb_news,
+                            news,
+                        );
+                        repaint.request_repaint();
+                    }
                     SessionEvent::Ended(end) => {
                         let error = session_end_worker_error(&end);
                         shared.lock().expect("media state poisoned").end = Some(end);
@@ -1330,6 +1352,19 @@ pub fn spawn_media_worker<M, F>(
             finish(&shared, repaint, None);
         })
         .expect("failed to spawn media worker");
+}
+
+/// Most device news the UI has not taken yet; older news is dropped.
+const MAX_USB_NEWS: usize = 64;
+
+fn push_usb_news(
+    news: &mut Vec<crate::session_devices::UsbDeviceNews>,
+    item: crate::session_devices::UsbDeviceNews,
+) {
+    if news.len() >= MAX_USB_NEWS {
+        news.remove(0);
+    }
+    news.push(item);
 }
 
 /// Applies the dedicated presenters' late outcomes (a device loss, a

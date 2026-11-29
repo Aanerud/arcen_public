@@ -44,7 +44,7 @@ pub mod virtual_device;
 pub use lane_outbox::{InputLaneOutbox, InputRecordClass, PEN_CONTACT_BACKLOG_CAP};
 pub use negotiation::{
     CursorModeNegotiationReason, ResolvedCursorMode, ResolvedTabletMode,
-    TabletModeNegotiationReason, resolve_automatic_cursor_mode, resolve_cursor_mode,
+    TabletModeNegotiationReason, deck_pen_mode, resolve_automatic_cursor_mode, resolve_cursor_mode,
     resolve_tablet_mode,
 };
 pub use output_local::{OutputLocalPoint, OutputRect, locate_normalized, locate_output};
@@ -254,9 +254,11 @@ pub const fn negotiate_tablet_mode(
                     accepted: true,
                 }
             } else {
-                // A native bridge is a distinct ownership/driver mode. Never
-                // substitute local termination for an unavailable bridge:
-                // the user must explicitly choose the WAN-compatible mode.
+                // The host's answer stays mouse compatibility, the value
+                // every Deck accepts for a refused bridge; the Deck's pen
+                // falls back to Tablet support by itself
+                // (`negotiation::deck_pen_mode`), since the tablet is back
+                // on the Deck.
                 TabletModeNegotiation {
                     requested,
                     active: TabletMode::DisabledMouseCompat,

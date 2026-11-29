@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::{self, Formatter};
+use std::num::NonZeroU64;
 
 use crate::wire::AudioCodec;
 use arcen_usb_bridge::UsbSpeed;
@@ -89,6 +90,61 @@ pub const ACCOUNT_SWITCH_OFFER_ID_CHARS: usize = 64;
 /// The longest an account-switch offer may stand, in seconds.
 pub const MAX_ACCOUNT_SWITCH_OFFER_SECS: u32 = 600;
 pub const BUILD_IDENTITY_CAPABILITY: &str = "build_identity";
+/// `device_capabilities` key for HID device forwarding over the USB bridge
+/// (ADR 0030): Native tablet carries an admitted HID device as well as a pen
+/// tablet. In a `server_hello` its value says whether this Pier forwards
+/// devices now (`true`) or knows the feature with forwarding off (`false`);
+/// absent, the Pier predates it and refuses every device that is not a
+/// tablet. In a `client_hello`, `true` says the Deck may put a non-tablet
+/// device in `usb_hard_device`; it does so only for a Pier that sent `true`.
+pub const USB_HID_FORWARD_CAPABILITY: &str = "usb_hid_forward_v1";
+
+/// `device_capabilities` key for several bridged USB devices on one
+/// connection, each with its own lifecycle (ADR 0030). In a `server_hello`
+/// its value is the most devices this Pier holds for one connection at once
+/// (a number, at least 1); absent, the Pier takes one device, in the client
+/// hello's `usb_hard_device`. In a `client_hello`, `true` says the Deck
+/// speaks the per-device records: it may attach a device at any time after
+/// the hello ([`UsbDeviceAttachMsg`]) and give one back
+/// ([`UsbDeviceDetachMsg`]), and it reads the Pier's answer for each
+/// ([`UsbDeviceResultMsg`]). Every URB frame of a device carries that
+/// device's attachment generation, which the answer names: it is the
+/// per-device handle on the wire, so the frames themselves are unchanged.
+/// The device of `usb_hard_device` is device [`HELLO_USB_DEVICE`], and a
+/// Pier that speaks the records names its generation in a result too.
+pub const USB_HARD_DEVICES_CAPABILITY: &str = "usb_hard_devices_v1";
+/// Deck record: attach one more device. See [`UsbDeviceAttachMsg`].
+pub const USB_DEVICE_ATTACH: &str = "usb_device_attach";
+/// Deck record: give one device back. See [`UsbDeviceDetachMsg`].
+pub const USB_DEVICE_DETACH: &str = "usb_device_detach";
+/// Pier record: one device attached, refused or stopped. See
+/// [`UsbDeviceResultMsg`].
+pub const USB_DEVICE_RESULT: &str = "usb_device_result";
+/// The device handle of the client hello's `usb_hard_device`; a Deck numbers
+/// the devices it attaches later from 1, never reusing a handle in one
+/// connection.
+pub const HELLO_USB_DEVICE: u16 = 0;
+/// Longest serial number a device record carries, in characters (a USB
+/// string descriptor holds at most 126).
+pub const MAX_USB_SERIAL_CHARS: usize = 126;
+
+/// What a Pier's hello says about HID device forwarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbHidForward {
+    /// No `usb_hid_forward_v1`: a Pier that only bridges tablets.
+    Unknown,
+    /// The Pier forwards no device now (its administrator has not enabled
+    /// it, or it has no route).
+    Off,
+    /// The Pier forwards admitted HID devices.
+    On,
+}
+
+fn capability_flag(capabilities: &BTreeMap<String, Value>, key: &str) -> Option<bool> {
+    capabilities
+        .get(key)
+        .map(|value| value.as_bool() == Some(true))
+}
 pub const CLIPBOARD_DATA: &str = "clipboard_data";
 /// Host notice that a host-to-client clipboard transfer was abandoned.
 pub const CLIPBOARD_TRANSFER_FAILED: &str = "clipboard_transfer_failed";
@@ -241,6 +297,65 @@ impl ServerHelloMsg {
     pub fn with_build_identity(mut self, identity: BuildIdentityMsg) -> Self {
         attach_build_identity(&mut self.device_capabilities, identity);
         self
+    }
+
+    /// States [`USB_HID_FORWARD_CAPABILITY`]: whether this Pier forwards
+    /// admitted HID devices now.
+    #[must_use]
+    pub fn with_usb_hid_forward(mut self, forwarding: bool) -> Self {
+        self.device_capabilities.insert(
+            USB_HID_FORWARD_CAPABILITY.to_owned(),
+            Value::Bool(forwarding),
+        );
+        self
+    }
+
+    /// What this Pier said about HID device forwarding.
+    #[must_use]
+    pub fn usb_hid_forward(&self) -> UsbHidForward {
+        match capability_flag(&self.device_capabilities, USB_HID_FORWARD_CAPABILITY) {
+            None => UsbHidForward::Unknown,
+            Some(false) => UsbHidForward::Off,
+            Some(true) => UsbHidForward::On,
+        }
+    }
+
+    /// States [`USB_HARD_DEVICES_CAPABILITY`]: this Pier takes up to `max`
+    /// bridged devices from one connection (at least one).
+    #[must_use]
+    pub fn with_usb_hard_devices(mut self, max: u8) -> Self {
+        self.device_capabilities.insert(
+            USB_HARD_DEVICES_CAPABILITY.to_owned(),
+            Value::from(max.max(1)),
+        );
+        self
+    }
+
+    /// Whether this Pier speaks the per-device records
+    /// ([`USB_HARD_DEVICES_CAPABILITY`] with a positive number).
+    #[must_use]
+    pub fn usb_hard_devices_v1(&self) -> bool {
+        self.device_capabilities
+            .get(USB_HARD_DEVICES_CAPABILITY)
+            .and_then(Value::as_u64)
+            .is_some_and(|max| max >= 1)
+    }
+
+    /// The most bridged devices this Pier takes from one connection: one
+    /// for a Pier that predates [`USB_HARD_DEVICES_CAPABILITY`] or states
+    /// anything but a positive number, and never more than
+    /// [`arcen_usb_bridge::MAX_HID_FORWARD_DEVICES`].
+    #[must_use]
+    pub fn usb_hard_devices_max(&self) -> usize {
+        self.device_capabilities
+            .get(USB_HARD_DEVICES_CAPABILITY)
+            .and_then(Value::as_u64)
+            .filter(|max| *max >= 1)
+            .map_or(1, |max| {
+                usize::try_from(max)
+                    .unwrap_or(usize::MAX)
+                    .min(usize::from(arcen_usb_bridge::MAX_HID_FORWARD_DEVICES))
+            })
     }
 
     pub fn build_identity(&self) -> Result<Option<BuildIdentityMsg>, serde_json::Error> {
@@ -2234,6 +2349,12 @@ pub struct UsbHardDeviceMsg {
     /// USB without it rather than guessing from vendor ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hid_report_descriptors: Vec<UsbHidReportDescriptorMsg>,
+    /// The device's serial number string, when it has one: with the ids it
+    /// tells two identical devices apart. Informational, like the ids; at
+    /// most [`MAX_USB_SERIAL_CHARS`] printable characters
+    /// ([`UsbHardDeviceMsg::serial`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
 }
 
 /// One HID interface's report descriptor, lowercase hex on the wire.
@@ -2327,6 +2448,17 @@ impl UsbHidReportDescriptorMsg {
 }
 
 impl UsbHardDeviceMsg {
+    /// The serial number, when it is one a device can have: 1 to
+    /// [`MAX_USB_SERIAL_CHARS`] characters, none of them a control
+    /// character. Anything else counts as none.
+    #[must_use]
+    pub fn serial(&self) -> Option<&str> {
+        self.serial_number.as_deref().filter(|serial| {
+            let count = serial.chars().count();
+            (1..=MAX_USB_SERIAL_CHARS).contains(&count) && !serial.chars().any(char::is_control)
+        })
+    }
+
     /// Decodes every claimed report descriptor, refusing the whole set when
     /// any one is malformed.
     ///
@@ -2546,6 +2678,36 @@ impl ClientHelloMsg {
 
     pub fn build_identity(&self) -> Result<Option<BuildIdentityMsg>, serde_json::Error> {
         decode_build_identity(&self.device_capabilities)
+    }
+
+    /// Offers [`USB_HID_FORWARD_CAPABILITY`]: this Deck may forward an
+    /// admitted HID device to a Pier that forwards them.
+    #[must_use]
+    pub fn with_usb_hid_forward_v1(mut self) -> Self {
+        self.device_capabilities
+            .insert(USB_HID_FORWARD_CAPABILITY.to_owned(), Value::Bool(true));
+        self
+    }
+
+    /// Whether this Deck offered HID device forwarding. Only `true` counts.
+    #[must_use]
+    pub fn usb_hid_forward_v1(&self) -> bool {
+        capability_flag(&self.device_capabilities, USB_HID_FORWARD_CAPABILITY) == Some(true)
+    }
+
+    /// Offers [`USB_HARD_DEVICES_CAPABILITY`]: this Deck speaks the
+    /// per-device records.
+    #[must_use]
+    pub fn with_usb_hard_devices_v1(mut self) -> Self {
+        self.device_capabilities
+            .insert(USB_HARD_DEVICES_CAPABILITY.to_owned(), Value::Bool(true));
+        self
+    }
+
+    /// Whether this Deck speaks the per-device records. Only `true` counts.
+    #[must_use]
+    pub fn usb_hard_devices_v1(&self) -> bool {
+        capability_flag(&self.device_capabilities, USB_HARD_DEVICES_CAPABILITY) == Some(true)
     }
 
     /// Returns the client's effective tablet-mode capability truth.
@@ -3197,6 +3359,168 @@ pub struct TabletModeResultMsg {
 
 fn default_tablet_mode_result_type() -> String {
     TABLET_MODE_RESULT.to_owned()
+}
+
+/// Deck record, on the bulk lane: attach `usb_device` as device `device`
+/// ([`USB_HARD_DEVICES_CAPABILITY`]), at any time after the hello. The Pier
+/// classifies and admits it as it would the hello's device and answers with
+/// a [`UsbDeviceResultMsg`]; a pen tablet is refused here (it takes the
+/// hello's tablet mode).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsbDeviceAttachMsg {
+    #[serde(rename = "type", default = "default_usb_device_attach_type")]
+    pub msg_type: String,
+    /// The handle the Deck chose (from 1; never reused in one connection).
+    pub device: u16,
+    /// The device's facts, as in a client hello.
+    pub usb_device: UsbHardDeviceMsg,
+    /// Why now (ticked for this host at connect, plugged in, chosen during
+    /// the session), for the Pier's log (bounded as a tablet-mode reason).
+    #[serde(default)]
+    pub reason: TabletModeReason,
+}
+
+fn default_usb_device_attach_type() -> String {
+    USB_DEVICE_ATTACH.to_owned()
+}
+
+impl UsbDeviceAttachMsg {
+    /// Attach `usb_device` as `device` because of `reason`.
+    #[must_use]
+    pub fn new(device: u16, usb_device: UsbHardDeviceMsg, reason: &str) -> Self {
+        Self {
+            msg_type: default_usb_device_attach_type(),
+            device,
+            usb_device,
+            reason: bounded_reason(reason),
+        }
+    }
+}
+
+/// Deck record, on the bulk lane: give device `device` back to the Deck.
+/// The Pier detaches it at once (its outstanding URBs end) and answers with
+/// a [`UsbDeviceResultMsg`] that is not `accepted`; every other device and
+/// the session go on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsbDeviceDetachMsg {
+    #[serde(rename = "type", default = "default_usb_device_detach_type")]
+    pub msg_type: String,
+    /// The handle the device was attached with.
+    pub device: u16,
+    /// Why, for the Pier's log (bounded as a tablet-mode reason).
+    #[serde(default)]
+    pub reason: TabletModeReason,
+}
+
+/// A Deck's per-device record ([`UsbDeviceAttachMsg`] or
+/// [`UsbDeviceDetachMsg`]), as a Pier reads it from a bulk-lane message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeckUsbDeviceRecord {
+    Attach(UsbDeviceAttachMsg),
+    Detach(UsbDeviceDetachMsg),
+    /// A record of either type that does not parse.
+    Malformed,
+}
+
+impl DeckUsbDeviceRecord {
+    /// The record in `text`; `None` when it is another message.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let parsed = match value.get("type").and_then(Value::as_str)? {
+            USB_DEVICE_ATTACH => serde_json::from_value(value).map(Self::Attach),
+            USB_DEVICE_DETACH => serde_json::from_value(value).map(Self::Detach),
+            _ => return None,
+        };
+        Some(parsed.unwrap_or(Self::Malformed))
+    }
+}
+
+fn default_usb_device_detach_type() -> String {
+    USB_DEVICE_DETACH.to_owned()
+}
+
+impl UsbDeviceDetachMsg {
+    /// Give `device` back because of `reason`.
+    #[must_use]
+    pub fn new(device: u16, reason: &str) -> Self {
+        Self {
+            msg_type: default_usb_device_detach_type(),
+            device,
+            reason: bounded_reason(reason),
+        }
+    }
+}
+
+/// `reason` without control characters, cut at a character boundary to
+/// [`MAX_TABLET_MODE_REASON_BYTES`].
+fn bounded_reason(reason: &str) -> TabletModeReason {
+    let mut text: String = reason.chars().filter(|c| !c.is_control()).collect();
+    while text.len() > MAX_TABLET_MODE_REASON_BYTES {
+        text.pop();
+    }
+    TabletModeReason::try_from(text).unwrap_or_default()
+}
+
+/// A Pier's record for one device ([`USB_HARD_DEVICES_CAPABILITY`]), on the
+/// bulk lane: it is attached (`accepted`, with the `generation` every URB
+/// frame of it carries, sent ahead of its first URB), it was refused, or it
+/// stopped (given back, refused after it attached, or ended by the host).
+/// Every other device and the session go on. The hello's tablet is also
+/// answered by the `tablet_mode_result` it always was.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsbDeviceResultMsg {
+    #[serde(rename = "type", default = "default_usb_device_result_type")]
+    pub msg_type: String,
+    /// The device's handle ([`HELLO_USB_DEVICE`] for the hello's device).
+    pub device: u16,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// Whether the device is attached on the host now.
+    pub accepted: bool,
+    /// The attachment generation every URB of this device carries; present
+    /// only while it is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<NonZeroU64>,
+    /// Why it was refused or stopped, in the user's words (bounded as a
+    /// tablet-mode reason).
+    #[serde(default)]
+    pub reason: TabletModeReason,
+}
+
+fn default_usb_device_result_type() -> String {
+    USB_DEVICE_RESULT.to_owned()
+}
+
+impl UsbDeviceResultMsg {
+    /// Device `index` is attached and its URBs carry `generation`.
+    #[must_use]
+    pub fn attached(index: u16, device: &UsbHardDeviceMsg, generation: NonZeroU64) -> Self {
+        Self {
+            msg_type: default_usb_device_result_type(),
+            device: index,
+            vendor_id: device.vendor_id,
+            product_id: device.product_id,
+            accepted: true,
+            generation: Some(generation),
+            reason: TabletModeReason::default(),
+        }
+    }
+
+    /// Device `index` was refused, or stopped, because of `reason` (cut to
+    /// the reason bound at a character boundary).
+    #[must_use]
+    pub fn refused(index: u16, device: &UsbHardDeviceMsg, reason: &str) -> Self {
+        Self {
+            msg_type: default_usb_device_result_type(),
+            device: index,
+            vendor_id: device.vendor_id,
+            product_id: device.product_id,
+            accepted: false,
+            generation: None,
+            reason: bounded_reason(reason),
+        }
+    }
 }
 
 impl Default for TabletModeResultMsg {
@@ -8661,6 +8985,48 @@ mod tests {
     }
 
     #[test]
+    fn hid_device_forwarding_is_one_additive_capability() {
+        // Old peers: neither hello carries it.
+        let old_pier: ServerHelloMsg =
+            serde_json::from_str(r#"{"type":"server_hello","codec":"h264"}"#).unwrap();
+        assert_eq!(old_pier.usb_hid_forward(), UsbHidForward::Unknown);
+        assert!(!ClientHelloMsg::default().usb_hid_forward_v1());
+        let old_deck = serde_json::to_value(ClientHelloMsg::default()).unwrap();
+        assert!(old_deck["device_capabilities"]
+            .get(USB_HID_FORWARD_CAPABILITY)
+            .is_none());
+
+        // A Pier with forwarding on and off, through the wire and back.
+        for (forwarding, expected) in [(true, UsbHidForward::On), (false, UsbHidForward::Off)] {
+            let hello = old_pier.clone().with_usb_hid_forward(forwarding);
+            let wire = serde_json::to_string(&hello).unwrap();
+            let back: ServerHelloMsg = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back.usb_hid_forward(), expected);
+            assert_eq!(
+                serde_json::to_value(&back).unwrap()["device_capabilities"]
+                    [USB_HID_FORWARD_CAPABILITY],
+                serde_json::Value::Bool(forwarding)
+            );
+        }
+
+        // A Deck that offers it; an older Pier ignores the unknown key.
+        let deck = ClientHelloMsg::default().with_usb_hid_forward_v1();
+        let wire = serde_json::to_string(&deck).unwrap();
+        let back: ClientHelloMsg = serde_json::from_str(&wire).unwrap();
+        assert!(back.usb_hid_forward_v1());
+        assert!(!back.usb_hard_v1, "it implies no Hard USB capture");
+
+        // Anything but `true` is no offer.
+        for value in [r#""yes""#, "1", "null", "{}"] {
+            let text = format!(
+                r#"{{"type":"server_hello","codec":"h264","device_capabilities":{{"{USB_HID_FORWARD_CAPABILITY}":{value}}}}}"#
+            );
+            let hello: ServerHelloMsg = serde_json::from_str(&text).unwrap();
+            assert_eq!(hello.usb_hid_forward(), UsbHidForward::Off, "{value}");
+        }
+    }
+
+    #[test]
     fn hard_usb_device_metadata_is_additive_and_exact() {
         let hello = ClientHelloMsg {
             usb_hard_v1: true,
@@ -8674,6 +9040,7 @@ mod tests {
                     2,
                     arcen_usb_bridge::SYNTHETIC_TABLET_REPORT_DESCRIPTOR,
                 )],
+                serial_number: None,
             }),
             ..ClientHelloMsg::default()
         };
@@ -8724,6 +9091,7 @@ mod tests {
                     descriptor: "0g".to_owned(),
                 },
             ],
+            serial_number: None,
         };
         assert_eq!(
             device.report_descriptors(),
@@ -8930,6 +9298,142 @@ mod tests {
             assert_eq!(json, expected, "{kind:?} did not serialise as {expected}");
             let round_tripped: CursorShapeKind = serde_json::from_value(json).unwrap();
             assert_eq!(round_tripped, kind);
+        }
+    }
+
+    #[test]
+    fn several_usb_devices_each_have_their_own_records_and_old_peers_take_one() {
+        // An older Pier says nothing: one device, in the hello.
+        let old_pier: ServerHelloMsg =
+            serde_json::from_str(r#"{"type":"server_hello","codec":"h264"}"#).unwrap();
+        assert_eq!(old_pier.usb_hard_devices_max(), 1);
+        assert!(!old_pier.usb_hard_devices_v1());
+        let pier = old_pier.clone().with_usb_hard_devices(16);
+        assert!(pier.usb_hard_devices_v1());
+        let back: ServerHelloMsg =
+            serde_json::from_value(serde_json::to_value(&pier).unwrap()).unwrap();
+        assert_eq!(back.usb_hard_devices_max(), 16);
+        for (value, max) in [
+            (serde_json::json!(0), 1),
+            (serde_json::json!(true), 1),
+            (serde_json::json!(4), 4),
+            (
+                serde_json::json!(1_000),
+                usize::from(arcen_usb_bridge::MAX_HID_FORWARD_DEVICES),
+            ),
+        ] {
+            let mut hello = old_pier.clone();
+            hello
+                .device_capabilities
+                .insert(USB_HARD_DEVICES_CAPABILITY.to_owned(), value.clone());
+            assert_eq!(hello.usb_hard_devices_max(), max, "{value}");
+        }
+        assert!(!ClientHelloMsg::default().usb_hard_devices_v1());
+        let deck = ClientHelloMsg::default().with_usb_hard_devices_v1();
+        let back: ClientHelloMsg =
+            serde_json::from_value(serde_json::to_value(&deck).unwrap()).unwrap();
+        assert!(back.usb_hard_devices_v1());
+
+        let pad = UsbHardDeviceMsg {
+            vendor_id: 0x054C,
+            product_id: 0x0CE6,
+            bcd_device: 0x0100,
+            device_class: 0,
+            speed: UsbSpeed::Full,
+            hid_report_descriptors: vec![UsbHidReportDescriptorMsg::new(3, &[0x05, 0x01])],
+            serial_number: Some("A1B2C3".to_owned()),
+        };
+        let attach = UsbDeviceAttachMsg::new(2, pad.clone(), "ticked for this host");
+        let json = serde_json::to_value(&attach).unwrap();
+        assert_eq!(json["type"], USB_DEVICE_ATTACH);
+        assert_eq!(json["device"], 2);
+        assert_eq!(json["usb_device"]["serial_number"], "A1B2C3");
+        assert_eq!(
+            serde_json::from_value::<UsbDeviceAttachMsg>(json).unwrap(),
+            attach
+        );
+        let detach = UsbDeviceDetachMsg::new(2, "given back to this Mac");
+        let json = serde_json::to_value(&detach).unwrap();
+        assert_eq!(json["type"], USB_DEVICE_DETACH);
+        assert_eq!(
+            serde_json::from_value::<UsbDeviceDetachMsg>(json).unwrap(),
+            detach
+        );
+        let generation = NonZeroU64::new(0xDEAD_BEEF_0000_0001).unwrap();
+        let attached = UsbDeviceResultMsg::attached(2, &pad, generation);
+        let json = serde_json::to_value(&attached).unwrap();
+        assert_eq!(json["type"], USB_DEVICE_RESULT);
+        assert_eq!(json["generation"], 0xDEAD_BEEF_0000_0001_u64);
+        assert_eq!(
+            serde_json::from_value::<UsbDeviceResultMsg>(json).unwrap(),
+            attached
+        );
+        let refused = UsbDeviceResultMsg::refused(2, &pad, &format!("{}\n", "x".repeat(400)));
+        assert!(!refused.accepted);
+        assert_eq!(refused.generation, None);
+        assert_eq!(refused.reason.as_str().len(), MAX_TABLET_MODE_REASON_BYTES);
+        let json = serde_json::to_value(&refused).unwrap();
+        assert!(json.get("generation").is_none());
+        assert_eq!(
+            DeckUsbDeviceRecord::parse(&serde_json::to_string(&attach).unwrap()),
+            Some(DeckUsbDeviceRecord::Attach(attach.clone()))
+        );
+        assert_eq!(
+            DeckUsbDeviceRecord::parse(&serde_json::to_string(&detach).unwrap()),
+            Some(DeckUsbDeviceRecord::Detach(detach.clone()))
+        );
+        assert_eq!(
+            DeckUsbDeviceRecord::parse(r#"{"type":"usb_device_attach","device":"x"}"#),
+            Some(DeckUsbDeviceRecord::Malformed)
+        );
+        assert_eq!(
+            DeckUsbDeviceRecord::parse(r#"{"type":"clipboard_data"}"#),
+            None
+        );
+        assert_eq!(DeckUsbDeviceRecord::parse("not json"), None);
+        // Every record rides the bulk lane, in order with the URB frames.
+        for record in [
+            serde_json::to_string(&attach).unwrap(),
+            serde_json::to_string(&detach).unwrap(),
+            serde_json::to_string(&attached).unwrap(),
+        ] {
+            assert_eq!(
+                crate::lanes::lane_for_session_text(&record),
+                crate::lanes::LaneRole::BulkAux
+            );
+        }
+    }
+
+    #[test]
+    fn a_serial_number_tells_identical_devices_apart_and_a_bad_one_counts_as_none() {
+        let mut device = UsbHardDeviceMsg {
+            vendor_id: 1,
+            product_id: 2,
+            bcd_device: 3,
+            device_class: 0,
+            speed: UsbSpeed::Full,
+            hid_report_descriptors: Vec::new(),
+            serial_number: None,
+        };
+        let legacy: UsbHardDeviceMsg = serde_json::from_value(serde_json::json!({
+            "vendor_id": 1, "product_id": 2, "bcd_device": 3, "device_class": 0, "speed": "full"
+        }))
+        .unwrap();
+        assert_eq!(legacy, device);
+        assert!(serde_json::to_value(&device)
+            .unwrap()
+            .get("serial_number")
+            .is_none());
+        assert_eq!(device.serial(), None);
+        device.serial_number = Some("0001".to_owned());
+        assert_eq!(device.serial(), Some("0001"));
+        for bad in [
+            String::new(),
+            "a\u{7}b".to_owned(),
+            "x".repeat(MAX_USB_SERIAL_CHARS + 1),
+        ] {
+            device.serial_number = Some(bad);
+            assert_eq!(device.serial(), None);
         }
     }
 }

@@ -101,6 +101,8 @@ of affected consumers before changing shared behavior.
 | The Deck's lead decision and the pen dot | `host_pointer::{DeckHostPointer, PointerAuthority, led_pointer_mark}` | `arcen-input` |
 | The wire record and its relay | `cursor_position::{CursorPosition, CursorPositionRelay}` | `arcen-protocol` |
 | Is this device a tablet; may it be bridged | `tablet_claim`, `bridged_device_guard` | `arcen-usb-bridge` |
+| What any bridged device is (input path, tablet, admitted HID device, refused); the HID view that hides a composite device's other interfaces; the administrator's `usb.hid_devices` policy and each Pier's forwarding route (ADR 0030) | `hid_admission::{classify_captured_device, classify_claimed_device, HidForwardPolicy, ForwardRoute, admit_forwarded_device}`, `hid_view::HidView` | `arcen-usb-bridge` |
+| The Deck's list of devices it may forward, and when it may offer one | `hid_devices::{device_list, toggle, may_offer}` | `arcen-deck-core` |
 | Udev rule and Xorg classes for a bridged device | `bridge_seat` | `arcen-usb-bridge` |
 | Reading any tablet's pen (macOS and Windows Piers): generic reader, dedicated readers, the choice | `generic_pen::{GenericPenLayout, GenericPenReader}`, `wacom_intuos_pen::{IntuosPenReader, HOST_DECODED_INTUOS_MODELS}`, `host_pen::host_pen_route` | `arcen-usb-bridge` |
 | One attachment on a Pier that reads the pen itself: USB host driver, reader, Intuos mode switch and restore, proximity release (`HidPublishPolicy::Nothing` for a Pier that publishes no device) | `host_pen_bridge::HostPenBridge` | `arcen-usb-bridge` |
@@ -115,7 +117,10 @@ of affected consumers before changing shared behavior.
 | How long a Deck may hold the tablet (console session/user lease, revocation) | `component_lease::LeaseAuthority`, `component_session::SessionRevocation` | `arcen-usb-bridge` |
 | The Windows component's WinUSB package, claim journal and release/recovery plans; its service/pipe names; which attached tablet is prepared | `winusb_package` (`TabletPreparation`) | `arcen-usb-bridge` |
 | The Deck's client of its USB component (handshake, URB relay, cancel-safe completions) over any stream | `runtime::usb_component::ComponentClient` | `arcen-deck-core` |
-| The settings screen's Native tablet row (state, action) | `DeckServices::{native_usb_component_state, run_native_usb_component_action}` | `arcen-deck-core` |
+| Settings › USB forwarding: the component's line and action, the device list (rows, ticks, this Deck's default for every host), the saved choice and what a connection captures | `DeckServices::{native_usb_component_state, run_native_usb_component_action, usb_devices, forwards_usb_devices}`, `hid_devices::{ForwardChoice, ForwardSession, device_list, forward_plan}`, `screens::settings::NativeTabletComponent::view` | `arcen-deck-core` |
+| The session's Devices menu: its rows and lines, live moves, hotplug, notices, the Connecting line, the session's own ticks through reconnects, devices held while the Deck retries | `session_devices::{SessionDevices, DevicesMenu, DeviceNotice, connecting_line}`, `screens::devices_menu::DevicesDriver`, `screens::menu::{MenuEntry::Devices, render_devices_menu}`, `runtime::usb::{hold_or_release, release_held_devices}` | `arcen-deck-core` |
+| The Deck's pen once the host answered (a refused forwarded tablet stays on Tablet support) | `negotiation::deck_pen_mode`, `settings::session_pen_mode` | `arcen-input`, `arcen-deck-core` |
+| Logging a bridge's traffic the same way on every Deck and Pier: the frame record and counters, the hook a sans-I/O engine reports frames through, the vocabulary and levels, the bounded Level 3 writer, pen button edges, USB/IP server decisions | `forward_trace::{ForwardTracer, ForwardCounters, FrameObserver}`; `usb_forward` (vocabulary); `usb_forward::{UsbForwardLog, PenButtonLog, UsbipNotes, admission, relay_line}` | `arcen-usb-bridge`; `arcen-telemetry`; `arcen-observability` |
 
 The full map, with the platform adapters, is in
 [`docs/architecture/pen-tablet-input.md`](../docs/architecture/pen-tablet-input.md#native-tablet-where-each-piece-lives).

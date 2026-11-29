@@ -21,6 +21,7 @@ mod path_signal;
 mod schema;
 mod stream_stats;
 mod support_bundle;
+pub mod usb_forward;
 
 pub use health::{
     ContentWindow, HOST_FPS_WARMUP_MS, HealthAssessment, HealthCause, HealthSide, HealthState,

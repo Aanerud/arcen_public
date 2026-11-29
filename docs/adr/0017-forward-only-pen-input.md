@@ -17,6 +17,12 @@ as the record of the route that is not taken.
 > Release/Security review. See
 > [ADR 0024](0024-windows-deck.md), Consequences.
 
+> **Status note (2026-11-28):** [ADR 0030](0030-generic-device-passthrough.md)
+> (accepted) takes the route of the amendment above for admitted HID devices
+> on a Windows Pier: the shared USB/IP server, over a loopback endpoint, to an
+> operator-installed usbip-win2. Pens are unchanged, so this record's
+> decisions stand.
+
 ## Context
 
 **Wintab is not part of Windows.** It is an early-1990s tablet API.

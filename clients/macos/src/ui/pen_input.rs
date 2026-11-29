@@ -147,6 +147,8 @@ pub(crate) struct PenInput {
     edge_wake: Option<Box<dyn Fn()>>,
     /// What the pen's barrel buttons click on this session's host.
     buttons: arcen_input::pen_buttons::PenButtonMap,
+    /// Level 3 button edges of what was sent.
+    button_edges: arcen_observability::usb_forward::PenButtonLog,
 }
 
 impl PenInput {
@@ -174,6 +176,10 @@ impl PenInput {
             stats: PenForwardStats::default(),
             edge_wake: None,
             buttons: arcen_input::pen_buttons::PenButtonMap::default(),
+            button_edges: arcen_observability::usb_forward::PenButtonLog::new(
+                arcen_usb_bridge::forward_trace::ForwardSide::Deck,
+                "tablet_support",
+            ),
         }
     }
 
@@ -582,6 +588,11 @@ impl PenInput {
     }
 
     fn note_sent(&mut self, event: PenEvent) {
+        self.button_edges.observe(
+            event.buttons,
+            event.touching,
+            event.tool == arcen_input::PenTool::Eraser,
+        );
         self.last_event = Some(event);
         self.events_sent = self.events_sent.saturating_add(1);
         self.last_error = None;

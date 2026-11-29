@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! Settings: the eight panels (Language, Streaming, Displays, Microphone,
-//! Input, Tablet, Logs, Advanced) with the same wording on both Decks.
-//! Input, Tablet and Advanced › Input take their words from
-//! [`super::input_choices`].
+//! Settings: the nine panels (Language, Streaming, Displays, Privacy,
+//! Microphone, Input, USB forwarding, Logs, Advanced) with the same wording
+//! on both Decks. Input and Advanced › Input take their words from
+//! [`super::input_choices`], USB forwarding from [`crate::hid_devices`] and
+//! the shared component wording ([`arcen_usb_bridge::NativeUsbComponentState`]).
 //!
 //! The shell hands in a copy of the current values ([`SettingsValues`]) and
 //! what the platform knows ([`SettingsFacts`]); [`render_settings`] edits the
@@ -13,7 +14,7 @@
 use arcen_input::pen_buttons::{PenButtonAction, PenButtonSettings};
 use arcen_input::text::paste::PasteSettings;
 use arcen_input::text::{OptionKeyPreference, TypingMode};
-use arcen_protocol::messages::{ClientMonitor, CursorMode, TabletModeMsg};
+use arcen_protocol::messages::{ClientMonitor, CursorMode};
 
 use super::input_choices::{self as choices, Choice};
 use super::list_picker::list_picker;
@@ -38,9 +39,9 @@ pub enum SettingsTab {
     Privacy,
     Microphone,
     Input,
-    /// The tablet mode, one choice for every connection (0.20.7), directly
-    /// under Input.
-    Tablet,
+    /// The Arcen USB component and the device forwarded to the host, one
+    /// choice for every connection, directly under Input.
+    UsbForwarding,
     Logs,
     Advanced,
 }
@@ -55,7 +56,7 @@ impl SettingsTab {
             Self::Privacy => "Privacy",
             Self::Microphone => "Microphone",
             Self::Input => "Input",
-            Self::Tablet => "Tablet",
+            Self::UsbForwarding => "USB forwarding",
             Self::Logs => "Logs",
             Self::Advanced => "Advanced",
         }
@@ -121,7 +122,9 @@ pub struct SettingsValues {
     pub paste_settings: PasteSettings,
     pub clipboard_enabled: bool,
     pub microphone_enabled: bool,
-    pub tablet_mode_requested: TabletModeMsg,
+    /// The device ticked in USB forwarding; the tablet mode follows from
+    /// it ([`crate::hid_devices::ForwardChoice::tablet_mode`]).
+    pub usb_forward: crate::hid_devices::ForwardChoice,
     pub pen_buttons: PenButtonSettings,
     pub exact_still_image: bool,
     pub keep_desk_private: bool,
@@ -156,7 +159,7 @@ impl SettingsValues {
             paste_settings: settings.paste,
             clipboard_enabled: settings.clipboard_enabled,
             microphone_enabled: settings.microphone_enabled,
-            tablet_mode_requested: settings.tablet_mode_requested,
+            usb_forward: settings.usb_forward.clone(),
             pen_buttons: settings.pen_buttons,
             exact_still_image: settings.exact_still_image,
             keep_desk_private: settings.keep_desk_private,
@@ -168,15 +171,16 @@ impl SettingsValues {
     }
 
     /// Writes the panels' values back into `settings`, with what follows
-    /// from them (the preset's encode intent, typed pen for Tablet
-    /// support). Returns whether anything that is saved changed.
+    /// from them (the preset's encode intent, the tablet mode of the
+    /// forwarded device). Returns whether anything that is saved changed.
     pub fn apply_to(&self, settings: &mut crate::settings::ClientSettings) -> bool {
         let encode_intent = self.color_fidelity.preset.encode_intent();
-        let tablet_input_enabled =
-            crate::settings::tablet_mode_allows_typed_pen(self.tablet_mode_requested);
+        let tablet_mode = self.usb_forward.tablet_mode();
         let changed = Self::from_client_settings(settings, self.tab) != *self
             || settings.encode_intent != encode_intent
-            || settings.tablet_input_enabled != tablet_input_enabled;
+            || settings.tablet_mode_requested != tablet_mode
+            || settings.tablet_input_enabled
+                != crate::settings::tablet_mode_allows_typed_pen(tablet_mode);
         settings.log_level = self.log_level;
         settings.security_mode = self.security;
         settings.performance_mode = self.performance;
@@ -194,8 +198,7 @@ impl SettingsValues {
         settings.paste = self.paste_settings;
         settings.clipboard_enabled = self.clipboard_enabled;
         settings.microphone_enabled = self.microphone_enabled;
-        settings.tablet_mode_requested = self.tablet_mode_requested;
-        settings.tablet_input_enabled = tablet_input_enabled;
+        settings.set_usb_forward(self.usb_forward.clone());
         settings.pen_buttons = self.pen_buttons;
         settings.exact_still_image = self.exact_still_image;
         settings.keep_desk_private = self.keep_desk_private;
@@ -265,27 +268,36 @@ impl SettingsMonitor {
     }
 }
 
-/// Where the Native tablet component stands: its guidance reads as a note
-/// while it waits for the user.
+/// How the component's line reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentTint {
     /// Installed and running.
     Ready,
-    /// Waiting for the user (approval in system settings).
+    /// Waiting for the user (approval in system settings), or blocked.
     Attention,
     /// Something to do (install, start, recheck).
     Action,
+    /// The component refused.
+    Failed,
 }
 
-/// Where the Native tablet component stands, as the Input panel shows it:
-/// the button on the option's own row, its guidance, and the last error.
+/// Where the Arcen USB component stands, as Settings › USB forwarding
+/// shows it: one line, at most one button, and the last error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTabletControl {
-    pub action_label: String,
+    /// The button's label; `None` when there is nothing to click.
+    pub action_label: Option<String>,
+    /// The component's line.
     pub guidance: String,
     pub tint: ComponentTint,
+    /// Whether the component runs (a device may be forwarded).
     pub ready: bool,
+    /// The last action's failure, in the user's words.
     pub error: Option<String>,
+    /// While an action runs: its button label and its line.
+    pub busy: Option<(&'static str, &'static str)>,
+    /// Where the list's line says the component stands.
+    pub stage: crate::hid_devices::ComponentStage,
 }
 
 impl NativeTabletControl {
@@ -297,35 +309,78 @@ impl NativeTabletControl {
         platform: arcen_usb_bridge::DeckPlatform,
         error: Option<String>,
     ) -> Self {
+        use crate::hid_devices::ComponentStage;
         use arcen_usb_bridge::NativeUsbComponentState as State;
         let tint = match state {
-            State::Ready => ComponentTint::Ready,
-            State::AwaitingApproval => ComponentTint::Attention,
-            _ => ComponentTint::Action,
+            State::Ready | State::DeviceNotPrepared => ComponentTint::Ready,
+            State::AwaitingApproval
+            | State::BlockedByPolicy
+            | State::UnsupportedOs
+            | State::Unknown => ComponentTint::Attention,
+            State::Refused(_) => ComponentTint::Failed,
+            State::NotInstalled | State::ServiceStopped => ComponentTint::Action,
+        };
+        // Preparing is a step on the device's own row.
+        let shown = if matches!(state, State::DeviceNotPrepared) {
+            &State::Ready
+        } else {
+            state
+        };
+        let list_stage = match state {
+            State::NotInstalled | State::UnsupportedOs | State::BlockedByPolicy => {
+                ComponentStage::NotInstalled
+            }
+            State::Ready | State::DeviceNotPrepared => ComponentStage::Running,
+            State::AwaitingApproval
+            | State::ServiceStopped
+            | State::Refused(_)
+            | State::Unknown => ComponentStage::NotRunning,
         };
         Self {
-            action_label: state.action_label(platform).to_owned(),
-            guidance: state.guidance(platform),
+            action_label: shown
+                .offers_action()
+                .then(|| shown.action_label(platform).to_owned()),
+            guidance: shown.guidance(platform),
             tint,
-            ready: state.is_ready(),
+            ready: state.is_running(),
             error,
+            busy: None,
+            stage: list_stage,
         }
     }
 }
 
-/// The Native tablet component's control for the Settings screen, through
-/// [`crate::DeckServices`]: the state is read once and again after an
-/// action (each read may be a system round trip), and the action runs on
-/// its own thread because it may wait for an administrator prompt.
+/// What Settings › USB forwarding shows: the component and the devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbForwardingView {
+    pub component: NativeTabletControl,
+    pub devices: crate::hid_devices::DeviceListing,
+    /// This Deck can send devices that are not pen tablets
+    /// ([`crate::DeckServices::forwards_usb_devices`]).
+    pub forwards_devices: bool,
+}
+
+/// The Arcen USB component's control and the device list for the Settings
+/// screen, through [`crate::DeckServices`]: the state and the devices are
+/// read when the window gains focus and again after an action (each read
+/// may be a system round trip), and actions and device reads run on their
+/// own threads because they may wait (an administrator prompt, a device
+/// scan).
 #[derive(Debug, Default)]
 pub struct NativeTabletComponent {
     state: ComponentReading,
     error: Option<String>,
-    running: Option<ActionSlot>,
+    running: Option<(arcen_usb_bridge::NativeComponentAction, ActionSlot)>,
+    devices: DeviceReading,
+    focused: Option<bool>,
 }
 
 /// Where a finished action leaves its result.
 type ActionSlot = std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>;
+/// Where a finished device read leaves its result.
+type DeviceSlot = std::sync::Arc<
+    std::sync::Mutex<Option<Option<Result<Vec<crate::hid_devices::AttachedDevice>, String>>>>,
+>;
 
 #[derive(Debug, Default)]
 enum ComponentReading {
@@ -334,22 +389,39 @@ enum ComponentReading {
     Unread,
     /// This build has no Native tablet bridge.
     NoBridge,
+    /// A session's read, on its own thread ([`NativeTabletComponent::session_view`]).
+    Reading(StateSlot),
     Read(arcen_usb_bridge::NativeUsbComponentState),
 }
 
+/// Where a component-state read on its own thread leaves its result.
+type StateSlot =
+    std::sync::Arc<std::sync::Mutex<Option<Option<arcen_usb_bridge::NativeUsbComponentState>>>>;
+
+#[derive(Debug, Default)]
+enum DeviceReading {
+    #[default]
+    Unread,
+    Reading(DeviceSlot),
+    /// This build lists no devices.
+    None,
+    Read(crate::hid_devices::DeviceListing),
+}
+
 impl NativeTabletComponent {
-    /// The control the Input panel shows, or `None` without a bridge.
+    /// The component's control, or `None` without a bridge.
     pub fn control(
         &mut self,
         services: &dyn crate::DeckServices,
         platform: DeckPlatform,
     ) -> Option<NativeTabletControl> {
-        let platform = match platform {
-            DeckPlatform::Mac => arcen_usb_bridge::DeckPlatform::MacOs,
-            DeckPlatform::Pc => arcen_usb_bridge::DeckPlatform::Windows,
-        };
         self.collect();
-        if matches!(self.state, ComponentReading::Unread) {
+        // Settings is never open during a session: a session's read still
+        // running is read again here.
+        if matches!(
+            self.state,
+            ComponentReading::Unread | ComponentReading::Reading(_)
+        ) {
             self.state = services
                 .native_usb_component_state()
                 .map_or(ComponentReading::NoBridge, ComponentReading::Read);
@@ -357,17 +429,157 @@ impl NativeTabletComponent {
         let ComponentReading::Read(state) = &self.state else {
             return None;
         };
-        Some(NativeTabletControl::from_component(
-            state,
-            platform,
-            self.error.clone(),
-        ))
+        let mut control =
+            NativeTabletControl::from_component(state, platform.usb(), self.error.clone());
+        if let Some((action, _)) = &self.running {
+            control.busy = Some((action.busy_label(), action.busy_line(platform.usb())));
+        }
+        Some(control)
+    }
+
+    /// What Settings › USB forwarding shows, or `None` in a build without
+    /// the bridge. Reads again when `ctx`'s window gains focus, so coming
+    /// back from System Settings or an installer updates the page.
+    pub fn view(
+        &mut self,
+        ctx: &egui::Context,
+        services: &std::sync::Arc<dyn crate::DeckServices>,
+        platform: DeckPlatform,
+    ) -> Option<UsbForwardingView> {
+        let focused = ctx.input(|input| input.focused);
+        if focused && self.focused == Some(false) && self.running.is_none() {
+            self.state = ComponentReading::Unread;
+            self.refresh_devices();
+        }
+        self.focused = Some(focused);
+        let component = self.control(services.as_ref(), platform)?;
+        Some(UsbForwardingView {
+            component,
+            devices: self.devices(ctx, services),
+            forwards_devices: services.forwards_usb_devices(),
+        })
+    }
+
+    /// What a session needs (the component's stage, `None` while it is
+    /// read, and the devices), with nothing read on the UI thread: the
+    /// component's state is read on its own thread, as the devices are, and
+    /// never again because the window gained focus (a system round trip:
+    /// XPC on a Mac, the service manager and a device scan on a PC).
+    pub fn session_view(
+        &mut self,
+        ctx: &egui::Context,
+        services: &std::sync::Arc<dyn crate::DeckServices>,
+        platform: DeckPlatform,
+    ) -> (
+        Option<crate::hid_devices::ComponentStage>,
+        crate::hid_devices::DeviceListing,
+    ) {
+        self.collect();
+        if let ComponentReading::Reading(slot) = &self.state
+            && let Some(read) = slot.lock().ok().and_then(|mut read| read.take())
+        {
+            self.state = read.map_or(ComponentReading::NoBridge, ComponentReading::Read);
+        }
+        if matches!(self.state, ComponentReading::Unread) {
+            let slot: StateSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let result = std::sync::Arc::clone(&slot);
+            let reader = std::sync::Arc::clone(services);
+            let wake = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("arcen-usb-component".to_owned())
+                .spawn(move || {
+                    let read = reader.native_usb_component_state();
+                    if let Ok(mut result) = result.lock() {
+                        *result = Some(read);
+                    }
+                    wake.request_repaint();
+                });
+            if spawned.is_ok() {
+                self.state = ComponentReading::Reading(slot);
+            }
+        }
+        let stage = match &self.state {
+            ComponentReading::Read(state) => {
+                Some(NativeTabletControl::from_component(state, platform.usb(), None).stage)
+            }
+            ComponentReading::NoBridge => Some(crate::hid_devices::ComponentStage::NotInstalled),
+            ComponentReading::Unread | ComponentReading::Reading(_) => None,
+        };
+        (stage, self.devices(ctx, services))
+    }
+
+    /// Reads the devices now, on this thread, unless they were read.
+    pub fn read_devices_now(&mut self, services: &dyn crate::DeckServices) {
+        use crate::hid_devices::DeviceListing;
+        if matches!(self.devices, DeviceReading::Unread) {
+            self.devices = match services.usb_devices() {
+                None => DeviceReading::None,
+                Some(Ok(devices)) => DeviceReading::Read(DeviceListing::Listed(devices)),
+                Some(Err(error)) => DeviceReading::Read(DeviceListing::Failed(error)),
+            };
+        }
+    }
+
+    /// Reads the devices again ("Try again", a device plugged in).
+    pub fn refresh_devices(&mut self) {
+        if !matches!(self.devices, DeviceReading::Reading(_)) {
+            self.devices = DeviceReading::Unread;
+        }
+    }
+
+    fn devices(
+        &mut self,
+        ctx: &egui::Context,
+        services: &std::sync::Arc<dyn crate::DeckServices>,
+    ) -> crate::hid_devices::DeviceListing {
+        use crate::hid_devices::DeviceListing;
+        if let DeviceReading::Reading(slot) = &self.devices
+            && let Some(read) = slot.lock().ok().and_then(|mut read| read.take())
+        {
+            self.devices = match read {
+                None => DeviceReading::None,
+                Some(Ok(devices)) => DeviceReading::Read(DeviceListing::Listed(devices)),
+                Some(Err(error)) => DeviceReading::Read(DeviceListing::Failed(error)),
+            };
+        }
+        if matches!(self.devices, DeviceReading::Unread) {
+            let slot: DeviceSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let result = std::sync::Arc::clone(&slot);
+            let services = std::sync::Arc::clone(services);
+            let ctx = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("arcen-usb-devices".to_owned())
+                .spawn(move || {
+                    let read = services.usb_devices();
+                    if let Ok(mut result) = result.lock() {
+                        *result = Some(read);
+                    }
+                    ctx.request_repaint();
+                });
+            self.devices = match spawned {
+                Ok(_) => DeviceReading::Reading(slot),
+                Err(error) => {
+                    DeviceReading::Read(DeviceListing::Failed(format!("could not start: {error}")))
+                }
+            };
+        }
+        match &self.devices {
+            DeviceReading::Read(listing) => listing.clone(),
+            DeviceReading::None => DeviceListing::Listed(Vec::new()),
+            DeviceReading::Unread | DeviceReading::Reading(_) => DeviceListing::Loading,
+        }
     }
 
     /// Whether an action is still running.
     #[must_use]
     pub const fn busy(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// The last action's failure, as shown beside the control.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// The control was clicked: runs the state's action on its own thread
@@ -377,13 +589,36 @@ impl NativeTabletComponent {
         services: std::sync::Arc<dyn crate::DeckServices>,
         wake: impl FnOnce() + Send + 'static,
     ) {
-        if self.running.is_some() {
-            return;
-        }
         let ComponentReading::Read(state) = &self.state else {
             return;
         };
         let action = state.action();
+        self.run(action, services, wake);
+    }
+
+    /// A device row's Prepare button: prepares the attached tablet's model
+    /// (Windows) on its own thread.
+    pub fn prepare(
+        &mut self,
+        services: std::sync::Arc<dyn crate::DeckServices>,
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        self.run(
+            arcen_usb_bridge::NativeComponentAction::Prepare,
+            services,
+            wake,
+        );
+    }
+
+    fn run(
+        &mut self,
+        action: arcen_usb_bridge::NativeComponentAction,
+        services: std::sync::Arc<dyn crate::DeckServices>,
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        if self.running.is_some() {
+            return;
+        }
         self.error = None;
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let result = std::sync::Arc::clone(&slot);
@@ -397,22 +632,26 @@ impl NativeTabletComponent {
                 wake();
             });
         match spawned {
-            Ok(_) => self.running = Some(slot),
-            Err(error) => self.error = Some(format!("could not start: {error}")),
+            Ok(_) => self.running = Some((action, slot)),
+            Err(error) => {
+                self.error = Some(action.failure_line(&format!("could not start: {error}")));
+            }
         }
     }
 
     /// Takes a finished action's result: its error is shown, and the state
-    /// is read again either way.
+    /// and the devices are read again either way.
     fn collect(&mut self) {
-        let Some(slot) = &self.running else {
+        let Some((action, slot)) = &self.running else {
             return;
         };
+        let action = *action;
         let Some(result) = slot.lock().ok().and_then(|mut result| result.take()) else {
             return;
         };
         self.running = None;
         self.state = ComponentReading::Unread;
+        self.refresh_devices();
         if let Err(error) = result {
             tracing::warn!(
                 target: crate::log_target::UI,
@@ -421,7 +660,7 @@ impl NativeTabletComponent {
             );
             // Shown, not only logged: the click had no visible effect
             // otherwise, which reads as a broken button.
-            self.error = Some(error);
+            self.error = Some(action.failure_line(&error));
         }
     }
 }
@@ -441,8 +680,15 @@ pub struct SettingsFacts<'a> {
     pub host_clipboard_notice: Option<&'static str>,
     /// The saved connections, for "N connections use their own".
     pub connections: &'a [crate::config::SavedConnectionSummary],
-    /// The Native tablet component, or `None` when this build has none.
-    pub native_tablet: Option<NativeTabletControl>,
+    /// Settings › USB forwarding: the component and the devices, or `None`
+    /// when this build has no USB forwarding
+    /// ([`NativeTabletComponent::view`]).
+    pub usb: Option<UsbForwardingView>,
+    /// The pen in the current session, `None` outside one.
+    pub pen_session: Option<choices::PenSession>,
+    /// The tablet's driver sends a mouse, not a pen (the Windows Deck's
+    /// probe; never on a Mac).
+    pub pen_driver_sends_mouse: bool,
     /// What the decoder proved, for why Grading or HDR is unavailable
     /// (`None` while unknown, which blocks nothing).
     pub decode: Option<crate::decode_report::DecodeReport>,
@@ -475,8 +721,12 @@ pub enum SettingsAction {
     FollowDisplaysSetting,
     /// Streaming › Colour check….
     OpenColourCheck,
-    /// The Native tablet component's button.
-    NativeTabletComponent,
+    /// USB forwarding › the component's button.
+    UsbComponent,
+    /// USB forwarding › a device row's "Prepare this device…".
+    PrepareDevice,
+    /// USB forwarding › "Try again" under a list that could not be read.
+    RefreshDevices,
     /// Logs › support bundle.
     SupportBundle(super::support_bundle::SupportBundleAction),
     /// Input › Keyboard › "Open System Settings…": ask the system for the
@@ -513,7 +763,7 @@ pub fn render_settings(
         mut paste_settings,
         mut clipboard_enabled,
         mut microphone_enabled,
-        mut tablet_mode_requested,
+        mut usb_forward,
         mut pen_buttons,
         mut exact_still_image,
         mut keep_desk_private,
@@ -586,7 +836,7 @@ pub fn render_settings(
                     for item in [
                         SettingsTab::Microphone,
                         SettingsTab::Input,
-                        SettingsTab::Tablet,
+                        SettingsTab::UsbForwarding,
                     ] {
                         if settings_nav_item(ui, item.label(), item == tab) {
                             tab = item;
@@ -1095,6 +1345,9 @@ pub fn render_settings(
                                 typing_mode = typing;
                             }
 
+                            group_heading(ui, choices::PEN_HEADING);
+                            pen_group(ui, platform, facts, &mut pen_buttons);
+
                             group_heading(ui, choices::CLIPBOARD_HEADING);
                             ui.checkbox(&mut clipboard_enabled, choices::CLIPBOARD_TITLE);
                             if let Some(line) =
@@ -1113,42 +1366,15 @@ pub fn render_settings(
                                 checkbox_help(ui, notice, Ink::Note);
                             }
                         }
-                        SettingsTab::Tablet => {
-                            page_title(ui, "Tablet");
-                            let mut rows = choices::tablet_choices().to_vec();
-                            if facts.native_tablet.is_none() {
-                                for row in &mut rows {
-                                    if row.value == TabletModeMsg::UsbTabletBridge {
-                                        row.badge = Some(choices::NATIVE_TABLET_NOT_IN_BUILD);
-                                    }
-                                }
-                            }
-                            choice_picker(
+                        SettingsTab::UsbForwarding => {
+                            page_title(ui, SettingsTab::UsbForwarding.label());
+                            usb_forwarding_page(
                                 ui,
-                                "tablet_mode",
-                                None,
-                                &mut tablet_mode_requested,
-                                &rows,
+                                platform,
+                                facts,
+                                &mut usb_forward,
+                                &mut actions,
                             );
-                            match tablet_mode_requested {
-                                TabletModeMsg::UsbTabletBridge => {
-                                    if let Some(control) = facts.native_tablet.as_ref() {
-                                        native_tablet_control(ui, control, &mut actions);
-                                    }
-                                }
-                                TabletModeMsg::LocalTermination => {
-                                    pen_button_rows(ui, platform, &mut pen_buttons);
-                                }
-                                TabletModeMsg::DisabledMouseCompat => {}
-                            }
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(choices::TABLET_FOOTER)
-                                        .color(theme::colours(ui).text2),
-                                );
-                                learn_more(ui, choices::TABLET_GUIDE_SECTION);
-                            });
                             ui.add_space(24.0);
                         }
                         SettingsTab::Logs => {
@@ -1467,7 +1693,7 @@ pub fn render_settings(
         paste_settings,
         clipboard_enabled,
         microphone_enabled,
-        tablet_mode_requested,
+        usb_forward,
         pen_buttons,
         exact_still_image,
         keep_desk_private,
@@ -1578,7 +1804,7 @@ fn switch_chord_draft(
     }
 }
 
-/// The pen-button rows under Tablet support: the buttons this Deck's
+/// The pen-button rows under Settings › Input › Pen: the buttons this Deck's
 /// operating system reports (Windows Ink's one barrel button, or a Mac pen's
 /// lower and upper side switch), and what each clicks on the host.
 fn pen_button_rows(ui: &mut egui::Ui, platform: DeckPlatform, buttons: &mut PenButtonSettings) {
@@ -1605,37 +1831,260 @@ fn pen_button_rows(ui: &mut egui::Ui, platform: DeckPlatform, buttons: &mut PenB
             picker_width(ui),
         );
     }
-    ui.add_space(theme::FIELD_TO_HELP);
-    quiet(ui, pen_button_note(platform));
-    ui.add_space(12.0);
+    help_line(ui, pen_button_note(platform), Ink::Quiet);
 }
 
-/// Native tablet support's component: its control (the one prerequisite
-/// the user can act on from here), what it still needs and its last error.
-fn native_tablet_control(
+/// Settings › Input › Pen: what the pen does (in this session, said when
+/// it is not a pen), the pen buttons, which apply at once, and their note.
+fn pen_group(
+    ui: &mut egui::Ui,
+    platform: DeckPlatform,
+    facts: &SettingsFacts<'_>,
+    buttons: &mut PenButtonSettings,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(choices::PEN_LINE).color(theme::colours(ui).text2));
+        learn_more(ui, choices::TABLET_GUIDE_SECTION);
+    });
+    for line in choices::pen_status(facts.pen_session.as_ref(), facts.pen_driver_sends_mouse) {
+        let ink = match line.ink {
+            choices::PenInk::Quiet => Ink::Quiet,
+            choices::PenInk::Ok => Ink::Ok,
+            choices::PenInk::Note => Ink::Note,
+        };
+        help_line(ui, &line.text, ink);
+    }
+    let hosts = choices::pen_buttons_are_the_hosts(facts.pen_session.as_ref());
+    ui.add_enabled_ui(!hosts, |ui| pen_button_rows(ui, platform, buttons));
+    if hosts {
+        help_line(
+            ui,
+            &choices::pen_buttons_forwarded_note(platform),
+            Ink::Quiet,
+        );
+    }
+}
+
+/// Settings › USB forwarding: the intro, the Arcen USB component (one
+/// line, at most one button) and the devices on this computer.
+fn usb_forwarding_page(
+    ui: &mut egui::Ui,
+    platform: DeckPlatform,
+    facts: &SettingsFacts<'_>,
+    choice: &mut crate::hid_devices::ForwardChoice,
+    actions: &mut Vec<SettingsAction>,
+) {
+    use crate::hid_devices::{self as devices, DeviceListing, ListContext, TickChange};
+    let usb = platform.usb();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(devices::usb_forwarding_intro(usb)).color(theme::colours(ui).text2),
+        );
+        learn_more(ui, choices::USB_FORWARDING_GUIDE_SECTION);
+    });
+    let Some(view) = facts.usb.as_ref() else {
+        ui.add_space(theme::SPACE_SCALE[3]);
+        quiet(ui, devices::NO_FORWARDING_IN_BUILD);
+        return;
+    };
+    group_heading(ui, devices::COMPONENT_HEADING);
+    component_block(ui, &view.component, actions);
+
+    let list = devices::device_list(
+        &view.devices,
+        ListContext {
+            choice,
+            component: view.component.stage,
+            platform: usb,
+            forwards_devices: view.forwards_devices,
+        },
+    );
+    group_heading(ui, &list.title);
+    quiet(ui, &list.line);
+    ui.add_space(theme::SPACE_SCALE[2]);
+    if list.loading {
+        for _ in 0..3 {
+            skeleton_row(ui);
+        }
+    }
+    let listed = match &view.devices {
+        DeviceListing::Listed(listed) => listed.as_slice(),
+        DeviceListing::Loading | DeviceListing::Failed(_) => &[],
+    };
+    // A Native tablet saved before the list becomes the first tablet it
+    // sees, by its ids.
+    *choice = choice.resolve(listed);
+    for row in &list.rows {
+        let (ticked, action) = device_row(ui, row);
+        if ticked {
+            match devices::toggle(listed, choice, &row.key) {
+                TickChange::Changed(next) => *choice = next,
+                TickChange::Refused(_) => {}
+            }
+        }
+        if action == Some(devices::RowAction::Prepare) {
+            actions.push(SettingsAction::PrepareDevice);
+        }
+    }
+    if let Some(placeholder) = &list.placeholder {
+        if list.loading {
+            // Screen readers hear it; the skeleton rows say it to the eye.
+            ui.label(
+                egui::RichText::new(placeholder)
+                    .size(theme::TEXT_LABEL)
+                    .color(theme::colours(ui).text2),
+            );
+        } else {
+            help_line(
+                ui,
+                placeholder,
+                if list.retry { Ink::Error } else { Ink::Quiet },
+            );
+        }
+        if list.retry {
+            ui.add_space(theme::FIELD_TO_HELP);
+            if button(ui, devices::TRY_AGAIN).clicked() {
+                actions.push(SettingsAction::RefreshDevices);
+            }
+        }
+    }
+    ui.add_space(theme::SPACE_SCALE[3]);
+    quiet(ui, list.footer);
+}
+
+/// The Arcen USB component's line, its one button (greyed while its action
+/// runs) and the last error.
+fn component_block(
     ui: &mut egui::Ui,
     control: &NativeTabletControl,
     actions: &mut Vec<SettingsAction>,
 ) {
-    ui.add_space(theme::FIELD_TO_LABEL);
-    if button(ui, control.action_label.as_str())
-        .on_hover_text(control.guidance.as_str())
-        .clicked()
-    {
-        actions.push(SettingsAction::NativeTabletComponent);
-    }
-    if !control.ready {
-        // Waiting on the user (an approval in System Settings) reads as a
-        // note; anything else as the button's explanation.
-        let ink = match control.tint {
-            ComponentTint::Attention => Ink::Note,
-            ComponentTint::Ready | ComponentTint::Action => Ink::Quiet,
-        };
-        help_line(ui, &control.guidance, ink);
-    }
+    let (line, ink) = match control.busy {
+        Some((_, line)) => (line.to_owned(), Ink::Quiet),
+        None => (
+            control.guidance.clone(),
+            match control.tint {
+                ComponentTint::Ready => Ink::Ok,
+                ComponentTint::Attention => Ink::Note,
+                ComponentTint::Action => Ink::Quiet,
+                ComponentTint::Failed => Ink::Error,
+            },
+        ),
+    };
+    help_line(ui, &line, ink);
     if let Some(error) = &control.error {
         help_line(ui, error, Ink::Error);
     }
+    let label = control.busy.map(|(label, _)| label.to_owned()).or_else(|| {
+        control
+            .error
+            .as_ref()
+            .and(control.action_label.as_ref())
+            .map(|_| "Try again".to_owned())
+            .or_else(|| control.action_label.clone())
+    });
+    if let Some(label) = label {
+        ui.add_space(theme::FIELD_TO_LABEL / 2.0);
+        if super::widgets::fitted_button(ui, &label, control.busy.is_none()).clicked() {
+            actions.push(SettingsAction::UsbComponent);
+        }
+    }
+}
+
+/// One device row: its box (greyed with the reason where it cannot be
+/// ticked), its name and kind, one line, an optional button and a rule
+/// below. Returns whether the box was clicked, and the button's action.
+fn device_row(
+    ui: &mut egui::Ui,
+    row: &crate::hid_devices::DeviceRow,
+) -> (bool, Option<crate::hid_devices::RowAction>) {
+    let colours = theme::colours(ui);
+    let mut clicked = false;
+    let mut action = None;
+    let top = ui.cursor().top();
+    ui.add_space(theme::SPACE_SCALE[2] / 2.0);
+    ui.horizontal(|ui| {
+        let mut ticked = row.ticked;
+        if ui
+            .add_enabled(row.tickable, egui::Checkbox::without_text(&mut ticked))
+            .on_disabled_hover_text(row.note.as_deref().unwrap_or_default())
+            .clicked()
+        {
+            clicked = true;
+        }
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(&row.name)
+                        .size(16.0)
+                        .color(if row.tickable {
+                            colours.text
+                        } else {
+                            colours.text2
+                        }),
+                );
+                ui.label(
+                    egui::RichText::new(row.kind)
+                        .size(theme::TEXT_LABEL)
+                        .color(colours.text2),
+                );
+            });
+            if let Some(note) = &row.note {
+                let ink = match row.ink {
+                    crate::hid_devices::RowInk::Quiet => Ink::Quiet,
+                    crate::hid_devices::RowInk::Ok => Ink::Ok,
+                    crate::hid_devices::RowInk::Note => Ink::Note,
+                    crate::hid_devices::RowInk::Error => Ink::Error,
+                };
+                help_line(ui, note, ink);
+            }
+            if let Some(row_action) = row.action {
+                let crate::hid_devices::RowAction::Prepare = row_action;
+                let label = crate::hid_devices::PREPARE_DEVICE;
+                ui.add_space(theme::FIELD_TO_HELP);
+                if button(ui, label).clicked() {
+                    action = Some(row_action);
+                }
+            }
+        });
+    });
+    ui.add_space(theme::SPACE_SCALE[2] / 2.0);
+    let bottom = ui.cursor().top().max(top + DEVICE_ROW_MIN_HEIGHT);
+    ui.add_space((top + DEVICE_ROW_MIN_HEIGHT - ui.cursor().top()).max(0.0));
+    let rule = egui::Rect::from_min_max(
+        egui::pos2(ui.min_rect().left(), bottom),
+        egui::pos2(ui.max_rect().right(), bottom),
+    );
+    ui.painter().hline(
+        rule.x_range(),
+        bottom,
+        egui::Stroke::new(1.0, colours.border),
+    );
+    (clicked, action)
+}
+
+/// A device row's least height.
+const DEVICE_ROW_MIN_HEIGHT: f32 = 44.0;
+
+/// A placeholder row while the list loads: no motion, only its shape.
+fn skeleton_row(ui: &mut egui::Ui) {
+    let colours = theme::colours(ui);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, DEVICE_ROW_MIN_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let bar = egui::Rect::from_min_size(
+        rect.min + egui::vec2(0.0, 12.0),
+        egui::vec2(width * 0.6, 18.0),
+    );
+    ui.painter()
+        .rect_filled(bar, theme::CONTROL_RADIUS, colours.raised);
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        egui::Stroke::new(1.0, colours.border),
+    );
 }
 
 /// "Learn more", linking to a section of the user guide. It never breaks
@@ -1663,6 +2112,8 @@ enum Ink {
     /// Something the user should know, not an error.
     Note,
     Error,
+    /// It works.
+    Ok,
 }
 
 /// A list picker's width on a page.
@@ -1715,6 +2166,7 @@ fn help_line(ui: &mut egui::Ui, text: &str, ink: Ink) {
         Ink::Quiet => colours.text2,
         Ink::Note => colours.warning,
         Ink::Error => colours.error,
+        Ink::Ok => colours.success,
     };
     ui.add_space(theme::FIELD_TO_HELP);
     ui.add(
@@ -1795,14 +2247,12 @@ fn choice_picker<T: PartialEq + Copy>(
 pub const fn pen_button_note(platform: DeckPlatform) -> &'static str {
     match platform {
         DeckPlatform::Pc => {
-            "Windows Ink reports one pen button: the one your tablet's settings set to Right \
-             Click. A pen button your tablet's settings set to a mouse click (Middle Click, \
-             Right Click or Left Click) clicks that on the host."
+            "Windows reports one pen button. If your tablet's settings give a button a click, \
+             such as Middle Click, the host gets that click."
         }
         DeckPlatform::Mac => {
-            "A pen button your tablet's settings set to a mouse click (Right Click, Middle \
-             Click) clicks that on the host; these choices apply to a button it leaves to the \
-             application."
+            "If your tablet's settings give a button a click, such as Right Click, the host \
+             gets that click. These choices cover the other buttons."
         }
     }
 }
@@ -1863,6 +2313,7 @@ mod words {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcen_protocol::messages::TabletModeMsg;
 
     use arcen_input::keyboard::DeckShortcut;
 
@@ -2012,7 +2463,10 @@ mod tests {
                     crate::screens::wording::DeckPlatform::Mac,
                 )
                 .unwrap();
-            assert_eq!(shown.error.as_deref(), Some("the administrator declined"));
+            assert_eq!(
+                shown.error.as_deref(),
+                Some("The component didn't install: the administrator declined")
+            );
             assert!(!shown.ready);
         }
     }
@@ -2036,7 +2490,7 @@ mod tests {
             paste_settings: PasteSettings::default(),
             clipboard_enabled: true,
             microphone_enabled: false,
-            tablet_mode_requested: TabletModeMsg::LocalTermination,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
             pen_buttons: PenButtonSettings::default(),
             exact_still_image: true,
             keep_desk_private: true,
@@ -2051,13 +2505,13 @@ mod tests {
     fn saved_settings_round_trip_through_the_panels() {
         let saved = crate::settings::ClientSettings::default();
         let mut values = SettingsValues::from_client_settings(&saved, SettingsTab::Input);
-        let mut written = saved;
+        let mut written = saved.clone();
         assert!(
             !values.apply_to(&mut written),
             "an untouched panel saves nothing"
         );
 
-        values.tablet_mode_requested = TabletModeMsg::DisabledMouseCompat;
+        values.usb_forward = crate::hid_devices::ForwardChoice::first_tablet();
         values.exact_still_image = !saved.exact_still_image;
         values.keep_desk_private = !saved.keep_desk_private;
         values.canvas = !saved.canvas;
@@ -2065,12 +2519,10 @@ mod tests {
         assert!(!written.keep_desk_private);
         assert_eq!(
             written.tablet_mode_requested,
-            TabletModeMsg::DisabledMouseCompat
+            TabletModeMsg::UsbTabletBridge,
+            "a ticked tablet asks for the bridge"
         );
-        assert!(
-            !written.tablet_input_enabled,
-            "mouse compatibility takes no typed pen"
-        );
+        assert!(!written.tablet_input_enabled);
         assert_eq!(
             SettingsValues::from_client_settings(&written, SettingsTab::Input),
             values
@@ -2102,7 +2554,9 @@ mod tests {
                 monitors: &[],
                 host_clipboard_notice: None,
                 connections: &[],
-                native_tablet: None,
+                usb: None,
+                pen_session: None,
+                pen_driver_sends_mouse: false,
                 decode: Some(report.clone()),
                 support_bundle: None,
                 connection_displays: None,
@@ -2123,7 +2577,7 @@ mod tests {
         SettingsTab::Privacy,
         SettingsTab::Microphone,
         SettingsTab::Input,
-        SettingsTab::Tablet,
+        SettingsTab::UsbForwarding,
         SettingsTab::Logs,
         SettingsTab::Advanced,
     ];
@@ -2138,7 +2592,9 @@ mod tests {
             monitors: &[],
             host_clipboard_notice: None,
             connections,
-            native_tablet: None,
+            usb: None,
+            pen_session: None,
+            pen_driver_sends_mouse: false,
             decode: None,
             support_bundle: Some(super::super::support_bundle::SupportBundleView {
                 open: true,
@@ -2371,9 +2827,11 @@ mod tests {
             facts.host_clipboard_notice = Some(crate::clipboard::HOST_TURNED_CLIPBOARD_OFF);
             let texts = panel_text(platform, &values, &facts);
             let count = |wanted: &str| texts.iter().filter(|text| *text == wanted).count();
-            for heading in ["Input", "Keyboard", "Typing", "Clipboard"] {
+            for heading in ["Input", "Keyboard", "Typing", "Pen", "Clipboard"] {
                 assert_eq!(count(heading), 1, "{heading} on {platform:?}: {texts:?}");
             }
+            // The keyboard's guide section and the pen's.
+            assert_eq!(count(choices::LEARN_MORE), 2, "{platform:?}: {texts:?}");
             for line in [
                 choices::input_intro(platform, values.keyboard_switch)[1].as_str(),
                 choices::SYSTEM_SHORTCUTS_TITLE,
@@ -2382,7 +2840,6 @@ mod tests {
                 choices::CLIPBOARD_TITLE,
                 "1 connection uses its own",
                 "Clipboard is turned off by this host.",
-                choices::LEARN_MORE,
             ] {
                 assert_eq!(count(line), 1, "{line} on {platform:?}: {texts:?}");
             }
@@ -2464,36 +2921,49 @@ mod tests {
         );
     }
 
+    fn usb_view(devices: crate::hid_devices::DeviceListing) -> UsbForwardingView {
+        UsbForwardingView {
+            component: NativeTabletControl::from_component(
+                &arcen_usb_bridge::NativeUsbComponentState::Ready,
+                arcen_usb_bridge::DeckPlatform::MacOs,
+                None,
+            ),
+            devices,
+            forwards_devices: false,
+        }
+    }
+
+    fn tablet_device() -> crate::hid_devices::AttachedDevice {
+        crate::hid_devices::AttachedDevice {
+            key: "tablet".to_owned(),
+            name: "Studio tablet".to_owned(),
+            admission: arcen_usb_bridge::classify_claimed_device(
+                0,
+                &[arcen_usb_bridge::InterfaceReportDescriptor {
+                    interface: 0,
+                    descriptor: arcen_usb_bridge::SYNTHETIC_TABLET_REPORT_DESCRIPTOR.to_vec(),
+                }],
+            ),
+            vendor_id: 0x1234,
+            product_id: 0x0004,
+            link: crate::hid_devices::DeviceLink::Usb,
+            needs_preparing: false,
+            serial: None,
+        }
+    }
+
     #[test]
-    fn the_tablet_page_is_one_picker_and_its_footer() {
+    fn the_input_page_has_the_pen_group_whose_buttons_apply_at_once() {
         for platform in [DeckPlatform::Mac, DeckPlatform::Pc] {
             let values = SettingsValues {
-                tab: SettingsTab::Tablet,
+                tab: SettingsTab::Input,
                 ..sample_values()
             };
             let texts = panel_text(platform, &values, &sample_facts(platform, &[]));
-            // One picker: the choice in force and its line, the others
-            // only once it opens.
-            let chosen = choices::tablet_choices()
-                .into_iter()
-                .find(|choice| choice.value == values.tablet_mode_requested)
-                .expect("a tablet choice");
-            assert_eq!(
-                texts
-                    .iter()
-                    .filter(|text| text.starts_with(chosen.title.as_str()))
-                    .count(),
-                1,
-                "{texts:?}"
-            );
-            assert_eq!(texts.iter().filter(|text| **text == chosen.line).count(), 1);
-            for other in choices::tablet_choices() {
-                if other.value != chosen.value {
-                    assert!(texts.iter().all(|text| *text != other.line), "{texts:?}");
-                }
-            }
-            assert!(texts.iter().any(|text| text == choices::TABLET_FOOTER));
-            // The pen buttons, under Tablet support: one on a PC.
+            assert!(texts.iter().any(|text| text == choices::PEN_HEADING));
+            assert!(texts.iter().any(|text| text == choices::PEN_LINE));
+            // The pen buttons: one on a PC, two on a Mac; no "next
+            // connection" footer.
             let pen_buttons = texts
                 .iter()
                 .filter(|text| text.ends_with("pen button") || *text == "Pen button")
@@ -2503,7 +2973,98 @@ mod tests {
                 if platform == DeckPlatform::Pc { 1 } else { 2 },
                 "{texts:?}"
             );
+            assert!(texts.iter().all(|text| !text.contains("next connection")));
+            assert!(texts.iter().all(|text| !text.contains("Mouse only")));
         }
+        // A host without a pen says so, with its reason.
+        let mut facts = sample_facts(DeckPlatform::Mac, &[]);
+        facts.pen_session = Some(choices::PenSession {
+            host: "Studio".to_owned(),
+            mode: TabletModeMsg::DisabledMouseCompat,
+            reason: "host pen backend did not initialize".to_owned(),
+        });
+        let values = SettingsValues {
+            tab: SettingsTab::Input,
+            ..sample_values()
+        };
+        let texts = panel_text(DeckPlatform::Mac, &values, &facts);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text
+                    == "Studio can't take a pen yet, so your pen works as a mouse there.")
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "The host says: host pen backend did not initialize.")
+        );
+        facts.pen_session = Some(choices::PenSession {
+            host: "Studio".to_owned(),
+            mode: TabletModeMsg::UsbTabletBridge,
+            reason: String::new(),
+        });
+        let texts = panel_text(DeckPlatform::Mac, &values, &facts);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "These apply when the tablet is on this Mac.")
+        );
+    }
+
+    #[test]
+    fn the_usb_forwarding_page_shows_the_component_and_ticks_a_device() {
+        use crate::hid_devices::{DeviceListing, ForwardChoice};
+        for platform in [DeckPlatform::Mac, DeckPlatform::Pc] {
+            let values = SettingsValues {
+                tab: SettingsTab::UsbForwarding,
+                ..sample_values()
+            };
+            // Without forwarding in the build: one line.
+            let texts = panel_text(platform, &values, &sample_facts(platform, &[]));
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == crate::hid_devices::NO_FORWARDING_IN_BUILD)
+            );
+            let mut facts = sample_facts(platform, &[]);
+            facts.usb = Some(usb_view(DeviceListing::Listed(vec![tablet_device()])));
+            let texts = panel_text(platform, &values, &facts);
+            for wanted in [
+                crate::hid_devices::COMPONENT_HEADING,
+                "Installed and running.",
+                "Studio tablet",
+                "Pen tablet",
+                crate::hid_devices::DEVICE_LIST_FOOTER,
+            ] {
+                assert!(
+                    texts.iter().any(|text| text == wanted),
+                    "{wanted}: {texts:?}"
+                );
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == &format!("Devices on {}", platform.this_machine()))
+            );
+        }
+        // Ticking the tablet asks for the bridge.
+        let mut values = SettingsValues {
+            tab: SettingsTab::UsbForwarding,
+            ..sample_values()
+        };
+        let tablet = ForwardChoice::of(&tablet_device());
+        assert_eq!(
+            crate::hid_devices::toggle(&[tablet_device()], &values.usb_forward, "tablet"),
+            crate::hid_devices::TickChange::Changed(tablet.clone())
+        );
+        values.usb_forward = tablet;
+        let mut written = crate::settings::ClientSettings::default();
+        assert!(values.apply_to(&mut written));
+        assert_eq!(
+            written.tablet_mode_requested,
+            TabletModeMsg::UsbTabletBridge
+        );
     }
 
     #[test]
@@ -2582,11 +3143,6 @@ mod tests {
                 .into_iter()
                 .map(|choice| (choice.title, choice.line)),
         );
-        rows.extend(
-            choices::tablet_choices()
-                .into_iter()
-                .map(|choice| (choice.title, choice.line)),
-        );
         for platform in platforms {
             rows.push((
                 choices::SYSTEM_SHORTCUTS_TITLE.to_owned(),
@@ -2646,7 +3202,7 @@ mod tests {
             "\"displays_mode\"",
             "\"remote_ui_scale\"",
             "\"typing_mode\"",
-            "\"tablet_mode\"",
+            "\"pen_lower_button\"",
             "\"log_level\"",
             "\"certificate_checking\"",
             "\"paste_chars_per_second\"",
@@ -2680,19 +3236,21 @@ mod tests {
             ..sample_values()
         };
         let facts = SettingsFacts {
-            native_tablet: Some(NativeTabletControl {
-                action_label: "Install\u{2026}".to_owned(),
-                tint: ComponentTint::Action,
-                ready: false,
-                guidance: "Needs its component.".to_owned(),
-                error: None,
+            usb: Some(UsbForwardingView {
+                component: NativeTabletControl::from_component(
+                    &arcen_usb_bridge::NativeUsbComponentState::NotInstalled,
+                    arcen_usb_bridge::DeckPlatform::MacOs,
+                    None,
+                ),
+                devices: crate::hid_devices::DeviceListing::Listed(vec![tablet_device()]),
+                forwards_devices: false,
             }),
             system_shortcut_permission: Some(false),
             canvas_available: true,
             ..sample_facts(DeckPlatform::Mac, &[])
         };
-        if tab == SettingsTab::Tablet {
-            values.tablet_mode_requested = TabletModeMsg::UsbTabletBridge;
+        if tab == SettingsTab::UsbForwarding {
+            values.usb_forward = crate::hid_devices::ForwardChoice::first_tablet();
         }
         if tab == SettingsTab::Input {
             set_system_shortcuts_to_host(

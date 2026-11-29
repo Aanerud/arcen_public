@@ -74,7 +74,7 @@
     {
       "package": "arcen-pier-linux",
       "dependency_kind": "normal",
-      "contracts": ["runtime", "session_health", "sink", "support_bundle"],
+      "contracts": ["runtime", "session_health", "sink", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
       "paths": [
         {
@@ -118,13 +118,20 @@
           "build_profiles": ["linux-pier"],
           "validation": ["linux-pier-test"],
           "owner": "Linux Host"
+        },
+        {
+          "id": "linux-native-tablet",
+          "entry_points": ["hosts/linux/src/usb_bridge/mod.rs", "hosts/linux/src/net/joined_pen.rs", "hosts/linux/src/net/server.rs", "hosts/linux/src/input/uinput.rs", "hosts/linux/src/input/wayland.rs"],
+          "build_profiles": ["linux-pier"],
+          "validation": ["linux-pier-test"],
+          "owner": "Linux Host"
         }
       ]
     },
     {
       "package": "arcen-pier-macos",
       "dependency_kind": "normal",
-      "contracts": ["runtime", "sampler", "session_health", "support_bundle"],
+      "contracts": ["runtime", "sampler", "session_health", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
       "paths": [
         {
@@ -154,13 +161,20 @@
           "build_profiles": ["macos-pier"],
           "validation": ["macos-pier-test"],
           "owner": "macOS Host"
+        },
+        {
+          "id": "macos-pier-native-tablet",
+          "entry_points": ["hosts/macos/src/bridged_tablet.rs", "hosts/macos/src/session.rs", "hosts/macos/src/input/mod.rs"],
+          "build_profiles": ["macos-pier"],
+          "validation": ["macos-pier-test"],
+          "owner": "macOS Host"
         }
       ]
     },
     {
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
-      "contracts": ["runtime", "session_health", "sink", "support_bundle"],
+      "contracts": ["runtime", "session_health", "sink", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
       "paths": [
         {
@@ -211,6 +225,13 @@
           "build_profiles": ["windows-pier"],
           "validation": ["windows-pier-test"],
           "owner": "Windows Host"
+        },
+        {
+          "id": "windows-native-tablet",
+          "entry_points": ["hosts/windows/src/session.rs", "hosts/windows/src/input.rs"],
+          "build_profiles": ["windows-pier"],
+          "validation": ["windows-pier-test"],
+          "owner": "Windows Host"
         }
       ]
     },
@@ -256,6 +277,55 @@
       "contracts": ["runtime"],
       "optional": true,
       "enabled_by": ["quic"]
+    },
+    {
+      "package": "arcen-deck-macos",
+      "dependency_kind": "normal",
+      "contracts": ["usb_forward"],
+      "paths": [
+        {
+          "id": "macos-deck-input",
+          "entry_points": ["clients/macos/src/ui/pen_input.rs"],
+          "build_profiles": ["macos-deck-apple-silicon", "macos-deck-intel"],
+          "validation": ["macos-deck-test-apple-silicon", "macos-deck-build-intel"],
+          "owner": "macOS Client"
+        },
+        {
+          "id": "macos-deck-native-tablet",
+          "entry_points": ["clients/macos/src/usb_bridge.rs"],
+          "build_profiles": ["macos-deck-native-tablet"],
+          "validation": ["macos-deck-native-tablet-test", "macos-deck-usb-lab"],
+          "owner": "macOS Client"
+        }
+      ]
+    },
+    {
+      "package": "arcen-deck-windows",
+      "dependency_kind": "normal",
+      "contracts": ["usb_forward"],
+      "paths": [
+        {
+          "id": "windows-deck-input",
+          "entry_points": ["clients/windows/src/input/pen.rs"],
+          "build_profiles": ["windows-deck"],
+          "validation": ["windows-deck-typecheck", "windows-deck-test"],
+          "owner": "Windows Client"
+        }
+      ]
+    },
+    {
+      "package": "arcen-usb-client",
+      "dependency_kind": "normal",
+      "contracts": ["usb_forward"],
+      "paths": [
+        {
+          "id": "windows-usb-client",
+          "entry_points": ["clients/windows/usb/client/src/lib.rs", "clients/windows/usb/client/src/traced.rs"],
+          "build_profiles": ["windows-usb-client"],
+          "validation": ["windows-usb-client-typecheck", "windows-usb-client-test", "windows-usb-component-lab"],
+          "owner": "Windows Client"
+        }
+      ]
     }
   ]
 }

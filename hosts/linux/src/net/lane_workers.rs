@@ -571,23 +571,25 @@ pub(super) async fn send_bulk_record(
     .unwrap_or(false)
 }
 
-/// Hard USB URB frames waiting for the bulk lane.
+/// Hard USB URB frames (and per-device records) waiting for the bulk lane.
 pub(super) const USB_BULK_BACKLOG: usize = 64;
 
-/// Hard USB frames on the bulk lane, off the control dispatcher: a full or
+/// Hard USB frames on the bulk lane, with the per-device records
+/// (`usb_device_result`) in order between them, off the control
+/// dispatcher: a full or
 /// unavailable bulk lane delays only this task (and, through the bounded
 /// channel, the USB helper), never control. A frame that cannot be queued
 /// within `timeout` reports the bulk lane unavailable once; the dispatcher
 /// then stops Hard USB and tells the Deck instead of ending the session.
 pub(super) async fn usb_bulk_writer(
-    mut frames: mpsc::Receiver<Vec<u8>>,
+    mut frames: mpsc::Receiver<SessionRecord>,
     slot: LaneSenderSlot,
     timeout: Duration,
     unavailable: mpsc::Sender<()>,
 ) -> SessionEndReason {
     let mut reported = false;
     while let Some(frame) = frames.recv().await {
-        let record = arcen_transport::quic::session_record_bytes(&SessionRecord::Binary(frame));
+        let record = arcen_transport::quic::session_record_bytes(&frame);
         if !send_bulk_record(&slot, record, timeout).await && !reported {
             warn!(target: NET, "Hard USB URB could not be queued on the bulk lane");
             reported = true;
@@ -1842,7 +1844,10 @@ mod tests {
         ));
         for _ in 0..3 {
             frames_tx
-                .send(vec![FrameType::UsbBridgeUrbComplete as u8, 0])
+                .send(SessionRecord::Binary(vec![
+                    FrameType::UsbBridgeUrbComplete as u8,
+                    0,
+                ]))
                 .await
                 .unwrap();
         }

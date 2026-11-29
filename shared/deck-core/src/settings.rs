@@ -697,7 +697,7 @@ impl DisplaysMode {
 /// from Sunshine. Only NON-HID devices (tablet control surfaces, USB
 /// flash drives) use bridged auto-forwarding, which adds WAN latency, so it
 /// stays OFF unless the user explicitly opts in.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independent persisted switches"
@@ -742,14 +742,19 @@ pub struct ClientSettings {
     /// affordable per monitor rather than all-or-nothing. Zero -- the
     /// default -- keeps every monitor point-sized, exactly as before.
     pub hidpi_display_mask: u8,
-    /// Local opt-in for typed `AppKit` tablet/pen input (`tablet` module local
-    /// termination). Defaults to `true`: users with no pen tablet are
-    /// unaffected (capability probing still reports `Unavailable`), while
-    /// pen tablet owners get typed pen support without an extra opt-in step. A
-    /// user who wants to force the tablet driver's mouse-emulation fallback can
-    /// still turn this off explicitly in Advanced settings.
+    /// Typed pen input (Tablet support), derived from
+    /// [`Self::tablet_mode_requested`] and still written for older Decks.
     pub tablet_input_enabled: bool,
+    /// The tablet mode a connection asks for, derived from
+    /// [`Self::usb_forward`] ([`crate::hid_devices::ForwardChoice::tablet_mode`]):
+    /// the bridge for a ticked tablet, Tablet support otherwise. Still
+    /// written, so a Deck from before the device list reads a sensible mode.
     pub tablet_mode_requested: TabletModeMsg,
+    /// Settings › USB forwarding: the one device forwarded to the host.
+    pub usb_forward: crate::hid_devices::ForwardChoice,
+    /// The settings held Mouse only, which is gone: the Deck says so once
+    /// ([`Self::take_pen_notice`]).
+    pub pen_notice_pending: bool,
     /// What the pen's barrel buttons click on the host (Tablet support).
     pub pen_buttons: arcen_input::pen_buttons::PenButtonSettings,
     /// Exact still image (lossless refinement, ADR 0016): ask the host to
@@ -861,6 +866,8 @@ impl Default for ClientSettings {
             hidpi_display_mask: 0,
             tablet_input_enabled: true,
             tablet_mode_requested: TabletModeMsg::LocalTermination,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            pen_notice_pending: false,
             pen_buttons: arcen_input::pen_buttons::PenButtonSettings::default(),
             exact_still_image: true,
             keep_desk_private: true,
@@ -949,7 +956,24 @@ impl SystemShortcutCapture {
     }
 }
 
+/// Said once to a Deck whose settings held Mouse only.
+pub const PEN_NOTICE: &str = "Your pen now works as a pen. Mouse only is gone.";
+
 impl ClientSettings {
+    /// The once-only notice for settings that held Mouse only, cleared as
+    /// it is taken; save the settings afterwards.
+    pub fn take_pen_notice(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.pen_notice_pending).then_some(PEN_NOTICE)
+    }
+
+    /// Sets the forwarded devices and the tablet mode that follows from
+    /// them.
+    pub fn set_usb_forward(&mut self, choice: crate::hid_devices::ForwardChoice) {
+        self.tablet_mode_requested = choice.tablet_mode();
+        self.usb_forward = choice;
+        self.tablet_input_enabled = tablet_mode_allows_typed_pen(self.tablet_mode_requested);
+    }
+
     /// The one system-shortcuts switch: whether the system shortcuts go to
     /// the remote computer while it has the keyboard. Off by default on a
     /// Mac (it needs the Accessibility permission), on by default on a PC.
@@ -1178,15 +1202,14 @@ impl ClientConfigRepository {
         })
     }
 
-    /// Saves the tablet mode, one choice for every connection (it is no
-    /// longer kept per saved connection), and returns the settings saved.
-    pub fn set_tablet_mode_requested(
+    /// Saves the forwarded devices, one choice for every connection, with
+    /// the tablet mode that follows from it, and returns the settings saved.
+    pub fn set_usb_forward(
         &self,
-        mode: TabletModeMsg,
+        choice: crate::hid_devices::ForwardChoice,
     ) -> Result<ClientSettings, ClientConfigError> {
         let mut settings = crate::config::load_client_settings(self)?;
-        settings.tablet_mode_requested = mode;
-        settings.tablet_input_enabled = tablet_mode_allows_typed_pen(mode);
+        settings.set_usb_forward(choice);
         crate::config::save_client_settings(self, &settings)?;
         Ok(settings)
     }
@@ -1392,6 +1415,58 @@ pub fn provisional_tablet_mode_active(
         TabletModeMsg::LocalTermination | TabletModeMsg::UsbTabletBridge => {
             TabletModeMsg::DisabledMouseCompat
         }
+    }
+}
+
+/// Whether the host takes a typed pen: input protocol v3 or later and the
+/// hello's pen `Available`.
+#[must_use]
+pub fn host_takes_typed_pen(hello: &arcen_protocol::messages::ServerHelloMsg) -> bool {
+    hello.input_protocol_version >= arcen_protocol::messages::PEN_INPUT_PROTOCOL_VERSION
+        && hello.input_capabilities.pen
+            == arcen_protocol::messages::InputCapabilityAvailability::Available
+}
+
+/// Whether a tablet-mode result answers a connection made with
+/// `configured`: the same mode, or Tablet support for a forwarded tablet
+/// the connection did not capture (its hello asked for Tablet support).
+#[must_use]
+pub fn tablet_result_answers(configured: TabletModeMsg, echoed: TabletModeMsg) -> bool {
+    echoed == configured
+        || (configured == TabletModeMsg::UsbTabletBridge
+            && echoed == TabletModeMsg::LocalTermination)
+}
+
+/// The pen mode in force for a session made with `configured`: from the
+/// host's tablet-mode result once it came
+/// ([`arcen_input::deck_pen_mode`]: a refused forwarded tablet leaves the
+/// pen on Tablet support), and from the hello before. Before the result a
+/// forwarded tablet is the bridge's when the host offered it, else Tablet
+/// support.
+#[must_use]
+pub fn session_pen_mode(
+    configured: TabletModeMsg,
+    hello: &arcen_protocol::messages::ServerHelloMsg,
+    result: Option<&arcen_protocol::messages::TabletModeResultMsg>,
+) -> TabletModeMsg {
+    let takes_pen = host_takes_typed_pen(hello);
+    if let Some(result) =
+        result.filter(|result| tablet_result_answers(configured, result.requested))
+    {
+        return arcen_input::deck_pen_mode(
+            result.requested.into(),
+            result.active.into(),
+            result.accepted,
+            takes_pen,
+        )
+        .into();
+    }
+    match configured {
+        TabletModeMsg::UsbTabletBridge if hello.usb_hard_v1 => TabletModeMsg::UsbTabletBridge,
+        TabletModeMsg::UsbTabletBridge | TabletModeMsg::LocalTermination if takes_pen => {
+            TabletModeMsg::LocalTermination
+        }
+        _ => TabletModeMsg::DisabledMouseCompat,
     }
 }
 

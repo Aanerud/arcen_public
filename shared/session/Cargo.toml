@@ -16,6 +16,7 @@ default = []
 
 [dependencies]
 arcen-telemetry.workspace = true
+arcen-usb-bridge.workspace = true
 serde.workspace = true
 sha2.workspace = true
 subtle.workspace = true

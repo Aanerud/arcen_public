@@ -1187,14 +1187,6 @@ fn pinned_image_offset(surface: [f32; 2], stream: [f32; 2]) -> Option<[f32; 2]> 
     Some([(leftover_x / 2.0).max(0.0), y])
 }
 
-fn tablet_mode_change_requires_reconnect(
-    previous: TabletModeMsg,
-    requested: TabletModeMsg,
-    session_active: bool,
-) -> bool {
-    session_active && previous != requested
-}
-
 fn tablet_mode_result_is_consistent(result: &TabletModeResultMsg) -> bool {
     match (result.requested, result.active, result.accepted) {
         (TabletModeMsg::LocalTermination, TabletModeMsg::LocalTermination, true) => {
@@ -1961,6 +1953,20 @@ pub struct ArcenApp {
     tablet_mode_requested: TabletModeMsg,
     tablet_mode_active: TabletModeMsg,
     tablet_mode_reason: String,
+    /// `ClientSettings::usb_forward`: the device ticked in Settings › USB
+    /// forwarding (`tablet_mode_requested` follows from it).
+    usb_forward: arcen_deck_core::hid_devices::ForwardChoice,
+    /// The forwarded device in the current connection.
+    usb_session: Option<arcen_deck_core::hid_devices::ForwardSession>,
+    /// The session's devices and its Devices menu, from the first
+    /// connection to the session's end (through reconnects).
+    devices: Option<arcen_deck_core::screens::devices_menu::DevicesDriver>,
+    /// What the session said about its devices since the last pass.
+    pending_usb_news: Vec<arcen_deck_core::session_devices::UsbDeviceNews>,
+    /// The Devices menu as the menu bar shows it.
+    devices_menu_shown: Option<Option<arcen_deck_core::session_devices::DevicesMenu>>,
+    /// Device notices waiting for the one on screen to go.
+    device_notices: std::collections::VecDeque<arcen_deck_core::session_devices::DeviceNotice>,
     /// Main-thread RAII AppKit tablet monitor, installed once at startup and
     /// held for the app's lifetime (see `logic()`). `None` off macOS, off
     /// the main thread, or if AppKit refused to install it — the tablet
@@ -2221,13 +2227,18 @@ impl ArcenApp {
             .trusted_pins_file()
             .map(|path| crate::ui::trusted_pins::load(&path))
             .unwrap_or_default();
-        let (settings, settings_error) = match load_client_settings(&config_repository) {
+        let (mut settings, settings_error) = match load_client_settings(&config_repository) {
             Ok(settings) => (settings, None),
             Err(error) => {
                 tracing::error!(%error, "client settings failed closed");
                 (ClientSettings::default(), Some(error.to_string()))
             }
         };
+        // Settings that held Mouse only say once that it is gone.
+        let pen_notice = settings.take_pen_notice();
+        if pen_notice.is_some() {
+            let _ = save_client_settings(&config_repository, &settings);
+        }
         let (mut saved_store, mut connections_error) =
             match load_saved_connections(&config_repository) {
                 Ok(Some(store)) => (store, None),
@@ -2480,6 +2491,7 @@ impl ArcenApp {
                         .map(|error| format!("Settings unavailable; microphone disabled: {error}"))
                 })
                 .or_else(crate::installed_copies::startup_notice)
+                .or_else(|| pen_notice.map(str::to_owned))
                 .unwrap_or_else(|| "Ready".to_string()),
             connection_status_hint: None,
             native_menu_refreshed: false,
@@ -2591,6 +2603,12 @@ impl ArcenApp {
             tablet_mode_requested,
             tablet_mode_active: tablet_mode_requested,
             tablet_mode_reason: String::new(),
+            usb_forward: settings.usb_forward.clone(),
+            usb_session: None,
+            devices: None,
+            pending_usb_news: Vec::new(),
+            devices_menu_shown: None,
+            device_notices: std::collections::VecDeque::new(),
             tablet_runtime: None,
             #[cfg(target_os = "macos")]
             gesture_runtime: None,
@@ -2850,6 +2868,7 @@ impl eframe::App for ArcenApp {
         }
         self.poll_microphone_teardown();
         self.sync_media_state(ctx);
+        self.drive_devices(ctx);
         self.sync_session_fullscreen(ctx);
         self.clipboard_controller.sync(
             Instant::now(),
@@ -3188,6 +3207,7 @@ impl eframe::App for ArcenApp {
                                 draft.password.zeroize();
                                 draft.auto_reconnect = false;
                                 self.decline_disclaimer();
+                                self.end_devices();
                                 self.status = "Disclaimer declined".to_string();
                                 self.screen = AppScreen::Home;
                             }
@@ -3228,6 +3248,16 @@ impl eframe::App for ArcenApp {
             self.keyboard_toast = Some(
                 arcen_deck_core::screens::keyboard_help::KeyboardToast::new(ui.ctx(), text),
             );
+        }
+        if self.keyboard_toast.is_none() {
+            if let Some(notice) = self.device_notices.pop_front() {
+                self.keyboard_toast = Some(
+                    arcen_deck_core::screens::keyboard_help::KeyboardToast::device(
+                        ui.ctx(),
+                        notice,
+                    ),
+                );
+            }
         }
         arcen_deck_core::screens::keyboard_help::render_keyboard_toast(
             ui.ctx(),
@@ -3427,6 +3457,8 @@ impl ArcenApp {
         self.connection_status_hint = connection_status_hint;
         let (text_results, host_keymap, account_switch) = {
             let mut state = media.lock().expect("media state poisoned");
+            self.pending_usb_news
+                .extend(std::mem::take(&mut state.usb_news));
             (
                 std::mem::take(&mut state.text_commit_results),
                 state.host_keymap.take(),
@@ -3559,10 +3591,27 @@ impl ArcenApp {
                 hello.input_protocol_version,
                 hello.input_capabilities,
             );
+            // A forwarded tablet the host cannot take leaves the pen on
+            // Tablet support, which this connection's hello asked for.
+            // The connection's own mode (`ForwardSession`, made when it was
+            // launched), never the live setting.
+            let host_name = self.session_host_name();
+            let (usb_forward, tablet_mode) = (self.usb_forward.clone(), self.tablet_mode_requested);
+            let usb_session = self.usb_session.get_or_insert_with(|| {
+                arcen_deck_core::hid_devices::ForwardSession::for_connection(
+                    usb_forward,
+                    tablet_mode,
+                )
+            });
+            usb_session.on_hello(arcen_deck_core::hid_devices::HostFacts::from_hello(
+                &host_name, &hello,
+            ));
+            let connection_mode = usb_session.tablet_mode();
+            let asked = usb_session.pen_mode(&hello, None);
             // Typed pen follows the capture capability, not tablet presence:
             // the hello cannot be renegotiated when a tablet appears later.
             let local_pen_capability = protocol_capability(crate::tablet::typed_pen_capability(
-                tablet_mode_allows_typed_pen(self.tablet_mode_requested),
+                tablet_mode_allows_typed_pen(asked),
             ));
             // Save the hello-time values so apply_tablet_mode_result can
             // recompute pen_negotiated authoritatively without re-racing
@@ -3572,7 +3621,11 @@ impl ArcenApp {
             self.hello_pen_capability = hello.input_capabilities.pen;
             self.hello_local_pen_capability = local_pen_capability;
             self.tablet_mode_active = provisional_tablet_mode_active(
-                self.tablet_mode_requested,
+                if asked == TabletModeMsg::LocalTermination {
+                    asked
+                } else {
+                    connection_mode
+                },
                 hello.input_protocol_version,
                 local_pen_capability,
                 hello.input_capabilities.pen,
@@ -4060,6 +4113,14 @@ impl ArcenApp {
     /// The worker owns the decode/audio hot path; the UI keeps only the
     /// command channel (for input) and the shared state handle (for frames).
     fn launch_session(&mut self, options: ConnectOptions, ctx: &egui::Context) {
+        // The connection's own device and mode, matched against the host's
+        // answers until it ends, by the session engine's own rule.
+        self.usb_session = Some(
+            arcen_deck_core::hid_devices::ForwardSession::for_connection(
+                options.usb_forward.clone(),
+                options.tablet_mode_requested,
+            ),
+        );
         self.requested_video_variant = stream_profile_video_variant(&options.profile);
         self.requested_video_selection = options.profile.video_selection;
         self.requested_pipeline = options.profile.pipeline.clone();
@@ -4119,6 +4180,12 @@ impl ArcenApp {
         self.requested_video_selection = options.profile.video_selection;
         self.requested_pipeline = options.profile.pipeline.clone();
         self.session_telemetry = Some(Arc::clone(&options.telemetry));
+        self.usb_session = Some(
+            arcen_deck_core::hid_devices::ForwardSession::for_connection(
+                options.usb_forward.clone(),
+                options.tablet_mode_requested,
+            ),
+        );
         let handle = spawn_resume_session(options, attempt, deadline);
         self.install_session_handle(handle, true, ctx);
     }
@@ -6566,7 +6633,85 @@ impl ArcenApp {
         self.reconnect = None;
         self.reconnect_options = None;
         self.active_connection = None;
+        self.end_devices();
         self.drop_session_handles();
+    }
+
+    /// The session is over: its devices go back to this Mac, and the
+    /// Devices menu says so.
+    fn end_devices(&mut self) {
+        if let Some(devices) = self.devices.take() {
+            devices.end();
+        }
+        self.pending_usb_news.clear();
+        self.device_notices.clear();
+    }
+
+    /// One pass of the session's devices: reads this Mac's devices when
+    /// due, takes the session's news, fills the Devices menu and queues the
+    /// notices.
+    fn drive_devices(&mut self, ctx: &egui::Context) {
+        // Home and Settings without a connection or an attempt: nothing of
+        // a session may linger there (no rescan, no menu, no notice).
+        if matches!(self.screen, AppScreen::Home | AppScreen::Settings)
+            && self.session_commands.is_none()
+            && self.reconnect.is_none()
+        {
+            self.end_devices();
+        }
+        let news = std::mem::take(&mut self.pending_usb_news);
+        let menu = match self.devices.as_mut() {
+            Some(devices) => {
+                let services = crate::platform_services::services();
+                let commands = self.session_commands.clone();
+                let mut send = |command| {
+                    if let Some(commands) = &commands {
+                        let _ = commands.send(command);
+                    }
+                };
+                let notices = devices.pass(
+                    arcen_deck_core::screens::devices_menu::DeviceReads {
+                        ctx,
+                        services: &services,
+                        component: &mut self.native_tablet,
+                    },
+                    self.usb_session.as_mut(),
+                    &news,
+                    &mut send,
+                );
+                self.device_notices.extend(notices);
+                Some(devices.menu(self.usb_session.as_ref()))
+            }
+            None => None,
+        };
+        if self.devices_menu_shown.as_ref() != Some(&menu) {
+            macos_menu::set_devices(menu.as_ref());
+            self.devices_menu_shown = Some(menu);
+        }
+    }
+
+    /// Devices ▸ a box: the device moves for this session only.
+    fn choose_device(&mut self, id: u16, on: bool, ctx: &egui::Context) {
+        let Some(devices) = self.devices.as_mut() else {
+            return;
+        };
+        let services = crate::platform_services::services();
+        let commands = self.session_commands.clone();
+        let mut send = |command| {
+            if let Some(commands) = &commands {
+                let _ = commands.send(command);
+            }
+        };
+        devices.choose(
+            (id, on),
+            &mut arcen_deck_core::screens::devices_menu::DeviceReads {
+                ctx,
+                services: &services,
+                component: &mut self.native_tablet,
+            },
+            self.usb_session.as_mut(),
+            &mut send,
+        );
     }
 
     /// Dedicated failure/reconnect path for every multi-window monitor
@@ -6697,6 +6842,7 @@ impl ArcenApp {
     }
 
     fn drop_session_handles_preserving_native_hold(&mut self, preserve_native_hold: bool) {
+        self.usb_session = None;
         self.account_switch.reset();
         // A recovery screen stores it after this teardown; a recovery choice
         // takes it before the next attempt tears down.
@@ -6936,6 +7082,7 @@ impl ArcenApp {
             #[cfg(not(feature = "dev-tools"))]
             MenuCommand::CycleTestPattern => {}
             MenuCommand::ToggleKeyboardCapture => self.toggle_keyboard_owner("menu"),
+            MenuCommand::SetDevice { id, on } => self.choose_device(id, on, ctx),
             // A Mac's Ctrl+Alt+Del is Send Key ▸ Ctrl+Alt+Del.
             MenuCommand::About | MenuCommand::SendSecureAttention => {}
         }
@@ -7042,7 +7189,10 @@ impl ArcenApp {
         if generation != self.connection_generation {
             return;
         }
-        if result.requested != self.tablet_mode_requested {
+        if !arcen_deck_core::settings::tablet_result_answers(
+            self.connection_tablet_mode(),
+            result.requested,
+        ) {
             tracing::warn!(
                 target: crate::logging::target::SESSION,
                 requested = ?result.requested,
@@ -7068,10 +7218,24 @@ impl ArcenApp {
             self.release_pen_authority("invalid_tablet_mode_result");
             return;
         }
-        self.tablet_mode_active = result.active;
+        if let Some(session) = self.usb_session.as_mut() {
+            session.on_tablet_result(&result);
+        }
+        // A forwarded tablet the host refused stays on this Mac: its pen
+        // works through Tablet support (`arcen_input::deck_pen_mode`).
+        let host_takes_pen = self.hello_input_protocol_version
+            >= crate::protocol::messages::PEN_INPUT_PROTOCOL_VERSION
+            && self.hello_pen_capability == InputCapabilityAvailability::Available;
+        self.tablet_mode_active = arcen_input::deck_pen_mode(
+            result.requested.into(),
+            result.active.into(),
+            result.accepted,
+            host_takes_pen,
+        )
+        .into();
         self.tablet_mode_reason = result.reason.as_str().to_string();
         self.tablet_input_enabled = tablet_mode_allows_typed_pen(self.tablet_mode_active);
-        if self.tablet_input_enabled && result.accepted {
+        if self.tablet_input_enabled {
             // Recompute pen_negotiated authoritatively from the saved ServerHello
             // values. The provisional value set in apply_server_hello may be false
             // due to an enumeration race at connect time (the HID registry
@@ -7110,12 +7274,17 @@ impl ArcenApp {
             // Safe to display: `TabletModeReason` is bounded to
             // `MAX_TABLET_MODE_REASON_BYTES` and rejects control characters.
             let reason = result.reason.as_str();
-            self.status = if reason.is_empty() {
-                "Tablet bridge unavailable on this host; reconnect with a supported mode"
-                    .to_string()
-            } else {
-                reason.to_string()
-            };
+            self.status = self
+                .usb_session
+                .as_ref()
+                .and_then(|session| session.refusal_status(arcen_usb_bridge::DeckPlatform::MacOs))
+                .unwrap_or_else(|| {
+                    if reason.is_empty() {
+                        "Tablet bridge unavailable on this host".to_string()
+                    } else {
+                        reason.to_string()
+                    }
+                });
         }
         tracing::info!(
             target: crate::logging::target::SESSION,
@@ -7372,9 +7541,11 @@ impl ArcenApp {
 
     fn launcher_top_bar(&mut self, ui: &mut egui::Ui) {
         use arcen_deck_core::screens::launcher::{
-            open_user_guide, render_launcher_top_bar, TopBarAction,
+            launcher_actions, open_user_guide, render_launcher_top_bar_with, TopBarAction,
         };
-        match render_launcher_top_bar(ui) {
+        // No Settings while a connection is starting.
+        let connecting = self.session_commands.is_some();
+        match render_launcher_top_bar_with(ui, launcher_actions(connecting)) {
             Some(TopBarAction::Settings) => self.open_settings(),
             Some(TopBarAction::Help) => open_user_guide(ui.ctx()),
             None => {}
@@ -7707,6 +7878,18 @@ impl ArcenApp {
         self.active_overrides = self.saved_overrides_for(&draft);
         self.connection_shortcut_offer_answered = false;
         self.enter_keyboard_endpoint(connection_endpoint(&draft));
+        // A new session starts from Settings › USB forwarding's ticks.
+        if let Some(previous) = self.devices.take() {
+            previous.end();
+        }
+        self.devices = Some(
+            arcen_deck_core::screens::devices_menu::DevicesDriver::start(
+                arcen_deck_core::screens::wording::DeckPlatform::Mac,
+                &draft.name.clone().unwrap_or_else(|| draft.host.clone()),
+                self.usb_forward.clone(),
+                crate::platform_services::services().as_ref(),
+            ),
+        );
         let (options, policy) =
             self.connect_options_with_stream_sizing_policy(&draft, approved_multi_monitor_topology);
         // Consumed here: the flag authorises exactly the attempt now under
@@ -7951,6 +8134,11 @@ impl ArcenApp {
         // kept a core and WindowServer busy for the whole session.
         let reconnecting =
             arcen_deck_core::reconnect_flow::is_reconnecting(self.reconnect.as_ref());
+        if reconnecting {
+            if let Some(devices) = self.devices.as_mut() {
+                devices.on_reconnecting();
+            }
+        }
         if !reconnecting && self.active_connection.is_some() && self.reconnect_options.is_some() {
             self.refresh_reconnect_screen();
             return;
@@ -7987,11 +8175,16 @@ impl ArcenApp {
                 return;
             }
             ResumeLaunch::Launch {
-                options,
+                mut options,
                 attempt,
                 deadline,
             } => {
                 self.pending_connection = self.active_connection.clone();
+                // The resume asks for the session's own devices (R3).
+                if let Some(devices) = self.devices.as_mut() {
+                    devices.apply_to(&mut options);
+                    devices.on_resumed();
+                }
                 self.launch_resume_attempt(*options, attempt, deadline, ctx);
             }
         }
@@ -8021,6 +8214,7 @@ impl ArcenApp {
         if let Some(controller) = &mut self.reconnect {
             controller.terminal();
         }
+        self.end_devices();
         self.reconnect = None;
         self.reconnect_options = None;
         self.drop_session_handles();
@@ -8272,6 +8466,8 @@ impl ArcenApp {
                 );
                 self.status = "This desktop was started without your layout.".to_string();
                 self.recovery_auth = recovery_auth;
+                // The retry is a new session from Settings' ticks.
+                self.end_devices();
                 self.screen = AppScreen::TopologyConflict(draft);
                 ctx.request_repaint();
                 return;
@@ -8292,6 +8488,7 @@ impl ArcenApp {
                     "host cannot serve the complete requested layout; offering Primary Display Only",
                 );
                 self.recovery_auth = recovery_auth;
+                self.end_devices();
                 self.screen = AppScreen::DisplaysUnsupported(draft);
                 ctx.request_repaint();
                 return;
@@ -8479,6 +8676,7 @@ impl ArcenApp {
         self.status.clear();
         // Never keep credentials alive past a cancelled recovery.
         self.recovery_auth = None;
+        self.end_devices();
         self.screen = AppScreen::Home;
     }
 
@@ -8560,11 +8758,20 @@ impl ArcenApp {
     }
 
     fn launching_screen(&mut self, ui: &mut egui::Ui, draft: &ConnectionDraft) {
+        let services = crate::platform_services::services();
+        let devices_line = self.devices.as_mut().and_then(|devices| {
+            devices.connecting_line(&mut arcen_deck_core::screens::devices_menu::DeviceReads {
+                ctx: ui.ctx(),
+                services: &services,
+                component: &mut self.native_tablet,
+            })
+        });
         let action = render_connecting(
             ui,
             draft,
             &self.status,
             self.connection_status_hint.as_deref(),
+            devices_line.as_deref(),
         );
         if action == ConnectingAction::Cancel {
             self.disconnect();
@@ -8596,12 +8803,22 @@ impl ArcenApp {
         let notch_insets = primary_monitor(&self.detected_monitors)
             .map(|monitor| crate::display::safe_area_insets(monitor.id))
             .unwrap_or_default();
-        // The helper's state is read once, not per frame: each read is an XPC
-        // round trip to `smd`.
-        let native_tablet = self.native_tablet.control(
-            crate::platform_services::services().as_ref(),
+        // The helper's state is read once per focus, not per frame: each
+        // read is an XPC round trip to `smd`.
+        let usb = self.native_tablet.view(
+            ui.ctx(),
+            &crate::platform_services::services(),
             arcen_deck_core::screens::wording::DeckPlatform::Mac,
         );
+        let pen_session = self
+            .session_commands
+            .as_ref()
+            .and(self.usb_session.as_ref())
+            .map(|_| arcen_deck_core::screens::input_choices::PenSession {
+                host: self.session_host_name(),
+                mode: self.tablet_mode_active,
+                reason: self.tablet_mode_reason.clone(),
+            });
         let facts = SettingsFacts {
             hdr_screen: self.hdr_screen_available(),
             notch: Some(!notch_insets.is_zero()),
@@ -8611,7 +8828,9 @@ impl ArcenApp {
                 .as_ref()
                 .and_then(|_| self.host_clipboard_notice()),
             connections: &self.saved_connections,
-            native_tablet,
+            usb,
+            pen_session,
+            pen_driver_sends_mouse: false,
             decode: Some(crate::platform_services::services().decode_report()),
             support_bundle: Some(
                 self.support_bundle
@@ -8648,7 +8867,7 @@ impl ArcenApp {
             paste_settings: self.paste_keys.settings(),
             clipboard_enabled: self.clipboard_enabled,
             microphone_enabled: self.microphone_enabled,
-            tablet_mode_requested: self.tablet_mode_requested,
+            usb_forward: self.usb_forward.clone(),
             pen_buttons: self.pen_buttons,
             exact_still_image: self.exact_still_image,
             keep_desk_private: self.keep_desk_private,
@@ -8676,7 +8895,7 @@ impl ArcenApp {
             paste_settings,
             clipboard_enabled,
             microphone_enabled,
-            tablet_mode_requested,
+            usb_forward,
             pen_buttons,
             exact_still_image,
             keep_desk_private,
@@ -8685,6 +8904,7 @@ impl ArcenApp {
             capture_mac_system_shortcuts,
             keyboard_switch,
         } = values;
+        let tablet_mode_requested = usb_forward.tablet_mode();
         let mut close = actions.contains(&SettingsAction::Close);
         let show_in_folder = actions.contains(&SettingsAction::ShowLogFolder);
         let refresh_displays = actions.contains(&SettingsAction::RefreshDisplays);
@@ -8721,14 +8941,23 @@ impl ArcenApp {
         if actions.contains(&SettingsAction::AllowSystemShortcutPermission) {
             crate::ui::system_shortcut_tap::request_accessibility();
         }
-        if actions.contains(&SettingsAction::NativeTabletComponent) {
+        if actions.contains(&SettingsAction::UsbComponent) {
             let ctx = ui.ctx().clone();
             self.native_tablet
                 .clicked(crate::platform_services::services(), move || {
                     ctx.request_repaint();
                 });
         }
-        let old_mode = self.tablet_mode_requested;
+        if actions.contains(&SettingsAction::PrepareDevice) {
+            let ctx = ui.ctx().clone();
+            self.native_tablet
+                .prepare(crate::platform_services::services(), move || {
+                    ctx.request_repaint();
+                });
+        }
+        if actions.contains(&SettingsAction::RefreshDevices) {
+            self.native_tablet.refresh_devices();
+        }
         let encode_intent = color_fidelity.preset.encode_intent();
         let changed = log_level != self.log_level
             || security != self.security_mode
@@ -8754,6 +8983,7 @@ impl ArcenApp {
             || capture_mac_system_shortcuts != self.capture_mac_system_shortcuts
             || keyboard_switch != self.keyboard_switch
             || pen_buttons != self.pen_buttons
+            || usb_forward != self.usb_forward
             || tablet_mode_requested != self.tablet_mode_requested;
         self.settings_tab = tab;
         self.log_level = log_level;
@@ -8797,7 +9027,12 @@ impl ArcenApp {
             self.pen.borrow_mut().set_button_settings(pen_buttons);
         }
         self.tablet_mode_requested = tablet_mode_requested;
-        self.tablet_input_enabled = new_tablet_input_enabled;
+        self.usb_forward = usb_forward;
+        // In a session the pen keeps the mode it connected with; a changed
+        // device waits for a reconnect (Settings › USB forwarding says so).
+        if self.session_commands.is_none() {
+            self.tablet_input_enabled = new_tablet_input_enabled;
+        }
         let persistence_failed = if changed {
             self.persist_settings().err()
         } else {
@@ -8831,20 +9066,7 @@ impl ArcenApp {
             self.screen = AppScreen::Home;
             close = false;
         }
-        if tablet_mode_change_requires_reconnect(
-            old_mode,
-            self.tablet_mode_requested,
-            self.session_commands.is_some(),
-        ) {
-            self.disconnect();
-            self.status = "Tablet mode changed; reconnect required".to_string();
-            self.screen = AppScreen::Home;
-            close = false;
-        }
-        if tablet_input_disabled_now {
-            // Mode changes are reconnect-scoped, but local pen authority must
-            // still be released immediately so mouse emulation is restored
-            // while teardown completes.
+        if tablet_input_disabled_now && self.session_commands.is_none() {
             self.release_pen_authority("setting_disabled");
         }
         if refresh_displays {
@@ -9075,8 +9297,10 @@ impl ArcenApp {
                 remote_ui_scale_percent: self.remote_ui_scale_percent,
                 full_color_display_mask: self.full_color_display_mask,
                 hidpi_display_mask: self.hidpi_display_mask,
-                tablet_input_enabled: self.tablet_input_enabled,
+                tablet_input_enabled: tablet_mode_allows_typed_pen(self.tablet_mode_requested),
                 tablet_mode_requested: self.tablet_mode_requested,
+                usb_forward: self.usb_forward.clone(),
+                pen_notice_pending: false,
                 pen_buttons: self.pen_buttons,
                 exact_still_image: self.exact_still_image,
                 keep_desk_private: self.keep_desk_private,
@@ -9237,8 +9461,16 @@ impl ArcenApp {
             .effective_clipboard_enabled(self.clipboard_enabled)
             .value;
         options.microphone_enabled = self.microphone_enabled;
-        options.tablet_input_enabled = self.tablet_input_enabled;
+        // From the setting, not from the session before: a bridge session
+        // turned the typed pen off for itself.
+        options.tablet_input_enabled = tablet_mode_allows_typed_pen(self.tablet_mode_requested);
         options.tablet_mode_requested = self.tablet_mode_requested;
+        options.usb_forward = self.usb_forward.clone();
+        // The session's own devices: Settings' ticks that are plugged in,
+        // then what the session changed.
+        if let Some(devices) = &self.devices {
+            devices.apply_to(&mut options);
+        }
         options.exact_still_image = self.exact_still_image;
         options.keep_desk_private = self.keep_desk_private;
         options.canvas = connection_canvas_request(
@@ -9576,7 +9808,13 @@ impl ArcenApp {
     fn reconnect_screen(&mut self, ui: &mut egui::Ui, overlay: &ReconnectOverlay, resuming: bool) {
         let retry_left = overlay.retry_left_secs(self.reconnect_clock.now());
         let held = self.held_frame();
-        if render_reconnecting(ui, held, resuming, retry_left) == HeldFrameAction::Disconnect {
+        let devices_line = self
+            .devices
+            .as_ref()
+            .and_then(|devices| devices.waiting_line(self.usb_session.as_ref()));
+        if render_reconnecting(ui, held, resuming, retry_left, devices_line.as_deref())
+            == HeldFrameAction::Disconnect
+        {
             self.disconnect();
             self.status = "Disconnected".to_string();
             self.screen = AppScreen::Home;
@@ -11360,6 +11598,23 @@ impl ArcenApp {
 
     /// Reconnects the current session so a new Deck setting reaches the
     /// host: a fresh sign-in, onto the same remote desktop.
+    /// The tablet mode the current connection was made with: a changed
+    /// setting applies from the next connection.
+    fn connection_tablet_mode(&self) -> TabletModeMsg {
+        self.usb_session.as_ref().map_or(
+            self.tablet_mode_requested,
+            arcen_deck_core::hid_devices::ForwardSession::tablet_mode,
+        )
+    }
+
+    /// The current connection's name, as the user knows it.
+    fn session_host_name(&self) -> String {
+        self.active_connection.as_ref().map_or_else(
+            || "The host".to_owned(),
+            |draft| draft.name.clone().unwrap_or_else(|| draft.host.clone()),
+        )
+    }
+
     fn reconnect_for_colour_fix(&mut self, what: &str, ctx: &egui::Context) {
         let draft = self
             .session_commands
@@ -14709,6 +14964,7 @@ fn connect_options_from_draft(draft: &ConnectionDraft) -> ConnectOptions {
         // The window asks its user about a host's offer to sign another
         // account out.
         account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Interactive,
+        usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
     }
 }
 
@@ -16705,6 +16961,40 @@ mod tests {
         sent
     }
 
+    #[test]
+    fn settings_opened_while_connecting_keeps_the_sessions_devices() {
+        let (mut app, _commands) = app_with_command_channel();
+        let ctx = egui::Context::default();
+        app.devices = Some(
+            arcen_deck_core::screens::devices_menu::DevicesDriver::start(
+                arcen_deck_core::screens::wording::DeckPlatform::Mac,
+                "Grade 1",
+                arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+                crate::platform_services::services().as_ref(),
+            ),
+        );
+        // Settings while the connection starts (an older bar offered it):
+        // the session's devices stay, and the bar no longer offers it.
+        app.screen = AppScreen::Settings;
+        app.drive_devices(&ctx);
+        assert!(app.devices.is_some());
+        assert_eq!(
+            arcen_deck_core::screens::launcher::launcher_actions(app.session_commands.is_some()),
+            [arcen_deck_core::screens::launcher::TopBarAction::Help]
+        );
+        // The session starts: its Devices menu is there.
+        app.screen = AppScreen::InSession;
+        app.drive_devices(&ctx);
+        assert!(app.devices.is_some());
+        assert!(matches!(app.devices_menu_shown, Some(Some(_))));
+        // Home with no connection left ends them.
+        app.session_commands = None;
+        app.screen = AppScreen::Home;
+        app.drive_devices(&ctx);
+        assert!(app.devices.is_none());
+        assert_eq!(app.devices_menu_shown, Some(None));
+    }
+
     fn app_with_command_channel() -> (ArcenApp, mpsc::UnboundedReceiver<SessionCommand>) {
         let mut app = ArcenApp::default();
         let (commands, receiver) = mpsc::unbounded_channel();
@@ -17086,30 +17376,97 @@ mod tests {
     }
 
     #[test]
-    fn tablet_mode_only_change_requires_active_session_reconnect() {
-        assert!(tablet_mode_change_requires_reconnect(
-            TabletModeMsg::LocalTermination,
-            TabletModeMsg::DisabledMouseCompat,
-            true,
-        ));
-        assert!(!tablet_mode_change_requires_reconnect(
-            TabletModeMsg::LocalTermination,
-            TabletModeMsg::LocalTermination,
-            true,
-        ));
-        assert!(!tablet_mode_change_requires_reconnect(
-            TabletModeMsg::LocalTermination,
-            TabletModeMsg::UsbTabletBridge,
-            false,
-        ));
+    fn a_reconnect_after_unticking_the_tablet_offers_the_typed_pen_again() {
+        // A bridge session turned the typed pen off for itself; the user
+        // unticked the tablet during it.
+        let app = ArcenApp {
+            tablet_mode_requested: TabletModeMsg::LocalTermination,
+            usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+            tablet_input_enabled: false,
+            ..ArcenApp::default()
+        };
+        let mut draft = ConnectionDraft::new(ConnectionKind::DirectMachine);
+        draft.host = "host.local".to_string();
+        let options = app.connect_options(&draft);
+        assert_eq!(
+            options.tablet_mode_requested,
+            TabletModeMsg::LocalTermination
+        );
+        assert!(options.tablet_input_enabled);
     }
 
     #[test]
-    fn server_hello_and_tablet_result_same_poll_keep_host_result_authoritative() {
+    fn the_hosts_answer_is_matched_to_the_connections_mode_not_the_live_setting() {
+        let generation = 5;
+        let tablet =
+            arcen_deck_core::hid_devices::ForwardChoice::device(0x056A, 0x0027, None, true);
+        // Connected with the tablet ticked; unticked since.
+        let mut app = ArcenApp {
+            connection_generation: generation,
+            tablet_mode_requested: TabletModeMsg::LocalTermination,
+            usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+            usb_session: Some(arcen_deck_core::hid_devices::ForwardSession::start(tablet)),
+            tablet_mode_active: TabletModeMsg::UsbTabletBridge,
+            tablet_input_enabled: false,
+            hello_input_protocol_version: crate::protocol::messages::INPUT_PROTOCOL_VERSION,
+            hello_pen_capability: InputCapabilityAvailability::Available,
+            ..ArcenApp::default()
+        };
+        app.apply_tablet_mode_result(
+            TabletModeResultMsg {
+                requested: TabletModeMsg::UsbTabletBridge,
+                active: TabletModeMsg::UsbTabletBridge,
+                accepted: true,
+                ..TabletModeResultMsg::default()
+            },
+            generation,
+        );
+        // A build without the bridge takes an accepted bridge for an
+        // inconsistent answer and fails closed.
+        let bridged = cfg!(feature = "native-tablet");
+        if bridged {
+            assert_eq!(app.tablet_mode_active, TabletModeMsg::UsbTabletBridge);
+        }
+        // The host stops the bridge: this answers the connection, and the
+        // pen falls back to Tablet support.
+        app.apply_tablet_mode_result(
+            TabletModeResultMsg {
+                requested: TabletModeMsg::UsbTabletBridge,
+                active: TabletModeMsg::DisabledMouseCompat,
+                accepted: false,
+                reason: TabletModeReason::try_from("bulk stream failed".to_string()).unwrap(),
+                reconnect_required: true,
+                ..TabletModeResultMsg::default()
+            },
+            generation,
+        );
+        assert_eq!(app.tablet_mode_active, TabletModeMsg::LocalTermination);
+        assert!(app.tablet_input_enabled);
+        assert!(app.pen_negotiated);
+        let phase = app
+            .usb_session
+            .as_ref()
+            .map(|session| session.phase.clone());
+        if bridged {
+            assert_eq!(
+                phase,
+                Some(arcen_deck_core::hid_devices::ForwardPhase::Ended)
+            );
+        } else {
+            assert!(matches!(
+                phase,
+                Some(arcen_deck_core::hid_devices::ForwardPhase::Refused { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_refused_tablet_in_the_hellos_poll_leaves_the_pen_on_tablet_support() {
         let generation = 17;
         let mut app = ArcenApp {
             connection_generation: generation,
             tablet_mode_requested: TabletModeMsg::UsbTabletBridge,
+            usb_forward: arcen_deck_core::hid_devices::ForwardChoice::first_tablet(),
             tablet_mode_active: TabletModeMsg::UsbTabletBridge,
             tablet_input_enabled: false,
             ..ArcenApp::default()
@@ -17143,10 +17500,12 @@ mod tests {
 
         app.sync_media_state(&egui::Context::default());
 
-        assert_eq!(app.tablet_mode_active, TabletModeMsg::DisabledMouseCompat);
+        // The host answered mouse compatibility; the tablet is back on this
+        // Mac and the host takes a typed pen, so the pen is Tablet support.
+        assert_eq!(app.tablet_mode_active, TabletModeMsg::LocalTermination);
         assert_eq!(app.tablet_mode_reason, reason);
-        assert!(!app.tablet_input_enabled);
-        assert!(!app.pen_negotiated);
+        assert!(app.tablet_input_enabled);
+        assert!(app.pen_negotiated);
     }
 
     #[test]
@@ -17367,10 +17726,8 @@ mod tests {
         let dir = test_config_dir("arcen-tablet-mode-app-wide");
         let _ = std::fs::remove_dir_all(&dir);
         let repository = ClientConfigRepository::at(dir.clone());
-        let settings = ClientSettings {
-            tablet_mode_requested: TabletModeMsg::DisabledMouseCompat,
-            ..ClientSettings::default()
-        };
+        let mut settings = ClientSettings::default();
+        settings.set_usb_forward(arcen_deck_core::hid_devices::ForwardChoice::first_tablet());
         save_client_settings(&repository, &settings).unwrap();
         // A connection an older Deck saved with its own mode.
         let mut native = saved_connection("native", "Native", "native", 18443, None);
@@ -17391,9 +17748,10 @@ mod tests {
         .unwrap();
 
         let app = ArcenApp::from_config_repository(repository.clone());
+        assert_eq!(app.tablet_mode_requested, TabletModeMsg::UsbTabletBridge);
         assert_eq!(
-            app.tablet_mode_requested,
-            TabletModeMsg::DisabledMouseCompat
+            app.usb_forward,
+            arcen_deck_core::hid_devices::ForwardChoice::first_tablet()
         );
         let saved = load_saved_connections(&repository).unwrap().unwrap();
         assert!(!saved.connections[0]
@@ -17489,6 +17847,7 @@ mod tests {
                 | SessionCommand::DeclineDisclaimer
                 | SessionCommand::Binary(_)
                 | SessionCommand::HardUsbPen(_)
+                | SessionCommand::UsbDevice(_)
                 | SessionCommand::Close => panic!("expected JSON command"),
             }
         }
@@ -17508,6 +17867,7 @@ mod tests {
                 | SessionCommand::DeclineDisclaimer
                 | SessionCommand::Binary(_)
                 | SessionCommand::HardUsbPen(_)
+                | SessionCommand::UsbDevice(_)
                 | SessionCommand::Close => {
                     panic!("unexpected non-JSON command before confirmation")
                 }
@@ -25501,7 +25861,9 @@ mod tests {
                 full_color_display_mask: 0b0001,
                 hidpi_display_mask: 0b0010,
                 tablet_input_enabled: false,
-                tablet_mode_requested: TabletModeMsg::DisabledMouseCompat,
+                tablet_mode_requested: TabletModeMsg::UsbTabletBridge,
+                usb_forward: arcen_deck_core::hid_devices::ForwardChoice::first_tablet(),
+                pen_notice_pending: false,
                 pen_buttons: arcen_input::pen_buttons::PenButtonSettings::default(),
                 exact_still_image: false,
                 keep_desk_private: false,
@@ -25566,9 +25928,10 @@ mod tests {
             "the remote UI scale must round-trip through settings.json"
         );
         assert!(!loaded.tablet_input_enabled);
+        assert_eq!(loaded.tablet_mode_requested, TabletModeMsg::UsbTabletBridge);
         assert_eq!(
-            loaded.tablet_mode_requested,
-            TabletModeMsg::DisabledMouseCompat
+            loaded.usb_forward,
+            arcen_deck_core::hid_devices::ForwardChoice::first_tablet()
         );
         assert_eq!(
             loaded.color_fidelity,

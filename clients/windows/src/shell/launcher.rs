@@ -55,12 +55,15 @@ use arcen_deck_core::screens::connecting::{
     ConnectingAction, DisplaysUnsupportedAction, TopologyConflictAction, render_connecting,
     render_displays_unsupported, render_topology_conflict,
 };
+use arcen_deck_core::screens::devices_menu::DeviceReads;
 use arcen_deck_core::screens::help_windows::{HelpWindow, HelpWindows};
 use arcen_deck_core::screens::home::{HomeEffect, HomeViewState, apply_home_action, render_home};
 use arcen_deck_core::screens::keyboard_help::{
     KeyboardToast, keyboard_status_line, keyboard_switch_toast, render_keyboard_toast,
 };
-use arcen_deck_core::screens::launcher::{TopBarAction, open_user_guide, render_launcher_top_bar};
+use arcen_deck_core::screens::launcher::{
+    TopBarAction, launcher_actions, open_user_guide, render_launcher_top_bar_with,
+};
 use arcen_deck_core::screens::menu::{
     MenuCommand, QuitHoldStep, connection_bar_reveal_zone, paint_quit_hold_notice, quit_hold_step,
     render_connection_bar,
@@ -189,6 +192,15 @@ pub(super) struct Launcher {
     /// Help ▸ About and Help ▸ Keyboard Shortcuts: modal over a session.
     help: HelpWindows,
     native_tablet: NativeTabletComponent,
+    /// The forwarded device in the current connection.
+    usb_session: Option<arcen_deck_core::hid_devices::ForwardSession>,
+    /// The session's devices and its Devices menu, from the first
+    /// connection to the session's end (through reconnects).
+    devices: Option<arcen_deck_core::screens::devices_menu::DevicesDriver>,
+    /// Device notices waiting for the one on screen to go.
+    device_notices: std::collections::VecDeque<arcen_deck_core::session_devices::DeviceNotice>,
+    /// Devices menu boxes clicked, applied on the next pass.
+    device_choices: Vec<(u16, bool)>,
     /// Settings › Logs › "Create support bundle…" (shared panel).
     support_bundle: arcen_deck_core::screens::support_bundle::SupportBundlePanel,
     /// Home's Export… and Import… of `.arcen` connection files, and the
@@ -341,10 +353,17 @@ impl Launcher {
         let decode_report = probe_decode_report(&services);
         let repository = ClientConfigRepository::new(services.directories().config);
         let mut status = "Ready".to_owned();
-        let settings = load_client_settings(&repository).unwrap_or_else(|error| {
+        let mut settings = load_client_settings(&repository).unwrap_or_else(|error| {
             status = format!("Settings were not loaded: {error}");
             ClientSettings::default()
         });
+        // Settings that held Mouse only say once that it is gone.
+        if let Some(notice) = settings.take_pen_notice() {
+            let _ = save_client_settings(&repository, &settings);
+            if status == "Ready" {
+                notice.clone_into(&mut status);
+            }
+        }
         // As on the Mac: the saved "Log level" applies to the logging the
         // process started with (ARCEN_LOG_LEVEL or the default).
         arcen_deck_core::logging::set_level(settings.log_level.profile());
@@ -391,6 +410,10 @@ impl Launcher {
             account_switch: Default::default(),
             help: HelpWindows::default(),
             native_tablet: NativeTabletComponent::default(),
+            usb_session: None,
+            devices: None,
+            device_notices: std::collections::VecDeque::new(),
+            device_choices: Vec::new(),
             support_bundle: arcen_deck_core::screens::support_bundle::SupportBundlePanel::default(),
             profile_sharing: arcen_deck_core::screens::profile::ProfileSharing::default(),
             decode_report,
@@ -691,6 +714,8 @@ impl Launcher {
             MenuCommand::ToggleNegotiatedTruth => {
                 self.show_negotiated_truth = !self.show_negotiated_truth;
             }
+            // Applied on the next pass, which has the window's context.
+            MenuCommand::SetDevice { id, on } => self.device_choices.push((id, on)),
             // The rest follow with input and the shared controller.
             _ => {}
         }
@@ -704,10 +729,19 @@ impl Launcher {
         let _ = self.help.take_dismiss_key(ui.ctx());
         self.bar_regions = OverlayPointerRegions::default();
         self.drive_connection(ui.ctx());
+        self.drive_devices(ui.ctx());
         self.answer_account_switch(ui.ctx());
         let mut show_connection_bar = false;
+        let configured = self.connection_tablet_mode();
         if let Some(connection) = self.connection.as_mut() {
-            let bridged_pen = self.settings.tablet_mode_requested == TabletModeMsg::UsbTabletBridge;
+            connection.sync_pen_mode(configured);
+            let bridged_pen =
+                connection.pen_mode(configured) == Some(TabletModeMsg::UsbTabletBridge);
+            if let (Some(session), (_, Some(result))) =
+                (self.usb_session.as_mut(), connection.tablet_facts())
+            {
+                session.on_tablet_result(&result);
+            }
             connection.sync_window_input(&self.surface.tree, bridged_pen);
             for news in connection.take_local_input() {
                 match news {
@@ -755,7 +789,13 @@ impl Launcher {
                 ui.set_min_size(available);
                 let launcher_screen = !(in_session || matches!(self.screen, Screen::Settings));
                 match launcher_screen
-                    .then(|| render_launcher_top_bar(ui))
+                    // No Settings while a connection is starting.
+                    .then(|| {
+                        render_launcher_top_bar_with(
+                            ui,
+                            launcher_actions(self.connection.is_some()),
+                        )
+                    })
                     .flatten()
                 {
                     Some(TopBarAction::Settings) => self.screen = Screen::Settings,
@@ -767,8 +807,20 @@ impl Launcher {
                     Screen::Settings => self.settings_screen(ui),
                     Screen::Connecting(draft) => {
                         let draft = draft.clone();
-                        if render_connecting(ui, &draft, &self.status, None)
-                            == ConnectingAction::Cancel
+                        let devices_line = self.devices.as_mut().and_then(|devices| {
+                            devices.connecting_line(&mut DeviceReads {
+                                ctx: ui.ctx(),
+                                services: &self.services,
+                                component: &mut self.native_tablet,
+                            })
+                        });
+                        if render_connecting(
+                            ui,
+                            &draft,
+                            &self.status,
+                            None,
+                            devices_line.as_deref(),
+                        ) == ConnectingAction::Cancel
                         {
                             self.disconnect("Ready");
                         }
@@ -931,6 +983,11 @@ impl Launcher {
             ));
         }
         self.shown_keyboard_owner = status;
+        if self.keyboard_toast.is_none()
+            && let Some(notice) = self.device_notices.pop_front()
+        {
+            self.keyboard_toast = Some(KeyboardToast::device(ctx, notice));
+        }
         render_keyboard_toast(ctx, &mut self.keyboard_toast);
     }
 
@@ -1124,7 +1181,16 @@ impl Launcher {
             .map(|saved| saved.settings.overrides)
             .unwrap_or_default();
         self.session_keyboard_mode = None;
-        let (options, plan) = connect_options(
+        // A new session starts from Settings › USB forwarding's ticks.
+        self.devices = Some(
+            arcen_deck_core::screens::devices_menu::DevicesDriver::start(
+                DeckPlatform::Pc,
+                draft.display_name(),
+                self.settings.usb_forward.clone(),
+                self.services.as_ref(),
+            ),
+        );
+        let (mut options, plan) = connect_options(
             &draft,
             &self.session_overrides.apply_to(&self.settings),
             mode,
@@ -1134,6 +1200,10 @@ impl Launcher {
             tls,
             &telemetry,
         );
+        // The session's own devices: Settings' ticks that are plugged in.
+        if let Some(devices) = &self.devices {
+            devices.apply_to(&mut options);
+        }
         self.display_plan = Some(plan);
         self.requested_topology = options
             .multi_monitor_topology
@@ -1152,6 +1222,14 @@ impl Launcher {
             .as_ref()
             .map(|controller| controller.holder_nonce().to_owned())
             .filter(|nonce| !nonce.is_empty());
+        // The connection's own device and mode, matched against the host's
+        // answers until it ends.
+        self.usb_session = Some(
+            arcen_deck_core::hid_devices::ForwardSession::for_connection(
+                options.usb_forward.clone(),
+                options.tablet_mode_requested,
+            ),
+        );
         match Connection::start(
             options,
             &self.surface,
@@ -1173,6 +1251,7 @@ impl Launcher {
                 self.deferred_auth = None;
                 self.submitted_auth = None;
                 self.status = format!("Connection error: {error}");
+                self.end_devices();
                 self.end_reconnect();
                 self.active_connection = None;
                 self.direct = self.sign_in.return_home(
@@ -1233,6 +1312,8 @@ impl Launcher {
                     .get_or_insert_with(std::time::Instant::now);
                 self.note_hello_desktop(login_window);
                 "Receiving video stream".clone_into(&mut self.status);
+                let connection_mode = self.connection_tablet_mode();
+                let host_name = self.session_host_name();
                 let Some(connection) = self.connection.as_mut() else {
                     return;
                 };
@@ -1276,12 +1357,18 @@ impl Launcher {
                     self.session_overrides
                         .effective_option_keys(self.settings.option_key_mode)
                         .value,
-                    (
-                        self.settings.tablet_mode_requested,
-                        self.settings.pen_buttons,
-                    ),
+                    (connection_mode, self.settings.pen_buttons),
                     session_keyboard_capture(&self.session_overrides, &self.settings),
                 );
+                let pen_mode = connection.pen_mode(connection_mode);
+                if let (Some(session), (Some(hello), _)) =
+                    (self.usb_session.as_mut(), connection.tablet_facts())
+                    && session.host.is_none()
+                {
+                    session.on_hello(arcen_deck_core::hid_devices::HostFacts::from_hello(
+                        &host_name, &hello,
+                    ));
+                }
                 if let Err(error) = attached {
                     tracing::warn!(%error, "the session window's input was not attached");
                     self.status = format!("Receiving video stream (no input: {error})");
@@ -1293,7 +1380,7 @@ impl Launcher {
                 self.apply_typing_mode();
                 let tablet_hint = (!self.tablet_hint_shown
                     && crate::platform::pen::tablet_sends_mouse(
-                        self.settings.tablet_mode_requested == TabletModeMsg::LocalTermination,
+                        pen_mode == Some(TabletModeMsg::LocalTermination),
                     ))
                 .then(|| {
                     self.tablet_hint_shown = true;
@@ -1494,6 +1581,8 @@ impl Launcher {
             drop(lost);
             self.held = None;
             self.recovery_auth = self.submitted_auth.take();
+            // The retry is a new session from Settings' ticks.
+            self.end_devices();
             tracing::info!(?recovery, "the host offered a display recovery");
             self.screen = match recovery {
                 DisplaysRecovery::TopologyConflict => {
@@ -1514,6 +1603,7 @@ impl Launcher {
         ) {
             tracing::info!(reason = %end.message, "connection lost; reconnecting");
             self.hold(lost);
+            self.devices_reconnecting();
             self.refresh_reconnect_screen();
             ctx.request_repaint();
             return;
@@ -1664,6 +1754,7 @@ impl Launcher {
     fn cancel_display_recovery(&mut self) {
         self.status.clear();
         self.recovery_auth = None;
+        self.end_devices();
         self.end_reconnect();
         self.active_connection = None;
         self.screen = Screen::Home;
@@ -1721,7 +1812,17 @@ impl Launcher {
         let action = match &self.screen {
             Screen::Reconnecting(overlay, resuming) => {
                 let retry_left = overlay.retry_left_secs(self.reconnect_clock.now());
-                render_reconnecting(ui, self.held_frame(), *resuming, retry_left)
+                let devices_line = self
+                    .devices
+                    .as_ref()
+                    .and_then(|devices| devices.waiting_line(self.usb_session.as_ref()));
+                render_reconnecting(
+                    ui,
+                    self.held_frame(),
+                    *resuming,
+                    retry_left,
+                    devices_line.as_deref(),
+                )
             }
             Screen::SigningIn => render_signing_in(ui, self.held_frame()),
             _ => HeldFrameAction::None,
@@ -1779,11 +1880,22 @@ impl Launcher {
                 return;
             }
             ResumeLaunch::Launch {
-                options,
+                mut options,
                 attempt,
                 deadline,
             } => {
                 tracing::info!(attempt = attempt.attempt, "resuming the lost session");
+                // The resume asks for the session's own devices (R3).
+                if let Some(devices) = self.devices.as_mut() {
+                    devices.apply_to(&mut options);
+                    devices.on_resumed();
+                }
+                self.usb_session = Some(
+                    arcen_deck_core::hid_devices::ForwardSession::for_connection(
+                        options.usb_forward.clone(),
+                        options.tablet_mode_requested,
+                    ),
+                );
                 // The lost picture stays under "Authenticating…" until the
                 // resumed session's hello; its fresh decoder then waits for a
                 // fresh keyframe.
@@ -1819,6 +1931,97 @@ impl Launcher {
         {
             self.screen = Screen::Reconnecting(overlay, resuming);
         }
+    }
+
+    /// The connection was lost and the Deck retries: the session's devices
+    /// wait (never on a resume's own screen refresh, which would undo it).
+    fn devices_reconnecting(&mut self) {
+        if let Some(devices) = self.devices.as_mut() {
+            devices.on_reconnecting();
+        }
+    }
+
+    /// The session is over, or never started: its devices go back to this
+    /// PC and the Devices menu empties.
+    fn end_devices(&mut self) {
+        if let Some(devices) = self.devices.take() {
+            devices.end();
+        }
+        self.device_notices.clear();
+        self.device_choices.clear();
+    }
+
+    /// The tablet mode the current connection was made with: a changed
+    /// setting applies from the next connection.
+    fn connection_tablet_mode(&self) -> TabletModeMsg {
+        self.usb_session.as_ref().map_or(
+            self.settings.tablet_mode_requested,
+            arcen_deck_core::hid_devices::ForwardSession::tablet_mode,
+        )
+    }
+
+    /// The current connection's name, as the user knows it.
+    fn session_host_name(&self) -> String {
+        self.active_connection.as_ref().map_or_else(
+            || "The host".to_owned(),
+            |draft| draft.name.clone().unwrap_or_else(|| draft.host.clone()),
+        )
+    }
+
+    /// The Devices menu now, `None` outside a session.
+    pub(super) fn devices_menu(&self) -> Option<arcen_deck_core::session_devices::DevicesMenu> {
+        self.devices
+            .as_ref()
+            .map(|devices| devices.menu(self.usb_session.as_ref()))
+    }
+
+    /// One pass of the session's devices: reads this PC's devices when
+    /// due, takes the session's news, applies the Devices menu's clicks and
+    /// queues the notices.
+    fn drive_devices(&mut self, ctx: &egui::Context) {
+        // Home and Settings without a connection or an attempt: nothing of
+        // a session may linger there (no rescan, no menu, no notice).
+        if matches!(self.screen, Screen::Home | Screen::Settings) && self.connection.is_none() {
+            self.end_devices();
+        }
+        let Some(devices) = self.devices.as_mut() else {
+            self.device_choices.clear();
+            return;
+        };
+        let news = self
+            .connection
+            .as_ref()
+            .map(Connection::take_usb_news)
+            .unwrap_or_default();
+        let connection = self.connection.as_ref();
+        let mut send = |command| {
+            if let Some(connection) = connection {
+                let _ = connection.send_command(command);
+            }
+        };
+        for (id, on) in std::mem::take(&mut self.device_choices) {
+            devices.choose(
+                (id, on),
+                &mut DeviceReads {
+                    ctx,
+                    services: &self.services,
+                    component: &mut self.native_tablet,
+                },
+                self.usb_session.as_mut(),
+                &mut send,
+            );
+        }
+        let notices = devices.pass(
+            DeviceReads {
+                ctx,
+                services: &self.services,
+                component: &mut self.native_tablet,
+            },
+            self.usb_session.as_mut(),
+            &news,
+            &mut send,
+        );
+        self.device_notices.extend(notices);
     }
 
     /// The Mac's `return_home`: the attempt or session is over without a
@@ -2193,6 +2396,7 @@ impl Launcher {
                 )
                 .is_ok()
         {
+            self.devices_reconnecting();
             self.refresh_reconnect_screen();
             ctx.request_repaint();
             return;
@@ -2311,11 +2515,13 @@ impl Launcher {
         } else {
             format!("{} \u{2014} {status}", self.session_title)
         };
+        let devices = self.devices_menu();
         let pass = render_connection_bar(
             ctx,
             DeckPlatform::Pc,
             &title,
             self.bar_pinned,
+            devices.as_ref(),
             // As the menu bar: the Windows Deck has no Colour check yet.
             |command| command != MenuCommand::ToggleColourCheck,
         );
@@ -2490,7 +2696,8 @@ impl Launcher {
         };
         use arcen_input::CapabilityAvailability as Local;
         use arcen_protocol::messages::InputCapabilityAvailability as Wire;
-        let requested = self.settings.tablet_mode_requested;
+        let requested = self.connection_tablet_mode();
+        let pen_mode = connection.pen_mode(requested);
         let state = connection
             .media()
             .shared()
@@ -2507,10 +2714,9 @@ impl Launcher {
             ))
         });
         let (active, negotiated) = hello.map_or((requested, false), |(version, host)| {
-            (
-                provisional_tablet_mode_active(requested, version, local, host),
-                pen_negotiation_result(requested, version, host),
-            )
+            let active = pen_mode
+                .unwrap_or_else(|| provisional_tablet_mode_active(requested, version, local, host));
+            (active, pen_negotiation_result(active, version, host))
         });
         paint_tablet_monitor_panel(
             ui,
@@ -2564,6 +2770,8 @@ impl Launcher {
 
     fn disconnect_quietly(&mut self) {
         self.quit_hold = None;
+        self.usb_session = None;
+        self.end_devices();
         // A display recovery's retry took its credentials already.
         self.recovery_auth = None;
         self.clipboard.detach();
@@ -2629,9 +2837,21 @@ impl Launcher {
             monitors: &monitors,
             host_clipboard_notice,
             connections: &self.saved,
-            native_tablet: self
+            usb: self
                 .native_tablet
-                .control(self.services.as_ref(), DeckPlatform::Pc),
+                .view(ui.ctx(), &self.services, DeckPlatform::Pc),
+            pen_session: self.connection.as_ref().and_then(|connection| {
+                Some(arcen_deck_core::screens::input_choices::PenSession {
+                    host: self.session_host_name(),
+                    mode: connection.pen_mode(self.connection_tablet_mode())?,
+                    reason: connection
+                        .tablet_facts()
+                        .1
+                        .map(|result| result.reason.as_str().to_owned())
+                        .unwrap_or_default(),
+                })
+            }),
+            pen_driver_sends_mouse: self.tablet_hint_shown && self.connection.is_some(),
             decode: self.decode_report.get().cloned(),
             support_bundle: Some(self.support_bundle.view(self.services.as_ref())),
             connection_displays: self.last_selected.as_ref().and_then(|id| {
@@ -2681,11 +2901,17 @@ impl Launcher {
                             format!("The log folder could not be shown: {}", logs.display());
                     }
                 }
-                SettingsAction::NativeTabletComponent => {
+                SettingsAction::UsbComponent => {
                     let ctx = ui.ctx().clone();
                     self.native_tablet
                         .clicked(Arc::clone(&self.services), move || ctx.request_repaint());
                 }
+                SettingsAction::PrepareDevice => {
+                    let ctx = ui.ctx().clone();
+                    self.native_tablet
+                        .prepare(Arc::clone(&self.services), move || ctx.request_repaint());
+                }
+                SettingsAction::RefreshDevices => self.native_tablet.refresh_devices(),
                 SettingsAction::OpenColourCheck | SettingsAction::AllowSystemShortcutPermission => {
                 }
                 SettingsAction::SupportBundle(action) => {

@@ -25,7 +25,10 @@
 //!   descriptor was authorized with the rest. Partial reads are accepted only for the nine-byte
 //!   header the host uses to learn the total length.
 //! * **Report**: exactly the classified bytes, or exactly the prefix the host
-//!   asked for when it requested fewer bytes than the descriptor holds. Each
+//!   asked for when it requested fewer bytes than the descriptor holds. A
+//!   complete read is checked again on every read ([`check_report_descriptor`]):
+//!   within the bounds, parseable, and with no digitizer or pointer axis a
+//!   host may divide by zero on. Each
 //!   interface's HID class descriptor in the configuration must advertise the
 //!   classified length, so the host never reads a shorter prefix that hides
 //!   the pen.
@@ -34,9 +37,10 @@
 //! pass the completion on.
 
 use crate::{
-    DESCRIPTOR_HID, DescriptorError, HidClassDescriptorError, InterfaceReportDescriptor,
-    MAX_CONFIGURATION_DESCRIPTOR_BYTES, MAX_IN_FLIGHT_URBS, SetupPacket, UrbId, UsbDeviceId,
-    parse_configuration_descriptor, parse_hid_class_descriptor,
+    DESCRIPTOR_HID, DescriptorError, HidClassDescriptorError, HidDescriptorError,
+    InterfaceReportDescriptor, MAX_CONFIGURATION_DESCRIPTOR_BYTES, MAX_HID_REPORT_DESCRIPTOR_BYTES,
+    MAX_IN_FLIGHT_URBS, PositionAxisFault, SetupPacket, UrbId, UsbDeviceId,
+    parse_configuration_descriptor, parse_hid_class_descriptor, position_axis_fault,
     requested_report_descriptor_interface,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,10 +150,60 @@ pub enum BridgedDeviceViolation {
         /// length and the classified descriptor's length.
         expected: usize,
     },
+    /// A complete report descriptor a host must not be given: over the
+    /// bounds, unparseable, or with a digitizer or pointer axis a host may
+    /// divide by zero on. Checked on every read, not only at admission.
+    ReportUnsafe {
+        /// Interface number the host asked about.
+        interface: u8,
+        /// What is wrong with it.
+        reason: UnsafeReport,
+    },
     /// The device (or device-qualifier) descriptor contradicts the claims.
     Device(DeviceDescriptorViolation),
     /// A configuration descriptor contradicts the claims.
     Configuration(ConfigurationViolation),
+}
+
+/// Why a served report descriptor is unsafe for a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsafeReport {
+    /// Above [`MAX_HID_REPORT_DESCRIPTOR_BYTES`].
+    TooLarge(usize),
+    /// The bounded parser refuses it.
+    Malformed(HidDescriptorError),
+    /// A digitizer or pointer axis with an empty range or extent.
+    PositionAxis(PositionAxisFault),
+}
+
+impl Display for UnsafeReport {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(length) => write!(
+                formatter,
+                "it is {length} bytes; at most {MAX_HID_REPORT_DESCRIPTOR_BYTES} are bridged"
+            ),
+            Self::Malformed(error) => Display::fmt(error, formatter),
+            Self::PositionAxis(fault) => Display::fmt(fault, formatter),
+        }
+    }
+}
+
+/// Checks one complete report descriptor before a host reads it.
+///
+/// # Errors
+///
+/// Returns [`UnsafeReport`] when it is too large, unparseable, or has a
+/// digitizer or pointer axis a host may divide by zero on.
+pub fn check_report_descriptor(interface: u8, descriptor: &[u8]) -> Result<(), UnsafeReport> {
+    if descriptor.len() > MAX_HID_REPORT_DESCRIPTOR_BYTES {
+        return Err(UnsafeReport::TooLarge(descriptor.len()));
+    }
+    match position_axis_fault(interface, descriptor, false) {
+        Ok(None) => Ok(()),
+        Ok(Some(fault)) => Err(UnsafeReport::PositionAxis(fault)),
+        Err(error) => Err(UnsafeReport::Malformed(error)),
+    }
 }
 
 impl Display for BridgedDeviceViolation {
@@ -172,6 +226,10 @@ impl Display for BridgedDeviceViolation {
                 formatter,
                 "device returned {returned} report-descriptor bytes for interface {interface}; \
                  {expected} were due"
+            ),
+            Self::ReportUnsafe { interface, reason } => write!(
+                formatter,
+                "device report descriptor for interface {interface} is unsafe for a host: {reason}"
             ),
             Self::Device(violation) => {
                 write!(
@@ -522,14 +580,18 @@ impl BridgedDeviceGuard {
                 // A prefix is honest only when the host asked for fewer bytes
                 // than the descriptor holds; otherwise the whole is due.
                 let expected = claim.descriptor.len().min(usize::from(length));
-                if payload.len() == expected {
-                    Ok(())
-                } else {
+                if payload.len() != expected {
                     Err(BridgedDeviceViolation::ReportTruncated {
                         interface,
                         returned: payload.len(),
                         expected,
                     })
+                } else if payload.len() == claim.descriptor.len() {
+                    check_report_descriptor(interface, payload).map_err(|reason| {
+                        BridgedDeviceViolation::ReportUnsafe { interface, reason }
+                    })
+                } else {
+                    Ok(())
                 }
             }
         }

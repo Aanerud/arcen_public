@@ -303,7 +303,7 @@ Linux Pier as a middle click and a driver-performed click is lost.
   movement (the pen owns the pointer). The macOS Deck reads the same from
   right/other-mouse tablet events (`driver_click_for_event`); while the driver
   holds a click, the side switches' position bits are not read.
-- **Settings** (Settings › Tablet › Tablet support, `pen_barrel_button`,
+- **Settings** (Settings › Input › Pen, applied at once, `pen_barrel_button`,
   `pen_lower_button`, `pen_upper_button`): Right click, Middle click or Off for
   the buttons the operating system reports by position: the Windows Ink
   barrel (default Right click) on Windows; the lower (default Right click) and
@@ -338,11 +338,20 @@ client can show the effective mode and reason.
   vendor-neutral) is an explicit LAN/KVM choice and must not be conflated with
   generic HID/PT_PEN injection; bridge parity requires complete USB semantics
   plus the host's own driver for that tablet. It is offered for any device
-  that classifies as a pen tablet. If unavailable,
-  the host rejects it and activates `disabled_mouse_compat`, never
-  `local_termination`.
-- **Mouse compatibility only** (`disabled_mouse_compat`) is the fail-safe and
-  user-selected compatibility mode.
+  that classifies as a pen tablet, and asked for only when the user ticks the
+  tablet in Settings › USB forwarding (`ClientSettings::usb_forward`; the
+  mode follows from it, `hid_devices::ForwardChoice::tablet_mode`). A Deck
+  whose Pier's hello offers no bridge (`usb_hard_v1` false), or whose
+  component did not capture the tablet, asks for `local_termination` instead
+  (`runtime::session::asked_tablet_mode`). A Pier that refuses the bridge
+  after the hello still answers `disabled_mouse_compat`, the value every Deck
+  accepts; the Deck then keeps the tablet and uses Tablet support whenever the
+  host takes a typed pen (`arcen_input::deck_pen_mode`), since every Pier
+  injects typed pen samples whatever mode it answered.
+- **Mouse compatibility** (`disabled_mouse_compat`) is the automatic
+  fallback for a host that takes no typed pen; it is no longer a user choice.
+  Settings that held it migrate to Tablet support with a one-time notice
+  (`config::migrate_client_settings`, settings version 3).
 
 ## macOS capture and Deck integration
 

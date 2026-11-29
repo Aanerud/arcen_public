@@ -28,6 +28,7 @@
 //! `AppleVendorSupported` property, which a host publishing bridged devices
 //! never sets.
 
+use crate::hid_digitizer::{InputUsage, parse_with_inputs};
 use crate::parse_report_descriptor;
 use std::fmt::{Display, Formatter};
 
@@ -45,12 +46,6 @@ pub const APPLE_EVENT_PAGES: [u16; 9] = [
 ];
 /// Generic Desktop X, Y, Z, Rx, Ry, Rz, Slider, Dial and Wheel: axes only.
 const GENERIC_DESKTOP_AXES: std::ops::RangeInclusive<u16> = 0x30..=0x38;
-/// Usages tracked between two main items; more is refused as malformed.
-const MAX_PENDING_USAGES: usize = 256;
-/// `Push` depth, as in the shared descriptor parser.
-const MAX_PUSH_DEPTH: usize = 8;
-/// Collection nesting tracked; deeper is refused as malformed.
-const MAX_COLLECTION_DEPTH: usize = 32;
 
 /// Which authorized interfaces a host publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,6 +62,13 @@ pub enum HidPublishPolicy {
     /// Windows offers no virtual HID device without a kernel driver). Only
     /// the host-read interface is polled.
     Nothing,
+    /// Every authorized interface except a digitizer or a pointer: a host
+    /// whose own pointer stack would take one (a forwarded device played to
+    /// a Windows Pier through a USB/IP client). Windows' pointer stack
+    /// divides by a digitizer's physical extent and bugchecks when a
+    /// descriptor leaves it undeclared; tablets keep their own route there,
+    /// so nothing pointer-like is ever presented.
+    NoPointers,
 }
 
 /// Why an interface is not published.
@@ -86,6 +88,11 @@ pub enum PublishRefusal {
     ApplePage { usage_page: u16, usage: u16 },
     /// The host publishes no device at all ([`HidPublishPolicy::Nothing`]).
     HostPublishesNone,
+    /// A digitizer or pointer collection, or pointer contents (a nested
+    /// Pointer or Mouse, relative motion) outside a game controller, on a
+    /// host that presents none ([`HidPublishPolicy::NoPointers`]). The
+    /// collection named is the application around it.
+    Pointer { usage_page: u16, usage: u16 },
 }
 
 impl Display for PublishRefusal {
@@ -108,6 +115,11 @@ impl Display for PublishRefusal {
             Self::HostPublishesNone => {
                 formatter.write_str("this host reads the pen itself and publishes no device")
             }
+            Self::Pointer { usage_page, usage } => write!(
+                formatter,
+                "it is a {usage_page:#06x}:{usage:#04x} pen or pointer, which this host's route \
+                 never presents"
+            ),
         }
     }
 }
@@ -123,6 +135,25 @@ pub fn publishable(policy: HidPublishPolicy, descriptor: &[u8]) -> Result<(), Pu
         HidPublishPolicy::AllAuthorized => Ok(()),
         HidPublishPolicy::PenAndVendorOnly => pen_or_vendor(descriptor),
         HidPublishPolicy::Nothing => Err(PublishRefusal::HostPublishesNone),
+        HidPublishPolicy::NoPointers => no_pointers(descriptor),
+    }
+}
+
+fn no_pointers(descriptor: &[u8]) -> Result<(), PublishRefusal> {
+    let summary = parse_report_descriptor(descriptor).map_err(|_| PublishRefusal::Malformed)?;
+    if summary.collections.is_empty() {
+        return Err(PublishRefusal::Malformed);
+    }
+    match summary
+        .collections
+        .iter()
+        .find(|collection| crate::hid_admission::is_pointer_collection(collection))
+    {
+        Some(collection) => Err(PublishRefusal::Pointer {
+            usage_page: collection.usage_page,
+            usage: collection.usage,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -178,118 +209,12 @@ fn pen_or_vendor(descriptor: &[u8]) -> Result<(), PublishRefusal> {
     Ok(())
 }
 
-/// One usage (or usage range) of an `Input` main item.
-struct InputUsage {
-    page: u16,
-    first: u16,
-    last: u16,
-    /// Usage page of the innermost Application collection around it.
-    application: Option<u16>,
-}
-
 /// Every usage that names an `Input` main item, with the page of the
-/// Application collection it belongs to.
-fn input_usages(descriptor: &[u8]) -> Result<Vec<InputUsage>, PublishRefusal> {
-    let mut found = Vec::new();
-    // The innermost Application collection's page at each open collection.
-    let mut collections: Vec<Option<u16>> = Vec::new();
-    let mut page: u16 = 0;
-    let mut pages: Vec<u16> = Vec::new();
-    let mut pending: Vec<(u16, u16, u16)> = Vec::new();
-    let mut minimum: Option<(u16, u16)> = None;
-    let mut offset = 0;
-    while offset < descriptor.len() {
-        let prefix = descriptor[offset];
-        if prefix == 0xFE {
-            // Long items carry no usages a host acts on; skip them whole.
-            let size = usize::from(
-                *descriptor
-                    .get(offset + 1)
-                    .ok_or(PublishRefusal::Malformed)?,
-            );
-            offset = offset.saturating_add(3 + size);
-            continue;
-        }
-        let size = match prefix & 0x03 {
-            3 => 4,
-            other => usize::from(other),
-        };
-        let data = descriptor
-            .get(offset + 1..offset + 1 + size)
-            .ok_or(PublishRefusal::Malformed)?;
-        let value = data
-            .iter()
-            .rev()
-            .fold(0_u32, |value, byte| (value << 8) | u32::from(*byte));
-        // A four-byte usage carries its own page in the upper half.
-        let usage = |value: u32| -> (u16, u16) {
-            if size == 4 {
-                (
-                    u16::try_from(value >> 16).unwrap_or(u16::MAX),
-                    u16::try_from(value & 0xFFFF).unwrap_or(u16::MAX),
-                )
-            } else {
-                (page, u16::try_from(value).unwrap_or(u16::MAX))
-            }
-        };
-        match prefix & 0xFC {
-            0x04 => page = u16::try_from(value).unwrap_or(u16::MAX),
-            0xA4 => {
-                if pages.len() >= MAX_PUSH_DEPTH {
-                    return Err(PublishRefusal::Malformed);
-                }
-                pages.push(page);
-            }
-            0xB4 => page = pages.pop().ok_or(PublishRefusal::Malformed)?,
-            0x08 => {
-                let (usage_page, id) = usage(value);
-                pending.push((usage_page, id, id));
-            }
-            0x18 => minimum = Some(usage(value)),
-            0x28 => {
-                let (usage_page, last) = usage(value);
-                let first = minimum.take().map_or(last, |(_, first)| first);
-                pending.push((usage_page, first.min(last), first.max(last)));
-            }
-            tag @ (0x80 | 0x90 | 0xA0 | 0xB0 | 0xC0) => {
-                if let Some((usage_page, first)) = minimum.take() {
-                    pending.push((usage_page, first, first));
-                }
-                let application = collections.last().copied().flatten();
-                match tag {
-                    0x80 => found.extend(pending.drain(..).map(|(page, first, last)| InputUsage {
-                        page,
-                        first,
-                        last,
-                        application,
-                    })),
-                    0xA0 => {
-                        if collections.len() >= MAX_COLLECTION_DEPTH {
-                            return Err(PublishRefusal::Malformed);
-                        }
-                        // Collection type 1 is Application; any other kind
-                        // stays inside the enclosing application.
-                        collections.push(if value == 1 {
-                            pending.first().map(|(usage_page, _, _)| *usage_page)
-                        } else {
-                            application
-                        });
-                    }
-                    0xC0 => {
-                        collections.pop().ok_or(PublishRefusal::Malformed)?;
-                    }
-                    _ => {}
-                }
-                pending.clear();
-            }
-            _ => {}
-        }
-        if pending.len() > MAX_PENDING_USAGES {
-            return Err(PublishRefusal::Malformed);
-        }
-        offset += 1 + size;
-    }
-    Ok(found)
+/// Application collection it belongs to, from the shared descriptor walker.
+pub(crate) fn input_usages(descriptor: &[u8]) -> Result<Vec<InputUsage>, PublishRefusal> {
+    parse_with_inputs(descriptor)
+        .map(|(_, inputs)| inputs)
+        .map_err(|_| PublishRefusal::Malformed)
 }
 
 #[cfg(test)]

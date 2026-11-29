@@ -39,6 +39,15 @@
 //! [`MAX_COLLECTION_DEPTH`], more than [`MAX_TOP_LEVEL_COLLECTIONS`] top-level
 //! collections, or more than [`MAX_LOCAL_USAGES`] usages on one main item are
 //! refused rather than truncated.
+//!
+//! A short usage takes the Usage Page in force at its Main item, as hosts
+//! apply it. A Usage Page that changes between a short usage and its Main
+//! item is refused ([`HidDescriptorError::AmbiguousUsagePage`]): Linux and
+//! Windows give such a usage different pages, so one descriptor would be a
+//! vendor collection to Arcen and a pen or keyboard to a host. So is a Usage
+//! Minimum/Maximum pair whose bounds resolve to different pages, and one
+//! that is not exactly one Minimum then one Maximum, in order
+//! ([`HidDescriptorError::UnpairedUsageRange`]).
 
 use crate::{MAX_INTERFACES, SetupPacket};
 use std::fmt::{Display, Formatter};
@@ -240,6 +249,94 @@ pub struct TopLevelCollection {
     /// Generic Desktop usage of a joystick, gamepad or multi-axis controller
     /// named by a physical or logical collection inside it.
     pub nested_controller_usage: Option<u16>,
+    /// What its absolute X and Y inputs declare about their extents.
+    pub position: PositionAxisFindings,
+    /// Generic Desktop Pointer (`0x01`), Mouse (`0x02`), Keyboard (`0x06`) or
+    /// Keypad (`0x07`) named by a physical or logical collection inside it.
+    /// Linux turns such a collection into a mouse or keyboard whatever the
+    /// application around it is.
+    pub nested_input_usage: Option<u16>,
+    /// The first relative Generic Desktop X (`0x30`), Y (`0x31`) or Wheel
+    /// (`0x38`) input inside it: pointer motion.
+    pub relative_motion_usage: Option<u16>,
+}
+
+/// What a position axis (Generic Desktop X or Y, absolute) declares that a
+/// host's pointer stack may divide by.
+///
+/// HID 1.11 §6.2.2.7 lets a descriptor leave Physical Minimum and Maximum
+/// undeclared (both zero), meaning "the same as the logical extent". Windows'
+/// pointer stack does not honour that for a digitizer: it divides by the
+/// physical extent and bugchecks (`0x3B` in `RIMConvertPointCoordinates`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionAxisDefect {
+    /// Logical Maximum is not above Logical Minimum.
+    EmptyLogicalRange,
+    /// A physical extent is declared, and its maximum is not above its
+    /// minimum.
+    EmptyPhysicalExtent,
+    /// A unit is declared without a physical extent to measure.
+    UnitWithoutExtent,
+    /// No physical extent and no unit: legal, and taken as the logical
+    /// extent by Linux and macOS.
+    UndeclaredPhysicalExtent,
+}
+
+impl PositionAxisDefect {
+    fn of(range: AxisRange) -> Option<Self> {
+        let undeclared = range.physical_min == 0 && range.physical_max == 0;
+        if range.logical_max <= range.logical_min {
+            Some(Self::EmptyLogicalRange)
+        } else if !undeclared && range.physical_max <= range.physical_min {
+            Some(Self::EmptyPhysicalExtent)
+        } else if undeclared && range.unit != 0 {
+            Some(Self::UnitWithoutExtent)
+        } else if undeclared {
+            Some(Self::UndeclaredPhysicalExtent)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a host may divide by zero, or by a negative extent, on this
+    /// axis whatever its route.
+    #[must_use]
+    pub const fn is_unsafe(self) -> bool {
+        !matches!(self, Self::UndeclaredPhysicalExtent)
+    }
+}
+
+impl Display for PositionAxisDefect {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::EmptyLogicalRange => "its logical range is empty",
+            Self::EmptyPhysicalExtent => "its physical extent is empty or inverted",
+            Self::UnitWithoutExtent => "it declares a unit but no physical extent",
+            Self::UndeclaredPhysicalExtent => "it declares no physical extent",
+        })
+    }
+}
+
+/// The worst absolute X/Y declarations inside one application collection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PositionAxisFindings {
+    /// First axis on which a host may divide by zero
+    /// ([`PositionAxisDefect::is_unsafe`]), with its Generic Desktop usage.
+    pub unsafe_axis: Option<(u16, PositionAxisDefect)>,
+    /// First axis that leaves its physical extent undeclared.
+    pub undeclared_axis: Option<u16>,
+}
+
+impl PositionAxisFindings {
+    fn record(&mut self, usage: u16, range: AxisRange) {
+        match PositionAxisDefect::of(range) {
+            Some(PositionAxisDefect::UndeclaredPhysicalExtent) => {
+                self.undeclared_axis = self.undeclared_axis.or(Some(usage));
+            }
+            Some(defect) => self.unsafe_axis = self.unsafe_axis.or(Some((usage, defect))),
+            None => {}
+        }
+    }
 }
 
 /// Bounded summary of one report descriptor.
@@ -294,6 +391,22 @@ pub enum HidDescriptorError {
     TooManyUsages,
     /// `Push`/`Pop` misuse or more than [`MAX_GLOBAL_STACK_DEPTH`] levels.
     GlobalStack,
+    /// A short Usage (or Usage Minimum/Maximum) read under one Usage Page
+    /// reaches its Main item under another, or a Usage Minimum and Maximum
+    /// resolve to different pages: hosts disagree on the page.
+    AmbiguousUsagePage {
+        /// Offset of the Main item.
+        offset: usize,
+    },
+    /// A Usage Maximum without a Usage Minimum before it, a Minimum without
+    /// a Maximum (or followed by another Minimum), a Minimum above its
+    /// Maximum, or bounds of different item widths (one four-byte, one
+    /// short). Hosts expand such a range from zero, or from a Minimum
+    /// left over, so it can name usages it never wrote.
+    UnpairedUsageRange {
+        /// Offset of the offending item.
+        offset: usize,
+    },
 }
 
 impl Display for HidDescriptorError {
@@ -327,6 +440,16 @@ impl Display for HidDescriptorError {
                 formatter.write_str("HID report descriptor declares too many usages on one item")
             }
             Self::GlobalStack => formatter.write_str("HID report descriptor misuses Push/Pop"),
+            Self::UnpairedUsageRange { offset } => write!(
+                formatter,
+                "HID report descriptor has a Usage Minimum and Maximum that do not pair at \
+                 {offset}"
+            ),
+            Self::AmbiguousUsagePage { offset } => write!(
+                formatter,
+                "HID report descriptor changes the Usage Page between a usage and its main item \
+                 at {offset}, which hosts read differently"
+            ),
         }
     }
 }
@@ -403,20 +526,138 @@ enum LocalUsage {
     },
 }
 
+/// One Usage, Usage Minimum or Usage Maximum as read, before its page is
+/// known.
+///
+/// A short (one- or two-byte) usage takes the Usage Page in force at its
+/// Main item, as Windows' parser and Linux's (`hid_concatenate_last_usage_page`)
+/// apply it; a four-byte usage carries its own page.
+#[derive(Debug, Clone, Copy)]
+struct RawUsage {
+    id: u16,
+    /// The page of a four-byte (extended) usage.
+    extended_page: Option<u16>,
+    /// The Usage Page in force when the item was read.
+    declared_under: u16,
+}
+
+impl RawUsage {
+    const fn page(self, at_main: u16) -> u16 {
+        match self.extended_page {
+            Some(page) => page,
+            None => at_main,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LocalEntry {
+    Single(RawUsage),
+    /// A Usage Minimum and the Usage Maximum that closed it.
+    Range(RawUsage, RawUsage),
+}
+
 #[derive(Debug, Default)]
 struct LocalState {
-    usages: Vec<LocalUsage>,
-    pending_minimum: Option<(u16, u16)>,
+    entries: Vec<LocalEntry>,
+    pending_minimum: Option<RawUsage>,
 }
 
 impl LocalState {
-    fn push(&mut self, usage: LocalUsage) -> Result<(), HidDescriptorError> {
-        if self.usages.len() >= MAX_LOCAL_USAGES {
+    fn push(&mut self, entry: LocalEntry) -> Result<(), HidDescriptorError> {
+        if self.entries.len() >= MAX_LOCAL_USAGES {
             return Err(HidDescriptorError::TooManyUsages);
         }
-        self.usages.push(usage);
+        self.entries.push(entry);
         Ok(())
     }
+
+    /// Resolves every usage against the Usage Page in force at the Main item.
+    ///
+    /// A short usage read under another Usage Page is refused: hosts
+    /// disagree on which page it takes (Linux keeps the page of a usage
+    /// already on the final page and re-pages the ones after it; Windows
+    /// re-pages all), so the descriptor means different devices to
+    /// different hosts. So is a range whose bounds resolve to different
+    /// pages (Linux expands it on the Minimum's page), a Minimum left
+    /// without its Maximum, and a reversed range.
+    fn resolve(self, page: u16, offset: usize) -> Result<ResolvedLocals, HidDescriptorError> {
+        if self.pending_minimum.is_some() {
+            return Err(HidDescriptorError::UnpairedUsageRange { offset });
+        }
+        let ambiguous = |raw: &RawUsage| raw.extended_page.is_none() && raw.declared_under != page;
+        for entry in &self.entries {
+            match entry {
+                LocalEntry::Single(raw) if ambiguous(raw) => {
+                    return Err(HidDescriptorError::AmbiguousUsagePage { offset });
+                }
+                LocalEntry::Range(minimum, maximum) => {
+                    if ambiguous(minimum)
+                        || ambiguous(maximum)
+                        || minimum.page(page) != maximum.page(page)
+                    {
+                        return Err(HidDescriptorError::AmbiguousUsagePage { offset });
+                    }
+                    // Linux counts a range on the raw 32-bit values, so a
+                    // four-byte bound beside a short one spans thousands of
+                    // usages it never names.
+                    if minimum.id > maximum.id
+                        || minimum.extended_page.is_some() != maximum.extended_page.is_some()
+                    {
+                        return Err(HidDescriptorError::UnpairedUsageRange { offset });
+                    }
+                }
+                LocalEntry::Single(_) => {}
+            }
+        }
+        let mut resolved = ResolvedLocals::default();
+        for entry in &self.entries {
+            match *entry {
+                LocalEntry::Single(raw) => {
+                    let usage = (raw.page(page), raw.id);
+                    resolved.usages.push(LocalUsage::Single {
+                        page: usage.0,
+                        usage: usage.1,
+                    });
+                    resolved.inputs.push((usage.0, usage.1, usage.1));
+                }
+                LocalEntry::Range(minimum, maximum) => {
+                    let range_page = minimum.page(page);
+                    resolved.usages.push(LocalUsage::Range {
+                        page: range_page,
+                        minimum: minimum.id,
+                        maximum: maximum.id,
+                    });
+                    resolved.inputs.push((range_page, minimum.id, maximum.id));
+                }
+            }
+        }
+        resolved.first_page = resolved.inputs.first().map(|(page, _, _)| *page);
+        Ok(resolved)
+    }
+}
+
+/// The locals of one Main item, resolved.
+#[derive(Debug, Default)]
+struct ResolvedLocals {
+    /// Usages and well-formed ranges, in order (what the classifier reads).
+    usages: Vec<LocalUsage>,
+    /// Every usage and range as `(page, first, last)`, for the publish
+    /// policy, which refuses what it cannot vouch for.
+    inputs: Vec<(u16, u16, u16)>,
+    /// Page of the first entry in declaration order.
+    first_page: Option<u16>,
+}
+
+/// One usage (or usage range) of an `Input` main item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputUsage {
+    pub(crate) page: u16,
+    pub(crate) first: u16,
+    pub(crate) last: u16,
+    /// Usage page of the innermost collection of type Application around
+    /// it.
+    pub(crate) application: Option<u16>,
 }
 
 // Independent observed facts about one collection, not a state machine.
@@ -436,6 +677,12 @@ struct OpenTopLevel {
     /// collection that names a joystick, gamepad or multi-axis controller.
     nested_controller_usage: Option<u16>,
     capabilities: PenCapabilities,
+    position: PositionAxisFindings,
+    /// Generic Desktop Pointer, Mouse, Keyboard or Keypad named by a
+    /// physical or logical collection inside it.
+    nested_input_usage: Option<u16>,
+    /// First relative Generic Desktop X, Y or Wheel input inside it.
+    relative_motion_usage: Option<u16>,
 }
 
 /// Resolves a usage on the Digitizers page or its vendor mirror to the
@@ -445,18 +692,6 @@ const fn digitizer_equivalent(page: u16, usage: u16) -> Option<u16> {
         Some(usage)
     } else {
         None
-    }
-}
-
-fn extended_usage(data: u32, size: u8, page: u16) -> (u16, u16) {
-    let [low, high, page_low, page_high] = data.to_le_bytes();
-    if size == 4 {
-        (
-            u16::from_le_bytes([page_low, page_high]),
-            u16::from_le_bytes([low, high]),
-        )
-    } else {
-        (page, u16::from_le_bytes([low, high]))
     }
 }
 
@@ -525,10 +760,17 @@ fn close_top_level(top: &OpenTopLevel) -> TopLevelCollection {
         capabilities: top.capabilities,
         nested: top.opened_at > 0,
         nested_controller_usage: top.nested_controller_usage,
+        position: top.position,
+        nested_input_usage: top.nested_input_usage,
+        relative_motion_usage: top.relative_motion_usage,
     }
 }
 
 const COLLECTION_APPLICATION: u32 = 0x01;
+/// Generic Desktop Pointer, Mouse, Keyboard and Keypad.
+const NESTED_INPUT_USAGES: [u16; 4] = [0x01, 0x02, 0x06, 0x07];
+/// Generic Desktop X, Y and Wheel.
+const RELATIVE_MOTION_USAGES: [u16; 3] = [USAGE_X, USAGE_Y, 0x38];
 const fn is_controller_usage(page: u16, usage: u16) -> bool {
     page == USAGE_PAGE_GENERIC_DESKTOP && matches!(usage, 0x04 | 0x05 | 0x08)
 }
@@ -574,15 +816,20 @@ struct DescriptorParser {
     /// top-level collection; nested Application collections are pushed on
     /// top of it and closed into the summary as collections of their own.
     applications: Vec<OpenTopLevel>,
+    /// For every open collection, the page of the innermost one of type
+    /// Application around it (`None` outside one).
+    typed_applications: Vec<Option<u16>>,
+    /// Every Input item's usages, constant ones included.
+    inputs: Vec<InputUsage>,
 }
 
 impl DescriptorParser {
     fn item(&mut self, item: ShortItem) -> Result<(), HidDescriptorError> {
         match item.item_type {
             0 => {
-                let result = self.main_item(item);
-                self.local = LocalState::default();
-                result
+                let locals =
+                    std::mem::take(&mut self.local).resolve(self.global.usage_page, item.offset)?;
+                self.main_item(item, &locals)
             }
             1 => self.global_item(item),
             2 => self.local_item(item),
@@ -590,27 +837,50 @@ impl DescriptorParser {
         }
     }
 
-    fn main_item(&mut self, item: ShortItem) -> Result<(), HidDescriptorError> {
+    fn main_item(
+        &mut self,
+        item: ShortItem,
+        locals: &ResolvedLocals,
+    ) -> Result<(), HidDescriptorError> {
         match item.tag {
-            // Input. Constant fields are padding and declare nothing.
-            0x8 if item.data & 0x01 == 0 => {
-                self.input();
+            0x8 => {
+                let application = self.typed_applications.last().copied().flatten();
+                self.inputs
+                    .extend(locals.inputs.iter().map(|&(page, first, last)| InputUsage {
+                        page,
+                        first,
+                        last,
+                        application,
+                    }));
+                // Constant fields are padding and declare nothing.
+                if item.data & 0x01 == 0 {
+                    self.input(item.data, locals);
+                }
                 Ok(())
             }
-            0xA => self.open_collection(item.data),
+            0xA => self.open_collection(item.data, locals),
             0xC => self.close_collection(item.offset),
             _ => Ok(()),
         }
     }
 
-    fn input(&mut self) {
+    fn input(&mut self, flags: u32, locals: &ResolvedLocals) {
         let Some(open) = self.applications.last_mut() else {
             return;
         };
         let range = self.global.range();
-        for usage in &self.local.usages {
+        // Relative fields (bit 2) are motion, never divided by an extent.
+        let absolute = flags & 0x04 == 0;
+        let record = |open: &mut OpenTopLevel, page: u16, usage: u16| {
+            record_input(open, page, usage, range);
+            if absolute && page == USAGE_PAGE_GENERIC_DESKTOP && matches!(usage, USAGE_X | USAGE_Y)
+            {
+                open.position.record(usage, range);
+            }
+        };
+        for usage in &locals.usages {
             match *usage {
-                LocalUsage::Single { page, usage } => record_input(open, page, usage, range),
+                LocalUsage::Single { page, usage } => record(open, page, usage),
                 LocalUsage::Range {
                     page,
                     minimum,
@@ -618,23 +888,44 @@ impl DescriptorParser {
                 } => {
                     for usage in RECOGNISED_USAGES {
                         if (minimum..=maximum).contains(&usage) {
-                            record_input(open, page, usage, range);
+                            record(open, page, usage);
                         }
                     }
                 }
             }
         }
+        if !absolute && open.relative_motion_usage.is_none() {
+            open.relative_motion_usage = locals.inputs.iter().find_map(|&(page, first, last)| {
+                (page == USAGE_PAGE_GENERIC_DESKTOP)
+                    .then(|| {
+                        RELATIVE_MOTION_USAGES
+                            .into_iter()
+                            .find(|usage| (first..=last).contains(usage))
+                    })
+                    .flatten()
+            });
+        }
     }
 
-    fn open_collection(&mut self, kind: u32) -> Result<(), HidDescriptorError> {
+    fn open_collection(
+        &mut self,
+        kind: u32,
+        locals: &ResolvedLocals,
+    ) -> Result<(), HidDescriptorError> {
         if self.depth >= MAX_COLLECTION_DEPTH {
             return Err(HidDescriptorError::CollectionTooDeep);
         }
-        let (page, usage) = match self.local.usages.first().copied() {
+        let (page, usage) = match locals.usages.first().copied() {
             Some(LocalUsage::Single { page, usage }) => (page, usage),
             Some(LocalUsage::Range { page, minimum, .. }) => (page, minimum),
             None => (self.global.usage_page, 0),
         };
+        let typed_application = if kind == COLLECTION_APPLICATION {
+            locals.first_page
+        } else {
+            self.typed_applications.last().copied().flatten()
+        };
+        self.typed_applications.push(typed_application);
         let application = self.depth == 0 || kind & 0xFF == COLLECTION_APPLICATION;
         if application {
             if self.summary.collections.len() + self.applications.len() >= MAX_TOP_LEVEL_COLLECTIONS
@@ -661,6 +952,12 @@ impl DescriptorParser {
             if is_controller_usage(page, usage) && open.nested_controller_usage.is_none() {
                 open.nested_controller_usage = Some(usage);
             }
+            if page == USAGE_PAGE_GENERIC_DESKTOP
+                && NESTED_INPUT_USAGES.contains(&usage)
+                && open.nested_input_usage.is_none()
+            {
+                open.nested_input_usage = Some(usage);
+            }
         }
         self.depth += 1;
         Ok(())
@@ -671,6 +968,7 @@ impl DescriptorParser {
             return Err(HidDescriptorError::UnbalancedCollection { offset });
         }
         self.depth -= 1;
+        self.typed_applications.pop();
         if self
             .applications
             .last()
@@ -721,25 +1019,28 @@ impl DescriptorParser {
     }
 
     fn local_item(&mut self, item: ShortItem) -> Result<(), HidDescriptorError> {
-        let usage = extended_usage(item.data, item.size, self.global.usage_page);
+        let [low, high, page_low, page_high] = item.data.to_le_bytes();
+        let usage = RawUsage {
+            id: u16::from_le_bytes([low, high]),
+            extended_page: (item.size == 4).then(|| u16::from_le_bytes([page_low, page_high])),
+            declared_under: self.global.usage_page,
+        };
         match item.tag {
-            0x0 => self.local.push(LocalUsage::Single {
-                page: usage.0,
-                usage: usage.1,
-            }),
-            0x1 => {
-                self.local.pending_minimum = Some(usage);
-                Ok(())
-            }
+            0x0 => self.local.push(LocalEntry::Single(usage)),
+            // Linux keeps a Minimum for every later Maximum until the Main
+            // item, and expands a Maximum without one from zero, so both
+            // must pair exactly once.
+            0x1 => match self.local.pending_minimum.replace(usage) {
+                Some(_) => Err(HidDescriptorError::UnpairedUsageRange {
+                    offset: item.offset,
+                }),
+                None => Ok(()),
+            },
             0x2 => match self.local.pending_minimum.take() {
-                Some((page, minimum)) if page == usage.0 && minimum <= usage.1 => {
-                    self.local.push(LocalUsage::Range {
-                        page,
-                        minimum,
-                        maximum: usage.1,
-                    })
-                }
-                _ => Ok(()),
+                Some(minimum) => self.local.push(LocalEntry::Range(minimum, usage)),
+                None => Err(HidDescriptorError::UnpairedUsageRange {
+                    offset: item.offset,
+                }),
             },
             _ => Ok(()),
         }
@@ -771,6 +1072,14 @@ pub const fn names_pen_digitizer(usage_page: u16, usage: u16) -> bool {
 pub fn parse_report_descriptor(
     bytes: &[u8],
 ) -> Result<ReportDescriptorSummary, HidDescriptorError> {
+    parse_with_inputs(bytes).map(|(summary, _)| summary)
+}
+
+/// [`parse_report_descriptor`], with every Input item's usages: the one
+/// walker the classifier and the publish policy share.
+pub(crate) fn parse_with_inputs(
+    bytes: &[u8],
+) -> Result<(ReportDescriptorSummary, Vec<InputUsage>), HidDescriptorError> {
     if bytes.is_empty() {
         return Err(HidDescriptorError::Empty);
     }
@@ -823,7 +1132,7 @@ pub fn parse_report_descriptor(
     if parser.depth != 0 {
         return Err(HidDescriptorError::UnterminatedCollection);
     }
-    Ok(parser.summary)
+    Ok((parser.summary, parser.inputs))
 }
 
 /// Why a device is not a pen tablet. Every variant fails closed.

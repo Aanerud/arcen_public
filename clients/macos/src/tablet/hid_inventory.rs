@@ -29,6 +29,22 @@ pub fn hid_devices() -> Option<Vec<HidDeviceFacts>> {
     None
 }
 
+/// The same read with each interface's product name and transport, for
+/// Settings › USB forwarding's device list. `None` when the registry could
+/// not be queried.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn hid_interfaces() -> Option<Vec<arcen_deck_core::hid_devices::HidInterfaceFacts>> {
+    ffi::hid_interfaces()
+}
+
+/// Non-macOS builds have no registry to read.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn hid_interfaces() -> Option<Vec<arcen_deck_core::hid_devices::HidInterfaceFacts>> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 #[allow(non_camel_case_types, unsafe_code)]
 mod ffi {
@@ -85,6 +101,13 @@ mod ffi {
         fn CFGetTypeID(object: CFTypeRef) -> CFTypeID;
         fn CFDataGetTypeID() -> CFTypeID;
         fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringGetCString(
+            string: CFTypeRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> bool;
         fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
         fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
         fn CFNumberGetValue(number: CFTypeRef, number_type: CFIndex, value: *mut c_void) -> bool;
@@ -188,10 +211,52 @@ mod ffi {
         Some(unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec())
     }
 
+    /// A string property, at most 255 bytes of UTF-8.
+    fn string(entry: io_object_t, key: &Owned) -> Option<String> {
+        let value = property(entry, key)?;
+        // SAFETY: `value.0` is a live CF object.
+        if unsafe { CFGetTypeID(value.0) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buffer = [0 as c_char; 256];
+        // SAFETY: `value.0` is a CFString (checked above); `buffer` is
+        // writable for its whole length, which is passed.
+        let ok = unsafe {
+            CFStringGetCString(
+                value.0,
+                buffer.as_mut_ptr(),
+                buffer.len() as CFIndex,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        // SAFETY: on success the buffer holds a NUL-terminated string.
+        let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
+        Some(text.to_string_lossy().into_owned())
+    }
+
     pub(super) fn hid_devices() -> Option<Vec<HidDeviceFacts>> {
+        Some(
+            hid_interfaces()?
+                .into_iter()
+                .map(|facts| HidDeviceFacts {
+                    vendor_id: facts.vendor_id,
+                    product_id: facts.product_id,
+                    report_descriptor: facts.report_descriptor,
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn hid_interfaces() -> Option<Vec<arcen_deck_core::hid_devices::HidInterfaceFacts>> {
+        let product_name_key = key(c"Product")?;
+        let transport_key = key(c"Transport")?;
         let vendor_key = key(c"VendorID")?;
         let product_key = key(c"ProductID")?;
         let descriptor_key = key(c"ReportDescriptor")?;
+        let serial_key = key(c"SerialNumber")?;
         // SAFETY: a valid NUL-terminated class name. The returned dictionary
         // is consumed by `IOServiceGetMatchingServices` below, which releases
         // it whether or not it succeeds.
@@ -223,10 +288,13 @@ mod ffi {
             let Some(report_descriptor) = data(entry.0, &descriptor_key) else {
                 continue;
             };
-            devices.push(HidDeviceFacts {
+            devices.push(arcen_deck_core::hid_devices::HidInterfaceFacts {
                 vendor_id: number(entry.0, &vendor_key).unwrap_or(0),
                 product_id: number(entry.0, &product_key).unwrap_or(0),
+                name: string(entry.0, &product_name_key),
+                transport: string(entry.0, &transport_key),
                 report_descriptor,
+                serial: string(entry.0, &serial_key),
             });
         }
         Some(devices)

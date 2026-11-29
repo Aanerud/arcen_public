@@ -55,7 +55,7 @@ You need a Mac with macOS 12 or later.
 Good to know:
 
 - AV1 video needs Apple silicon M3 or later. An Intel Mac never asks for it.
-- **Native tablet**, an optional pen mode (see [Pen and tablet](#5-pen-and-tablet)),
+- **USB forwarding** of a tablet (see [Pen and tablet](#5-pen-and-tablet))
   needs macOS 13 or later.
 - If macOS asks whether Arcen Deck may find devices on your local network,
   allow it. Without it the Deck cannot reach a workstation on your network.
@@ -524,22 +524,19 @@ sending a lossless screenshot of what stopped moving, piece by piece.
 
 ## 5. Pen and tablet
 
-<!-- source: shared/deck-core/src/screens/input_choices.rs (tablet_choices, TABLET_FOOTER); shared/deck-core/src/screens/settings.rs (Settings › Tablet); clients/macos/src/ui/app.rs (set_tablet_mode_requested); clients/macos/src/ui/macos_menu.rs (View › Tablet Monitor); shared/input/src/negotiation.rs and hosts/windows/src/session.rs (refusal texts); docs/adr/0017-forward-only-pen-input.md; docs/adr/0018-unified-typed-devices.md; docs/operations/pen-tablet-input.md; README.md (Pen and tablet) -->
+<!-- source: shared/deck-core/src/screens/input_choices.rs (Settings › Input › Pen: PEN_LINE, pen_status); shared/deck-core/src/screens/settings.rs (Settings › Input › Pen, Settings › USB forwarding); shared/deck-core/src/hid_devices.rs (device list, ForwardSession); shared/deck-core/src/config.rs (migrate_client_settings, version 3); shared/input/src/negotiation.rs (deck_pen_mode); clients/macos/src/ui/macos_menu.rs (View › Tablet Monitor); shared/input/src/negotiation.rs and hosts/windows/src/session.rs (refusal texts); docs/adr/0017-forward-only-pen-input.md; docs/adr/0018-unified-typed-devices.md; docs/operations/pen-tablet-input.md; README.md (Pen and tablet) -->
 
-Any pen tablet works, whoever made it. Choose the mode in **Settings ›
-Tablet**, directly under Input:
+Any pen tablet works, whoever made it, and your pen works as a pen on the
+remote computer with nothing to choose: this is **Tablet support**.
 
-| Choice | In one line |
+| Where | What it does |
 | --- | --- |
-| **Tablet support** (Recommended) | Your pen works as a pen on the remote computer. |
-| **Native tablet** | The remote computer's tablet driver talks to your tablet. |
-| **Mouse only** | Your pen moves the pointer like a mouse. |
+| **Settings › Input › Pen** | Says what the pen does in this session and sets its buttons. |
+| **Settings › USB forwarding** | Hands the whole tablet to the host, so the host's own tablet driver talks to it. |
 
-The choice applies to every connection; changes apply from the next
-connection. (Before 0.20.7 each saved connection kept its own mode; 0.20.7
-starts everyone on Tablet support.) Which one to choose comes down to the
-network between you and the host: Tablet support for Wi-Fi, 5G and working
-away from the office, Native tablet only on an office network.
+Forward the tablet only on an office network; Tablet support works over
+Wi-Fi, 5G and away from the office. Mouse only is gone: settings that held
+it use Tablet support, and the Deck says so once.
 
 ### Tablet support (the default, and the right choice almost always)
 
@@ -558,6 +555,10 @@ responsiveness, not correctness.
   pen. When it does not, the Deck says: "Your tablet is sending mouse
   input, so pressure can't reach the host. In Wacom Tablet Properties ›
   Mapping, turn on Use Windows Ink for this app (or Other Programs)."
+- A host that cannot take a pen (an older version of Arcen, a Linux Wayland
+  desktop without a pen seat, a host whose pen did not start) gets mouse
+  movements instead. **Settings › Input › Pen** says so while you are
+  connected, with the host's reason.
 
 What the host makes of the pen:
 
@@ -573,9 +574,10 @@ the host accepted it as a pen. Left-handed use, the tablet's area and its
 pressure curve are set in the tablet maker's settings on your Mac, as for
 every other application; Arcen follows them.
 
-### Native tablet (USB bridged): LAN only, where the host offers it
+### Forwarding the tablet (USB): LAN only, where the host offers it
 
-A small privileged helper takes the tablet away from macOS and forwards its
+Tick the tablet in **Settings › USB forwarding**. A small privileged helper
+takes the tablet away from macOS and forwards its
 raw USB traffic, so the host's own tablet driver claims it as if it were
 plugged in there. The whole device works, finger touch and buttons
 included. In exchange, every pen sample makes a round trip to the host, so
@@ -602,9 +604,10 @@ Where it is offered:
   host: the Pier reads the pen itself and gives it to Windows as a Windows
   Ink pen, so set drawing applications to Windows Ink (pressure in Windows
   Ink's 1/1024 steps).
-- A host that cannot take it says why ("Native tablet is not enabled on this
-  host…", "…is unavailable on this host…"), and you keep ordinary mouse control. Choose **Tablet support**
-  instead, or ask the host's administrator.
+- A host that cannot take it says why on the tablet's row ("Native tablet is
+  not enabled on this host…", "…is unavailable on this host…"). The tablet
+  stays on your Mac and your pen works as a pen through Tablet support. Ask
+  the host's administrator to turn it on.
 
 When you disconnect, the helper hands the tablet back to the Mac as if you
 had unplugged it and plugged it in again, so Mac applications and the
@@ -612,10 +615,16 @@ tablet maker's driver get it back.
 
 If you do use it, it needs macOS 13 or later and the Arcen USB component, a
 small helper (on Intel Macs it has not been tried with a real tablet yet).
-**Settings › Tablet** installs it (**Install component…** beside
-Native tablet), and you approve it once in System Settings › General › Login
-Items. The button beside Native tablet always says where the component
-stands. The Deck itself never runs with
+**Settings › USB forwarding** installs it (**Install component…**), and you
+turn it on once in System Settings › General › Login Items (**Open Login
+Items…**). The component's line always says where it stands. On a PC,
+**Prepare this device…** on the tablet's row prepares each tablet model
+once, with an administrator. Tick as many devices as you like (one tablet
+among them): the ticks are this Deck's default for every host, and apply
+when you connect. Settings can't be opened during a session; the session's
+**Devices** menu changes them for that session only (see
+[The Devices menu](#the-devices-menu-during-a-session)).
+The Deck itself never runs with
 extra privileges. The host's own driver moves the host's pointer, and the
 Deck draws the pen's pointer where the host reports it, without waiting for
 the video. Moving the Mac's mouse brings its own pointer back at once. A
@@ -627,11 +636,48 @@ the host builds a matching virtual pen (or other device) without a driver.
 That design is [ADR 0018](adr/0018-unified-typed-devices.md); it is not
 built yet, and nothing about Tablet support changes because of it.
 
-### Mouse only
+### Other devices
 
-No pen redirection: the pen moves the pointer like a mouse, with no
-pressure, tilt, eraser, proximity or tablet buttons, and nothing
-tablet-specific is needed on either side.
+**Settings › USB forwarding** lists the other devices on your Mac or PC too.
+Keyboards and mice reach the host through Input; storage, cameras and audio
+devices are never forwarded, and each says so on its row. Controllers and
+panels can be ticked, several at once, while the pen stays on Tablet support;
+two identical devices are told apart by their serial numbers. A Linux host
+takes them by default, on any desktop with a signed-in user, the desktop on
+its own monitors included, unless its administrator turned forwarding off or
+denies the device. Neither Deck's USB component captures devices other
+than tablets yet, and macOS and Windows hosts do not take them yet: such a
+device keeps its tick in Settings, with the line "This Mac can't send this
+device yet." ("This PC" on a PC), and the Devices menu says the same during
+a session.
+
+### The Devices menu during a session
+
+While connecting, one quiet line names the ticked devices that are plugged
+in: "Colour panel and Game pad move to Grade 1." It is not shown when none
+is.
+
+During a session the top-level **Devices** menu (the Mac's menu bar, a PC's
+menu bar and, in fullscreen, the connection bar) starts with "A ticked
+device is on Grade 1." and has one box per device you can use there. A tick
+means the device is on the host; no tick, on this computer. Clicking a box
+moves the device at once, for this session only: Settings keeps your
+default for the next session.
+
+- A greyed box says why in one line under the name: the host doesn't allow
+  it, one tablet at a time, not plugged in, Arcen on the host needs
+  updating, or this computer can't send the device yet.
+- "Another app on this Mac is using it." and, on a PC, "Needs preparing
+  once" leave the box tickable: quit the other app, or let Windows ask for
+  an administrator, then tick it again.
+- A tablet moves only when you connect, so its box is greyed in a session;
+  your pen works on the host either way.
+- A device ticked in Settings and plugged in during the session goes to the
+  host by itself. Any other device plugged in appears unticked.
+- A short notice at the top of the window says what moved (two and a half
+  seconds), or what the host or this computer refused (six seconds).
+- Without the Arcen USB component the menu has one line: install the
+  component before you connect.
 
 ## 6. Keyboard
 
@@ -923,11 +969,11 @@ Mac host does not type text yet and says so.
 ### Pen buttons
 
 The pen's side buttons are part of the pen, not the keyboard: see
-[Pen and tablet](#5-pen-and-tablet). In **Settings › Tablet**, under
-**Tablet support**, choose what each button does on the remote computer (Right
-click, Middle click or Off): the Windows Ink barrel button on a PC, the
-lower and upper side switch of a Mac pen. When the tablet driver itself
-turns a button into a click, the Deck sends that click.
+[Pen and tablet](#5-pen-and-tablet). In **Settings › Input › Pen**, choose
+what each button does on the remote computer (Right click, Middle click or
+Off): the Windows Ink barrel button on a PC, the lower and upper side switch
+of a Mac pen. A change applies at once. When the tablet driver itself turns
+a button into a click, the Deck sends that click.
 
 ### The pointer
 
@@ -1164,6 +1210,13 @@ password**, as long as you are back within the host's reconnect window
 (three minutes unless your administrator changed it).
 
 - **Auto-reconnect** (under the connection, on by default) controls this.
+- Devices you forwarded come back with the session: the resumed session
+  gets the same devices, including what you changed in the Devices menu.
+  Meanwhile the overlay says where they are. Where this computer can keep
+  them captured, they wait for the host ("Your devices wait for Grade 1.");
+  today's USB components give them back while the Deck retries ("Your
+  devices are on this Mac until the connection comes back."). If the Deck
+  gives up or you disconnect, they stay on this computer.
 - **Disconnect** on that screen gives up and returns to your connections.
 - If the host refuses to resume (the window ran out, the host restarted,
   you signed out on the host), the Deck returns to your connections with
@@ -1233,11 +1286,11 @@ and says what to do. Then look for what you see below. Anything marked
 | Grading or HDR refused (`gpu_sessions_in_use`, `gpu_encoder_unavailable`, …) | The host's graphics card cannot encode that preset now, or at all. | Connect with Auto or Speed; for `gpu_sessions_in_use`, close other encoding sessions on the host. See [Grading and HDR refusals](operations/error-codes.md#grading-and-hdr-refusals). |
 | HDR refused on Windows (`hdr_not_activated`, `hdr_link_exceeded`) | Windows could not switch the display to HDR, or the size is too large for HDR. | Use Grading, or turn off Retina streaming, or use one display. |
 | HDR greyed out | None of your Mac's displays can show HDR. | Connect an HDR display, or use Grading. |
-| The pen acts as a mouse | The tablet mode is Mouse only, the host is a Linux Wayland desktop without a pen seat, or the application uses Wintab. | **Settings › Tablet › Tablet support**; on Windows, set the application to Windows Ink. |
+| The pen acts as a mouse | The host is a Linux Wayland desktop without a pen seat, or an older version, or the application uses Wintab. **Settings › Input › Pen** names the host's reason. | Update Arcen on the host; on Windows, set the application to Windows Ink. |
 | No pressure from a Windows Deck; the Deck said "Your tablet is sending mouse input…" | The tablet's driver gives the Deck mouse input, not a pen (Wacom: Use Windows Ink is off for the Deck). | In Wacom Tablet Properties › Mapping, turn on **Use Windows Ink** for Arcen Deck (or Other Programs). |
 | A web page on a Mac host says *Pointer type: Mouse*, pressure 0.50 | The page is open in Safari. Safari on macOS reports every pen as a mouse, including one plugged straight into that Mac: WebKit takes no pen data from macOS. | Use Chrome on the host (it reports pen, pressure, tilt and rotation), or a native drawing application. |
-| "Native tablet is not enabled on this host…" | The host's administrator has not turned Native tablet on (`usb.native_tablet`). | Choose **Tablet support**, or ask the administrator to enable it. |
-| "Native tablet (USB bridged) unavailable…" or "…refused…" | The host cannot take a bridged tablet, or reads no pen from this one; the reason says which. | Choose **Tablet support**. |
+| "Native tablet is not enabled on this host…" | The host's administrator has not turned Native tablet on (`usb.native_tablet`). | Nothing: the pen works through Tablet support. Ask the administrator to enable it, or untick the tablet in **Settings › USB forwarding**. |
+| "Native tablet (USB bridged) unavailable…" or "…refused…" | The host cannot take a forwarded tablet, or reads no pen from this one; the reason says which. | Nothing: the pen works through Tablet support. Untick the tablet in **Settings › USB forwarding** to stop asking. |
 | Wrong characters, `z` and `y` swapped, `æøå` as punctuation | The host's keyboard layout differs from your Mac's. | **Connection › Keyboard: Characters**, or match the layouts. |
 | "This host cannot type text sent from the Deck…" | The host cannot type characters (the Mac host, or a host older than 0.18.0). | Use physical keys; ask about updating the host. |
 | Keys stuck, or every key acting like a shortcut | The host thinks a modifier is still held. | **Connection › Release Stuck Keys**. |

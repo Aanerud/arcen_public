@@ -36,11 +36,15 @@ pub enum DisplaysUnsupportedAction {
     Cancel,
 }
 
+/// Connecting: the host, the status, a host's hint, and one quiet line
+/// when ticked devices are plugged in
+/// ([`crate::session_devices::connecting_line`]).
 pub fn render_connecting(
     ui: &mut egui::Ui,
     draft: &ConnectionDraft,
     status: &str,
     hint: Option<&str>,
+    devices: Option<&str>,
 ) -> ConnectingAction {
     let mut action = ConnectingAction::None;
     ui.vertical_centered(|ui| {
@@ -64,6 +68,14 @@ pub fn render_connecting(
                 .color(super::theme::colours(ui).text2)
                 .size(15.0),
         );
+        if let Some(devices) = devices {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(devices)
+                    .color(super::theme::colours(ui).text2)
+                    .size(15.0),
+            );
+        }
         if let Some(hint) = hint {
             ui.add_space(8.0);
             ui.label(

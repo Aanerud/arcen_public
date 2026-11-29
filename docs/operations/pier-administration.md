@@ -1895,6 +1895,14 @@ All Pier and Deck canonical logs are JSON Lines schema version 1. Important top-
 
 Operational profiles are cumulative: 0 Critical, 1 Error, 2 Info, 3 Debug. `HEALTH_SNAPSHOT` event 1806 is emitted at Level 0 every 60 seconds as proof of life.
 
+Level 3 (Debug) records input: on a Windows Pier every key typed in a remote
+session (and on a macOS Deck every key it sends), and on every Pier and Deck
+every pen button edge and, with Native tablet, every report the forwarded
+device sends ([Monitoring § 8](monitoring.md#8-usb-forwarding-records)). It is off by
+default; raise it only while testing and lower it afterwards. To check that a
+device's traffic crossed one for one, see
+[Testing USB forwarding](testing-usb-forwarding.md).
+
 Canonical targets from `shared/telemetry/src/names.rs` are `arcen::auth`, `arcen::display`, `arcen::hid`, `arcen::health`, `arcen::media`, `arcen::net`, `arcen::session`, and `arcen::telemetry`. Additional verified product targets include `arcen::tls`, `arcen::capenc`, `arcen::eventlog`, `arcen::cppipe`, `arcen::ui`, and `arcen::audio` in existing monitoring docs and host modules.
 
 Key lifecycle event IDs:

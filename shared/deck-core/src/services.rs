@@ -182,6 +182,51 @@ pub trait DeckServices: Send + Sync + 'static {
         Box::pin(async { Err("this Deck has no Native tablet bridge".to_owned()) })
     }
 
+    /// Captures the ticked device that is not a tablet (ADR 0030), for a
+    /// Pier that forwards devices. Called only when the Pier's hello says
+    /// it does; the device rides beside Tablet support.
+    ///
+    /// # Errors
+    ///
+    /// Why the device could not be captured; the session then offers none.
+    /// A component that does not forward other devices yet refuses here.
+    ///
+    /// `serial` names one of several identical devices; `None` takes the
+    /// first with these ids. Called once per device: a session may hold
+    /// several, each released with its own responder.
+    #[cfg(feature = "runtime")]
+    fn start_usb_device_responder(
+        &self,
+        vendor_id: u16,
+        product_id: u16,
+        serial: Option<String>,
+    ) -> crate::runtime::usb::BoxFuture<
+        'static,
+        Result<Box<dyn crate::runtime::usb::UsbTabletResponder>, String>,
+    > {
+        let _ = (vendor_id, product_id, serial);
+        Box::pin(async { Err(crate::session_devices::CAPTURE_UNSUPPORTED.to_owned()) })
+    }
+
+    /// Whether [`Self::start_usb_device_responder`] can capture a device
+    /// that is not a pen tablet. Until it can, the Devices menu greys those
+    /// devices with "This Mac can't send this device yet." and a connection
+    /// does not ask for them.
+    fn forwards_usb_devices(&self) -> bool {
+        false
+    }
+
+    /// The devices Settings › USB forwarding lists, each classified by the
+    /// shared classifier where the platform read it
+    /// ([`arcen_usb_bridge::classify_claimed_device`]). `None` when this
+    /// build lists none; `Some(Err(reason))` when the read failed. Read
+    /// unprivileged and without opening a device; it may take a moment, so
+    /// the settings screen calls it off the UI thread, once per visit and
+    /// on "Try again".
+    fn usb_devices(&self) -> Option<Result<Vec<crate::hid_devices::AttachedDevice>, String>> {
+        None
+    }
+
     /// Where the Native tablet component stands, for the settings screen's
     /// Native tablet row. `None` when this build has no Native tablet
     /// bridge. May cost a system round trip (macOS: XPC to `smd`; Windows:

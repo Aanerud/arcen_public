@@ -81,7 +81,11 @@ fn every_field_changed() -> ClientSettings {
         full_color_display_mask: 0b0001,
         hidpi_display_mask: 0b0010,
         tablet_input_enabled: false,
-        tablet_mode_requested: TabletModeMsg::DisabledMouseCompat,
+        tablet_mode_requested: TabletModeMsg::UsbTabletBridge,
+        usb_forward: arcen_deck_core::hid_devices::ForwardChoice::device(
+            0x056A, 0x0027, None, true,
+        ),
+        pen_notice_pending: true,
         pen_buttons: arcen_input::pen_buttons::PenButtonSettings {
             barrel: arcen_input::pen_buttons::PenButtonAction::MiddleClick,
             lower: arcen_input::pen_buttons::PenButtonAction::Off,
@@ -182,10 +186,10 @@ fn settings_json_golden_for_defaults_every_field_and_a_legacy_file() {
 /// not know through a load and a save, so its own migrations never run twice.
 #[test]
 fn a_newer_settings_file_keeps_its_version_and_unknown_keys() {
-    let dir = ScratchDir::new("settings-v3");
+    let dir = ScratchDir::new("settings-v4");
     std::fs::write(
         dir.0.join("settings.json"),
-        br#"{"version":3,"typing_mode":"keys","a_version_3_setting":{"kept":true}}"#,
+        br#"{"version":4,"typing_mode":"keys","a_version_4_setting":{"kept":true}}"#,
     )
     .unwrap();
     let repository = ClientConfigRepository::at(dir.0.clone());
@@ -194,8 +198,8 @@ fn a_newer_settings_file_keeps_its_version_and_unknown_keys() {
     save_client_settings(&repository, &loaded).unwrap();
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 3);
-    assert_eq!(saved["a_version_3_setting"]["kept"], true);
+    assert_eq!(saved["version"], 4);
+    assert_eq!(saved["a_version_4_setting"]["kept"], true);
 }
 
 /// The stored cursor choice is never migrated: it is what a Deck asks a

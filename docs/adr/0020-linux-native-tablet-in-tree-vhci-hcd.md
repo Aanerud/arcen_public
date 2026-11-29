@@ -59,7 +59,8 @@ The alternatives were measured on Rocky Linux 9.7 (kernel 5.14.0-611.55.1) and
    `/sys/devices/platform/vhci_hcd.0/attach`, where `<fd>` is one end of an
    `AF_UNIX`/`SOCK_STREAM` socketpair. It plays the device on the other end with
    the USB/IP protocol (`CMD_SUBMIT`/`RET_SUBMIT`/`CMD_UNLINK`/`RET_UNLINK`;
-   codec in `arcen_usb_bridge::usbip`, bounded, no isochronous transfers).
+   codec in `arcen_usb_bridge::usbip`, bounded; an isochronous submit gets its
+   own error reply, and the connection stays up).
    Teardown writes the port to `detach`; a helper that dies closes the socket,
    and the kernel disconnects the port by itself. The Deck, the wire and the
    descriptor guard are unchanged: URBs map onto the same bridge URB lane.

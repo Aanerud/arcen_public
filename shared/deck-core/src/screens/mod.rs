@@ -19,6 +19,8 @@ pub mod certificate;
 pub mod colour_check;
 pub mod connecting;
 pub mod connection_test;
+#[cfg(feature = "runtime")]
+pub mod devices_menu;
 pub mod fidelity;
 pub mod help_windows;
 pub mod home;

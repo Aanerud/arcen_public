@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use arcen_protocol::messages::{ClientMonitor, TabletModeMsg};
+use arcen_protocol::messages::ClientMonitor;
 use sha2::Digest as _;
 
 use super::capture::Name;
@@ -27,7 +27,6 @@ use crate::screens::certificate::{
 };
 use crate::screens::connection_test::ConnectionTest;
 use crate::screens::home::{HomeAction, HomeEffect, HomeNotice, HomeViewState, apply_home_action};
-use crate::screens::launcher::render_launcher_top_bar;
 use crate::screens::profile::{ProfileContext, ProfileSharing};
 use crate::screens::settings::{
     NativeTabletComponent, SettingsAction, SettingsFacts, SettingsMonitor, SettingsTab,
@@ -42,7 +41,7 @@ use crate::trusted_pins::{StoredPin, TrustedPinStore};
 
 /// Every scene of the manual (`deck-shots/manifest.json`, release 0.20.7),
 /// in its order, then the scenes added since (not in the manifest yet).
-pub const SCENE_IDS: [&str; 22] = [
+pub const SCENE_IDS: [&str; 26] = [
     "home",
     "home-empty",
     "add-menu",
@@ -53,7 +52,7 @@ pub const SCENE_IDS: [&str; 22] = [
     "settings-streaming",
     "settings-displays",
     "settings-input",
-    "settings-tablet",
+    "settings-usb-forwarding",
     "settings-logs",
     "settings-advanced",
     "sign-in-error",
@@ -65,6 +64,10 @@ pub const SCENE_IDS: [&str; 22] = [
     "settings-privacy",
     "connecting-one-display",
     "account-switch",
+    "connecting-devices",
+    "session-devices",
+    "session-devices-install",
+    "session-reconnecting-devices",
 ];
 
 /// The first machine: Grade 1.
@@ -112,8 +115,17 @@ enum Screen {
     Settings,
     Certificate(CertificateFacts),
     CertificateChanged(IdentityChange, CertificateChangedStep),
-    /// Connecting, with the attempt's status line.
-    Connecting(ConnectionDraft, String),
+    /// Connecting, with the attempt's status line and the devices that
+    /// move.
+    Connecting(ConnectionDraft, String, Option<String>),
+    /// A session's picture with its Devices menu open, as the Windows
+    /// Deck's connection bar draws it, and a notice.
+    SessionDevices(
+        crate::session_devices::DevicesMenu,
+        Option<crate::session_devices::DeviceNotice>,
+    ),
+    /// The reconnect overlay while the devices wait.
+    Reconnecting(String),
     /// Connecting, with the host's offer to sign another account out over
     /// it.
     AccountSwitch(
@@ -222,6 +234,10 @@ impl Scene {
     pub fn build(id: &str, platform: DocPlatform) -> Option<Self> {
         let id = SCENE_IDS.into_iter().find(|known| *known == id)?;
         let mut scene = Self::base(id, platform, three_machines());
+        if let Some(screen) = device_screen(id, platform) {
+            scene.select_first();
+            scene.screen = screen;
+        }
         match id {
             "home" | "connection-test" | "sign-in-error" | "add-menu" | "row-menu" => {
                 scene.select_first();
@@ -259,10 +275,7 @@ impl Scene {
                 scene.values.displays = DisplaysMode::MatchLayout;
             }
             "settings-input" => scene.settings_on(SettingsTab::Input),
-            "settings-tablet" => {
-                scene.settings_on(SettingsTab::Tablet);
-                scene.values.tablet_mode_requested = TabletModeMsg::LocalTermination;
-            }
+            "settings-usb-forwarding" => scene.settings_on(SettingsTab::UsbForwarding),
             "settings-logs" => scene.settings_on(SettingsTab::Logs),
             "settings-advanced" => scene.settings_on(SettingsTab::Advanced),
             "settings-privacy" => scene.settings_on(SettingsTab::Privacy),
@@ -283,6 +296,7 @@ impl Scene {
                 scene.select_first();
                 scene.screen = account_switch_question();
             }
+
             "import-review" => {
                 scene.home = HomeModel::new(three_machines().into_iter().take(2).collect());
                 scene.select_first();
@@ -441,8 +455,20 @@ impl Scene {
         crate::screens::wording::set_keyboard_switch(ui.ctx(), self.settings.keyboard_switch);
         frame.show(ui, |ui| {
             ui.set_min_size(available);
-            if !matches!(self.screen, Screen::Settings) {
-                let _ = render_launcher_top_bar(ui);
+            // A session's screens have no launcher bar.
+            if !matches!(
+                self.screen,
+                Screen::Settings | Screen::SessionDevices(..) | Screen::Reconnecting(_)
+            ) {
+                // A connection starting offers no Settings.
+                let connecting = matches!(
+                    self.screen,
+                    Screen::Connecting(..) | Screen::AccountSwitch(..)
+                );
+                let _ = crate::screens::launcher::render_launcher_top_bar_with(
+                    ui,
+                    crate::screens::launcher::launcher_actions(connecting),
+                );
             }
             match &mut self.screen {
                 Screen::Home => self.draw_home(ui),
@@ -453,11 +479,33 @@ impl Scene {
                 Screen::CertificateChanged(change, step) => {
                     let _ = render_certificate_changed(ui, change, step);
                 }
-                Screen::Connecting(draft, status) => {
-                    let _ = crate::screens::connecting::render_connecting(ui, draft, status, None);
+                Screen::Connecting(draft, status, devices) => {
+                    let _ = crate::screens::connecting::render_connecting(
+                        ui,
+                        draft,
+                        status,
+                        None,
+                        devices.as_deref(),
+                    );
+                }
+                Screen::SessionDevices(menu, notice) => {
+                    draw_session_devices(ui, menu, notice.as_ref());
+                }
+                Screen::Reconnecting(line) => {
+                    let _ = crate::screens::reconnect::render_reconnecting(
+                        ui,
+                        crate::screens::reconnect::HeldFrame::<
+                            fn(&egui::Painter, egui::Rect),
+                        >::Nothing,
+                        false,
+                        Some(4.0),
+                        Some(line),
+                    );
                 }
                 Screen::AccountSwitch(draft, status, prompt) => {
-                    let _ = crate::screens::connecting::render_connecting(ui, draft, status, None);
+                    let _ = crate::screens::connecting::render_connecting(
+                        ui, draft, status, None, None,
+                    );
                     let _ = crate::screens::account_switch::render_account_switch(ui.ctx(), prompt);
                 }
             }
@@ -510,9 +558,15 @@ impl Scene {
             monitors: &self.monitors,
             host_clipboard_notice: None,
             connections: &self.home.saved,
-            native_tablet: self
-                .native_tablet
-                .control(&*self.services, self.platform.deck_platform()),
+            usb: {
+                let services: Arc<dyn crate::DeckServices> = self.services.clone();
+                // A picture shows the list read, never its loading rows.
+                self.native_tablet.read_devices_now(services.as_ref());
+                self.native_tablet
+                    .view(ui.ctx(), &services, self.platform.deck_platform())
+            },
+            pen_session: None,
+            pen_driver_sends_mouse: false,
             decode: None,
             support_bundle: Some(self.support.view(&*self.services)),
             connection_displays: None,
@@ -597,7 +651,196 @@ fn connecting_one_display() -> Screen {
     let mode = resolve_attempt_displays_mode(&mut pending, &endpoint, None);
     let origin = SessionDisplaysOrigin::for_attempt(source, mode);
     let status = connecting_status(&draft, origin.connecting_note());
-    Screen::Connecting(draft, status)
+    Screen::Connecting(draft, status, None)
+}
+
+/// The session's devices' scenes: Connecting with its quiet line, the
+/// Devices menu (and without the component), and the reconnect overlay.
+fn device_screen(id: &str, platform: DocPlatform) -> Option<Screen> {
+    Some(match id {
+        "connecting-devices" => connecting_with_devices(),
+        "session-devices" => {
+            let (menu, notice) = session_devices(platform, true);
+            Screen::SessionDevices(menu, notice)
+        }
+        "session-devices-install" => {
+            Screen::SessionDevices(session_devices(platform, false).0, None)
+        }
+        "session-reconnecting-devices" => Screen::Reconnecting(
+            crate::session_devices::SessionDevices::new(
+                platform.deck_platform().usb(),
+                "Grade 1",
+                crate::hid_devices::ForwardChoice::nothing(),
+                true,
+            )
+            // Today's components give the devices back while the Deck
+            // retries.
+            .back_meanwhile_line(),
+        ),
+        _ => return None,
+    })
+}
+
+/// Connecting to Grade 1 with a tablet and a colour panel ticked and
+/// plugged in: the quiet line names what this Deck sends (the tablet;
+/// today's components send no other device).
+fn connecting_with_devices() -> Screen {
+    let mut draft = ConnectionDraft::new(ConnectionKind::DirectMachine)
+        .for_saved(&saved_connection(0, "Grade 1", GRADE_HOST));
+    USER.clone_into(&mut draft.username);
+    let status = crate::connect_plan::connecting_status(&draft, None);
+    let devices = illustrative_devices();
+    let ticked = crate::hid_devices::ForwardChoice::of(&devices[3])
+        .with(crate::hid_devices::ForwardTick::of(&devices[0]));
+    let line = crate::session_devices::connecting_line(&ticked, &devices, "Grade 1", false);
+    Screen::Connecting(draft, status, line)
+}
+
+/// A colour panel, a game pad, a foot pedal and a pen tablet, on USB.
+fn illustrative_devices() -> Vec<crate::hid_devices::AttachedDevice> {
+    use arcen_usb_bridge::InterfaceReportDescriptor;
+    use arcen_usb_bridge::descriptor_fixtures::{GAMEPAD, WINDOWS_STYLE_PEN};
+    let device =
+        |key: &str, name: &str, product_id, descriptor: &[u8]| crate::hid_devices::AttachedDevice {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            admission: arcen_usb_bridge::classify_claimed_device(
+                0,
+                &[InterfaceReportDescriptor {
+                    interface: 0,
+                    descriptor: descriptor.to_vec(),
+                }],
+            ),
+            vendor_id: 0x1209,
+            product_id,
+            link: crate::hid_devices::DeviceLink::Usb,
+            needs_preparing: false,
+            serial: None,
+        };
+    vec![
+        device("panel", "Colour panel", 11, GAMEPAD),
+        device("pad", "Game pad", 12, GAMEPAD),
+        device("pedal", "Foot pedal", 13, GAMEPAD),
+        device("tablet", "Studio tablet", 14, WINDOWS_STYLE_PEN),
+    ]
+}
+
+/// A session on Grade 1: the panel is on the host, Grade 1 refused the pad,
+/// another app holds the pedal, the tablet stays on Tablet support and a
+/// jog wheel ticked in Settings is not plugged in. `component` false: the
+/// component is not installed (the menu's one line).
+fn session_devices(
+    platform: DocPlatform,
+    component: bool,
+) -> (
+    crate::session_devices::DevicesMenu,
+    Option<crate::session_devices::DeviceNotice>,
+) {
+    use crate::hid_devices::{ForwardChoice, ForwardSession, ForwardTick, HostFacts};
+    use crate::session_devices::{NotSent, SessionDevices, UsbDeviceNews};
+    use arcen_protocol::messages::{UsbDeviceResultMsg, UsbHardDeviceMsg};
+    let devices = illustrative_devices();
+    let usb = |device: &crate::hid_devices::AttachedDevice| UsbHardDeviceMsg {
+        vendor_id: device.vendor_id,
+        product_id: device.product_id,
+        bcd_device: 0,
+        device_class: 0,
+        speed: arcen_usb_bridge::UsbSpeed::Full,
+        hid_report_descriptors: Vec::new(),
+        serial_number: None,
+    };
+    let default = ForwardChoice::of(&devices[0])
+        .with(ForwardTick::of(&devices[1]))
+        .with(ForwardTick::of(&devices[2]))
+        .with(ForwardTick::Device {
+            vendor_id: 0x1209,
+            product_id: 15,
+            serial: None,
+            tablet: false,
+        });
+    let mut session = SessionDevices::new(platform.deck_platform().usb(), "Grade 1", default, true);
+    session.on_devices(&devices, None);
+    let mut connection = ForwardSession::start(session.connection_choice());
+    connection.on_hello(HostFacts {
+        name: "Grade 1".to_owned(),
+        platform: arcen_protocol::messages::HostPlatform::Linux,
+        takes_tablets: true,
+        forwarding: arcen_protocol::messages::UsbHidForward::On,
+        takes_typed_pen: true,
+    });
+    session.on_connection_news(&connection);
+    let generation = std::num::NonZeroU64::MIN;
+    for (handle, device) in [(1, &devices[0]), (2, &devices[1])] {
+        session.on_news(
+            &UsbDeviceNews::Asked {
+                tick: ForwardTick::of(device),
+                handle,
+            },
+            &mut connection,
+        );
+    }
+    session.on_news(
+        &UsbDeviceNews::HostResult(UsbDeviceResultMsg::attached(
+            1,
+            &usb(&devices[0]),
+            generation,
+        )),
+        &mut connection,
+    );
+    session.on_news(
+        &UsbDeviceNews::HostResult(UsbDeviceResultMsg::refused(
+            2,
+            &usb(&devices[1]),
+            "the host's administrator doesn't allow game controllers",
+        )),
+        &mut connection,
+    );
+    session.on_news(
+        &UsbDeviceNews::NotSent {
+            tick: ForwardTick::of(&devices[2]),
+            why: NotSent::InUse,
+        },
+        &mut connection,
+    );
+    if !component {
+        session.set_component(crate::hid_devices::ComponentStage::NotInstalled);
+    }
+    let notice = session.take_notices().pop();
+    (session.menu(Some(&connection)), notice)
+}
+
+/// A session's picture (black here) with the Devices menu open under the
+/// connection bar, and the latest notice.
+fn draw_session_devices(
+    ui: &mut egui::Ui,
+    menu: &crate::session_devices::DevicesMenu,
+    notice: Option<&crate::session_devices::DeviceNotice>,
+) {
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+    let style = ui.style().clone();
+    egui::Area::new(egui::Id::new("doc-shots-devices-menu"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 140.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::menu(&style)
+                .fill(style.visuals.window_fill)
+                .show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(
+                        egui::RichText::new(crate::screens::menu::DEVICES_MENU_TITLE).strong(),
+                    );
+                    ui.separator();
+                    let _ = crate::screens::menu::render_devices_menu(ui, Some(menu));
+                });
+        });
+    if let Some(notice) = notice {
+        let mut toast = Some(crate::screens::keyboard_help::KeyboardToast::device(
+            ui.ctx(),
+            notice.clone(),
+        ));
+        crate::screens::keyboard_help::render_keyboard_toast(ui.ctx(), &mut toast);
+    }
 }
 
 /// Grade 1 signing in as Alice while another user is signed in there, and

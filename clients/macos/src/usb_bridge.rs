@@ -24,6 +24,8 @@ pub use arcen_deck_core::runtime::usb::UsbSubmitResult as SubmitResult;
 /// One negotiated Hard USB responder.
 pub struct UsbHardResponder {
     mode: ResponderMode,
+    /// The shared forwarding log: every frame to and from the Pier.
+    forward: arcen_observability::usb_forward::UsbForwardLog,
 }
 
 enum ResponderMode {
@@ -45,18 +47,47 @@ impl UsbHardResponder {
     /// require running the whole app as root, which leaves its per-user
     /// configuration owned by root (ADR 0011).
     pub async fn start() -> Result<Self, String> {
+        use arcen_usb_bridge::forward_trace::{ForwardRoute, ForwardSide};
+        let mode = Self::start_mode().await.inspect_err(|reason| {
+            arcen_observability::usb_forward::capture_failed(ForwardSide::Deck, None, reason);
+        })?;
+        let route = match &mode {
+            ResponderMode::Helper(client) => ForwardRoute::from_component_backend(client.backend())
+                .unwrap_or(ForwardRoute::IoUsbHost),
+            ResponderMode::Synthetic(_) => ForwardRoute::Synthetic,
+            #[cfg(feature = "usb-emulate-lab")]
+            ResponderMode::Emulated(_) => ForwardRoute::Synthetic,
+        };
+        let device = Self::device_of(&mode);
+        arcen_observability::usb_forward::admission(
+            ForwardSide::Deck,
+            route,
+            Some(&device),
+            Ok(()),
+        );
+        let forward = arcen_observability::usb_forward::UsbForwardLog::new(
+            ForwardSide::Deck,
+            route,
+            arcen_observability::usb_forward::offered_identity(&device),
+        );
+        let interfaces: Vec<u8> = device
+            .hid_report_descriptors
+            .iter()
+            .map(|claim| claim.interface)
+            .collect();
+        forward.attached(None, &interfaces, &[]);
+        Ok(Self { mode, forward })
+    }
+
+    async fn start_mode() -> Result<ResponderMode, String> {
         #[cfg(feature = "usb-emulate-lab")]
         if let Some((device, playback)) = crate::usb_emulate::selected() {
-            return Ok(Self {
-                mode: ResponderMode::Emulated(Box::new(
-                    crate::usb_emulate::EmulatedResponder::start(device, playback)?,
-                )),
-            });
+            return Ok(ResponderMode::Emulated(Box::new(
+                crate::usb_emulate::EmulatedResponder::start(device, playback)?,
+            )));
         }
         if std::env::var("ARCEN_USB_HARD_SYNTHETIC").ok().as_deref() == Some("1") {
-            return Ok(Self {
-                mode: ResponderMode::Synthetic(LabUsbTablet::default()),
-            });
+            return Ok(ResponderMode::Synthetic(LabUsbTablet::default()));
         }
         let socket = std::env::var("ARCEN_USB_HELPER_SOCKET")
             .unwrap_or_else(|_| crate::usb_helper_client::DEFAULT_SOCKET.to_owned());
@@ -76,14 +107,16 @@ impl UsbHardResponder {
             backend = client.backend(),
             "privileged USB helper captured the device for Hard USB"
         );
-        Ok(Self {
-            mode: ResponderMode::Helper(Box::new(client)),
-        })
+        Ok(ResponderMode::Helper(Box::new(client)))
     }
 
     #[must_use]
     pub fn device(&self) -> UsbHardDeviceMsg {
-        match &self.mode {
+        Self::device_of(&self.mode)
+    }
+
+    fn device_of(mode: &ResponderMode) -> UsbHardDeviceMsg {
+        match mode {
             ResponderMode::Synthetic(_) => UsbHardDeviceMsg {
                 vendor_id: ARCEN_LAB_VENDOR_ID,
                 product_id: ARCEN_LAB_PRODUCT_ID,
@@ -94,6 +127,7 @@ impl UsbHardResponder {
                     0,
                     SYNTHETIC_TABLET_REPORT_DESCRIPTOR,
                 )],
+                serial_number: None,
             },
             ResponderMode::Helper(client) => client.device(),
             #[cfg(feature = "usb-emulate-lab")]
@@ -108,6 +142,21 @@ impl UsbHardResponder {
     }
 
     pub async fn submit(
+        &mut self,
+        header: UsbUrbSubmitHeader,
+        payload: &[u8],
+    ) -> Result<SubmitResult, String> {
+        self.forward.submit(&header, payload);
+        let result = self.submit_to_device(header, payload).await;
+        match &result {
+            Ok(SubmitResult::Immediate(frame)) => self.forward.frame(frame),
+            Ok(SubmitResult::Pending) => {}
+            Err(reason) => self.forward.failed(reason),
+        }
+        result
+    }
+
+    async fn submit_to_device(
         &mut self,
         header: UsbUrbSubmitHeader,
         payload: &[u8],
@@ -137,6 +186,21 @@ impl UsbHardResponder {
         generation: arcen_usb_bridge::AttachmentGeneration,
         urb_id: UrbId,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.forward.cancel(generation, urb_id);
+        let result = self.cancel_on_device(generation, urb_id).await;
+        match &result {
+            Ok(Some(frame)) => self.forward.frame(frame),
+            Ok(None) => {}
+            Err(reason) => self.forward.failed(reason),
+        }
+        result
+    }
+
+    async fn cancel_on_device(
+        &mut self,
+        generation: arcen_usb_bridge::AttachmentGeneration,
+        urb_id: UrbId,
+    ) -> Result<Option<Vec<u8>>, String> {
         match &mut self.mode {
             ResponderMode::Synthetic(_) => cancelled_completion(generation, urb_id).map(Some),
             ResponderMode::Helper(client) => {
@@ -154,15 +218,21 @@ impl UsbHardResponder {
     }
 
     pub async fn next_completion(&mut self) -> Result<Vec<u8>, String> {
-        match &mut self.mode {
+        let result = match &mut self.mode {
             ResponderMode::Helper(client) => client.next_completion().await,
             #[cfg(feature = "usb-emulate-lab")]
             ResponderMode::Emulated(emulated) => emulated.next_completion().await,
             ResponderMode::Synthetic(_) => std::future::pending().await,
+        };
+        match &result {
+            Ok(frame) => self.forward.frame(frame),
+            Err(reason) => self.forward.failed(reason),
         }
+        result
     }
 
     pub async fn shutdown(self) {
+        self.forward.detached("the session ended");
         match self.mode {
             ResponderMode::Helper(client) => client.shutdown().await,
             #[cfg(feature = "usb-emulate-lab")]

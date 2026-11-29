@@ -380,17 +380,21 @@
     },
     {
       "package": "arcen-usb-client",
-      "dependency_kind": "dev",
+      "dependency_kind": "normal",
       "contracts": ["crate"],
       "paths": [
         {
           "id": "windows-usb-client-lab",
           "entry_points": ["clients/windows/usb/client/examples/forward_lab.rs"],
           "build_profiles": ["windows-usb-client"],
-          "validation": [
-            "windows-usb-client-typecheck",
-            "windows-usb-component-lab"
-          ],
+          "validation": ["windows-usb-client-typecheck", "windows-usb-component-lab"],
+          "owner": "Windows Client"
+        },
+        {
+          "id": "windows-usb-client",
+          "entry_points": ["clients/windows/usb/client/src/traced.rs"],
+          "build_profiles": ["windows-usb-client"],
+          "validation": ["windows-usb-client-typecheck", "windows-usb-client-test", "windows-usb-component-lab"],
           "owner": "Windows Client"
         }
       ]

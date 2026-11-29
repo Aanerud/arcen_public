@@ -112,6 +112,8 @@ pub struct InputController {
     lock_state: [bool; 3],
     pen_state: PenToolState,
     pen_proximity_timeout: arcen_input::virtual_device::ProximityTimeoutDisarm,
+    /// Level 3 pen button edges.
+    pen_buttons: arcen_observability::usb_forward::PenButtonLog,
     stats: Arc<InputStats>,
     /// Committed text, typed through this keyboard on the session's own X
     /// server; `None` until attached (or when it could not connect).
@@ -273,6 +275,10 @@ impl InputController {
                 lock_state: [false; 3],
                 pen_state: PenToolState::default(),
                 pen_proximity_timeout: Default::default(),
+                pen_buttons: arcen_observability::usb_forward::PenButtonLog::new(
+                    arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+                    "uinput",
+                ),
                 stats: stats.clone(),
                 x11_text: None,
                 console: super::console_guard::ConsoleGuard::default(),
@@ -612,6 +618,11 @@ impl InputController {
     /// Callers must call `PenEventMsg::validate()` and advance the shared
     /// input sequence tracker before calling this.
     pub fn pen_event(&mut self, message: &PenEventMsg) -> Result<(), InputError> {
+        self.pen_buttons.observe(
+            message.buttons,
+            message.touching,
+            message.tool == PenToolMsg::Eraser,
+        );
         let placed;
         let message = match self.picture.as_ref() {
             Some(output) => {
@@ -658,6 +669,11 @@ impl InputController {
             mapped.position.x,
             mapped.position.y,
             pen::XORG_TABLET_CONTACT_FLOOR,
+        );
+        self.pen_buttons.observe(
+            mapped.sample.buttons,
+            mapped.sample.touching,
+            mapped.sample.tool == arcen_input::PenTool::Eraser,
         );
         let (edges, new_state) = pen::plan_region_pen_edges(self.pen_state, &mapped.sample);
         self.inject_pen(PenInjection {

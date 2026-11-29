@@ -1309,6 +1309,12 @@ fn connect_options_from_parts_with_monitors(
         microphone_enabled: args.iter().any(|arg| arg == "--microphone"),
         tablet_input_enabled: !matches!(tablet_mode_requested, TabletModeMsg::DisabledMouseCompat),
         tablet_mode_requested,
+        // The bridge forwards the first tablet attached (or the emulated
+        // one); there is no device list on the command line.
+        usb_forward: arcen_deck_core::hid_devices::effective_choice(
+            arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+            tablet_mode_requested,
+        ),
         telemetry: std::sync::Arc::new(arcen_deck::observability::ClientTelemetry::default()),
         exact_still_image: false,
         // `--desk-visible`: ask the host to leave its desk live.
@@ -1567,6 +1573,7 @@ async fn input_smoke(
             | SessionEvent::CursorPosition(_)
             | SessionEvent::CursorLaneReset
             | SessionEvent::CanvasTick
+            | SessionEvent::UsbDevice(_)
             | SessionEvent::PresentationRecoveryRequested => {}
         }
     }
@@ -3999,6 +4006,7 @@ async fn media_smoke(
             }
             SessionEvent::PresentationRecoveryRequested
             | SessionEvent::ConnectionStatusHint(_)
+            | SessionEvent::UsbDevice(_)
             | SessionEvent::CanvasTick => {}
             // ARCEN_MEDIA_SMOKE_CURSOR=1: report every host cursor record,
             // applied in lane order as the Deck applies them.
@@ -4915,6 +4923,48 @@ mod tests {
         let options = connect_options_from_cli_args(&args).unwrap();
         assert_eq!(options.port, 18_444);
         assert!(options.use_tls);
+    }
+
+    #[test]
+    fn a_hard_tablet_connect_is_the_bridge_for_the_shell_and_the_session_alike() {
+        use arcen_deck_core::hid_devices::{ForwardChoice, ForwardSession};
+        for extra in [
+            vec!["--tablet-mode", "hard"],
+            vec!["--usb-emulate", "wacom-intuos5"],
+        ] {
+            let mut args = vec![
+                "arcen-client".to_string(),
+                "--connect".to_string(),
+                "host.example".to_string(),
+                "--quic".to_string(),
+            ];
+            args.extend(extra.iter().map(|arg| (*arg).to_string()));
+            let options = quick_connect_options_from_cli_args(&args).unwrap().unwrap();
+            assert_eq!(
+                options.tablet_mode_requested,
+                TabletModeMsg::UsbTabletBridge
+            );
+            assert_eq!(
+                options.usb_forward,
+                ForwardChoice::first_tablet(),
+                "{extra:?}"
+            );
+            // What the shell makes of the connection, as `launch_session`
+            // does: the bridge, and the host's bridge answer is accepted.
+            let session = ForwardSession::for_connection(
+                options.usb_forward.clone(),
+                options.tablet_mode_requested,
+            );
+            assert_eq!(session.tablet_mode(), TabletModeMsg::UsbTabletBridge);
+            assert!(
+                session.answers(&arcen_protocol::messages::TabletModeResultMsg {
+                    requested: TabletModeMsg::UsbTabletBridge,
+                    active: TabletModeMsg::UsbTabletBridge,
+                    accepted: true,
+                    ..arcen_protocol::messages::TabletModeResultMsg::default()
+                })
+            );
+        }
     }
 
     #[test]

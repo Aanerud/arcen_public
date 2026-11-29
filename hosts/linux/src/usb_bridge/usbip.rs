@@ -16,13 +16,12 @@
 //! lock file and re-checked free in the kernel's `status` table after the lock
 //! is taken.
 
-use super::backend::{
-    status_to_errno, HcdBackendKind, HcdEvent, HcdUrb, VirtualHcd, VHCI_HCD_CONTROLLER,
-};
+use super::backend::{HcdBackendKind, HcdEvent, HcdUrb, VirtualHcd, VHCI_HCD_CONTROLLER};
 use super::kmod::VHCI_HCD_SYSFS;
 use arcen_usb_bridge::{
-    decode_command, encode_ret_unlink, port_devpath_prefix, UnlinkAction, UrbStatus, UsbSpeed,
-    UsbipCommand, UsbipServerState, VhciStatus, MAX_TRANSFER_BYTES, USBIP_HEADER_BYTES,
+    decode_command, encode_ret_unlink, linux_errno, linux_urb_status, port_devpath_prefix,
+    UnlinkAction, UrbStatus, UsbSpeed, UsbipCommand, UsbipServerState, VhciStatus,
+    MAX_TRANSFER_BYTES, USBIP_HEADER_BYTES,
 };
 use nix::fcntl::{Flock, FlockArg};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -59,6 +58,9 @@ pub(crate) struct UsbipHcd {
     state: UsbipServerState,
     /// `CMD_UNLINK` sequence numbers awaiting their `RET_UNLINK`, by target.
     unlinks: BTreeMap<u32, u32>,
+    /// The server's own decisions, written to standard error for the Pier
+    /// to log at their level (`BridgeProcess` relays them).
+    notes: arcen_observability::usb_forward::UsbipNotes,
     /// Held for the reservation's lifetime; released on drop.
     _lock: Flock<File>,
 }
@@ -171,6 +173,7 @@ impl UsbipHcd {
                 stream: None,
                 state: UsbipServerState::default(),
                 unlinks: BTreeMap::new(),
+                notes: vhci_notes(),
                 _lock: lock,
             });
         }
@@ -266,7 +269,11 @@ impl VirtualHcd for UsbipHcd {
         }
         let mut header = [0_u8; USBIP_HEADER_BYTES];
         self.read_pdu_bytes(&mut header)?;
-        match decode_command(&header).map_err(|error| error.to_string())? {
+        let command = decode_command(&header).map_err(|error| {
+            eprintln!("{}", self.notes.error(&error));
+            error.to_string()
+        })?;
+        match command {
             UsbipCommand::Submit(submit) => {
                 let mut out = vec![0_u8; submit.out_payload_len().min(MAX_TRANSFER_BYTES)];
                 if !out.is_empty() {
@@ -286,6 +293,30 @@ impl VirtualHcd for UsbipHcd {
                     out,
                     cadence: self.cadence(submit.interval),
                 })))
+            }
+            UsbipCommand::Refused(refused) => {
+                let mut trailing = vec![0_u8; refused.trailing_bytes()];
+                if !trailing.is_empty() {
+                    self.read_pdu_bytes(&mut trailing)?;
+                }
+                let pdu = self
+                    .state
+                    .refuse(&refused, &trailing)
+                    .map_err(|error| error.to_string())?;
+                self.send(&pdu)?;
+                if let Some(line) = self.notes.submit_refused(&refused) {
+                    eprintln!("{line}");
+                }
+                Ok(None)
+            }
+            UsbipCommand::PortReset { seqnum } => {
+                let pdu = self
+                    .state
+                    .answer_port_reset(seqnum)
+                    .map_err(|error| error.to_string())?;
+                self.send(&pdu)?;
+                eprintln!("{}", self.notes.port_reset(seqnum));
+                Ok(None)
             }
             UsbipCommand::Unlink { seqnum, target } => match self.state.unlink(target) {
                 UnlinkAction::Cancel => {
@@ -310,14 +341,14 @@ impl VirtualHcd for UsbipHcd {
         data: &[u8],
     ) -> Result<(), String> {
         let seqnum = u32::try_from(handle).map_err(|_| "USB/IP handle overflow".to_owned())?;
-        let errno = status_to_errno(status);
+        let errno = linux_urb_status(status);
         let pdu = match self.state.reply(seqnum, errno, out_actual, data) {
             Ok(pdu) => pdu,
             // A reply longer than the kernel's buffer would make the kernel
             // drop the connection: fail the URB instead.
             Err(_) => self
                 .state
-                .reply(seqnum, -nix::libc::EOVERFLOW, 0, &[])
+                .reply(seqnum, -linux_errno::EOVERFLOW, 0, &[])
                 .map_err(|error| error.to_string())?,
         };
         match pdu {
@@ -329,7 +360,7 @@ impl VirtualHcd for UsbipHcd {
     fn acknowledge_cancel(&mut self, handle: u64) -> Result<(), String> {
         let target = u32::try_from(handle).map_err(|_| "USB/IP handle overflow".to_owned())?;
         match self.unlinks.remove(&target) {
-            Some(seqnum) => self.send(&encode_ret_unlink(seqnum, -nix::libc::ECONNRESET)),
+            Some(seqnum) => self.send(&encode_ret_unlink(seqnum, -linux_errno::ECONNRESET)),
             None => Ok(()),
         }
     }
@@ -338,10 +369,20 @@ impl VirtualHcd for UsbipHcd {
         let Some(stream) = self.stream.take() else {
             return Ok(());
         };
+        if let Some(line) = self.notes.summary() {
+            eprintln!("{line}");
+        }
         let result = write_sysfs(&self.sysfs.join("detach"), &self.port.to_string());
         let _ = stream.shutdown(std::net::Shutdown::Both);
         result
     }
+}
+
+fn vhci_notes() -> arcen_observability::usb_forward::UsbipNotes {
+    arcen_observability::usb_forward::UsbipNotes::new(
+        arcen_observability::usb_forward::ForwardSide::Pier,
+        arcen_observability::usb_forward::ForwardRoute::Vhci,
+    )
 }
 
 impl Drop for UsbipHcd {
@@ -393,6 +434,7 @@ mod tests {
             stream: Some(ours),
             state: UsbipServerState::default(),
             unlinks: BTreeMap::new(),
+            notes: vhci_notes(),
             _lock: lock_for_test(),
         };
         (hcd, kernel)
@@ -527,11 +569,89 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_wire_status_is_this_hosts_errno() {
+        for (status, errno) in [
+            (UrbStatus::Success, 0),
+            (UrbStatus::Cancelled, nix::libc::ECONNRESET),
+            (UrbStatus::TimedOut, nix::libc::ETIMEDOUT),
+            (UrbStatus::Stall, nix::libc::EPIPE),
+            (UrbStatus::Disconnected, nix::libc::ENODEV),
+            (UrbStatus::Protocol, nix::libc::EPROTO),
+            (UrbStatus::Io, nix::libc::EIO),
+        ] {
+            assert_eq!(linux_urb_status(status), -errno, "{status:?}");
+        }
+        assert_eq!(linux_errno::EOVERFLOW, nix::libc::EOVERFLOW);
+        assert_eq!(linux_errno::EINVAL, nix::libc::EINVAL);
+        assert_eq!(linux_errno::EREMOTEIO, nix::libc::EREMOTEIO);
+    }
+
+    #[test]
+    fn an_isochronous_submit_fails_alone_and_the_port_stays_attached() {
+        let (mut hcd, mut kernel) = connected(UsbSpeed::Full);
+        let mut iso = cmd_submit(1, 0, 1, 8, [0; 8]);
+        iso[32..36].copy_from_slice(&1_u32.to_be_bytes());
+        iso.extend_from_slice(&[0xAA; 8]);
+        iso.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        kernel.write_all(&iso).expect("iso submit");
+        assert!(hcd
+            .next_event(Duration::from_secs(2))
+            .expect("refused, not fatal")
+            .is_none());
+        let (command, seqnum, status, actual, descriptor) = read_reply(&mut kernel, 16);
+        assert_eq!(
+            (command, seqnum, status, actual),
+            (3, 1, -nix::libc::EINVAL, 0)
+        );
+        assert_eq!(&descriptor[4..8], &8_u32.to_be_bytes());
+        kernel
+            .write_all(&cmd_submit(2, 1, 1, 8, [0; 8]))
+            .expect("next submit");
+        assert!(matches!(
+            hcd.next_event(Duration::from_secs(2)).expect("event"),
+            Some(HcdEvent::Submit(_))
+        ));
+    }
+
+    #[test]
+    fn a_large_isochronous_in_fails_alone_and_too_many_packets_end_the_connection() {
+        let (mut hcd, mut kernel) = connected(UsbSpeed::High);
+        let mut iso = cmd_submit(1, 1, 1, 96 * 1024, [0; 8]);
+        iso[32..36].copy_from_slice(&2_u32.to_be_bytes());
+        iso.extend_from_slice(&[0; 32]);
+        kernel.write_all(&iso).expect("iso submit");
+        assert!(hcd
+            .next_event(Duration::from_secs(2))
+            .expect("refused, not fatal")
+            .is_none());
+        let (command, seqnum, status, actual, _) = read_reply(&mut kernel, 32);
+        assert_eq!(
+            (command, seqnum, status, actual),
+            (3, 1, -nix::libc::EINVAL, 0)
+        );
+        kernel
+            .write_all(&cmd_submit(2, 1, 1, 8, [0; 8]))
+            .expect("next submit");
+        let Some(HcdEvent::Submit(urb)) = hcd.next_event(Duration::from_secs(2)).expect("event")
+        else {
+            panic!("expected a submit");
+        };
+        hcd.giveback(urb.handle, UrbStatus::Success, 0, &[7; 8])
+            .expect("giveback");
+        assert_eq!(read_reply(&mut kernel, 8), (3, 2, 0, 8, vec![7; 8]));
+
+        let mut flood = cmd_submit(3, 1, 1, 8, [0; 8]);
+        flood[32..36].copy_from_slice(&1_025_u32.to_be_bytes());
+        kernel.write_all(&flood).expect("flood submit");
+        assert!(hcd.next_event(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
     fn a_closed_or_hostile_kernel_end_is_an_error() {
         let (mut hcd, mut kernel) = connected(UsbSpeed::Full);
-        let mut iso = cmd_submit(1, 1, 1, 8, [0; 8]);
-        iso[32..36].copy_from_slice(&3_u32.to_be_bytes());
-        kernel.write_all(&iso).expect("iso submit");
+        kernel
+            .write_all(&cmd_submit(1, 2, 1, 8, [0; 8]))
+            .expect("hostile submit");
         assert!(hcd.next_event(Duration::from_secs(2)).is_err());
         let (mut hcd, kernel) = connected(UsbSpeed::Full);
         drop(kernel);

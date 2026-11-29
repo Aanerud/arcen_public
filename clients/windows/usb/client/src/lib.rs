@@ -22,6 +22,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 #[cfg(windows)]
+mod traced;
+#[cfg(windows)]
 mod win;
 
 use arcen_deck_core::runtime::usb::UsbTabletResponder;
@@ -164,6 +166,21 @@ pub fn component_facts() -> NativeComponentFacts {
     }
 }
 
+/// The devices Settings › USB forwarding lists: the attached pen tablets
+/// the HID scan finds, each marked when its model still needs preparing.
+/// Read unprivileged; nothing is opened for writing.
+#[must_use]
+pub fn usb_devices() -> Vec<arcen_deck_core::hid_devices::AttachedDevice> {
+    #[cfg(windows)]
+    {
+        win::usb_devices()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// Where the component stands ([`component_facts`], resolved).
 #[must_use]
 pub fn component_state() -> NativeUsbComponentState {
@@ -202,7 +219,11 @@ pub fn run_action(action: NativeComponentAction) -> Result<(), String> {
 pub async fn start_responder() -> Result<Box<dyn UsbTabletResponder>, String> {
     #[cfg(windows)]
     {
-        let client = win::pipe::connect().await?;
+        use arcen_observability::usb_forward::{self, UsbForwardLog};
+        use arcen_usb_bridge::forward_trace::{ForwardRoute, ForwardSide};
+        let client = win::pipe::connect().await.inspect_err(|reason| {
+            usb_forward::capture_failed(ForwardSide::Deck, Some(ForwardRoute::WinUsb), reason);
+        })?;
         let device = client.device();
         tracing::info!(
             target: arcen_deck_core::log_target::USB,
@@ -211,7 +232,24 @@ pub async fn start_responder() -> Result<Box<dyn UsbTabletResponder>, String> {
             backend = client.backend(),
             "Arcen USB component captured the tablet for Native tablet"
         );
-        Ok(Box::new(client))
+        let route =
+            ForwardRoute::from_component_backend(client.backend()).unwrap_or(ForwardRoute::WinUsb);
+        usb_forward::admission(ForwardSide::Deck, route, Some(&device), Ok(()));
+        let forward = UsbForwardLog::new(
+            ForwardSide::Deck,
+            route,
+            usb_forward::offered_identity(&device),
+        );
+        let interfaces: Vec<u8> = device
+            .hid_report_descriptors
+            .iter()
+            .map(|claim| claim.interface)
+            .collect();
+        forward.attached(None, &interfaces, &[]);
+        Ok(Box::new(traced::TracedResponder::new(
+            Box::new(client),
+            forward,
+        )))
     }
     #[cfg(not(windows))]
     {

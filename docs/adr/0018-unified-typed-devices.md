@@ -2,6 +2,13 @@
 
 **Status:** Proposed 2026-11-09. Design only; nothing here is implemented.
 
+> **Status note (2026-11-28):** [ADR 0030](0030-generic-device-passthrough.md)
+> (accepted) carries admitted HID devices (control surfaces, HID game
+> controllers, multi-axis and vendor devices) over the Native tablet USB
+> bridge and supersedes this record as the default for those classes. Game
+> controllers also get a typed gamepad path, ADR 0031 (planned). Typed
+> devices stay a possible later option for WAN use.
+
 > Touches the wire and the shared model, the trust boundary (virtual devices
 > are created from peer input) and any Windows dependency on a third-party
 > driver.

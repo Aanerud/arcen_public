@@ -102,11 +102,15 @@ pub fn render_signing_in<F: FnOnce(&egui::Painter, egui::Rect)>(
 
 /// The reconnect overlay; `resuming` once the host answered and the session
 /// is being resumed. `retry_left_secs` counts down to the next attempt.
+///
+/// `devices` is the line saying the forwarded devices wait
+/// ([`crate::session_devices::SessionDevices::waiting_line`]).
 pub fn render_reconnecting<F: FnOnce(&egui::Painter, egui::Rect)>(
     ui: &mut egui::Ui,
     held: HeldFrame<F>,
     resuming: bool,
     retry_left_secs: Option<f32>,
+    devices: Option<&str>,
 ) -> HeldFrameAction {
     let rect = held_frame_rect(ui, held);
     // 60% gray overlay
@@ -119,5 +123,14 @@ pub fn render_reconnecting<F: FnOnce(&egui::Painter, egui::Rect)>(
     };
     let detail =
         retry_left_secs.map_or_else(|| waiting.to_owned(), |s| format!("Retry in {s:.0}s"));
+    if let Some(devices) = devices {
+        ui.painter().text(
+            rect.center() + egui::vec2(0.0, 44.0),
+            egui::Align2::CENTER_CENTER,
+            devices,
+            egui::FontId::proportional(14.0),
+            egui::Color32::from_gray(200),
+        );
+    }
     overlay_text_and_disconnect(ui, rect, "Lost connection, attempting to reconnect", detail)
 }

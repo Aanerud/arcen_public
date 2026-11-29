@@ -231,24 +231,69 @@ impl DisabledHidEventReceiver {
     }
 }
 
-#[cfg(not(feature = "native-tablet"))]
-struct DisabledUsbHardResponder;
+/// A device being captured for a Pier that takes devices after the hello:
+/// the tick, why, and the platform's capture.
+type PendingUsbCapture = (
+    crate::hid_devices::ForwardTick,
+    String,
+    crate::runtime::usb::BoxFuture<
+        'static,
+        Result<Box<dyn crate::runtime::usb::UsbTabletResponder>, String>,
+    >,
+);
 
-#[cfg(feature = "native-tablet")]
-async fn next_usb_hard_completion(
-    responder: &mut Option<Box<dyn crate::runtime::usb::UsbTabletResponder>>,
-) -> Result<Vec<u8>, String> {
-    match responder {
-        Some(responder) if responder.has_async_completions() => responder.next_completion().await,
-        Some(_) | None => std::future::pending().await,
+/// The capture of [`PendingUsbCapture`] once it finished (pending forever
+/// while there is none).
+async fn next_usb_capture(
+    capture: &mut Option<PendingUsbCapture>,
+) -> (
+    crate::hid_devices::ForwardTick,
+    String,
+    Result<Box<dyn crate::runtime::usb::UsbTabletResponder>, String>,
+) {
+    match capture.as_mut() {
+        Some((_, _, future)) => {
+            let result = future.as_mut().await;
+            let (tick, reason, _) = capture.take().expect("polled above");
+            (tick, reason, result)
+        }
+        None => std::future::pending().await,
     }
 }
 
-#[cfg(not(feature = "native-tablet"))]
-async fn next_usb_hard_completion(
-    _responder: &mut Option<DisabledUsbHardResponder>,
-) -> Result<Vec<u8>, String> {
-    std::future::pending().await
+/// Starts capturing the next queued device when none is being captured.
+#[cfg_attr(not(feature = "native-tablet"), allow(unused_variables))]
+fn start_next_usb_capture(
+    services: &Arc<dyn crate::services::DeckServices>,
+    queue: &mut crate::runtime::usb::UsbCaptures,
+    capture: &mut Option<PendingUsbCapture>,
+) {
+    #[cfg(feature = "native-tablet")]
+    if capture.is_none() {
+        if let Some((tick, reason)) = queue.start_next() {
+            if let crate::hid_devices::ForwardTick::Device {
+                vendor_id,
+                product_id,
+                serial,
+                ..
+            } = &tick
+            {
+                let future = crate::runtime::usb::held_or_captured_device(
+                    services.as_ref(),
+                    *vendor_id,
+                    *product_id,
+                    serial.clone(),
+                );
+                *capture = Some((tick, reason, future));
+            }
+        }
+    }
+}
+
+/// Sends a per-device record on the bulk lane, in order with the URB
+/// frames.
+fn usb_record(record: &impl serde::Serialize) -> Option<Message> {
+    serde_json::to_string(record).ok().map(Message::Text)
 }
 
 fn abort_on_microphone_cleanup_timeout() -> ! {
@@ -482,6 +527,10 @@ pub struct ConnectOptions {
     pub tablet_input_enabled: bool,
     /// Per-connection tablet mode request.
     pub tablet_mode_requested: TabletModeMsg,
+    /// The device ticked in Settings › USB forwarding: what this
+    /// connection captures for the host, once the Pier's hello shows it
+    /// takes it ([`crate::hid_devices::forward_plan`]).
+    pub usb_forward: crate::hid_devices::ForwardChoice,
     /// Caller-owned lock-free client experience counters.
     pub telemetry: Arc<ClientTelemetry>,
     /// The user's **Exact still image** switch (lossless refinement, ADR
@@ -532,6 +581,7 @@ impl fmt::Debug for ConnectOptions {
             .field("microphone_enabled", &self.microphone_enabled)
             .field("tablet_input_enabled", &self.tablet_input_enabled)
             .field("tablet_mode_requested", &self.tablet_mode_requested)
+            .field("usb_forward", &self.usb_forward)
             .field("display_refresh", &self.display_refresh)
             .field("canvas", &self.canvas)
             .field("account_switch", &self.account_switch)
@@ -568,6 +618,7 @@ impl ConnectOptions {
             microphone_enabled: self.microphone_enabled,
             tablet_input_enabled: self.tablet_input_enabled,
             tablet_mode_requested: self.tablet_mode_requested,
+            usb_forward: self.usb_forward.clone(),
             telemetry: Arc::clone(&self.telemetry),
             exact_still_image: self.exact_still_image,
             keep_desk_private: self.keep_desk_private,
@@ -620,6 +671,9 @@ pub enum SessionEvent {
     CanvasTick,
     PresentationRecoveryRequested,
     ConnectionStatusHint(Option<String>),
+    /// This Deck did not send a device the session ticked (the host's own
+    /// answers arrive as [`Self::Json`] `usb_device_result`).
+    UsbDevice(crate::session_devices::UsbDeviceNews),
     Ended(SessionEnd),
 }
 
@@ -1249,7 +1303,29 @@ pub enum SessionCommand {
     Json(Value),
     Binary(Vec<u8>),
     HardUsbPen(arcen_input::PenEvent),
+    /// Moves a device to the host, or gives one back, during the session
+    /// (a Pier that speaks the per-device records; otherwise ignored).
+    UsbDevice(UsbDeviceCommand),
     Close,
+}
+
+/// A device's move during a session (ADR 0030).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbDeviceCommand {
+    /// Capture the ticked device and attach it on the host, because of
+    /// `reason` (for the Pier's log).
+    Use {
+        tick: crate::hid_devices::ForwardTick,
+        reason: String,
+    },
+    /// Give the device with these ids (and serial number, when given) back
+    /// to this computer.
+    GiveBack {
+        vendor_id: u16,
+        product_id: u16,
+        serial: Option<String>,
+        reason: String,
+    },
 }
 
 #[derive(Clone)]
@@ -2160,7 +2236,8 @@ async fn run_session_correlated(
                     | SessionCommand::AccountSwitch(_)
                     | SessionCommand::Json(_)
                     | SessionCommand::Binary(_)
-                    | SessionCommand::HardUsbPen(_) => {
+                    | SessionCommand::HardUsbPen(_)
+                    | SessionCommand::UsbDevice(_) => {
                         close_bounded(&mut ws, cancellation.cleanup_deadline()).await;
                         return Err(ConnectSmokeError::AuthDeclined);
                     }
@@ -2247,10 +2324,13 @@ async fn run_session_correlated(
 
     let mut clipboard_policy;
     let mut clipboard_reassembler;
-    #[cfg(feature = "native-tablet")]
-    let mut usb_hard_responder: Option<Box<dyn crate::runtime::usb::UsbTabletResponder>> = None;
-    #[cfg(not(feature = "native-tablet"))]
-    let mut usb_hard_responder: Option<DisabledUsbHardResponder> = None;
+    // Every device this session captured, each with its own lifecycle
+    // (ADR 0030); the queue holds the devices to attach after the hello.
+    let mut usb_devices = crate::runtime::usb::UsbDevices::default();
+    let mut usb_attach_queue = crate::runtime::usb::UsbCaptures::default();
+    // A session that ends after the shell gave its devices back holds none.
+    let usb_hold_epoch = crate::runtime::usb::hold_epoch();
+    let mut usb_capture: Option<PendingUsbCapture> = None;
     // SEC-raw-hid: captured from the host's ServerHelloMsg before it is
     // moved into `tx.send(SessionEvent::ServerHello(..))` below. This is
     // half of the mutual negotiation required to ever start the
@@ -2271,16 +2351,36 @@ async fn run_session_correlated(
             ));
             validate_server_transport(&options, &server_hello)?;
             validate_server_region_input(&options, &server_hello)?;
+            // What this connection captures follows from the Pier's hello
+            // (ADR 0030 §6): a ticked tablet only where the Pier offers the
+            // bridge, another ticked device only where it forwards
+            // devices. A tablet that is not captured leaves the pen on
+            // Tablet support, which the hello then asks for.
             #[cfg(feature = "native-tablet")]
-            if options.tablet_mode_requested == TabletModeMsg::UsbTabletBridge {
-                if !server_hello.usb_hard_v1 {
-                    tracing::warn!(
-                        target: crate::log_target::TRANSPORT,
-                        "native tablet bridge unavailable; preserving the requested mode for host negotiation",
-                    );
-                } else {
-                    match options.services.start_usb_tablet_responder().await {
-                        Ok(responder) => usb_hard_responder = Some(responder),
+            {
+                let choice = forwarded_choice(&options);
+                let plan = crate::hid_devices::forward_plan(&choice, &server_hello);
+                usb_devices = crate::runtime::usb::UsbDevices::new(plan.per_device);
+                if plan.tablet {
+                    match crate::runtime::usb::held_or_captured_tablet(
+                        options.services.as_ref(),
+                        &choice,
+                    )
+                    .await
+                    {
+                        // The component picks the tablet itself: one that is
+                        // not the ticked one (that one unplugged, another
+                        // attached) goes back at once, and the pen uses
+                        // Tablet support.
+                        Ok(responder)
+                            if !crate::hid_devices::captured_is_chosen(
+                                &choice,
+                                &responder.device(),
+                            ) =>
+                        {
+                            responder.shutdown().await;
+                        }
+                        Ok(responder) => usb_devices.insert_hello(responder),
                         Err(error) => {
                             tracing::warn!(
                                 target: crate::log_target::TRANSPORT,
@@ -2289,22 +2389,73 @@ async fn run_session_correlated(
                             );
                         }
                     }
+                } else if choice.is_tablet() {
+                    tracing::warn!(
+                        target: crate::log_target::TRANSPORT,
+                        "native tablet bridge unavailable; preserving the requested mode for host negotiation",
+                    );
+                }
+                if plan.per_device {
+                    // Each device is attached on its own after the hello,
+                    // so connecting never waits for a capture.
+                    for tick in plan.devices {
+                        usb_attach_queue.push(tick, "ticked for this host".to_owned());
+                    }
+                } else if let Some(
+                    tick @ crate::hid_devices::ForwardTick::Device {
+                        vendor_id,
+                        product_id,
+                        ..
+                    },
+                ) = plan.devices.into_iter().next()
+                {
+                    // A Pier that forwards but takes one device, in the
+                    // hello, as before.
+                    let serial = match &tick {
+                        crate::hid_devices::ForwardTick::Device { serial, .. } => serial.clone(),
+                        crate::hid_devices::ForwardTick::FirstTablet => None,
+                    };
+                    match crate::runtime::usb::held_or_captured_device(
+                        options.services.as_ref(),
+                        vendor_id,
+                        product_id,
+                        serial,
+                    )
+                    .await
+                    {
+                        Ok(responder) => {
+                            usb_devices.insert_hello(responder);
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::Asked {
+                                    tick,
+                                    handle: arcen_protocol::messages::HELLO_USB_DEVICE,
+                                },
+                            ));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::NotSent {
+                                    tick,
+                                    why: crate::session_devices::NotSent::from_capture_error(
+                                        &error,
+                                    ),
+                                },
+                            ));
+                        }
+                    }
                 }
             }
             if fsm.state_id() == "authenticating" {
                 let _ = fsm.send(ClientEvent::AuthOk);
             }
             let _ = fsm.send(ClientEvent::HelloReceived);
-            #[cfg(feature = "native-tablet")]
-            let usb_hard_device = usb_hard_responder
-                .as_ref()
-                .map(|responder| responder.device());
-            #[cfg(not(feature = "native-tablet"))]
-            let usb_hard_device = None;
+            let usb_hard_device = usb_devices.hello_device();
+            let tablet_mode = asked_tablet_mode(&options, usb_hard_device.as_ref());
             send_client_ready(
                 &mut ws,
                 &options,
                 &session_log_id,
+                tablet_mode,
                 usb_hard_device,
                 Some(&cancellation),
                 Some(&mut close_receiver),
@@ -2427,6 +2578,9 @@ async fn run_session_correlated(
     let mut bulk_disabled = false;
     let outcome = async {
       loop {
+        if !bulk_disabled {
+            start_next_usb_capture(&options.services, &mut usb_attach_queue, &mut usb_capture);
+        }
         if bulk_disabled || clipboard.policy().is_none() {
             clipboard_policy = None;
             if let Some(reassembler) = clipboard_reassembler.as_mut() {
@@ -2479,11 +2633,54 @@ async fn run_session_correlated(
                             send_bounded(&mut ws, message, &cancellation, &mut close_receiver).await?;
                         }
                     }
+                    SessionCommand::UsbDevice(command) => match command {
+                        UsbDeviceCommand::Use { tick, reason } if usb_devices.per_device() => {
+                            usb_attach_queue.push(tick, reason);
+                        }
+                        UsbDeviceCommand::GiveBack {
+                            vendor_id,
+                            product_id,
+                            serial,
+                            reason,
+                        } => {
+                            // Not attached yet: it leaves the queue, or goes
+                            // back the moment its capture finishes. Every
+                            // attached device the tick names goes back too
+                            // (two identical devices without a serial
+                            // number are one tick).
+                            let _ = usb_attach_queue.give_back(vendor_id, product_id, serial.as_deref());
+                            for (record, responder) in
+                                usb_devices.give_back(vendor_id, product_id, serial.as_deref(), &reason)
+                            {
+                                tracing::info!(
+                                    target: crate::log_target::USB,
+                                    vendor_id,
+                                    product_id,
+                                    %reason,
+                                    "giving a forwarded device back to this computer",
+                                );
+                                if let Some(record) = record.as_ref().and_then(usb_record) {
+                                    send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
+                                }
+                                responder.shutdown().await;
+                            }
+                        }
+                        UsbDeviceCommand::Use { tick, .. } => {
+                            tracing::info!(
+                                target: crate::log_target::USB,
+                                "this host takes devices only when connecting; the device waits for the next connection",
+                            );
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::NotSent {
+                                    tick,
+                                    why: crate::session_devices::NotSent::HostNeedsUpdate,
+                                },
+                            ));
+                        }
+                    },
                     SessionCommand::HardUsbPen(event) => {
                         #[cfg(feature = "native-tablet")]
-                        if let Some(responder) = usb_hard_responder.as_mut() {
-                            responder.update_pen(event);
-                        }
+                        usb_devices.update_pen(event);
                         #[cfg(not(feature = "native-tablet"))]
                         {
                             let _ = event;
@@ -2621,19 +2818,91 @@ async fn run_session_correlated(
                     runtime.log_stats(false, "running");
                 }
             }
-            completion = next_usb_hard_completion(&mut usb_hard_responder) => {
-                let completion = completion.map_err(|error| {
-                    ConnectSmokeError::TransportUnavailable(format!(
-                        "physical Hard USB completion failed: {error}"
-                    ))
-                })?;
-                send_bulk(
-                    &workers.bulk_out,
-                    Message::Binary(completion),
-                    &cancellation,
-                    &mut close_receiver,
-                )
-                .await?;
+            completion = usb_devices.next_completion() => {
+                match completion {
+                    Ok(completion) => {
+                        send_bulk(
+                            &workers.bulk_out,
+                            Message::Binary(completion),
+                            &cancellation,
+                            &mut close_receiver,
+                        )
+                        .await?;
+                    }
+                    Err(failure) if failure.handle == arcen_protocol::messages::HELLO_USB_DEVICE => {
+                        return Err(ConnectSmokeError::TransportUnavailable(format!(
+                            "physical Hard USB completion failed: {}",
+                            failure.reason
+                        )));
+                    }
+                    Err(failure) => {
+                        // One device's capture ended: it alone stops.
+                        if let Some((record, responder)) =
+                            usb_devices.detach(failure.handle, &failure.reason)
+                        {
+                            tracing::warn!(
+                                target: crate::log_target::USB,
+                                handle = failure.handle,
+                                reason = %failure.reason,
+                                "a forwarded device's capture ended; the session goes on",
+                            );
+                            if let Some(record) = record.as_ref().and_then(usb_record) {
+                                send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
+                            }
+                            responder.shutdown().await;
+                        }
+                    }
+                }
+            }
+            (tick, reason, captured) = next_usb_capture(&mut usb_capture) => {
+                let attach = usb_attach_queue.finished();
+                match captured {
+                    // Given back while it was being captured: never attached.
+                    Ok(responder) if !attach => responder.shutdown().await,
+                    Ok(responder) => match usb_devices.attach(responder, &reason) {
+                        Ok(record) => {
+                            tracing::info!(
+                                target: crate::log_target::USB,
+                                handle = record.device,
+                                vendor_id = record.usb_device.vendor_id,
+                                product_id = record.usb_device.product_id,
+                                %reason,
+                                "asking the host to attach a forwarded device",
+                            );
+                            // The shell matches the host's answer by this
+                            // handle, as the engine does.
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::Asked {
+                                    tick,
+                                    handle: record.device,
+                                },
+                            ));
+                            if let Some(message) = usb_record(&record) {
+                                send_bulk(&workers.bulk_out, message, &cancellation, &mut close_receiver).await?;
+                            }
+                        }
+                        Err(responder) => responder.shutdown().await,
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            target: crate::log_target::USB,
+                            ?tick,
+                            %error,
+                            "the device could not be captured; it stays on this computer",
+                        );
+                        // A device given back meanwhile needs no word.
+                        if attach {
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::NotSent {
+                                    tick,
+                                    why: crate::session_devices::NotSent::from_capture_error(
+                                        &error,
+                                    ),
+                                },
+                            ));
+                        }
+                    }
+                }
             }
             terminal = workers.ended.recv() => {
                 match terminal {
@@ -2643,8 +2912,9 @@ async fn run_session_correlated(
                         // Clipboard and Hard USB are off for the rest of the
                         // session; the session itself goes on.
                         bulk_disabled = true;
-                        #[cfg(feature = "native-tablet")]
-                        if let Some(responder) = usb_hard_responder.take() {
+                        usb_attach_queue.clear();
+                        usb_capture = None;
+                        for responder in usb_devices.take_all() {
                             responder.shutdown().await;
                         }
                         let _ = tx.send(SessionEvent::ConnectionStatusHint(Some(
@@ -2756,7 +3026,7 @@ async fn run_session_correlated(
                                 if !(result.accepted
                                     && result.active == TabletModeMsg::UsbTabletBridge)
                                 {
-                                    if let Some(responder) = usb_hard_responder.take() {
+                                    if let Some(responder) = usb_devices.take_hello() {
                                         tracing::warn!(
                                             target: crate::log_target::USB,
                                             reason = ?result.reason,
@@ -2764,6 +3034,27 @@ async fn run_session_correlated(
                                         );
                                         responder.shutdown().await;
                                     }
+                                }
+                            }
+                            let _ = tx.send(SessionEvent::Json(value));
+                            continue;
+                        }
+                        if msg_type(&value) == Some(arcen_protocol::messages::USB_DEVICE_RESULT) {
+                            if let Ok(result) = serde_json::from_value::<
+                                arcen_protocol::messages::UsbDeviceResultMsg,
+                            >(value.clone())
+                            {
+                                tracing::info!(
+                                    target: crate::log_target::USB,
+                                    handle = result.device,
+                                    vendor_id = result.vendor_id,
+                                    product_id = result.product_id,
+                                    accepted = result.accepted,
+                                    reason = result.reason.as_str(),
+                                    "host answered for a forwarded device",
+                                );
+                                if let Some(responder) = usb_devices.on_result(&result) {
+                                    responder.shutdown().await;
                                 }
                             }
                             let _ = tx.send(SessionEvent::Json(value));
@@ -2845,33 +3136,67 @@ async fn run_session_correlated(
                         if bytes.first().copied() == Some(FrameType::UsbBridgeUrbSubmit as u8) {
                             #[cfg(feature = "native-tablet")]
                             {
-                                let Some(responder) = usb_hard_responder.as_mut() else {
+                                if usb_devices.is_empty() && !usb_devices.per_device() {
                                     return Err(ConnectSmokeError::TransportUnavailable(
                                         "host sent a Hard USB URB without a captured responder"
                                             .to_owned(),
                                     ));
-                                };
+                                }
                                 let (header, payload) =
                                     arcen_protocol::decode_usb_urb_submit(&bytes).map_err(|error| {
                                         ConnectSmokeError::TransportUnavailable(format!(
                                             "Hard USB submit frame is invalid: {error:?}"
                                         ))
                                     })?;
-                                match responder.submit(header, payload).await.map_err(|error| {
-                                    ConnectSmokeError::TransportUnavailable(format!(
-                                        "Hard USB submit failed: {error}"
-                                    ))
-                                })? {
-                                    crate::runtime::usb::UsbSubmitResult::Immediate(completion) => {
-                                        send_bulk(
-                    &workers.bulk_out,
-                    Message::Binary(completion),
-                                            &cancellation,
-                                            &mut close_receiver,
-                                        )
-                                        .await?;
+                                let reply = match usb_devices.submit(header, payload).await {
+                                    Ok(Some(crate::runtime::usb::UsbSubmitResult::Immediate(completion))) => {
+                                        Some(completion)
                                     }
-                                    crate::runtime::usb::UsbSubmitResult::Pending => {}
+                                    Ok(Some(crate::runtime::usb::UsbSubmitResult::Pending)) => None,
+                                    // A device given back: the Pier's
+                                    // request ends at once.
+                                    Ok(None) => crate::runtime::usb::disconnected_completion(
+                                        header.generation,
+                                        header.urb_id,
+                                    ),
+                                    Err(failure)
+                                        if failure.handle
+                                            == arcen_protocol::messages::HELLO_USB_DEVICE =>
+                                    {
+                                        return Err(ConnectSmokeError::TransportUnavailable(format!(
+                                            "Hard USB submit failed: {}",
+                                            failure.reason
+                                        )));
+                                    }
+                                    Err(failure) => {
+                                        if let Some((record, responder)) =
+                                            usb_devices.detach(failure.handle, &failure.reason)
+                                        {
+                                            tracing::warn!(
+                                                target: crate::log_target::USB,
+                                                handle = failure.handle,
+                                                reason = %failure.reason,
+                                                "a forwarded device failed; it alone stops",
+                                            );
+                                            if let Some(record) = record.as_ref().and_then(usb_record) {
+                                                send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
+                                            }
+                                            responder.shutdown().await;
+                                        }
+                                        crate::runtime::usb::disconnected_completion(
+                                            header.generation,
+                                            header.urb_id,
+                                        )
+                                    }
+                                };
+                                if let Some(completion) = reply {
+                                    send_bulk(
+                                        &workers.bulk_out,
+                                        Message::Binary(completion),
+                                        &cancellation,
+                                        &mut close_receiver,
+                                    )
+                                    .await?;
                                 }
                                 continue;
                             }
@@ -2892,26 +3217,42 @@ async fn run_session_correlated(
                                             "Hard USB cancel frame is invalid: {error:?}"
                                         ))
                                     })?;
-                                let Some(responder) = usb_hard_responder.as_mut() else {
+                                if usb_devices.is_empty() && !usb_devices.per_device() {
                                     return Err(ConnectSmokeError::TransportUnavailable(
                                         "host cancelled a Hard USB URB without a captured responder"
                                             .to_owned(),
                                     ));
+                                }
+                                // `None` means the device will deliver the
+                                // terminal completion asynchronously, or is
+                                // gone.
+                                let completion = match usb_devices.cancel(generation, urb_id).await {
+                                    Ok(completion) => completion,
+                                    Err(failure)
+                                        if failure.handle
+                                            == arcen_protocol::messages::HELLO_USB_DEVICE =>
+                                    {
+                                        return Err(ConnectSmokeError::TransportUnavailable(format!(
+                                            "Hard USB cancellation failed: {}",
+                                            failure.reason
+                                        )));
+                                    }
+                                    Err(failure) => {
+                                        if let Some((record, responder)) =
+                                            usb_devices.detach(failure.handle, &failure.reason)
+                                        {
+                                            if let Some(record) = record.as_ref().and_then(usb_record) {
+                                                send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
+                                            }
+                                            responder.shutdown().await;
+                                        }
+                                        None
+                                    }
                                 };
-                                let completion = responder
-                                    .cancel(generation, urb_id)
-                                    .await
-                                    .map_err(|error| {
-                                        ConnectSmokeError::TransportUnavailable(format!(
-                                            "Hard USB cancellation failed: {error}"
-                                        ))
-                                    })?;
-                                // `None` means the helper will deliver the
-                                // terminal completion asynchronously.
                                 if let Some(completion) = completion {
                                     send_bulk(
-                    &workers.bulk_out,
-                    Message::Binary(completion),
+                                        &workers.bulk_out,
+                                        Message::Binary(completion),
                                         &cancellation,
                                         &mut close_receiver,
                                     )
@@ -3350,9 +3691,16 @@ async fn run_session_correlated(
             errors,
         );
     }
-    #[cfg(feature = "native-tablet")]
-    if let Some(responder) = usb_hard_responder.take() {
-        responder.shutdown().await;
+    // A lost connection keeps the devices that can wait for the next one
+    // (the shell gives them back when it stops retrying); a disconnect gives
+    // every one back.
+    let keep = devices_wait_after(&outcome, cancellation.closed.load(Ordering::Acquire));
+    for responder in usb_devices.take_all() {
+        if keep {
+            crate::runtime::usb::hold_or_release(responder, usb_hold_epoch).await;
+        } else {
+            responder.shutdown().await;
+        }
     }
     let microphone_stop_reason = microphone_teardown_reason(&outcome);
     cancellation.close();
@@ -4285,7 +4633,10 @@ async fn next_sign_in_answer(
             .map_err(|_| ConnectSmokeError::Timeout)?
             .ok_or(ConnectSmokeError::AuthDeclined)?;
         match command {
-            SessionCommand::Json(_) | SessionCommand::Binary(_) | SessionCommand::HardUsbPen(_) => {
+            SessionCommand::Json(_)
+            | SessionCommand::Binary(_)
+            | SessionCommand::HardUsbPen(_)
+            | SessionCommand::UsbDevice(_) => {
                 tracing::debug!(
                     target: crate::log_target::TRANSPORT,
                     "session message queued before sign-in completed was dropped"
@@ -4316,7 +4667,8 @@ where
         | SessionCommand::AccountSwitch(_)
         | SessionCommand::Json(_)
         | SessionCommand::Binary(_)
-        | SessionCommand::HardUsbPen(_) => {
+        | SessionCommand::HardUsbPen(_)
+        | SessionCommand::UsbDevice(_) => {
             close_bounded(ws, cancellation.cleanup_deadline()).await;
             Err(ConnectSmokeError::AuthDeclined)
         }
@@ -4448,7 +4800,16 @@ where
                 let _ = fsm.send(ClientEvent::AuthOk);
             }
             let _ = fsm.send(ClientEvent::HelloReceived);
-            send_client_ready(ws, options, session_log_id, None, None, None).await?;
+            send_client_ready(
+                ws,
+                options,
+                session_log_id,
+                asked_tablet_mode(options, None),
+                None,
+                None,
+                None,
+            )
+            .await?;
             Ok(ConnectSmokeResult {
                 uri: uri.to_string(),
                 server_hello: Some(server_hello),
@@ -4459,10 +4820,33 @@ where
     }
 }
 
+/// The tablet mode the hello asks for: what the connection was made with,
+/// except that a forwarded tablet this connection did not capture asks for
+/// Tablet support (`arcen_input::deck_pen_mode`), and a non-tablet device
+/// never asks for the bridge.
+fn asked_tablet_mode(
+    options: &ConnectOptions,
+    captured: Option<&arcen_protocol::messages::UsbHardDeviceMsg>,
+) -> TabletModeMsg {
+    match options.tablet_mode_requested {
+        TabletModeMsg::UsbTabletBridge => crate::hid_devices::asked_tablet_mode(captured.is_some()),
+        other => other,
+    }
+}
+
+/// The device a connection forwards: the ticked one, or the first tablet
+/// for a connection that asks for the bridge without a device list (the
+/// command-line tools).
+#[cfg_attr(not(feature = "native-tablet"), allow(dead_code))]
+fn forwarded_choice(options: &ConnectOptions) -> crate::hid_devices::ForwardChoice {
+    crate::hid_devices::effective_choice(options.usb_forward.clone(), options.tablet_mode_requested)
+}
+
 async fn send_client_ready<S>(
     ws: &mut S,
     options: &ConnectOptions,
     session_log_id: &CorrelationId,
+    tablet_mode: TabletModeMsg,
     usb_hard_device: Option<arcen_protocol::messages::UsbHardDeviceMsg>,
     cancellation: Option<&SessionCancellation>,
     mut close_receiver: Option<&mut watch::Receiver<bool>>,
@@ -4471,7 +4855,8 @@ where
     S: Sink<Message> + Unpin,
     S::Error: Into<tokio_tungstenite::tungstenite::Error>,
 {
-    let client_hello = client_hello_with_usb_device(options, session_log_id, usb_hard_device);
+    let client_hello =
+        client_hello_with_usb_device(options, session_log_id, tablet_mode, usb_hard_device);
     send_setup_message(
         ws,
         Message::Text(serde_json::to_string(&client_hello)?),
@@ -4496,7 +4881,7 @@ fn client_hello_with_metadata(
     options: &ConnectOptions,
     session_log_id: &CorrelationId,
 ) -> ClientHelloMsg {
-    client_hello_with_usb_device(options, session_log_id, None)
+    client_hello_with_usb_device(options, session_log_id, options.tablet_mode_requested, None)
 }
 
 /// Applies a real (or, in tests, fabricated) [`DecodeCapabilities`] probe
@@ -4543,8 +4928,14 @@ fn apply_decode_capabilities(
 fn client_hello_with_usb_device(
     options: &ConnectOptions,
     session_log_id: &CorrelationId,
+    tablet_mode: TabletModeMsg,
     usb_hard_device: Option<arcen_protocol::messages::UsbHardDeviceMsg>,
 ) -> ClientHelloMsg {
+    // A forwarded tablet the connection fell back from is Tablet support:
+    // its typed pen is offered like any other.
+    let tablet_input_enabled = options.tablet_input_enabled
+        || (tablet_mode == TabletModeMsg::LocalTermination
+            && options.tablet_mode_requested == TabletModeMsg::UsbTabletBridge);
     let network = options
         .services
         .probe_network(&options.host, options.port)
@@ -4580,12 +4971,12 @@ fn client_hello_with_usb_device(
         clipboard_image_c2s: options.clipboard_enabled,
         clipboard_image_s2c: options.clipboard_enabled,
         input_capabilities: macos_input_capabilities(
-            options.tablet_input_enabled,
+            tablet_input_enabled,
             options.services.captures_typed_pen(),
         ),
-        tablet_mode_requested: options.tablet_mode_requested,
+        tablet_mode_requested: tablet_mode,
         tablet_mode_capabilities: macos_tablet_mode_capabilities(
-            options.tablet_input_enabled,
+            tablet_input_enabled,
             options.services.captures_typed_pen(),
             options.services.native_tablet_supported(),
         ),
@@ -4615,6 +5006,13 @@ fn client_hello_with_usb_device(
             .with_network_snapshot(network)
     };
     let hello = apply_decode_capabilities(hello, options.services.decode_capabilities());
+    // A Deck that can capture devices forwards admitted HID devices and
+    // speaks the per-device records (ADR 0030); the Pier decides.
+    let hello = if cfg!(feature = "native-tablet") && options.services.native_tablet_supported() {
+        hello.with_usb_hid_forward_v1().with_usb_hard_devices_v1()
+    } else {
+        hello
+    };
     hello.with_build_identity(options.services.build_identity())
 }
 
@@ -5919,6 +6317,17 @@ pub fn session_end_for(error: &ConnectSmokeError) -> SessionEnd {
     classify_disconnect(error)
 }
 
+/// Whether a session's devices may wait for the next connection: only after
+/// a transient loss, never after the user closed the session (a
+/// disconnect, a give-up, a quit).
+fn devices_wait_after(outcome: &Result<SessionEnd, ConnectSmokeError>, closed: bool) -> bool {
+    !closed
+        && match outcome {
+            Ok(end) => end.transient(),
+            Err(error) => classify_disconnect(error).transient(),
+        }
+}
+
 fn microphone_teardown_reason(outcome: &Result<SessionEnd, ConnectSmokeError>) -> &'static str {
     let reason = match outcome {
         Ok(end) => end.reason,
@@ -6379,6 +6788,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         }
     }
 
@@ -6536,6 +6946,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         };
         let started = Instant::now();
         let error = match open_quic_socket(&options, None, None).await {
@@ -6946,6 +7357,38 @@ mod tests {
         assert_eq!(
             hello.input_capabilities.region_input,
             InputCapabilityAvailability::Available
+        );
+    }
+
+    #[test]
+    fn a_forwarded_tablet_that_was_not_captured_asks_for_tablet_support() {
+        let sid = CorrelationId::from_uuid_v4_bytes([7; 16]);
+        let mut options = transport_test_options();
+        options.tablet_mode_requested = TabletModeMsg::UsbTabletBridge;
+        options.tablet_input_enabled = false;
+        options.usb_forward = crate::hid_devices::ForwardChoice::first_tablet();
+        // Not captured (the Pier offered no bridge, or the component did
+        // not take it): Tablet support, with its typed pen offered.
+        let asked = asked_tablet_mode(&options, None);
+        assert_eq!(asked, TabletModeMsg::LocalTermination);
+        let hello = client_hello_with_usb_device(&options, &sid, asked, None);
+        assert_eq!(hello.tablet_mode_requested, TabletModeMsg::LocalTermination);
+        assert_eq!(
+            hello.input_capabilities,
+            macos_input_capabilities(true, options.services.captures_typed_pen())
+        );
+        // A command line asking for the bridge forwards the first tablet.
+        options.usb_forward = crate::hid_devices::ForwardChoice::nothing();
+        assert_eq!(
+            forwarded_choice(&options),
+            crate::hid_devices::ForwardChoice::first_tablet()
+        );
+        // Another device leaves the pen on Tablet support.
+        options.tablet_mode_requested = TabletModeMsg::LocalTermination;
+        options.usb_forward = crate::hid_devices::ForwardChoice::device(0x1234, 1, None, false);
+        assert_eq!(
+            asked_tablet_mode(&options, None),
+            TabletModeMsg::LocalTermination
         );
     }
 
@@ -7422,6 +7865,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         };
         let mut ws = open_quic_socket(&options, None, None).await.unwrap();
         // `lane_attachment` is consumed by the socket, never seen here.
@@ -7824,6 +8268,24 @@ mod tests {
             error_code: None,
             session_setup_failed: false,
         }
+    }
+
+    #[test]
+    fn devices_wait_only_after_a_transient_loss_never_after_a_close() {
+        let lost = SessionEnd {
+            reason: DisconnectReason::Transient(TransientTransportError::ConnectionReset),
+            message: "reset".to_owned(),
+            observed_at: Instant::now(),
+        };
+        assert!(devices_wait_after(&Ok(lost.clone()), false));
+        // The user disconnected, gave up or quit: every device goes back,
+        // whatever the transport said last.
+        assert!(!devices_wait_after(&Ok(lost), true));
+        assert!(!devices_wait_after(&Ok(SessionEnd::manual()), false));
+        assert!(!devices_wait_after(
+            &Err(ConnectSmokeError::SessionClosed),
+            false
+        ));
     }
 
     #[test]
@@ -8548,6 +9010,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         };
         let debug = format!("{options:?}");
         assert!(debug.contains("<redacted>"));
@@ -8713,6 +9176,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         };
         let auth = auth_response_with_metadata(AuthResponse::none(), &options);
         let hello =
@@ -8779,6 +9243,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         };
         let hello =
             client_hello_with_metadata(&options, &CorrelationId::from_uuid_v4_bytes([0; 16]));
@@ -9139,6 +9604,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         })
         .await
         .unwrap();
@@ -9197,6 +9663,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         });
 
         let event = next_session_event(&mut handle).await;
@@ -9290,6 +9757,7 @@ mod tests {
                 keep_desk_private: true,
                 canvas: crate::canvas::CanvasRequest::Unavailable,
                 account_switch: crate::account_switch::AccountSwitchMode::Off,
+                usb_forward: crate::hid_devices::ForwardChoice::nothing(),
             },
             "03".repeat(32),
         );
@@ -9421,6 +9889,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         });
         let auth_request = next_session_event(&mut handle).await;
         match auth_request {
@@ -9502,6 +9971,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         });
         assert!(matches!(
             next_session_event(&mut handle).await,
@@ -9566,6 +10036,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         })
         .await
         .unwrap_err();
@@ -9637,6 +10108,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         });
         let _ = next_session_event(&mut handle).await;
         handle
@@ -9678,6 +10150,7 @@ mod tests {
             keep_desk_private: true,
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Interactive,
+            usb_forward: crate::hid_devices::ForwardChoice::nothing(),
         }
     }
 

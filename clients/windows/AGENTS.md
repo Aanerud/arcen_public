@@ -157,9 +157,16 @@ the video's DWM deadline: pace it (Stream Statistics uses
 
 ## Native tablet
 
-The Native option stays visible but greyed, with the shared guidance
-strings, until the optional Arcen USB component reports ready, exactly like
-the macOS helper. No silent fallback to Tablet support. The service
+Settings › USB forwarding (shared `screens::settings`) shows the optional
+Arcen USB component's state with the shared guidance strings, exactly like
+the macOS helper, and lists the tablets this PC's HID scan finds
+(`arcen_usb_client::usb_devices`), each with **Prepare this device…** while
+its model needs preparing. A ticked tablet the host cannot take stays on
+this PC and its pen uses Tablet support
+(`arcen_deck_core::hid_devices::ForwardSession`). In a session the shared
+Devices menu (`arcen_deck_core::screens::devices_menu`) is a Win32 popup in
+the menu bar (`shell/menu_bar.rs` `set_devices`) and a menu of the
+fullscreen connection bar (`render_connection_bar`). The service
 (`usb/service`) and the prepare tool (`usb/prepare`) link no UI, transport
 or media crate (checked by `scripts/ci/check-workspace-boundaries.sh`); no
 Arcen kernel driver. The Deck reaches them only through `usb/client`

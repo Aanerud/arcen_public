@@ -132,6 +132,8 @@ fn main() -> ExitCode {
                 if let Some(line) = arcen_pier_linux::usb_bridge::native_tablet_status() {
                     println!("{line}");
                 }
+                arcen_pier_linux::usb_bridge::forwarded::configure(config.hid_devices.as_ref());
+                println!("{}", arcen_pier_linux::usb_bridge::forwarded::status_line());
                 println!(
                     "{}",
                     arcen_media::refine::operator_status_line(
@@ -282,9 +284,16 @@ fn main() -> ExitCode {
     // Native tablet is the administrator's choice (`usb.native_tablet`),
     // fixed for this Pier's lifetime.
     let native_tablet = arcen_pier_linux::usb_bridge::configure_native_tablet(config.native_tablet);
-    // Load Native tablet's controller once, before serving: connections only
+    // Device forwarding is on unless `usb.hid_devices` turns it off.
+    arcen_pier_linux::usb_bridge::forwarded::configure(config.hid_devices.as_ref());
+    // Load the bridge's controller once, before serving: connections only
     // check sysfs, never run modprobe on an async task.
     arcen_pier_linux::usb_bridge::prepare_backend();
+    tracing::info!(
+        target: target::SESSION,
+        "{}",
+        arcen_pier_linux::usb_bridge::forwarded::status_line()
+    );
     // Native tablet's controller belongs to one kernel release: after a
     // kernel update the operator is told the exact package to install.
     if let Some(line) = arcen_pier_linux::usb_bridge::native_tablet_status().filter(|_| {

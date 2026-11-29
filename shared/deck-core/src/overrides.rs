@@ -284,7 +284,7 @@ impl ConnectionOverrides {
             clipboard_enabled: self
                 .effective_clipboard_enabled(app.clipboard_enabled)
                 .value,
-            ..*app
+            ..app.clone()
         }
     }
 

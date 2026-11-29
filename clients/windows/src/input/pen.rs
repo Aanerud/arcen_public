@@ -44,6 +44,8 @@ pub(super) struct Pen {
     mapper: WindowsInkMapper,
     sequence: u64,
     last: (f64, f64),
+    /// Level 3 button edges of what was sent, from the first event on.
+    button_edges: Option<arcen_observability::usb_forward::PenButtonLog>,
 }
 
 impl Pen {
@@ -100,6 +102,7 @@ impl Pen {
             let metadata = self.metadata(epoch);
             if let Some(event) = self.mapper.on_sample(sample, image, metadata) {
                 self.last = (event.x, event.y);
+                self.note_buttons(&event);
                 emit(event);
             }
         }
@@ -139,6 +142,7 @@ impl Pen {
                         buttons = event.buttons,
                         "pen button from the tablet driver's mouse click"
                     );
+                    self.note_buttons(&event);
                     emit(event);
                 }
                 Some(LRESULT(0))
@@ -157,7 +161,24 @@ impl Pen {
     /// range.
     pub(super) fn leave(&mut self, epoch: Instant) -> Option<PenEvent> {
         let metadata = self.metadata(epoch);
-        self.mapper.leave_at(self.last.0, self.last.1, metadata)
+        let event = self.mapper.leave_at(self.last.0, self.last.1, metadata)?;
+        self.note_buttons(&event);
+        Some(event)
+    }
+
+    fn note_buttons(&mut self, event: &PenEvent) {
+        self.button_edges
+            .get_or_insert_with(|| {
+                arcen_observability::usb_forward::PenButtonLog::new(
+                    arcen_observability::usb_forward::ForwardSide::Deck,
+                    "tablet_support",
+                )
+            })
+            .observe(
+                event.buttons,
+                event.touching,
+                event.tool == arcen_input::PenTool::Eraser,
+            );
     }
 
     fn metadata(&mut self, epoch: Instant) -> LowLatencyMetadata {

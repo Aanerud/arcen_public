@@ -49,6 +49,7 @@ arcen-input.workspace = true
 arcen-usb-client = { path = "usb/client" }
 # platform: DeckServices, audio, clipboard, displays, logging. Every package
 # below is already in Cargo.lock through the macOS Deck.
+arcen-observability.workspace = true
 arcen-telemetry.workspace = true
 tracing.workspace = true
 # core: `show` wipes the credentials it read.

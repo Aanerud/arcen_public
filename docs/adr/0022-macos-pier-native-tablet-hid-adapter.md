@@ -270,24 +270,35 @@ what `arcen_usb_bridge::HidPublishPolicy::PenAndVendorOnly` allows
   — never Keyboard/Keypad, Consumer, Telephony or Generic Desktop
   system-control usages, even inside a pen or vendor collection;
 * Apple's own vendor pages that macOS's `IOHIDEventDriver` turns into events
-  are refused anywhere (`APPLE_EVENT_PAGES`: `0xFF00` vendor messages and
-  Touch Bar, `0xFF01` vendor keyboard — Spotlight, Launchpad, Fn,
-  brightness, Mission Control —, `0xFF02` mouse, `0xFF0C` motion, `0xFF11`/
-  `0xFF12` Touch Bar, `0xFF50` filtered events, `0xFF60` multitouch, `0x00FF`
-  top case; values from Apple's open-source IOHIDFamily usage tables). Newer
-  Apple pages whose values Apple no longer publishes are covered by the
-  own-page rule, and the keyboard-like Apple pages act only on a device with
-  `AppleVendorSupported`, a property the injector never sets;
+  are refused anywhere (`APPLE_EVENT_PAGES`: `0xFF01` vendor keyboard —
+  Spotlight, Launchpad, Fn, brightness, Mission Control —, `0xFF02` mouse,
+  `0xFF0C` motion, `0xFF11`/`0xFF12` Touch Bar, `0xFF50` filtered events,
+  `0xFF60` multitouch, `0x00FF` top case; values from Apple's open-source
+  IOHIDFamily usage tables). Newer Apple pages whose values Apple no longer
+  publishes are covered by the own-page rule, and the keyboard-like Apple
+  pages act only on a device with `AppleVendorSupported`, a property the
+  injector never sets;
+* on page `0xFF00` only the Apple-assigned collection usages are refused:
+  `0x04` (an ambient-light and colour sensor), `0x16` (the Touch Bar),
+  `0x23` (vendor messages), and `0x17` (an NX event, which macOS turns into
+  pointer events) inside `0x23`. Other vendor data on `0xFF00` inside an
+  admitted collection is allowed. *Amended 2026-11-28 by
+  [ADR 0030](0030-generic-device-passthrough.md) decision 6:* the policy
+  shipped in 0.19.0 refused page `0xFF00` anywhere. That was Arcen's own
+  review hardening, not a macOS limit; macOS checks
+  only the entitlement. The code follows with ADR 0030's macOS phase;
 * anything the bounded parser cannot read is withheld.
 
 Withheld interfaces stay authorized (the guard holds the device to all of
 them) and are enumerated with the device, but get no `IOHIDUserDevice` and
 are never polled; the negotiation log lists them with the reason. A device
 with nothing publishable is refused at the handshake. For an Intuos5 only the
-pen interface (`0xFF0D`) is published; touch is withheld because Wacom uses
-`0xFF00`, which is also Apple's vendor page, and the boot mouse because it is
-a mouse. A tablet's express keys, where they are a keyboard interface, and
-finger touch on such a tablet do not work on a macOS Pier.
+pen interface (`0xFF0D`) is published; under the 0.19.0 rule touch is
+withheld because Wacom uses `0xFF00`, and the boot mouse because it is a
+mouse. Under the amended rule touch is published unless its collection
+usage is one of Apple's; that it then stays inert is a Phase 0 check of
+ADR 0030. A tablet's express keys, where they are a keyboard interface, do
+not work on a macOS Pier.
 
 ### 6. Isolation and lifecycle
 
