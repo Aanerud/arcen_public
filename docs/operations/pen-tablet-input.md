@@ -13,10 +13,11 @@ whoever made it; no step below depends on the tablet's brand.
   with its own macOS driver installed and running if the maker ships one.
 - An Arcen Pier reachable over a direct QUIC connection: Linux, Windows
   (`arcen-pier.exe` as the LocalSystem service) or macOS.
-- The saved connection set to **Tablet support** (the default,
-  `tablet_mode_requested = local_termination`; see
-  `clients/macos/SETTINGS.md`) unless a step below explicitly switches to
-  **Mouse only** to exercise fallback behavior.
+- No tablet ticked in **Settings › USB forwarding**, so the pen uses
+  **Tablet support** (`tablet_mode_requested = local_termination`; see
+  `clients/macos/SETTINGS.md`). Mouse only is gone; to exercise the mouse
+  fallback, connect to a host without a typed pen (a headless Wayland
+  desktop) and check that **Settings › Input › Pen** names it.
 
 Bridge mode operational note: Native tablet (USB bridged) — wire token
 `wacom_usb_bridge`, a legacy name for a vendor-neutral mode — is visible in Deck settings,

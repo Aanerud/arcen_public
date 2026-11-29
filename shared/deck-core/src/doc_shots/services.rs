@@ -133,6 +133,35 @@ impl DeckServices for DocShotServices {
         Some(arcen_usb_bridge::NativeUsbComponentState::NotInstalled)
     }
 
+    fn usb_devices(&self) -> Option<Result<Vec<crate::hid_devices::AttachedDevice>, String>> {
+        use arcen_usb_bridge::InterfaceReportDescriptor;
+        use arcen_usb_bridge::descriptor_fixtures::{BOOT_KEYBOARD, GAMEPAD, WINDOWS_STYLE_PEN};
+        // Illustrative devices: a pen tablet, a game pad, a keyboard.
+        let device = |key: &str, name: &str, product_id, descriptor: &[u8]| {
+            crate::hid_devices::AttachedDevice {
+                key: key.to_owned(),
+                name: name.to_owned(),
+                admission: arcen_usb_bridge::classify_claimed_device(
+                    0,
+                    &[InterfaceReportDescriptor {
+                        interface: 0,
+                        descriptor: descriptor.to_vec(),
+                    }],
+                ),
+                vendor_id: 0x1209,
+                product_id,
+                link: crate::hid_devices::DeviceLink::Usb,
+                needs_preparing: false,
+                serial: None,
+            }
+        };
+        Some(Ok(vec![
+            device("tablet", "Studio tablet", 1, WINDOWS_STYLE_PEN),
+            device("pad", "Game pad", 2, GAMEPAD),
+            device("keyboard", "Keyboard", 3, BOOT_KEYBOARD),
+        ]))
+    }
+
     fn default_support_folder(&self) -> Option<PathBuf> {
         Some(self.join(&["Desktop"]))
     }

@@ -269,6 +269,11 @@ pub fn build_server_hello(
         desk_privacy: desk_privacy_status(cfg, session).map(|status| status.token().to_owned()),
     }
     .with_build_identity(crate::build_identity())
+    // Device forwarding (ADR 0030): on by default, for any session with a
+    // user, and any number of devices up to the safety bound, each with its
+    // own lifecycle.
+    .with_usb_hid_forward(crate::usb_bridge::forwarded::offered(session))
+    .with_usb_hard_devices(crate::usb_bridge::forwarded::max_devices())
 }
 
 fn served_encoder_backend_label(

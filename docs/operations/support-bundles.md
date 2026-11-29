@@ -251,6 +251,31 @@ Redaction, on top of the Pier rules above:
 - Clipboard contents, credentials and typed text are never collected; the
   manifest lists them as omitted.
 
+## USB forwarding records in a bundle
+
+The USB forwarding records ([Monitoring § 8](monitoring.md#8-usb-forwarding-records))
+are canonical log records, so a bundle keeps them as written, pseudonymized
+like every other record. Where each side writes them:
+
+| Side | Log | In its bundle |
+| --- | --- | --- |
+| macOS and Windows Deck | `arcen-client.log` | Yes |
+| Linux Pier | `/var/log/arcen/arcen-pier.log` | Yes |
+| Windows Pier | The session agent's log, `logs\sessions\arcen-session-agent-<sid>.log` | Yes |
+| macOS Pier | The user's agent log, `~/Library/Logs/Arcen/Pier` | No: collect it with `ditto -c -k --keepParent ~/Library/Logs/Arcen/Pier pier-user-logs.zip` |
+
+A Deck's USB component writes its own counters to its own log (the macOS
+helper's standard error, the Windows USB service's `service.log`), which no
+bundle holds.
+
+Treat a bundle made at Level 3, from either side, as a record of everything
+typed and pressed: its log holds every report the forwarded device sent and
+every pen button edge, and the macOS Deck's also every key it sent, the
+Windows Pier's every key it typed into the session (the Windows Deck, the
+Linux Pier and the macOS Pier write no keys today). Review such a bundle
+before sharing it, and lower the level after the test. [Testing USB forwarding](testing-usb-forwarding.md) shows how
+to compare a Deck's bundle with a Pier's.
+
 ## Public summary and sealed bundles
 
 A bundle is never meant for a public place, such as an issue tracker. Two

@@ -32,16 +32,82 @@ use arcen_protocol::{
     FrameType, UsbUrbSubmitHeader, decode_usb_urb_complete, encode_usb_urb_cancel,
     encode_usb_urb_submit,
 };
+use arcen_usb_bridge::forward_trace::FrameObserver;
 use arcen_usb_bridge::{
     AttachmentGeneration, BridgedHidDevice, HidPublishPolicy, HidReportFailure, HidReportRequest,
     HostPenBridge, HostPenBridgeOutput, HostPenNote, HostPenRoute, HostPenSample,
     InterfaceReportDescriptor, NoPenInterface, PenReportLayout, PenTabletProfile, PublishRefusal,
     UrbId, UsbDeviceId,
 };
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How often a session polls its attachment ([`BridgedPenSession::poll`]).
 pub const BRIDGED_PEN_POLL: Duration = Duration::from_millis(100);
+/// How long an attachment that ended while the Deck is still there keeps its
+/// forwarding log open for the answers to its last frames ([`EndingLog`]).
+pub const END_DRAIN: Duration = Duration::from_secs(2);
+
+/// The forwarding log of an attachment that ended while the Deck is still
+/// there. Its last frames (the cancellations, a mode restore) are still
+/// answered by the Deck, which logs those answers; this records them too and
+/// reports the end once nothing is outstanding, or at [`END_DRAIN`], so the
+/// Pier's counters agree with the Deck's instead of counting the answers as
+/// lost. Dropped earlier, it reports the end then.
+#[derive(Debug)]
+pub struct EndingLog {
+    observer: Option<Arc<dyn FrameObserver>>,
+    reason: String,
+    failure: bool,
+    deadline: Instant,
+}
+
+impl EndingLog {
+    /// Whether `bytes` is an answer this log records.
+    #[must_use]
+    pub fn takes(bytes: &[u8]) -> bool {
+        BridgedPenSession::takes(bytes)
+    }
+
+    /// When the log reports the end at the latest.
+    #[must_use]
+    pub const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// One answer from the Deck; `true` once the end was reported.
+    pub fn on_deck_frame(&mut self, bytes: &[u8], now: Instant) -> bool {
+        if let Some(observer) = &self.observer {
+            observer.frame(bytes);
+        }
+        self.poll(now)
+    }
+
+    /// Reports the end when nothing is outstanding or the deadline passed;
+    /// `true` once it was reported.
+    pub fn poll(&mut self, now: Instant) -> bool {
+        let done = self
+            .observer
+            .as_ref()
+            .is_none_or(|observer| observer.outstanding() == 0 || now >= self.deadline);
+        if done {
+            self.finish();
+        }
+        done
+    }
+
+    fn finish(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            observer.ended(&self.reason, self.failure);
+        }
+    }
+}
+
+impl Drop for EndingLog {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
 
 /// A device a host agreed to present.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +550,8 @@ pub struct BridgedPenStep {
 #[derive(Debug)]
 pub struct BridgedPenSession {
     bridge: HostPenBridge,
+    /// Sees every frame in and out, once (the platform's forwarding log).
+    observer: Option<Arc<dyn FrameObserver>>,
 }
 
 impl BridgedPenSession {
@@ -499,6 +567,22 @@ impl BridgedPenSession {
         generation: AttachmentGeneration,
         now: Instant,
     ) -> Result<(Self, BridgedPenStep), String> {
+        Self::start_observed(tablet, policy, generation, now, None)
+    }
+
+    /// [`Self::start`], with `observer` told of the attachment and of every
+    /// frame it sends and takes in.
+    ///
+    /// # Errors
+    ///
+    /// Why the attachment could not start.
+    pub fn start_observed(
+        tablet: &AuthorizedTablet,
+        policy: HidPublishPolicy,
+        generation: AttachmentGeneration,
+        now: Instant,
+        observer: Option<Arc<dyn FrameObserver>>,
+    ) -> Result<(Self, BridgedPenStep), String> {
         let bridge = HostPenBridge::new(
             tablet.identity,
             tablet.report_descriptors.clone(),
@@ -507,11 +591,18 @@ impl BridgedPenSession {
             generation,
         )
         .map_err(|error| error.to_string())?;
-        let mut session = Self { bridge };
+        if let Some(observer) = &observer {
+            let (kept, hidden) = tablet.kept_and_hidden();
+            observer.attached(generation, &kept, &hidden);
+            for (interface, refusal) in &tablet.withheld {
+                observer.withheld(*interface, refusal);
+            }
+        }
+        let mut session = Self { bridge, observer };
         let outputs = session
             .bridge
             .start(now)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| session.failure(&error))?;
         let step = session.step(outputs, now)?;
         Ok((session, step))
     }
@@ -528,6 +619,9 @@ impl BridgedPenSession {
     ///
     /// Why the attachment ended.
     pub fn on_deck_frame(&mut self, bytes: &[u8], now: Instant) -> Result<BridgedPenStep, String> {
+        if let Some(observer) = &self.observer {
+            observer.frame(bytes);
+        }
         let (header, payload) = decode_usb_urb_complete(bytes)
             .map_err(|error| format!("malformed USB completion: {error:?}"))?;
         if header.generation != self.bridge.generation() {
@@ -536,7 +630,7 @@ impl BridgedPenSession {
         let outputs = self
             .bridge
             .on_completion(header.urb_id, header.status, payload, now)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| self.failure(&error))?;
         self.step(outputs, now)
     }
 
@@ -547,7 +641,10 @@ impl BridgedPenSession {
     ///
     /// Why the attachment ended.
     pub fn poll(&mut self, now: Instant) -> Result<BridgedPenStep, String> {
-        let outputs = self.bridge.poll(now).map_err(|error| error.to_string())?;
+        let outputs = self
+            .bridge
+            .poll(now)
+            .map_err(|error| self.failure(&error))?;
         self.step(outputs, now)
     }
 
@@ -560,7 +657,7 @@ impl BridgedPenSession {
         let outputs = self
             .bridge
             .devices_created(now)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| self.failure(&error))?;
         self.step(outputs, now)
     }
 
@@ -596,14 +693,16 @@ impl BridgedPenSession {
             .step(outputs, now)
             .map(|step| step.frames)
             .unwrap_or_default();
-        frames.extend(self.cancel_frames(keep));
+        frames.extend(self.cancel_frames(keep, true));
         (frames, pens)
     }
 
     /// The cancellations of an attachment dropped without [`Self::end`].
+    /// The link to the Deck is going away and they are not sent, so the
+    /// observer is not told of them.
     #[must_use]
     pub fn shutdown(&mut self) -> Vec<Vec<u8>> {
-        self.cancel_frames(None)
+        self.cancel_frames(None, false)
     }
 
     /// The bridge, for counters and log lines.
@@ -612,13 +711,62 @@ impl BridgedPenSession {
         &self.bridge
     }
 
-    fn cancel_frames(&mut self, keep: Option<UrbId>) -> Vec<Vec<u8>> {
+    /// Why the attachment ended, in words; a guard violation is also told
+    /// to the observer as the typed value it is.
+    fn failure(&self, error: &arcen_usb_bridge::HidHostError) -> String {
+        if let (arcen_usb_bridge::HidHostError::Guard(violation), Some(observer)) =
+            (error, &self.observer)
+        {
+            observer.guard_violation(violation);
+        }
+        error.to_string()
+    }
+
+    /// Tells the observer the attachment ended; `failure` when a forwarding
+    /// failure ended it. Call it once, after the last frames, when the link
+    /// to the Deck is going away.
+    pub fn notify_ended(&self, reason: &str, failure: bool) {
+        if let Some(observer) = &self.observer {
+            observer.ended(reason, failure);
+        }
+    }
+
+    /// [`Self::notify_ended`] for an attachment that ended while the Deck is
+    /// still there, after [`Self::end`]'s frames: the end is reported now
+    /// when nothing is outstanding, otherwise by the returned log once the
+    /// Deck answered the last frames ([`EndingLog`]).
+    #[must_use]
+    pub fn ending_log(&self, reason: &str, failure: bool, now: Instant) -> Option<EndingLog> {
+        let observer = self.observer.as_ref()?;
+        let mut log = EndingLog {
+            observer: Some(Arc::clone(observer)),
+            reason: reason.to_owned(),
+            failure,
+            deadline: now + END_DRAIN,
+        };
+        (!log.poll(now)).then_some(log)
+    }
+
+    fn cancel_frames(&mut self, keep: Option<UrbId>, observed: bool) -> Vec<Vec<u8>> {
         let generation = self.bridge.generation();
-        self.bridge
+        let frames: Vec<Vec<u8>> = self
+            .bridge
             .shutdown(keep)
             .into_iter()
             .map(|urb| encode_usb_urb_cancel(generation, urb).to_vec())
-            .collect()
+            .collect();
+        if observed {
+            self.observe(&frames);
+        }
+        frames
+    }
+
+    fn observe(&self, frames: &[Vec<u8>]) {
+        if let Some(observer) = &self.observer {
+            for frame in frames {
+                observer.frame(frame);
+            }
+        }
     }
 
     fn step(
@@ -663,7 +811,22 @@ impl BridgedPenSession {
             step.positions.push(host_pen_sample(&sample, now));
         }
         step.notes = self.bridge.take_notes();
+        self.observe(&step.frames);
         Ok(step)
+    }
+}
+
+impl AuthorizedTablet {
+    /// The interfaces the host uses (published, or the pen it reads) and
+    /// the ones it leaves alone, for the forwarding log.
+    #[must_use]
+    pub fn kept_and_hidden(&self) -> (Vec<u8>, Vec<u8>) {
+        self.report_descriptors
+            .iter()
+            .map(|claim| claim.interface)
+            .partition(|interface| {
+                *interface == self.pen_interface || self.published.contains(interface)
+            })
     }
 }
 
@@ -742,6 +905,9 @@ pub struct NativeTabletAttachment {
     session: Option<BridgedPenSession>,
     result: TabletModeResultMsg,
     started: Instant,
+    /// The forwarding log of an attachment that ended while the Deck is
+    /// still there, until the Deck answered its last frames.
+    ending: Option<EndingLog>,
 }
 
 impl NativeTabletAttachment {
@@ -755,20 +921,41 @@ impl NativeTabletAttachment {
         generation: AttachmentGeneration,
         now: Instant,
     ) -> (Self, NativeTabletOutput) {
+        Self::start_observed(tablet, result, policy, generation, now, None)
+    }
+
+    /// [`Self::start`], with `observer` told of the attachment, every frame
+    /// in and out, and its end.
+    #[must_use]
+    pub fn start_observed(
+        tablet: Option<&AuthorizedTablet>,
+        result: &TabletModeResultMsg,
+        policy: HidPublishPolicy,
+        generation: AttachmentGeneration,
+        now: Instant,
+        observer: Option<Arc<dyn FrameObserver>>,
+    ) -> (Self, NativeTabletOutput) {
         let mut attachment = Self {
             session: None,
             result: result.clone(),
             started: now,
+            ending: None,
         };
         let Some(tablet) = tablet else {
             return (attachment, NativeTabletOutput::default());
         };
-        match contained(|| BridgedPenSession::start(tablet, policy, generation, now)) {
+        let start_observer = observer.clone();
+        match contained(|| {
+            BridgedPenSession::start_observed(tablet, policy, generation, now, start_observer)
+        }) {
             Ok((session, step)) => {
                 attachment.session = Some(session);
                 (attachment, step.into())
             }
             Err(reason) => {
+                if let Some(observer) = observer {
+                    observer.ended(&reason, true);
+                }
                 let output = attachment.ended_output(reason, None);
                 (attachment, output)
             }
@@ -781,22 +968,47 @@ impl NativeTabletAttachment {
         self.session.is_some()
     }
 
-    /// Whether `bytes` is a USB completion this session must handle.
+    /// Whether [`Self::poll`] still has work: a running attachment, or the
+    /// forwarding log of one that ended, waiting for the Deck's last answers.
+    #[must_use]
+    pub const fn needs_poll(&self) -> bool {
+        self.is_active() || self.ending.is_some()
+    }
+
+    /// Whether `bytes` is a USB completion this session must handle (also,
+    /// for the forwarding log, an answer to an ended attachment's last
+    /// frames).
     #[must_use]
     pub fn takes(&self, bytes: &[u8]) -> bool {
-        self.is_active() && BridgedPenSession::takes(bytes)
+        self.needs_poll() && BridgedPenSession::takes(bytes)
     }
 
     /// One USB completion from the Deck.
     #[must_use]
     pub fn on_deck_frame(&mut self, bytes: &[u8], now: Instant) -> NativeTabletOutput {
+        if self.session.is_none() {
+            if self
+                .ending
+                .as_mut()
+                .is_some_and(|ending| ending.on_deck_frame(bytes, now))
+            {
+                self.ending = None;
+            }
+            return NativeTabletOutput::default();
+        }
         self.run(now, |session| session.on_deck_frame(bytes, now))
     }
 
     /// Deadlines and a pen that left by going quiet; call it every
-    /// [`BRIDGED_PEN_POLL`] while active.
+    /// [`BRIDGED_PEN_POLL`] while [`Self::needs_poll`].
     #[must_use]
     pub fn poll(&mut self, now: Instant) -> NativeTabletOutput {
+        if self.session.is_none() {
+            if self.ending.as_mut().is_some_and(|ending| ending.poll(now)) {
+                self.ending = None;
+            }
+            return NativeTabletOutput::default();
+        }
         self.run(now, |session| session.poll(now))
     }
 
@@ -824,10 +1036,21 @@ impl NativeTabletAttachment {
     /// that touches only the Deck's tablet. The Deck is told.
     #[must_use]
     pub fn end(&mut self, reason: &str, release: bool, now: Instant) -> NativeTabletOutput {
+        self.end_because(reason, release, now, false)
+    }
+
+    fn end_because(
+        &mut self,
+        reason: &str,
+        release: bool,
+        now: Instant,
+        failure: bool,
+    ) -> NativeTabletOutput {
         let Some(mut session) = self.session.take() else {
             return NativeTabletOutput::default();
         };
         let (frames, pens) = contained(|| Ok(session.end(release, now))).unwrap_or_default();
+        self.ending = session.ending_log(reason, failure, now);
         let counts = self.counts(&session);
         NativeTabletOutput {
             frames,
@@ -839,8 +1062,10 @@ impl NativeTabletAttachment {
     /// Stops without telling the Deck (its link is going away): the
     /// counters, when an attachment was running.
     pub fn shutdown(&mut self) -> Option<NativeTabletCounts> {
+        self.ending = None;
         let mut session = self.session.take()?;
         let _ = contained(|| Ok(session.shutdown()));
+        session.notify_ended("the session ended", false);
         Some(self.counts(&session))
     }
 
@@ -854,7 +1079,7 @@ impl NativeTabletAttachment {
         };
         match contained(|| step(session)) {
             Ok(step) => step.into(),
-            Err(reason) => self.end(&reason, true, now),
+            Err(reason) => self.end_because(&reason, true, now, true),
         }
     }
 

@@ -425,6 +425,7 @@ impl DeckWindow {
             .set_keyboard_status(&self.launcher.session_status_line());
         self.menu_bar
             .set_switch_chord(self.launcher.keyboard_switch());
+        self.menu_bar.set_devices(self.launcher.devices_menu());
         self.backdrop.set_fill(if self.launcher.in_session() {
             egui::Color32::BLACK
         } else {

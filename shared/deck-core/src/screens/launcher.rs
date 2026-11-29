@@ -71,13 +71,33 @@ const ICON_SIDE: f32 = 28.0;
 const VERTICAL_PADDING: i8 = 4;
 const HORIZONTAL_PADDING: i8 = 14;
 
+/// The bar's actions: Help only while a connection is starting (Settings
+/// can't be opened during a session; a change there would apply from the
+/// next connection anyway), Help and Settings otherwise.
+#[must_use]
+pub const fn launcher_actions(connecting: bool) -> &'static [TopBarAction] {
+    if connecting {
+        &[TopBarAction::Help]
+    } else {
+        &TopBarAction::ALL
+    }
+}
+
 /// Draws the launcher bar across the full width; returns the action
 /// clicked.
 pub fn render_launcher_top_bar(ui: &mut egui::Ui) -> Option<TopBarAction> {
+    render_launcher_top_bar_with(ui, &TopBarAction::ALL)
+}
+
+/// The launcher bar with `actions` only ([`launcher_actions`]).
+pub fn render_launcher_top_bar_with(
+    ui: &mut egui::Ui,
+    actions: &[TopBarAction],
+) -> Option<TopBarAction> {
     let mut clicked = None;
     bar(ui, |ui| {
         // Right to left: the last action is the rightmost.
-        for action in TopBarAction::ALL.into_iter().rev() {
+        for action in actions.iter().copied().rev() {
             if toolbar_icon(ui, action).clicked() {
                 clicked = Some(action);
             }

@@ -15,9 +15,10 @@ use arcen_deck_core::screens::wording::{DeckPlatform, chord};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, CreatePopupMenu, DrawMenuBar, EnableMenuItem, HMENU, MF_BYCOMMAND,
-    MF_ENABLED, MF_GRAYED, MF_POPUP, MF_RIGHTJUSTIFY, MF_SEPARATOR, MF_STRING, ModifyMenuW,
-    SetMenu, WM_COMMAND,
+    AppendMenuW, CreateMenu, CreatePopupMenu, DeleteMenu, DrawMenuBar, EnableMenuItem,
+    GetMenuItemCount, HMENU, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_ENABLED, MF_GRAYED,
+    MF_POPUP, MF_RIGHTJUSTIFY, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, ModifyMenuW, SetMenu,
+    WM_COMMAND,
 };
 use windows::core::HSTRING;
 
@@ -26,6 +27,12 @@ const FIRST_ID: usize = 0x4100;
 /// The keyboard indicator at the bar's right end.
 const STATUS_ID: usize = FIRST_ID - 1;
 const SUBCLASS_ID: usize = 0x4152_4d42; // "ARMB"
+/// The Devices menu's boxes: id = `FIRST_DEVICE_ID` + the device's id in
+/// the session (menu ids are 16 bits).
+const FIRST_DEVICE_ID: usize = 0x6000;
+const MAX_DEVICE_IDS: usize = 0x1000;
+/// The Devices menu's lines that are not boxes.
+const DEVICE_LINE_ID: usize = FIRST_DEVICE_ID - 1;
 
 struct Installed {
     commands: Vec<MenuCommand>,
@@ -34,6 +41,8 @@ struct Installed {
 
 static INSTALLED: OnceLock<Installed> = OnceLock::new();
 static QUEUE: Mutex<Vec<MenuCommand>> = Mutex::new(Vec::new());
+/// Each box of the Devices menu as shown: its device's id and its tick.
+static DEVICE_BOXES: Mutex<Vec<(u16, bool)>> = Mutex::new(Vec::new());
 
 /// The window's menu bar.
 #[derive(Debug)]
@@ -45,6 +54,9 @@ pub(super) struct MenuBar {
     status: String,
     /// The keyboard switch's chord the keyboard item shows.
     switch: arcen_input::keyboard::KeyboardSwitchChord,
+    /// The Devices menu, and what it shows now.
+    devices: HMENU,
+    devices_shown: Option<Option<arcen_deck_core::session_devices::DevicesMenu>>,
 }
 
 fn wide(text: &str) -> HSTRING {
@@ -59,6 +71,7 @@ impl MenuBar {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let mut commands = Vec::new();
+        let mut devices = HMENU::default();
         // SAFETY: plain Win32 menu construction on the window's thread; the
         // menu handles are owned by the window once `SetMenu` succeeds.
         let menu = unsafe {
@@ -75,6 +88,8 @@ impl MenuBar {
                         MenuEntry::Command(command) => {
                             append_command(popup, *command, &mut commands)?;
                         }
+                        // Filled by the session (`set_devices`).
+                        MenuEntry::Devices => devices = popup,
                         MenuEntry::Submenu {
                             title,
                             commands: items,
@@ -120,7 +135,75 @@ impl MenuBar {
             session_active: None,
             status: String::new(),
             switch: arcen_input::keyboard::KeyboardSwitchChord::DEFAULT,
+            devices,
+            devices_shown: None,
         })
+    }
+
+    /// Fills the Devices menu: the quiet first line, then one box per
+    /// device with its short line under it (the shared
+    /// `arcen_deck_core::session_devices::DevicesMenu`); `None` outside a
+    /// session.
+    pub(super) fn set_devices(
+        &mut self,
+        menu: Option<arcen_deck_core::session_devices::DevicesMenu>,
+    ) {
+        if self.devices_shown.as_ref() == Some(&menu) || self.devices.is_invalid() {
+            return;
+        }
+        let mut boxes = Vec::new();
+        // SAFETY: the Devices menu belongs to this window, on its thread.
+        unsafe {
+            while GetMenuItemCount(self.devices) > 0 {
+                if DeleteMenu(self.devices, 0, MF_BYPOSITION).is_err() {
+                    break;
+                }
+            }
+            let lead = menu.as_ref().map_or(
+                arcen_deck_core::session_devices::NOT_CONNECTED_LINE,
+                |menu| menu.lead.as_str(),
+            );
+            let _ = AppendMenuW(
+                self.devices,
+                MF_STRING | MF_GRAYED,
+                DEVICE_LINE_ID,
+                &wide(lead),
+            );
+            for device in menu.iter().flat_map(|menu| &menu.devices) {
+                let index = usize::from(device.id);
+                let id = if index < MAX_DEVICE_IDS {
+                    boxes.push((device.id, device.ticked));
+                    FIRST_DEVICE_ID + index
+                } else {
+                    DEVICE_LINE_ID
+                };
+                let flags = MF_STRING
+                    | if device.ticked {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    }
+                    | if device.enabled && id != DEVICE_LINE_ID {
+                        MF_ENABLED
+                    } else {
+                        MF_GRAYED
+                    };
+                let _ = AppendMenuW(self.devices, flags, id, &wide(&device.name));
+                if let Some(line) = &device.line {
+                    let _ = AppendMenuW(
+                        self.devices,
+                        MF_STRING | MF_GRAYED,
+                        DEVICE_LINE_ID,
+                        &wide(&format!("    {line}")),
+                    );
+                }
+            }
+            let _ = DrawMenuBar(self.hwnd);
+        }
+        if let Ok(mut shown) = DEVICE_BOXES.lock() {
+            *shown = boxes;
+        }
+        self.devices_shown = Some(menu);
     }
 
     /// Shows the keyboard switch's chord beside its item (Settings ▸ Input
@@ -266,6 +349,29 @@ unsafe extern "system" fn menu_proc(
         {
             if let Ok(mut queue) = QUEUE.lock() {
                 queue.push(MenuCommand::ToggleKeyboardCapture);
+            }
+            (installed.wake)();
+            return LRESULT(0);
+        }
+        if let Some(installed) = INSTALLED.get()
+            && (FIRST_DEVICE_ID..FIRST_DEVICE_ID + MAX_DEVICE_IDS).contains(&id)
+        {
+            // The box as shown: a click asks for the other state.
+            let clicked = u16::try_from(id - FIRST_DEVICE_ID).ok().and_then(|device| {
+                DEVICE_BOXES.lock().ok().and_then(|boxes| {
+                    boxes
+                        .iter()
+                        .find(|(shown, _)| *shown == device)
+                        .map(|(_, ticked)| MenuCommand::SetDevice {
+                            id: device,
+                            on: !ticked,
+                        })
+                })
+            });
+            if let Some(command) = clicked
+                && let Ok(mut queue) = QUEUE.lock()
+            {
+                queue.push(command);
             }
             (installed.wake)();
             return LRESULT(0);

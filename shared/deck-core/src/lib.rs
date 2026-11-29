@@ -71,6 +71,7 @@ pub mod display_follow;
 pub mod display_note;
 #[cfg(feature = "doc-shots")]
 pub mod doc_shots;
+pub mod hid_devices;
 pub mod input;
 pub mod installed_copies;
 pub mod keymap;
@@ -91,6 +92,7 @@ pub mod reconnect;
 #[cfg(feature = "runtime")]
 pub mod reconnect_flow;
 pub mod services;
+pub mod session_devices;
 pub mod session_truth;
 pub mod settings;
 pub mod sign_in;

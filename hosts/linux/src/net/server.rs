@@ -8348,6 +8348,26 @@ async fn run_attachment(
     // exists, and checked again against the device once it is attached.
     let usb_hard_authorization =
         crate::usb_bridge::authorize_device(client_hello.usb_hard_device.as_ref());
+    // The hello's device is a forwarded HID device rather than a tablet
+    // (ADR 0030): it takes the forwarding path as device 0, beside Tablet
+    // support, and the tablet negotiation below never sees it.
+    let hello_forwarded = client_hello
+        .usb_hard_device
+        .as_ref()
+        .filter(|device| crate::usb_bridge::forwarded::is_forwardable(device))
+        .cloned();
+    #[cfg(feature = "native-tablet")]
+    if client_hello.usb_hard_device.is_some() && hello_forwarded.is_none() {
+        arcen_observability::usb_forward::admission(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            arcen_usb_bridge::forward_trace::ForwardRoute::Vhci,
+            client_hello.usb_hard_device.as_ref(),
+            usb_hard_authorization
+                .as_ref()
+                .map(|_| ())
+                .map_err(String::as_str),
+        );
+    }
     // A seatless (Wayland) session is refused first: the bridged device
     // would reach the machine's physical seat, not the session the Deck sees.
     let usb_hard_session = crate::usb_bridge::session_admission(current_metadata.as_ref());
@@ -8366,6 +8386,10 @@ async fn run_attachment(
                 client_hello.tablet_mode_requested,
             ) =>
         {
+            crate::usb_bridge::forwarded::log_joined_console_tablet(
+                Some(metadata),
+                client_hello.usb_hard_device.as_ref(),
+            );
             Some(
                 super::joined_pen::offer(
                     input_controller.as_mut(),
@@ -8545,6 +8569,11 @@ async fn run_attachment(
             }
             Err(reason) => {
                 warn!(target: NET, %reason, "Hard USB refused for this attachment");
+                arcen_observability::usb_forward::refused(
+                    arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+                    Some(tablet.identity),
+                    &reason,
+                );
                 tablet_mode_result = usb_bridge_ended(&tablet_mode_result, &reason);
                 None
             }
@@ -9284,7 +9313,32 @@ async fn run_attachment(
     // dispatcher, which owns clipboard and USB state).
     let (bulk_tx, bulk_rx) = mpsc::channel::<Message>(BULK_FORWARD_CAPACITY);
     let (bulk_unavailable_tx, bulk_unavailable_rx) = mpsc::channel::<()>(4);
-    let (usb_out_tx, usb_out_rx) = mpsc::channel::<Vec<u8>>(lane_workers::USB_BULK_BACKLOG);
+    let (usb_out_tx, usb_out_rx) =
+        mpsc::channel::<arcen_protocol::lanes::SessionRecord>(lane_workers::USB_BULK_BACKLOG);
+    // A Deck that speaks the per-device records hears the hello tablet's
+    // generation ahead of its first URB (ADR 0030).
+    let hello_device_record = client_hello
+        .usb_hard_devices_v1()
+        .then(|| client_hello.usb_hard_device.clone())
+        .flatten();
+    if let (Some(bridge), Some(device)) = (usb_bridge.as_ref(), hello_device_record.as_ref()) {
+        if let Some(generation) = std::num::NonZeroU64::new(bridge.generation().get()) {
+            let record = arcen_protocol::messages::UsbDeviceResultMsg::attached(
+                arcen_protocol::messages::HELLO_USB_DEVICE,
+                device,
+                generation,
+            );
+            if let Ok(text) = serde_json::to_string(&record) {
+                let _ = usb_out_tx.try_send(arcen_protocol::lanes::SessionRecord::Text(text));
+            }
+        }
+    }
+    let disp_device_forwarding = super::usb_devices::DeviceForwarding::new(
+        current_metadata.clone(),
+        client_hello.usb_hard_devices_v1(),
+        client_hello.usb_hid_forward_v1(),
+        usize::from(usb_bridge.is_some() || joined_pen_start.is_some()),
+    );
     let lane_readers = [
         tokio::spawn(
             lane_workers::input_lane_worker(
@@ -9358,6 +9412,8 @@ async fn run_attachment(
     let disp_microphone_telemetry = microphone_transport_telemetry.clone();
     let disp_usb_bridge = usb_bridge.take();
     let disp_joined_pen = joined_pen_start;
+    let disp_hello_device_record = hello_device_record;
+    let disp_hello_forwarded = hello_forwarded;
     let disp_input = Arc::clone(&input_controller);
     let disp_usb_verdict = usb_verdict.take();
     // SEC-raw-hid. Mutual, explicit negotiation for the quarantined
@@ -9432,20 +9488,49 @@ async fn run_attachment(
             joined_pen_recheck.tick().await;
             let mut joined_pen_failed = false;
             let mut joined_pen_check: Option<super::joined_pen::RecheckTask> = None;
+            let mut device_forwarding = disp_device_forwarding;
             if let Some((plan, result, gate)) = disp_joined_pen {
                 let (mut pen, output) = super::joined_pen::JoinedNativePen::start(plan, &result);
                 if let Some(gate) = gate {
                     pen.follow_gate(gate);
                 }
+                if let (Some(device), Some(generation)) = (
+                    disp_hello_device_record.as_ref(),
+                    std::num::NonZeroU64::new(pen.generation().get()),
+                ) {
+                    let record = arcen_protocol::messages::UsbDeviceResultMsg::attached(
+                        arcen_protocol::messages::HELLO_USB_DEVICE,
+                        device,
+                        generation,
+                    );
+                    if let Ok(text) = serde_json::to_string(&record) {
+                        let _ = usb_out
+                            .send(arcen_protocol::lanes::SessionRecord::Text(text))
+                            .await;
+                    }
+                }
                 joined_pen = Some(pen);
                 joined_pen_failed =
                     deliver_joined_pen(output, &usb_out, &disp_ctrl, &disp_input).await.is_err();
+            }
+            if let Some(device) = disp_hello_forwarded {
+                device_forwarding
+                    .attach(
+                        arcen_protocol::messages::HELLO_USB_DEVICE,
+                        device,
+                        "offered in the hello",
+                        &usb_out,
+                    )
+                    .await;
             }
             let reason = loop {
                 if joined_pen_failed {
                     break SessionEndReason::WriterEnded;
                 }
                 tokio::select! {
+                    event = device_forwarding.next_event(&usb_out) => {
+                        device_forwarding.handle(event, &usb_out).await;
+                    }
                     _ = clipboard_expiry.tick() => {
                         if let Some(reassembler) = deck_reassembler.as_mut() {
                             let _ = reassembler.expire(Instant::now());
@@ -9603,12 +9688,13 @@ async fn run_attachment(
                             ),
                             Err(reason) => {
                                 if let Some(bridge) = usb_bridge.take() {
+                                    device_forwarding.tablet_ended();
                                     warn!(
                                         target: NET,
                                         %reason,
                                         "the bridged tablet was refused; Native tablet stops, the session goes on"
                                     );
-                                    bridge.shutdown().await;
+                                    bridge.shutdown_because(&reason).await;
                                     if let Some(accepted) = usb_refused_notice.as_ref() {
                                         let notice = usb_bridge_ended(accepted, &reason);
                                         if let Ok(notice) = serde_json::to_string(&notice) {
@@ -9676,12 +9762,16 @@ async fn run_attachment(
                             joined_pen_failed =
                                 deliver_joined_pen(output, &usb_out, &disp_ctrl, &disp_input).await.is_err();
                         }
+                        device_forwarding
+                            .shutdown("the bulk lane is unavailable")
+                            .await;
                         if let Some(bridge) = usb_bridge.take() {
+                            device_forwarding.tablet_ended();
                             warn!(
                                 target: NET,
                                 "bulk lane unavailable; Hard USB stopped for this session"
                             );
-                            bridge.shutdown().await;
+                            bridge.shutdown_because("the bulk lane is unavailable").await;
                             if let Some(notice) = usb_stopped_notice.clone() {
                                 disp_ctrl.send_best_effort(
                                     Message::Text(notice),
@@ -9699,7 +9789,7 @@ async fn run_attachment(
                         Some((permit, bridge.next_frame().await))
                     }, if usb_bridge.is_some() => {
                         let usb_frame = usb_frame.map(|(permit, frame)| {
-                            frame.map(|frame| permit.send(frame))
+                            frame.map(|frame| permit.send(arcen_protocol::lanes::SessionRecord::Binary(frame)))
                         });
                         match usb_frame {
                             Some(Ok(_)) => {}
@@ -9774,6 +9864,29 @@ async fn run_attachment(
                                     );
                                 }
                                 _ => break SessionEndReason::ProtocolError,
+                            }
+                        } else if let Some(record) =
+                            arcen_protocol::messages::DeckUsbDeviceRecord::parse(&text)
+                        {
+                            match record {
+                                arcen_protocol::messages::DeckUsbDeviceRecord::Attach(attach) => {
+                                    device_forwarding
+                                        .attach(
+                                            attach.device,
+                                            attach.usb_device,
+                                            attach.reason.as_str(),
+                                            &usb_out,
+                                        )
+                                        .await;
+                                }
+                                arcen_protocol::messages::DeckUsbDeviceRecord::Detach(detach) => {
+                                    device_forwarding
+                                        .detach(detach.device, detach.reason.as_str(), &usb_out)
+                                        .await;
+                                }
+                                arcen_protocol::messages::DeckUsbDeviceRecord::Malformed => {
+                                    warn!(target: NET, "malformed USB device record from the Deck ignored");
+                                }
                             }
                         } else if is_clipboard_data_message(&text) {
                             handle_deck_clipboard_offer(
@@ -9934,15 +10047,11 @@ async fn run_attachment(
                                     debug!(target: NET, device_id, "uhid device removed");
                                 }
                             }
-                            Some(FrameType::UsbBridgeUrbComplete) if joined_pen.is_some() => {
-                                let output = match joined_pen.as_mut() {
-                                    Some(pen) if pen.takes(&bytes) => pen.on_deck_frame(&bytes),
-                                    // Completions still in flight when Native
-                                    // tablet ended.
-                                    _ => {
-                                        trace!(target: NET, "USB completion after Native tablet ended; ignored");
-                                        continue;
-                                    }
+                            Some(FrameType::UsbBridgeUrbComplete)
+                                if joined_pen.as_ref().is_some_and(|pen| pen.takes(&bytes)) =>
+                            {
+                                let Some(output) = joined_pen.as_mut().map(|pen| pen.on_deck_frame(&bytes)) else {
+                                    continue;
                                 };
                                 if deliver_joined_pen(output, &usb_out, &disp_ctrl, &disp_input)
                                     .await
@@ -9952,8 +10061,33 @@ async fn run_attachment(
                                 }
                             }
                             Some(FrameType::UsbBridgeUrbComplete) => {
+                                // A forwarded device's completion goes to its
+                                // own bridge; the tablet's (or any, for an
+                                // older Deck) to the tablet's, as before.
+                                let generation = arcen_protocol::decode_usb_urb_complete(&bytes)
+                                    .ok()
+                                    .map(|(header, _)| header.generation);
+                                match super::usb_devices::completion_route(
+                                    generation,
+                                    usb_bridge.as_ref().map(crate::usb_bridge::BridgeAttachment::generation),
+                                ) {
+                                    super::usb_devices::CompletionRoute::Tablet => {}
+                                    super::usb_devices::CompletionRoute::Forwarded(generation) => {
+                                        if !device_forwarding.deck_frame(generation, &bytes, &usb_out).await {
+                                            // A device given back, stopped or
+                                            // refused: its late completions
+                                            // end here, never at the tablet.
+                                            trace!(target: NET, generation = generation.get(), "USB completion for a device no longer attached; dropped");
+                                        }
+                                        continue;
+                                    }
+                                    super::usb_devices::CompletionRoute::Drop => {
+                                        trace!(target: NET, "USB completion for no attached device; dropped");
+                                        continue;
+                                    }
+                                }
                                 let Some(bridge) = usb_bridge.as_mut() else {
-                                    break SessionEndReason::ProtocolError;
+                                    continue;
                                 };
                                 if let Err(error) = bridge.send_frame(&bytes).await {
                                     if error.kind() == std::io::ErrorKind::InvalidData {
@@ -9991,8 +10125,13 @@ async fn run_attachment(
                 }
             };
             if let Some(bridge) = usb_bridge.take() {
-                bridge.shutdown().await;
+                bridge
+                    .shutdown_because(&format!("the session ended ({reason:?})"))
+                    .await;
             }
+            device_forwarding
+                .shutdown(&format!("the session ended ({reason:?})"))
+                .await;
             if let Some(check) = joined_pen_check.take() {
                 check.abort();
             }
@@ -12006,7 +12145,7 @@ fn resolve_linux_tablet_mode_result(
 /// When the USB writer is gone (the attachment is ending).
 async fn deliver_joined_pen(
     output: arcen_input::bridged_pen::NativeTabletOutput,
-    usb_out: &mpsc::Sender<Vec<u8>>,
+    usb_out: &mpsc::Sender<arcen_protocol::lanes::SessionRecord>,
     ctrl: &ControlSender,
     input: &Mutex<Option<PierInput>>,
 ) -> Result<(), ()> {
@@ -12027,7 +12166,10 @@ async fn deliver_joined_pen(
         }
     }
     for frame in output.frames {
-        usb_out.send(frame).await.map_err(|_| ())?;
+        usb_out
+            .send(arcen_protocol::lanes::SessionRecord::Binary(frame))
+            .await
+            .map_err(|_| ())?;
     }
     if let Some(notice) = output.notice {
         ctrl.send_best_effort(

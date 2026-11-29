@@ -2702,6 +2702,7 @@ async fn a_bridged_tablet_is_published_as_hid_devices_fed_and_torn_down() {
                 )
             })
             .collect(),
+        serial_number: None,
     };
 
     let dir = temp_dir("native-tablet");

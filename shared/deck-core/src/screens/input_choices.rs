@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! The words of Settings › Input, Settings › Tablet, Settings › Advanced ›
-//! Input and Edit Connection's "On this machine" group (0.20.7): one
+//! The words of Settings › Input (its Pen group included), Settings ›
+//! Advanced › Input and Edit Connection's "On this machine" group (0.20.7): one
 //! heading per group, one line per choice, plain words. What a choice does
 //! in depth is in the user guide ("Learn more").
 //!
@@ -194,36 +194,103 @@ pub fn clipboard_line(own: usize) -> Option<String> {
     use_their_own_line(own)
 }
 
-// ── Settings › Tablet ─────────────────────────────────────────────────────
+// ── Settings › Input › Pen ────────────────────────────────────────────────
 
-/// The tablet mode's choices, one for the whole app.
-#[must_use]
-pub fn tablet_choices() -> [Choice<TabletModeMsg>; 3] {
-    [
-        Choice::new(
-            TabletModeMsg::LocalTermination,
-            "Tablet support",
-            "Your pen works as a pen on the remote computer.",
-        )
-        .recommended(),
-        Choice::new(
-            TabletModeMsg::UsbTabletBridge,
-            "Native tablet",
-            "The remote computer's tablet driver talks to your tablet.",
-        ),
-        Choice::new(
-            TabletModeMsg::DisabledMouseCompat,
-            "Mouse only",
-            "Your pen moves the pointer like a mouse.",
-        ),
-    ]
+/// Settings › Input › Pen.
+pub const PEN_HEADING: &str = "Pen";
+
+/// What the pen does, outside a session.
+pub const PEN_LINE: &str =
+    "Your pen works as a pen on the remote computer, with pressure and tilt.";
+
+/// The pen in the current session, as a shell knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PenSession {
+    /// The connection's name.
+    pub host: String,
+    /// The pen mode in force (`crate::settings::session_pen_mode`).
+    pub mode: TabletModeMsg,
+    /// The host's word on its tablet-mode answer, possibly empty.
+    pub reason: String,
 }
 
-/// Native tablet's badge in a build without the bridge.
-pub const NATIVE_TABLET_NOT_IN_BUILD: &str = "(not in this build)";
+/// How a Pen status line reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenInk {
+    /// An explanation.
+    Quiet,
+    /// It works.
+    Ok,
+    /// Something to know.
+    Note,
+}
 
-/// The Tablet page's footer.
-pub const TABLET_FOOTER: &str = "Changes apply from the next connection.";
+/// One line of the Pen group's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PenStatusLine {
+    pub text: String,
+    pub ink: PenInk,
+}
+
+/// The Pen group's status lines under [`PEN_LINE`]: what the pen does in
+/// this session, said whenever it is not a pen (a host without one, an
+/// older Pier, a pen backend that did not start), and the tablet driver
+/// that sends a mouse (`driver_sends_mouse`, the Windows Deck's probe).
+#[must_use]
+pub fn pen_status(session: Option<&PenSession>, driver_sends_mouse: bool) -> Vec<PenStatusLine> {
+    let line = |text: String, ink| PenStatusLine { text, ink };
+    let mut lines = Vec::new();
+    if let Some(session) = session {
+        let host = &session.host;
+        match session.mode {
+            TabletModeMsg::LocalTermination => {
+                lines.push(line(format!("Working as a pen on {host}."), PenInk::Ok));
+            }
+            TabletModeMsg::UsbTabletBridge => lines.push(line(
+                format!(
+                    "Your tablet is on {host} through USB forwarding. The host sets its buttons."
+                ),
+                PenInk::Quiet,
+            )),
+            TabletModeMsg::DisabledMouseCompat => {
+                lines.push(line(
+                    format!("{host} can't take a pen yet, so your pen works as a mouse there."),
+                    PenInk::Note,
+                ));
+                let reason = session.reason.trim().trim_end_matches('.');
+                if !reason.is_empty() {
+                    lines.push(line(format!("The host says: {reason}."), PenInk::Quiet));
+                }
+            }
+        }
+    }
+    if driver_sends_mouse {
+        lines.push(line(
+            arcen_input::deck_pen::TABLET_AS_MOUSE_HINT.to_owned(),
+            PenInk::Note,
+        ));
+    }
+    lines
+}
+
+/// Whether the pen buttons are the host's in this session: a forwarded
+/// tablet's buttons are set by the host's tablet driver.
+#[must_use]
+pub fn pen_buttons_are_the_hosts(session: Option<&PenSession>) -> bool {
+    session.is_some_and(|session| session.mode == TabletModeMsg::UsbTabletBridge)
+}
+
+/// Under the pen buttons while the tablet is forwarded.
+#[must_use]
+pub fn pen_buttons_forwarded_note(platform: DeckPlatform) -> String {
+    format!(
+        "These apply when the tablet is on {}.",
+        platform.this_machine()
+    )
+}
+
+/// The user guide's USB forwarding section.
+pub const USB_FORWARDING_GUIDE_SECTION: &str = "5-pen-and-tablet";
 
 // ── Settings › Advanced › Input ───────────────────────────────────────────
 

@@ -22,6 +22,16 @@
 //!   the desktop hot-adds the tablet the moment it connects and no other X
 //!   server ever opens it. `LIBINPUT_IGNORE_DEVICE` keeps every libinput
 //!   compositor (a Wayland login screen or console session) off it.
+//! - **Forwarded HID device** (ADR 0030: a colour panel, a game pad, a 3D
+//!   mouse): no display server opens it, the session's applications do. The
+//!   subtree stays on `seat0`, its input nodes carry [`XORG_BRIDGE_TAG`]
+//!   alone (every X server ignores it, a dedicated desktop's own class
+//!   re-admits only its own tag) and `LIBINPUT_IGNORE_DEVICE`, and its
+//!   `hidraw`, `event` and `js` nodes belong to the session's user, mode
+//!   `0600` ([`BridgeSeat::Forwarded`]). The adapter proves every running X
+//!   server ignores it ([`x11_forwarded_isolation_in_force`]) and that the
+//!   host's drivers made no keyboard or pointer of it
+//!   ([`forwarded_node_role`]).
 //!
 //! Every rule strips `uaccess`, so no logind ACL ever reaches the device.
 //! This module owns the portable parts: names, the port's sysfs path prefix,
@@ -44,6 +54,9 @@ pub const RULE_FILE_SUFFIX: &str = ".rules";
 pub const X11_SESSION_PREFIX: &str = "arcen-x11-";
 /// Seat name prefix of a native Wayland desktop seat (ADR 0015).
 pub const NATIVE_SEAT_PREFIX: &str = "seat-arcen-pen-";
+/// Name prefix of a forwarded HID device's bridge
+/// (`arcen-hid-<uid>-<16 hex>`; not a seat).
+pub const FORWARDED_PREFIX: &str = "arcen-hid-";
 /// Most input event nodes one bridged device may present to a desktop.
 pub const MAX_BRIDGED_INPUT_NODES: usize = 8;
 /// The Xorg tag every bridged input node carries; every X server ignores it.
@@ -99,6 +112,11 @@ pub enum BridgeSeat {
     /// A native Wayland desktop's own seat (`seat-arcen-pen-<id>`), whose
     /// compositor takes the devices through logind.
     NativeSeat { seat: String },
+    /// A forwarded HID device for the session of user `uid`, whatever kind
+    /// of session it is: on `seat0`, ignored by every X server and libinput
+    /// compositor, its `hidraw`, `event` and `js` nodes owned by `uid`, mode
+    /// `0600`. `id` (16 lowercase hex digits) names this bridge's rule.
+    Forwarded { uid: u32, id: String },
 }
 
 impl BridgeSeat {
@@ -119,8 +137,25 @@ impl BridgeSeat {
         Ok(Self::X11Session { display, id })
     }
 
-    /// Parses a name (`arcen-x11-<display>-<16 hex>` or
-    /// `seat-arcen-pen-<id>`).
+    /// A bridge for a forwarded device of user `uid`, named from 8 random
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeSeatError::SeatName`] for `root` (uid 0) or the overflow uid.
+    pub fn forwarded(uid: u32, random: [u8; 8]) -> Result<Self, BridgeSeatError> {
+        if uid == 0 || uid == u32::MAX {
+            return Err(BridgeSeatError::SeatName);
+        }
+        let mut id = String::with_capacity(16);
+        for byte in random {
+            let _ = write!(id, "{byte:02x}");
+        }
+        Ok(Self::Forwarded { uid, id })
+    }
+
+    /// Parses a name (`arcen-x11-<display>-<16 hex>`,
+    /// `arcen-hid-<uid>-<16 hex>` or `seat-arcen-pen-<id>`).
     ///
     /// # Errors
     ///
@@ -146,6 +181,24 @@ impl BridgeSeat {
                 _ => Err(BridgeSeatError::SeatName),
             };
         }
+        if let Some(rest) = name.strip_prefix(FORWARDED_PREFIX) {
+            let (uid, id) = rest.split_once('-').ok_or(BridgeSeatError::SeatName)?;
+            let uid_ok = !uid.is_empty()
+                && uid.len() <= 10
+                && !uid.starts_with('0')
+                && uid.bytes().all(|byte| byte.is_ascii_digit());
+            let id_ok = id.len() == 16
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            return match uid.parse::<u32>() {
+                Ok(uid) if uid_ok && id_ok && uid != u32::MAX => Ok(Self::Forwarded {
+                    uid,
+                    id: id.to_owned(),
+                }),
+                _ => Err(BridgeSeatError::SeatName),
+            };
+        }
         if let Some(id) = name.strip_prefix(NATIVE_SEAT_PREFIX) {
             if !id.is_empty()
                 && name.len() <= MAX_SEAT_NAME
@@ -168,6 +221,7 @@ impl BridgeSeat {
         match self {
             Self::X11Session { display, id } => format!("{X11_SESSION_PREFIX}{display}-{id}"),
             Self::NativeSeat { seat } => seat.clone(),
+            Self::Forwarded { uid, id } => format!("{FORWARDED_PREFIX}{uid}-{id}"),
         }
     }
 
@@ -180,6 +234,7 @@ impl BridgeSeat {
                 "pen-{}",
                 seat.strip_prefix(NATIVE_SEAT_PREFIX).unwrap_or(seat)
             ),
+            Self::Forwarded { uid, id } => format!("hid-{uid}-{id}"),
         }
     }
 
@@ -302,6 +357,18 @@ pub fn udev_rule(prefix: &str, seat: &BridgeSeat) -> Result<String, BridgeSeatEr
                 x11_session_tag(*display)
             ),
         ),
+        BridgeSeat::Forwarded { uid, .. } => (
+            format!(
+                "user {uid}'s session ({seat_name}, forwarded device), never a display server or \
+                 seat0's consoles"
+            ),
+            format!(
+                "TAG-=\"uaccess\", TAG-=\"seat\", TAG-=\"power-switch\"\n\
+                 SUBSYSTEM==\"input\", ENV{{ID_INPUT.tags}}=\"{XORG_BRIDGE_TAG}\", ENV{{LIBINPUT_IGNORE_DEVICE}}=\"1\"\n\
+                 SUBSYSTEM==\"input\", KERNEL==\"event*|js*\", OWNER:=\"{uid}\", GROUP:=\"root\", MODE:=\"0600\"\n\
+                 SUBSYSTEM==\"hidraw\", OWNER:=\"{uid}\", GROUP:=\"root\", MODE:=\"0600\"\n"
+            ),
+        ),
     };
     Ok(format!(
         "{RULE_HEADER}{prefix} belongs to {owner}.\n\
@@ -358,7 +425,61 @@ pub fn verify_seat(udev_database: &str, seat: &BridgeSeat) -> bool {
                 && !has_tag("seat")
                 && !has_tag("power-switch")
         }
+        BridgeSeat::Forwarded { .. } => {
+            let tagged: Vec<&str> = udev_database
+                .lines()
+                .filter(|line| line.starts_with("E:ID_INPUT.tags="))
+                .collect();
+            let tags = format!("E:ID_INPUT.tags={XORG_BRIDGE_TAG}");
+            // A `hidraw` node carries no input properties; an input node
+            // carries the bridge tag alone and libinput's ignore.
+            let input = udev_database.lines().any(|line| line == "E:ID_INPUT=1");
+            let confined = if input {
+                tagged == [tags.as_str()]
+                    && udev_database
+                        .lines()
+                        .any(|line| line == "E:LIBINPUT_IGNORE_DEVICE=1")
+            } else {
+                tagged.is_empty()
+            };
+            confined
+                && seats.iter().all(|name| *name == "seat0")
+                && !has_tag("seat")
+                && !has_tag("power-switch")
+        }
     }
+}
+
+/// What the host's drivers made of a forwarded device's input node, from
+/// its udev database entry: `Err` with udev's property when it is a
+/// keyboard or a pointer (`ID_INPUT_KEYBOARD`, `ID_INPUT_MOUSE`,
+/// `ID_INPUT_TABLET`, `ID_INPUT_TOUCHPAD`, `ID_INPUT_TOUCHSCREEN`,
+/// `ID_INPUT_POINTINGSTICK`), which Arcen's own input carries and a
+/// forwarded device never may. The classifier refused such descriptors
+/// already; this is the check after the host bound its drivers.
+///
+/// # Errors
+///
+/// The udev property that marks it.
+pub fn forwarded_node_role(udev_database: &str) -> Result<(), &'static str> {
+    const REFUSED: [&str; 6] = [
+        "ID_INPUT_KEYBOARD",
+        "ID_INPUT_MOUSE",
+        "ID_INPUT_TABLET",
+        "ID_INPUT_TOUCHPAD",
+        "ID_INPUT_TOUCHSCREEN",
+        "ID_INPUT_POINTINGSTICK",
+    ];
+    REFUSED
+        .into_iter()
+        .find(|key| {
+            udev_database.lines().any(|line| {
+                line.strip_prefix("E:")
+                    .and_then(|rest| rest.strip_prefix(*key))
+                    == Some("=1")
+            })
+        })
+        .map_or(Ok(()), Err)
 }
 
 /// The system-wide Xorg class (installed at [`XORG_BRIDGE_IGNORE_PATH`]):
@@ -577,6 +698,172 @@ pub fn x11_isolation_in_force(
     }
 }
 
+/// The only HID driver a forwarded device's functions may be bound to:
+/// it builds input devices from the report descriptor alone, which the
+/// classifier and the guard proved. A vendor driver (`hid-logitech-dj`,
+/// `hid-asus`, `hid-lenovo`, `hid-uclogic`, …) can make keys of a vendor
+/// collection, so a function another driver bound refuses the device.
+/// Linux has no HID `driver_override` and `hid-generic` steps aside for a
+/// device a vendor driver matches, unless the system-wide
+/// `hid.ignore_special_drivers` is set, so a Pier cannot force it per
+/// device: it proves it instead.
+pub const FORWARDED_HID_DRIVER: &str = "hid-generic";
+
+/// One HID function (`/sys/bus/hid/devices/<bus>:<vid>:<pid>.<n>`) of a
+/// forwarded device: its name and the driver bound to it, `None` while none
+/// is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedHidFunction {
+    pub name: String,
+    pub driver: Option<String>,
+}
+
+/// One `hidraw`, `event` or `js` node of a forwarded device, as the adapter
+/// read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedNodeFacts {
+    /// `hidraw3`, `event7`, `js0`.
+    pub name: String,
+    /// Its udev database entry; `None` until udev processed it.
+    pub udev_database: Option<String>,
+    /// An `event` node's `capabilities/key` bitmap (`None` for other
+    /// nodes, or unreadable for an event node, which then counts as keys).
+    pub key_bitmap: Option<String>,
+    /// Whether its device node exists, is the device and belongs to the
+    /// session's user alone (mode `0600`); `None` until the node exists.
+    pub owned: Option<bool>,
+}
+
+impl ForwardedNodeFacts {
+    fn is_event(&self) -> bool {
+        self.name.starts_with("event")
+    }
+}
+
+/// What the proof of a forwarded device's nodes says now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardedProof {
+    /// Not settled yet (no node, a function no driver bound yet, a node udev
+    /// has not processed or owned yet): look again until the deadline.
+    Pending(String),
+    /// Every node and function is the session user's, and nothing is a
+    /// keyboard or pointer.
+    Proved,
+    /// Refused at once: a function another driver than
+    /// [`FORWARDED_HID_DRIVER`] bound, a keyboard or pointer, keyboard keys,
+    /// or a node off the bridge rule. Its input never reaches the host.
+    Refused(String),
+}
+
+/// Proves one look at a forwarded device's functions and nodes: refused the
+/// moment anything disqualifies it (not at the deadline), pending while
+/// something is still settling, proved otherwise. `word_bits` is the width
+/// of the key bitmap's words (`usize::BITS` on the host).
+#[must_use]
+pub fn prove_forwarded(
+    functions: &[ForwardedHidFunction],
+    nodes: &[ForwardedNodeFacts],
+    seat: &BridgeSeat,
+    word_bits: u32,
+) -> ForwardedProof {
+    for function in functions {
+        if let Some(driver) = &function.driver {
+            if driver != FORWARDED_HID_DRIVER {
+                return ForwardedProof::Refused(format!(
+                    "the host's {driver} driver took {}, and such a driver can make keys of a \
+                     device's reports; Arcen forwards devices only to {FORWARDED_HID_DRIVER}",
+                    function.name
+                ));
+            }
+        }
+    }
+    let mut pending = None;
+    for node in nodes {
+        if node.is_event()
+            && node
+                .key_bitmap
+                .as_deref()
+                .is_none_or(|bitmap| key_bitmap_reaches_keyboard_handler(bitmap, word_bits))
+        {
+            return ForwardedProof::Refused(format!(
+                "{} has keyboard keys, which the console keyboard handler would take",
+                node.name
+            ));
+        }
+        match &node.udev_database {
+            Some(database) => {
+                if let Err(property) = forwarded_node_role(database) {
+                    return ForwardedProof::Refused(format!(
+                        "the host made {} a keyboard or pointer ({property}); Arcen's own input \
+                         carries those",
+                        node.name
+                    ));
+                }
+                if !verify_seat(database, seat) {
+                    return ForwardedProof::Refused(format!(
+                        "{} does not carry the bridge rule of {}",
+                        node.name,
+                        seat.seat_name()
+                    ));
+                }
+            }
+            None => {
+                pending.get_or_insert_with(|| format!("udev has not processed {} yet", node.name));
+            }
+        }
+        if node.owned != Some(true) {
+            pending.get_or_insert_with(|| {
+                format!(
+                    "{} is not yet the session user's alone (mode 0600)",
+                    node.name
+                )
+            });
+        }
+    }
+    if let Some(function) = functions.iter().find(|function| function.driver.is_none()) {
+        return ForwardedProof::Pending(format!("no driver took {} yet", function.name));
+    }
+    if functions.is_empty() || nodes.is_empty() {
+        return ForwardedProof::Pending(
+            "the forwarded device presented no HID function or node yet".to_owned(),
+        );
+    }
+    pending.map_or(ForwardedProof::Proved, ForwardedProof::Pending)
+}
+
+/// Checks that a forwarded device on `seat0` (tagged [`XORG_BRIDGE_TAG`]
+/// alone, [`BridgeSeat::Forwarded`]) reaches no running X server: a
+/// dedicated desktop's server re-admits only its own tag after ignoring
+/// every bridge, and every other server must have loaded the system-wide
+/// ignore class. The desktop on the machine's own monitors (a joined
+/// console) is such an other server. No X server at all is fine.
+///
+/// # Errors
+///
+/// [`X11IsolationGap::IgnoreNotInstalled`], or
+/// [`X11IsolationGap::ForeignServer`] naming the first server that could
+/// open it.
+pub fn x11_forwarded_isolation_in_force(
+    ignore_installed: bool,
+    servers: &[XServerFacts],
+) -> Result<(), X11IsolationGap> {
+    if !ignore_installed {
+        return Err(X11IsolationGap::IgnoreNotInstalled);
+    }
+    for server in servers {
+        // A server ending with an Arcen desktop's bridge classes ignores
+        // every bridge but its own tag; a dedicated desktop without them
+        // admits Arcen's devices by name and vendor id, which a bridged
+        // device could imitate; any other server needs the ignore class.
+        let confined = server.admits_bridge.is_some()
+            || (!server.ignores_foreign_input && server.loaded_bridge_ignore);
+        if !confined {
+            return Err(X11IsolationGap::ForeignServer { pid: server.pid });
+        }
+    }
+    Ok(())
+}
+
 /// What an input node of a bridged device is, from udev's `ID_INPUT_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -718,10 +1005,12 @@ struct PendingUsages {
 /// One Local item: a usage, or the bounds of a range. The kernel expands
 /// Minimum..=Maximum when it reads the Maximum, completing each with the
 /// page in effect then unless the Maximum is extended. `None` refuses the
-/// descriptor.
+/// descriptor, as do a reversed range and bounds of different item widths
+/// (one four-byte, one short), which the kernel expands from the raw 32-bit
+/// values over thousands of usages it never names.
 fn local_item(
     pending: &mut Vec<PendingUsages>,
-    minimum: &mut Option<u32>,
+    minimum: &mut Option<(u32, usize)>,
     tag: u8,
     size: usize,
     value: u32,
@@ -750,11 +1039,11 @@ fn local_item(
                 extended: false,
             });
         }
-        0x1 => *minimum = Some(value),
+        0x1 => *minimum = Some((value, size)),
         0x2 => {
-            let low = (*minimum)?;
-            if low > value {
-                return Some(());
+            let (low, low_size) = (*minimum)?;
+            if low > value || (low_size == 4) != (size == 4) {
+                return None;
             }
             if size == 4 {
                 let ((low_page, low), (high_page, high)) = (split(low), split(value));
@@ -801,7 +1090,7 @@ fn hid_input_usages(descriptor: &[u8]) -> Option<Vec<PendingUsages>> {
     let mut page: u16 = 0;
     let mut pages: Vec<u16> = Vec::new();
     let mut pending: Vec<PendingUsages> = Vec::new();
-    let mut minimum: Option<u32> = None;
+    let mut minimum: Option<(u32, usize)> = None;
     let mut at = 0;
     while at < descriptor.len() {
         let prefix = descriptor[at];
@@ -1342,6 +1631,36 @@ mod tests {
         assert!(key_bitmap_reaches_keyboard_handler("", 64));
     }
 
+    /// Linux counts a usage range from the raw 32-bit bounds, so a four-byte
+    /// bound beside a short one, or a reversed range, expands to usages the
+    /// descriptor never names: both are refused.
+    #[test]
+    fn mixed_width_and_reversed_usage_ranges_are_refused() {
+        let game_pad = |range: &[u8]| {
+            let mut descriptor = vec![0x05, 0x01, 0x09, 0x05, 0xA1, 0x01];
+            descriptor.extend_from_slice(range);
+            descriptor.extend_from_slice(&[0x75, 0x01, 0x95, 0x09, 0x81, 0x02, 0xC0]);
+            descriptor
+        };
+        // GD 0x0030..=0x302F to Linux, power and sleep included.
+        assert!(declares_keyboard(&game_pad(&[
+            0x05, 0x01, 0x1B, 0x30, 0x00, 0x01, 0x00, 0x29, 0x38
+        ])));
+        assert!(declares_keyboard(&game_pad(&[
+            0x05, 0x09, 0x1A, 0xF0, 0xFF, 0x2B, 0xF8, 0xFF, 0x09, 0x00
+        ])));
+        assert!(declares_keyboard(&game_pad(&[
+            0x05, 0x09, 0x19, 0x10, 0x29, 0x01
+        ])));
+        // One width, in order: buttons and axes only.
+        assert!(!declares_keyboard(&game_pad(&[
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x09
+        ])));
+        assert!(!declares_keyboard(&game_pad(&[
+            0x1B, 0x01, 0x00, 0x09, 0x00, 0x2B, 0x09, 0x00, 0x09, 0x00
+        ])));
+    }
+
     /// Linux pages usages at each Main item (`hid_concatenate_last_usage_page`)
     /// and maps some vendor pages to keyboard keys: the check follows both.
     #[test]
@@ -1455,5 +1774,215 @@ mod tests {
             BridgedNodeRole::from_udev_database("E:ID_INPUT_MOUSE=1\n"),
             BridgedNodeRole::Other
         );
+    }
+
+    #[test]
+    fn a_forwarded_device_belongs_to_its_user_on_seat0_and_to_no_display_server() {
+        let seat = BridgeSeat::forwarded(1000, [0xde, 0xad, 0xbe, 0xef, 0, 1, 2, 3]).unwrap();
+        assert_eq!(seat.seat_name(), "arcen-hid-1000-deadbeef00010203");
+        assert_eq!(BridgeSeat::parse(&seat.seat_name()), Ok(seat.clone()));
+        assert_eq!(
+            seat.rule_file_name(),
+            "72-arcen-usb-bridge-hid-1000-deadbeef00010203.rules"
+        );
+        assert!(is_rule_file(&seat.rule_file_name()));
+        for name in [
+            "arcen-hid-0-deadbeef00010203",
+            "arcen-hid-01000-deadbeef00010203",
+            "arcen-hid-4294967295-deadbeef00010203",
+            "arcen-hid-1000-deadbeef0001020",
+            "arcen-hid-1000-DEADBEEF00010203",
+            "arcen-hid-1000",
+            "arcen-hid--deadbeef00010203",
+            "arcen-hid-10a0-deadbeef00010203",
+        ] {
+            assert_eq!(
+                BridgeSeat::parse(name),
+                Err(BridgeSeatError::SeatName),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            BridgeSeat::forwarded(0, [0; 8]),
+            Err(BridgeSeatError::SeatName)
+        );
+
+        let rule = udev_rule(PORT, &seat).unwrap();
+        assert_common_rule_shape(&rule);
+        assert!(rule.contains("TAG-=\"uaccess\", TAG-=\"seat\", TAG-=\"power-switch\""));
+        // The bridge tag alone: every X server's class ignores it, and no
+        // desktop's own class re-admits it.
+        assert!(rule.contains(
+            "SUBSYSTEM==\"input\", ENV{ID_INPUT.tags}=\"arcen_bridge\", ENV{LIBINPUT_IGNORE_DEVICE}=\"1\""
+        ));
+        assert!(rule.contains(
+            "SUBSYSTEM==\"input\", KERNEL==\"event*|js*\", OWNER:=\"1000\", GROUP:=\"root\", MODE:=\"0600\""
+        ));
+        assert!(
+            rule.contains(
+                "SUBSYSTEM==\"hidraw\", OWNER:=\"1000\", GROUP:=\"root\", MODE:=\"0600\""
+            )
+        );
+        assert!(!rule.contains("ID_SEAT"));
+        assert!(!rule.contains("arcen_bridge_"));
+
+        let input = "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\n";
+        assert!(verify_seat(input, &seat));
+        assert!(verify_seat(&format!("{input}E:ID_SEAT=seat0\n"), &seat));
+        assert!(!verify_seat(&format!("{input}G:uaccess\n"), &seat));
+        assert!(!verify_seat(&format!("{input}G:seat\n"), &seat));
+        assert!(!verify_seat(&format!("{input}E:ID_SEAT=seat1\n"), &seat));
+        assert!(!verify_seat(
+            &input.replace("E:LIBINPUT_IGNORE_DEVICE=1\n", ""),
+            &seat
+        ));
+        assert!(!verify_seat(
+            &input.replace("arcen_bridge", "arcen_bridge,arcen_bridge_58"),
+            &seat
+        ));
+        // A hidraw node has no input properties, and must not have any.
+        assert!(verify_seat("E:DEVNAME=/dev/hidraw3\n", &seat));
+        assert!(!verify_seat("E:DEVNAME=/dev/hidraw3\nG:uaccess\n", &seat));
+        assert!(!verify_seat(input, &x11()));
+
+        assert_eq!(forwarded_node_role(input), Ok(()));
+        for key in [
+            "ID_INPUT_KEYBOARD",
+            "ID_INPUT_MOUSE",
+            "ID_INPUT_TABLET",
+            "ID_INPUT_TOUCHPAD",
+        ] {
+            assert_eq!(
+                forwarded_node_role(&format!("{input}E:{key}=1\n")),
+                Err(key),
+                "{key}"
+            );
+        }
+        // `ID_INPUT_KEY` (any key, a pad's buttons) is not a keyboard; the
+        // console keyboard handler check covers real keys.
+        assert_eq!(
+            forwarded_node_role(&format!("{input}E:ID_INPUT_KEY=1\n")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_forwarded_device_needs_every_x_server_to_ignore_the_bridge_tag() {
+        assert_eq!(
+            x11_forwarded_isolation_in_force(false, &[]),
+            Err(X11IsolationGap::IgnoreNotInstalled)
+        );
+        assert_eq!(x11_forwarded_isolation_in_force(true, &[]), Ok(()));
+        // The joined console's server, started after the ignore class.
+        let mut joined = server(10, Some(0));
+        joined.loaded_bridge_ignore = true;
+        let mut desktop = server(11, Some(58));
+        desktop.ignores_foreign_input = true;
+        desktop.admits_bridge = Some(58);
+        assert_eq!(
+            x11_forwarded_isolation_in_force(true, &[joined.clone(), desktop.clone()]),
+            Ok(())
+        );
+        // A server started before the class was installed could open it.
+        let early = server(12, Some(1024));
+        assert_eq!(
+            x11_forwarded_isolation_in_force(true, &[joined, early]),
+            Err(X11IsolationGap::ForeignServer { pid: 12 })
+        );
+        // A desktop that admits Arcen devices by name without the bridge
+        // classes could too.
+        let mut old = server(13, Some(59));
+        old.ignores_foreign_input = true;
+        old.loaded_bridge_ignore = true;
+        assert_eq!(
+            x11_forwarded_isolation_in_force(true, &[desktop, old]),
+            Err(X11IsolationGap::ForeignServer { pid: 13 })
+        );
+    }
+
+    #[test]
+    fn a_forwarded_device_is_refused_the_moment_it_grows_a_keyboard() {
+        let seat = BridgeSeat::forwarded(1000, [1; 8]).unwrap();
+        let generic = |name: &str| ForwardedHidFunction {
+            name: name.to_owned(),
+            driver: Some(FORWARDED_HID_DRIVER.to_owned()),
+        };
+        let pad_db = "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\n";
+        // A game pad's event node has buttons above BTN_MISC only.
+        let buttons = "7fdb000000000000 0 0 0 0";
+        let node = |name: &str, database: Option<&str>, keys: Option<&str>| ForwardedNodeFacts {
+            name: name.to_owned(),
+            udev_database: database.map(str::to_owned),
+            key_bitmap: keys.map(str::to_owned),
+            owned: Some(true),
+        };
+        let pad = [
+            node("hidraw3", Some("E:DEVNAME=/dev/hidraw3\n"), None),
+            node("event7", Some(pad_db), Some(buttons)),
+            node("js0", Some(pad_db), None),
+        ];
+        let functions = [generic("0003:054C:0CE6.0004")];
+        assert_eq!(
+            prove_forwarded(&functions, &pad, &seat, 64),
+            ForwardedProof::Proved
+        );
+        // A vendor panel: hidraw alone.
+        assert_eq!(
+            prove_forwarded(&functions, &pad[..1], &seat, 64),
+            ForwardedProof::Proved
+        );
+        // Still settling.
+        assert!(matches!(
+            prove_forwarded(&functions, &[], &seat, 64),
+            ForwardedProof::Pending(_)
+        ));
+        let mut unbound = functions.clone();
+        unbound[0].driver = None;
+        assert!(matches!(
+            prove_forwarded(&unbound, &pad, &seat, 64),
+            ForwardedProof::Pending(_)
+        ));
+        let mut unowned = pad.clone();
+        unowned[0].owned = None;
+        assert!(matches!(
+            prove_forwarded(&functions, &unowned, &seat, 64),
+            ForwardedProof::Pending(_)
+        ));
+        // The node set grows a keyboard: refused at once, whatever settles.
+        let mut grown = pad.to_vec();
+        grown.push(node(
+            "event8",
+            Some("E:ID_INPUT=1\nE:ID_INPUT_KEYBOARD=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\n"),
+            Some("ffffffff"),
+        ));
+        grown.push(node("event9", None, Some("ffffffff")));
+        assert!(matches!(
+            prove_forwarded(&functions, &grown, &seat, 64),
+            ForwardedProof::Refused(_)
+        ));
+        // Keys on an event node udev has not processed yet: refused too.
+        let mut keys = pad.to_vec();
+        keys.push(node("event9", None, Some("10")));
+        assert!(matches!(
+            prove_forwarded(&functions, &keys, &seat, 64),
+            ForwardedProof::Refused(_)
+        ));
+        // A vendor driver that can synthesize a keyboard: refused at once.
+        let mut dj = functions.to_vec();
+        dj.push(ForwardedHidFunction {
+            name: "0003:046D:C52B.0005".to_owned(),
+            driver: Some("logitech-djreceiver".to_owned()),
+        });
+        let ForwardedProof::Refused(reason) = prove_forwarded(&dj, &pad, &seat, 64) else {
+            panic!("refused");
+        };
+        assert!(reason.contains("logitech-djreceiver"), "{reason}");
+        // A node off the bridge rule.
+        let mut off = pad.to_vec();
+        off[1].udev_database = Some(pad_db.replace("E:LIBINPUT_IGNORE_DEVICE=1\n", ""));
+        assert!(matches!(
+            prove_forwarded(&functions, &off, &seat, 64),
+            ForwardedProof::Refused(_)
+        ));
     }
 }

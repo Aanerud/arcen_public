@@ -122,6 +122,7 @@ disagree or cross-product copies grow. The Shared Adoption Index trend is in
 | [`timezone-redirection.md`](timezone-redirection.md) | The session following the Deck's time zone |
 | [`disclaimer-banner.md`](disclaimer-banner.md) | The pre-session notice a host can require |
 | [`macos-peripheral-access.md`](macos-peripheral-access.md) | Webcams and other peripherals from a Mac: which route |
+| [`device-passthrough.md`](device-passthrough.md) | Native tablet carrying any admitted HID device: panels, game controllers (design) |
 | [`observability.md`](observability.md), [`ObservabilityStandard.md`](ObservabilityStandard.md) | Logging, QoS telemetry and monitoring |
 | [`shared-consumers.md`](shared-consumers.md) | Generated register of which product path uses each shared crate |
 | [`platform-differences.md`](platform-differences.md) | Generated ledger of earned differences between products, open gaps, the capability matrix and the clone baseline |

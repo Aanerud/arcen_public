@@ -204,6 +204,8 @@ pub(super) struct Connection {
     /// What the pen's barrel buttons click on this host (from its hello and
     /// the pen settings), for every window's input.
     pen_buttons: arcen_input::pen_buttons::PenButtonMap,
+    /// Whether the typed pen is on, as last set (`sync_pen_mode`).
+    typed_pen: Option<bool>,
     streaming: bool,
     /// The host's last `desk_privacy_update` this window was told of.
     desk_update_seen: Option<arcen_deck_core::session_truth::DeskPrivacyStatus>,
@@ -305,6 +307,7 @@ pub(super) fn connect_options(
         // The window asks its user about a host's offer to sign another
         // account out.
         account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Interactive,
+        usb_forward: settings.usb_forward.clone(),
     };
     let plan = super::displays::apply_display_plan(&mut options, settings, mode, approved);
     // Only the root window's presenter executes the canvas: a secondary
@@ -380,6 +383,7 @@ impl Connection {
             local_ui: OverlayPointerRegions::default(),
             host_facts: None,
             pen_buttons: arcen_input::pen_buttons::PenButtonMap::default(),
+            typed_pen: None,
             streaming: false,
             desk_update_seen: None,
             presented: PresentedRate::default(),
@@ -494,6 +498,21 @@ impl Connection {
             .commands()
             .send(SessionCommand::Json(value))
             .is_ok()
+    }
+
+    /// Sends a session command (a device's move in the Devices menu).
+    pub(super) fn send_command(&self, command: SessionCommand) -> bool {
+        self.media.commands().send(command).is_ok()
+    }
+
+    /// What the session said about its devices since the last call.
+    pub(super) fn take_usb_news(&self) -> Vec<arcen_deck_core::session_devices::UsbDeviceNews> {
+        let mut state = self
+            .media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut state.usb_news)
     }
 
     /// The host's answer to the last `display_update`, once.
@@ -1114,11 +1133,28 @@ impl Connection {
                 .set_legacy_frame(source.0, source.1)
                 .map_err(|error| error.to_string())?;
         }
-        self.input.set_typed_pen(pen_negotiation_result(
-            tablet_mode,
-            hello.input_protocol_version,
-            hello.input_capabilities.pen,
-        ));
+        // A forwarded tablet the host refused leaves the pen on Tablet
+        // support (`session_pen_mode`); a later result is followed by
+        // `sync_pen_mode`.
+        let result = self
+            .media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tablet_mode_result
+            .clone();
+        let typed =
+            arcen_deck_core::settings::session_pen_mode(tablet_mode, &hello, result.as_ref())
+                == TabletModeMsg::LocalTermination;
+        self.typed_pen = Some(typed);
+        self.input.set_typed_pen(
+            typed
+                && pen_negotiation_result(
+                    TabletModeMsg::LocalTermination,
+                    hello.input_protocol_version,
+                    hello.input_capabilities.pen,
+                ),
+        );
         // A touchpad pinch goes where the host takes gestures (the Mac rule).
         self.input
             .set_gestures(arcen_protocol::messages::supports_gestures_v1(
@@ -1147,6 +1183,54 @@ impl Connection {
         self.input_window = Some((hwnd, None, source));
         self.host_facts = Some(facts);
         Ok(())
+    }
+
+    /// The pen mode in force for a connection made with `configured`, once
+    /// the host's hello arrived (`session_pen_mode`).
+    pub(super) fn pen_mode(&self, configured: TabletModeMsg) -> Option<TabletModeMsg> {
+        let state = self
+            .media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let hello = state.server_hello.as_ref()?;
+        Some(arcen_deck_core::settings::session_pen_mode(
+            configured,
+            hello,
+            state.tablet_mode_result.as_ref(),
+        ))
+    }
+
+    /// The host's hello and its latest tablet-mode result, for Settings ›
+    /// USB forwarding.
+    pub(super) fn tablet_facts(
+        &self,
+    ) -> (
+        Option<arcen_protocol::messages::ServerHelloMsg>,
+        Option<arcen_protocol::messages::TabletModeResultMsg>,
+    ) {
+        let state = self
+            .media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (state.server_hello.clone(), state.tablet_mode_result.clone())
+    }
+
+    /// Follows a tablet-mode result that arrives after the input attached:
+    /// a refused forwarded tablet turns the typed pen on.
+    pub(super) fn sync_pen_mode(&mut self, configured: TabletModeMsg) {
+        if self.input_window.is_none() {
+            return;
+        }
+        let Some(mode) = self.pen_mode(configured) else {
+            return;
+        };
+        let typed = mode == TabletModeMsg::LocalTermination;
+        if self.typed_pen != Some(typed) {
+            self.typed_pen = Some(typed);
+            self.input.set_typed_pen(typed);
+        }
     }
 
     /// Whether the host types text sent from the Deck (`None`: not known

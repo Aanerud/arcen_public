@@ -92,7 +92,8 @@ light or dark appearance, live, from the two palettes in
 | Settings › Input | Keyboard: **System shortcuts go to the remote computer** | `capture_mac_system_shortcuts` and `keyboard_capture` (on: `true` and `host`; off: `false`). Off by default on a Mac, as before; the Windows Deck's switch is `keyboard_capture` (`host` or `this_computer`), on by default. "Needs Accessibility permission." shows only while it, or any connection's own `system_shortcuts`, is on without the permission; the line under it counts the connections with their own `system_shortcuts`. |
 | | Typing: **Characters** (Recommended), **Keys only** | `typing_mode` (`auto`, `keys`); the line beside it counts the connections with their own `typing_mode`. |
 | | Clipboard: **Share the clipboard with remote computers** | `clipboard_enabled`; the line under it counts the connections with their own `clipboard_enabled`. |
-| Settings › Tablet | **Tablet support**, **Native tablet**, **Mouse only**; pen buttons under Tablet support | `tablet_mode_requested`, `pen_lower_button`/`pen_upper_button` (one barrel button on the Windows Deck) |
+| | Pen: what the pen does in this session; **Lower pen button**, **Upper pen button** (one **Pen button** on the Windows Deck), applied at once | `pen_lower_button`/`pen_upper_button` (`pen_barrel_button` on the Windows Deck) |
+| Settings › USB forwarding | Arcen USB component (one line, at most one button); Devices on this Mac, one tick at most | `usb_forward` (`tablet_mode_requested` follows from it) |
 | Settings › Advanced › Input | Keyboard switch; Paste as Keystrokes: **Speed**, **Ask before pasting more than** | `keyboard_switch`, `paste_chars_per_second`, `paste_confirm_above` |
 | New and Edit connection › Connection (left column) | **Address** (`host`, `host:port` or `[v6]:port`; 18444 when no port is given), **Name** (optional; empty saves as the address), **Username** (optional) | the connection's `host`, `port`, `name` and remembered username |
 | New and Edit connection › On this machine (right column, always shown; under Connection in a narrow window) | **⌘ key** (Windows Deck: **Command key on a Mac host**), **Option key** (Mac only), **Typing**, **Displays**, **System shortcuts go to the remote computer** (**On**, **Off**), each a list picker | the connection's `keyboard_shortcuts`, `option_keys`, `typing_mode`, `displays_mode`, `system_shortcuts`; following Settings reads "App default (Characters)" |
@@ -167,13 +168,19 @@ Fresh-install video defaults are **Standard performance** (30 fps ceiling) and
 **Standard (Adaptive) colour fidelity** (automatic AV1/HEVC/H.264 selection,
 4:2:0 8-bit limited range). No codec is pinned by Deck.
 
-`tablet_mode_requested` in `settings.json` stores the tablet mode, one choice for every
-connection: `local_termination` (default), `wacom_usb_bridge`, or `disabled_mouse_compat`.
-`wacom_usb_bridge` is the 0.15 spelling of Native tablet, still written so an
-older Deck can read the file; Deck also accepts the neutral
-`usb_tablet_bridge` on load. Neither spelling is tied to a tablet maker.
-Deck still persists `tablet_input_enabled` for legacy readers, but it is derived
-from mode (`true` only for `local_termination`). Mode changes require reconnect.
+`usb_forward` in `settings.json` stores the device ticked in Settings › USB
+forwarding, one choice for every connection: absent (nothing),
+`{"first_tablet": true}` (a Native tablet saved before the device list, the
+first pen tablet attached), or `{"vendor_id", "product_id", "tablet"}`.
+`tablet_mode_requested` follows from it and is still written so an older
+Deck reads a sensible mode: `wacom_usb_bridge` for a ticked tablet,
+`local_termination` otherwise. `wacom_usb_bridge` is the 0.15 spelling of
+Native tablet; Deck also accepts the neutral `usb_tablet_bridge` on load.
+`tablet_input_enabled` is derived from the mode for legacy readers.
+Settings version 3 migrates once: Native tablet ticks the first tablet,
+Mouse only (`disabled_mouse_compat`) becomes Tablet support with a notice
+shown once (`pen_notice_pending`). A changed device applies from the next
+connection; Settings › USB forwarding offers Reconnect.
 
 - **Tablet support** (`local_termination`): recommended for WAN and ordinary
   remote-work connections. It activates when both peers prove input-v3 pen
@@ -186,10 +193,10 @@ from mode (`true` only for `local_termination`). Mode changes require reconnect.
   for it takes over. It is offered for any device whose HID report descriptors
   classify as a pen tablet, and needs a host with a complete USB bridge backend
   (today only lab builds of the Linux Pier). Hosts without one reject it with
-  an explicit reason and keep the active mode at mouse compatibility; they
-  never substitute Tablet support.
-- **Mouse only** (`disabled_mouse_compat`): disables tablet
-  redirection and keeps ordinary mouse behavior, with no tablet dependencies.
+  an explicit reason; the tablet stays on this Mac and the pen uses Tablet
+  support, and the tablet's row says why.
+- **Mouse compatibility** (`disabled_mouse_compat`): what a host that takes
+  no typed pen gets; no longer a choice. Settings › Input › Pen says so.
 
 `keyboard_shortcuts` stores what Command and Control are on the connection's
 host: absent (Automatic — the host platform's own mapping, learnt from its

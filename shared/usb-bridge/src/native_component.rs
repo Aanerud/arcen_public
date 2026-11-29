@@ -3,11 +3,13 @@
 //! Where a Deck's optional Arcen USB component stands, and what the Deck says
 //! about it.
 //!
-//! Native tablet needs a privileged component beside the unprivileged Deck: a
-//! launchd daemon on macOS (ADR 0011), a `LocalSystem` service with a
-//! per-tablet `WinUSB` package on Windows. The Native tablet option stays visible but
-//! unavailable until the component is [`NativeUsbComponentState::Ready`], and
-//! the Deck never falls back to Tablet support silently.
+//! USB forwarding needs a privileged component beside the unprivileged Deck:
+//! a launchd daemon on macOS (ADR 0011), a `LocalSystem` service with a
+//! per-tablet `WinUSB` package on Windows. Settings › USB forwarding shows
+//! where it stands with at most one action, and no device is forwarded until
+//! the component is [`NativeUsbComponentState::Ready`]. A ticked tablet that
+//! cannot be forwarded leaves the pen on Tablet support, and the device's row
+//! says so.
 //!
 //! Both Decks show the same words for the same state, with the platform noun
 //! ("this Mac" / "this PC"); only the steps that differ (where an approval
@@ -155,73 +157,121 @@ impl NativeUsbComponentState {
         }
     }
 
-    /// The control's label: short enough for the option's own row.
+    /// Whether the component block offers its action as a button. Ready,
+    /// a blocking policy and an unsupported system have nothing to click.
+    #[must_use]
+    pub const fn offers_action(&self) -> bool {
+        !matches!(
+            self,
+            Self::Ready | Self::BlockedByPolicy | Self::UnsupportedOs
+        )
+    }
+
+    /// The control's label: one short verb phrase.
     #[must_use]
     pub const fn action_label(&self, platform: DeckPlatform) -> &'static str {
         match self {
             Self::NotInstalled => "Install component…",
-            Self::AwaitingApproval => "Approve component…",
-            Self::ServiceStopped => "Start service…",
-            Self::DeviceNotPrepared => "Prepare this tablet…",
+            Self::AwaitingApproval => match platform {
+                DeckPlatform::MacOs => "Open Login Items…",
+                DeckPlatform::Windows => "Check again",
+            },
+            Self::ServiceStopped => "Start component…",
+            Self::DeviceNotPrepared => "Prepare this device…",
             Self::BlockedByPolicy => "Blocked by policy",
             Self::UnsupportedOs => match platform {
                 DeckPlatform::MacOs => "Requires macOS 13",
                 DeckPlatform::Windows => "Requires Windows 11 x64",
             },
             Self::Ready => "Component ready",
-            Self::Refused(_) | Self::Unknown => "Check component…",
+            Self::Refused(_) | Self::Unknown => "Check again",
         }
     }
 
-    /// The sentence shown under the option, so no Deck invents wording for a
-    /// state it did not expect.
+    /// The sentence shown beside the component, so no Deck invents wording
+    /// for a state it did not expect.
     #[must_use]
     pub fn guidance(&self, platform: DeckPlatform) -> String {
         match self {
-            Self::NotInstalled => "Native tablet needs the Arcen USB component. Installing it \
-                                   asks for administrator approval once."
+            Self::NotInstalled => "Forwarding needs the Arcen USB component. Installing it \
+                                   asks for an administrator once."
                 .to_owned(),
             Self::AwaitingApproval => match platform {
-                DeckPlatform::MacOs => "Approve the Arcen USB component in System Settings > \
-                                        General > Login Items, then reconnect."
-                    .to_owned(),
-                DeckPlatform::Windows => "Approve the Arcen USB component in Windows, then \
-                                          reconnect."
-                    .to_owned(),
+                DeckPlatform::MacOs => {
+                    "Turn on Arcen in System Settings › General › Login Items.".to_owned()
+                }
+                DeckPlatform::Windows => "Approve the Arcen USB component in Windows.".to_owned(),
             },
-            Self::ServiceStopped => {
-                "The Arcen USB component is installed but not running. Start it, then \
-                 reconnect."
-                    .to_owned()
-            }
-            Self::DeviceNotPrepared => "Prepare this tablet for Native tablet. Preparing asks \
-                                        for administrator approval once per tablet model."
-                .to_owned(),
+            Self::ServiceStopped => "The component is installed but not running.".to_owned(),
+            // The component runs; preparing is a step on the device's own row.
+            Self::DeviceNotPrepared => "Needs preparing once, with an administrator.".to_owned(),
             Self::BlockedByPolicy => format!(
-                "{} blocked the Arcen USB component. Use Tablet support on {}.",
+                "{} blocks the Arcen USB component. Ask your administrator.",
                 match platform {
                     DeckPlatform::MacOs => "macOS policy",
                     DeckPlatform::Windows => "Windows policy (Smart App Control or App Control)",
-                },
-                platform.this_computer()
+                }
             ),
             Self::UnsupportedOs => format!(
-                "Native tablet needs {}. Use Tablet support on {}.",
+                "USB forwarding needs {}.",
                 match platform {
                     DeckPlatform::MacOs => "macOS 13 or later",
                     DeckPlatform::Windows => "Windows 11 on an x64 PC",
-                },
-                platform.this_computer()
+                }
             ),
-            Self::Ready => format!(
-                "Native tablet is available. The tablet stops working on {} while a session \
-                 uses it.",
-                platform.this_computer()
-            ),
-            Self::Refused(reason) => {
-                format!("The Arcen USB component refused Native tablet: {reason}")
+            Self::Ready => "Installed and running.".to_owned(),
+            Self::Refused(reason) => format!("The Arcen USB component refused: {reason}"),
+            Self::Unknown => {
+                "The Arcen USB component is in a state this Deck doesn't know.".to_owned()
             }
-            Self::Unknown => "The Arcen USB component is in an unrecognised state.".to_owned(),
+        }
+    }
+
+    /// Whether the component runs, so a device may be forwarded through it
+    /// (a device that still needs preparing says so on its own row).
+    #[must_use]
+    pub const fn is_running(&self) -> bool {
+        matches!(self, Self::Ready | Self::DeviceNotPrepared)
+    }
+}
+
+impl NativeComponentAction {
+    /// The line shown while the action runs (it may wait for a system
+    /// prompt).
+    #[must_use]
+    pub const fn busy_line(self, platform: DeckPlatform) -> &'static str {
+        match (self, platform) {
+            (Self::Install, DeckPlatform::MacOs) => {
+                "Enter an administrator's name and password when macOS asks."
+            }
+            (Self::Install, DeckPlatform::Windows) => {
+                "Follow the Arcen USB Component installer. Windows asks for an administrator once."
+            }
+            (Self::Prepare, _) => "Windows asks for an administrator once.",
+            (Self::Approve | Self::Start | Self::Recheck, _) => "Checking the component…",
+        }
+    }
+
+    /// The busy button's label.
+    #[must_use]
+    pub const fn busy_label(self) -> &'static str {
+        match self {
+            Self::Install => "Installing…",
+            Self::Prepare => "Preparing…",
+            Self::Start => "Starting…",
+            Self::Approve | Self::Recheck => "Checking…",
+        }
+    }
+
+    /// A failed action's line, with the component's reason.
+    #[must_use]
+    pub fn failure_line(self, reason: &str) -> String {
+        let reason = ComponentReason::new(reason);
+        match self {
+            Self::Install => format!("The component didn't install: {reason}"),
+            Self::Prepare => format!("The device wasn't prepared: {reason}"),
+            Self::Start => format!("The component didn't start: {reason}"),
+            Self::Approve | Self::Recheck => reason.as_str().to_owned(),
         }
     }
 }
@@ -334,16 +384,36 @@ mod tests {
                 NativeUsbComponentState::AwaitingApproval,
                 NativeUsbComponentState::BlockedByPolicy,
                 NativeUsbComponentState::UnsupportedOs,
-                NativeUsbComponentState::Ready,
             ]
         );
+    }
+
+    #[test]
+    fn only_states_with_something_to_do_offer_a_button() {
+        use NativeUsbComponentState as S;
+        let without: Vec<_> = every_state()
+            .into_iter()
+            .filter(|state| !state.offers_action())
+            .collect();
+        assert_eq!(without, [S::BlockedByPolicy, S::UnsupportedOs, S::Ready]);
+        assert!(S::DeviceNotPrepared.is_running() && S::Ready.is_running());
+        assert!(!S::ServiceStopped.is_running());
         assert_eq!(
-            NativeUsbComponentState::Ready
-                .guidance(DeckPlatform::Windows)
-                .replace("this PC", "this Mac"),
-            NativeUsbComponentState::Ready.guidance(DeckPlatform::MacOs),
-            "Ready differs only in the platform noun"
+            NativeComponentAction::Install.failure_line("the administrator declined"),
+            "The component didn't install: the administrator declined"
         );
+        for platform in PLATFORMS {
+            for action in [
+                NativeComponentAction::Install,
+                NativeComponentAction::Approve,
+                NativeComponentAction::Start,
+                NativeComponentAction::Prepare,
+                NativeComponentAction::Recheck,
+            ] {
+                assert!(action.busy_label().ends_with('…'));
+                assert!(!action.busy_line(platform).is_empty());
+            }
+        }
     }
 
     #[test]

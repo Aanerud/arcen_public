@@ -7263,6 +7263,14 @@ fn negotiate_native_tablet(
     let synthetic = std::env::var("ARCEN_USB_HARD_SYNTHETIC").ok().as_deref() == Some("1");
     let authorization = (requested && offer.is_ok())
         .then(|| arcen_input::bridged_pen::authorize(device, NATIVE_TABLET_POLICY, synthetic));
+    if let Some(authorization) = authorization.as_ref() {
+        arcen_observability::usb_forward::admission(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            arcen_usb_bridge::forward_trace::ForwardRoute::HostRead,
+            device,
+            authorization.as_ref().map(|_| ()).map_err(String::as_str),
+        );
+    }
     tracing::info!(
         target: INPUT,
         requested = ?tablet.requested,
@@ -7324,12 +7332,20 @@ fn start_native_tablet(
              injects it as a Windows Ink pen"
         );
     }
-    arcen_input::bridged_pen::NativeTabletAttachment::start(
+    let forward = tablet.map(|tablet| {
+        std::sync::Arc::new(arcen_observability::usb_forward::UsbForwardLog::new(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            arcen_usb_bridge::forward_trace::ForwardRoute::HostRead,
+            tablet.identity,
+        )) as std::sync::Arc<dyn arcen_usb_bridge::forward_trace::FrameObserver>
+    });
+    arcen_input::bridged_pen::NativeTabletAttachment::start_observed(
         tablet,
         result,
         NATIVE_TABLET_POLICY,
         generation,
         std::time::Instant::now(),
+        forward,
     )
 }
 
@@ -10187,7 +10203,7 @@ where
             .as_ref()
             .and_then(arcen_input::bridged_pen::HostPenPointer::due_at);
         tokio::select! {
-            _ = native_tablet_tick.tick(), if native_tablet.is_active() => {
+            _ = native_tablet_tick.tick(), if native_tablet.needs_poll() => {
                 let output = native_tablet.poll(std::time::Instant::now());
                 send_native_tablet_output(
                     &control_tx,
@@ -15194,6 +15210,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            serial_number: None,
         }
     }
 

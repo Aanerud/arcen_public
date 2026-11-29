@@ -96,7 +96,8 @@ where
                 Some(
                     SessionCommand::Json(_)
                     | SessionCommand::Binary(_)
-                    | SessionCommand::HardUsbPen(_),
+                    | SessionCommand::HardUsbPen(_)
+                    | SessionCommand::UsbDevice(_),
                 ) => {}
                 Some(SessionCommand::Close) | None => {
                     let close_by = cancellation.close_deadline();

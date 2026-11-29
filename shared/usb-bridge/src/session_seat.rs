@@ -16,6 +16,14 @@
 //! - a headless Wayland session reads no input devices at all and is
 //!   refused.
 //!
+//! A forwarded HID device (ADR 0030: a colour panel, a game pad) is another
+//! matter: no display server opens it, the session's applications do, by
+//! its `hidraw`, `event` and `js` nodes. It stays on `seat0`, ignored by
+//! every X server and every libinput compositor, with its nodes owned by the
+//! session's user ([`crate::bridge_seat::BridgeSeat::Forwarded`]), so any
+//! session with a user may take it, the desktop on the machine's own
+//! monitors included ([`admit_forwarded_session`]).
+//!
 //! The decision is policy, not platform, so it lives here: a product adapter
 //! states which kind of session it serves and refuses Hard USB before any
 //! virtual host controller or helper is touched.
@@ -46,6 +54,20 @@ pub enum HardUsbSessionSeat {
     /// it never admits a device tagged for it alone, and an untagged one
     /// would reach every X server on the seat.
     JoinedConsole,
+}
+
+impl HardUsbSessionSeat {
+    /// The stable token the USB forwarding records name the session by.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Seatless => "seatless",
+            Self::ConsoleSeat => "console_seat",
+            Self::X11Desktop => "x11_desktop",
+            Self::ArcenSeat => "arcen_seat",
+            Self::JoinedConsole => "joined_console",
+        }
+    }
 }
 
 /// Why Hard USB was refused for a session.
@@ -86,6 +108,9 @@ pub enum HardUsbSessionDenial {
     /// A joined console whose display server has not admitted the typed pen
     /// device, could not be identified, or is not in front of its seat.
     JoinedConsolePenNotReady,
+    /// A forwarded device for a connection without a session: there is no
+    /// user to give its nodes to.
+    ForwardedWithoutSession,
 }
 
 impl HardUsbSessionDenial {
@@ -146,6 +171,10 @@ impl HardUsbSessionDenial {
                  not take Arcen's pen device, or the desktop is not the one on the host's \
                  monitors. Reconnect to try again."
             }
+            Self::ForwardedWithoutSession => {
+                "USB forwarding needs a signed-in session on the host: there is no user to \
+                 give the device to. Sign in, then reconnect."
+            }
         }
     }
 }
@@ -173,9 +202,49 @@ pub const fn admit_hard_usb_session(seat: HardUsbSessionSeat) -> Result<(), Hard
     }
 }
 
+/// Decides whether a forwarded HID device (not a pen tablet) may be bridged
+/// into a session. Every session with a user may take one: the device's
+/// nodes go to that user, and no display server or console reads them
+/// ([`crate::bridge_seat::BridgeSeat::Forwarded`]). Tablets keep
+/// [`admit_hard_usb_session`].
+///
+/// # Errors
+///
+/// [`HardUsbSessionDenial::ForwardedWithoutSession`] when there is no
+/// session ([`HardUsbSessionSeat::ConsoleSeat`]).
+pub const fn admit_forwarded_session(seat: HardUsbSessionSeat) -> Result<(), HardUsbSessionDenial> {
+    match seat {
+        HardUsbSessionSeat::X11Desktop
+        | HardUsbSessionSeat::ArcenSeat
+        | HardUsbSessionSeat::JoinedConsole
+        | HardUsbSessionSeat::Seatless => Ok(()),
+        HardUsbSessionSeat::ConsoleSeat => Err(HardUsbSessionDenial::ForwardedWithoutSession),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forwarded_device_reaches_every_session_with_a_user_the_joined_console_included() {
+        for seat in [
+            HardUsbSessionSeat::X11Desktop,
+            HardUsbSessionSeat::ArcenSeat,
+            HardUsbSessionSeat::JoinedConsole,
+            HardUsbSessionSeat::Seatless,
+        ] {
+            assert_eq!(admit_forwarded_session(seat), Ok(()), "{seat:?}");
+        }
+        let denial = admit_forwarded_session(HardUsbSessionSeat::ConsoleSeat).unwrap_err();
+        assert_eq!(denial, HardUsbSessionDenial::ForwardedWithoutSession);
+        assert!(denial.reason().len() <= 240);
+        // The tablet's own route is unchanged on a joined console.
+        assert_eq!(
+            admit_hard_usb_session(HardUsbSessionSeat::JoinedConsole),
+            Err(HardUsbSessionDenial::JoinedConsole)
+        );
+    }
 
     #[test]
     fn x11_desktops_and_arcen_seats_may_receive_a_bridged_device() {

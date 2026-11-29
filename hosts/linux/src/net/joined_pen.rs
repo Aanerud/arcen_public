@@ -268,9 +268,16 @@ pub(crate) struct JoinedNativePen {
     /// The joined console's input gate (`net::joined_input`): when it
     /// withdraws the pen, Native tablet ends.
     pen_gate: Option<std::sync::Arc<crate::input::joined_devices::JoinedInputGate>>,
+    /// The generation every URB of this tablet carries.
+    generation: arcen_usb_bridge::AttachmentGeneration,
 }
 
 impl JoinedNativePen {
+    /// The generation every URB of this tablet carries.
+    pub(crate) const fn generation(&self) -> arcen_usb_bridge::AttachmentGeneration {
+        self.generation
+    }
+
     /// Starts reading the plan's tablet; `result` is what the Deck was sent.
     pub(crate) fn start(
         plan: JoinedPenPlan,
@@ -294,12 +301,19 @@ impl JoinedNativePen {
             "Native tablet: reading the bridged pen on this Pier and posting it through the \
              joined desktop's typed pen device; nothing is published on the host"
         );
-        let (attachment, output) = NativeTabletAttachment::start(
+        let forward: std::sync::Arc<dyn arcen_usb_bridge::forward_trace::FrameObserver> =
+            std::sync::Arc::new(arcen_observability::usb_forward::UsbForwardLog::new(
+                arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+                arcen_usb_bridge::forward_trace::ForwardRoute::HostRead,
+                plan.tablet.identity,
+            ));
+        let (attachment, output) = NativeTabletAttachment::start_observed(
             Some(&plan.tablet),
             result,
             POLICY,
             generation,
             Instant::now(),
+            Some(forward),
         );
         (
             Self {
@@ -310,6 +324,7 @@ impl JoinedNativePen {
                 last_pen: None,
                 lift_owed: false,
                 pen_gate: None,
+                generation,
             },
             output,
         )
@@ -366,16 +381,20 @@ impl JoinedNativePen {
         self.handed_out(output)
     }
 
-    /// Whether the dispatcher's poll still has work: a running attachment,
-    /// or a lift owed to a session that is not in front.
+    /// Whether the dispatcher's poll still has work: a running attachment
+    /// (or the forwarding log of one that ended, waiting for the Deck's last
+    /// answers), or a lift owed to a session that is not in front.
     pub(crate) const fn needs_poll(&self) -> bool {
-        self.is_active() || self.lift_owed
+        self.attachment.needs_poll() || self.lift_owed
     }
 
     /// Deadlines and a pen that went quiet while running; afterwards, the
     /// owed lift once the session is back in front.
     pub(crate) fn poll(&mut self) -> NativeTabletOutput {
         if !self.is_active() {
+            // An ended attachment's forwarding log may still wait for the
+            // Deck's last answers; it never produces output.
+            let _ = self.attachment.poll(Instant::now());
             return self.owed_lift().unwrap_or_default();
         }
         let output = self.attachment.poll(Instant::now());
@@ -633,6 +652,7 @@ mod tests {
                 0,
                 arcen_usb_bridge::descriptor_fixtures::GAOMON_STYLE_PEN,
             )],
+            serial_number: None,
         }
     }
 
@@ -983,6 +1003,7 @@ mod tests {
                 .iter()
                 .map(|r| UsbHidReportDescriptorMsg::new(r.interface, &r.descriptor))
                 .collect(),
+            serial_number: None,
         };
         (exporter, handle, claimed)
     }
@@ -1168,7 +1189,9 @@ mod tests {
             .expect("Native tablet ends");
         assert!(output.notice.is_some(), "the Deck is told");
         assert_lift(&output.pens);
-        assert!(!pen.is_active() && !pen.needs_poll());
+        // The poll may still run while the forwarding log waits for the
+        // Deck's last answers; no lift is owed.
+        assert!(!pen.is_active() && !pen.lift_owed);
         assert!(pen.poll().pens.is_empty(), "no second lift");
         assert!(pen.finish_recheck(Ok(Err((gap, String::new())))).is_none());
     }
@@ -1191,11 +1214,11 @@ mod tests {
             output.pens.is_empty(),
             "nothing reaches a session not in front"
         );
-        assert!(pen.needs_poll(), "a lift is owed");
+        assert!(pen.needs_poll() && pen.lift_owed, "a lift is owed");
         assert!(pen.poll().pens.is_empty(), "still not in front");
         FRONT.store(true, Ordering::SeqCst);
         assert_lift(&pen.poll().pens);
-        assert!(!pen.needs_poll());
+        assert!(!pen.lift_owed);
         assert!(pen.poll().pens.is_empty(), "exactly once");
     }
 }

@@ -612,6 +612,8 @@ pub struct InputController {
     scroll_remainder: (f64, f64),
     last_position: CGPoint,
     pen: PenToolState,
+    /// Level 3 pen button edges.
+    pen_buttons: arcen_observability::usb_forward::PenButtonLog,
     stats: InputStats,
     /// What the session's layout types at each printable position (the
     /// `keymap-watch` notices), for keys posted under Secure Event Input.
@@ -734,6 +736,10 @@ impl InputController {
                 y: bounds.origin_y + bounds.height / 2.0,
             },
             pen: PenToolState::default(),
+            pen_buttons: arcen_observability::usb_forward::PenButtonLog::new(
+                arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+                "cgevent",
+            ),
             stats: InputStats::default(),
             host_keys: None,
             posted_text: arcen_input::text::PostedKeyText::default(),
@@ -1282,6 +1288,11 @@ impl InputController {
     /// Returns [`InputError::EventCreationFailed`] when `CoreGraphics` refuses
     /// an event.
     pub fn pen_event(&mut self, event: &PenEventMsg) -> Result<(), InputError> {
+        self.pen_buttons.observe(
+            event.buttons,
+            event.touching,
+            event.tool == arcen_protocol::messages::PenToolMsg::Eraser,
+        );
         if self.hid_only {
             return self.hid_pen_event(event);
         }

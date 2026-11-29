@@ -402,6 +402,10 @@ pub fn set_console_holder_for_lab_tests(holder: Option<arcen_session::agent_rela
 pub struct SessionTablet {
     #[cfg(feature = "native-tablet")]
     attachment: Option<BridgedTablet>,
+    /// The forwarding log of an attachment that ended while the Deck is
+    /// still there, until the Deck answered its last frames.
+    #[cfg(feature = "native-tablet")]
+    ending: Option<arcen_input::bridged_pen::EndingLog>,
     #[cfg(feature = "native-tablet")]
     console: Console,
     #[cfg_attr(not(feature = "native-tablet"), allow(dead_code))]
@@ -483,6 +487,7 @@ impl SessionTablet {
     ) -> (Self, SessionOutput) {
         let mut session = Self {
             attachment: None,
+            ending: None,
             console: Console {
                 watch,
                 holder,
@@ -540,10 +545,27 @@ impl SessionTablet {
         }
     }
 
-    /// Whether `bytes` is a USB completion this session must handle.
+    /// Whether [`Self::next`] has anything to wait for: a running
+    /// attachment, or the forwarding log of one that ended, waiting for the
+    /// Deck's last answers.
+    #[must_use]
+    pub const fn needs_next(&self) -> bool {
+        #[cfg(feature = "native-tablet")]
+        {
+            self.attachment.is_some() || self.ending.is_some()
+        }
+        #[cfg(not(feature = "native-tablet"))]
+        {
+            false
+        }
+    }
+
+    /// Whether `bytes` is a USB completion this session must handle (also,
+    /// for the forwarding log, an answer to an ended attachment's last
+    /// frames).
     #[must_use]
     pub fn takes(&self, bytes: &[u8]) -> bool {
-        self.is_active()
+        self.needs_next()
             && bytes.first() == Some(&(arcen_protocol::FrameType::UsbBridgeUrbComplete as u8))
     }
 
@@ -554,6 +576,13 @@ impl SessionTablet {
         #[cfg(feature = "native-tablet")]
         {
             if self.attachment.is_none() {
+                if self
+                    .ending
+                    .as_mut()
+                    .is_some_and(|ending| ending.on_deck_frame(bytes, Instant::now()))
+                {
+                    self.ending = None;
+                }
                 return SessionOutput::default();
             }
             if let Err(reason) = self.console.check(false) {
@@ -591,6 +620,15 @@ impl SessionTablet {
             enum Woke {
                 Step(Result<TabletStep, String>),
                 Console,
+            }
+            if self.attachment.is_none() {
+                if let Some(deadline) = self.ending.as_ref().map(|ending| ending.deadline()) {
+                    tokio::time::sleep_until(deadline.into()).await;
+                    // Dropping it reports the end with what is still
+                    // unanswered.
+                    self.ending = None;
+                    return SessionOutput::default();
+                }
             }
             let (Some(attachment), Some(tick)) =
                 (self.attachment.as_mut(), self.console.tick.as_mut())
@@ -643,13 +681,20 @@ impl SessionTablet {
         }
         // No pen event either, not even a release: the desktop on the
         // console is no longer this session's.
-        self.end(reason, false)
+        self.end_because(reason, false, false)
     }
 
     /// Ends the attachment. `release` lifts a pen this host read itself and
     /// left in proximity, so no press is stranded on this session's desktop.
     #[cfg(feature = "native-tablet")]
     fn end(&mut self, reason: &str, release: bool) -> SessionOutput {
+        self.end_because(reason, release, true)
+    }
+
+    /// [`Self::end`]; `failure` when a forwarding failure ended it rather
+    /// than the console leaving this session's account.
+    #[cfg(feature = "native-tablet")]
+    fn end_because(&mut self, reason: &str, release: bool, failure: bool) -> SessionOutput {
         tracing::warn!(
             target: arcen_telemetry::names::target::HID,
             event = "usb_hard_device_refused",
@@ -664,7 +709,9 @@ impl SessionTablet {
                 // The mode restore goes out before the cancellations and is
                 // left to finish: it touches only the Deck's tablet, never
                 // this host's desktop, so it is sent on a console change too.
-                contained(|| Ok(attachment.end(release))).unwrap_or_default()
+                let ended = contained(|| Ok(attachment.end(release))).unwrap_or_default();
+                self.ending = attachment.ending_log(reason, failure);
+                ended
             })
             .unwrap_or_default();
         SessionOutput {
@@ -779,11 +826,18 @@ mod attachment {
             tablet: &AuthorizedTablet,
             generation: AttachmentGeneration,
         ) -> Result<(Self, Vec<Vec<u8>>), String> {
-            let (pen, step) = BridgedPenSession::start(
+            let forward: std::sync::Arc<dyn arcen_usb_bridge::forward_trace::FrameObserver> =
+                std::sync::Arc::new(arcen_observability::usb_forward::UsbForwardLog::new(
+                    arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+                    arcen_usb_bridge::forward_trace::ForwardRoute::IoHidUserDevice,
+                    tablet.identity,
+                ));
+            let (pen, step) = BridgedPenSession::start_observed(
                 tablet,
                 super::PUBLISH_POLICY,
                 generation,
                 Instant::now(),
+                Some(forward),
             )?;
             let mut tick = tokio::time::interval(arcen_input::bridged_pen::BRIDGED_PEN_POLL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -899,7 +953,19 @@ mod attachment {
         pub fn shutdown(mut self) -> Vec<Vec<u8>> {
             let frames = self.pen.shutdown();
             self.log_end();
+            self.pen.notify_ended("the session ended", false);
             frames
+        }
+
+        /// The forwarding log of the attachment [`Self::end`] ended while the
+        /// Deck is still there (see `EndingLog`).
+        #[must_use]
+        pub fn ending_log(
+            &self,
+            reason: &str,
+            failure: bool,
+        ) -> Option<arcen_input::bridged_pen::EndingLog> {
+            self.pen.ending_log(reason, failure, Instant::now())
         }
 
         fn log_end(&self) {
@@ -1187,6 +1253,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            serial_number: None,
         }
     }
 
@@ -1546,6 +1613,7 @@ mod tests {
                 .iter()
                 .map(|r| UsbHidReportDescriptorMsg::new(r.interface, &r.descriptor))
                 .collect(),
+            serial_number: None,
         };
         let tablet = authorize(Some(&claim)).unwrap();
         assert!(tablet.published.is_empty());

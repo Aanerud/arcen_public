@@ -144,6 +144,7 @@ in [`docs/architecture/platform-differences.md`](docs/architecture/platform-diff
 | `check_shared_contracts.py`, `platform_differences.py`, `rust_scan.py`, `shared_adoption_index.py` | Shared-crate consumer and impact checks, the earned-differences ledger, and the Shared Adoption Index. |
 | `error_code_reference.py`, `pier_config_reference.py` | Extract every error code and every `pier.json` key from the code, so the check fails when [Error codes](docs/operations/error-codes.md) or the [configuration reference](docs/operations/config-reference.md) misses one. |
 | `validate_observability.py`, `observability_event_definitions.py` | Observability event schema validation. |
+| `usb-forward-trace-diff.py` | Compares a Deck's and a Pier's USB forwarding records frame for frame ([Testing USB forwarding](docs/operations/testing-usb-forwarding.md)). |
 | `generate-third-party-notices.py` | Regenerates `legal/THIRD_PARTY_NOTICES.md`. |
 | `verify-*`, `test-openh264-assembly.sh`, `verify_quic_product_binary.py` | Vendored-source and product-binary verification. |
 | `sync-to-build-host.sh` | Copies the git source allowlist of a working tree to a build host; ignored files stay local. |

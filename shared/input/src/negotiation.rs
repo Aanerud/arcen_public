@@ -227,6 +227,36 @@ pub const fn resolve_tablet_mode(
     }
 }
 
+/// The pen mode a Deck uses once the host answered its tablet-mode
+/// request.
+///
+/// A forwarded tablet the host refused stays on the Deck (its component
+/// lets it go), so the pen works through Tablet support whenever the host
+/// takes a typed pen (`host_takes_typed_pen`: input protocol v3 and the
+/// hello's pen `Available`), instead of moving the pointer like a mouse.
+/// Every Pier injects typed pen samples whatever mode it answered, so this
+/// needs no new wire value and serves older Piers too; the host's own
+/// answer (`active`) keeps the values every Deck already accepts.
+#[must_use]
+pub const fn deck_pen_mode(
+    requested: TabletMode,
+    active: TabletMode,
+    accepted: bool,
+    host_takes_typed_pen: bool,
+) -> TabletMode {
+    match (requested, active) {
+        (TabletMode::UsbTabletBridge, TabletMode::UsbTabletBridge) if accepted => {
+            TabletMode::UsbTabletBridge
+        }
+        (_, TabletMode::LocalTermination) | (TabletMode::UsbTabletBridge, _)
+            if host_takes_typed_pen =>
+        {
+            TabletMode::LocalTermination
+        }
+        _ => TabletMode::DisabledMouseCompat,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +325,22 @@ mod tests {
             resolved.reason,
             TabletModeNegotiationReason::NativeTabletUnavailable
         );
+    }
+
+    #[test]
+    fn a_refused_forwarded_tablet_leaves_the_pen_on_tablet_support() {
+        use TabletMode::{DisabledMouseCompat as Mouse, LocalTermination as Pen, UsbTabletBridge};
+        // Refused before or after the hello: the host's answer is mouse
+        // compatibility, the Deck's pen is Tablet support.
+        assert_eq!(deck_pen_mode(UsbTabletBridge, Mouse, false, true), Pen);
+        // A host without a typed pen leaves the mouse.
+        assert_eq!(deck_pen_mode(UsbTabletBridge, Mouse, false, false), Mouse);
+        assert_eq!(
+            deck_pen_mode(UsbTabletBridge, UsbTabletBridge, true, true),
+            UsbTabletBridge
+        );
+        assert_eq!(deck_pen_mode(Pen, Pen, true, true), Pen);
+        assert_eq!(deck_pen_mode(Pen, Mouse, false, true), Mouse);
+        assert_eq!(deck_pen_mode(Mouse, Mouse, true, true), Mouse);
     }
 }

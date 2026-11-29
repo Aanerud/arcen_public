@@ -104,6 +104,22 @@ fn tablet() -> TabletPreparation {
     TabletPreparation::assess(&devices::attached_tablets(), &prepared_models())
 }
 
+pub(crate) fn usb_devices() -> Vec<arcen_deck_core::hid_devices::AttachedDevice> {
+    let prepared = prepared_models();
+    devices::attached_tablets()
+        .into_iter()
+        .map(|tablet| {
+            let model = tablet.model;
+            arcen_deck_core::hid_devices::scanned_tablet(
+                tablet.instance_id,
+                model.vendor_id,
+                model.product_id,
+                !prepared.contains(&model),
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn facts() -> NativeComponentFacts {
     let os = crate::os_supported(build_number(), cfg!(target_arch = "x86_64"));
     crate::facts_from(os, scm::service_facts(), &tablet())

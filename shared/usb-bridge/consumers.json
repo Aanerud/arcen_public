@@ -21,6 +21,7 @@
         "crate",
         "descriptor_fixtures",
         "exporter",
+        "forward_trace",
         "hid_digitizer",
         "native_component",
         "synthetic",
@@ -66,6 +67,7 @@
         "crate",
         "descriptor_fixtures",
         "exporter",
+        "forward_trace",
         "hid_digitizer",
         "host_pen",
         "host_pen_bridge",
@@ -120,9 +122,17 @@
       "contracts": ["crate", "hid_digitizer", "synthetic", "tablet_claim", "types"]
     },
     {
+      "package": "arcen-session",
+      "dependency_kind": "normal",
+      "contracts": [
+        "crate",
+        "hid_admission"
+      ]
+    },
+    {
       "package": "arcen-input",
       "dependency_kind": "normal",
-      "contracts": ["crate", "descriptor_fixtures", "generic_pen_tablet", "hid_host", "hid_publish", "host_pen", "host_pen_bridge", "synthetic_device", "tablet_claim", "types", "wacom_intuos5", "wacom_intuos_pen"]
+      "contracts": ["crate", "descriptor_fixtures", "forward_trace", "generic_pen_tablet", "hid_host", "hid_publish", "host_pen", "host_pen_bridge", "synthetic_device", "tablet_claim", "types", "wacom_intuos5", "wacom_intuos_pen"]
     },
     {
       "package": "arcen-usb-prepare",
@@ -292,7 +302,7 @@
     {
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
-      "contracts": ["crate", "descriptor_fixtures", "hid_host", "hid_publish", "host_pen_bridge", "types", "wacom_intuos5"],
+      "contracts": ["crate", "descriptor_fixtures", "forward_trace", "hid_host", "hid_publish", "host_pen_bridge", "types", "wacom_intuos5"],
       "paths": [
         {
           "id": "windows-native-tablet",
@@ -310,6 +320,7 @@
         "crate",
         "descriptor_fixtures",
         "exporter",
+        "forward_trace",
         "generic_pen",
         "generic_pen_tablet",
         "hid_device_ipc",
@@ -348,6 +359,7 @@
       "package": "arcen-usb-client",
       "dependency_kind": "normal",
       "contracts": [
+        "forward_trace",
         "hid_digitizer",
         "native_component",
         "winusb_package"
@@ -369,6 +381,11 @@
           "owner": "Windows Client"
         }
       ]
+    },
+    {
+      "package": "arcen-observability",
+      "dependency_kind": "normal",
+      "contracts": ["bridged_device_guard", "descriptor", "descriptor_fixtures", "forward_trace", "hid_admission", "hid_digitizer", "hid_publish", "hid_view", "types", "usbip", "usbip_op"]
     }
   ]
 }

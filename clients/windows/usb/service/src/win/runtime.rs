@@ -354,6 +354,12 @@ fn serve_leased(
         Ok(SessionEnd::Revoked(reason)) => log.line(&format!("session revoked: {reason}")),
         Err(error) => log.line(&format!("session failed to start: {error}")),
     }
+    // The Deck's and the Pier's logs carry the same counters
+    // (`usb.forward.summary`); this is the device's side of them.
+    log.line(&format!(
+        "forwarding counters route={backend}: {}",
+        exporter.forward_counters().tokens()
+    ));
     // The last reference: the exporter releases the device, whose release
     // hook restores the tablet's own driver.
     drop(exporter);

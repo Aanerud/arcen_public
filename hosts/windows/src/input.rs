@@ -1619,6 +1619,15 @@ mod windows_impl {
         frame_id: u32,
         /// The pen's middle click is held as a mouse middle button.
         middle_down: bool,
+        /// Level 3 button edges; `right` is injected as `PEN_FLAG_BARREL`.
+        buttons: arcen_observability::usb_forward::PenButtonLog,
+    }
+
+    fn pen_button_log() -> arcen_observability::usb_forward::PenButtonLog {
+        arcen_observability::usb_forward::PenButtonLog::new(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            "windows_ink",
+        )
     }
 
     impl PenInjector {
@@ -1646,6 +1655,7 @@ mod windows_impl {
                 pointer_id: 0,
                 frame_id: 0,
                 middle_down: false,
+                buttons: pen_button_log(),
             })
         }
 
@@ -1667,6 +1677,7 @@ mod windows_impl {
                 pointer_id: 0,
                 frame_id: 0,
                 middle_down: false,
+                buttons: pen_button_log(),
             })
         }
 
@@ -1736,6 +1747,8 @@ mod windows_impl {
             sequence: u64,
             source: &'static str,
         ) {
+            self.buttons
+                .observe(buttons, touching, matches!(tool, PenToolMsg::Eraser));
             let edge = self.state.advance(in_proximity, touching);
             if edge == PenPointerEdge::NoChange {
                 return;

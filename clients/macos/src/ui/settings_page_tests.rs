@@ -78,7 +78,7 @@ fn no_settings_text_runs_past_the_right_edge_of_a_narrow_window() {
     for platform in [DeckPlatform::Mac, DeckPlatform::Pc] {
         for tab in [
             SettingsTab::Input,
-            SettingsTab::Tablet,
+            SettingsTab::UsbForwarding,
             SettingsTab::Advanced,
             SettingsTab::Microphone,
             SettingsTab::Displays,
@@ -93,7 +93,9 @@ fn no_settings_text_runs_past_the_right_edge_of_a_narrow_window() {
                 monitors: &[],
                 host_clipboard_notice: None,
                 connections: &[],
-                native_tablet: None,
+                usb: None,
+                pen_session: None,
+                pen_driver_sends_mouse: false,
                 decode: None,
                 support_bundle: None,
                 connection_displays: None,
@@ -130,7 +132,7 @@ fn learn_more_never_breaks_across_lines() {
     for platform in [DeckPlatform::Mac, DeckPlatform::Pc] {
         for tab in [
             SettingsTab::Input,
-            SettingsTab::Tablet,
+            SettingsTab::UsbForwarding,
             SettingsTab::Displays,
         ] {
             let ctx = themed_context(platform);
@@ -141,7 +143,9 @@ fn learn_more_never_breaks_across_lines() {
                 monitors: &[],
                 host_clipboard_notice: None,
                 connections: &[],
-                native_tablet: None,
+                usb: None,
+                pen_session: None,
+                pen_driver_sends_mouse: false,
                 decode: None,
                 support_bundle: None,
                 connection_displays: None,
@@ -171,7 +175,9 @@ fn learn_more_never_breaks_across_lines() {
                         text == arcen_deck_core::screens::input_choices::LEARN_MORE
                     })
                     .collect();
-                assert_eq!(links.len(), 1, "{tab:?} on {platform:?} at {width}");
+                // Input links the keyboard's and the pen's guide sections.
+                let expected = if tab == SettingsTab::Input { 2 } else { 1 };
+                assert_eq!(links.len(), expected, "{tab:?} on {platform:?} at {width}");
                 for (_, rect, _) in links {
                     assert!(
                         rect.height() < 30.0,

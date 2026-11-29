@@ -6,6 +6,101 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-11-29
+
+Your Deck now decides which USB devices go to the host: Settings › USB
+forwarding keeps the default, and a new Devices menu moves them during a
+session. Your pen always works as a pen, and a Linux Pier takes forwarded
+devices by default.
+
+### Linux Pier
+
+- USB device forwarding is on by default: colour panels, game controllers,
+  3D mice and other HID devices a Deck forwards reach the host with nothing
+  to set up, several at once, on any desktop with a signed-in user, the one
+  on the host's own monitors included. An administrator turns it off with
+  `usb.hid_devices.enabled: false` or refuses devices with
+  `usb.hid_devices.deny`. Keyboards, mice and pens still come through
+  Arcen's own input.
+- Each forwarded device attaches and goes back on its own during a session;
+  one that stops leaves the others and the session running.
+- A forwarded device's input reaches the host only once the Pier has checked
+  what the host made of it, and a device that fails the check, or answers
+  requests the host never made, is refused for the rest of the connection.
+- Native tablet no longer stops after the host has opened and closed it 128
+  times, and a forwarded device's late reply no longer ends a session that
+  also bridges a tablet.
+- At log level 2, Native tablet and device forwarding record every attach,
+  give-back and refusal with its reason, and how many reports crossed each
+  way; level 3 records every report.
+
+### Windows Pier
+
+- At log level 2, Native tablet records what kind of device was offered, why
+  one is refused and how many reports crossed each way; level 3 records
+  every report and pen button press, the barrel button included.
+
+### macOS Pier
+
+- At log level 2, Native tablet records what kind of device was offered, why
+  one is refused and how many reports crossed each way; level 3 records
+  every report and pen button press.
+
+### macOS Deck
+
+- Settings › USB forwarding replaces Settings › Tablet: install the Arcen
+  USB component there, then tick the devices to hand to the host, several
+  at once with one tablet among them; two identical devices are told apart
+  by their serial numbers. Your earlier choice is kept, and Settings applies
+  from the next connection.
+- A new Devices menu in the menu bar moves each device to the host or back
+  with one tick, for that session only. A device ticked in Settings goes to
+  the host when you connect or plug it in, a short notice says what moved or
+  why not, and a resumed session gets its own devices back.
+- Your pen always works as a pen. Mouse only is gone: settings that held it
+  now use Tablet support, and the Deck says so once. A tablet the host
+  refuses stays on this computer.
+- Settings › Input › Pen says when a host can take only a mouse, and why,
+  and pen button choices apply at once.
+- At log level 2, Native tablet records what kind of device was offered, why
+  one is refused and how many reports crossed each way; level 3 records
+  every report and pen button press, to compare with the host's.
+
+### Windows Deck
+
+- Settings › USB forwarding replaces Settings › Tablet: install the Arcen
+  USB component there, then tick the devices to hand to the host, several
+  at once with one tablet among them. Your earlier choice is kept, and
+  Settings applies from the next connection.
+- A new Devices menu, in the menu bar and in fullscreen's connection bar,
+  moves each device to the host or back with one tick, for that session
+  only. A device ticked in Settings goes to the host when you connect or
+  plug it in, a short notice says what moved or why not, and a resumed
+  session gets its own devices back.
+- Your pen always works as a pen. Mouse only is gone: settings that held it
+  now use Tablet support, and the Deck says so once. A tablet the host
+  refuses stays on this computer.
+- Settings › Input › Pen says when a host can take only a mouse, and why,
+  and pen button choices apply at once.
+- At log level 2, Native tablet records what kind of device was offered, why
+  one is refused and how many reports crossed each way; level 3 records
+  every report and pen button press, to compare with the host's.
+
+### Known limits
+
+- Forwarding game controllers, panels and other HID devices that are not
+  tablets does not work end to end yet: neither Deck's USB component can
+  send them, and only the Linux Pier accepts them. Such a device keeps its
+  tick and says so, in Settings and in the Devices menu.
+- The Linux Pier refuses, for now, devices a vendor HID driver takes: the
+  DualSense and DualShock 4, older 3D mice such as the SpaceNavigator and
+  SpaceTraveller, and pads under `hid-nintendo`, `hid-steam` or `hid-lg`.
+- The macOS and Windows Piers take a forwarded tablet only, for now. When
+  a Windows Pier takes other devices, it will need usbip-win2, installed by
+  an administrator.
+- A tablet moves to the host only when you connect, not from the Devices
+  menu during a session.
+
 ## [0.21.6] — 2026-11-27
 
 On a Linux or Windows Pier, Arcen again waits while another remote-desktop
@@ -1563,7 +1658,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.21.6...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/Aanerud/arcen_public/compare/v0.21.6...v0.22.0
 [0.21.6]: https://github.com/Aanerud/arcen_public/compare/v0.21.5...v0.21.6
 [0.21.5]: https://github.com/Aanerud/arcen_public/compare/v0.21.4...v0.21.5
 [0.21.4]: https://github.com/Aanerud/arcen_public/compare/v0.21.3...v0.21.4

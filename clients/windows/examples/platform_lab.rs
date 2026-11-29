@@ -874,6 +874,7 @@ mod lab {
             services: dyn_services,
             // A tool that cannot answer keeps the host's refusal.
             account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
+            usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
         };
         let mut auth = Some(AuthSubmission { username, password });
         let mut handle = spawn_session(options);

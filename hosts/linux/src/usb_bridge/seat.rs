@@ -583,6 +583,300 @@ pub fn x11_isolation(display: u16) -> Result<(), bridge_seat::X11IsolationGap> {
     bridge_seat::x11_isolation_in_force(true, &servers, display)
 }
 
+/// Proves that a forwarded device on `seat0`, tagged with the bridge tag
+/// alone, reaches no running X server
+/// (`bridge_seat::x11_forwarded_isolation_in_force`): the joined console's
+/// server and a greeter's must have loaded the ignore class, and a dedicated
+/// desktop's must end with its bridge classes.
+///
+/// # Errors
+///
+/// The first gap found.
+pub fn x11_forwarded_isolation() -> Result<(), bridge_seat::X11IsolationGap> {
+    let ignore = Path::new(bridge_seat::XORG_BRIDGE_IGNORE_PATH);
+    let installed_at = fs::read_to_string(ignore)
+        .ok()
+        .filter(|text| bridge_seat::is_xorg_bridge_ignore_conf(text))
+        .and_then(|_| fs::metadata(ignore).ok()?.modified().ok());
+    let Some(installed_at) = installed_at else {
+        // No X server to keep it from is as good as an ignore class.
+        let servers = x_servers(Path::new("/proc"), std::time::UNIX_EPOCH);
+        return bridge_seat::x11_forwarded_isolation_in_force(servers.is_empty(), &[]);
+    };
+    let servers = x_servers(Path::new("/proc"), installed_at);
+    bridge_seat::x11_forwarded_isolation_in_force(true, &servers)
+}
+
+/// What one node of a forwarded device is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardedNodeKind {
+    /// `/dev/hidraw<N>`.
+    Hidraw,
+    /// `/dev/input/event<N>`.
+    Event,
+    /// `/dev/input/js<N>`.
+    Joystick,
+}
+
+/// One node of a forwarded device: where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedNode {
+    pub devnode: String,
+    pub devpath: String,
+    pub kind: ForwardedNodeKind,
+}
+
+/// How often a proved device's nodes are looked at again while it is
+/// attached: a driver that binds late, or a node that appears later (a
+/// receiver's child keyboard), refuses it then.
+pub const FORWARDED_RECHECK: Duration = Duration::from_secs(1);
+
+/// Finds every HID function and `hidraw`, `event` and `js` node of a
+/// forwarded device under `prefix` and proves them
+/// (`bridge_seat::prove_forwarded`), looking again until the set is proved
+/// and stable for a moment. The proof ends the moment anything disqualifies
+/// the device (a vendor driver bound it, a keyboard or pointer, keyboard
+/// keys, a node off the rule), not at the deadline.
+///
+/// # Errors
+///
+/// The refusal, or what was still pending at the deadline.
+pub fn discover_forwarded_nodes(
+    prefix: &str,
+    seat: &BridgeSeat,
+    uid: u32,
+    timeout: Duration,
+) -> Result<Vec<ForwardedNode>, String> {
+    let _ = udevadm(&["settle", "--timeout=5"]);
+    let roots = Roots::system();
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<(Vec<ForwardedNode>, Vec<String>, Instant)> = None;
+    loop {
+        let (nodes, functions, proof) = look_forwarded(&roots, prefix, seat, uid)?;
+        let names: Vec<String> = functions
+            .iter()
+            .map(|function| function.name.clone())
+            .collect();
+        let now = Instant::now();
+        match proof {
+            bridge_seat::ForwardedProof::Refused(reason) => return Err(reason),
+            bridge_seat::ForwardedProof::Proved => match &last {
+                Some((previous, previous_names, since))
+                    if *previous == nodes
+                        && *previous_names == names
+                        && now.duration_since(*since) >= NODES_STABLE_FOR =>
+                {
+                    return Ok(nodes);
+                }
+                Some((previous, previous_names, _))
+                    if *previous == nodes && *previous_names == names => {}
+                _ => last = Some((nodes, names, now)),
+            },
+            bridge_seat::ForwardedProof::Pending(reason) => {
+                last = None;
+                if now >= deadline {
+                    return Err(format!(
+                        "the forwarded device did not prove within {} s: {reason}",
+                        timeout.as_secs()
+                    ));
+                }
+            }
+        }
+        if now >= deadline + NODES_STABLE_FOR {
+            return Err("the forwarded device's nodes did not settle".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One look at a proved device: refused when anything disqualifies it now.
+///
+/// # Errors
+///
+/// The refusal; a look still settling is not one.
+pub fn recheck_forwarded(prefix: &str, seat: &BridgeSeat, uid: u32) -> Result<(), String> {
+    recheck_forwarded_in(&Roots::system(), prefix, seat, uid)
+}
+
+fn recheck_forwarded_in(
+    roots: &Roots,
+    prefix: &str,
+    seat: &BridgeSeat,
+    uid: u32,
+) -> Result<(), String> {
+    match look_forwarded(roots, prefix, seat, uid)?.2 {
+        bridge_seat::ForwardedProof::Refused(reason) => Err(reason),
+        bridge_seat::ForwardedProof::Proved | bridge_seat::ForwardedProof::Pending(_) => Ok(()),
+    }
+}
+
+type ForwardedLook = (
+    Vec<ForwardedNode>,
+    Vec<bridge_seat::ForwardedHidFunction>,
+    bridge_seat::ForwardedProof,
+);
+
+fn look_forwarded(
+    roots: &Roots,
+    prefix: &str,
+    seat: &BridgeSeat,
+    uid: u32,
+) -> Result<ForwardedLook, String> {
+    let nodes = scan_forwarded(roots, prefix)?;
+    let functions = scan_hid_functions(roots, prefix)?;
+    let facts: Vec<bridge_seat::ForwardedNodeFacts> = nodes
+        .iter()
+        .map(|node| forwarded_facts(roots, node, uid))
+        .collect();
+    let proof = bridge_seat::prove_forwarded(&functions, &facts, seat, usize::BITS);
+    Ok((nodes, functions, proof))
+}
+
+/// The HID functions (`/sys/bus/hid/devices`) under `prefix`, with their
+/// bound drivers.
+fn scan_hid_functions(
+    roots: &Roots,
+    prefix: &str,
+) -> Result<Vec<bridge_seat::ForwardedHidFunction>, String> {
+    let sysfs_root = fs::canonicalize(&roots.sysfs).map_err(|error| error.to_string())?;
+    let mut functions = Vec::new();
+    let Ok(entries) = fs::read_dir(roots.sysfs.join("bus/hid/devices")) else {
+        return Ok(functions);
+    };
+    for entry in entries.flatten() {
+        let Ok(real) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        let Ok(relative) = real.strip_prefix(&sysfs_root) else {
+            continue;
+        };
+        if !bridge_seat::assigns(prefix, &format!("/{}", relative.display())) {
+            continue;
+        }
+        let driver = fs::read_link(real.join("driver")).ok().and_then(|target| {
+            target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        functions.push(bridge_seat::ForwardedHidFunction {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            driver,
+        });
+    }
+    if functions.len() > bridge_seat::MAX_BRIDGED_INPUT_NODES {
+        return Err("the forwarded device presented too many HID functions".to_owned());
+    }
+    functions.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(functions)
+}
+
+fn scan_forwarded(roots: &Roots, prefix: &str) -> Result<Vec<ForwardedNode>, String> {
+    let sysfs_root = fs::canonicalize(&roots.sysfs).map_err(|error| error.to_string())?;
+    let mut nodes = Vec::new();
+    for (class, devdir) in [("class/hidraw", ""), ("class/input", "input/")] {
+        let Ok(entries) = fs::read_dir(roots.sysfs.join(class)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let numbered = |prefix: &str| {
+                name.strip_prefix(prefix).is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            };
+            let kind = if numbered("hidraw") {
+                ForwardedNodeKind::Hidraw
+            } else if numbered("event") {
+                ForwardedNodeKind::Event
+            } else if numbered("js") {
+                ForwardedNodeKind::Joystick
+            } else {
+                continue;
+            };
+            let Ok(real) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            let Ok(relative) = real.strip_prefix(&sysfs_root) else {
+                continue;
+            };
+            let devpath = format!("/{}", relative.display());
+            if !bridge_seat::assigns(prefix, &devpath) || devpath.contains("/../") {
+                continue;
+            }
+            nodes.push(ForwardedNode {
+                devnode: format!("/dev/{devdir}{name}"),
+                devpath,
+                kind,
+            });
+        }
+    }
+    // hidraw, event and js per HID interface: bounded as the input nodes.
+    if nodes.len() > 3 * bridge_seat::MAX_BRIDGED_INPUT_NODES {
+        return Err("the forwarded device presented too many nodes".to_owned());
+    }
+    nodes.sort_by(|left, right| left.devpath.cmp(&right.devpath));
+    Ok(nodes)
+}
+
+/// What the system says about one node, for the shared proof.
+fn forwarded_facts(
+    roots: &Roots,
+    node: &ForwardedNode,
+    uid: u32,
+) -> bridge_seat::ForwardedNodeFacts {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let leaf = node
+        .devpath
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let class = match node.kind {
+        ForwardedNodeKind::Hidraw => roots.sysfs.join("class/hidraw").join(&leaf),
+        ForwardedNodeKind::Event | ForwardedNodeKind::Joystick => {
+            roots.sysfs.join("class/input").join(&leaf)
+        }
+    };
+    let numbers = fs::read_to_string(class.join("dev"))
+        .ok()
+        .map(|numbers| numbers.trim().to_owned());
+    let udev_database = numbers
+        .as_ref()
+        .and_then(|numbers| fs::read_to_string(roots.udev_data.join(format!("c{numbers}"))).ok());
+    let key_bitmap = (node.kind == ForwardedNodeKind::Event)
+        .then(|| fs::read_to_string(class.join("device/capabilities/key")).ok())
+        .flatten();
+    let dev = match node.kind {
+        ForwardedNodeKind::Hidraw => roots.dev.join(&leaf),
+        ForwardedNodeKind::Event | ForwardedNodeKind::Joystick => {
+            roots.dev.join("input").join(&leaf)
+        }
+    };
+    let owned = fs::symlink_metadata(&dev).ok().map(|metadata| {
+        let rdev = metadata.rdev();
+        let is_device = numbers
+            .as_deref()
+            .and_then(parse_device_number)
+            .is_some_and(|(major, minor)| {
+                metadata.file_type().is_char_device()
+                    && nix::sys::stat::major(rdev) == major
+                    && nix::sys::stat::minor(rdev) == minor
+            });
+        is_device && metadata.uid() == uid && metadata.mode() & 0o777 == 0o600
+    });
+    bridge_seat::ForwardedNodeFacts {
+        name: leaf,
+        udev_database,
+        // An event node whose keys cannot be read counts as keys.
+        key_bitmap: if node.kind == ForwardedNodeKind::Event {
+            key_bitmap
+        } else {
+            None
+        },
+        owned,
+    }
+}
+
 /// Every running X server (`Xorg`/`X`) under `proc`.
 fn x_servers(
     proc: &Path,
@@ -883,6 +1177,101 @@ mod tests {
         // Another desktop's bridge never verifies.
         let other = x11(59, 7);
         assert!(verify_node_in(&roots, &nodes[0], PREFIX, &other).is_err());
+    }
+
+    #[test]
+    fn a_forwarded_pad_waits_and_is_refused_once_it_grows_a_keyboard_or_a_vendor_driver() {
+        let root = scratch("forwarded");
+        let roots = Roots {
+            sysfs: root.join("sys"),
+            udev_data: root.join("udev"),
+            dev: root.join("dev"),
+        };
+        let seat = BridgeSeat::forwarded(OWN, [3; 8]).unwrap();
+        fs::create_dir_all(&roots.udev_data).unwrap();
+        fs::create_dir_all(roots.dev.join("input")).unwrap();
+        for class in ["class/hidraw", "class/input", "bus/hid/devices"] {
+            fs::create_dir_all(roots.sysfs.join(class)).unwrap();
+        }
+        let function = |name: &str, driver: &str| {
+            let path = roots
+                .sysfs
+                .join(PREFIX.trim_start_matches('/'))
+                .join("3-1:1.0")
+                .join(name);
+            fs::create_dir_all(&path).unwrap();
+            let bound = roots.sysfs.join("bus/hid/drivers").join(driver);
+            fs::create_dir_all(&bound).unwrap();
+            let link = path.join("driver");
+            let _ = fs::remove_file(&link);
+            symlink(&bound, &link).unwrap();
+            let listed = roots.sysfs.join("bus/hid/devices").join(name);
+            if !listed.exists() {
+                symlink(&path, listed).unwrap();
+            }
+            path
+        };
+        let pad = function("0003:054C:0CE6.0004", "hid-generic");
+        let pad_db = format!(
+            "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags={}\nE:LIBINPUT_IGNORE_DEVICE=1\n",
+            arcen_usb_bridge::bridge_seat::XORG_BRIDGE_TAG
+        );
+        let node = |class: &str, path: PathBuf, numbers: &str, keys: Option<&str>, db: &str| {
+            fs::create_dir_all(path.join("device/capabilities")).unwrap();
+            fs::write(path.join("dev"), format!("{numbers}\n")).unwrap();
+            if let Some(keys) = keys {
+                fs::write(path.join("device/capabilities/key"), format!("{keys}\n")).unwrap();
+            }
+            let leaf = path.file_name().unwrap().to_owned();
+            symlink(&path, roots.sysfs.join(class).join(&leaf)).unwrap();
+            fs::write(roots.udev_data.join(format!("c{numbers}")), db).unwrap();
+        };
+        node(
+            "class/hidraw",
+            pad.join("hidraw/hidraw3"),
+            "241:3",
+            None,
+            "E:DEVNAME=/dev/hidraw3\n",
+        );
+        node(
+            "class/input",
+            pad.join("input/input9/event7"),
+            "13:71",
+            Some("7fdb000000000000 0 0 0 0"),
+            &pad_db,
+        );
+        // Its nodes are not the user's device nodes yet: the proof waits.
+        let (nodes, _, proof) = look_forwarded(&roots, PREFIX, &seat, OWN).unwrap();
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert!(
+            matches!(proof, bridge_seat::ForwardedProof::Pending(_)),
+            "{proof:?}"
+        );
+        // The node set grows a keyboard: refused now, not at the deadline.
+        node(
+            "class/input",
+            pad.join("input/input10/event8"),
+            "13:72",
+            Some("ffffffff"),
+            &pad_db.replace("ID_INPUT_JOYSTICK", "ID_INPUT_KEYBOARD"),
+        );
+        let (_, _, proof) = look_forwarded(&roots, PREFIX, &seat, OWN).unwrap();
+        assert!(
+            matches!(proof, bridge_seat::ForwardedProof::Refused(_)),
+            "{proof:?}"
+        );
+        assert!(recheck_forwarded_in(&roots, PREFIX, &seat, OWN).is_err());
+        fs::remove_file(roots.sysfs.join("class/input/event8")).unwrap();
+        assert!(recheck_forwarded_in(&roots, PREFIX, &seat, OWN).is_ok());
+        // A vendor driver that makes keys of reports takes a function.
+        function("0003:046D:C52B.0005", "logitech-djreceiver");
+        let (_, functions, proof) = look_forwarded(&roots, PREFIX, &seat, OWN).unwrap();
+        assert_eq!(functions.len(), 2);
+        let bridge_seat::ForwardedProof::Refused(reason) = proof else {
+            panic!("refused: {proof:?}");
+        };
+        assert!(reason.contains("logitech-djreceiver"), "{reason}");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -32,6 +32,7 @@ fn intuos5() -> UsbHardDeviceMsg {
                 )
             })
             .collect(),
+        serial_number: None,
     }
 }
 
@@ -520,6 +521,7 @@ fn claim(exporter: &UsbExporter) -> UsbHardDeviceMsg {
             .iter()
             .map(|r| UsbHidReportDescriptorMsg::new(r.interface, &r.descriptor))
             .collect(),
+        serial_number: None,
     }
 }
 
@@ -701,4 +703,277 @@ fn generations_are_never_zero_and_follow_the_counter() {
     let at = Duration::from_nanos(1_000);
     assert_ne!(fresh_generation(at, 1), fresh_generation(at, 3));
     assert_eq!(fresh_generation(Duration::ZERO, 0).get() & 1, 1);
+}
+
+/// The Pier's half of the forwarding log, as a platform's `UsbForwardLog`
+/// keeps it: every frame the attachment sends and takes in, once.
+#[derive(Debug)]
+struct PierTrace {
+    tracer: std::sync::Mutex<arcen_usb_bridge::forward_trace::ForwardTracer>,
+    attached: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
+    withheld: std::sync::Mutex<Vec<u8>>,
+    ended: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl arcen_usb_bridge::forward_trace::FrameObserver for PierTrace {
+    fn attached(&self, _generation: AttachmentGeneration, kept: &[u8], hidden: &[u8]) {
+        *self.attached.lock().unwrap() = Some((kept.to_vec(), hidden.to_vec()));
+    }
+
+    fn frame(&self, frame: &[u8]) {
+        let mut tracer = self.tracer.lock().unwrap();
+        let now = Instant::now();
+        match frame.first().copied() {
+            Some(byte) if byte == FrameType::UsbBridgeUrbSubmit as u8 => {
+                let (header, payload) = arcen_protocol::decode_usb_urb_submit(frame).unwrap();
+                tracer.submit(&submission(&header), payload, now, false);
+            }
+            Some(byte) if byte == FrameType::UsbBridgeUrbCancel as u8 => {
+                let (generation, urb) = arcen_protocol::decode_usb_urb_cancel(frame).unwrap();
+                tracer.cancel(generation, urb);
+            }
+            _ => {
+                let (header, payload) = arcen_protocol::decode_usb_urb_complete(frame).unwrap();
+                tracer.complete(
+                    header.generation,
+                    header.urb_id,
+                    header.status,
+                    payload,
+                    now,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn ended(&self, reason: &str, failure: bool) {
+        self.tracer.lock().unwrap().finish();
+        self.ended
+            .lock()
+            .unwrap()
+            .push((reason.to_owned(), failure));
+    }
+
+    fn outstanding(&self) -> u64 {
+        self.tracer.lock().unwrap().outstanding()
+    }
+
+    fn withheld(&self, interface: u8, _refusal: &arcen_usb_bridge::PublishRefusal) {
+        self.withheld.lock().unwrap().push(interface);
+    }
+}
+
+fn submission(header: &UsbUrbSubmitHeader) -> UrbSubmission {
+    UrbSubmission {
+        generation: header.generation,
+        urb_id: header.urb_id,
+        endpoint: header.endpoint,
+        transfer_kind: header.transfer_kind,
+        timeout_ms: header.timeout_ms,
+        declared_length: header.declared_length,
+        setup: header.setup,
+    }
+}
+
+fn completion_frame(done: &arcen_usb_bridge::ExportedCompletion) -> Vec<u8> {
+    arcen_protocol::encode_usb_urb_complete(
+        arcen_protocol::UsbUrbCompletionHeader {
+            generation: done.generation,
+            urb_id: done.urb_id,
+            status: done.status,
+            actual_length: u32::try_from(done.data.len()).unwrap(),
+        },
+        &done.data,
+    )
+    .unwrap()
+}
+
+/// The Deck on its own thread, as over the wire: it takes the Pier's frames
+/// as they come, starts them on the device, answers cancellations at once
+/// and sends every completion the moment the device produced it, so the
+/// two sides interleave freely rather than in lockstep.
+fn deck_thread(
+    exporter: Arc<UsbExporter>,
+    from_pier: std::sync::mpsc::Receiver<Vec<u8>>,
+    to_pier: std::sync::mpsc::Sender<Vec<u8>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            while let Ok(frame) = from_pier.try_recv() {
+                match frame.first().copied() {
+                    Some(byte) if byte == FrameType::UsbBridgeUrbSubmit as u8 => {
+                        let (header, payload) =
+                            arcen_protocol::decode_usb_urb_submit(&frame).unwrap();
+                        exporter.submit(submission(&header), payload).unwrap();
+                    }
+                    _ => {
+                        let (generation, urb) =
+                            arcen_protocol::decode_usb_urb_cancel(&frame).unwrap();
+                        let cancelled = exporter.cancel(generation, urb).unwrap();
+                        let _ = to_pier.send(completion_frame(&cancelled));
+                    }
+                }
+            }
+            if let Ok(Some(done)) = exporter.next_completion_within(Duration::from_millis(1)) {
+                let _ = to_pier.send(completion_frame(&done));
+            }
+        }
+    })
+}
+
+/// A stroke forwarded from the Deck's exporter to a Pier that reads the
+/// pen, then a clean end while the session goes on (the mode restore and
+/// the cancellations of the held transfers), counts the same on both sides:
+/// what the tester's two logs compare. The Pier's log stays open for the
+/// Deck's answers to those last frames rather than counting them as lost.
+#[test]
+fn a_forwarded_stroke_and_a_clean_end_count_the_same_on_the_deck_and_the_pier() {
+    let (exporter, handle) = exporter_for(WacomIntuos5::new());
+    let exporter = Arc::new(exporter);
+    let tablet = authorize(Some(&claim(&exporter)), HidPublishPolicy::Nothing, false).unwrap();
+    let trace = Arc::new(PierTrace {
+        tracer: std::sync::Mutex::new(arcen_usb_bridge::forward_trace::ForwardTracer::new(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            tablet.identity,
+        )),
+        attached: std::sync::Mutex::new(None),
+        withheld: std::sync::Mutex::new(Vec::new()),
+        ended: std::sync::Mutex::new(Vec::new()),
+    });
+    let (mut attachment, first) = NativeTabletAttachment::start_observed(
+        Some(&tablet),
+        &requested_native(true),
+        HidPublishPolicy::Nothing,
+        generation(),
+        Instant::now(),
+        Some(Arc::clone(&trace) as Arc<dyn FrameObserver>),
+    );
+    let (to_deck, from_pier) = std::sync::mpsc::channel();
+    let (to_pier, from_deck) = std::sync::mpsc::channel();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deck = deck_thread(Arc::clone(&exporter), from_pier, to_pier, Arc::clone(&stop));
+    for frame in first.frames {
+        to_deck.send(frame).unwrap();
+    }
+
+    let stroke = arcen_usb_bridge::intuos5_scripted_stroke();
+    let mut pens = 0;
+    let mut pushed = false;
+    let mut ended_at = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while trace.ended.lock().unwrap().is_empty() && Instant::now() < deadline {
+        if !pushed
+            && handle.inspect(WacomIntuos5::wacom_mode)
+            && handle.held_on(INTUOS5_PEN_IN) != 0
+        {
+            for step in &stroke {
+                handle.push_report_to(INTUOS5_PEN_IN, step.report.encode().to_vec());
+            }
+            pushed = true;
+        }
+        if pushed && pens > 0 && ended_at.is_none() && handle.held_on(INTUOS5_PEN_IN) != 0 {
+            // The stroke arrived and the pen interface holds its next
+            // transfer again: end with it outstanding.
+            let ended = attachment.end("the Deck asked for its tablet", true, Instant::now());
+            assert!(!ended.frames.is_empty());
+            for frame in ended.frames {
+                to_deck.send(frame).unwrap();
+            }
+            assert!(
+                trace.ended.lock().unwrap().is_empty(),
+                "the log waits for the answers"
+            );
+            assert!(attachment.needs_poll() && !attachment.is_active());
+            ended_at = Some(Instant::now());
+        }
+        match from_deck.recv_timeout(Duration::from_millis(5)) {
+            Ok(frame) => {
+                assert!(attachment.takes(&frame));
+                let step = attachment.on_deck_frame(&frame, Instant::now());
+                pens += step.pens.len();
+                for frame in step.frames {
+                    to_deck.send(frame).unwrap();
+                }
+            }
+            Err(_) => {
+                let step = attachment.poll(Instant::now());
+                for frame in step.frames {
+                    to_deck.send(frame).unwrap();
+                }
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    deck.join().unwrap();
+
+    assert!(pens > 0 && ended_at.is_some());
+    assert_eq!(
+        *trace.ended.lock().unwrap(),
+        [("the Deck asked for its tablet".to_owned(), false)],
+        "ended once, after the answers, well before {END_DRAIN:?}"
+    );
+    assert!(!attachment.needs_poll());
+    assert_eq!(
+        *trace.attached.lock().unwrap(),
+        Some((vec![tablet.pen_interface], vec![1, 2])),
+        "the pen interface is read, the pad and touch interfaces are left alone"
+    );
+    let mut deck_counters = exporter.forward_counters();
+    let mut pier_counters = trace.tracer.lock().unwrap().counters();
+    assert_eq!(pier_counters.drops_pier_to_deck, 0, "{pier_counters:?}");
+    assert!(pier_counters.cancels > 0 && pier_counters.reports_deck_to_pier > 0);
+    for counters in [&mut deck_counters, &mut pier_counters] {
+        counters.max_latency_us = 0;
+        counters.max_in_hold_us = 0;
+        counters.max_in_flight = 0;
+    }
+    assert_eq!(deck_counters, pier_counters);
+}
+
+/// A Deck that never answers the last frames does not hold the log open:
+/// the end is reported at the deadline, with the unanswered transfers
+/// counted as dropped.
+#[test]
+fn an_unanswered_end_is_reported_at_the_deadline() {
+    let tablet = authorize(Some(&intuos5()), HidPublishPolicy::Nothing, false).unwrap();
+    let trace = Arc::new(PierTrace {
+        tracer: std::sync::Mutex::new(arcen_usb_bridge::forward_trace::ForwardTracer::new(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            tablet.identity,
+        )),
+        attached: std::sync::Mutex::new(None),
+        withheld: std::sync::Mutex::new(Vec::new()),
+        ended: std::sync::Mutex::new(Vec::new()),
+    });
+    let start = Instant::now();
+    let (mut attachment, first) = NativeTabletAttachment::start_observed(
+        Some(&tablet),
+        &requested_native(true),
+        HidPublishPolicy::Nothing,
+        generation(),
+        start,
+        Some(Arc::clone(&trace) as Arc<dyn FrameObserver>),
+    );
+    assert_eq!(
+        first.frames.len(),
+        1,
+        "GET_DESCRIPTOR(Device), never answered"
+    );
+    assert_eq!(
+        *trace.withheld.lock().unwrap(),
+        [0, 1, 2],
+        "a host that publishes nothing withholds every interface, and says so"
+    );
+    let ended = attachment.end("the Deck left", true, start);
+    assert_eq!(ended.frames.len(), 1, "its cancellation");
+    assert!(attachment.poll(start + END_DRAIN / 2).frames.is_empty());
+    assert!(trace.ended.lock().unwrap().is_empty() && attachment.needs_poll());
+    let _ = attachment.poll(start + END_DRAIN);
+    assert_eq!(trace.ended.lock().unwrap().len(), 1);
+    assert!(!attachment.needs_poll());
+    assert_eq!(
+        trace.tracer.lock().unwrap().counters().drops_pier_to_deck,
+        1
+    );
 }

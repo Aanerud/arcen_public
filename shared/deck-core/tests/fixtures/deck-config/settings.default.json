@@ -30,5 +30,6 @@
   "tablet_input_enabled": true,
   "tablet_mode_requested": "local_termination",
   "typing_mode": "auto",
-  "version": 2
+  "usb_forward_mode": "local_termination",
+  "version": 4
 }

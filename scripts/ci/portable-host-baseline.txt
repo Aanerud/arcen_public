@@ -93,6 +93,11 @@
 # logon id, the volatile boot id) into the shared session_handover identity and keeps the
 # broker's one SwitchLedger with its attachment epoch; every decision is a shared call.
 # Its desk wrapper moves to shared/ when a second Pier keeps the same one.
+# hosts/linux/src/net/usb_devices.rs is the dispatcher's I/O for one connection's
+# forwarded devices: it spawns attaches, sends usb_device_result on the bulk lane and
+# polls the Linux bridges. Every decision is shared (device_lifecycle::PierDevices and
+# InputGate, admit_forwarded_device, admit_forwarded_session, bridge_seat::prove_forwarded);
+# it moves to shared/ with the Windows Pier's usbip-win2 adapter, the second consumer of the same lifecycle.
 hosts/capenc/src/annexb.rs 80
 hosts/capenc/src/wayland/cursor.rs 126
 hosts/capenc/src/wayland/evidence.rs 190
@@ -121,6 +126,7 @@ hosts/linux/src/net/account_switch.rs 398
 hosts/linux/src/net/joined_input.rs 226
 hosts/linux/src/net/joined_pen.rs 293
 hosts/linux/src/net/setup_watch.rs 83
+hosts/linux/src/net/usb_devices.rs 350
 hosts/linux/src/observability.rs 520
 hosts/linux/src/session/audio.rs 209
 hosts/linux/src/session/client.rs 338

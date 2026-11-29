@@ -24,6 +24,7 @@ support-bundle = ["dep:sha2", "dep:zip", "dep:rustix", "dep:winapi-util", "dep:w
 [dependencies]
 arcen-protocol.workspace = true
 arcen-telemetry.workspace = true
+arcen-usb-bridge.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 tracing.workspace = true

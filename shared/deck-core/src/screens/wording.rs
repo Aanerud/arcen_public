@@ -17,6 +17,15 @@ pub enum DeckPlatform {
 }
 
 impl DeckPlatform {
+    /// The same platform in the USB component's wording.
+    #[must_use]
+    pub const fn usb(self) -> arcen_usb_bridge::DeckPlatform {
+        match self {
+            Self::Mac => arcen_usb_bridge::DeckPlatform::MacOs,
+            Self::Pc => arcen_usb_bridge::DeckPlatform::Windows,
+        }
+    }
+
     /// "this Mac" / "this PC".
     #[must_use]
     pub const fn this_machine(self) -> &'static str {

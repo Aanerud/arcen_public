@@ -9,5 +9,6 @@ pub(crate) mod joined_pen;
 pub mod server;
 pub(crate) mod setup_watch;
 pub mod tls;
+pub(crate) mod usb_devices;
 
 pub use server::serve;

@@ -549,6 +549,12 @@ impl PhysicalDevice {
         &self.identity
     }
 
+    /// The forwarding counters as the device saw the session's traffic.
+    #[must_use]
+    pub fn forward_counters(&self) -> arcen_usb_bridge::forward_trace::ForwardCounters {
+        self.exporter.forward_counters()
+    }
+
     /// Admits one URB and starts it.
     ///
     /// # Errors

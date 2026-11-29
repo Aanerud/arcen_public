@@ -352,6 +352,7 @@ pub fn hello_device(payload: &[u8]) -> Option<UsbHardDeviceMsg> {
             .iter()
             .map(|(interface, bytes)| UsbHidReportDescriptorMsg::new(*interface, bytes))
             .collect(),
+        serial_number: None,
     })
 }
 
@@ -405,6 +406,18 @@ mod tests {
         assert!(
             arcen_usb_bridge::authorize_hard_usb_tablet(device.device_class, &descriptors).is_ok()
         );
+    }
+
+    #[test]
+    fn a_tablet_ticked_with_its_serial_number_stays_captured_from_the_components_hello() {
+        use crate::hid_devices::{ForwardChoice, captured_is_chosen};
+        // The device list read the tablet's serial number; the component's
+        // hello carries none. The tick still names the captured tablet.
+        let captured = hello_device(&IDENTITY).expect("decodes");
+        let ticked = ForwardChoice::device(0x056a, 0x0317, Some("8HQ00Z1234".to_owned()), true);
+        assert!(captured_is_chosen(&ticked, &captured));
+        let another = ForwardChoice::device(0x056a, 0x0318, Some("8HQ00Z1234".to_owned()), true);
+        assert!(!captured_is_chosen(&another, &captured));
     }
 
     #[test]

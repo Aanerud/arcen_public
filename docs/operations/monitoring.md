@@ -643,3 +643,141 @@ storage location, and the full redaction contract. Do not paste raw
 `user`/`peer_addr`/session-log content (which may include native-OS
 identity strings) into tickets or chat; use the pseudonymized bundle export
 instead.
+
+## 8. USB forwarding records
+
+Native tablet (and the HID devices it grows to carry) writes one vocabulary
+on every Deck and Pier, on target `arcen::hid` (`arcen_telemetry::usb_forward`).
+These are not lifecycle events: they have no `event_id`. Each message starts
+with the record's name and carries its facts as `key=value` tokens, free text
+last as `reason="…"`, so it reads the same in a text log, the canonical JSONL
+and a support bundle. To compare a Deck's and a Pier's records, see
+[Testing USB forwarding](testing-usb-forwarding.md).
+
+| Record | Level | When | Tokens |
+| --- | --- | --- | --- |
+| `usb.forward.guard_violation` | 0 | A descriptor the device served contradicts what was admitted; the frame is dropped and the bridge ends | `side`, `route`, `gen`, `vid`, `pid`, `violation` (`report_unsafe` with `unsafe`=`too_large`, `malformed` or `position_axis`; `report_mismatch`, `report_unclaimed`, `report_truncated`, `device_descriptor`, `configuration`, `too_many_pending`), `reason` |
+| `usb.forward.failed` | 0 | A forwarding failure ended the device or the bridge | as above |
+| `usb.forward.usbip_error` | 0 | A USB/IP protocol error ended the host controller's connection | `side`, `route`, `reason` |
+| `usb.forward.attach_failed` | 1 | The device could not be attached | `side`, `route`, `vid`, `pid`, `reason` |
+| `usb.forward.detach_failed` | 1 | The device could not be detached cleanly | as above |
+| `usb.forward.capture_failed` | 1 | A Deck could not capture the device | `side`, `route`, `reason` |
+| `usb.forward.config_refused` | 1 | `usb.hid_devices` in `pier.json` is refused. A Pier reads its configuration before its log level, so the record goes to the service's standard error (the journal on Linux, the launchd log on macOS) beside the start-up error | `setting`, `reason` |
+| `usb.forward.unexpected_status` | 1 | A completion other than success, cancelled or stall; the first of each status per attachment, the rest are counted in the summary | `gen`, `seq`, `ep`, `xfer`, `status` |
+| `usb.forward.usbip_op_refused` | 1 | The USB/IP server refused a client's import | `refusal`, `reason` |
+| `usb.forward.usbip_submit_refused` | 1 | The USB/IP server refused one URB (for example an isochronous one); the first of each kind, then `refusal=total` with the counts when the port detaches | `usbip_seq`, `refusal`, `packets` |
+| `usb.forward.policy` | 2 | A Pier's device-forwarding policy, at start (Linux Pier) | `enabled` (`1`, `0`), `source` (`default` when `usb.hid_devices` is absent, which is on; `config`), `allow` (`all`, or how many entries), `deny`, `max` |
+| `usb.forward.request` | 2 | A device's attach or detach was asked for, during the session as well as at connect | `handle`, `action` (`attach`, `detach`), `by` (`deck`: ticked, plugged in, given back; `pier`: its nodes did not prove, its bridge failed), `vid`, `pid`, `serial` (`yes`, `no`; the number itself is never written), `reason` |
+| `usb.forward.session` | 2 | Whether this session may take the device, and by which path | `handle`, `vid`, `pid`, `seat` (`x11_desktop`, `arcen_seat`, `joined_console`, `seatless`, `console_seat`), `path` (`forwarded`, `tablet_bridge`), `decision` (`admitted`, `refused`), `reason`. On a joined console a forwarded device is admitted; a tablet's raw bridge is refused with its reason (the desktop's X server is not one Arcen starts) and it takes the host-decoded route |
+| `usb.forward.device_seen` | 2 | A device was offered | `side`, `vid`, `pid`, `interfaces` |
+| `usb.forward.classified` | 2 | What the shared classifier made of it | `outcome` (below), `reason` |
+| `usb.forward.admitted` / `usb.forward.refused` | 2 | Admission let it through on a route, or refused it | `route`, `reason` |
+| `usb.forward.attached` | 2 | The bridge is up | `handle` (a forwarded device's, on the Pier), `gen` (`-` on a Deck, which learns it from the first frame), `vid`, `pid`, `kept`, `hidden` |
+| `usb.forward.detached` | 2 | The bridge ended | `handle`, `reason` (given back, refused after it attached, its bridge ended, the session ended) |
+| `usb.forward.summary` | 2 | The detach summary (below) | the counters, `seconds`, `reason` |
+| `usb.forward.usbip_imported` / `usb.forward.usbip_port_reset` | 2 | A USB/IP client imported the device, or reset its port | `devid`, `usbip_seq`, `count` |
+| `usb.forward.hid_view` | 2 | Not written yet: emitted once a product forwards non-tablet devices (Phase 2). The view a composite device is shown with | `kept` (host interface numbers, the device's in brackets when renumbered), `hidden` (`number:class/subclass/protocol`), `rewritten`, `bcd_usb` |
+| `usb.forward.withheld` | 2 | An interface the host's publish policy does not present | `iface`, `refusal` (`host_publishes_none`, `pointer`, `input`, `collection`, `apple_page`, `malformed`), `reason` |
+| `usb.forward.urb` | 3 | One URB frame | below |
+| `pen.button` | 3 | One pen button edge | `side`, `path`, `button` (`left` tip, `right`, `middle`, `eraser`), `pressed`, `lost` |
+| `usb.forward.hidden_stall` | 3 | Not written yet: emitted once a product forwards non-tablet devices (Phase 2). A request the HID view stalled without the device | `target` (`interface`, `endpoint`, `configuration`, `device_qualifier`, `request`), `number`, `setup` |
+
+**The classifier's outcome** (`usb.forward.classified`) is the shared
+classifier's own decision on the report descriptors a device declares, on
+every Deck and Pier: `outcome=tablet`; `outcome=input_path` with `kind`
+(`keyboard`, `pointer`, `pen`, `system_control`); `outcome=admitted_hid` with
+`classes` (`game_controller`, `multi_axis`, `consumer`, `vendor`); or
+`outcome=refused` with `refusal` (`malformed` with `descriptor_error`, for
+example `ambiguous_usage_page` or `unpaired_usage_range`; `configuration`
+with `view_error`, for example `super_speed` with `bcd_usb`;
+`xbox_controller`; `interface_class` with `class`; `position_axis` with
+`axis_defect`; `digitizer`; `power_device`; `unrecognised`; `no_collection`;
+`no_hid_interface`; `device_class`; `bounds`; `claims`). Whether the route
+then took the device is the next record, `usb.forward.admitted` or
+`usb.forward.refused`. A tablet's refusal carries the route's `reason`; a
+forwarded device's (Linux Pier) names its `refusal` too (`not_allowed`,
+`denied`, `disabled`, `too_many_devices`, `route` with `publish_refusal`,
+`deck_without_forwarding`, `input_path`, `tablet`, `classifier`).
+
+**One device among several.** A connection may carry many devices, each
+with its own `handle` (`0` for the device of the hello, from `1` for the
+ones attached later) and its own attachment generation (`gen`): follow one
+device by its `handle` through `usb.forward.request`, `usb.forward.session`,
+`usb.forward.admitted` or `usb.forward.refused`, `usb.forward.attached` and
+`usb.forward.detached`, then by its `gen` through its `usb.forward.urb`
+records. A device that stops leaves every other device and the session
+running.
+
+**Refused after it attached (Linux Pier).** A forwarded device's input
+reports are held until its nodes are proved; `usb.forward.request` with
+`action=detach` and `by=pier`, then `usb.forward.detached`, name why it was
+stopped (a keyboard or pointer node, keyboard
+keys, a node off the bridge rule, a driver other than `hid-generic`, input
+held past the bound before the proof, a second answer to a held input
+report or an answer to a request the host never made, or a descriptor that
+contradicts its admission), and none of its held reports reached the host. The same ids are
+then refused at once for the rest of the connection: `usb.forward.refused`
+with `reason` "was refused on this connection already".
+
+`usb.forward.usbip_imported` and `usb.forward.usbip_op_refused` come from a
+USB/IP server that runs the import handshake (the Windows Pier's usbip-win2
+route, still in development); the Linux Pier's `vhci-hcd` attaches without
+one.
+
+`side` is `deck` or `pier`. `route` is how the device reaches the other side:
+`vhci` (Linux Pier, the in-tree `vhci-hcd`), `usbip-win2` (Windows Pier),
+`iohiduserdevice` (macOS Pier), `host-read` (a Pier that reads the pen
+itself), and on a Deck `iousbhost`, `libusb`, `winusb` or `synthetic`.
+`right` is the pen's right-click barrel button (Windows Ink's
+`PEN_FLAG_BARREL` on a Windows Pier); `path` names where the side read or
+injected the pen (`tablet_support` on a Deck; `windows_ink`, `uinput`,
+`wayland` or `cgevent` on a Pier).
+
+**A frame record** (`usb.forward.urb`): `gen` and `seq` are the attachment
+generation and the URB id on the wire, the same numbers on the Deck and the
+Pier. `dir` is `pier_to_deck` (a `submit` or `cancel`) or `deck_to_pier` (a
+`complete`). Then `vid`, `pid`, `iface` and `ep` (`-` when unknown), `xfer`
+(`control`, `interrupt`), `setup` (the control setup packet in hex), `status`,
+`len` (asked for, or returned), `lat_us` (how long the transfer was
+outstanding on this side), `data` (the payload in hex, at most 64 bytes) and
+`trunc` (`1` when `data` holds less than `len`).
+
+**The detach summary** (`usb.forward.summary`) carries every counter of the
+attachment. On a healthy bridge all but `max_in_flight`, the two latencies
+and `trace_dropped` are equal on the Deck and the Pier:
+
+| Counter | Counts |
+| --- | --- |
+| `submits`, `cancels`, `completions` | Frames of each kind |
+| `reports_p2d`, `reports_d2p` | Reports to the device (interrupt OUT, HID `SET_REPORT`) and from it (interrupt IN with data, HID `GET_REPORT`) |
+| `bytes_p2d`, `bytes_d2p` | Payload bytes each way |
+| `drops_p2d` | Submissions this side could not pass on, and those still unanswered when the device detached |
+| `drops_d2p` | Completions this side refused (a guard violation, a malformed frame) or could not pass on |
+| `unmatched` | Completions of a transfer that was not outstanding (the second answer to one cancelled after it completed) |
+| `errors`, `stalls` | Completions with an unexpected status; stalls |
+| `in_flight` | Transfers outstanding at the end |
+| `max_in_flight` | The most outstanding at once, on this side. A transfer is outstanding on the Pier from the submit it sends to the answer it receives, which always contains the Deck's window, so the Pier may count one more |
+| `max_lat_us`, `max_in_hold_us` | Longest control or OUT transfer, and longest interrupt IN (an idle device holds one until it has something to report) |
+| `untracked` | Transfers beyond the 1,024 the log follows |
+| `trace_dropped` | Level 3 records the log could not keep up with |
+
+When a Pier ends an attachment while the Deck is still there (the session
+goes on), its last frames (the cancellations, a mode restore) are still
+answered: the Pier keeps the attachment's log open for those answers, at most
+2 seconds, and writes the detach summary after them, so both sides count the
+same frames.
+
+Level 3 never slows the device: frame records are written by one background
+thread through a bounded queue, and when the log falls behind, records are
+dropped and counted in `trace_dropped`. The counters are always exact. A
+Deck's USB component (the macOS helper, the Windows USB service) also writes
+the same counters, as the device saw them, to its own log when a session
+ends (`forwarding counters …`).
+
+**Privacy.** Treat a Level 3 log on either side as a record of everything
+typed and pressed. Every Deck and Pier writes every report a forwarded device
+sends and every pen button edge. The macOS Deck also writes every key it
+sends, and the Windows Pier every key it types into the session; the Windows
+Deck, the Linux Pier and the macOS Pier write no keys today. Keyboards and
+mice are never forwarded. Level 3 is off by default (Level 0); raise it only
+for a test, and lower it after. Credentials never appear in these records.

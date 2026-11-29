@@ -850,6 +850,13 @@ pub fn parse_client_settings(
         settings.tablet_input_enabled =
             tablet_mode_allows_typed_pen(settings.tablet_mode_requested);
     }
+    settings.usb_forward = read_usb_forward(value);
+    if let Some(pending) = value
+        .get("pen_notice_pending")
+        .and_then(serde_json::Value::as_bool)
+    {
+        settings.pen_notice_pending = pending;
+    }
     let pen_button = |key: &str| {
         value
             .get(key)
@@ -1000,13 +1007,68 @@ pub fn parse_client_settings(
         settings.paste.chars_per_second = rate;
     }
     settings.paste = settings.paste.clamped();
+    // This Deck writes the tablet mode it derived from `usb_forward` beside
+    // it. A file whose mode no longer matches was edited by an older Deck,
+    // which keeps the version and the unknown `usb_forward`: its edit wins,
+    // as in the version 2 to 3 step.
+    let derived_mode = value
+        .get(USB_FORWARD_MODE_KEY)
+        .and_then(serde_json::Value::as_str);
+    let edited_by_older_deck =
+        derived_mode != Some(tablet_mode_token(settings.tablet_mode_requested));
+    let version = if edited_by_older_deck {
+        version.min(2)
+    } else {
+        version
+    };
     migrate_client_settings(&mut settings, version);
     Ok(settings)
 }
 
+/// The ticked devices: `usb_forward_devices` (version 4), unless an older
+/// Deck changed the version 3 `usb_forward` after this one wrote the list
+/// (it keeps the list it does not know, and its single tick then differs
+/// from the list's first): that tick wins, as an older Deck's edit of the
+/// tablet mode does. A version 3 file's `usb_forward` is a list of one.
+fn read_usb_forward(value: &serde_json::Value) -> crate::hid_devices::ForwardChoice {
+    use crate::hid_devices::ForwardChoice;
+    let single = value
+        .get("usb_forward")
+        .map_or_else(ForwardChoice::nothing, ForwardChoice::from_json);
+    match value.get(USB_FORWARD_DEVICES_KEY) {
+        Some(list) => {
+            let list = ForwardChoice::from_json(list);
+            if list.to_json() == single.to_json() {
+                list
+            } else {
+                single
+            }
+        }
+        None => single,
+    }
+}
+
+/// Every ticked device (version 4); `usb_forward` keeps the first for an
+/// older Deck.
+const USB_FORWARD_DEVICES_KEY: &str = "usb_forward_devices";
+
+/// Beside `usb_forward`: the tablet mode this Deck derived from it, so a
+/// later read can tell an older Deck's edit of `tablet_mode_requested`.
+const USB_FORWARD_MODE_KEY: &str = "usb_forward_mode";
+
+/// The `settings.json` token of a tablet mode (Native tablet keeps its 0.15
+/// spelling for older Decks).
+const fn tablet_mode_token(mode: TabletModeMsg) -> &'static str {
+    match mode {
+        TabletModeMsg::LocalTermination => "local_termination",
+        TabletModeMsg::UsbTabletBridge => "wacom_usb_bridge",
+        TabletModeMsg::DisabledMouseCompat => "disabled_mouse_compat",
+    }
+}
+
 /// The settings version this Deck writes (`"version"` in `settings.json`;
 /// a file without one is version 1).
-pub const CLIENT_SETTINGS_VERSION: u32 = 2;
+pub const CLIENT_SETTINGS_VERSION: u32 = 4;
 
 /// Brings settings read from a version-`version` file to
 /// [`CLIENT_SETTINGS_VERSION`].
@@ -1015,6 +1077,29 @@ pub const CLIENT_SETTINGS_VERSION: u32 = 2;
 /// - the tablet mode becomes one application-wide choice, Tablet support for
 ///   everyone (each saved connection's own mode is dropped);
 /// - the Option keys go back to Automatic.
+///
+/// Version 2 to 3 (Settings › USB forwarding), once: the tablet mode
+/// becomes a forwarded device.
+/// - Native tablet ticks the first pen tablet attached
+///   ([`crate::hid_devices::ForwardTick::FirstTablet`]), or keeps the
+///   tablet already ticked;
+/// - Tablet support unticks a ticked tablet (a Deck from before the device
+///   list wrote the mode the user chose there);
+/// - Mouse only, which is gone, is Tablet support with a notice
+///   ([`ClientSettings::take_pen_notice`]).
+///
+/// The same step runs again for a file an older Deck edited after it (its
+/// `tablet_mode_requested` no longer matches `usb_forward_mode`).
+///
+/// Version 3 to 4 (several devices, ADR 0030), as the file is read: the one
+/// ticked device becomes a list of one (`usb_forward_devices`), and any
+/// number may be ticked from then on, one pen tablet among them. The first
+/// tick stays in `usb_forward` for a version 3 Deck; a change it makes
+/// there wins over the list ([`read_usb_forward`]).
+///
+/// Every version: the tablet mode is the forwarded device's
+/// ([`crate::hid_devices::ForwardChoice::tablet_mode`]), so a Deck that
+/// reads only `tablet_mode_requested` asks for what this one would.
 ///
 /// Every version: "always characters" is Characters and "system shortcuts
 /// to the remote computer when fullscreen" is the system-shortcuts switch on
@@ -1029,6 +1114,27 @@ pub fn migrate_client_settings(settings: &mut ClientSettings, version: u32) {
             tablet_mode_allows_typed_pen(TabletModeMsg::LocalTermination);
         settings.option_key_mode = arcen_input::text::OptionKeyPreference::Automatic;
     }
+    if version < 3 {
+        use crate::hid_devices::ForwardTick;
+        match settings.tablet_mode_requested {
+            TabletModeMsg::UsbTabletBridge => {
+                if !settings.usb_forward.is_tablet() {
+                    settings.usb_forward =
+                        std::mem::take(&mut settings.usb_forward).with(ForwardTick::FirstTablet);
+                }
+            }
+            TabletModeMsg::LocalTermination | TabletModeMsg::DisabledMouseCompat => {
+                if settings.usb_forward.is_tablet() {
+                    settings.usb_forward =
+                        std::mem::take(&mut settings.usb_forward).without_tablet();
+                }
+                settings.pen_notice_pending |=
+                    settings.tablet_mode_requested == TabletModeMsg::DisabledMouseCompat;
+            }
+        }
+    }
+    let choice = std::mem::take(&mut settings.usb_forward);
+    settings.set_usb_forward(choice);
     settings.typing_mode = crate::overrides::stored_typing_mode(settings.typing_mode);
     if settings.keyboard_capture == arcen_input::keyboard::KeyboardCapturePolicy::Fullscreen {
         settings.keyboard_capture = arcen_input::keyboard::KeyboardCapturePolicy::Host;
@@ -1180,13 +1286,27 @@ pub fn write_client_settings_into(
     );
     value.insert(
         "tablet_mode_requested".to_string(),
-        match settings.tablet_mode_requested {
-            TabletModeMsg::LocalTermination => "local_termination",
-            TabletModeMsg::UsbTabletBridge => "wacom_usb_bridge",
-            TabletModeMsg::DisabledMouseCompat => "disabled_mouse_compat",
-        }
-        .into(),
+        tablet_mode_token(settings.tablet_mode_requested).into(),
     );
+    value.insert(
+        USB_FORWARD_MODE_KEY.to_string(),
+        tablet_mode_token(settings.tablet_mode_requested).into(),
+    );
+    if let Some(choice) = settings.usb_forward.to_json() {
+        value.insert("usb_forward".to_string(), choice);
+        value.insert(
+            USB_FORWARD_DEVICES_KEY.to_string(),
+            settings.usb_forward.to_json_list(),
+        );
+    } else {
+        value.remove("usb_forward");
+        value.remove(USB_FORWARD_DEVICES_KEY);
+    }
+    if settings.pen_notice_pending {
+        value.insert("pen_notice_pending".to_string(), true.into());
+    } else {
+        value.remove("pen_notice_pending");
+    }
     for (key, action) in [
         ("pen_barrel_button", settings.pen_buttons.barrel),
         ("pen_lower_button", settings.pen_buttons.lower),
@@ -1400,16 +1520,16 @@ mod tests {
     #[test]
     fn a_newer_settings_object_keeps_its_version_and_unknown_keys() {
         let file = serde_json::json!({
-            "version": 3,
+            "version": 4,
             "typing_mode": "keys",
-            "a_version_3_setting": {"kept": true},
+            "a_version_4_setting": {"kept": true},
         });
         let read = settings(file.clone());
         assert_eq!(read.typing_mode, TypingMode::Keys);
         let mut object = file.as_object().cloned().unwrap();
         write_client_settings_into(&read, &mut object);
-        assert_eq!(object["version"], 3);
-        assert_eq!(object["a_version_3_setting"]["kept"], true);
+        assert_eq!(object["version"], 4);
+        assert_eq!(object["a_version_4_setting"]["kept"], true);
     }
 
     #[test]
@@ -1500,6 +1620,176 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("tablet_mode_requested"), "{text}");
         assert!(text.contains("\"version\": 2"), "{text}");
+    }
+
+    #[test]
+    fn a_saved_tablet_mode_becomes_the_forwarded_device_once() {
+        use crate::hid_devices::ForwardChoice;
+        // Native tablet: the first tablet attached is ticked, and the mode
+        // an older Deck reads stays Native tablet.
+        let native = settings(serde_json::json!({
+            "version": 2,
+            "tablet_mode_requested": "wacom_usb_bridge",
+        }));
+        assert_eq!(native.usb_forward, ForwardChoice::first_tablet());
+        assert_eq!(native.tablet_mode_requested, TabletModeMsg::UsbTabletBridge);
+        assert!(!native.tablet_input_enabled);
+        assert!(!native.pen_notice_pending);
+        let out = written(&native);
+        assert_eq!(out["version"], CLIENT_SETTINGS_VERSION);
+        assert_eq!(out["usb_forward"]["first_tablet"], true);
+        assert_eq!(out["tablet_mode_requested"], "wacom_usb_bridge");
+        assert_eq!(settings(out).usb_forward, ForwardChoice::first_tablet());
+
+        // Mouse only: Tablet support, with the notice once.
+        let mouse = settings(serde_json::json!({
+            "version": 2,
+            "tablet_mode_requested": "disabled_mouse_compat",
+            "tablet_input_enabled": false,
+        }));
+        assert_eq!(mouse.usb_forward, ForwardChoice::nothing());
+        assert_eq!(mouse.tablet_mode_requested, TabletModeMsg::LocalTermination);
+        assert!(mouse.tablet_input_enabled);
+        assert!(mouse.pen_notice_pending);
+        let out = written(&mouse);
+        assert_eq!(out["tablet_mode_requested"], "local_termination");
+        assert_eq!(out["tablet_input_enabled"], true);
+        assert_eq!(out["pen_notice_pending"], true);
+        let mut reread = settings(out);
+        assert!(reread.pen_notice_pending, "kept until it is shown");
+        assert_eq!(reread.take_pen_notice(), Some(crate::settings::PEN_NOTICE));
+        assert_eq!(reread.take_pen_notice(), None);
+        assert!(written(&reread).get("pen_notice_pending").is_none());
+
+        // Tablet support stays as it is.
+        let pen = settings(serde_json::json!({
+            "version": 2,
+            "tablet_mode_requested": "local_termination",
+        }));
+        assert_eq!(pen.usb_forward, ForwardChoice::nothing());
+        assert!(!pen.pen_notice_pending);
+        assert!(written(&pen).get("usb_forward").is_none());
+    }
+
+    #[test]
+    fn the_mode_follows_the_device_and_an_older_decks_edit_wins() {
+        use crate::hid_devices::ForwardChoice;
+        let tablet = ForwardChoice::device(0x056A, 0x0027, None, true);
+        let panel = ForwardChoice::device(0x1234, 0x0001, None, false);
+        // A version 3 file as this Deck writes it, with the tablet ticked.
+        let mut ticked = ClientSettings::default();
+        ticked.set_usb_forward(tablet.clone());
+        let file = written(&ticked);
+        assert_eq!(file["version"], CLIENT_SETTINGS_VERSION);
+        assert_eq!(file["tablet_mode_requested"], "wacom_usb_bridge");
+        assert_eq!(file["usb_forward_mode"], "wacom_usb_bridge");
+        let read = settings(file.clone());
+        assert_eq!(read.usb_forward, tablet);
+        assert_eq!(read.tablet_mode_requested, TabletModeMsg::UsbTabletBridge);
+
+        // An older Deck reads it, the user picks Tablet support there, and
+        // it saves: the version stays 3 and `usb_forward` stays, unknown to
+        // it. Its edit wins.
+        let edited = |mode: &str| {
+            let mut file = file.clone();
+            file["tablet_mode_requested"] = serde_json::json!(mode);
+            file["tablet_input_enabled"] = serde_json::json!(mode == "local_termination");
+            settings(file)
+        };
+        let tablet_support = edited("local_termination");
+        assert_eq!(tablet_support.usb_forward, ForwardChoice::nothing());
+        assert_eq!(
+            tablet_support.tablet_mode_requested,
+            TabletModeMsg::LocalTermination
+        );
+        assert!(!tablet_support.pen_notice_pending);
+        let mouse = edited("disabled_mouse_compat");
+        assert_eq!(mouse.usb_forward, ForwardChoice::nothing());
+        assert_eq!(mouse.tablet_mode_requested, TabletModeMsg::LocalTermination);
+        assert!(mouse.pen_notice_pending, "Mouse only is gone, said once");
+        // Written back, the file is this Deck's again.
+        let rewritten = written(&tablet_support);
+        assert_eq!(rewritten["usb_forward_mode"], "local_termination");
+        assert!(rewritten.get("usb_forward").is_none());
+        assert_eq!(settings(rewritten).usb_forward, ForwardChoice::nothing());
+
+        // Another device keeps the pen on Tablet support; an older Deck
+        // that turns Native tablet on there ticks the first tablet instead.
+        let mut other = ClientSettings::default();
+        other.set_usb_forward(panel.clone());
+        let file = written(&other);
+        assert_eq!(file["tablet_mode_requested"], "local_termination");
+        assert_eq!(settings(file.clone()).usb_forward, panel);
+        let mut native = file;
+        native["tablet_mode_requested"] = serde_json::json!("wacom_usb_bridge");
+        let native = settings(native);
+        assert_eq!(
+            native.usb_forward,
+            panel.with(crate::hid_devices::ForwardTick::FirstTablet)
+        );
+        assert_eq!(native.tablet_mode_requested, TabletModeMsg::UsbTabletBridge);
+    }
+
+    #[test]
+    fn the_one_ticked_device_becomes_a_list_and_an_older_decks_tick_wins() {
+        use crate::hid_devices::{ForwardChoice, ForwardTick};
+        // A version 3 file: one device in `usb_forward`.
+        let version_3 = settings(serde_json::json!({
+            "version": 3,
+            "tablet_mode_requested": "local_termination",
+            "usb_forward_mode": "local_termination",
+            "usb_forward": { "vendor_id": 0x1234, "product_id": 1, "tablet": false },
+        }));
+        let panel = ForwardChoice::device(0x1234, 1, None, false);
+        assert_eq!(version_3.usb_forward, panel);
+        // Several devices, a tablet among them, each with its serial.
+        let several = panel
+            .clone()
+            .with(ForwardTick::Device {
+                vendor_id: 0x054C,
+                product_id: 0x0CE6,
+                serial: Some("PAD-A".to_owned()),
+                tablet: false,
+            })
+            .with(ForwardTick::Device {
+                vendor_id: 0x054C,
+                product_id: 0x0CE6,
+                serial: Some("PAD-B".to_owned()),
+                tablet: false,
+            })
+            .with(ForwardTick::Device {
+                vendor_id: 0x056A,
+                product_id: 0x0027,
+                serial: None,
+                tablet: true,
+            });
+        assert_eq!(several.ticks().len(), 4);
+        let mut saved = ClientSettings::default();
+        saved.set_usb_forward(several.clone());
+        let file = written(&saved);
+        assert_eq!(file["version"], CLIENT_SETTINGS_VERSION);
+        assert_eq!(file["tablet_mode_requested"], "wacom_usb_bridge");
+        // An older Deck reads the tablet, the first tick.
+        assert_eq!(file["usb_forward"]["vendor_id"], 0x056A);
+        assert_eq!(
+            file["usb_forward_devices"].as_array().map(Vec::len),
+            Some(4)
+        );
+        assert_eq!(file["usb_forward_devices"][2]["serial"], "PAD-A");
+        assert_eq!(settings(file.clone()).usb_forward, several);
+        // An older Deck ticks another device there: its tick wins.
+        let mut edited = file.clone();
+        edited["usb_forward"] =
+            serde_json::json!({ "vendor_id": 0x0F0F, "product_id": 2, "tablet": false });
+        assert_eq!(
+            settings(edited).usb_forward,
+            ForwardChoice::device(0x0F0F, 2, None, false)
+        );
+        // Nothing ticked: neither key is written.
+        let mut none = saved;
+        none.set_usb_forward(ForwardChoice::nothing());
+        let out = written(&none);
+        assert!(out.get("usb_forward").is_none() && out.get("usb_forward_devices").is_none());
     }
 
     #[test]

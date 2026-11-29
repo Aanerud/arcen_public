@@ -229,6 +229,20 @@ impl DeckServices for MacDeckServices {
         })
     }
 
+    /// The I/O Registry's HID devices, read without opening any.
+    #[cfg(feature = "native-tablet")]
+    fn usb_devices(
+        &self,
+    ) -> Option<Result<Vec<arcen_deck_core::hid_devices::AttachedDevice>, String>> {
+        Some(
+            crate::tablet::hid_inventory::hid_interfaces()
+                .map(|interfaces| {
+                    arcen_deck_core::hid_devices::devices_from_hid_interfaces(&interfaces)
+                })
+                .ok_or_else(|| "the I/O Registry could not be read".to_owned()),
+        )
+    }
+
     #[cfg(feature = "native-tablet")]
     fn native_usb_component_state(&self) -> Option<arcen_usb_bridge::NativeUsbComponentState> {
         Some(crate::usb_helper_install::install_state().component_state())

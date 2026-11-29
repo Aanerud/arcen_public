@@ -168,22 +168,41 @@ pub fn keyboard_switch_toast(
 /// How long the notice stays, in seconds.
 pub const KEYBOARD_TOAST_SECONDS: f64 = 2.5;
 
-/// The notice on screen, from when it was shown (egui time).
+/// The notice on screen, from when it was shown (egui time): one
+/// sentence, an optional second line, top centre.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyboardToast {
     /// What it says.
     pub text: String,
+    /// The line under it.
+    pub detail: Option<String>,
     /// `egui::InputState::time` when it was shown.
     pub shown_at: f64,
+    /// How long it stays, in seconds.
+    pub seconds: f64,
 }
 
 impl KeyboardToast {
-    /// A notice shown now.
+    /// A notice shown now, for [`KEYBOARD_TOAST_SECONDS`].
     #[must_use]
     pub fn new(ctx: &egui::Context, text: String) -> Self {
         Self {
             text,
+            detail: None,
             shown_at: ctx.input(|input| input.time),
+            seconds: KEYBOARD_TOAST_SECONDS,
+        }
+    }
+
+    /// A device notice shown now, for its own time
+    /// ([`crate::session_devices::DeviceNotice`]).
+    #[must_use]
+    pub fn device(ctx: &egui::Context, notice: crate::session_devices::DeviceNotice) -> Self {
+        Self {
+            text: notice.text,
+            detail: notice.detail,
+            shown_at: ctx.input(|input| input.time),
+            seconds: notice.seconds,
         }
     }
 }
@@ -194,7 +213,7 @@ pub fn render_keyboard_toast(ctx: &egui::Context, toast: &mut Option<KeyboardToa
     let Some(shown) = toast.as_ref() else {
         return;
     };
-    let left = KEYBOARD_TOAST_SECONDS - (ctx.input(|input| input.time) - shown.shown_at);
+    let left = shown.seconds - (ctx.input(|input| input.time) - shown.shown_at);
     if left <= 0.0 {
         *toast = None;
         return;
@@ -214,6 +233,13 @@ pub fn render_keyboard_toast(ctx: &egui::Context, toast: &mut Option<KeyboardToa
                             .color(egui::Color32::WHITE)
                             .size(15.0),
                     );
+                    if let Some(detail) = &shown.detail {
+                        ui.label(
+                            egui::RichText::new(detail)
+                                .color(egui::Color32::from_gray(200))
+                                .size(13.0),
+                        );
+                    }
                 });
         });
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.max(0.05)));
@@ -584,7 +610,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut toast = Some(KeyboardToast {
             text: "Keyboard: This computer".to_owned(),
+            detail: None,
             shown_at: -10.0,
+            seconds: KEYBOARD_TOAST_SECONDS,
         });
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             render_keyboard_toast(ui.ctx(), &mut toast);

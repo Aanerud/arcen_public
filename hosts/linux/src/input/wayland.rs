@@ -1349,6 +1349,8 @@ pub struct WaylandInjector {
     /// private-seat tablet instead of the EIS seat.
     #[cfg(target_os = "linux")]
     seat_pen: Option<std::sync::Arc<super::seat_pen::SeatPen>>,
+    /// Level 3 pen button edges.
+    pen_buttons: arcen_observability::usb_forward::PenButtonLog,
 }
 
 /// Commits typed in several parts, by sequence: their result is reported
@@ -1477,6 +1479,10 @@ impl WaylandInjector {
                 text_parts,
                 #[cfg(target_os = "linux")]
                 seat_pen: None,
+                pen_buttons: arcen_observability::usb_forward::PenButtonLog::new(
+                    arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+                    "wayland",
+                ),
             },
             stats,
         ))
@@ -1861,6 +1867,11 @@ impl WaylandInjector {
     /// [`InputError::PenUnavailable`] when the session proved no stylus;
     /// otherwise for an invalid coordinate, or when the connection is down.
     pub fn pen_event(&mut self, message: &PenEventMsg) -> Result<(), InputError> {
+        self.pen_buttons.observe(
+            message.buttons,
+            message.touching,
+            message.tool == arcen_protocol::messages::PenToolMsg::Eraser,
+        );
         #[cfg(target_os = "linux")]
         if let Some(pen) = self.seat_pen.as_ref() {
             pen.pen_event(message)?;

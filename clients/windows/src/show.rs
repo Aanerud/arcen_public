@@ -487,6 +487,7 @@ fn show(args: &[String]) -> Result<bool, String> {
         canvas: arcen_deck_core::canvas::CanvasRequest::Unavailable,
         // A tool that cannot answer keeps the host's refusal.
         account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
+        usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
     };
     let mut auth = Some(AuthSubmission { username, password });
     let requested_video = arcen_deck_core::connect_plan::profile_video(&options.profile);

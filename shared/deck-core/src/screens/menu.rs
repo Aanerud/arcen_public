@@ -62,6 +62,13 @@ pub enum MenuCommand {
     /// Cycle which test pattern the live pixel-exactness readout compares
     /// the decoded frame against (developer builds).
     CycleTestPattern,
+    /// Devices ▸ one device's box: `on` moves it to the host, off gives it
+    /// back to this computer, for this session only
+    /// ([`crate::session_devices::SessionDevices::set`]).
+    SetDevice {
+        id: u16,
+        on: bool,
+    },
 }
 
 impl MenuCommand {
@@ -95,7 +102,9 @@ impl MenuCommand {
                 DeckPlatform::Pc => "Colour Check… (not on Windows yet)",
             },
             Self::CycleTestPattern => "Cycle Test Pattern Readout",
-            Self::Quit { .. }
+            // Each box is titled with its device's name.
+            Self::SetDevice { .. }
+            | Self::Quit { .. }
             | Self::Disconnect
             | Self::SendSecureAttention
             | Self::ToggleKeyboardCapture
@@ -170,6 +179,9 @@ pub enum MenuEntry {
         title: &'static str,
         commands: &'static [MenuCommand],
     },
+    /// The session's devices, one box each
+    /// ([`crate::session_devices::DevicesMenu`]), filled in by the shell.
+    Devices,
 }
 
 impl MenuEntry {
@@ -178,7 +190,7 @@ impl MenuEntry {
     pub fn commands(self) -> Vec<MenuCommand> {
         match self {
             Self::Command(command) => vec![command],
-            Self::Separator => Vec::new(),
+            Self::Separator | Self::Devices => Vec::new(),
             Self::Submenu { commands, .. } => commands.to_vec(),
         }
     }
@@ -244,6 +256,10 @@ pub fn deck_menus(platform: DeckPlatform, dev_tools: bool) -> Vec<Menu> {
             entries: connection,
         },
         Menu {
+            title: DEVICES_MENU_TITLE,
+            entries: vec![MenuEntry::Devices],
+        },
+        Menu {
             title: "View",
             entries: view,
         },
@@ -261,6 +277,65 @@ pub fn deck_menus(platform: DeckPlatform, dev_tools: bool) -> Vec<Menu> {
         },
     });
     menus
+}
+
+/// The Devices menu's title (R6: top level, between Connection and View).
+pub const DEVICES_MENU_TITLE: &str = "Devices";
+
+/// Draws the Devices menu's content in an egui menu: the quiet first line,
+/// then one box per device with its short line under the name. Returns the
+/// box the user changed.
+pub fn render_devices_menu(
+    ui: &mut egui::Ui,
+    menu: Option<&crate::session_devices::DevicesMenu>,
+) -> Option<MenuCommand> {
+    let colours = super::theme::colours(ui);
+    let Some(menu) = menu else {
+        ui.add_enabled(
+            false,
+            egui::Button::new(crate::session_devices::NOT_CONNECTED_LINE),
+        );
+        return None;
+    };
+    ui.label(
+        egui::RichText::new(&menu.lead)
+            .size(super::theme::TEXT_LABEL)
+            .color(colours.text2),
+    );
+    let mut chosen = None;
+    for device in &menu.devices {
+        ui.separator();
+        let mut ticked = device.ticked;
+        if ui
+            .add_enabled(
+                device.enabled,
+                egui::Checkbox::new(&mut ticked, &device.name),
+            )
+            .clicked()
+        {
+            chosen = Some(MenuCommand::SetDevice {
+                id: device.id,
+                on: !device.ticked,
+            });
+        }
+        if let Some(line) = &device.line {
+            let ink = match device.ink {
+                crate::hid_devices::RowInk::Error => colours.error,
+                crate::hid_devices::RowInk::Ok
+                | crate::hid_devices::RowInk::Note
+                | crate::hid_devices::RowInk::Quiet => colours.text2,
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+                ui.label(
+                    egui::RichText::new(line)
+                        .size(super::theme::TEXT_LABEL)
+                        .color(ink),
+                );
+            });
+        }
+    }
+    chosen
 }
 
 /// How long the quit chord (⌘Q on a Mac, Alt+F4 on a PC) must be held in
@@ -392,6 +467,7 @@ pub fn render_connection_bar(
     platform: DeckPlatform,
     title: &str,
     pinned: bool,
+    devices: Option<&crate::session_devices::DevicesMenu>,
     enabled: impl Fn(MenuCommand) -> bool,
 ) -> ConnectionBarPass {
     let id = egui::Id::new(CONNECTION_BAR_ID);
@@ -425,6 +501,12 @@ pub fn render_connection_bar(
                                     match entry {
                                         MenuEntry::Separator => {
                                             ui.separator();
+                                        }
+                                        MenuEntry::Devices => {
+                                            if let Some(command) = render_devices_menu(ui, devices)
+                                            {
+                                                chosen = Some(command);
+                                            }
                                         }
                                         MenuEntry::Command(command) => {
                                             if let Some(command) =
@@ -504,6 +586,7 @@ mod tests {
                     .map(|entry| match entry {
                         MenuEntry::Command(command) => command.title(platform),
                         MenuEntry::Separator => "-",
+                        MenuEntry::Devices => "(devices)",
                         MenuEntry::Submenu { title, .. } => title,
                     })
                     .collect();
@@ -532,6 +615,7 @@ mod tests {
                         "Keyboard: Characters",
                     ]
                 ),
+                ("Devices", vec!["(devices)"]),
                 (
                     "View",
                     // "Tablet Orientation Left-handed" left with Q-17
@@ -568,7 +652,8 @@ mod tests {
     #[test]
     fn a_pc_adds_its_keyboard_commands_exit_and_help() {
         let pc = titles(DeckPlatform::Pc);
-        assert_eq!(pc.len(), 4);
+        assert_eq!(pc.len(), 5);
+        assert_eq!(pc[1], ("Devices", vec!["(devices)"]));
         assert_eq!(
             pc[0].1,
             vec![
@@ -588,7 +673,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            pc[3],
+            pc[4],
             ("Help", vec!["About Arcen Deck", "Keyboard Shortcuts"])
         );
         for (_, items) in pc {
@@ -610,7 +695,10 @@ mod tests {
                 input.events.push(egui::Event::PointerMoved(at));
             }
             let output = ctx.run_ui(input, |ui| {
-                pass = render_connection_bar(ui.ctx(), DeckPlatform::Pc, "pier", pinned, |_| true);
+                pass =
+                    render_connection_bar(ui.ctx(), DeckPlatform::Pc, "pier", pinned, None, |_| {
+                        true
+                    });
             });
             if pass.area.is_none() {
                 // Fullscreen is pixel-perfect: nothing at all is drawn.

@@ -328,6 +328,13 @@ impl DeckServices for WindowsDeckServices {
         Box::pin(arcen_usb_client::start_responder())
     }
 
+    /// The HID scan's pen tablets; off the UI thread.
+    fn usb_devices(
+        &self,
+    ) -> Option<Result<Vec<arcen_deck_core::hid_devices::AttachedDevice>, String>> {
+        Some(Ok(arcen_usb_client::usb_devices()))
+    }
+
     /// SCM calls and a HID scan: once per settings visit.
     fn native_usb_component_state(&self) -> Option<arcen_usb_client::NativeUsbComponentState> {
         Some(arcen_usb_client::component_state())

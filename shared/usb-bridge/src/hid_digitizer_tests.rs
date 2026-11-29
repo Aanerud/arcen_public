@@ -281,9 +281,11 @@ const PEN_WITHOUT_POSITION: &[u8] = &[
 ];
 
 /// Position and pressure declared only as constant padding: not a pen.
+/// Tip Switch is a four-byte usage carrying its own page, so it stays on
+/// the Digitizers page under the later Generic Desktop page.
 const PEN_WITH_CONSTANT_AXES: &[u8] = &[
-    0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x42, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x75, 0x10,
-    0x95, 0x03, 0x81, 0x03, 0xC0,
+    0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x0B, 0x42, 0x00, 0x0D, 0x00, 0x05, 0x01, 0x09, 0x30, 0x09,
+    0x31, 0x75, 0x10, 0x95, 0x03, 0x81, 0x03, 0xC0,
 ];
 
 fn classify(descriptors: &[&[u8]]) -> Result<PenTabletProfile, NotPenTablet> {
@@ -527,6 +529,18 @@ fn a_digitizer_that_cannot_drive_a_pen_is_refused() {
     assert_eq!(
         classify(&[PEN_WITH_CONSTANT_AXES]),
         Err(NotPenTablet::NoPenCollection)
+    );
+    // The same item with a short Tip Switch read under the Digitizers page
+    // reaches its Input under Generic Desktop: hosts disagree on its page.
+    let short_tip = [
+        0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x42, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x75,
+        0x10, 0x95, 0x03, 0x81, 0x03, 0xC0,
+    ];
+    assert_eq!(
+        classify(&[&short_tip]),
+        Err(NotPenTablet::Malformed(
+            HidDescriptorError::AmbiguousUsagePage { offset: 18 }
+        ))
     );
 }
 

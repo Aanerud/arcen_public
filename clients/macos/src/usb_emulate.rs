@@ -518,6 +518,7 @@ fn device_message(exporter: &UsbExporter) -> UsbHardDeviceMsg {
             .iter()
             .map(|report| UsbHidReportDescriptorMsg::new(report.interface, &report.descriptor))
             .collect(),
+        serial_number: None,
     }
 }
 

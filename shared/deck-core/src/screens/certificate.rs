@@ -796,6 +796,7 @@ mod tests {
                         &draft,
                         "Signing in",
                         Some("Check the address."),
+                        None,
                     );
                 }),
             ),

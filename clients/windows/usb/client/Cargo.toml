@@ -15,6 +15,9 @@ description = "The Windows Deck's side of the Arcen USB component: its state, it
 # Runs inside the unprivileged Deck. The privileged half is arcen-usb-service.
 [dependencies]
 arcen-deck-core = { workspace = true, features = ["native-tablet"] }
+arcen-input.workspace = true
+arcen-observability.workspace = true
+arcen-protocol.workspace = true
 arcen-usb-bridge.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -38,8 +41,6 @@ windows = { version = "0.58", features = [
 ] }
 
 [dev-dependencies]
-arcen-input.workspace = true
-arcen-protocol.workspace = true
 serde_json.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry", "std"] }
 

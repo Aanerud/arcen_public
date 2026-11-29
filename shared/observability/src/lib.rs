@@ -14,6 +14,7 @@ pub mod session_health;
 mod sink;
 #[cfg(feature = "support-bundle")]
 pub mod support_bundle;
+pub mod usb_forward;
 
 pub use runtime::{
     BuildError, EffectiveDiagnosticPolicy, EmissionReport, FlushError, GlobalInstallError,

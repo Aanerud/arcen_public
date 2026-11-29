@@ -183,6 +183,20 @@ mod platform {
                 push_menu_command(MenuCommand::ToggleColourCheck);
             }
 
+            #[unsafe(method(arcenSetDevice:))]
+            fn set_device(&self, sender: *mut AnyObject) {
+                // The item's tag is the device's id in the session; its
+                // state is the box as shown, so a click asks for the other.
+                if sender.is_null() {
+                    return;
+                }
+                let tag: isize = unsafe { msg_send![sender, tag] };
+                let state: isize = unsafe { msg_send![sender, state] };
+                if let Ok(id) = u16::try_from(tag) {
+                    push_menu_command(MenuCommand::SetDevice { id, on: state == 0 });
+                }
+            }
+
             #[cfg(feature = "dev-tools")]
             #[unsafe(method(arcenCycleTestPattern:))]
             fn cycle_test_pattern(&self, _sender: *mut AnyObject) {
@@ -224,6 +238,52 @@ mod platform {
         /// while a session is on screen, with the key each normally carries.
         static HOST_SHORTCUT_ITEMS: std::cell::RefCell<Vec<(Retained<NSMenuItem>, &'static str)>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    thread_local! {
+        /// The Devices menu and the target its boxes call.
+        static DEVICES_MENU: std::cell::RefCell<Option<(Retained<NSMenu>, Retained<MenuTarget>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Fills the Devices menu: the quiet first line, then one box per
+    /// device with its short line under it, indented and greyed (the shared
+    /// `arcen_deck_core::session_devices::DevicesMenu`). `None` outside a
+    /// session. Main thread only; a no-op elsewhere.
+    pub fn set_devices(menu: Option<&arcen_deck_core::session_devices::DevicesMenu>) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        DEVICES_MENU.with(|devices| {
+            let Some((ns_menu, target)) = devices
+                .borrow()
+                .as_ref()
+                .map(|(m, t)| (m.clone(), t.clone()))
+            else {
+                return;
+            };
+            ns_menu.removeAllItems();
+            let lead = menu.map_or(
+                arcen_deck_core::session_devices::NOT_CONNECTED_LINE,
+                |menu| menu.lead.as_str(),
+            );
+            let lead_item = menu_item(mtm, lead, None, None);
+            lead_item.setEnabled(false);
+            ns_menu.addItem(&lead_item);
+            for device in menu.map(|menu| menu.devices.as_slice()).unwrap_or_default() {
+                let item = action_item(mtm, &target, &device.name, sel!(arcenSetDevice:), None);
+                item.setTag(isize::try_from(device.id).unwrap_or(isize::MAX));
+                item.setState(if device.ticked { 1 } else { 0 });
+                item.setEnabled(device.enabled);
+                ns_menu.addItem(&item);
+                if let Some(line) = &device.line {
+                    let note = menu_item(mtm, line, None, None);
+                    note.setEnabled(false);
+                    note.setIndentationLevel(1);
+                    ns_menu.addItem(&note);
+                }
+            }
+        });
     }
 
     thread_local! {
@@ -509,6 +569,19 @@ mod platform {
         });
         add_submenu(mtm, &menubar, "Connection", &connection_menu);
 
+        // Devices: filled by the session (`set_devices`).
+        let devices_menu = make_menu(mtm, arcen_deck_core::screens::menu::DEVICES_MENU_TITLE);
+        add_submenu(
+            mtm,
+            &menubar,
+            arcen_deck_core::screens::menu::DEVICES_MENU_TITLE,
+            &devices_menu,
+        );
+        DEVICES_MENU.with(|devices| {
+            *devices.borrow_mut() = Some((devices_menu, menu_target.clone()));
+        });
+        set_devices(None);
+
         let view_menu = make_menu(mtm, VIEW_MENU_TITLE);
         view_menu.addItem(&action_item(
             mtm,
@@ -722,6 +795,7 @@ mod platform {
     pub fn set_keyboard_state(_characters: bool, _typing: bool) {}
     pub fn set_keyboard_status(_line: &str) {}
     pub fn set_clipboard_notice(_notice: Option<&str>) {}
+    pub fn set_devices(_menu: Option<&arcen_deck_core::session_devices::DevicesMenu>) {}
 }
 
 pub fn install() {
@@ -756,6 +830,11 @@ pub fn set_keyboard_status(line: &str) {
 /// See `platform::set_clipboard_notice`.
 pub fn set_clipboard_notice(notice: Option<&str>) {
     platform::set_clipboard_notice(notice);
+}
+
+/// See `platform::set_devices`.
+pub fn set_devices(menu: Option<&arcen_deck_core::session_devices::DevicesMenu>) {
+    platform::set_devices(menu);
 }
 
 /// See `platform::forward_app_shortcuts_to_host`.

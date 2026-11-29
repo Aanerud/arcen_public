@@ -9,6 +9,7 @@
 
 #[cfg(feature = "native-tablet")]
 pub mod backend;
+pub mod forwarded;
 pub mod kmod;
 #[cfg_attr(not(feature = "native-tablet"), allow(dead_code))]
 pub mod seat;
@@ -32,8 +33,6 @@ use arcen_usb_bridge::{
 };
 #[cfg(feature = "native-tablet")]
 use backend::{HcdEvent, HcdUrb, VirtualHcd};
-#[cfg(feature = "native-tablet")]
-use std::collections::BTreeMap;
 #[cfg(feature = "native-tablet")]
 use std::io::{Read, Write};
 #[cfg(feature = "native-tablet")]
@@ -212,22 +211,23 @@ pub fn host_decoded_unavailable_reason() -> Option<String> {
 #[cfg_attr(feature = "native-tablet", allow(dead_code))]
 const NOT_BUILT: &str = "this Pier build does not contain Native tablet";
 
-/// Loads Native tablet's virtual host controller once, at Pier start, so
-/// that connections only check sysfs ([`runtime_available`] never blocks).
-/// Nothing is loaded unless the administrator enabled Native tablet.
+/// Loads the bridge's virtual host controller once, at Pier start, so that
+/// connections only check sysfs ([`runtime_available`] never blocks). It is
+/// loaded when the administrator enabled Native tablet or left device
+/// forwarding on (the default, [`forwarded::configure`]).
 pub fn prepare_backend() {
     #[cfg(feature = "native-tablet")]
-    if native_tablet_policy().enabled {
+    if native_tablet_policy().enabled || forwarded::policy().enabled() {
         match backend::prepare() {
             Ok(kind) => tracing::info!(
                 target: "arcen::usb",
                 backend = kind.label(),
-                "Native tablet virtual host controller ready"
+                "USB bridge virtual host controller ready (Native tablet and device forwarding)"
             ),
             Err(reason) => tracing::warn!(
                 target: "arcen::usb",
                 %reason,
-                "Native tablet virtual host controller unavailable"
+                "USB bridge virtual host controller unavailable: no tablet or device can be bridged"
             ),
         }
     }
@@ -578,13 +578,19 @@ pub struct BridgeProcess {
     stdin: Option<ChildStdin>,
     frames: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     reader_task: tokio::task::JoinHandle<()>,
-    stderr: BufReader<ChildStderr>,
+    /// `None` once [`Self::start_forward_log`] handed it to the relay.
+    stderr: Option<BufReader<ChildStderr>>,
+    /// What the relay kept of the helper's plain diagnostics.
+    stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
+    stderr_relay: Option<tokio::task::JoinHandle<()>>,
     /// Checks every device, configuration and report descriptor the device
     /// returns against what was authorized before the device was created.
     guard: arcen_usb_bridge::BridgedDeviceGuard,
     generation: AttachmentGeneration,
     /// Helper diagnostics read while waiting for its attached line.
     early_diagnostic: String,
+    /// The forwarding log, from the moment the port is connected.
+    forward: Option<arcen_observability::usb_forward::UsbForwardLog>,
 }
 
 #[cfg(not(feature = "native-tablet"))]
@@ -633,10 +639,23 @@ impl BridgeAttachment {
         }
     }
 
+    /// The generation every URB of this bridge carries.
+    #[must_use]
+    pub const fn generation(&self) -> AttachmentGeneration {
+        match self {
+            Self::PerAttachment(process) => process.generation(),
+        }
+    }
+
     /// Ends this attachment and its bridge.
     pub async fn shutdown(self) {
+        self.shutdown_because("the session ended").await;
+    }
+
+    /// [`Self::shutdown`], with the reason the detach summary gives.
+    pub async fn shutdown_because(self, reason: &str) {
         match self {
-            Self::PerAttachment(process) => (*process).shutdown().await,
+            Self::PerAttachment(process) => (*process).shutdown_because(reason).await,
         }
     }
 }
@@ -688,16 +707,7 @@ pub async fn attach_native_seat(
 ) -> Result<(BridgeAttachment, BridgePort), String> {
     let generation = fresh_attachment_generation().map_err(|error| error.to_string())?;
     let seat = bridge_seat_for(Some(session)).map_err(|error| error.to_string())?;
-    let mut process = BridgeProcess::spawn(binary, generation, tablet.speed, tablet.guard(), &seat)
-        .await
-        .map_err(|error| format!("Hard USB helper failed to start: {error}"))?;
-    let prefix = match process.wait_attached(ATTACH_TIMEOUT).await {
-        Ok(prefix) => prefix,
-        Err(error) => {
-            process.shutdown().await;
-            return Err(format!("Hard USB bridge failed: {error}"));
-        }
-    };
+    let (process, prefix) = spawn_attached(binary, generation, tablet, &seat).await?;
     tracing::info!(
         target: "arcen::usb",
         bridge = %seat.seat_name(),
@@ -712,12 +722,83 @@ pub async fn attach_native_seat(
     ))
 }
 
+/// Starts the helper and waits for its port; the forwarding log starts with
+/// the port, and a failure is logged as one.
+#[cfg(feature = "native-tablet")]
+async fn spawn_attached(
+    binary: &Path,
+    generation: AttachmentGeneration,
+    tablet: &AuthorizedTablet,
+    seat: &arcen_usb_bridge::BridgeSeat,
+) -> Result<(BridgeProcess, String), String> {
+    spawn_device(
+        binary,
+        generation,
+        BridgedDevice {
+            speed: tablet.speed,
+            identity: tablet.identity,
+            report_descriptors: &tablet.report_descriptors,
+            handle: None,
+        },
+        seat,
+    )
+    .await
+}
+
+/// What a bridge presents: its speed, identity and authorized report
+/// descriptors, and its handle on the connection (ADR 0030) when it has one.
+#[cfg(feature = "native-tablet")]
+#[derive(Debug, Clone, Copy)]
+pub struct BridgedDevice<'a> {
+    pub speed: UsbSpeed,
+    pub identity: arcen_usb_bridge::UsbDeviceId,
+    pub report_descriptors: &'a [arcen_usb_bridge::InterfaceReportDescriptor],
+    pub handle: Option<u16>,
+}
+
+/// Starts the helper for `device` and waits for its port; the forwarding
+/// log starts with the port, and a failure is logged as one.
+#[cfg(feature = "native-tablet")]
+pub(crate) async fn spawn_device(
+    binary: &Path,
+    generation: AttachmentGeneration,
+    device: BridgedDevice<'_>,
+    seat: &arcen_usb_bridge::BridgeSeat,
+) -> Result<(BridgeProcess, String), String> {
+    let attach_failed = |reason: String| {
+        arcen_observability::usb_forward::attach_failed(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            arcen_usb_bridge::forward_trace::ForwardRoute::Vhci,
+            Some(device.identity),
+            &reason,
+        );
+        reason
+    };
+    let guard = arcen_usb_bridge::BridgedDeviceGuard::new(
+        device.identity,
+        device.report_descriptors.to_vec(),
+    );
+    let mut process = BridgeProcess::spawn(binary, generation, device.speed, guard, seat)
+        .await
+        .map_err(|error| attach_failed(format!("Hard USB helper failed to start: {error}")))?;
+    match process.wait_attached(ATTACH_TIMEOUT).await {
+        Ok(prefix) => {
+            process.start_forward_log(device);
+            Ok((process, prefix))
+        }
+        Err(error) => {
+            process.shutdown().await;
+            Err(attach_failed(format!("Hard USB bridge failed: {error}")))
+        }
+    }
+}
+
 /// How long the helper may take to connect its port under its rule.
 #[cfg(feature = "native-tablet")]
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a new tablet may take to present stable, verified nodes.
 #[cfg(feature = "native-tablet")]
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A bridge for one attachment to a dedicated Xorg desktop (ADR 0021). The
 /// tablet stays on seat0, tagged for this desktop's X server, which hot-adds
@@ -785,16 +866,7 @@ pub async fn attach_x11_desktop(
         .to_owned());
     }
     let generation = fresh_attachment_generation().map_err(|error| error.to_string())?;
-    let mut process = BridgeProcess::spawn(binary, generation, tablet.speed, tablet.guard(), &seat)
-        .await
-        .map_err(|error| format!("Hard USB helper failed to start: {error}"))?;
-    let prefix = match process.wait_attached(ATTACH_TIMEOUT).await {
-        Ok(prefix) => prefix,
-        Err(error) => {
-            process.shutdown().await;
-            return Err(format!("Hard USB bridge failed: {error}"));
-        }
-    };
+    let (process, prefix) = spawn_attached(binary, generation, tablet, &seat).await?;
     tracing::info!(
         target: "arcen::usb",
         bridge = %seat.seat_name(),
@@ -911,6 +983,12 @@ impl BridgeProcess {
     }
 
     pub async fn shutdown(self) {}
+
+    pub async fn shutdown_because(self, _reason: &str) {}
+
+    pub const fn generation(&self) -> arcen_usb_bridge::AttachmentGeneration {
+        arcen_usb_bridge::AttachmentGeneration::new(std::num::NonZeroU64::MIN)
+    }
 }
 
 #[cfg(feature = "native-tablet")]
@@ -943,6 +1021,35 @@ impl BridgeProcess {
             // dropped handle closes the helper's input instead, which ends
             // it cleanly (see `Drop` and `drain_dropped_helpers`).
             .kill_on_drop(false);
+        Self::from_command(command, generation, guard)
+    }
+
+    /// A bridge whose helper `command` echoes every frame it is sent, for
+    /// tests of what reaches a helper.
+    #[cfg(test)]
+    pub(crate) fn echo_for_test(generation: AttachmentGeneration) -> std::io::Result<Self> {
+        let mut command = tokio::process::Command::new("cat");
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(false);
+        let guard = arcen_usb_bridge::BridgedDeviceGuard::new(
+            arcen_usb_bridge::UsbDeviceId {
+                vendor_id: 0x1EDB,
+                product_id: 0xDA0F,
+                bcd_device: 1,
+            },
+            Vec::new(),
+        );
+        Self::from_command(command, generation, guard)
+    }
+
+    fn from_command(
+        mut command: tokio::process::Command,
+        generation: AttachmentGeneration,
+        guard: arcen_usb_bridge::BridgedDeviceGuard,
+    ) -> std::io::Result<Self> {
         let mut child = command.spawn()?;
         let stdin = child
             .stdin
@@ -963,11 +1070,41 @@ impl BridgeProcess {
             stdin: Some(stdin),
             frames,
             reader_task,
-            stderr: BufReader::new(stderr),
+            stderr: Some(BufReader::new(stderr)),
+            stderr_tail: std::sync::Arc::default(),
+            stderr_relay: None,
             guard,
             generation,
             early_diagnostic: String::new(),
+            forward: None,
         })
+    }
+
+    /// Starts the forwarding log of `device`, played whole to `vhci-hcd`.
+    fn start_forward_log(&mut self, device: BridgedDevice<'_>) {
+        let log = arcen_observability::usb_forward::UsbForwardLog::new(
+            arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+            arcen_usb_bridge::forward_trace::ForwardRoute::Vhci,
+            device.identity,
+        );
+        let log = match device.handle {
+            Some(handle) => log.with_handle(handle),
+            None => log,
+        };
+        let kept: Vec<u8> = device
+            .report_descriptors
+            .iter()
+            .map(|claim| claim.interface)
+            .collect();
+        log.attached(Some(self.generation), &kept, &[]);
+        self.forward = Some(log);
+        self.relay_stderr();
+    }
+
+    fn forward_failed(&self, reason: &dyn std::fmt::Display) {
+        if let Some(log) = &self.forward {
+            log.failed(&reason.to_string());
+        }
     }
 
     /// The generation every URB of this helper carries.
@@ -989,7 +1126,11 @@ impl BridgeProcess {
             let mut line = String::new();
             let read = tokio::time::timeout_at(
                 deadline,
-                (&mut self.stderr).take(4 * 1024).read_line(&mut line),
+                self.stderr
+                    .as_mut()
+                    .ok_or_else(|| std::io::Error::other("Hard USB helper diagnostics relayed"))?
+                    .take(4 * 1024)
+                    .read_line(&mut line),
             )
             .await
             .map_err(|_| {
@@ -1016,6 +1157,9 @@ impl BridgeProcess {
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                 return Ok(devpath.to_owned());
             }
+            if arcen_observability::usb_forward::relay_line(&line) {
+                continue;
+            }
             if self.early_diagnostic.len() < 4 * 1024 {
                 self.early_diagnostic.push_str(&line);
             }
@@ -1028,13 +1172,47 @@ impl BridgeProcess {
     ///
     /// Returns an I/O error on EOF, malformed length, or pipe failure.
     pub async fn next_frame(&mut self) -> std::io::Result<Vec<u8>> {
-        let frame = self.frames.recv().await.unwrap_or_else(|| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Hard USB helper frame reader ended",
-            ))
-        })?;
-        self.observe_outbound(&frame)?;
+        std::future::poll_fn(|context| self.poll_frame(context)).await
+    }
+
+    /// [`Self::next_frame`] as a poll, so one task can wait on several
+    /// bridges at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::next_frame`].
+    pub fn poll_frame(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<Vec<u8>>> {
+        let std::task::Poll::Ready(frame) = self.frames.poll_recv(context) else {
+            return std::task::Poll::Pending;
+        };
+        std::task::Poll::Ready(self.finish_frame(frame))
+    }
+
+    fn finish_frame(
+        &mut self,
+        frame: Option<std::io::Result<Vec<u8>>>,
+    ) -> std::io::Result<Vec<u8>> {
+        let frame = frame
+            .unwrap_or_else(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Hard USB helper frame reader ended",
+                ))
+            })
+            .inspect_err(|error| self.forward_failed(error))?;
+        if let Err(error) = self.observe_outbound(&frame) {
+            if let Some(log) = &self.forward {
+                log.refused(arcen_usb_bridge::forward_trace::ForwardDirection::PierToDeck);
+            }
+            self.forward_failed(&error);
+            return Err(error);
+        }
+        if let Some(log) = &self.forward {
+            log.frame(&frame);
+        }
         Ok(frame)
     }
 
@@ -1071,8 +1249,11 @@ impl BridgeProcess {
             return Err(std::io::Error::other("Pier helper frame outside bound"));
         }
         if frame.first().copied() == Some(arcen_protocol::FrameType::UsbBridgeUrbComplete as u8) {
-            let (completion, payload) = decode_usb_urb_complete(frame)
-                .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+            let (completion, payload) = decode_usb_urb_complete(frame).map_err(|error| {
+                let error = std::io::Error::other(format!("{error:?}"));
+                self.forward_refused(&error);
+                error
+            })?;
             // A device that was authorized as a pen tablet and now describes
             // itself differently (another class, another interface, another
             // report descriptor) never reaches the host kernel: the frame is
@@ -1084,9 +1265,25 @@ impl BridgeProcess {
                     payload,
                 )
                 .map_err(|violation| {
+                    if let Some(log) = &self.forward {
+                        log.guard_refused(&violation);
+                    }
                     std::io::Error::new(std::io::ErrorKind::InvalidData, violation)
                 })?;
         }
+        let written = self.write_frame(frame).await;
+        match &written {
+            Ok(()) => {
+                if let Some(log) = &self.forward {
+                    log.frame(frame);
+                }
+            }
+            Err(error) => self.forward_refused(error),
+        }
+        written
+    }
+
+    async fn write_frame(&mut self, frame: &[u8]) -> std::io::Result<()> {
         let length = u32::try_from(frame.len())
             .map_err(|_| std::io::Error::other("Pier helper frame length overflow"))?;
         let stdin = self
@@ -1098,28 +1295,83 @@ impl BridgeProcess {
         stdin.flush().await
     }
 
+    /// A completion that could not reach the host: counted, and the bridge
+    /// ends.
+    fn forward_refused(&self, error: &std::io::Error) {
+        if let Some(log) = &self.forward {
+            log.refused(arcen_usb_bridge::forward_trace::ForwardDirection::DeckToPier);
+            log.failed(&error.to_string());
+        }
+    }
+
     /// Reads the bounded helper diagnostic after it exits.
     pub async fn diagnostic(&mut self) -> String {
         let mut diagnostic = std::mem::take(&mut self.early_diagnostic);
-        let mut limited = (&mut self.stderr).take(4 * 1024);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(200),
-            limited.read_to_string(&mut diagnostic),
-        )
-        .await;
+        if let Some(stderr) = self.stderr.as_mut() {
+            let mut limited = stderr.take(4 * 1024);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                limited.read_to_string(&mut diagnostic),
+            )
+            .await;
+        } else if let Some(relay) = self.stderr_relay.as_mut() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), relay).await;
+            diagnostic.push_str(&self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         diagnostic.trim().to_owned()
+    }
+
+    /// Reads the helper's standard error for as long as it runs: its USB/IP
+    /// server's records reach this Pier's log at their level, the rest is
+    /// kept (bounded) for [`Self::diagnostic`].
+    fn relay_stderr(&mut self) {
+        use tokio::io::AsyncBufReadExt;
+        let Some(stderr) = self.stderr.take() else {
+            return;
+        };
+        let tail = std::sync::Arc::clone(&self.stderr_tail);
+        self.stderr_relay = Some(tokio::spawn(async move {
+            let mut lines = stderr.lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if arcen_observability::usb_forward::relay_line(&line) {
+                    continue;
+                }
+                let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+                if tail.len() < 4 * 1024 {
+                    tail.push_str(&line);
+                    tail.push('\n');
+                }
+            }
+        }));
     }
 
     /// Closes the helper's input and waits for it to disconnect its device
     /// and remove its seat rule (bounded), then kills it.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
+        self.shutdown_because("the session ended").await;
+    }
+
+    /// [`Self::shutdown`], with the reason the detach summary gives.
+    pub async fn shutdown_because(mut self, reason: &str) {
+        let forward = self.forward.take();
         drop(self.stdin.take());
         if let Some(mut child) = self.child.take() {
             let deadline = tokio::time::Duration::from_secs(8);
             if tokio::time::timeout(deadline, child.wait()).await.is_err() {
+                if let Some(log) = &forward {
+                    arcen_observability::usb_forward::detach_failed(
+                        arcen_usb_bridge::forward_trace::ForwardSide::Pier,
+                        arcen_usb_bridge::forward_trace::ForwardRoute::Vhci,
+                        log.device(),
+                        "the Hard USB helper did not detach its port within 8 s and was stopped",
+                    );
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
+        }
+        if let Some(log) = forward {
+            log.detached(reason);
         }
         self.reader_task.abort();
     }
@@ -1328,7 +1580,13 @@ fn run_bridge(
         })
         .map_err(|error| format!("spawn helper stdin reader: {error}"))?;
     with_attached_port(speed, seat, &mut termination, |hcd, termination| {
-        serve_bridge(hcd, generation, &completion_rx, termination)
+        serve_bridge(
+            hcd,
+            generation,
+            &completion_rx,
+            &mut || termination.requested(),
+            &mut std::io::stdout().lock(),
+        )
     })
 }
 
@@ -1340,19 +1598,23 @@ struct ForwardedUrb {
 }
 
 #[cfg(feature = "native-tablet")]
+/// Serves the kernel's URBs on `hcd` to the Pier (frames to `out`) and gives
+/// back the Deck's answers (`completion_rx`) until `stop` says so or the
+/// Pier's input ends.
 fn serve_bridge(
     hcd: &mut dyn VirtualHcd,
     generation: AttachmentGeneration,
     completion_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
-    termination: &mut TerminationWatch,
+    stop: &mut dyn FnMut() -> bool,
+    mut out: &mut dyn Write,
 ) -> Result<(), String> {
-    let mut stdout = std::io::stdout().lock();
     let mut next_urb_id = NonZeroU32::MIN;
-    let mut forwarded = BTreeMap::<UrbId, ForwardedUrb>::new();
-    let mut cancelled = BTreeMap::<UrbId, u8>::new();
+    // Each URB is given back at most once: a second answer, or one to an URB
+    // never sent, ends the device (the shared ledger, as the Pier's gate).
+    let mut forwarded = arcen_usb_bridge::HostUrbLedger::<ForwardedUrb>::default();
     let mut input_closed = false;
     loop {
-        if termination.requested() {
+        if stop() {
             break;
         }
         loop {
@@ -1365,15 +1627,14 @@ fn serve_bridge(
                             "completion generation differs from helper generation".to_owned()
                         );
                     }
-                    let Some(urb) = forwarded.remove(&completion.urb_id) else {
-                        if let Some(remaining) = cancelled.get_mut(&completion.urb_id) {
-                            *remaining = remaining.saturating_sub(1);
-                            if *remaining == 0 {
-                                cancelled.remove(&completion.urb_id);
-                            }
-                            continue;
+                    let urb = match forwarded.complete(completion.urb_id) {
+                        Ok(arcen_usb_bridge::HostCompletion::Live(urb)) => urb,
+                        // The kernel had its answer when it cancelled.
+                        Ok(arcen_usb_bridge::HostCompletion::AfterCancel) => continue,
+                        Err(_) => {
+                            return Err("completion references an unknown or already answered URB"
+                                .to_owned());
                         }
-                        return Err("completion references unknown URB".to_owned());
                     };
                     let out_actual =
                         usize::try_from(completion.actual_length).unwrap_or(usize::MAX);
@@ -1394,21 +1655,16 @@ fn serve_bridge(
 
         match hcd.next_event(Duration::from_millis(20))? {
             Some(HcdEvent::Cancel { handle }) => {
-                if let Some((&urb_id, _)) = forwarded
-                    .iter()
-                    .find(|(_, candidate)| candidate.handle == handle)
-                {
-                    forwarded.remove(&urb_id);
-                    if cancelled.len() >= arcen_usb_bridge::MAX_IN_FLIGHT_URBS {
-                        return Err("helper cancellation tombstone limit exceeded".to_owned());
-                    }
+                if let Some(urb_id) = forwarded.find(|candidate| candidate.handle == handle) {
                     // The submit response and the explicit cancel response can
                     // race. Both are terminal from Deck's perspective; ignore
                     // at most those two stale completions after owning the
-                    // kernel's answer here.
-                    cancelled.insert(urb_id, 2);
+                    // kernel's answer here (the ledger forgets the oldest
+                    // cancelled URB rather than fail: the Deck answers most
+                    // cancels once).
+                    forwarded.cancel(urb_id);
                     let frame = encode_usb_urb_cancel(generation, urb_id);
-                    write_sync_frame(&mut stdout, &frame)?;
+                    write_sync_frame(&mut out, &frame)?;
                 }
                 hcd.acknowledge_cancel(handle)?;
             }
@@ -1419,15 +1675,14 @@ fn serve_bridge(
                 let urb_id = UrbId::new(next_urb_id);
                 next_urb_id =
                     NonZeroU32::new(next_urb_id.get().wrapping_add(1)).unwrap_or(NonZeroU32::MIN);
-                if forwarded
-                    .insert(urb_id, ForwardedUrb { handle: urb.handle })
-                    .is_some()
-                {
-                    return Err("helper generated duplicate URB id".to_owned());
-                }
-                if forwarded.len() > arcen_usb_bridge::MAX_IN_FLIGHT_URBS {
-                    return Err("helper in-flight URB limit exceeded".to_owned());
-                }
+                forwarded
+                    .submit(urb_id, ForwardedUrb { handle: urb.handle })
+                    .map_err(|error| match error {
+                        arcen_usb_bridge::LedgerError::Duplicate(_) => {
+                            "helper generated duplicate URB id".to_owned()
+                        }
+                        _ => "helper in-flight URB limit exceeded".to_owned(),
+                    })?;
                 let frame = encode_usb_urb_submit(
                     UsbUrbSubmitHeader {
                         generation,
@@ -1442,7 +1697,7 @@ fn serve_bridge(
                     &urb.out,
                 )
                 .map_err(|error| format!("{error:?}"))?;
-                write_sync_frame(&mut stdout, &frame)?;
+                write_sync_frame(&mut out, &frame)?;
             }
             None => {}
         }
@@ -1588,6 +1843,208 @@ fn complete_urb(
 }
 
 #[cfg(all(test, feature = "native-tablet"))]
+mod serve_bridge_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    const GENERATION: u64 = 7;
+
+    /// One step of a scripted port: the kernel's event, or a Deck answer
+    /// arriving from the Pier, or the Pier closing the helper's input.
+    enum Step {
+        Kernel(HcdEvent),
+        Deck(Vec<u8>),
+        End,
+    }
+
+    /// A port that plays a script and records what the helper gave back.
+    struct ScriptedPort {
+        script: VecDeque<Step>,
+        deck: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+        given_back: Vec<(u64, UrbStatus, Vec<u8>)>,
+        cancels_acknowledged: usize,
+    }
+
+    impl VirtualHcd for ScriptedPort {
+        fn kind(&self) -> backend::HcdBackendKind {
+            backend::HcdBackendKind::VhciHcd
+        }
+        fn devpath_prefix(&self) -> &str {
+            "/devices/platform/vhci_hcd.0/usb3/3-1"
+        }
+        fn attach(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn next_event(&mut self, _timeout: Duration) -> Result<Option<HcdEvent>, String> {
+            match self.script.pop_front() {
+                Some(Step::Kernel(event)) => Ok(Some(event)),
+                Some(Step::Deck(frame)) => {
+                    if let Some(deck) = &self.deck {
+                        deck.send(frame).map_err(|error| error.to_string())?;
+                    }
+                    Ok(None)
+                }
+                Some(Step::End) | None => {
+                    self.deck = None;
+                    Ok(None)
+                }
+            }
+        }
+        fn giveback(
+            &mut self,
+            handle: u64,
+            status: UrbStatus,
+            _out_actual: usize,
+            data: &[u8],
+        ) -> Result<(), String> {
+            self.given_back.push((handle, status, data.to_vec()));
+            Ok(())
+        }
+        fn acknowledge_cancel(&mut self, _handle: u64) -> Result<(), String> {
+            self.cancels_acknowledged += 1;
+            Ok(())
+        }
+        fn detach(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn generation() -> AttachmentGeneration {
+        AttachmentGeneration::new(NonZeroU64::new(GENERATION).unwrap())
+    }
+
+    fn submit(handle: u64) -> Step {
+        Step::Kernel(HcdEvent::Submit(HcdUrb {
+            handle,
+            kind: TransferKind::Interrupt,
+            endpoint: 0x81,
+            setup: None,
+            length: 8,
+            out: Vec::new(),
+            cadence: Duration::ZERO,
+        }))
+    }
+
+    fn cancel(handle: u64) -> Step {
+        Step::Kernel(HcdEvent::Cancel { handle })
+    }
+
+    /// The Deck's answer for the helper's `n`-th URB (ids count from 1).
+    fn answer(n: u32, status: UrbStatus) -> Step {
+        let payload: &[u8] = if status == UrbStatus::Success {
+            &[0x5A; 8]
+        } else {
+            &[]
+        };
+        Step::Deck(
+            arcen_protocol::encode_usb_urb_complete(
+                arcen_protocol::UsbUrbCompletionHeader {
+                    generation: generation(),
+                    urb_id: UrbId::new(NonZeroU32::new(n).unwrap()),
+                    status,
+                    actual_length: u32::try_from(payload.len()).unwrap(),
+                },
+                payload,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Runs the helper's serve loop over `script`.
+    fn serve(script: Vec<Step>) -> (Result<(), String>, ScriptedPort) {
+        let (deck, completions) = std::sync::mpsc::sync_channel(128);
+        let mut port = ScriptedPort {
+            script: script.into(),
+            deck: Some(deck),
+            given_back: Vec::new(),
+            cancels_acknowledged: 0,
+        };
+        let mut out = Vec::new();
+        let result = serve_bridge(
+            &mut port,
+            generation(),
+            &completions,
+            &mut || false,
+            &mut out,
+        );
+        (result, port)
+    }
+
+    #[test]
+    fn a_thousand_cancels_answered_once_each_never_end_the_device() {
+        let mut script = vec![submit(1), answer(1, UrbStatus::Success)];
+        for n in 2..=1_001_u32 {
+            script.extend([
+                submit(u64::from(n)),
+                cancel(u64::from(n)),
+                answer(n, UrbStatus::Cancelled),
+            ]);
+        }
+        script.push(Step::End);
+        let (result, port) = serve(script);
+        assert_eq!(result, Ok(()));
+        assert_eq!(port.cancels_acknowledged, 1_000);
+        // Only the URB that was not cancelled reached the kernel.
+        assert_eq!(port.given_back.len(), 1);
+        assert_eq!(port.given_back[0].0, 1);
+    }
+
+    #[test]
+    fn a_late_data_answer_then_the_cancels_answer_are_absorbed_and_a_third_ends_it() {
+        let (result, port) = serve(vec![
+            submit(1),
+            cancel(1),
+            answer(1, UrbStatus::Success),
+            answer(1, UrbStatus::Cancelled),
+            Step::End,
+        ]);
+        assert_eq!(result, Ok(()));
+        assert!(port.given_back.is_empty(), "nothing after a cancel");
+        let (result, port) = serve(vec![
+            submit(1),
+            cancel(1),
+            answer(1, UrbStatus::Success),
+            answer(1, UrbStatus::Cancelled),
+            answer(1, UrbStatus::Success),
+            Step::End,
+        ]);
+        assert!(result.unwrap_err().contains("already answered"));
+        assert!(port.given_back.is_empty());
+    }
+
+    #[test]
+    fn the_cancels_answer_then_one_stray_late_answer_is_absorbed() {
+        let (result, port) = serve(vec![
+            submit(1),
+            cancel(1),
+            answer(1, UrbStatus::Cancelled),
+            answer(1, UrbStatus::Success),
+            Step::End,
+        ]);
+        assert_eq!(result, Ok(()));
+        assert!(
+            port.given_back.is_empty(),
+            "the stray never reaches the kernel"
+        );
+    }
+
+    #[test]
+    fn a_second_answer_or_one_for_no_urb_ends_the_device() {
+        let (result, port) = serve(vec![
+            submit(1),
+            answer(1, UrbStatus::Success),
+            answer(1, UrbStatus::Success),
+            Step::End,
+        ]);
+        assert!(result.unwrap_err().contains("already answered"));
+        assert_eq!(port.given_back.len(), 1, "given back once");
+        let (result, port) = serve(vec![answer(5, UrbStatus::Success), Step::End]);
+        assert!(result.unwrap_err().contains("unknown"));
+        assert!(port.given_back.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "native-tablet"))]
 mod tests {
     use super::*;
     use arcen_usb_bridge::SetupPacket;
@@ -1606,6 +2063,7 @@ mod tests {
                     arcen_protocol::messages::UsbHidReportDescriptorMsg::new(interface, descriptor)
                 })
                 .collect(),
+            serial_number: None,
         }
     }
 

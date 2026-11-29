@@ -1303,7 +1303,12 @@ pub const INPUT_CURSOR_MESSAGE_TYPES: &[&str] = &[
 
 /// Session message types carried on the bulk auxiliary lane, besides the
 /// binary clipboard, HID and USB frames.
-pub const BULK_AUX_MESSAGE_TYPES: &[&str] = &[crate::messages::CLIPBOARD_DATA];
+pub const BULK_AUX_MESSAGE_TYPES: &[&str] = &[
+    crate::messages::CLIPBOARD_DATA,
+    crate::messages::USB_DEVICE_ATTACH,
+    crate::messages::USB_DEVICE_DETACH,
+    crate::messages::USB_DEVICE_RESULT,
+];
 
 /// The lane that carries a session message of `msg_type`. Unknown types are
 /// control messages: the control lane is the only one whose contract admits

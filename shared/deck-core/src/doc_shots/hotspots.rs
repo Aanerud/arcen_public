@@ -253,28 +253,42 @@ const SETTINGS_INPUT: &[Hotspot] = &[
     both(1, "The keyboard switch", starts("Press ")),
     both(2, "System shortcuts", starts("System shortcuts go to ")),
     both(3, "Typing", under("Default for all connections")),
-    both(4, "Clipboard", starts("Share the clipboard")),
+    both(4, "Pen", starts("Your pen works as a pen")),
 ];
 
-const NOT_SHOWN_CHOICE: &str =
-    "a choice inside the closed Tablet picker: no widget of its own on screen";
-
-const SETTINGS_TABLET: &[Hotspot] = &[
-    both(1, "Tablet support", starts(", Tablet support")),
+const SETTINGS_USB_FORWARDING: &[Hotspot] = &[
     both(
-        2,
-        "Pen buttons",
-        Target::Group(
-            "the two pen-button pickers together",
-            &[
-                (Name::Under("Lower pen button"), 0),
-                (Name::Under("Upper pen button"), 0),
-            ],
-        ),
+        1,
+        "Arcen USB component",
+        control("Install component\u{2026}"),
     ),
-    both(3, "Native tablet", Target::Unmapped(NOT_SHOWN_CHOICE)),
-    both(4, "Mouse only", Target::Unmapped(NOT_SHOWN_CHOICE)),
+    on(
+        2,
+        "Devices",
+        is("Devices on this Mac"),
+        is("Devices on this PC"),
+    ),
 ];
+
+const CONNECTING_DEVICES: &[Hotspot] = &[
+    both(1, "The devices that move", starts("Studio tablet moves")),
+    both(2, "Cancel", control("Cancel")),
+];
+
+const SESSION_DEVICES: &[Hotspot] = &[
+    both(1, "On the host", control("Colour panel")),
+    both(2, "Refused by the host", is("Grade 1 didn't take it.")),
+    both(3, "In use on this computer", control("Foot pedal")),
+    both(4, "Not plugged in", is("Not plugged in.")),
+];
+
+const SESSION_DEVICES_INSTALL: &[Hotspot] = &[both(
+    1,
+    "No component",
+    is("To use devices on a host, install the Arcen USB component before you connect."),
+)];
+
+const SESSION_RECONNECTING_DEVICES: &[Hotspot] = &[both(1, "Disconnect", control("Disconnect"))];
 
 const SETTINGS_LOGS: &[Hotspot] = &[
     both(1, "Log level", under("Log level")),
@@ -408,7 +422,7 @@ const ACCOUNT_SWITCH: &[Hotspot] = &[
 
 /// Every scene's hotspots, in the manifest's order, then the scenes added
 /// since.
-pub const TABLE: [(&str, &[Hotspot]); 22] = [
+pub const TABLE: [(&str, &[Hotspot]); 26] = [
     ("home", HOME),
     ("home-empty", HOME_EMPTY),
     ("add-menu", ADD_MENU),
@@ -419,7 +433,7 @@ pub const TABLE: [(&str, &[Hotspot]); 22] = [
     ("settings-streaming", SETTINGS_STREAMING),
     ("settings-displays", SETTINGS_DISPLAYS),
     ("settings-input", SETTINGS_INPUT),
-    ("settings-tablet", SETTINGS_TABLET),
+    ("settings-usb-forwarding", SETTINGS_USB_FORWARDING),
     ("settings-logs", SETTINGS_LOGS),
     ("settings-advanced", SETTINGS_ADVANCED),
     ("sign-in-error", SIGN_IN_ERROR),
@@ -431,6 +445,10 @@ pub const TABLE: [(&str, &[Hotspot]); 22] = [
     ("settings-privacy", SETTINGS_PRIVACY),
     ("connecting-one-display", CONNECTING_ONE_DISPLAY),
     ("account-switch", ACCOUNT_SWITCH),
+    ("connecting-devices", CONNECTING_DEVICES),
+    ("session-devices", SESSION_DEVICES),
+    ("session-devices-install", SESSION_DEVICES_INSTALL),
+    ("session-reconnecting-devices", SESSION_RECONNECTING_DEVICES),
 ];
 
 /// `scene`'s hotspots.

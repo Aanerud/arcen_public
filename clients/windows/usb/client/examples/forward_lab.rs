@@ -253,6 +253,7 @@ mod lab {
             canvas: arcen_deck_core::canvas::CanvasRequest::Unavailable,
             // A tool that cannot answer keeps the host's refusal.
             account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
+            usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
         })
     }
 
