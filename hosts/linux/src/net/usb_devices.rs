@@ -12,6 +12,7 @@
 use arcen_observability::usb_forward::{self, DeviceRequest};
 use arcen_protocol::lanes::SessionRecord;
 use arcen_protocol::messages::{UsbDeviceResultMsg, UsbHardDeviceMsg, HELLO_USB_DEVICE};
+pub(crate) use arcen_usb_bridge::device_lifecycle::{completion_route, CompletionRoute};
 use arcen_usb_bridge::device_lifecycle::{
     AttachFinish, AttachRefusal, DetachOutcome, GateRefusal, GateStep, InputGate, PierDevices,
 };
@@ -396,33 +397,6 @@ impl DeviceForwarding {
         for (_, bridge) in self.devices.drain() {
             bridge.shutdown_because(reason).await;
         }
-    }
-}
-
-/// Where a completion from the Deck goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CompletionRoute {
-    /// The hello tablet's bridge: its generation, or one that does not
-    /// decode (an older Deck; the tablet's helper refuses a malformed one).
-    Tablet,
-    /// A forwarded device's, or a device's that is gone: never the tablet's
-    /// helper, which would end the session on a generation it does not own.
-    Forwarded(arcen_usb_bridge::AttachmentGeneration),
-    /// No bridge takes it.
-    Drop,
-}
-
-/// The route of a completion carrying `generation` (`None`: it does not
-/// decode) while the hello tablet's bridge has `tablet`.
-pub(crate) fn completion_route(
-    generation: Option<arcen_usb_bridge::AttachmentGeneration>,
-    tablet: Option<arcen_usb_bridge::AttachmentGeneration>,
-) -> CompletionRoute {
-    match (generation, tablet) {
-        (Some(generation), Some(tablet)) if generation == tablet => CompletionRoute::Tablet,
-        (Some(generation), _) => CompletionRoute::Forwarded(generation),
-        (None, Some(_)) => CompletionRoute::Tablet,
-        (None, None) => CompletionRoute::Drop,
     }
 }
 

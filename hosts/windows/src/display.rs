@@ -8055,7 +8055,7 @@ mod windows_backend {
     }
 
     fn vmware_resolution_tool() -> Option<std::path::PathBuf> {
-        let path = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?)
+        let path = crate::system_paths::program_files()
             .join("VMware")
             .join("VMware Tools")
             .join("VMwareResolutionSet.exe");
@@ -8084,6 +8084,9 @@ mod windows_backend {
         let args = vmware_resolution_args(size);
         let mut child = std::process::Command::new(&path)
             .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW.0)
             .spawn()
             .map_err(|error| format!("start {}: {error}", path.display()))?;

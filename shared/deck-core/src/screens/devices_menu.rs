@@ -170,7 +170,9 @@ impl DevicesDriver {
                 let ctx = reads.ctx.clone();
                 reads
                     .component
-                    .prepare(Arc::clone(reads.services), move || ctx.request_repaint());
+                    .prepare(Some(key.clone()), Arc::clone(reads.services), move || {
+                        ctx.request_repaint();
+                    });
                 self.preparing = Some(key);
             }
             Some(command) => Self::carry(&command, send),

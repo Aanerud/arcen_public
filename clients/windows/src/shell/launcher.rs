@@ -2909,7 +2909,9 @@ impl Launcher {
                 SettingsAction::PrepareDevice => {
                     let ctx = ui.ctx().clone();
                     self.native_tablet
-                        .prepare(Arc::clone(&self.services), move || ctx.request_repaint());
+                        .prepare(None, Arc::clone(&self.services), move || {
+                            ctx.request_repaint();
+                        });
                 }
                 SettingsAction::RefreshDevices => self.native_tablet.refresh_devices(),
                 SettingsAction::OpenColourCheck | SettingsAction::AllowSystemShortcutPermission => {

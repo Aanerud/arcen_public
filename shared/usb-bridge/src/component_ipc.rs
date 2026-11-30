@@ -16,6 +16,21 @@
 //! - the component opens with [`TAG_HELLO`] (the captured device and the HID
 //!   report descriptors that made it admissible) and one [`TAG_INFO`].
 //!
+//! **Which device (version 2).** A current Deck names the device it wants
+//! before anything is captured: its first frame is [`TAG_SELECT`], a
+//! [`CaptureRequest`] (a pen tablet or another admitted HID device, its
+//! vendor and product ids, and its serial number when it has one). A current
+//! component waits up to [`SELECT_WAIT`] for it and captures only a device
+//! the request names ([`CaptureRequest::names`]); its info frame then says
+//! `select=1` ([`ComponentInfo`]). A Deck that sends nothing (an older one)
+//! gets the tablet the component picks itself, as before. An older component
+//! never says `select=1`: a current Deck then lets that capture go, and for
+//! a tablet asks again the old way and keeps it only if it is the ticked
+//! one; it never asks an older component for another kind of device.
+//! A component that can keep a device captured across a lost connection
+//! says `hold=1`; the Deck then asks with [`TAG_HOLD`], and the component
+//! answers [`TAG_HELD`] once every transfer in flight has ended.
+//!
 //! Every byte that arrives here comes from the other side of a privilege
 //! boundary: the component reads what a Deck sends, and a Deck reads what
 //! something claiming to be the component sends. Nothing is trusted beyond
@@ -39,8 +54,26 @@ pub const TAG_ERROR: u8 = 0x05;
 /// [`TAG_HELLO`] (see [`encode_info`]). A Deck that predates it skips the
 /// frame.
 pub const TAG_INFO: u8 = 0x06;
+/// Deck → component, version 2: the device to capture ([`CaptureRequest`]),
+/// the Deck's first frame.
+pub const TAG_SELECT: u8 = 0x07;
+/// Deck → component: drop every transfer in flight and keep the device
+/// captured for the next connection; answered with [`TAG_HELD`].
+pub const TAG_HOLD: u8 = 0x08;
+/// Component → Deck: the device waits, with nothing in flight.
+pub const TAG_HELD: u8 = 0x09;
 /// Upper bound for a [`TAG_INFO`] payload.
-pub const MAX_INFO_BYTES: usize = 256;
+pub const MAX_INFO_BYTES: usize = 768;
+/// How long a component waits for a Deck's [`TAG_SELECT`] before it serves
+/// the Deck as an older one (the tablet it picks itself). A current Deck
+/// writes it the moment it connects.
+pub const SELECT_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// The start of a component's refusal that says another application on
+/// this computer holds the device.
+pub const IN_USE_PREFIX: &str = "in use:";
+/// Most characters of a serial number (a USB string descriptor holds 126).
+pub const MAX_SERIAL_CHARS: usize = 126;
+const SELECT_VERSION: u8 = 1;
 /// Upper bound for a [`TAG_ERROR`] payload.
 pub const MAX_ERROR_BYTES: usize = 1024;
 
@@ -320,13 +353,262 @@ pub fn decode_hello(payload: &[u8]) -> Option<ComponentHello> {
     })
 }
 
-/// Encodes the [`TAG_INFO`] payload: `key=value` lines, today only
-/// `backend=<name>`, the capture backend this session uses.
+/// Encodes the [`TAG_INFO`] payload of an older component: `backend=<name>`
+/// alone (see [`ComponentInfo::encode`]).
 #[must_use]
 pub fn encode_info(backend: &str) -> Vec<u8> {
-    let mut info = format!("backend={backend}").into_bytes();
-    info.truncate(MAX_INFO_BYTES);
-    info
+    ComponentInfo::legacy(backend).encode()
+}
+
+/// What kind of device a Deck asks a component for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// A pen tablet, for Native tablet.
+    Tablet,
+    /// Another device the shared classifier admits for forwarding.
+    Device,
+}
+
+/// The device a Deck asks its component to capture ([`TAG_SELECT`]): what
+/// the user ticked, never anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureRequest {
+    /// Tablet or another device.
+    pub kind: CaptureKind,
+    /// Vendor and product ids. `None` only for a tablet ticked before the
+    /// device list existed ("the first tablet attached").
+    pub ids: Option<(u16, u16)>,
+    /// Its serial number, when the tick has one: then only the device with
+    /// that serial number is captured. Without one, the first device with
+    /// the ids that the component does not hold already is captured
+    /// (identical devices without serial numbers are interchangeable).
+    pub serial: Option<String>,
+}
+
+/// Whether a serial number is one this boundary carries: 1 to
+/// [`MAX_SERIAL_CHARS`] characters and at most 255 UTF-8 bytes (its length
+/// travels in one byte), none a control character. A request whose serial
+/// number this refuses names its device by the ids alone.
+#[must_use]
+pub fn valid_serial(serial: &str) -> bool {
+    let count = serial.chars().count();
+    (1..=MAX_SERIAL_CHARS).contains(&count)
+        && u8::try_from(serial.len()).is_ok()
+        && !serial.chars().any(char::is_control)
+}
+
+impl CaptureRequest {
+    /// A ticked pen tablet; `ids` `None` for the first tablet attached.
+    #[must_use]
+    pub fn tablet(ids: Option<(u16, u16)>, serial: Option<String>) -> Self {
+        Self {
+            kind: CaptureKind::Tablet,
+            ids,
+            serial: serial.filter(|serial| valid_serial(serial)),
+        }
+    }
+
+    /// A ticked device that is not a tablet.
+    #[must_use]
+    pub fn device(vendor_id: u16, product_id: u16, serial: Option<String>) -> Self {
+        Self {
+            kind: CaptureKind::Device,
+            ids: Some((vendor_id, product_id)),
+            serial: serial.filter(|serial| valid_serial(serial)),
+        }
+    }
+
+    /// Whether a device with these ids and serial number is the one asked
+    /// for: the ids when the request has them, and the serial number when
+    /// the request has one (a device without one is then another device).
+    #[must_use]
+    pub fn names(&self, vendor_id: u16, product_id: u16, serial: Option<&str>) -> bool {
+        self.ids.is_none_or(|ids| ids == (vendor_id, product_id))
+            && self
+                .serial
+                .as_deref()
+                .is_none_or(|wanted| serial == Some(wanted))
+    }
+
+    /// Whether a device a component captured is the one asked for, when the
+    /// component may not report serial numbers (an older one never does):
+    /// an unreported serial number is unknown, not another device
+    /// (`ForwardTick::names` in the Deck), so the ids alone decide then.
+    #[must_use]
+    pub fn names_reported(&self, vendor_id: u16, product_id: u16, serial: Option<&str>) -> bool {
+        match serial {
+            Some(_) => self.names(vendor_id, product_id, serial),
+            None => self.ids.is_none_or(|ids| ids == (vendor_id, product_id)),
+        }
+    }
+
+    /// A short form for logs: kind, ids, and whether a serial number was
+    /// given (never the number).
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let kind = match self.kind {
+            CaptureKind::Tablet => "tablet",
+            CaptureKind::Device => "device",
+        };
+        let ids = self.ids.map_or_else(
+            || "first".to_owned(),
+            |(vendor, product)| format!("{vendor:04x}:{product:04x}"),
+        );
+        format!(
+            "{kind} {ids} serial={}",
+            if self.serial.is_some() { "yes" } else { "no" }
+        )
+    }
+}
+
+/// Encodes a [`TAG_SELECT`] payload: version `u8`, kind `u8` (0 tablet,
+/// 1 device), flags `u8` (bit 0 ids, bit 1 serial), vendor `u16`, product
+/// `u16` (little-endian), serial length `u8`, serial UTF-8 bytes.
+#[must_use]
+pub fn encode_select(request: &CaptureRequest) -> Vec<u8> {
+    let serial = request
+        .serial
+        .as_deref()
+        .filter(|serial| valid_serial(serial))
+        .map(str::as_bytes);
+    let (vendor, product) = request.ids.unwrap_or((0, 0));
+    let mut out = vec![
+        SELECT_VERSION,
+        match request.kind {
+            CaptureKind::Tablet => 0,
+            CaptureKind::Device => 1,
+        },
+        u8::from(request.ids.is_some()) | (u8::from(serial.is_some()) << 1),
+    ];
+    out.extend_from_slice(&vendor.to_le_bytes());
+    out.extend_from_slice(&product.to_le_bytes());
+    let serial = serial.unwrap_or_default();
+    out.push(u8::try_from(serial.len()).unwrap_or(0));
+    if out.last() != Some(&0) {
+        out.extend_from_slice(serial);
+    }
+    out
+}
+
+/// Decodes a [`TAG_SELECT`] payload, refusing anything malformed: another
+/// version, an unknown kind or flag, a device without ids, a serial number
+/// that is not valid UTF-8 or [`valid_serial`], trailing bytes.
+#[must_use]
+pub fn decode_select(payload: &[u8]) -> Option<CaptureRequest> {
+    let (&[version, kind, flags], rest) = payload.split_first_chunk::<3>()?;
+    if version != SELECT_VERSION || flags & !0b11 != 0 {
+        return None;
+    }
+    let kind = match kind {
+        0 => CaptureKind::Tablet,
+        1 => CaptureKind::Device,
+        _ => return None,
+    };
+    let (&[v0, v1, p0, p1, length], serial) = rest.split_first_chunk::<5>()?;
+    if serial.len() != usize::from(length) {
+        return None;
+    }
+    let ids =
+        (flags & 1 != 0).then(|| (u16::from_le_bytes([v0, v1]), u16::from_le_bytes([p0, p1])));
+    if ids.is_none() && (kind == CaptureKind::Device || v0 | v1 | p0 | p1 != 0) {
+        return None;
+    }
+    let serial = match (flags & 0b10 != 0, serial.is_empty()) {
+        (false, true) => None,
+        (true, false) => Some(
+            std::str::from_utf8(serial)
+                .ok()
+                .filter(|serial| valid_serial(serial))?
+                .to_owned(),
+        ),
+        _ => return None,
+    };
+    Some(CaptureRequest { kind, ids, serial })
+}
+
+/// Reads a current Deck's first frame, which must be [`TAG_SELECT`]. A
+/// component calls it once bytes have arrived within [`SELECT_WAIT`];
+/// without any, the Deck is an older one.
+///
+/// # Errors
+///
+/// A refusal to send the Deck when the frame cannot be read, is another
+/// tag, or is malformed.
+pub fn read_select(reader: &mut impl Read) -> Result<CaptureRequest, String> {
+    match read_frame(reader) {
+        Ok((TAG_SELECT, payload)) => {
+            decode_select(&payload).ok_or_else(|| "the device request is malformed".to_owned())
+        }
+        Ok((tag, _)) => Err(format!(
+            "expected a device request, not frame tag {tag:#04x}"
+        )),
+        Err(error) => Err(format!("read the device request: {error}")),
+    }
+}
+
+/// The facts a component's [`TAG_INFO`] carries, as `key=value` lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentInfo {
+    /// The capture backend (`iousbhost`, `winusb`, `emulated`…).
+    pub backend: String,
+    /// The component captured the device a [`TAG_SELECT`] named.
+    pub select: bool,
+    /// The component can keep the device across a lost connection
+    /// ([`TAG_HOLD`]).
+    pub hold: bool,
+    /// The captured device's serial number, when it has one.
+    pub serial: Option<String>,
+}
+
+impl ComponentInfo {
+    /// An older component's info: the backend alone.
+    #[must_use]
+    pub fn legacy(backend: &str) -> Self {
+        Self {
+            backend: backend.to_owned(),
+            select: false,
+            hold: false,
+            serial: None,
+        }
+    }
+
+    /// The payload. An older Deck reads `backend=` alone.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut info = format!("backend={}", self.backend);
+        if self.select {
+            info.push_str("\nselect=1");
+        }
+        if self.hold {
+            info.push_str("\nhold=1");
+        }
+        if let Some(serial) = self.serial.as_deref().filter(|serial| valid_serial(serial)) {
+            info.push_str("\nserial=");
+            info.push_str(serial);
+        }
+        let mut info = info.into_bytes();
+        info.truncate(MAX_INFO_BYTES);
+        info
+    }
+
+    /// Reads a payload; unknown keys are skipped, and a value that breaks
+    /// its key's rules is left out.
+    #[must_use]
+    pub fn decode(payload: &[u8]) -> Self {
+        let text = std::str::from_utf8(payload).unwrap_or_default();
+        let value = |key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        };
+        Self {
+            backend: info_backend(payload).unwrap_or_default(),
+            select: value("select") == Some("1"),
+            hold: value("hold") == Some("1"),
+            serial: value("serial")
+                .filter(|serial| valid_serial(serial))
+                .map(str::to_owned),
+        }
+    }
 }
 
 /// The `backend=<name>` of an info payload, if it names one plainly
@@ -530,6 +812,94 @@ mod tests {
         assert_eq!(info_backend(b"backend=a b"), None);
         assert_eq!(info_backend(&[0xff, 0xfe]), None);
         assert!(encode_info(&"x".repeat(1000)).len() <= MAX_INFO_BYTES);
+    }
+
+    #[test]
+    fn a_select_round_trips_and_names_only_the_ticked_device() {
+        let pad = CaptureRequest::device(0x054c, 0x0ce6, Some("A1:B2".to_owned()));
+        assert_eq!(decode_select(&encode_select(&pad)), Some(pad.clone()));
+        assert!(pad.names(0x054c, 0x0ce6, Some("A1:B2")));
+        assert!(!pad.names(0x054c, 0x0ce6, Some("other")));
+        assert!(!pad.names(0x054c, 0x0ce6, None));
+        assert!(!pad.names(0x054c, 0x0ce7, Some("A1:B2")));
+        let any_pad = CaptureRequest::device(0x054c, 0x0ce6, None);
+        assert_eq!(
+            decode_select(&encode_select(&any_pad)),
+            Some(any_pad.clone())
+        );
+        assert!(any_pad.names(0x054c, 0x0ce6, Some("whatever")));
+        let first_tablet = CaptureRequest::tablet(None, None);
+        assert_eq!(
+            decode_select(&encode_select(&first_tablet)),
+            Some(first_tablet.clone())
+        );
+        assert!(first_tablet.names(0x056a, 0x0317, None));
+        let ticked = CaptureRequest::tablet(Some((0x056a, 0x0317)), None);
+        assert!(!ticked.names(0x056a, 0x0318, None));
+        assert_eq!(ticked.describe(), "tablet 056a:0317 serial=no");
+    }
+
+    #[test]
+    fn a_malformed_select_is_refused() {
+        let good = encode_select(&CaptureRequest::device(1, 2, Some("S".to_owned())));
+        assert!(decode_select(&good).is_some());
+        let mut bad_version = good.clone();
+        bad_version[0] = 2;
+        assert_eq!(decode_select(&bad_version), None);
+        let mut bad_kind = good.clone();
+        bad_kind[1] = 9;
+        assert_eq!(decode_select(&bad_kind), None);
+        let mut device_without_ids = good.clone();
+        device_without_ids[2] &= !1;
+        assert_eq!(decode_select(&device_without_ids), None);
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(decode_select(&trailing), None);
+        assert_eq!(decode_select(&good[..good.len() - 1]), None);
+        let mut control = good;
+        let last = control.len() - 1;
+        control[last] = b'\n';
+        assert_eq!(decode_select(&control), None);
+        // Serial numbers that this boundary would not carry are dropped.
+        assert_eq!(
+            CaptureRequest::device(1, 2, Some("x".repeat(MAX_SERIAL_CHARS + 1))).serial,
+            None
+        );
+    }
+
+    /// A serial number's length travels in one byte: the longest non-ASCII
+    /// serial number that fits round-trips, and one over 255 UTF-8 bytes
+    /// is dropped (the request then names its device by the ids) rather
+    /// than encoded as a malformed select.
+    #[test]
+    fn a_serial_number_is_carried_only_when_its_bytes_fit_the_length_byte() {
+        let fits = "é".repeat(MAX_SERIAL_CHARS);
+        assert_eq!(fits.len(), 252);
+        let request = CaptureRequest::device(1, 2, Some(fits.clone()));
+        assert_eq!(decode_select(&encode_select(&request)), Some(request));
+        let too_long = "€".repeat(MAX_SERIAL_CHARS);
+        assert!(too_long.len() > 255);
+        assert!(!valid_serial(&too_long));
+        let request = CaptureRequest::device(1, 2, Some(too_long));
+        assert_eq!(request.serial, None);
+        assert_eq!(decode_select(&encode_select(&request)), Some(request));
+    }
+
+    #[test]
+    fn the_info_frame_carries_select_hold_and_serial_for_a_current_deck() {
+        let info = ComponentInfo {
+            backend: "iousbhost".to_owned(),
+            select: true,
+            hold: true,
+            serial: Some("ARCEN-1".to_owned()),
+        };
+        let encoded = info.encode();
+        assert_eq!(ComponentInfo::decode(&encoded), info);
+        // An older Deck still finds its backend.
+        assert_eq!(info_backend(&encoded).as_deref(), Some("iousbhost"));
+        let legacy = ComponentInfo::decode(&encode_info("winusb"));
+        assert_eq!(legacy, ComponentInfo::legacy("winusb"));
+        assert!(!ComponentInfo::decode(b"backend=x\nselect=yes").select);
     }
 
     #[test]

@@ -302,13 +302,20 @@
     {
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
-      "contracts": ["crate", "descriptor_fixtures", "forward_trace", "hid_host", "hid_publish", "host_pen_bridge", "types", "wacom_intuos5"],
+      "contracts": ["backend", "bridged_device_guard", "crate", "descriptor_fixtures", "device_lifecycle", "exporter", "forward_trace", "hid_admission", "hid_host", "hid_publish", "host_pen_bridge", "ledger", "synthetic", "synthetic_device", "types", "usbip", "usbip_bridge", "usbip_op", "wacom_intuos5", "windows_usbip"],
       "paths": [
         {
           "id": "windows-native-tablet",
           "entry_points": ["hosts/windows/src/session.rs"],
           "build_profiles": ["windows-pier"],
           "validation": ["windows-pier-test", "windows-pier-native-tablet-lab"],
+          "owner": "Windows Host"
+        },
+        {
+          "id": "windows-usb-forward",
+          "entry_points": ["hosts/windows/src/usb_forward/forwarding.rs", "hosts/windows/src/usb_forward/device.rs", "hosts/windows/src/usb_forward/broker.rs"],
+          "build_profiles": ["windows-pier"],
+          "validation": ["windows-pier-test", "windows-pier-usb-forward-lab"],
           "owner": "Windows Host"
         }
       ]

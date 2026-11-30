@@ -38,6 +38,18 @@ pub struct CapturedDeviceFacts {
     pub report_descriptors: Vec<InterfaceReportDescriptor>,
 }
 
+/// The device and active configuration descriptors exactly as the captured
+/// device returned them. A device that is not a pen tablet is forwarded
+/// through the HID view built from these ([`crate::UsbExporter::forwarded`],
+/// ADR 0030 §8), never from what a less trusted process claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawDescriptors {
+    /// The 18-byte device descriptor.
+    pub device: Vec<u8>,
+    /// The whole active configuration descriptor (`wTotalLength` bytes).
+    pub configuration: Vec<u8>,
+}
+
 /// Closed portable outcome of one backend transfer.
 ///
 /// Shared code maps it to [`UrbStatus`] ([`BackendStatus::urb_status`]); a
@@ -269,6 +281,13 @@ impl Drop for PendingCompletion {
 pub trait CapturedUsbDevice: Send {
     /// Descriptors the backend read itself after capture.
     fn facts(&self) -> &CapturedDeviceFacts;
+
+    /// The device's own device and configuration descriptors, read after
+    /// capture. A backend that returns `None` (the default) bridges pen
+    /// tablets only: [`crate::UsbExporter::forwarded`] refuses it.
+    fn raw_descriptors(&self) -> Option<RawDescriptors> {
+        None
+    }
 
     /// Starts one control-pipe operation.
     fn submit_control(

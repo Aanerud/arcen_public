@@ -576,3 +576,86 @@ fn a_rewritten_view_passes_only_hid_requests_to_interfaces_and_standard_ones_to_
         );
     }
 }
+
+/// HID class requests pass only in their own direction, on every view: a
+/// DFU `DNLOAD` (`0x21`/`0x01`) and the HID requests sent the wrong way
+/// are stalled on a kept interface, rewritten view or not.
+#[test]
+fn hid_class_requests_pass_only_in_their_own_direction() {
+    let unmodified = HidView::build(
+        GAMEPAD_DEVICE_DESCRIPTOR,
+        crate::descriptor_fixtures::GAMEPAD_CONFIGURATION_DESCRIPTOR,
+        &keep(&[0]),
+        InterfaceNumbering::Keep,
+    )
+    .unwrap();
+    for (view, interface) in [(panel(InterfaceNumbering::Keep), 2_u16), (unmodified, 0)] {
+        for (request_type, request) in [
+            (0x21_u8, 0x01_u8),
+            (0x21, 0x02),
+            (0x21, 0x03),
+            (0xA1, 0x09),
+            (0xA1, 0x0A),
+            (0xA1, 0x0B),
+        ] {
+            assert_eq!(
+                view.route_control(setup(request_type, request, 0, interface, 8)),
+                ViewRequest::Stall(HiddenTarget::Request {
+                    request_type,
+                    request
+                }),
+                "{request_type:#04x}/{request:#04x}"
+            );
+        }
+        for (request_type, request) in [
+            (0xA1_u8, 0x01_u8),
+            (0xA1, 0x02),
+            (0xA1, 0x03),
+            (0x21, 0x09),
+            (0x21, 0x0A),
+            (0x21, 0x0B),
+        ] {
+            assert!(matches!(
+                view.route_control(setup(request_type, request, 0, interface, 8)),
+                ViewRequest::Forward(_)
+            ));
+        }
+    }
+}
+
+/// The MS OS 1.0 string (`0xEE`) is stalled on every forwarded device, as
+/// is any view that would show a firmware-update (DFU) interface.
+#[test]
+fn the_ms_os_string_and_a_dfu_interface_are_never_shown() {
+    let unmodified = HidView::build(
+        GAMEPAD_DEVICE_DESCRIPTOR,
+        crate::descriptor_fixtures::GAMEPAD_CONFIGURATION_DESCRIPTOR,
+        &keep(&[0]),
+        InterfaceNumbering::Keep,
+    )
+    .unwrap();
+    for view in [panel(InterfaceNumbering::Keep), unmodified] {
+        assert_eq!(
+            view.route_control(setup(0x80, 0x06, 0x03EE, 0, 18)),
+            ViewRequest::Stall(HiddenTarget::Request {
+                request_type: 0x80,
+                request: 0x06
+            })
+        );
+        assert!(matches!(
+            view.route_control(setup(0x80, 0x06, 0x0302, 0x0409, 255)),
+            ViewRequest::Forward(_)
+        ));
+    }
+    // The panel's interface 1 is its DFU interface.
+    assert_eq!(
+        HidView::build(
+            COLOUR_PANEL_DEVICE_DESCRIPTOR,
+            COLOUR_PANEL_CONFIGURATION_DESCRIPTOR,
+            &keep(&[1, 2]),
+            InterfaceNumbering::Keep,
+        )
+        .unwrap_err(),
+        HidViewError::KeptInterfaces
+    );
+}

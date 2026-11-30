@@ -212,9 +212,11 @@ mod session_end;
 mod session_handover;
 #[cfg(windows)]
 mod support_bundle;
+mod system_paths;
 mod timezone;
 mod tls;
 mod tz_map;
+mod usb_forward;
 mod window_layout;
 mod windows_session;
 
@@ -248,6 +250,11 @@ const TLS_VERSION_REQUIREMENT: &str = "TLS1.3";
 const TCP_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBSOCKET_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the start-up sweep of forwarded USB devices may take.
+const USB_FORWARD_SWEEP_BUDGET: Duration = Duration::from_secs(60);
+/// How long the service gives its forwarded USB devices to go at stop,
+/// before sessions are cancelled (their own release may be cut short).
+const USB_FORWARD_STOP_BUDGET: Duration = Duration::from_secs(15);
 
 /// Process-local Windows Event Log lifecycle emitter.
 ///
@@ -457,6 +464,8 @@ pub struct HostConfig {
     pub deck_canvas: Option<arcen_protocol::canvas::CanvasCapability>,
     /// `video.software.cpu_share`: what the canvas loop may spend.
     pub software_cpu_share: arcen_media::canvas::CpuShare,
+    /// `usb.hid_devices`: USB HID device forwarding (ADR 0030); absent, on.
+    pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
 }
 
 impl HostConfig {
@@ -1752,6 +1761,7 @@ where
     let mut microphone_input_enabled = false;
     let mut lossless_refinement = true;
     let mut software_cpu_share = arcen_media::canvas::CpuShare::default();
+    let mut hid_forward = arcen_usb_bridge::HidForwardPolicy::default();
     let mut clipboard_policy = arcen_media::clipboard::ClipboardPolicy::default();
     let mut timezone_redirection = false;
     let mut font_smoothing = font_smoothing::FontSmoothingPolicy::default();
@@ -1844,6 +1854,7 @@ where
         // declaration could only contradict it.
         software_cpu_share =
             arcen_media::canvas::CpuShare::from_setting(file.video.software_cpu_share_percent());
+        hid_forward = file.usb.hid_forward_policy();
         if let Some(value) = file.video.desktop_encoding {
             if arcen_media::video::DesktopSignalEncoding::from_token(&value.to_ascii_lowercase())
                 != Some(arcen_media::video::DesktopSignalEncoding::Sdr)
@@ -2298,6 +2309,7 @@ where
         deck_refine: None,
         deck_canvas: None,
         software_cpu_share,
+        hid_forward,
     };
     #[cfg(not(test))]
     resolve_multi_monitor_adapter_at_startup(&mut config)?;
@@ -2658,6 +2670,69 @@ fn print_help() {
 }
 
 fn main() {
+    #[cfg(feature = "usb-forward-lab")]
+    if std::env::args().nth(1).as_deref() == Some("usb-forward-lab") {
+        let mode = std::env::args().nth(2).unwrap_or_default();
+        let number = |index: usize| {
+            std::env::args()
+                .nth(index)
+                .and_then(|value| value.parse().ok())
+        };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            .try_init();
+        if mode == "sleep" || mode == "sleep-guarded" {
+            if mode == "sleep-guarded" {
+                windows_session::guard_agent_threads();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let arg = |index: usize| std::env::args().nth(index).unwrap_or_default();
+            match mode.as_str() {
+                "agent-proof" => {
+                    let result = usb_forward::lab::agent_proof(&arg(3));
+                    if let Err(error) = &result {
+                        eprintln!("usb-forward-lab: {error}");
+                    }
+                    std::process::exit(i32::from(result.is_err()));
+                }
+                "target" => {
+                    usb_forward::lab::target();
+                    return;
+                }
+                "attack" => {
+                    usb_forward::lab::attack(
+                        arg(3).parse().unwrap_or(0),
+                        arg(4).parse().unwrap_or(0),
+                        &arg(5),
+                        &arg(6),
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if mode == "harden-proof" {
+            let result = usb_forward::lab::harden_proof(number(3));
+            if let Err(error) = &result {
+                eprintln!("usb-forward-lab: {error}");
+            }
+            std::process::exit(i32::from(result.is_err()));
+        }
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let result = if mode == "race" {
+            runtime.block_on(usb_forward::lab::race(number(3).unwrap_or(20)))
+        } else {
+            runtime.block_on(usb_forward::lab::run(number(2).unwrap_or(20).into()))
+        };
+        if let Err(error) = &result {
+            eprintln!("usb-forward-lab: {error}");
+        }
+        std::process::exit(i32::from(result.is_err()));
+    }
     match parse_maintenance_command() {
         Ok(Some(MaintenanceCommand::Capenc)) => {
             let mut raw = std::env::args();
@@ -2726,6 +2801,13 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
+                windows_session::guard_agent_threads();
+                windows_session::seal_inherited_handles(
+                    &[read_handle, write_handle]
+                        .into_iter()
+                        .chain(iddcx_control_handle)
+                        .collect::<Vec<_>>(),
+                );
                 let span = tracing::info_span!(
                     target: logging::SESSION,
                     "windows_session_agent",
@@ -3401,6 +3483,18 @@ where
     // the desk gets its speakers or displays back (ADR 0025, GAP-047).
     let _ = tokio::task::spawn_blocking(owner_guard::recover_at_start).await;
     let _ = tokio::task::spawn_blocking(local_playback::recover_left_over).await;
+    // USB device forwarding (ADR 0030): what a Pier that stopped left
+    // attached is detached, and usbip-win2's controller is administrators
+    // only again after an upgrade, before any Deck is served.
+    if tokio::time::timeout(
+        USB_FORWARD_SWEEP_BUDGET,
+        usb_forward::broker::sweep_at_start(),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(target: NET, "the USB forwarding sweep at start ran out of time; its journal is kept for the next start");
+    }
     let mut console_display_recovery =
         console_recovery::ConsoleDisplayRecovery::new(recovery::default_path());
     console_display_recovery.request(arcen_outputs::display_lease::DisplayLeaseEvent::PierStarted);
@@ -3766,6 +3860,15 @@ where
         tracing::warn!(target: NET, "QUIC connections were still closing at the shutdown deadline");
     }
     let _ = session_shutdown.send(true);
+    if tokio::time::timeout(
+        USB_FORWARD_STOP_BUDGET,
+        usb_forward::broker::release_everything("the Pier is stopping"),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(target: NET, "forwarded USB devices were still being released at stop; the journal releases them at the next start");
+    }
     if let Err(error) = resume_registry.shutdown() {
         tracing::error!(target: NET, ?error, "resume registry shutdown failed closed");
     }

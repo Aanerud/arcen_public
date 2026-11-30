@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use arcen_usb_bridge::captured_facts::{
     DEVICE_DESCRIPTOR_LENGTH, captured_facts_from_descriptors, configuration_total_length,
-    hid_report_lengths,
+    forwarded_facts_from_descriptors, hid_report_lengths,
 };
 use arcen_usb_bridge::{
     BackendRefusal, BackendStatus, CapturedDeviceFacts, CapturedUsbDevice, ControlOperation,
     EndpointAddress, InterfaceReportDescriptor, MAX_HID_REPORT_DESCRIPTOR_BYTES, PendingCompletion,
-    ReleaseOutcome, ReleaseReason, UrbId, UsbSpeed,
+    RawDescriptors, ReleaseOutcome, ReleaseReason, UrbId, UsbSpeed,
 };
 use windows::Win32::Devices::Usb::{
     ALLOW_PARTIAL_READS, DEVICE_SPEED, PIPE_TRANSFER_TIMEOUT, USB_CONFIGURATION_DESCRIPTOR_TYPE,
@@ -103,10 +103,13 @@ impl Handles {
 /// What runs when the device is released: the claim's driver restore.
 pub(crate) type ReleaseHook = Box<dyn FnOnce(ReleaseReason) -> Result<(), String> + Send>;
 
-/// One tablet captured through `WinUSB`.
+/// One device captured through `WinUSB`: a tablet, or a device forwarded
+/// through its HID view.
 pub(crate) struct WinUsbDevice {
     handles: Option<Arc<Handles>>,
     facts: CapturedDeviceFacts,
+    /// The device's own descriptors, for a forwarded device.
+    raw: Option<RawDescriptors>,
     /// Endpoint address → owning interface number.
     endpoints: HashMap<u8, u8>,
     release_hook: Mutex<Option<ReleaseHook>>,
@@ -144,9 +147,13 @@ impl WinUsbDevice {
     /// Opens the `WinUSB` device at `path`, reads its descriptors itself and
     /// builds the facts the shared engine will verify. `expected` is the
     /// prepared model's (vendor, product).
+    /// Opens the device at `path`. `forwarded` reads it as a device that is
+    /// not a tablet: its facts are its HID view's, and its raw descriptors
+    /// are kept for the shared engine to classify again.
     pub(crate) fn open(
         path: &str,
         expected: (u16, u16),
+        forwarded: bool,
         release_hook: ReleaseHook,
     ) -> Result<Self, String> {
         let path_w = wide(path);
@@ -196,17 +203,34 @@ impl WinUsbDevice {
         read_descriptor(first, USB_CONFIGURATION_DESCRIPTOR_TYPE, &mut configuration)?;
 
         let report_descriptors = read_report_descriptors(&handles, &configuration)?;
-        let facts = captured_facts_from_descriptors(
-            &device,
-            &configuration,
-            speed(first),
-            expected,
-            report_descriptors,
-        )?;
+        let (facts, raw) = if forwarded {
+            let facts = forwarded_facts_from_descriptors(
+                &device,
+                &configuration,
+                speed(first),
+                expected,
+                report_descriptors,
+            )?;
+            let raw = RawDescriptors {
+                device: device.to_vec(),
+                configuration,
+            };
+            (facts, Some(raw))
+        } else {
+            let facts = captured_facts_from_descriptors(
+                &device,
+                &configuration,
+                speed(first),
+                expected,
+                report_descriptors,
+            )?;
+            (facts, None)
+        };
         let endpoints = endpoint_owners(&handles, &facts);
         Ok(Self {
             handles: Some(handles),
             facts,
+            raw,
             endpoints,
             release_hook: Mutex::new(Some(release_hook)),
         })
@@ -432,6 +456,10 @@ fn overlapped(
 impl CapturedUsbDevice for WinUsbDevice {
     fn facts(&self) -> &CapturedDeviceFacts {
         &self.facts
+    }
+
+    fn raw_descriptors(&self) -> Option<RawDescriptors> {
+        self.raw.clone()
     }
 
     fn submit_control(

@@ -100,8 +100,13 @@ pub struct AdvertisedCapabilities {
     /// This session can type committed text: it may post `CGEvent`s (not
     /// the HID-only login window) and holds the grant keyboard posting needs.
     pub text_input: bool,
-    /// Whether Native tablet is offered (ADR 0022), or why not.
+    /// Whether Native tablet is offered (ADR 0022), or why not. Forwarded
+    /// HID devices need the same virtual HID devices and are offered only
+    /// with it.
     pub native_tablet: Result<(), String>,
+    /// The administrator's device-forwarding policy (`usb.hid_devices`, on
+    /// when absent; ADR 0030).
+    pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
     /// What the desk shows while this Deck is attached, as the hello tells
     /// it (`SessionPolicy::desk_privacy_plan`).
     pub desk_privacy: Option<arcen_session::console_session::desk_privacy::DeskPrivacyStatus>,
@@ -165,6 +170,8 @@ pub struct SessionPolicy {
     /// `privacy.desk`: whether, and how, the desk is kept private while a
     /// Deck is attached to a signed-in user's session (`desk_privacy`).
     pub desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy,
+    /// `usb.hid_devices`: device forwarding (ADR 0030), on when absent.
+    pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
 }
 
 impl SessionPolicy {
@@ -196,6 +203,17 @@ impl SessionPolicy {
             ),
             fps_ceiling: config.video.fps,
             desk_privacy: config.privacy.desk_policy(),
+            hid_forward: {
+                let policy = config.usb.hid_forward_policy();
+                arcen_observability::usb_forward::policy(
+                    policy.enabled(),
+                    config.usb.hid_devices.is_some(),
+                    policy.allow().map(<[_]>::len),
+                    policy.deny().len(),
+                    policy.max_devices(),
+                );
+                policy
+            },
         })
     }
 
@@ -233,6 +251,7 @@ impl Default for SessionPolicy {
             fps_ceiling: None,
             desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default(
             ),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         }
     }
 }
@@ -731,6 +750,7 @@ pub fn advertise_with_config(
             crate::bridged_tablet::refresh_probe();
             crate::bridged_tablet::availability(policy.login_window)
         },
+        hid_forward: policy.hid_forward.clone(),
         // Set once the Deck's choice is known (`perform_application_handshake`).
         desk_privacy: None,
     })
@@ -1194,6 +1214,13 @@ pub fn server_hello_json_for_multi(
             .map(|status| status.token().to_owned()),
     }
     .with_build_identity(crate::build_identity());
+    // Forwarded HID devices (ADR 0030) need what Native tablet needs here:
+    // virtual HID devices this session may create. The per-device records
+    // carry the tablet too, so they are stated with Native tablet.
+    if capabilities.native_tablet.is_ok() {
+        hello = hello.with_usb_hard_devices(capabilities.hid_forward.max_devices());
+    }
+    hello = hello.with_usb_hid_forward(forwarding_offered(capabilities));
 
     if let Some(multi_monitor) = multi_monitor {
         hello = match hello.with_multi_monitor_v1(&multi_monitor.server_capability) {
@@ -1709,7 +1736,7 @@ async fn perform_application_handshake(
             "ClientHello timezone differs from authenticated decision; retaining AuthResponse value"
         );
     }
-    let input_mode_results = negotiate_input_modes(
+    let mut input_mode_results = negotiate_input_modes(
         authenticated_cursor.preference,
         client_hello.as_ref(),
         &advertised.native_tablet,
@@ -1718,6 +1745,7 @@ async fn perform_application_handshake(
             crate::cursor_probe::desktop_cursor_images_readable,
         ),
     );
+    input_mode_results.forwarding = forwarding_terms(client_hello.as_ref(), &advertised);
     let client_audio = client_hello
         .as_ref()
         .and_then(|hello| hello.audio_output.clone());
@@ -1836,8 +1864,26 @@ pub fn negotiate_input_modes(
         client_hello.is_some_and(|hello| hello.cursor_automatic_v1),
         cursor_images,
     );
+    // A forwarded HID device in the hello takes the forwarding path as
+    // device 0 (`forwarding_terms`); the tablet negotiation never sees it.
+    let without_forwarded;
+    let tablet_hello = match client_hello {
+        Some(hello)
+            if hello
+                .usb_hard_device
+                .as_ref()
+                .is_some_and(crate::forwarded_devices::is_forwardable) =>
+        {
+            without_forwarded = arcen_protocol::messages::ClientHelloMsg {
+                usb_hard_device: None,
+                ..hello.clone()
+            };
+            Some(&without_forwarded)
+        }
+        other => other,
+    };
     results.native_tablet =
-        negotiate_native_tablet(client_hello, native_tablet, &mut results.tablet);
+        negotiate_native_tablet(tablet_hello, native_tablet, &mut results.tablet);
     results.cursor.cursor_positions = host_pen_cursor_positions(
         client_hello.is_some_and(|hello| hello.cursor_position_v1),
         results.cursor.active,
@@ -2006,6 +2052,42 @@ fn input_mode_results(
             ..TabletModeResultMsg::default()
         },
         native_tablet: None,
+        forwarding: crate::forwarded_devices::ForwardingTerms::default(),
+    }
+}
+
+/// Whether this session forwards HID devices: virtual HID is available here
+/// (as for Native tablet) and the administrator has not turned it off.
+#[must_use]
+pub fn forwarding_offered(capabilities: &AdvertisedCapabilities) -> bool {
+    capabilities.native_tablet.is_ok() && capabilities.hid_forward.enabled()
+}
+
+/// What the handshake settled about forwarded HID devices (ADR 0030): what
+/// this host offered, what the Deck speaks, and the hello's device when it
+/// is a forwarded one.
+#[must_use]
+pub fn forwarding_terms(
+    client_hello: Option<&arcen_protocol::messages::ClientHelloMsg>,
+    capabilities: &AdvertisedCapabilities,
+) -> crate::forwarded_devices::ForwardingTerms {
+    let unavailable = if capabilities.hid_forward.enabled() {
+        capabilities.native_tablet.clone().err()
+    } else {
+        Some(arcen_usb_bridge::ForwardRefusal::Disabled.to_string())
+    };
+    crate::forwarded_devices::ForwardingTerms {
+        offered: forwarding_offered(capabilities),
+        records: client_hello
+            .is_some_and(arcen_protocol::messages::ClientHelloMsg::usb_hard_devices_v1),
+        deck_forwards: client_hello
+            .is_some_and(arcen_protocol::messages::ClientHelloMsg::usb_hid_forward_v1),
+        policy: capabilities.hid_forward.clone(),
+        hello_device: client_hello
+            .and_then(|hello| hello.usb_hard_device.as_ref())
+            .filter(|device| crate::forwarded_devices::is_forwardable(device))
+            .cloned(),
+        unavailable,
     }
 }
 
@@ -2995,6 +3077,7 @@ mod tests {
             multi_monitor_v1: None,
             text_input: false,
             native_tablet: Err(crate::bridged_tablet::NOT_BUILT.to_owned()),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
             desk_privacy: None,
         }
     }

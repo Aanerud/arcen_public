@@ -1234,3 +1234,21 @@ fn an_absent_policy_forwards_every_admitted_device_and_enabled_false_turns_it_of
         ));
     }
 }
+
+#[test]
+fn a_policy_written_back_reads_as_the_same_policy() {
+    for policy in [
+        HidForwardPolicy::default(),
+        policy(&["game_controller", "1edb:da0f"], &["054c:*"], Some(3)),
+        HidForwardPolicy::try_from(HidForwardPolicyFile {
+            enabled: Some(false),
+            allow: None,
+            deny: vec!["vendor".to_owned()],
+            max_devices: None,
+        })
+        .unwrap(),
+    ] {
+        let written = HidForwardPolicyFile::from(policy.clone());
+        assert_eq!(HidForwardPolicy::try_from(written).unwrap(), policy);
+    }
+}

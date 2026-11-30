@@ -99,6 +99,17 @@ if errorlevel 1 exit /b %errorlevel%
 if errorlevel 1 exit /b %errorlevel%
 python "%ROOT%\scripts\verify_quic_product_binary.py" "%PACKAGE_TARGET%\release\arcen-pier.exe"
 if errorlevel 1 exit /b %errorlevel%
+rem The installer embeds the pinned, signed usbip-win2 installer (USB device
+rem forwarding, ADR 0030). fetch.ps1 downloads it once into a git-ignored cache,
+rem verifies its size, SHA-256 and signature, and prints its path; build.rs
+rem checks the pin again. ARCEN_INSTALLER_USBIP_WIN2=none builds without it.
+if not defined ARCEN_INSTALLER_USBIP_WIN2 (
+  for /f "usebackq delims=" %%P in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\packaging\windows\usbip-win2\fetch.ps1"`) do set "ARCEN_INSTALLER_USBIP_WIN2=%%P"
+)
+if not defined ARCEN_INSTALLER_USBIP_WIN2 (
+  echo error: the pinned usbip-win2 installer could not be fetched and verified; set ARCEN_INSTALLER_USBIP_WIN2=none to build an installer without USB device forwarding.
+  exit /b 1
+)
 set "ARCEN_INSTALLER_PIER_EXE=%PACKAGE_TARGET%\release\arcen-pier.exe"
 set "ARCEN_INSTALLER_CP_DLL=%PACKAGE_TARGET%\release\arcen_credential_provider.dll"
 "%CARGO%" +%TOOLCHAIN% build --locked --release --manifest-path "%ROOT%\packaging\windows\installer\Cargo.toml"

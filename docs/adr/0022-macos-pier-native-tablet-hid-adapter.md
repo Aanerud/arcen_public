@@ -278,15 +278,18 @@ what `arcen_usb_bridge::HidPublishPolicy::PenAndVendorOnly` allows
   publishes are covered by the own-page rule, and the keyboard-like Apple
   pages act only on a device with `AppleVendorSupported`, a property the
   injector never sets;
-* on page `0xFF00` only the Apple-assigned collection usages are refused:
-  `0x04` (an ambient-light and colour sensor), `0x16` (the Touch Bar),
-  `0x23` (vendor messages), and `0x17` (an NX event, which macOS turns into
-  pointer events) inside `0x23`. Other vendor data on `0xFF00` inside an
-  admitted collection is allowed. *Amended 2026-11-28 by
-  [ADR 0030](0030-generic-device-passthrough.md) decision 6:* the policy
-  shipped in 0.19.0 refused page `0xFF00` anywhere. That was Arcen's own
-  review hardening, not a macOS limit; macOS checks
-  only the entitlement. The code follows with ADR 0030's macOS phase;
+* page `0xFF00` is refused anywhere, as in 0.19.0. *Amended 2026-11-28 by
+  [ADR 0030](0030-generic-device-passthrough.md) decision 6, and narrowed
+  2026-11-29:* refusing the whole page was Arcen's own review hardening, not
+  a macOS limit (macOS checks only the entitlement). The narrow rule —
+  refuse only the Apple-assigned collection usages `0x04` (an ambient-light
+  and colour sensor), `0x16` (the Touch Bar) and `0x23` (vendor messages,
+  whose `0x17` NX event macOS turns into pointer events), and allow other
+  vendor data inside an admitted collection — applies to forwarded HID
+  devices (`HidPublishPolicy::GameAndVendorOnly`). A tablet keeps
+  `PenAndVendorOnly` unchanged: this Pier reads the pen itself, and a
+  published touch interface would gain nothing until ADR 0030's Phase 0
+  shows it inert;
 * anything the bounded parser cannot read is withheld.
 
 Withheld interfaces stay authorized (the guard holds the device to all of
@@ -295,9 +298,8 @@ are never polled; the negotiation log lists them with the reason. A device
 with nothing publishable is refused at the handshake. For an Intuos5 only the
 pen interface (`0xFF0D`) is published; under the 0.19.0 rule touch is
 withheld because Wacom uses `0xFF00`, and the boot mouse because it is a
-mouse. Under the amended rule touch is published unless its collection
-usage is one of Apple's; that it then stays inert is a Phase 0 check of
-ADR 0030. A tablet's express keys, where they are a keyboard interface, do
+mouse. Forwarded devices follow the narrow rule above; tablets stay as they
+were. A tablet's express keys, where they are a keyboard interface, do
 not work on a macOS Pier.
 
 ### 6. Isolation and lifecycle

@@ -14,7 +14,7 @@
 use crate::{
     AlternateSetting, BackendRefusal, BackendStatus, CapturedDeviceFacts, CapturedUsbDevice,
     ControlOperation, ControlResponse, DescriptorError, EndpointAddress, InterfaceNumber,
-    PenSample, PendingCompletion, ReleaseOutcome, ReleaseReason, SetupPacket,
+    PenSample, PendingCompletion, RawDescriptors, ReleaseOutcome, ReleaseReason, SetupPacket,
     SyntheticTabletDevice, UrbId,
 };
 use std::collections::VecDeque;
@@ -56,6 +56,21 @@ pub trait EmulatedUsbFunction: Send + 'static {
 
     /// Whether `SET_INTERFACE` to this interface and alternate setting exists.
     fn has_alternate(&self, interface: InterfaceNumber, alternate: AlternateSetting) -> bool;
+
+    /// The function's own device and configuration descriptors, for a
+    /// device forwarded through its HID view
+    /// ([`crate::UsbExporter::forwarded`]). `None` (the default) for a
+    /// tablet emulation, which is bridged whole.
+    fn raw_descriptors(&self) -> Option<RawDescriptors> {
+        None
+    }
+
+    /// Takes one interrupt OUT report; `false` (the default) when `endpoint`
+    /// is not one of the function's interrupt OUT endpoints.
+    fn interrupt_out(&mut self, endpoint: EndpointAddress, data: &[u8]) -> bool {
+        let _ = (endpoint, data);
+        false
+    }
 }
 
 impl EmulatedUsbFunction for SyntheticTabletDevice {
@@ -146,6 +161,7 @@ fn lock<F>(state: &Mutex<State<F>>) -> MutexGuard<'_, State<F>> {
 #[derive(Debug)]
 pub struct SyntheticDevice<F = SyntheticTabletDevice> {
     facts: CapturedDeviceFacts,
+    raw: Option<RawDescriptors>,
     state: Arc<Mutex<State<F>>>,
     released: bool,
 }
@@ -183,10 +199,12 @@ impl<F: EmulatedUsbFunction> SyntheticDevice<F> {
     /// Returns the parser's error if the function's descriptors are invalid.
     pub fn emulate(function: F) -> Result<(Self, SyntheticHandle<F>), DescriptorError> {
         let facts = function.captured_facts()?;
+        let raw = function.raw_descriptors();
         let state = Arc::new(Mutex::new(State::new(function)));
         Ok((
             Self {
                 facts,
+                raw,
                 state: Arc::clone(&state),
                 released: false,
             },
@@ -343,6 +361,10 @@ impl<F: EmulatedUsbFunction> CapturedUsbDevice for SyntheticDevice<F> {
         &self.facts
     }
 
+    fn raw_descriptors(&self) -> Option<RawDescriptors> {
+        self.raw.clone()
+    }
+
     fn submit_control(
         &self,
         operation: ControlOperation,
@@ -440,12 +462,14 @@ impl<F: EmulatedUsbFunction> CapturedUsbDevice for SyntheticDevice<F> {
             endpoint,
             length: data.len(),
         };
-        let refusal = if self.begin(op).is_some() {
-            BackendRefusal::UnknownTarget
-        } else {
-            BackendRefusal::Disconnected
-        };
-        completion.refuse(refusal);
+        let taken = self
+            .begin(op)
+            .map(|mut state| state.function.interrupt_out(endpoint, &data));
+        match taken {
+            Some(true) => completion.complete(BackendStatus::Completed, Vec::new()),
+            Some(false) => completion.refuse(BackendRefusal::UnknownTarget),
+            None => completion.refuse(BackendRefusal::Disconnected),
+        }
     }
 
     fn cancel(&self, urb: UrbId) {

@@ -91,6 +91,66 @@ pub fn captured_facts_from_descriptors(
     })
 }
 
+/// Builds the facts of a device captured for forwarding (not a pen tablet)
+/// from descriptors read from the device itself: the shared classifier must
+/// admit it, and the facts are its HID view's (ADR 0030 §8): the view's
+/// device class and configuration, so a composite device's hidden
+/// interfaces (DFU, vendor, isochronous audio) never reach the bridge, and
+/// the kept interfaces' report descriptors. The backend keeps the raw
+/// descriptors for [`crate::CapturedUsbDevice::raw_descriptors`]; the shared
+/// engine classifies them again ([`crate::UsbExporter::forwarded`]).
+///
+/// # Errors
+///
+/// Returns a reason when a descriptor is malformed, the identity changed,
+/// the speed is outside input bridge v1, or the classifier does not forward
+/// the device.
+pub fn forwarded_facts_from_descriptors(
+    device_descriptor: &[u8],
+    configuration_descriptor: &[u8],
+    speed: Option<UsbSpeed>,
+    expected: (u16, u16),
+    report_descriptors: Vec<InterfaceReportDescriptor>,
+) -> Result<CapturedDeviceFacts, String> {
+    let device = device_descriptor
+        .get(..DEVICE_DESCRIPTOR_LENGTH)
+        .filter(|device| device[1] == DESCRIPTOR_DEVICE)
+        .ok_or("the captured device returned an invalid device descriptor")?;
+    let id = UsbDeviceId {
+        vendor_id: u16::from_le_bytes([device[8], device[9]]),
+        product_id: u16::from_le_bytes([device[10], device[11]]),
+        bcd_device: u16::from_le_bytes([device[12], device[13]]),
+    };
+    if (id.vendor_id, id.product_id) != expected {
+        return Err(format!(
+            "the captured device is {:04x}:{:04x}, not the requested {:04x}:{:04x}",
+            id.vendor_id, id.product_id, expected.0, expected.1
+        ));
+    }
+    let raw = crate::RawDescriptors {
+        device: device.to_vec(),
+        configuration: configuration_descriptor.to_vec(),
+    };
+    let speed = speed.ok_or_else(|| "USB speed is outside input bridge v1".to_owned())?;
+    // The facts the engine verifies are the view's; build them the way it
+    // will check them.
+    let provisional = CapturedDeviceFacts {
+        snapshot: DeviceSnapshot {
+            id,
+            device_class: device[4],
+            configuration: crate::ParsedConfiguration {
+                configuration_value: configuration_descriptor.get(5).copied().unwrap_or(1),
+                interfaces: Vec::new(),
+            },
+        },
+        speed,
+        report_descriptors,
+    };
+    crate::verify_forwarded_device(&provisional, Some(&raw))
+        .map(|forwarded| forwarded.facts)
+        .map_err(|refusal| refusal.to_string())
+}
+
 /// For every HID interface (alternate setting 0) of a raw configuration
 /// descriptor, the interface number and the report descriptor length its HID
 /// class descriptor announces — what a backend that reads descriptors with
@@ -130,6 +190,39 @@ pub fn hid_report_lengths(configuration_descriptor: &[u8]) -> Vec<(u8, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forwarded_composite_device_is_described_by_its_hid_view() {
+        use crate::descriptor_fixtures::{
+            COLOUR_PANEL_CONFIGURATION_DESCRIPTOR, COLOUR_PANEL_DEVICE_DESCRIPTOR,
+            COLOUR_PANEL_REPORT_DESCRIPTOR,
+        };
+        let claims = vec![InterfaceReportDescriptor {
+            interface: 2,
+            descriptor: COLOUR_PANEL_REPORT_DESCRIPTOR.to_vec(),
+        }];
+        let facts = forwarded_facts_from_descriptors(
+            COLOUR_PANEL_DEVICE_DESCRIPTOR,
+            COLOUR_PANEL_CONFIGURATION_DESCRIPTOR,
+            Some(UsbSpeed::Full),
+            (0x1edb, 0xda0f),
+            claims.clone(),
+        )
+        .expect("admitted");
+        assert_eq!(facts.snapshot.device_class, 0);
+        assert_eq!(facts.snapshot.configuration.interfaces.len(), 1);
+        assert_eq!(facts.snapshot.configuration.interfaces[0].number.0, 2);
+        assert!(
+            forwarded_facts_from_descriptors(
+                COLOUR_PANEL_DEVICE_DESCRIPTOR,
+                COLOUR_PANEL_CONFIGURATION_DESCRIPTOR,
+                Some(UsbSpeed::Full),
+                (0x1edb, 0xda10),
+                claims,
+            )
+            .is_err()
+        );
+    }
     use crate::{ARCEN_LAB_PRODUCT_ID, ARCEN_LAB_VENDOR_ID, SyntheticTabletDevice};
 
     const LAB: (u16, u16) = (ARCEN_LAB_VENDOR_ID, ARCEN_LAB_PRODUCT_ID);

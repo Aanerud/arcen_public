@@ -98,6 +98,17 @@
 # polls the Linux bridges. Every decision is shared (device_lifecycle::PierDevices and
 # InputGate, admit_forwarded_device, admit_forwarded_session, bridge_seat::prove_forwarded);
 # it moves to shared/ with the Windows Pier's usbip-win2 adapter, the second consumer of the same lifecycle.
+# hosts/macos/src/forwarded_devices.rs is the macOS agent's I/O for the same lifecycle:
+# it reads the Deck's records, starts one hid-injector child per device, and sends each
+# usb_device_result ahead of the device's first URB. Every decision is shared
+# (PierDevices, admit_forwarded_device with GameAndVendorOnly, ForwardedHidSession,
+# bound_driver_verdict in the child). It joins hosts/linux/src/net/usb_devices.rs in one
+# shared dispatcher once the Windows Pier's adapter fixes the common shape.
+# hosts/windows/src/usb_forward/mod.rs is the Windows Pier's own service-agent message
+# pair for usbip.exe (the agent runs as the user, usbip-win2's controller is
+# administrators-only, so the LocalSystem service runs each command) and the plan an
+# attachment starts with. Every forwarding decision is a shared call; the messages exist
+# only because of the Windows service/agent split, which no other Pier has.
 hosts/capenc/src/annexb.rs 80
 hosts/capenc/src/wayland/cursor.rs 126
 hosts/capenc/src/wayland/evidence.rs 190
@@ -141,6 +152,7 @@ hosts/linux/src/session/wayland/qualify/multi_output.rs 346
 hosts/linux/src/session/wayland/remote.rs 367
 hosts/linux/src/session/xorg_multihead.rs 112
 hosts/macos/src/blocking.rs 184
+hosts/macos/src/forwarded_devices.rs 605
 hosts/macos/src/input/keymap.rs 117
 hosts/macos/src/input/pen.rs 94
 hosts/macos/src/input_session.rs 233
@@ -164,3 +176,4 @@ hosts/windows/src/multi_monitor_input.rs 398
 hosts/windows/src/observability.rs 430
 hosts/windows/src/resume.rs 956
 hosts/windows/src/session_handover.rs 131
+hosts/windows/src/usb_forward/mod.rs 120

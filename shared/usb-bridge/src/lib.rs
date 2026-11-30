@@ -26,6 +26,7 @@ pub mod component_session;
 mod descriptor;
 pub mod descriptor_fixtures;
 pub mod device_lifecycle;
+mod emulated_hid;
 mod exporter;
 pub mod forward_trace;
 mod generic_pen;
@@ -52,15 +53,17 @@ mod synthetic_device;
 mod tablet_claim;
 mod types;
 mod usbip;
+mod usbip_bridge;
 mod usbip_op;
 mod wacom_intuos5;
 mod wacom_intuos_pen;
+pub mod windows_usbip;
 pub mod winusb_package;
 
 pub use backend::{
     BackendRefusal, BackendStatus, CapturedDeviceFacts, CapturedUsbDevice, CompletionSink,
-    ControlOperation, InterruptPoll, PendingCompletion, ReleaseOutcome, ReleaseReason,
-    hold_until_report,
+    ControlOperation, InterruptPoll, PendingCompletion, RawDescriptors, ReleaseOutcome,
+    ReleaseReason, hold_until_report,
 };
 pub use bridge_seat::{
     BridgeSeat, BridgeSeatError, BridgedInputNode, BridgedNodeRole, MAX_BRIDGED_INPUT_NODES,
@@ -74,10 +77,16 @@ pub use descriptor::{
     DescriptorError, EndpointDescriptor, InterfaceDescriptor, ParsedConfiguration,
     parse_configuration_descriptor,
 };
+pub use emulated_hid::{
+    EMULATED_GAMEPAD_IN, EMULATED_GAMEPAD_PRODUCT_ID, EMULATED_GAMEPAD_REPORT_DESCRIPTOR,
+    EMULATED_GAMEPAD_SERIAL, EMULATED_PANEL_IN, EMULATED_PANEL_OUT, EMULATED_PANEL_SERIAL,
+    EmulatedHidDevice, EmulatedHidKind, EmulatedHidReport, GAMEPAD_HAT_NULL, GamepadState,
+    gamepad_scripted_sequence, panel_scripted_sequence,
+};
 pub use exporter::{
-    CaptureRefusal, ControlDispatch, EndSignal, ExportedCompletion, ExporterError, SHUTDOWN_DRAIN,
-    USB_CLASS_HID, UrbSubmission, UsbExporter, admissible_tablet, control_dispatch,
-    tablet_profile_for, verify_captured_tablet,
+    CaptureRefusal, ControlDispatch, EndSignal, ExportedCompletion, ExporterError, ForwardedDevice,
+    SHUTDOWN_DRAIN, USB_CLASS_HID, UrbSubmission, UsbExporter, admissible_tablet, control_dispatch,
+    tablet_profile_for, verify_captured_tablet, verify_forwarded_device,
 };
 pub use generic_pen::{
     GENERIC_QUIET_EXIT, GENERIC_TOUCH_THRESHOLD, GenericPenLayout, GenericPenReader,
@@ -117,7 +126,12 @@ pub use hid_host::{
     LOCATION_ID_BASE, MAX_INTERRUPT_ERRORS, MAX_PROPERTY_CHARS, MAX_QUEUED_REPORT_REQUESTS,
     hid_country_codes, is_bridged_location_id, location_id, string_descriptor,
 };
-pub use hid_publish::{APPLE_EVENT_PAGES, HidPublishPolicy, PublishRefusal, publishable};
+pub use hid_publish::{
+    APPLE_COLLECTION_USAGES, APPLE_EVENT_PAGES, APPLE_VENDOR_PAGE, BoundDriver, BoundDriverRefusal,
+    DRIVER_DEADLINE, DRIVER_SETTLE, DriverGate, DriverRead, DriverRefusal, DriverVerdict,
+    HeldReport, HidPublishPolicy, INERT_DRIVER_CLASSES, MAX_HELD_REPORTS, PublishRefusal,
+    bound_driver_verdict, publishable,
+};
 pub use hid_view::{
     HidView, HidViewError, HiddenTarget, InterfaceNumbering, MAX_RAW_INTERFACE_DESCRIPTORS,
     MINIMAL_USB2_BOS, RawInterface, ViewRequest,
@@ -176,6 +190,7 @@ pub use usbip::{
     devpath_under, encode_ret_submit, encode_ret_unlink, linux_errno, linux_urb_status,
     port_devpath_prefix,
 };
+pub use usbip_bridge::{BridgedSubmit, UsbipBridgeError, UsbipBridgeStep, UsbipUrbBridge};
 pub use usbip_op::{
     USBIP_BUSID_BYTES, USBIP_OP_COMMON_BYTES, USBIP_OP_PHASE_TIMEOUT, USBIP_PATH_BYTES,
     USBIP_USB_DEVICE_BYTES, USBIP_VERSION, UsbipBusId, UsbipDevlistPolicy, UsbipExportedDevice,

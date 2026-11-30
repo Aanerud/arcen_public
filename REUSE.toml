@@ -90,6 +90,19 @@ precedence = "override"
 SPDX-FileCopyrightText = "2026 TUTTIFRUTTI AS"
 SPDX-License-Identifier = "GPL-2.0-or-later"
 
+# usbip-win2: upstream's licence text, and the unmodified upstream installer
+# the Windows Pier installer embeds, which packaging/windows/usbip-win2/fetch.ps1
+# downloads at build time and which is never committed. Its notice is in
+# legal/THIRD_PARTY_NOTICES.md.
+[[annotations]]
+path = [
+    "packaging/windows/usbip-win2/upstream-licence.txt",
+    "packaging/windows/usbip-win2/payload/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2021-2026 Vadym Hrynchyshyn"
+SPDX-License-Identifier = "BSD-2-Clause"
+
 # nv-codec-headers (FFmpeg ffnvcodec): the MIT-licensed NVENC header only.
 [[annotations]]
 path = "third_party/nv-codec-headers/**"

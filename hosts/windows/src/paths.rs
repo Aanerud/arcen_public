@@ -4,10 +4,8 @@
 use std::path::PathBuf;
 
 pub(crate) fn arcen_data_root() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("Arcen")
+    // From HKLM, never the environment (the session agent's is the user's).
+    crate::system_paths::program_data().join("Arcen")
 }
 
 pub(crate) fn config_path() -> PathBuf {

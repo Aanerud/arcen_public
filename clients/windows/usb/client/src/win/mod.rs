@@ -106,18 +106,16 @@ fn tablet() -> TabletPreparation {
 
 pub(crate) fn usb_devices() -> Vec<arcen_deck_core::hid_devices::AttachedDevice> {
     let prepared = prepared_models();
-    devices::attached_tablets()
-        .into_iter()
-        .map(|tablet| {
-            let model = tablet.model;
-            arcen_deck_core::hid_devices::scanned_tablet(
-                tablet.instance_id,
-                model.vendor_id,
-                model.product_id,
-                !prepared.contains(&model),
-            )
-        })
-        .collect()
+    let mut devices =
+        arcen_deck_core::hid_devices::devices_from_collections(&devices::scanned_collections());
+    for device in &mut devices {
+        let model = TabletModel {
+            vendor_id: device.vendor_id,
+            product_id: device.product_id,
+        };
+        device.needs_preparing = !prepared.contains(&model);
+    }
+    devices
 }
 
 pub(crate) fn facts() -> NativeComponentFacts {
@@ -159,7 +157,25 @@ fn prepare() -> Result<(), String> {
             return Err("Connect the tablet to this PC, then prepare it.".to_owned());
         }
     };
-    let parameters = crate::prepare_parameters(&instance)?;
+    prepare_instance(&instance)
+}
+
+/// Runs the installed prepare tool for the attached USB device whose
+/// instance ID is `instance` (the device list's key), elevated: one
+/// administrator approval, the same for a tablet and any other device.
+pub(crate) fn prepare_instance(instance: &str) -> Result<(), String> {
+    let listed = devices::scanned_collections()
+        .iter()
+        .any(|collection| collection.key.eq_ignore_ascii_case(instance));
+    if !listed {
+        return Err("Connect the device to this PC, then prepare it.".to_owned());
+    }
+    if prepared_models().contains(
+        &TabletModel::from_device_id(instance).ok_or("the device's ID names no USB model")?,
+    ) {
+        return Ok(());
+    }
+    let parameters = crate::prepare_parameters(instance)?;
     let tool = scm::service_directory()?.join(PREPARE_TOOL);
     if !tool.is_file() {
         return Err(format!(

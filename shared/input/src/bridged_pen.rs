@@ -75,6 +75,23 @@ impl EndingLog {
         self.deadline
     }
 
+    /// The log of an attachment `observer` follows that ended at `now`;
+    /// `None` when the end was reported at once (nothing outstanding).
+    pub(crate) fn begin(
+        observer: &Arc<dyn FrameObserver>,
+        reason: &str,
+        failure: bool,
+        now: Instant,
+    ) -> Option<Self> {
+        let mut log = Self {
+            observer: Some(Arc::clone(observer)),
+            reason: reason.to_owned(),
+            failure,
+            deadline: now + END_DRAIN,
+        };
+        if log.poll(now) { None } else { Some(log) }
+    }
+
     /// One answer from the Deck; `true` once the end was reported.
     pub fn on_deck_frame(&mut self, bytes: &[u8], now: Instant) -> bool {
         if let Some(observer) = &self.observer {
@@ -737,14 +754,7 @@ impl BridgedPenSession {
     /// Deck answered the last frames ([`EndingLog`]).
     #[must_use]
     pub fn ending_log(&self, reason: &str, failure: bool, now: Instant) -> Option<EndingLog> {
-        let observer = self.observer.as_ref()?;
-        let mut log = EndingLog {
-            observer: Some(Arc::clone(observer)),
-            reason: reason.to_owned(),
-            failure,
-            deadline: now + END_DRAIN,
-        };
-        (!log.poll(now)).then_some(log)
+        EndingLog::begin(self.observer.as_ref()?, reason, failure, now)
     }
 
     fn cancel_frames(&mut self, keep: Option<UrbId>, observed: bool) -> Vec<Vec<u8>> {
@@ -778,21 +788,9 @@ impl BridgedPenSession {
         let mut step = BridgedPenStep::default();
         for output in outputs {
             match output {
-                HostPenBridgeOutput::Submit(urb) => step.frames.push(
-                    encode_usb_urb_submit(
-                        UsbUrbSubmitHeader {
-                            generation,
-                            urb_id: urb.urb_id,
-                            endpoint: urb.endpoint,
-                            transfer_kind: urb.transfer_kind,
-                            timeout_ms: urb.timeout_ms,
-                            declared_length: urb.declared_length,
-                            setup: urb.setup,
-                        },
-                        &urb.payload,
-                    )
-                    .map_err(|error| format!("encode a USB request: {error:?}"))?,
-                ),
+                HostPenBridgeOutput::Submit(urb) => {
+                    step.frames.push(submit_frame(generation, &urb)?);
+                }
                 HostPenBridgeOutput::Cancel(urb) => {
                     step.frames
                         .push(encode_usb_urb_cancel(generation, urb).to_vec());
@@ -814,6 +812,30 @@ impl BridgedPenSession {
         self.observe(&step.frames);
         Ok(step)
     }
+}
+
+/// One URB the host driver submits, as the wire frame for the Deck.
+///
+/// # Errors
+///
+/// Why it cannot be encoded.
+pub(crate) fn submit_frame(
+    generation: AttachmentGeneration,
+    urb: &arcen_usb_bridge::HidHostUrb,
+) -> Result<Vec<u8>, String> {
+    encode_usb_urb_submit(
+        UsbUrbSubmitHeader {
+            generation,
+            urb_id: urb.urb_id,
+            endpoint: urb.endpoint,
+            transfer_kind: urb.transfer_kind,
+            timeout_ms: urb.timeout_ms,
+            declared_length: urb.declared_length,
+            setup: urb.setup,
+        },
+        &urb.payload,
+    )
+    .map_err(|error| format!("encode a USB request: {error:?}"))
 }
 
 impl AuthorizedTablet {

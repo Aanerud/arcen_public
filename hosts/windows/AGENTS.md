@@ -267,4 +267,30 @@ in `src/session.rs`. The pen lands only in the agent's own session
 (`InjectSyntheticPointerInput` delivers to the calling session's input desktop;
 the secure desktop refuses it), and the broker ends the attachment when the
 session stops being the bound, unlocked one. Never add a virtual USB host
-controller, VHF or UDE driver: ADR 0012 records that route as not taken.
+controller, VHF or UDE driver of Arcen's own: ADR 0012 records that route as
+not taken.
+
+### USB HID device forwarding: usbip-win2 (ADR 0030)
+
+Admitted HID devices other than tablets are played with the shared USB/IP
+server to usbip-win2, which the Pier installer installs
+(`src/usb_forward/`). The agent owns the loopback endpoint, the gate and the
+node proof; the service runs every `usbip.exe` command (the controller is
+administrators-only) and detaches every lease when the attachment ends.
+The service does not trust the agent, which runs as the user: it attaches
+only a loopback listener of the agent's own process, re-checks the console
+and lock itself, reads the live controller DACL, runs the shared
+`windows_usbip::refuse_nodes` on every attached device, takes hub ports
+only from `usbip.exe`, and journals its leases (`recovery/usbip-leases.json`)
+so a restart stops their reconnects. The agent is created at High
+integrity, with the extension-point mitigation policy and a descriptor
+that denies its own user write, thread, handle and DACL rights; unreadable
+nodes are refused (fail closed). The agent's environment is the user's:
+never build a path the agent runs or loads from an environment variable
+(use `system_paths`), and never let it pass an inheritable handle on.
+Every decision is `arcen_usb_bridge` (`device_lifecycle`, `windows_usbip`,
+`UsbipUrbBridge`, `admit_forwarded_device` with `ForwardRoute::WindowsUsbip`).
+Never attach before `windows_usbip::check_before_attach`, never pass an
+input report before `prove_nodes`, never use a persistent attach, and stop
+the driver's reconnects (`attach -x`) on every way out. Lab proof:
+`arcen-pier usb-forward-lab` (feature `usb-forward-lab`).

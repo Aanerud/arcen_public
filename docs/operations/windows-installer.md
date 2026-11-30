@@ -27,6 +27,55 @@ The future GUI and signed-driver-capable installer should present one explicit
 optional component: **Arcen Microphone input driver**. The current CLI installer
 does not install that optional driver.
 
+## USB device forwarding: usbip-win2
+
+A Windows Pier forwards a Deck's USB HID devices (game controllers, colour
+panels, 3D mice) through usbip-win2, a signed USB/IP client for Windows
+(BSD-2-Clause, its drivers attestation-signed by Microsoft). The installer
+carries the unmodified upstream installer of one pinned release
+(`packaging/windows/usbip-win2/pin.toml`) and installs it by default:
+
+- It checks the pinned SHA-256 and the upstream signature, runs it silently
+  with the driver and `usbip.exe`, and checks the result
+  (`%ProgramData%\Arcen\usbip-win2.ps1`, log `usbip-win2-setup.log`).
+- A usbip-win2 of that release or newer that is already installed is kept.
+- Installing it loads its filter on every USB 3 root hub: Windows restarts
+  those hubs once, so USB 3 devices on the host reconnect for a moment. No
+  reboot is needed.
+- **Only administrators and the Pier may attach devices.** As upstream
+  installs it, usbip-win2's controller lets every local account attach a
+  USB/IP device, or a persistent one that comes back at the sign-in screen.
+  The installer therefore gives the controller's device node an
+  administrator-only security descriptor, `D:P(A;;GA;;;SY)(A;;GA;;;BA)`,
+  and restarts the controller so it applies; `usbip.exe attach` run by a
+  standard user then fails with "Access is denied". It checks the
+  controller's *live* DACL afterwards, not only the stored descriptor. If
+  Windows vetoes the restart (something holds the controller open), the
+  controller stays open and the installer says so; the Pier service then
+  refuses every device and retries the restart until it takes. The
+  installer also clears any persistent attaches usbip-win2 stored and
+  stops its reconnects. It does all this on every run, also for a
+  usbip-win2 it keeps, so rerun the Pier installer after upgrading
+  usbip-win2 by hand: an upgrade recreates the device node without the
+  descriptor (the Pier service also restricts it again at its next
+  start). The Pier's LocalSystem service makes every attach, and only for
+  the session agent's own loopback endpoint while that session is on the
+  console and unlocked.
+- A failure is a warning: the Pier installs, and refuses forwarded devices
+  with the reason.
+- `--without-usbip-win2` leaves it out; the Pier then forwards no device.
+- `--uninstall` removes usbip-win2 only when the installer installed that
+  version (`%ProgramData%\Arcen\usbip-win2.installed-by-arcen.json`),
+  after detaching every device; a newer one an administrator installed
+  since is kept, and so is any usbip-win2 with `--uninstall
+  --without-usbip-win2`. The Microsoft Visual C++ runtime usbip-win2's
+  installer may have added stays, and the `usbip2_ude` and `usbip2_filter`
+  service entries stay, stopped, until Windows restarts.
+
+Build machines fetch the pinned installer once with
+`packaging\windows\usbip-win2\fetch.ps1` (`hosts\windows\build.cmd` runs it);
+`ARCEN_INSTALLER_USBIP_WIN2=none` builds an installer without it.
+
 ## Credential Provider upgrade acceptance
 
 Credential Provider replacement must be rollback-safe: retain the previous Pier

@@ -15,17 +15,20 @@
 //! [`Backend`]: a helper built with the `iousbhost` feature captures with
 //! `IOUSBHost` (`crate::iousbhost`) instead.
 
+#[cfg(test)]
 use arcen_protocol::{encode_usb_urb_complete, UsbUrbCompletionHeader, UsbUrbSubmitHeader};
+use arcen_usb_bridge::component_ipc::{CaptureKind, CaptureRequest};
 use arcen_usb_bridge::{
     admissible_tablet, authorize_hard_usb_tablet, evaluate_profile, hid_report_descriptor_length,
     hid_report_descriptor_request, hold_until_report, tablet_profile_for, AlternateSetting,
-    AttachmentGeneration, BackendStatus, CapturedDeviceFacts, CapturedUsbDevice, ControlOperation,
-    DeviceSnapshot, EndpointAddress, EndpointDescriptor, ExportedCompletion, HardUsbTabletDenial,
-    InterfaceDescriptor, InterfaceNumber, InterfaceReportDescriptor, InterruptPoll,
-    ParsedConfiguration, PenTabletProfile, PendingCompletion, ReleaseOutcome, ReleaseReason,
-    TransferKind, UrbId, UrbStatus, UrbSubmission, UsbDeviceId, UsbExporter, UsbSpeed,
-    MAX_ENDPOINTS, MAX_INTERFACES, USB_CLASS_HID,
+    BackendStatus, CapturedDeviceFacts, CapturedUsbDevice, ControlOperation, DeviceSnapshot,
+    EndpointAddress, EndpointDescriptor, HardUsbTabletDenial, InterfaceDescriptor, InterfaceNumber,
+    InterfaceReportDescriptor, InterruptPoll, ParsedConfiguration, PenTabletProfile,
+    PendingCompletion, ReleaseOutcome, ReleaseReason, TransferKind, UrbId, UsbDeviceId,
+    UsbExporter, UsbSpeed, MAX_ENDPOINTS, MAX_INTERFACES, USB_CLASS_HID,
 };
+#[cfg(test)]
+use arcen_usb_bridge::{AttachmentGeneration, ExportedCompletion, UrbStatus, UrbSubmission};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -109,8 +112,13 @@ pub struct DeviceIdentity {
     pub vendor_id: u16,
     pub product_id: u16,
     pub bcd_device: u16,
+    // The rest of the identity is checked by the tests; the shared
+    // component session reports the exporter's own facts to the Deck.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub device_class: u8,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub speed: UsbSpeed,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub report_descriptors: Vec<InterfaceReportDescriptor>,
 }
 
@@ -346,21 +354,36 @@ pub struct PhysicalDevice {
 }
 
 impl PhysicalDevice {
-    /// Captures an attached pen tablet with `backend`.
+    /// Captures the device `request` names with `backend`: a ticked pen
+    /// tablet, or (`IOUSBHost` only) a ticked device the shared classifier
+    /// forwards. Returns the device, its registry ID when the backend knows
+    /// it (held until the session ends) and its serial number.
     ///
     /// Both backends apply the same admission: the I/O Registry's report
     /// descriptors classified before capture, and the shared engine's
-    /// `verify_captured_tablet` over what the backend read after it.
+    /// verification over what the backend read after it.
     ///
     /// # Errors
     ///
-    /// Returns [`NO_TABLET_ATTACHED`] when no attached device classifies as a
-    /// pen tablet, or a message naming why capture failed.
-    pub fn capture(backend: Backend) -> Result<Self, String> {
+    /// Returns [`NO_TABLET_ATTACHED`] when no attached device is the
+    /// requested tablet, an `in use:` refusal, or a message naming why
+    /// capture failed.
+    #[cfg_attr(not(feature = "iousbhost"), allow(unused_variables))]
+    pub fn capture(
+        backend: Backend,
+        request: &CaptureRequest,
+        slot: usize,
+        held: &[u64],
+    ) -> Result<(Self, Option<u64>, Option<String>), String> {
         match backend {
-            Backend::Libusb => Self::capture_libusb(),
+            Backend::Libusb => Self::capture_libusb(request).map(|device| (device, None, None)),
             #[cfg(feature = "iousbhost")]
-            Backend::IoUsbHost => crate::iousbhost::capture(),
+            Backend::IoUsbHost => crate::iousbhost::capture(
+                request,
+                &arcen_usb_iousbhost::MarkerStore::system().slot(slot),
+                held,
+            )
+            .map(|captured| (captured.device, Some(captured.registry_id), captured.serial)),
         }
     }
 
@@ -392,8 +415,16 @@ impl PhysicalDevice {
     /// Returns [`NO_TABLET_ATTACHED`] when no attached device classifies as a
     /// pen tablet, a message when a pen tablet is attached but inadmissible,
     /// or when the process lacks the privilege to capture it.
-    fn capture_libusb() -> Result<Self, String> {
+    fn capture_libusb(request: &CaptureRequest) -> Result<Self, String> {
         use rusb::UsbContext;
+
+        if request.kind != CaptureKind::Tablet {
+            return Err(
+                "this helper's libusb backend captures pen tablets only; the IOUSBHost backend \
+                 captures other devices"
+                    .to_owned(),
+            );
+        }
 
         let context = rusb::Context::new().map_err(|error| error.to_string())?;
         let devices = context.devices().map_err(|error| error.to_string())?;
@@ -403,6 +434,26 @@ impl PhysicalDevice {
         let mut rejections: Vec<String> = Vec::new();
         let mut admitted: Option<(rusb::Device<rusb::Context>, Candidate)> = None;
         for device in devices.iter() {
+            // Only the requested tablet; libusb cannot read a serial number
+            // without opening the device, so one asked for by its serial
+            // number must be the only one with its ids.
+            let Ok(descriptor) = device.device_descriptor() else {
+                continue;
+            };
+            let twins = devices
+                .iter()
+                .filter(|other| {
+                    other.device_descriptor().is_ok_and(|other| {
+                        other.vendor_id() == descriptor.vendor_id()
+                            && other.product_id() == descriptor.product_id()
+                    })
+                })
+                .count();
+            if !request.names(descriptor.vendor_id(), descriptor.product_id(), None)
+                || (request.serial.is_some() && twins > 1)
+            {
+                continue;
+            }
             // A location is needed only to tell two identical devices apart;
             // with one, identity alone is unambiguous and does not depend on
             // reconstructing macOS's location id from libusb's port path.
@@ -520,11 +571,42 @@ impl PhysicalDevice {
     /// Returns a message when the shared policy refuses the device; it has
     /// already been released.
     #[cfg(feature = "iousbhost")]
-    pub fn bridge_iousbhost(device: arcen_usb_iousbhost::IoUsbHostDevice) -> Result<Self, String> {
+    pub fn bridge_iousbhost(
+        device: arcen_usb_iousbhost::IoUsbHostDevice,
+        forwarded: bool,
+    ) -> Result<Self, String> {
         let link = device.end_link();
-        let bridged = Self::bridge(Box::new(device))?;
+        let bridged = if forwarded {
+            Self::bridge_forwarded(Box::new(device))?
+        } else {
+            Self::bridge(Box::new(device))?
+        };
         link.connect(bridged.exporter.end_signal());
         Ok(bridged)
+    }
+
+    /// Hands a captured device that is not a tablet to the shared engine,
+    /// which classifies its own descriptors again and shows the host only
+    /// its HID view.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the shared policy refuses the device; it has
+    /// already been released.
+    fn bridge_forwarded(device: Box<dyn CapturedUsbDevice>) -> Result<Self, String> {
+        let exporter = UsbExporter::forwarded(device).map_err(|(refusal, outcome)| {
+            format!(
+                "captured device refused by the shared policy: {refusal} (release: {outcome:?})"
+            )
+        })?;
+        let identity = DeviceIdentity::from_facts(exporter.facts());
+        Ok(Self { exporter, identity })
+    }
+
+    /// The shared engine, for the shared component session.
+    #[must_use]
+    pub fn into_exporter(self) -> UsbExporter {
+        self.exporter
     }
 
     /// Hands a captured device to the shared exporter engine, which re-runs
@@ -549,18 +631,13 @@ impl PhysicalDevice {
         &self.identity
     }
 
-    /// The forwarding counters as the device saw the session's traffic.
-    #[must_use]
-    pub fn forward_counters(&self) -> arcen_usb_bridge::forward_trace::ForwardCounters {
-        self.exporter.forward_counters()
-    }
-
     /// Admits one URB and starts it.
     ///
     /// # Errors
     ///
     /// Returns a message on generation change, duplicate URB id, or when the
     /// in-flight bound is reached.
+    #[cfg(test)]
     pub fn submit(&self, header: UsbUrbSubmitHeader, payload: &[u8]) -> Result<(), String> {
         self.exporter
             .submit(
@@ -583,6 +660,7 @@ impl PhysicalDevice {
     /// # Errors
     ///
     /// Returns a message on generation mismatch or tombstone exhaustion.
+    #[cfg(test)]
     pub fn cancel(
         &self,
         generation: AttachmentGeneration,
@@ -610,6 +688,7 @@ impl PhysicalDevice {
     ///
     /// Returns a message once the session is shutting down, or when the
     /// encoding overflows.
+    #[cfg(test)]
     pub fn next_completion(&self) -> Result<Vec<u8>, String> {
         let completion = self
             .exporter
@@ -624,6 +703,7 @@ impl PhysicalDevice {
     }
 }
 
+#[cfg(test)]
 fn encode_completion(completion: &ExportedCompletion) -> Result<Vec<u8>, String> {
     let actual_length = u32::try_from(completion.data.len())
         .map_err(|_| "physical USB completion length overflow".to_owned())?;

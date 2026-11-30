@@ -30,7 +30,9 @@ pub fn device_list_title(platform: DeckPlatform) -> String {
 #[must_use]
 pub fn usb_forwarding_intro(platform: DeckPlatform) -> String {
     format!(
-        "Use a device on {} on the host. While you're connected, it works only there.",
+        "Use a device on {} on the host. While you're connected, it works only there. \
+         The host gets the same access as if it were plugged in there, so forward only \
+         devices you'd plug into it.",
         platform.this_computer()
     )
 }
@@ -511,6 +513,104 @@ pub fn devices_from_hid_interfaces(interfaces: &[HidInterfaceFacts]) -> Vec<Atta
             device
         })
         .collect()
+}
+
+/// One top-level HID collection a platform found without reading its report
+/// descriptor (the Windows Deck: a HID interface's usage page and usage),
+/// and the USB device it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedHidCollection {
+    /// The USB device's stable key while plugged in (its instance ID).
+    pub key: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// The product name it publishes.
+    pub name: Option<String>,
+    /// Its serial number, when the platform read one.
+    pub serial: Option<String>,
+    /// The collection's usage page.
+    pub usage_page: u16,
+    /// The collection's usage.
+    pub usage: u16,
+}
+
+/// The devices behind `collections`, one per key. A device with a pen
+/// digitizer collection is listed as a tablet ([`scanned_tablet`]); any
+/// other is classified by the shared classifier on its collections alone
+/// (each as an application collection with no fields). The list only says
+/// what to offer: the component classifies the descriptors it reads itself
+/// before anything is forwarded.
+#[must_use]
+pub fn devices_from_collections(collections: &[ScannedHidCollection]) -> Vec<AttachedDevice> {
+    let mut keys: Vec<&str> = Vec::new();
+    for collection in collections {
+        if !keys.contains(&collection.key.as_str()) {
+            keys.push(&collection.key);
+        }
+    }
+    keys.into_iter()
+        .map(|key| {
+            let mine: Vec<&ScannedHidCollection> = collections
+                .iter()
+                .filter(|collection| collection.key == key)
+                .collect();
+            let first = mine[0];
+            let serial = first
+                .serial
+                .as_deref()
+                .map(str::trim)
+                .filter(|serial| arcen_usb_bridge::component_ipc::valid_serial(serial))
+                .map(str::to_owned);
+            let name = first
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            if mine.iter().any(|collection| {
+                arcen_usb_bridge::names_pen_digitizer(collection.usage_page, collection.usage)
+            }) {
+                let mut tablet =
+                    scanned_tablet(key.to_owned(), first.vendor_id, first.product_id, false);
+                tablet.serial = serial;
+                if let Some(name) = name {
+                    tablet.name = name;
+                }
+                return tablet;
+            }
+            let claims: Vec<arcen_usb_bridge::InterfaceReportDescriptor> = mine
+                .iter()
+                .zip(0_u8..)
+                .map(
+                    |(collection, interface)| arcen_usb_bridge::InterfaceReportDescriptor {
+                        interface,
+                        descriptor: collection_descriptor(collection.usage_page, collection.usage),
+                    },
+                )
+                .collect();
+            AttachedDevice {
+                key: key.to_owned(),
+                name: name.unwrap_or_else(|| {
+                    format!("Device {:04X}:{:04X}", first.vendor_id, first.product_id)
+                }),
+                admission: arcen_usb_bridge::classify_claimed_device(0, &claims),
+                vendor_id: first.vendor_id,
+                product_id: first.product_id,
+                serial,
+                link: DeviceLink::Usb,
+                needs_preparing: false,
+            }
+        })
+        .collect()
+}
+
+/// An application collection with this usage page and usage, and no fields.
+fn collection_descriptor(usage_page: u16, usage: u16) -> Vec<u8> {
+    let [page_lo, page_hi] = usage_page.to_le_bytes();
+    let [usage_lo, usage_hi] = usage.to_le_bytes();
+    vec![
+        0x06, page_lo, page_hi, 0x0A, usage_lo, usage_hi, 0xA1, 0x01, 0xC0,
+    ]
 }
 
 /// A pen tablet a platform found without reading its report descriptors
@@ -1440,6 +1540,43 @@ pub const fn asked_tablet_mode(tablet_captured: bool) -> TabletModeMsg {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn scanned_collections_are_listed_by_what_they_are() {
+        let collection = |key: &str, usage_page, usage| ScannedHidCollection {
+            key: key.to_owned(),
+            vendor_id: 0x054C,
+            product_id: 0x0CE6,
+            name: Some("Pad".to_owned()),
+            serial: Some("A1".to_owned()),
+            usage_page,
+            usage,
+        };
+        let devices = devices_from_collections(&[
+            collection("pad", 0x01, 0x05),
+            collection("panel", 0xFF00, 0x01),
+            collection("keyboard", 0x01, 0x06),
+            collection("tablet", 0x0D, 0x02),
+            collection("pad", 0x0C, 0x01),
+        ]);
+        assert_eq!(devices.len(), 4);
+        assert!(
+            matches!(devices[0].admission, DeviceAdmission::AdmittedHid(_)),
+            "{:?}",
+            devices[0].admission
+        );
+        assert_eq!(devices[0].serial.as_deref(), Some("A1"));
+        assert!(
+            matches!(devices[1].admission, DeviceAdmission::AdmittedHid(_)),
+            "{:?}",
+            devices[1].admission
+        );
+        assert!(matches!(
+            devices[2].admission,
+            DeviceAdmission::InputPath(InputPathKind::Keyboard)
+        ));
+        assert!(matches!(devices[3].admission, DeviceAdmission::Tablet(_)));
+    }
     use arcen_protocol::messages::TabletModeReason;
     use arcen_usb_bridge::descriptor_fixtures::{
         BOOT_KEYBOARD, COLOUR_PANEL_CONFIGURATION_DESCRIPTOR, COLOUR_PANEL_DEVICE_DESCRIPTOR,

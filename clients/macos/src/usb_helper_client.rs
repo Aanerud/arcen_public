@@ -9,7 +9,8 @@
 //! with the host, so this boundary adds no second wire format. See
 //! `docs/adr/0011-macos-privileged-usb-helper.md`.
 
-use arcen_deck_core::runtime::usb_component::ComponentClient;
+use arcen_deck_core::runtime::usb_component::{open_component, ComponentClient};
+use arcen_usb_bridge::component_ipc::CaptureRequest;
 use tokio::net::UnixStream;
 
 /// One connected privileged-helper session.
@@ -56,15 +57,22 @@ fn check_helper_peer(uid: std::io::Result<u32>, path: &str) -> Result<(), String
     }
 }
 
-/// Connects to the helper, proves it runs as root, and completes the
-/// identity handshake.
+/// Connects to the helper, proves it runs as root, and asks it for the
+/// device `request` names (an older helper is asked the old way for a
+/// tablet only).
 ///
 /// # Errors
 ///
 /// Returns a message when the helper is not running, the socket is not
-/// reachable by this user, the peer is not root, or the handshake frame is
+/// reachable by this user, the peer is not root, the helper refused (an
+/// `in use:` refusal keeps its prefix), or the handshake frame is
 /// malformed.
-pub async fn connect(path: &str) -> Result<HelperClient, String> {
+pub async fn connect(path: &str, request: &CaptureRequest) -> Result<HelperClient, String> {
+    open_component(|| verified(path), PEER, request).await
+}
+
+/// Connects and proves the peer is root.
+async fn verified(path: &str) -> Result<UnixStream, String> {
     let stream = UnixStream::connect(path).await.map_err(|error| {
         format!(
             "connect privileged USB helper at {path}: {error}; \
@@ -78,7 +86,7 @@ pub async fn connect(path: &str) -> Result<HelperClient, String> {
             return Err(refusal);
         }
     }
-    ComponentClient::handshake(stream, PEER).await
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -141,7 +149,11 @@ mod tests {
                 &[1, 0, 0, 0, arcen_usb_bridge::component_ipc::TAG_HELLO],
             );
         });
-        let outcome = connect(path.to_str().expect("utf-8")).await;
+        let outcome = connect(
+            path.to_str().expect("utf-8"),
+            &CaptureRequest::tablet(None, None),
+        )
+        .await;
         let _ = impostor.join();
         let _ = std::fs::remove_dir_all(&directory);
         if own_uid() != 0 {

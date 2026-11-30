@@ -858,6 +858,13 @@ build_profile = "windows-pier"
 template = "recorded"
 owner = "Windows Host"
 
+[validation.windows-pier-usb-forward-lab]
+description = "USB HID device forwarding on the Windows Pier (usbip-win2): `arcen-pier usb-forward-lab` (feature usb-forward-lab) or a Deck CLI with an emulated game pad; the pad's HID collection and winmm joystick read live on the Pier, held input released after the node proof, given back with no usbip port or device left"
+kind = "hardware"
+build_profile = "windows-pier"
+template = "recorded"
+owner = "Windows Host"
+
 [validation.windows-pier-installer-build]
 description = "Windows installer built by hosts/windows/build.cmd around a fresh Pier and credential provider"
 kind = "build"

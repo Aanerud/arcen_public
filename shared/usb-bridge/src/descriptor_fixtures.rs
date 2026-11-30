@@ -282,7 +282,9 @@ pub const COLOUR_PANEL_CONFIGURATION_DESCRIPTOR: &[u8] = &[
     0x07, 0x05, 0x01, 0x03, 0x40, 0x00, 0x0A, // interrupt OUT 0x01
 ];
 
-const COLOUR_PANEL_REPORT_ITEMS: &[u8] = &[
+/// The panel's report descriptor items without the zero padding: what an
+/// emulated panel declares ([`crate::EmulatedHidDevice::resolve_panel`]).
+pub const COLOUR_PANEL_REPORT_ITEMS: &[u8] = &[
     0x06, 0x00, 0xFF, // Usage Page (vendor-defined, 0xFF00)
     0x09, 0x01, // Usage (0x01)
     0xA1, 0x01, // Collection (Application)

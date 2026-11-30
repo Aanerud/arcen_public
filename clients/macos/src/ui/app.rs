@@ -8951,7 +8951,7 @@ impl ArcenApp {
         if actions.contains(&SettingsAction::PrepareDevice) {
             let ctx = ui.ctx().clone();
             self.native_tablet
-                .prepare(crate::platform_services::services(), move || {
+                .prepare(None, crate::platform_services::services(), move || {
                     ctx.request_repaint();
                 });
         }

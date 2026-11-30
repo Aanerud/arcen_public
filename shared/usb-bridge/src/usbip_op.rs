@@ -53,6 +53,7 @@ const STATUS_OK: u32 = 0;
 const STATUS_ERROR: u32 = 1;
 const DEVICE_DESCRIPTOR_LENGTH: usize = 18;
 const DESCRIPTOR_DEVICE: u8 = 1;
+const USB_CLASS_HID: u8 = 0x03;
 
 /// Why an op-phase value was refused or an endpoint misused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +229,55 @@ impl UsbipExportedDevice {
             configuration_value: configuration.configuration_value,
             configurations: device_descriptor[17],
             interfaces,
+        })
+    }
+
+    /// Describes a device from what a Deck claimed for it before any URB:
+    /// its ids, device class and speed, and one HID interface per claimed
+    /// report descriptor (`hid_interfaces`). The device's own descriptors
+    /// reach the client later through URBs. A client uses the busid, the
+    /// `devid` and the speed of the reply; the rest is what `usbip port`
+    /// shows. The configuration value is 1, the one configuration a bridged
+    /// device serves.
+    ///
+    /// # Errors
+    ///
+    /// [`UsbipOpError::InvalidConfiguration`] with no interface, or more
+    /// than 255.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_claim(
+        busid: UsbipBusId,
+        busnum: u16,
+        devnum: u16,
+        speed: UsbSpeed,
+        vendor_id: u16,
+        product_id: u16,
+        bcd_device: u16,
+        device_class: u8,
+        hid_interfaces: usize,
+    ) -> Result<Self, UsbipOpError> {
+        if hid_interfaces == 0 || u8::try_from(hid_interfaces).is_err() {
+            return Err(UsbipOpError::InvalidConfiguration);
+        }
+        let hid = UsbipInterfaceClass {
+            class: USB_CLASS_HID,
+            subclass: 0,
+            protocol: 0,
+        };
+        Ok(Self {
+            busid,
+            busnum,
+            devnum,
+            speed,
+            vendor_id,
+            product_id,
+            bcd_device,
+            class: device_class,
+            subclass: 0,
+            protocol: 0,
+            configuration_value: 1,
+            configurations: 1,
+            interfaces: vec![hid; hid_interfaces],
         })
     }
 

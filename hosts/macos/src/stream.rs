@@ -33,6 +33,8 @@ pub struct InputModeResults {
     pub tablet: arcen_protocol::messages::TabletModeResultMsg,
     /// The bridged tablet to present, when Native tablet is active (ADR 0022).
     pub native_tablet: Option<crate::bridged_tablet::AuthorizedTablet>,
+    /// What the handshake settled about forwarded HID devices (ADR 0030).
+    pub forwarding: crate::forwarded_devices::ForwardingTerms,
 }
 
 /// How long to wait for a frame before deciding the display is idle.
@@ -864,6 +866,18 @@ async fn send_tablet_output(
     if let Some(pointer) = pointer {
         pointer.observe(&output.positions);
         send_host_pen_pointer(writer, pointer, Instant::now()).await?;
+    }
+    // Each forwarded device's answer goes ahead of its first URB, on the
+    // same queue as the frames.
+    for record in output.usb {
+        enqueue(
+            writer,
+            match record {
+                crate::forwarded_devices::Outbound::Text(text) => Message::Text(text),
+                crate::forwarded_devices::Outbound::Binary(frame) => Message::Binary(frame),
+            },
+        )
+        .await?;
     }
     for frame in output.frames {
         enqueue(writer, Message::Binary(frame)).await?;
@@ -2473,6 +2487,7 @@ pub async fn stream(
         let (mut native_tablet, first) = crate::bridged_tablet::SessionTablet::start(
             input_mode_results.native_tablet.clone(),
             &input_mode_results.tablet,
+            &input_mode_results.forwarding,
         );
         // Where a pen this host reads itself puts the pointer, for a Deck
         // that draws its cursor at host positions (negotiated in the hello).
@@ -2557,6 +2572,13 @@ pub async fn stream(
                         && native_tablet.takes(bytes)
                     {
                         let output = native_tablet.on_deck_frame(bytes);
+                        send_tablet_output(&priority, output, input.as_mut(), host_pen_pointer.as_mut()).await?;
+                        continue;
+                    }
+                    if let Some(Ok(Message::Text(text))) = &message
+                        && let Some(record) = crate::bridged_tablet::SessionTablet::device_record(text)
+                    {
+                        let output = native_tablet.on_device_record(record);
                         send_tablet_output(&priority, output, input.as_mut(), host_pen_pointer.as_mut()).await?;
                         continue;
                     }
@@ -3252,6 +3274,7 @@ pub async fn stream_multi(
         let (mut native_tablet, first) = crate::bridged_tablet::SessionTablet::start(
             input_mode_results.native_tablet.clone(),
             &input_mode_results.tablet,
+            &input_mode_results.forwarding,
         );
         send_tablet_output(&priority, first, input.as_mut(), None).await?;
         // Only worth running when the Deck draws the pointer itself. In host
@@ -3333,6 +3356,13 @@ pub async fn stream_multi(
                         && native_tablet.takes(bytes)
                     {
                         let output = native_tablet.on_deck_frame(bytes);
+                        send_tablet_output(&priority, output, input.as_mut(), None).await?;
+                        continue;
+                    }
+                    if let Some(Ok(Message::Text(text))) = &message
+                        && let Some(record) = crate::bridged_tablet::SessionTablet::device_record(text)
+                    {
+                        let output = native_tablet.on_device_record(record);
                         send_tablet_output(&priority, output, input.as_mut(), None).await?;
                         continue;
                     }

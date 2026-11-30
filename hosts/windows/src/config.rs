@@ -208,7 +208,6 @@ fn resolve_optional_path(value: &mut Option<String>, base: &Path) {
 
 #[cfg(windows)]
 fn default_path() -> Option<PathBuf> {
-    std::env::var_os("ProgramData")?;
     Some(crate::paths::config_path())
 }
 

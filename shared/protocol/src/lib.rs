@@ -43,6 +43,7 @@ mod multi_monitor;
 pub mod refine;
 mod region_input;
 pub mod served_layout;
+pub mod usb_component;
 pub mod wire;
 
 pub use wire::{

@@ -7,8 +7,19 @@
 //! [`arcen_usb_client::start_responder`] → the verified pipe → the service.
 //!
 //! ```text
-//! forward_lab <host> [port] --pin-sha256 FP [--seconds N] [--state]
+//! forward_lab <host> [port] --pin-sha256 FP [--seconds N] [--state] [--log-dir DIR]
+//!             [--usb-forward gamepad|resolve-panel[,…]]
 //! ```
+//!
+//! `--usb-forward` ticks a forwarded device instead of asking for Native
+//! tablet: `DeckServices::start_usb_device_responder` →
+//! [`arcen_usb_client::start_responder`] with the device's ids and serial.
+//! Against a `console --emulate` service (`lab-emulate`) the service serves
+//! the emulated device of these ids. Several devices (comma-separated) are
+//! ticked at once, one component session each. `--seconds` after the start
+//! the first is unticked while the others stay; the run passes once the host
+//! attached every device and detached the first, and closing the session
+//! gives the others back (the service logs each release).
 //!
 //! Credentials: two lines (user, password) on standard input, never on the
 //! command line. Video is requested as H.264 and dropped undecoded (no
@@ -28,7 +39,22 @@ fn main() -> std::process::ExitCode {
         println!("action: {:?}", state.action());
         return std::process::ExitCode::SUCCESS;
     }
-    // The session engine's own log lines, on standard error (RUST_LOG).
+    // `--log-dir DIR`: the Deck's own log at Level 3 in DIR, as a Deck
+    // writes it, for `scripts/usb-forward-trace-diff.py`; otherwise the
+    // session engine's log lines on standard error (RUST_LOG).
+    if let Some(dir) = args
+        .iter()
+        .position(|arg| arg == "--log-dir")
+        .and_then(|index| args.get(index + 1))
+    {
+        let installed = arcen_deck_core::logging::init(arcen_deck_core::logging::LogInit {
+            profile: arcen_deck_core::logging::Profile::Debug,
+            dir: Some(std::path::PathBuf::from(dir)),
+            platform: arcen_telemetry::TelemetryPlatform::Windows,
+            start_facts: Vec::new(),
+        });
+        println!("forward_lab: Deck log in {installed:?}");
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -70,6 +96,7 @@ mod lab {
     use arcen_deck_core::DeckServices;
     use arcen_deck_core::clipboard::PlatformClipboard;
     use arcen_deck_core::decode::{DecodeCapabilities, DecoderBackendFamily};
+    use arcen_deck_core::hid_devices::{ForwardChoice, ForwardTick};
     use arcen_deck_core::microphone::{
         MicrophoneCancel, MicrophoneCaptureError, MicrophoneFrameSink, MicrophoneStream,
     };
@@ -77,20 +104,46 @@ mod lab {
         NetworkIdentityPermission, NetworkProbeResult, OutgoingInterface,
     };
     use arcen_deck_core::runtime::session::{
-        AuthSubmission, ConnectOptions, SessionCommand, SessionEvent, StreamProfile, spawn_session,
+        AuthSubmission, ConnectOptions, SessionCommand, SessionEvent, StreamProfile,
+        UsbDeviceCommand, spawn_session,
     };
     use arcen_deck_core::runtime::tls::{TlsTrustConfig, parse_fingerprint};
     use arcen_deck_core::runtime::usb::{BoxFuture, UsbTabletResponder};
     use arcen_input::CapabilityAvailability;
     use arcen_protocol::messages::{
         BuildIdentityMsg, ClientMonitor, CursorMode, DisplayColorMsg, TABLET_MODE_RESULT,
-        TabletModeMsg, TabletModeResultMsg, msg_type,
+        TabletModeMsg, TabletModeResultMsg, USB_DEVICE_RESULT, UsbDeviceResultMsg, msg_type,
     };
+    use arcen_usb_bridge::EmulatedHidKind;
 
     /// Only what a tablet proof needs: one 1920×1080 display, H.264
     /// advertised (frames are dropped), the component for Native tablet.
     #[derive(Debug)]
-    struct LabServices;
+    struct LabServices {
+        forwards: bool,
+    }
+
+    async fn traced(
+        outcome: impl std::future::Future<Output = Result<Box<dyn UsbTabletResponder>, String>>,
+    ) -> Result<Box<dyn UsbTabletResponder>, String> {
+        let started = std::time::Instant::now();
+        let outcome = outcome.await;
+        match &outcome {
+            Ok(responder) => {
+                let device = responder.device();
+                println!(
+                    "component: captured {:04x}:{:04x} serial={:?} ({} report descriptor(s)) in {} ms",
+                    device.vendor_id,
+                    device.product_id,
+                    device.serial_number,
+                    device.hid_report_descriptors.len(),
+                    started.elapsed().as_millis()
+                );
+            }
+            Err(error) => println!("component: refused: {error}"),
+        }
+        outcome
+    }
 
     impl DeckServices for LabServices {
         fn build_identity(&self) -> BuildIdentityMsg {
@@ -154,25 +207,22 @@ mod lab {
         }
         fn start_usb_tablet_responder(
             &self,
+            request: arcen_usb_bridge::component_ipc::CaptureRequest,
         ) -> BoxFuture<'static, Result<Box<dyn UsbTabletResponder>, String>> {
-            Box::pin(async {
-                let started = std::time::Instant::now();
-                let outcome = arcen_usb_client::start_responder().await;
-                match &outcome {
-                    Ok(responder) => {
-                        let device = responder.device();
-                        println!(
-                            "component: captured {:04x}:{:04x} ({} report descriptor(s)) in {} ms",
-                            device.vendor_id,
-                            device.product_id,
-                            device.hid_report_descriptors.len(),
-                            started.elapsed().as_millis()
-                        );
-                    }
-                    Err(error) => println!("component: refused: {error}"),
-                }
-                outcome
-            })
+            Box::pin(traced(arcen_usb_client::start_responder(request)))
+        }
+        fn start_usb_device_responder(
+            &self,
+            vendor_id: u16,
+            product_id: u16,
+            serial: Option<String>,
+        ) -> BoxFuture<'static, Result<Box<dyn UsbTabletResponder>, String>> {
+            Box::pin(traced(arcen_usb_client::start_responder(
+                arcen_usb_client::CaptureRequest::device(vendor_id, product_id, serial),
+            )))
+        }
+        fn forwards_usb_devices(&self) -> bool {
+            self.forwards
         }
     }
 
@@ -225,10 +275,13 @@ mod lab {
         port: u16,
         pin: &str,
         tablet_mode: TabletModeMsg,
+        usb_forward: ForwardChoice,
     ) -> Result<ConnectOptions, String> {
         Ok(ConnectOptions {
             display_refresh: None,
-            services: Arc::new(LabServices),
+            services: Arc::new(LabServices {
+                forwards: usb_forward != ForwardChoice::nothing(),
+            }),
             host,
             port,
             use_tls: true,
@@ -253,7 +306,7 @@ mod lab {
             canvas: arcen_deck_core::canvas::CanvasRequest::Unavailable,
             // A tool that cannot answer keeps the host's refusal.
             account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
-            usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+            usb_forward,
         })
     }
 
@@ -297,25 +350,79 @@ mod lab {
         Ok((host, port, pin, seconds))
     }
 
+    #[allow(clippy::too_many_lines)] // one linear lab script
     pub(crate) async fn run(args: &[String]) -> Result<(), String> {
         let (host, port, pin, seconds) = parse(args)?;
         let mut auth = Some(credentials()?);
         // `--light`: a control run with Tablet support instead of Native.
-        let tablet_mode = if args.iter().any(|arg| arg == "--light") {
+        let forward: Vec<EmulatedHidKind> = flag(args, "--usb-forward")
+            .map(|names| {
+                names
+                    .split(',')
+                    .map(|name| {
+                        EmulatedHidKind::parse(name).ok_or_else(|| {
+                            format!("--usb-forward {name}: gamepad or resolve-panel")
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let tablet_mode = if !forward.is_empty() || args.iter().any(|arg| arg == "--light") {
             TabletModeMsg::LocalTermination
         } else {
             TabletModeMsg::UsbTabletBridge
         };
-        let options = connect_options(host, port, &pin, tablet_mode)?;
+        let choice = forward
+            .iter()
+            .fold(ForwardChoice::nothing(), |choice, kind| {
+                let identity = kind.identity();
+                choice.with(ForwardTick::Device {
+                    vendor_id: identity.vendor_id,
+                    product_id: identity.product_id,
+                    serial: Some(kind.serial().to_owned()),
+                    tablet: false,
+                })
+            });
+        let options = connect_options(host, port, &pin, tablet_mode, choice)?;
         let started = std::time::Instant::now();
         let mut session = spawn_session(options);
         let mut accepted = None;
         let mut positions = 0_u64;
         let mut first_position = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        // Per device: (attached, detached).
+        let mut devices = vec![(false, false); forward.len()];
+        let index_of = |vendor_id: u16, product_id: u16| {
+            forward.iter().position(|kind| {
+                let identity = kind.identity();
+                (identity.vendor_id, identity.product_id) == (vendor_id, product_id)
+            })
+        };
+        let mut unticked = false;
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
         let outcome = loop {
             let wait = tokio::time::timeout_at(deadline, session.events.recv()).await;
-            let Ok(event) = wait else { break Ok(()) };
+            let Ok(event) = wait else {
+                // Untick the forwarded device, then wait for the host's
+                // answer before closing.
+                let Some(kind) = forward.first().copied().filter(|_| !unticked) else {
+                    break Ok(());
+                };
+                unticked = true;
+                let identity = kind.identity();
+                let _ =
+                    session
+                        .commands
+                        .send(SessionCommand::UsbDevice(UsbDeviceCommand::GiveBack {
+                            vendor_id: identity.vendor_id,
+                            product_id: identity.product_id,
+                            serial: Some(kind.serial().to_owned()),
+                            reason: "unticked by forward_lab".to_owned(),
+                        }));
+                println!("+{} ms unticked", started.elapsed().as_millis());
+                deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                continue;
+            };
             let Some(event) = event else {
                 break Err("session ended".to_owned());
             };
@@ -359,6 +466,30 @@ mod lab {
                     accepted =
                         Some(result.accepted && result.active == TabletModeMsg::UsbTabletBridge);
                 }
+                SessionEvent::Json(value) if msg_type(&value) == Some(USB_DEVICE_RESULT) => {
+                    let result: UsbDeviceResultMsg =
+                        serde_json::from_value(value).map_err(|error| error.to_string())?;
+                    println!(
+                        "+{} ms device result: {:04x}:{:04x} accepted={} generation={:?} reason={}",
+                        started.elapsed().as_millis(),
+                        result.vendor_id,
+                        result.product_id,
+                        result.accepted,
+                        result.generation,
+                        result.reason.as_str()
+                    );
+                    if let Some(index) = index_of(result.vendor_id, result.product_id) {
+                        let (attached, detached) = &mut devices[index];
+                        if result.accepted && result.generation.is_some() {
+                            *attached = true;
+                        } else if *attached {
+                            *detached = true;
+                            if unticked && index == 0 {
+                                break Ok(());
+                            }
+                        }
+                    }
+                }
                 SessionEvent::CursorPosition(_) => {
                     positions += 1;
                     first_position.get_or_insert(started.elapsed());
@@ -377,6 +508,21 @@ mod lab {
             first_position.map_or_else(|| "-".to_owned(), |at| at.as_millis().to_string())
         );
         outcome?;
+        if !forward.is_empty() {
+            for (kind, (attached, detached)) in forward.iter().zip(&devices) {
+                println!(
+                    "forward_lab device={} attached={attached} detached={detached}",
+                    kind.name()
+                );
+            }
+            if devices.iter().any(|(attached, _)| !attached) {
+                return Err("the host never attached every forwarded device".to_owned());
+            }
+            if !devices[0].1 {
+                return Err("the host never detached the unticked device".to_owned());
+            }
+            return Ok(());
+        }
         match accepted {
             Some(true) => Ok(()),
             Some(false) => Err("the Pier did not accept Native tablet".to_owned()),

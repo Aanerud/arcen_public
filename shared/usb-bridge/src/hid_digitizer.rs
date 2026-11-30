@@ -660,6 +660,24 @@ pub(crate) struct InputUsage {
     pub(crate) application: Option<u16>,
 }
 
+/// The usage that names one collection (Application, Physical, Logical or
+/// any other type, at any depth), and its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CollectionUsage {
+    pub(crate) page: u16,
+    pub(crate) usage: u16,
+    /// The collection type byte: `0x00` Physical, `0x01` Application,
+    /// `0x02` Logical, and so on.
+    pub(crate) kind: u8,
+}
+
+impl CollectionUsage {
+    /// Physical (`0x00`).
+    pub(crate) const PHYSICAL: u8 = 0x00;
+    /// Application (`0x01`).
+    pub(crate) const APPLICATION: u8 = 0x01;
+}
+
 // Independent observed facts about one collection, not a state machine.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default)]
@@ -821,6 +839,9 @@ struct DescriptorParser {
     typed_applications: Vec<Option<u16>>,
     /// Every Input item's usages, constant ones included.
     inputs: Vec<InputUsage>,
+    /// The usage of every collection, of any type and at any depth, in the
+    /// order they open.
+    collection_usages: Vec<CollectionUsage>,
 }
 
 impl DescriptorParser {
@@ -926,6 +947,11 @@ impl DescriptorParser {
             self.typed_applications.last().copied().flatten()
         };
         self.typed_applications.push(typed_application);
+        self.collection_usages.push(CollectionUsage {
+            page,
+            usage,
+            kind: kind.to_le_bytes()[0],
+        });
         let application = self.depth == 0 || kind & 0xFF == COLLECTION_APPLICATION;
         if application {
             if self.summary.collections.len() + self.applications.len() >= MAX_TOP_LEVEL_COLLECTIONS
@@ -1080,6 +1106,20 @@ pub fn parse_report_descriptor(
 pub(crate) fn parse_with_inputs(
     bytes: &[u8],
 ) -> Result<(ReportDescriptorSummary, Vec<InputUsage>), HidDescriptorError> {
+    parse_with_collections(bytes).map(|(summary, inputs, _)| (summary, inputs))
+}
+
+/// [`parse_with_inputs`], with the usage of every collection at any depth.
+pub(crate) fn parse_with_collections(
+    bytes: &[u8],
+) -> Result<
+    (
+        ReportDescriptorSummary,
+        Vec<InputUsage>,
+        Vec<CollectionUsage>,
+    ),
+    HidDescriptorError,
+> {
     if bytes.is_empty() {
         return Err(HidDescriptorError::Empty);
     }
@@ -1132,7 +1172,7 @@ pub(crate) fn parse_with_inputs(
     if parser.depth != 0 {
         return Err(HidDescriptorError::UnterminatedCollection);
     }
-    Ok((parser.summary, parser.inputs))
+    Ok((parser.summary, parser.inputs, parser.collection_usages))
 }
 
 /// Why a device is not a pen tablet. Every variant fails closed.

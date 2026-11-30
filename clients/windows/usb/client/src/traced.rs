@@ -89,4 +89,14 @@ impl UsbTabletResponder for TracedResponder {
         forward.detached("the session ended");
         inner.shutdown()
     }
+
+    fn hold(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let held = self.inner.hold().await;
+            if held {
+                self.forward.detached("held for the next connection");
+            }
+            held
+        })
+    }
 }

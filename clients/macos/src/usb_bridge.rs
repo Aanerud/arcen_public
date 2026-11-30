@@ -12,6 +12,7 @@
 use arcen_input::{PenEvent, PenTool};
 use arcen_protocol::messages::{UsbHardDeviceMsg, UsbHidReportDescriptorMsg};
 use arcen_protocol::{encode_usb_urb_complete, UsbUrbCompletionHeader, UsbUrbSubmitHeader};
+use arcen_usb_bridge::component_ipc::CaptureRequest;
 use arcen_usb_bridge::{
     ControlResponse, PenSample, PenSwitch, PenSwitches, SyntheticTabletDevice, TransferDirection,
     TransferKind, UrbId, UrbStatus, UsbSpeed, ARCEN_LAB_PRODUCT_ID, ARCEN_LAB_VENDOR_ID,
@@ -46,9 +47,53 @@ impl UsbHardResponder {
     /// Deck deliberately does not capture the device in-process: that would
     /// require running the whole app as root, which leaves its per-user
     /// configuration owned by root (ADR 0011).
-    pub async fn start() -> Result<Self, String> {
+    pub async fn start(request: CaptureRequest) -> Result<Self, String> {
+        Self::started(Self::start_mode(&request).await)
+    }
+
+    /// Captures the ticked device that is not a tablet, by its ids and
+    /// serial number, through the privileged helper. Lab builds forward the
+    /// selected emulated device instead (`--usb-emulate
+    /// gamepad|resolve-panel`).
+    pub async fn start_device(
+        vendor_id: u16,
+        product_id: u16,
+        serial: Option<String>,
+    ) -> Result<Self, String> {
+        let mode = match Self::emulated_device_mode(vendor_id, product_id, serial.as_deref()) {
+            Some(mode) => mode,
+            None => Self::helper_mode(&CaptureRequest::device(vendor_id, product_id, serial)).await,
+        };
+        Self::started(mode)
+    }
+
+    #[cfg_attr(not(feature = "usb-emulate-lab"), allow(unused_variables))]
+    fn emulated_device_mode(
+        vendor_id: u16,
+        product_id: u16,
+        serial: Option<&str>,
+    ) -> Option<Result<ResponderMode, String>> {
+        #[cfg(feature = "usb-emulate-lab")]
+        if let Some((device, playback)) = crate::usb_emulate::selected() {
+            if let Some(kind) = device.forwarded() {
+                let identity = kind.identity();
+                let named = identity.vendor_id == vendor_id
+                    && identity.product_id == product_id
+                    && serial.is_none_or(|serial| serial == kind.serial());
+                if named {
+                    return Some(
+                        crate::usb_emulate::EmulatedResponder::start(device, playback)
+                            .map(|emulated| ResponderMode::Emulated(Box::new(emulated))),
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    fn started(mode: Result<ResponderMode, String>) -> Result<Self, String> {
         use arcen_usb_bridge::forward_trace::{ForwardRoute, ForwardSide};
-        let mode = Self::start_mode().await.inspect_err(|reason| {
+        let mode = mode.inspect_err(|reason| {
             arcen_observability::usb_forward::capture_failed(ForwardSide::Deck, None, reason);
         })?;
         let route = match &mode {
@@ -79,9 +124,9 @@ impl UsbHardResponder {
         Ok(Self { mode, forward })
     }
 
-    async fn start_mode() -> Result<ResponderMode, String> {
+    async fn start_mode(request: &CaptureRequest) -> Result<ResponderMode, String> {
         #[cfg(feature = "usb-emulate-lab")]
-        if let Some((device, playback)) = crate::usb_emulate::selected() {
+        if let Some((device, playback)) = crate::usb_emulate::selected_tablet() {
             return Ok(ResponderMode::Emulated(Box::new(
                 crate::usb_emulate::EmulatedResponder::start(device, playback)?,
             )));
@@ -89,6 +134,11 @@ impl UsbHardResponder {
         if std::env::var("ARCEN_USB_HARD_SYNTHETIC").ok().as_deref() == Some("1") {
             return Ok(ResponderMode::Synthetic(LabUsbTablet::default()));
         }
+        Self::helper_mode(request).await
+    }
+
+    /// The privileged helper's capture of the device `request` names.
+    async fn helper_mode(request: &CaptureRequest) -> Result<ResponderMode, String> {
         let socket = std::env::var("ARCEN_USB_HELPER_SOCKET")
             .unwrap_or_else(|_| crate::usb_helper_client::DEFAULT_SOCKET.to_owned());
 
@@ -98,14 +148,16 @@ impl UsbHardResponder {
         // every session after that.
         ensure_helper_installed(&socket)?;
 
-        let client = crate::usb_helper_client::connect(&socket).await?;
+        let client = crate::usb_helper_client::connect(&socket, request).await?;
         tracing::info!(
             target: crate::logging::target::USB,
             socket = %socket,
             vendor_id = client.device().vendor_id,
             product_id = client.device().product_id,
             backend = client.backend(),
-            "privileged USB helper captured the device for Hard USB"
+            request = %request.describe(),
+            hold = client.can_hold(),
+            "privileged USB helper captured the device"
         );
         Ok(ResponderMode::Helper(Box::new(client)))
     }
@@ -229,6 +281,21 @@ impl UsbHardResponder {
             Err(reason) => self.forward.failed(reason),
         }
         result
+    }
+
+    /// Keeps the device captured for the next connection, with nothing in
+    /// flight (the helper or the emulated device); `false` when it cannot.
+    pub async fn hold(&mut self) -> bool {
+        let held = match &mut self.mode {
+            ResponderMode::Helper(client) => client.hold().await,
+            #[cfg(feature = "usb-emulate-lab")]
+            ResponderMode::Emulated(emulated) => emulated.hold().await,
+            ResponderMode::Synthetic(_) => false,
+        };
+        if held {
+            self.forward.detached("held for the next connection");
+        }
+        held
     }
 
     pub async fn shutdown(self) {
@@ -456,5 +523,9 @@ impl arcen_deck_core::runtime::usb::UsbTabletResponder for UsbHardResponder {
 
     fn shutdown(self: Box<Self>) -> arcen_deck_core::runtime::usb::BoxFuture<'static, ()> {
         Box::pin(Self::shutdown(*self))
+    }
+
+    fn hold(&mut self) -> arcen_deck_core::runtime::usb::BoxFuture<'_, bool> {
+        Box::pin(Self::hold(self))
     }
 }

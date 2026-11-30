@@ -66,7 +66,8 @@ async fn startup_debug_diagnostics() -> StartupDiagnostics {
 }
 
 async fn query_firewall_rule() -> Result<FirewallRuleSummary, String> {
-    let mut command = tokio::process::Command::new("netsh.exe");
+    let mut command =
+        tokio::process::Command::new(crate::system_paths::system32().join("netsh.exe"));
     command.kill_on_drop(true);
     let output = command
         .args([

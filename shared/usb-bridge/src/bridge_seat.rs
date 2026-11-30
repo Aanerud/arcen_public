@@ -27,13 +27,21 @@
 //!   subtree stays on `seat0`, its input nodes carry [`XORG_BRIDGE_TAG`]
 //!   alone (every X server ignores it, a dedicated desktop's own class
 //!   re-admits only its own tag) and `LIBINPUT_IGNORE_DEVICE`, and its
-//!   `hidraw`, `event` and `js` nodes belong to the session's user, mode
-//!   `0600` ([`BridgeSeat::Forwarded`]). The adapter proves every running X
+//!   `hidraw`, `event` and `js` nodes and the device's own USB node
+//!   (`/dev/bus/usb/…`, which usbfs lets its opener claim an interface
+//!   through) belong to the session's user, mode `0600`
+//!   ([`BridgeSeat::Forwarded`]). The adapter proves every running X
 //!   server ignores it ([`x11_forwarded_isolation_in_force`]) and that the
 //!   host's drivers made no keyboard or pointer of it
 //!   ([`forwarded_node_role`]).
 //!
-//! Every rule strips `uaccess`, so no logind ACL ever reaches the device.
+//! Every rule strips `uaccess`, so no logind ACL ever reaches the device. A
+//! forwarded device's rule assigns its own tag ([`FORWARDED_UDEV_TAG`],
+//! `TAG=`), which clears every tag the earlier rules gave it, the sticky
+//! ones too: systemd 247 and later keep a tag a rule removes with `TAG-=`
+//! (it leaves only the current set), and `73-seat-late.rules` matches
+//! sticky tags, so `70-uaccess.rules`' `uaccess` on a joystick or an A/V
+//! production controller would still give the console user an ACL.
 //! This module owns the portable parts: names, the port's sysfs path prefix,
 //! the rule text, which device paths it assigns, the fail-closed check of
 //! the udev database, the Xorg classes, and the check that every running X
@@ -54,6 +62,11 @@ pub const RULE_FILE_SUFFIX: &str = ".rules";
 pub const X11_SESSION_PREFIX: &str = "arcen-x11-";
 /// Seat name prefix of a native Wayland desktop seat (ADR 0015).
 pub const NATIVE_SEAT_PREFIX: &str = "seat-arcen-pen-";
+/// The one udev tag a forwarded device's nodes carry: the rule assigns it
+/// (`TAG=`), which removes every tag earlier rules gave them, sticky
+/// (`G:`) and current (`Q:`) alike, on every systemd from 239 to 256
+/// (`device_cleanup_tags`). Its presence proves the rule applied.
+pub const FORWARDED_UDEV_TAG: &str = "arcen_forwarded";
 /// Name prefix of a forwarded HID device's bridge
 /// (`arcen-hid-<uid>-<16 hex>`; not a seat).
 pub const FORWARDED_PREFIX: &str = "arcen-hid-";
@@ -363,10 +376,11 @@ pub fn udev_rule(prefix: &str, seat: &BridgeSeat) -> Result<String, BridgeSeatEr
                  seat0's consoles"
             ),
             format!(
-                "TAG-=\"uaccess\", TAG-=\"seat\", TAG-=\"power-switch\"\n\
+                "TAG=\"{FORWARDED_UDEV_TAG}\"\n\
                  SUBSYSTEM==\"input\", ENV{{ID_INPUT.tags}}=\"{XORG_BRIDGE_TAG}\", ENV{{LIBINPUT_IGNORE_DEVICE}}=\"1\"\n\
                  SUBSYSTEM==\"input\", KERNEL==\"event*|js*\", OWNER:=\"{uid}\", GROUP:=\"root\", MODE:=\"0600\"\n\
-                 SUBSYSTEM==\"hidraw\", OWNER:=\"{uid}\", GROUP:=\"root\", MODE:=\"0600\"\n"
+                 SUBSYSTEM==\"hidraw\", OWNER:=\"{uid}\", GROUP:=\"root\", MODE:=\"0600\"\n\
+                 SUBSYSTEM==\"usb\", ENV{{DEVTYPE}}==\"usb_device\", OWNER:=\"{uid}\", GROUP:=\"root\", MODE:=\"0600\"\n"
             ),
         ),
     };
@@ -443,11 +457,35 @@ pub fn verify_seat(udev_database: &str, seat: &BridgeSeat) -> bool {
                 tagged.is_empty()
             };
             confined
+                && has_tag(FORWARDED_UDEV_TAG)
                 && seats.iter().all(|name| *name == "seat0")
                 && !has_tag("seat")
                 && !has_tag("power-switch")
         }
     }
+}
+
+/// Whether a node's POSIX access ACL (the `system.posix_acl_access`
+/// extended attribute, Linux's xattr format) gives anyone but the owner,
+/// the owning group and others access: a named user or group entry
+/// (logind's `uaccess` grants one). Anything that does not parse counts as
+/// granting.
+#[must_use]
+pub fn access_acl_names_anyone(acl: &[u8]) -> bool {
+    const VERSION: u32 = 2;
+    const ENTRY: usize = 8;
+    const ACL_USER: u16 = 0x02;
+    const ACL_GROUP: u16 = 0x08;
+    let Some((header, entries)) = acl.split_first_chunk::<4>() else {
+        return true;
+    };
+    if u32::from_le_bytes(*header) != VERSION || entries.len() % ENTRY != 0 {
+        return true;
+    }
+    entries.chunks_exact(ENTRY).any(|entry| {
+        let tag = u16::from_le_bytes([entry[0], entry[1]]);
+        matches!(tag, ACL_USER | ACL_GROUP)
+    })
 }
 
 /// What the host's drivers made of a forwarded device's input node, from
@@ -718,12 +756,29 @@ pub struct ForwardedHidFunction {
     pub driver: Option<String>,
 }
 
-/// One `hidraw`, `event` or `js` node of a forwarded device, as the adapter
-/// read it.
+/// What one node of a forwarded device is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardedNodeKind {
+    /// `/dev/hidraw<N>`.
+    Hidraw,
+    /// `/dev/input/event<N>`.
+    Event,
+    /// `/dev/input/js<N>`.
+    Joystick,
+    /// The device's own USB node, `/dev/bus/usb/<bus>/<device>`: whoever
+    /// opens it can claim the device's interfaces through usbfs and read or
+    /// drive it past every HID node, so it is the session user's alone as
+    /// they are.
+    UsbDevice,
+}
+
+/// One `hidraw`, `event`, `js` or USB node of a forwarded device, as the
+/// adapter read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardedNodeFacts {
-    /// `hidraw3`, `event7`, `js0`.
+    /// `hidraw3`, `event7`, `js0`, `bus/usb/003/002`.
     pub name: String,
+    pub kind: ForwardedNodeKind,
     /// Its udev database entry; `None` until udev processed it.
     pub udev_database: Option<String>,
     /// An `event` node's `capabilities/key` bitmap (`None` for other
@@ -732,19 +787,24 @@ pub struct ForwardedNodeFacts {
     /// Whether its device node exists, is the device and belongs to the
     /// session's user alone (mode `0600`); `None` until the node exists.
     pub owned: Option<bool>,
+    /// The node's POSIX access ACL (`system.posix_acl_access`), when it has
+    /// one; any named user or group in it refuses the device
+    /// ([`access_acl_names_anyone`]).
+    pub access_acl: Option<Vec<u8>>,
 }
 
 impl ForwardedNodeFacts {
     fn is_event(&self) -> bool {
-        self.name.starts_with("event")
+        self.kind == ForwardedNodeKind::Event
     }
 }
 
 /// What the proof of a forwarded device's nodes says now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardedProof {
-    /// Not settled yet (no node, a function no driver bound yet, a node udev
-    /// has not processed or owned yet): look again until the deadline.
+    /// Not settled yet (no node, no USB node, a function no driver bound
+    /// yet, a node udev has not processed or owned yet): look again until
+    /// the deadline.
     Pending(String),
     /// Every node and function is the session user's, and nothing is a
     /// keyboard or pointer.
@@ -806,6 +866,16 @@ pub fn prove_forwarded(
                         seat.seat_name()
                     ));
                 }
+                if node
+                    .access_acl
+                    .as_deref()
+                    .is_some_and(access_acl_names_anyone)
+                {
+                    return ForwardedProof::Refused(format!(
+                        "{} has an access control list for another user or group",
+                        node.name
+                    ));
+                }
             }
             None => {
                 pending.get_or_insert_with(|| format!("udev has not processed {} yet", node.name));
@@ -826,6 +896,14 @@ pub fn prove_forwarded(
     if functions.is_empty() || nodes.is_empty() {
         return ForwardedProof::Pending(
             "the forwarded device presented no HID function or node yet".to_owned(),
+        );
+    }
+    if !nodes
+        .iter()
+        .any(|node| node.kind == ForwardedNodeKind::UsbDevice)
+    {
+        return ForwardedProof::Pending(
+            "the forwarded device's USB node is not there yet".to_owned(),
         );
     }
     pending.map_or(ForwardedProof::Proved, ForwardedProof::Pending)
@@ -1290,7 +1368,8 @@ mod tests {
         assert!(rule.contains("ACTION==\"remove\", GOTO="));
         assert!(rule.contains(&format!("DEVPATH==\"{PORT}\", GOTO=")));
         assert!(rule.contains(&format!("DEVPATH==\"{PORT}/*\", GOTO=")));
-        assert!(rule.contains("TAG-=\"uaccess\""));
+        // `uaccess` goes: removed, or cleared with every tag (forwarded).
+        assert!(rule.contains("TAG-=\"uaccess\"") || rule.contains("TAG=\"arcen_forwarded\""));
         assert!(rule.contains("ATTR{power/control}=\"on\""));
         assert!(is_bridge_rule_text(&format!(
             "# arcen-owner-pid: 7\n{rule}"
@@ -1809,7 +1888,14 @@ mod tests {
 
         let rule = udev_rule(PORT, &seat).unwrap();
         assert_common_rule_shape(&rule);
-        assert!(rule.contains("TAG-=\"uaccess\", TAG-=\"seat\", TAG-=\"power-switch\""));
+        // One tag assigned, which clears every earlier one, sticky too: a
+        // joystick's `uaccess` from 70-uaccess.rules and the `seat` 71-seat
+        // adds for it. `TAG-=` would leave the sticky ones.
+        assert!(rule.contains(
+            "LABEL=\"arcen_usb_bridge_hid_1000_deadbeef00010203_apply\"\nTAG=\"arcen_forwarded\"\n"
+        ));
+        assert!(!rule.contains("TAG-="));
+        assert!(!rule.contains("TAG+="));
         // The bridge tag alone: every X server's class ignores it, and no
         // desktop's own class re-admits it.
         assert!(rule.contains(
@@ -1823,11 +1909,29 @@ mod tests {
                 "SUBSYSTEM==\"hidraw\", OWNER:=\"1000\", GROUP:=\"root\", MODE:=\"0600\""
             )
         );
+        // The device's own usbfs node too: no other local user opens it and
+        // claims an interface, whatever mode a rule gave the vendor's ID.
+        assert!(rule.contains(
+            "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", OWNER:=\"1000\", GROUP:=\"root\", MODE:=\"0600\""
+        ));
         assert!(!rule.contains("ID_SEAT"));
         assert!(!rule.contains("arcen_bridge_"));
 
-        let input = "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\n";
+        let input = "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\nG:arcen_forwarded\nQ:arcen_forwarded\n";
         assert!(verify_seat(input, &seat));
+        // systemd before 247 writes no current tags.
+        assert!(verify_seat(
+            &input.replace("Q:arcen_forwarded\n", ""),
+            &seat
+        ));
+        // Without the rule's tag the rule did not apply.
+        assert!(!verify_seat(
+            &input.replace("G:arcen_forwarded\nQ:arcen_forwarded\n", ""),
+            &seat
+        ));
+        // What systemd 252 wrote under the old `TAG-=` rule: the sticky
+        // `uaccess` and `seat` stayed, and 73-seat-late gave an ACL.
+        assert!(!verify_seat(&format!("{input}G:uaccess\nG:seat\n"), &seat));
         assert!(verify_seat(&format!("{input}E:ID_SEAT=seat0\n"), &seat));
         assert!(!verify_seat(&format!("{input}G:uaccess\n"), &seat));
         assert!(!verify_seat(&format!("{input}G:seat\n"), &seat));
@@ -1841,8 +1945,10 @@ mod tests {
             &seat
         ));
         // A hidraw node has no input properties, and must not have any.
-        assert!(verify_seat("E:DEVNAME=/dev/hidraw3\n", &seat));
-        assert!(!verify_seat("E:DEVNAME=/dev/hidraw3\nG:uaccess\n", &seat));
+        let hidraw = "E:DEVNAME=/dev/hidraw3\nG:arcen_forwarded\n";
+        assert!(verify_seat(hidraw, &seat));
+        assert!(!verify_seat(&format!("{hidraw}G:uaccess\n"), &seat));
+        assert!(!verify_seat("E:DEVNAME=/dev/hidraw3\n", &seat));
         assert!(!verify_seat(input, &x11()));
 
         assert_eq!(forwarded_node_role(input), Ok(()));
@@ -1907,17 +2013,30 @@ mod tests {
             name: name.to_owned(),
             driver: Some(FORWARDED_HID_DRIVER.to_owned()),
         };
-        let pad_db = "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\n";
+        let pad_db = "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\nG:arcen_forwarded\n";
         // A game pad's event node has buttons above BTN_MISC only.
         let buttons = "7fdb000000000000 0 0 0 0";
         let node = |name: &str, database: Option<&str>, keys: Option<&str>| ForwardedNodeFacts {
             name: name.to_owned(),
+            kind: match name.trim_end_matches(|c: char| c.is_ascii_digit()) {
+                "hidraw" => ForwardedNodeKind::Hidraw,
+                "event" => ForwardedNodeKind::Event,
+                "js" => ForwardedNodeKind::Joystick,
+                _ => ForwardedNodeKind::UsbDevice,
+            },
             udev_database: database.map(str::to_owned),
             key_bitmap: keys.map(str::to_owned),
             owned: Some(true),
+            access_acl: None,
         };
+        let usb_db = "E:DEVNAME=/dev/bus/usb/003/002\nE:DEVTYPE=usb_device\nG:arcen_forwarded\n";
         let pad = [
-            node("hidraw3", Some("E:DEVNAME=/dev/hidraw3\n"), None),
+            node("bus/usb/003/002", Some(usb_db), None),
+            node(
+                "hidraw3",
+                Some("E:DEVNAME=/dev/hidraw3\nG:arcen_forwarded\n"),
+                None,
+            ),
             node("event7", Some(pad_db), Some(buttons)),
             node("js0", Some(pad_db), None),
         ];
@@ -1928,9 +2047,29 @@ mod tests {
         );
         // A vendor panel: hidraw alone.
         assert_eq!(
-            prove_forwarded(&functions, &pad[..1], &seat, 64),
+            prove_forwarded(&functions, &pad[..2], &seat, 64),
             ForwardedProof::Proved
         );
+        // Its USB node not there yet: the proof waits for it.
+        assert!(matches!(
+            prove_forwarded(&functions, &pad[1..], &seat, 64),
+            ForwardedProof::Pending(_)
+        ));
+        // A USB node another rule left open (`MODE:="0666"` for the vendor)
+        // never proves; one that still carries `uaccess`, or an ACL that
+        // names another user, is refused.
+        let mut open = pad.to_vec();
+        open[0].owned = Some(false);
+        assert!(matches!(
+            prove_forwarded(&functions, &open, &seat, 64),
+            ForwardedProof::Pending(_)
+        ));
+        let mut tagged = pad.to_vec();
+        tagged[0].udev_database = Some(format!("{usb_db}G:uaccess\n"));
+        assert!(matches!(
+            prove_forwarded(&functions, &tagged, &seat, 64),
+            ForwardedProof::Refused(_)
+        ));
         // Still settling.
         assert!(matches!(
             prove_forwarded(&functions, &[], &seat, 64),
@@ -1952,7 +2091,7 @@ mod tests {
         let mut grown = pad.to_vec();
         grown.push(node(
             "event8",
-            Some("E:ID_INPUT=1\nE:ID_INPUT_KEYBOARD=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\n"),
+            Some("E:ID_INPUT=1\nE:ID_INPUT_KEYBOARD=1\nE:ID_INPUT.tags=arcen_bridge\nE:LIBINPUT_IGNORE_DEVICE=1\nG:arcen_forwarded\n"),
             Some("ffffffff"),
         ));
         grown.push(node("event9", None, Some("ffffffff")));
@@ -1979,10 +2118,57 @@ mod tests {
         assert!(reason.contains("logitech-djreceiver"), "{reason}");
         // A node off the bridge rule.
         let mut off = pad.to_vec();
-        off[1].udev_database = Some(pad_db.replace("E:LIBINPUT_IGNORE_DEVICE=1\n", ""));
+        off[2].udev_database = Some(pad_db.replace("E:LIBINPUT_IGNORE_DEVICE=1\n", ""));
         assert!(matches!(
             prove_forwarded(&functions, &off, &seat, 64),
             ForwardedProof::Refused(_)
         ));
+        // A node whose ACL names the console user (logind's `uaccess`):
+        // refused at once, whatever the mode says.
+        let acl = |entries: &[(u16, u16, u32)]| {
+            let mut bytes = 2_u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in entries {
+                bytes.extend_from_slice(&tag.to_le_bytes());
+                bytes.extend_from_slice(&perm.to_le_bytes());
+                bytes.extend_from_slice(&id.to_le_bytes());
+            }
+            bytes
+        };
+        let owner_only = acl(&[
+            (0x01, 6, u32::MAX),
+            (0x04, 0, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        let console_user = acl(&[
+            (0x01, 6, u32::MAX),
+            (0x02, 6, 1001),
+            (0x04, 0, u32::MAX),
+            (0x10, 6, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        assert!(!access_acl_names_anyone(&owner_only));
+        assert!(access_acl_names_anyone(&console_user));
+        assert!(access_acl_names_anyone(&acl(&[(0x08, 4, 10)])));
+        assert!(access_acl_names_anyone(&[2, 0, 0]), "malformed counts");
+        assert!(access_acl_names_anyone(&owner_only[1..]), "bad version");
+        let mut with_acl = pad.to_vec();
+        with_acl[3].access_acl = Some(owner_only);
+        assert_eq!(
+            prove_forwarded(&functions, &with_acl, &seat, 64),
+            ForwardedProof::Proved
+        );
+        with_acl[3].access_acl = Some(console_user.clone());
+        let ForwardedProof::Refused(reason) = prove_forwarded(&functions, &with_acl, &seat, 64)
+        else {
+            panic!("refused");
+        };
+        assert!(reason.contains("access control list"), "{reason}");
+        let mut usb_acl = pad.to_vec();
+        usb_acl[0].access_acl = Some(console_user);
+        let ForwardedProof::Refused(reason) = prove_forwarded(&functions, &usb_acl, &seat, 64)
+        else {
+            panic!("refused");
+        };
+        assert!(reason.contains("bus/usb/003/002"), "{reason}");
     }
 }

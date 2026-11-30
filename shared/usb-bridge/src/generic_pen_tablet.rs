@@ -354,6 +354,13 @@ impl EmulatedUsbFunction for GenericPenTablet {
     fn has_alternate(&self, interface: InterfaceNumber, alternate: AlternateSetting) -> bool {
         interface.0 == 0 && alternate.0 == 0
     }
+
+    fn raw_descriptors(&self) -> Option<crate::RawDescriptors> {
+        Some(crate::RawDescriptors {
+            device: Self::device_descriptor().to_vec(),
+            configuration: self.configuration_descriptor(),
+        })
+    }
 }
 
 fn truncate(mut data: Vec<u8>, requested: u16) -> ControlResponse {

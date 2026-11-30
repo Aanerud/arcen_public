@@ -30,6 +30,8 @@ pub struct RegistryUsbDevice {
     /// `UsbExclusiveOwner`: the process or service holding an exclusive
     /// session to the device, if any.
     pub exclusive_owner: Option<String>,
+    /// Its serial number string (`USB Serial Number`), when it has one.
+    pub serial: Option<String>,
 }
 
 impl RegistryUsbDevice {
@@ -380,6 +382,7 @@ mod tests {
             device_class: Some(0),
             speed: Some(UsbSpeed::Full),
             exclusive_owner: None,
+            serial: None,
         }
     }
 

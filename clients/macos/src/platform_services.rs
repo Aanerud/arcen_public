@@ -215,18 +215,46 @@ impl DeckServices for MacDeckServices {
     #[cfg(feature = "native-tablet")]
     fn start_usb_tablet_responder(
         &self,
+        request: arcen_usb_bridge::component_ipc::CaptureRequest,
     ) -> arcen_deck_core::runtime::usb::BoxFuture<
         'static,
         Result<Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>, String>,
     > {
-        Box::pin(async {
-            crate::usb_bridge::UsbHardResponder::start()
+        Box::pin(async move {
+            crate::usb_bridge::UsbHardResponder::start(request)
                 .await
                 .map(|responder| {
                     Box::new(responder)
                         as Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>
                 })
         })
+    }
+
+    #[cfg(feature = "native-tablet")]
+    fn start_usb_device_responder(
+        &self,
+        vendor_id: u16,
+        product_id: u16,
+        serial: Option<String>,
+    ) -> arcen_deck_core::runtime::usb::BoxFuture<
+        'static,
+        Result<Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>, String>,
+    > {
+        Box::pin(async move {
+            crate::usb_bridge::UsbHardResponder::start_device(vendor_id, product_id, serial)
+                .await
+                .map(|responder| {
+                    Box::new(responder)
+                        as Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>
+                })
+        })
+    }
+
+    /// The privileged helper captures any ticked device the shared
+    /// classifier admits; one that predates device requests refuses it
+    /// visibly.
+    fn forwards_usb_devices(&self) -> bool {
+        cfg!(feature = "native-tablet")
     }
 
     /// The I/O Registry's HID devices, read without opening any.

@@ -54,7 +54,31 @@ fn instance_id(set: &DeviceSet, data: &SP_DEVINFO_DATA) -> Option<String> {
 
 /// Instance IDs of every present device on the USB enumerator.
 pub(crate) fn present_usb_instances() -> Result<Vec<String>, String> {
-    let enumerator = wide("USB");
+    present_instances("USB")
+}
+
+/// The models with a pen digitizer collection present, read from the HID
+/// collection device nodes' hardware IDs; nothing is opened.
+pub(crate) fn pen_tablet_models() -> Vec<arcen_usb_bridge::winusb_package::TabletModel> {
+    let mut models = Vec::new();
+    for instance in present_instances("HID").unwrap_or_default() {
+        let Ok(ids) = hardware_ids(&instance) else {
+            continue;
+        };
+        if let Some((model, page, usage)) =
+            arcen_usb_bridge::winusb_package::hid_collection_ids(&ids)
+            && arcen_usb_bridge::names_pen_digitizer(page, usage)
+            && !models.contains(&model)
+        {
+            models.push(model);
+        }
+    }
+    models
+}
+
+/// Instance IDs of every present device on one enumerator.
+fn present_instances(enumerator: &str) -> Result<Vec<String>, String> {
+    let enumerator = wide(enumerator);
     // SAFETY: a null class with DIGCF_ALLCLASSES and a valid enumerator string.
     let set = DeviceSet(
         unsafe {
@@ -65,7 +89,7 @@ pub(crate) fn present_usb_instances() -> Result<Vec<String>, String> {
                 DIGCF_PRESENT | DIGCF_ALLCLASSES,
             )
         }
-        .map_err(|error| format!("list USB devices: {error}"))?,
+        .map_err(|error| format!("list devices: {error}"))?,
     );
     let mut out = Vec::new();
     for index in 0.. {

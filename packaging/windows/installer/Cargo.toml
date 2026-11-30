@@ -41,6 +41,10 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+[build-dependencies]
+# Checks the embedded usbip-win2 installer against its pinned SHA-256.
+sha2.workspace = true
+
 [dev-dependencies]
 # Builds the certificates earlier installers issued, for adoption tests.
 rcgen = "=0.14.8"

@@ -4,17 +4,19 @@
 //! (ADR 0019).
 //!
 //! A helper built with the feature captures with `IOUSBHost` ([`capture`]):
-//! the tablet is chosen from the I/O Registry alone, captured with
-//! `DeviceCapture`, and bridged through the same shared engine the libusb
-//! backend uses (`PhysicalDevice::bridge_iousbhost`). The feature also adds
+//! the device the Deck asked for (a ticked tablet, or a ticked device the
+//! shared classifier forwards) is chosen from the I/O Registry alone,
+//! captured with `DeviceCapture`, and bridged through the same shared
+//! engine the libusb backend uses (`PhysicalDevice::bridge_iousbhost`). The feature also adds
 //! crash recovery from the backend's captured marker at daemon start and a
 //! read-only listing of what the backend sees. Default and release builds do
 //! not contain this module and capture with libusb.
 
 use crate::capture::{PhysicalDevice, NO_TABLET_ATTACHED};
+use arcen_usb_bridge::component_ipc::{CaptureKind, CaptureRequest, IN_USE_PREFIX};
 use arcen_usb_bridge::{
-    authorize_hard_usb_tablet, declares_any_digitizer, HardUsbTabletDenial,
-    InterfaceReportDescriptor, PenTabletProfile, USB_CLASS_HID,
+    authorize_hard_usb_tablet, classify_claimed_device, declares_any_digitizer, DeviceAdmission,
+    HardUsbTabletDenial, InterfaceReportDescriptor, PenTabletProfile, USB_CLASS_HID,
 };
 use arcen_usb_iousbhost::{
     hid_descriptors_for, CaptureTarget, MarkerRead, MarkerStore, RecoveryReport, RegistryHid,
@@ -103,55 +105,219 @@ pub fn choose_tablet(
     }
 }
 
-/// Captures the attached pen tablet with `IOUSBHost` and bridges it.
+/// The ticked device that is not a tablet, as the registry shows it.
+#[derive(Debug)]
+pub struct ChosenDevice {
+    pub device: RegistryUsbDevice,
+    pub report_descriptors: Vec<InterfaceReportDescriptor>,
+}
+
+/// Picks the attached device `request` names (its ids, and its serial
+/// number when the request has one) that the shared classifier forwards,
+/// skipping the devices this helper already holds (`held`, registry IDs).
+/// Without a serial number the first such device is taken: identical
+/// devices without one are interchangeable.
+/// Nothing is opened; the shared engine classifies the device's own
+/// descriptors again after capture.
 ///
 /// # Errors
 ///
-/// Returns [`NO_TABLET_ATTACHED`], the refusal reasons, or the capture step
+/// "not attached", an `in use:` refusal (this helper or another process
+/// holds every such device), or why the device is never forwarded.
+pub fn choose_device(
+    devices: &[RegistryUsbDevice],
+    hids: &[RegistryHid],
+    request: &CaptureRequest,
+    held: &[u64],
+) -> Result<ChosenDevice, String> {
+    let named: Vec<&RegistryUsbDevice> = devices
+        .iter()
+        .filter(|device| {
+            request.names(
+                device.vendor_id,
+                device.product_id,
+                device.serial.as_deref(),
+            )
+        })
+        .collect();
+    if named.is_empty() {
+        return Err("the ticked device is not attached to this Mac".to_owned());
+    }
+    let mut rejections: Vec<String> = Vec::new();
+    let mut owners: Vec<String> = Vec::new();
+    for device in named {
+        let identity = format!("{:04x}:{:04x}", device.vendor_id, device.product_id);
+        if held.contains(&device.registry_id) {
+            owners.push("another Arcen connection".to_owned());
+            continue;
+        }
+        if let Some(owner) = &device.exclusive_owner {
+            owners.push(owner.clone());
+            continue;
+        }
+        if !matches!(
+            device.device_class.unwrap_or(0),
+            0x00 | USB_CLASS_HID | 0xEF
+        ) {
+            rejections.push(format!("{identity}: its device class is never forwarded"));
+            continue;
+        }
+        let report_descriptors = match hid_descriptors_for(hids, device) {
+            Ok(descriptors) if !descriptors.is_empty() => descriptors,
+            Ok(_) => {
+                rejections.push(format!(
+                    "{identity}: no HID report descriptor in the I/O Registry"
+                ));
+                continue;
+            }
+            Err(reason) => {
+                rejections.push(format!("{identity}: {reason}"));
+                continue;
+            }
+        };
+        match classify_claimed_device(0, &report_descriptors) {
+            DeviceAdmission::AdmittedHid(_) => {}
+            DeviceAdmission::Tablet(_) => {
+                rejections.push(format!("{identity}: it is a pen tablet (Native tablet)"));
+                continue;
+            }
+            DeviceAdmission::InputPath(kind) => {
+                rejections.push(format!(
+                    "{identity}: it is {kind}, which reaches the host through Arcen's own input"
+                ));
+                continue;
+            }
+            DeviceAdmission::Refused(reason) => {
+                rejections.push(format!("{identity}: {reason}"));
+                continue;
+            }
+        }
+        if !crate::frame::hello_fits(
+            report_descriptors
+                .iter()
+                .map(|entry| entry.descriptor.len()),
+        ) {
+            rejections.push(format!(
+                "{identity}: its report descriptors do not fit the helper handshake"
+            ));
+            continue;
+        }
+        return Ok(ChosenDevice {
+            device: device.clone(),
+            report_descriptors,
+        });
+    }
+    if rejections.is_empty() {
+        return Err(format!(
+            "{IN_USE_PREFIX} {} holds the device",
+            owners.join(", ")
+        ));
+    }
+    Err(format!(
+        "the ticked device may not be forwarded: {}",
+        rejections.join("; ")
+    ))
+}
+
+/// What one capture took: the bridged device, its registry ID (held until
+/// the session ends) and its serial number.
+pub struct Captured {
+    pub device: PhysicalDevice,
+    pub registry_id: u64,
+    pub serial: Option<String>,
+}
+
+/// Captures the device `request` names with `IOUSBHost` and bridges it: a
+/// ticked tablet (none of the devices in `held`), or a ticked device the
+/// shared classifier forwards. `markers` is this session's marker slot.
+///
+/// # Errors
+///
+/// Returns [`NO_TABLET_ATTACHED`], the refusal reasons (an `in use:`
+/// refusal when another process holds the device), or the capture step
 /// that failed (the device has then been given back).
-pub fn capture() -> Result<PhysicalDevice, String> {
+pub fn capture(
+    request: &CaptureRequest,
+    markers: &MarkerStore,
+    held: &[u64],
+) -> Result<Captured, String> {
     let devices = arcen_usb_iousbhost::usb_devices()
         .map_err(|error| format!("IOUSBHost: read USB devices from the I/O Registry: {error}"))?;
     let hids = arcen_usb_iousbhost::hid_devices()
         .map_err(|error| format!("IOUSBHost: read HID devices from the I/O Registry: {error}"))?;
-    let ChosenTablet {
-        device,
-        report_descriptors,
-        profile,
-    } = choose_tablet(&devices, &hids)?;
-    eprintln!(
-        "arcen-usb-helper: pen tablet {:04x}:{:04x} admitted (IOUSBHost, registry={:#x} \
-         location={}): evidence={:?} pressure_levels={:?} tilt={} twist={} eraser={} \
-         barrel_buttons={}",
-        device.vendor_id,
-        device.product_id,
-        device.registry_id,
-        device
-            .location_id
-            .map_or_else(|| "-".to_owned(), |location| format!("{location:#010x}")),
-        profile.evidence,
-        profile.capabilities.pressure_levels(),
-        profile.capabilities.has_tilt(),
-        profile.capabilities.twist.is_some(),
-        profile.capabilities.eraser,
-        profile.capabilities.barrel_buttons,
-    );
+    let (device, report_descriptors, forwarded) = match request.kind {
+        CaptureKind::Device => {
+            let chosen = choose_device(&devices, &hids, request, held)?;
+            eprintln!(
+                "arcen-usb-helper: device {:04x}:{:04x} admitted for forwarding (IOUSBHost, \
+                 registry={:#x})",
+                chosen.device.vendor_id, chosen.device.product_id, chosen.device.registry_id
+            );
+            (chosen.device, chosen.report_descriptors, true)
+        }
+        CaptureKind::Tablet => {
+            let named: Vec<RegistryUsbDevice> = devices
+                .iter()
+                .filter(|device| {
+                    request.names(
+                        device.vendor_id,
+                        device.product_id,
+                        device.serial.as_deref(),
+                    ) && !held.contains(&device.registry_id)
+                })
+                .cloned()
+                .collect();
+            let ChosenTablet {
+                device,
+                report_descriptors,
+                profile,
+            } = choose_tablet(&named, &hids)?;
+            eprintln!(
+                "arcen-usb-helper: pen tablet {:04x}:{:04x} admitted (IOUSBHost, registry={:#x} \
+                 location={}): evidence={:?} pressure_levels={:?} tilt={} twist={} eraser={} \
+                 barrel_buttons={}",
+                device.vendor_id,
+                device.product_id,
+                device.registry_id,
+                device
+                    .location_id
+                    .map_or_else(|| "-".to_owned(), |location| format!("{location:#010x}")),
+                profile.evidence,
+                profile.capabilities.pressure_levels(),
+                profile.capabilities.has_tilt(),
+                profile.capabilities.twist.is_some(),
+                profile.capabilities.eraser,
+                profile.capabilities.barrel_buttons,
+            );
+            (device, report_descriptors, false)
+        }
+    };
     let captured = arcen_usb_iousbhost::capture(
         &CaptureTarget::of(&device),
         report_descriptors,
-        &MarkerStore::system(),
+        markers,
+        forwarded,
     )
     .map_err(|error| {
-        format!(
+        let refusal = format!(
             "IOUSBHost capture of {:04x}:{:04x}: {error}",
             device.vendor_id, device.product_id
-        )
+        );
+        if error.is_in_use() {
+            format!("{IN_USE_PREFIX} {refusal}")
+        } else {
+            refusal
+        }
     })?;
     eprintln!(
         "arcen-usb-helper: IOUSBHost DeviceCapture holds {:04x}:{:04x}",
         device.vendor_id, device.product_id
     );
-    PhysicalDevice::bridge_iousbhost(captured)
+    Ok(Captured {
+        device: PhysicalDevice::bridge_iousbhost(captured, forwarded)?,
+        registry_id: device.registry_id,
+        serial: device.serial,
+    })
 }
 
 /// Creates and verifies the root-only marker directory, then restores a
@@ -170,9 +336,14 @@ pub fn recover_at_start() {
         );
         return;
     }
-    match arcen_usb_iousbhost::recover(&markers) {
-        RecoveryReport::Nothing => {}
-        report => eprintln!("arcen-usb-helper: IOUSBHost capture recovery: {report:?}"),
+    for slot in markers.slots() {
+        match arcen_usb_iousbhost::recover(&slot) {
+            RecoveryReport::Nothing => {}
+            report => eprintln!(
+                "arcen-usb-helper: IOUSBHost capture recovery ({}): {report:?}",
+                slot.path().display()
+            ),
+        }
     }
 }
 
@@ -255,6 +426,7 @@ mod tests {
             device_class: Some(0),
             speed: Some(UsbSpeed::Full),
             exclusive_owner: None,
+            serial: None,
         }
     }
 
@@ -266,6 +438,84 @@ mod tests {
             interface: Some(0),
             report_descriptor: report_descriptor.to_vec(),
         }
+    }
+
+    fn gamepad(registry_id: u64, serial: &str) -> (RegistryUsbDevice, RegistryHid) {
+        let location = 0x0200_0000 + u32::try_from(registry_id).unwrap();
+        (
+            RegistryUsbDevice {
+                registry_id,
+                location_id: Some(location),
+                vendor_id: ARCEN_LAB_VENDOR_ID,
+                product_id: arcen_usb_bridge::EMULATED_GAMEPAD_PRODUCT_ID,
+                serial: Some(serial.to_owned()),
+                ..lab_tablet()
+            },
+            RegistryHid {
+                vendor_id: ARCEN_LAB_VENDOR_ID,
+                product_id: arcen_usb_bridge::EMULATED_GAMEPAD_PRODUCT_ID,
+                location_id: Some(location),
+                interface: Some(0),
+                report_descriptor: arcen_usb_bridge::EMULATED_GAMEPAD_REPORT_DESCRIPTOR.to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn only_the_ticked_device_is_chosen_and_one_held_elsewhere_is_in_use() {
+        let (one, one_hid) = gamepad(0x51, "ONE");
+        let (two, two_hid) = gamepad(0x52, "TWO");
+        let devices = [lab_tablet(), one.clone(), two];
+        let hids = [
+            lab_hid(SyntheticTabletDevice::report_descriptor()),
+            one_hid,
+            two_hid,
+        ];
+        let ids = (
+            ARCEN_LAB_VENDOR_ID,
+            arcen_usb_bridge::EMULATED_GAMEPAD_PRODUCT_ID,
+        );
+        let second = CaptureRequest::device(ids.0, ids.1, Some("TWO".to_owned()));
+        let chosen = choose_device(&devices, &hids, &second, &[]).expect("chosen");
+        assert_eq!(chosen.device.registry_id, 0x52);
+        // Held by another connection of this helper: in use, never its twin.
+        let held = choose_device(&devices, &hids, &second, &[0x52]).unwrap_err();
+        assert!(held.starts_with(IN_USE_PREFIX), "{held}");
+        // Without a serial number, the first one that is free.
+        let any = CaptureRequest::device(ids.0, ids.1, None);
+        assert_eq!(
+            choose_device(&devices, &hids, &any, &[0x51])
+                .expect("chosen")
+                .device
+                .registry_id,
+            0x52
+        );
+        // Another process captured it.
+        let owned = RegistryUsbDevice {
+            exclusive_owner: Some("SomeApp".to_owned()),
+            ..one
+        };
+        let refusal = choose_device(
+            &[owned],
+            &hids,
+            &CaptureRequest::device(ids.0, ids.1, Some("ONE".to_owned())),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(refusal, format!("{IN_USE_PREFIX} SomeApp holds the device"));
+        // A tablet asked for as a device is not forwarded; nothing absent is.
+        let tablet = CaptureRequest::device(ARCEN_LAB_VENDOR_ID, ARCEN_LAB_PRODUCT_ID, None);
+        assert!(choose_device(&devices, &hids, &tablet, &[])
+            .unwrap_err()
+            .contains("pen tablet"));
+        assert!(choose_device(
+            &devices,
+            &hids,
+            &CaptureRequest::device(0x1234, 0x5678, None),
+            &[]
+        )
+        .unwrap_err()
+        .contains("not attached"));
     }
 
     #[test]

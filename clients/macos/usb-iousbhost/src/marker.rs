@@ -37,7 +37,10 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MARKER_DIRECTORY: &str = "/private/var/db/arcen/state";
 /// The marker's name in its directory.
 pub const MARKER_FILE_NAME: &str = "usb-helper.captured";
-const STAGING_FILE_NAME: &str = "usb-helper.captured.tmp";
+/// Most devices one helper holds at once, each with its own marker slot
+/// ([`MarkerStore::slot`]): slot 0 is [`MARKER_FILE_NAME`], slot `n` is
+/// `usb-helper.captured.<n>`.
+pub const MARKER_SLOTS: usize = 17;
 /// Where the helper records a capture in progress.
 pub const DEFAULT_MARKER_PATH: &str = "/private/var/db/arcen/state/usb-helper.captured";
 /// Mode of the marker directory.
@@ -199,6 +202,7 @@ pub enum MarkerRead {
 pub struct MarkerStore {
     directory: PathBuf,
     owner_uid: u32,
+    slot: usize,
 }
 
 const READ_FLAGS: OFlags = OFlags::RDONLY
@@ -220,7 +224,36 @@ impl MarkerStore {
         Self {
             directory: directory.into(),
             owner_uid,
+            slot: 0,
         }
+    }
+
+    /// The same store's marker slot `slot` (below [`MARKER_SLOTS`]): one
+    /// marker per device a helper holds at once.
+    #[must_use]
+    pub fn slot(&self, slot: usize) -> Self {
+        Self {
+            slot: slot.min(MARKER_SLOTS - 1),
+            ..self.clone()
+        }
+    }
+
+    /// Every slot of this store, for recovery.
+    #[must_use]
+    pub fn slots(&self) -> Vec<Self> {
+        (0..MARKER_SLOTS).map(|slot| self.slot(slot)).collect()
+    }
+
+    fn file_name(&self) -> String {
+        if self.slot == 0 {
+            MARKER_FILE_NAME.to_owned()
+        } else {
+            format!("{MARKER_FILE_NAME}.{}", self.slot)
+        }
+    }
+
+    fn staging_name(&self) -> String {
+        format!("{}.tmp", self.file_name())
     }
 
     /// The helper's store: [`DEFAULT_MARKER_DIRECTORY`], owned by root.
@@ -237,7 +270,7 @@ impl MarkerStore {
     /// The marker file.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        self.directory.join(MARKER_FILE_NAME)
+        self.directory.join(self.file_name())
     }
 
     const fn policy(&self) -> DirPolicy {
@@ -268,21 +301,26 @@ impl MarkerStore {
     /// Returns the I/O error; the capture must not proceed without a marker.
     pub fn write(&self, marker: &CaptureMarker) -> std::io::Result<()> {
         let directory = self.prepare()?;
-        match rustix::fs::unlinkat(directory.fd(), STAGING_FILE_NAME, AtFlags::empty()) {
+        let staging_name = self.staging_name();
+        match rustix::fs::unlinkat(directory.fd(), staging_name.as_str(), AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(error) => return Err(error.into()),
         }
-        let staging =
-            rustix::fs::openat(directory.fd(), STAGING_FILE_NAME, CREATE_FLAGS, mode(0o600))?;
+        let staging = rustix::fs::openat(
+            directory.fd(),
+            staging_name.as_str(),
+            CREATE_FLAGS,
+            mode(0o600),
+        )?;
         let mut file = std::fs::File::from(staging);
         file.write_all(marker.encode().as_bytes())?;
         file.sync_all()?;
         drop(file);
         rustix::fs::renameat(
             directory.fd(),
-            STAGING_FILE_NAME,
+            staging_name.as_str(),
             directory.fd(),
-            MARKER_FILE_NAME,
+            self.file_name().as_str(),
         )?;
         rustix::fs::fsync(directory.fd())?;
         Ok(())
@@ -299,20 +337,24 @@ impl MarkerStore {
             Err(error) if error.kind() == ErrorKind::NotFound => return MarkerRead::Absent,
             Err(error) => return MarkerRead::Rejected(error.to_string()),
         };
-        let fd =
-            match rustix::fs::openat(directory.fd(), MARKER_FILE_NAME, READ_FLAGS, Mode::empty()) {
-                Ok(fd) => fd,
-                Err(Errno::NOENT) => return MarkerRead::Absent,
-                Err(Errno::LOOP) => {
-                    return MarkerRead::Rejected("the marker is a symbolic link".to_owned());
-                }
-                Err(error) => {
-                    return MarkerRead::Rejected(format!(
-                        "cannot open marker: {}",
-                        std::io::Error::from(error)
-                    ));
-                }
-            };
+        let fd = match rustix::fs::openat(
+            directory.fd(),
+            self.file_name().as_str(),
+            READ_FLAGS,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return MarkerRead::Absent,
+            Err(Errno::LOOP) => {
+                return MarkerRead::Rejected("the marker is a symbolic link".to_owned());
+            }
+            Err(error) => {
+                return MarkerRead::Rejected(format!(
+                    "cannot open marker: {}",
+                    std::io::Error::from(error)
+                ));
+            }
+        };
         let stat = match rustix::fs::fstat(&fd) {
             Ok(stat) => stat,
             Err(error) => {
@@ -365,7 +407,7 @@ impl MarkerStore {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        match rustix::fs::unlinkat(directory.fd(), MARKER_FILE_NAME, AtFlags::empty()) {
+        match rustix::fs::unlinkat(directory.fd(), self.file_name().as_str(), AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -448,6 +490,20 @@ mod tests {
 
     const BOOT: &str = "A4864961-7D0B-4B08-9FB8-156D97CB76A3";
 
+    #[test]
+    fn each_slot_has_its_own_file_and_slot_zero_is_the_legacy_marker() {
+        let store = MarkerStore::system();
+        assert_eq!(store.slot(0).path(), store.path());
+        assert!(
+            store
+                .slot(3)
+                .path()
+                .ends_with(format!("{MARKER_FILE_NAME}.3"))
+        );
+        assert_eq!(store.slots().len(), MARKER_SLOTS);
+        assert_eq!(store.slot(99).path(), store.slot(MARKER_SLOTS - 1).path());
+    }
+
     fn marker() -> CaptureMarker {
         CaptureMarker {
             boot_session: BOOT.to_owned(),
@@ -469,6 +525,7 @@ mod tests {
             device_class: None,
             speed: Some(UsbSpeed::Full),
             exclusive_owner: None,
+            serial: None,
         }
     }
 

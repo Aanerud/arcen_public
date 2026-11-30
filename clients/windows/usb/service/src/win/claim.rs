@@ -6,6 +6,7 @@
 //! undone at service start.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use arcen_usb_bridge::winusb_package::{
@@ -106,20 +107,66 @@ fn without_driver_ver(inf: &str) -> String {
         .join("\n")
 }
 
+/// The instances live sessions hold, behind the one lock every journal
+/// change takes: sessions run on their own threads, and a claim, a release
+/// and a recovery each load, change and save the journal (and act on the
+/// drivers it records), so they never interleave.
+static JOURNAL_LOCK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Exclusive use of the claim journal, and the instances live sessions
+/// hold (`claim` adds one, `release_held` drops it).
+pub(crate) struct Exclusive(MutexGuard<'static, Vec<String>>);
+
+/// Waits for exclusive use of the claim journal.
+pub(crate) fn exclusive() -> Exclusive {
+    Exclusive(JOURNAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+impl Exclusive {
+    #[cfg(test)]
+    fn is_live(&self, instance: &str) -> bool {
+        self.0
+            .iter()
+            .any(|live| live.eq_ignore_ascii_case(instance))
+    }
+}
+
+/// The journalled claims no live session holds: a crashed session's.
+fn stale_instances(state: &ClaimJournal, live: &[String]) -> Vec<String> {
+    state
+        .claims
+        .iter()
+        .filter(|claim| {
+            !live
+                .iter()
+                .any(|instance| instance.eq_ignore_ascii_case(&claim.instance_id))
+        })
+        .map(|claim| claim.instance_id.clone())
+        .collect()
+}
+
 /// The journal file and its write-ahead discipline.
 #[derive(Debug, Clone)]
 pub(crate) struct Journal {
     path: PathBuf,
+    /// Off only in tests, whose journal lives in a temporary directory.
+    check_trust: bool,
 }
 
 impl Journal {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            check_trust: true,
+        }
     }
 
     pub(crate) fn load(&self) -> ClaimJournal {
         // A journal a user could have written is not acted on.
-        if self.path.exists() && super::common::require_trusted(&self.path).is_err() {
+        if self.check_trust
+            && self.path.exists()
+            && super::common::require_trusted(&self.path).is_err()
+        {
             let _ = std::fs::rename(&self.path, self.path.with_extension("json.untrusted"));
             return ClaimJournal::default();
         }
@@ -142,9 +189,11 @@ impl Journal {
 /// How long Windows may take to restart the device on `WinUSB`.
 const BIND_WAIT: Duration = Duration::from_secs(10);
 
-/// Swaps one tablet instance to `WinUSB` and returns its `WinUSB` device
-/// path. On any failure the claim is released again before returning.
+/// Swaps one device instance to `WinUSB` and returns its `WinUSB` device
+/// path; the instance is then live until it is released. On any failure the
+/// claim is released again before returning.
 pub(crate) fn claim(
+    held: &mut Exclusive,
     journal: &Journal,
     package: &Package,
     instance: &str,
@@ -169,20 +218,26 @@ pub(crate) fn claim(
     journal.save(&state)?;
     let outcome = bind(journal, &mut state, package, instance);
     if let Err(error) = outcome {
-        let undo = release(journal, instance);
+        let undo = release_held(held, journal, instance);
         return Err(match undo {
             Ok(()) => error,
-            Err(undo) => format!("{error}; and putting the tablet back failed: {undo}"),
+            Err(undo) => format!("{error}; and putting the device back failed: {undo}"),
         });
     }
     let started = Instant::now();
     loop {
         if let Some(path) = devices::interface_path(&super::winusb::INTERFACE_GUID, instance) {
+            held.0.push(instance.to_owned());
             return Ok(path);
         }
         if started.elapsed() > BIND_WAIT {
-            let _ = release(journal, instance);
-            return Err("the tablet did not come back on WinUSB".to_owned());
+            let _ = release_held(held, journal, instance);
+            // Windows restarts a device on its new driver only when no
+            // application holds it open.
+            return Err(format!(
+                "{} the device did not restart on WinUSB; an application on this PC may hold it",
+                arcen_usb_bridge::component_ipc::IN_USE_PREFIX
+            ));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -221,7 +276,14 @@ fn bind(
         .ok_or("no Windows directory")?
         .join("INF")
         .join(&published);
-    devices::install_on(instance, &inf)?;
+    let installed = devices::install_on(instance, &inf)?;
+    if installed.ends_with("(reboot requested)") {
+        // The device could not be restarted: an application holds it.
+        return Err(format!(
+            "{} Windows could not restart the device on WinUSB; an application on this PC holds it",
+            arcen_usb_bridge::component_ipc::IN_USE_PREFIX
+        ));
+    }
     Ok(())
 }
 
@@ -229,6 +291,18 @@ fn bind(
 /// recorded; the instance is forgotten only when nothing is left, so a
 /// failed step is retried by the next recovery.
 pub(crate) fn release(journal: &Journal, instance: &str) -> Result<(), String> {
+    release_held(&mut exclusive(), journal, instance)
+}
+
+/// [`release`] for a caller that holds the journal already.
+pub(crate) fn release_held(
+    held: &mut Exclusive,
+    journal: &Journal,
+    instance: &str,
+) -> Result<(), String> {
+    // No session holds it any more, whatever the outcome: a step that
+    // fails is the next recovery's.
+    held.0.retain(|live| !live.eq_ignore_ascii_case(instance));
     let mut state = journal.load();
     let plan = state.release_plan(instance);
     let errors = run(journal, &mut state, &plan);
@@ -249,6 +323,27 @@ pub(crate) fn release(journal: &Journal, instance: &str) -> Result<(), String> {
 /// staged Arcen package and any Arcen certificate the journal does not know
 /// about (a crash between a step and its record).
 pub(crate) fn recover(journal: &Journal) -> Vec<String> {
+    recover_held(&mut exclusive(), journal)
+}
+
+/// Whether the journal records a claim no live session holds.
+pub(crate) fn has_stale_claims(held: &Exclusive, journal: &Journal) -> bool {
+    !stale_instances(&journal.load(), &held.0).is_empty()
+}
+
+/// [`recover`] for a caller that holds the journal: with no live session it
+/// is the whole recovery; otherwise only the claims no live session holds
+/// are released (a live session's claim, package and trust stay).
+pub(crate) fn recover_held(held: &mut Exclusive, journal: &Journal) -> Vec<String> {
+    if !held.0.is_empty() {
+        return stale_instances(&journal.load(), &held.0)
+            .into_iter()
+            .map(|instance| match release_held(held, journal, &instance) {
+                Ok(()) => format!("recovered {instance} from the claim journal"),
+                Err(error) => format!("recovering {instance}: {error}"),
+            })
+            .collect();
+    }
     let mut state = journal.load();
     let mut log = Vec::new();
     let plan = state.recovery_plan();
@@ -414,5 +509,134 @@ fn unstage(published: &str) -> Result<(), String> {
         Err(format!(
             "pnputil /delete-driver {published} failed ({status})"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn journal_of(instances: &[&str]) -> ClaimJournal {
+        let mut journal = ClaimJournal::default();
+        let model = TabletModel {
+            vendor_id: 0xffff,
+            product_id: 0xa2d1,
+        };
+        for instance in instances {
+            journal
+                .begin(
+                    instance,
+                    &[r"USB\VID_FFFF&PID_A2D1&REV_0100".to_owned()],
+                    model,
+                    None,
+                    false,
+                    "00",
+                )
+                .expect("a claim record");
+        }
+        journal
+    }
+
+    /// Sessions on their own threads claim and give back devices at once
+    /// (a tick, an untick, a disconnect): under the journal's lock no
+    /// record is lost or brought back, and the live set follows them.
+    #[test]
+    fn concurrent_claims_and_releases_lose_no_journal_record() {
+        const SESSIONS: usize = 8;
+        const ROUNDS: usize = 25;
+        let dir = std::env::temp_dir().join(format!("arcen-claim-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        let journal = Journal {
+            path: dir.join("claims.json"),
+            check_trust: false,
+        };
+        let model = TabletModel {
+            vendor_id: 0xffff,
+            product_id: 0xa2d1,
+        };
+        let instance =
+            |session: usize, round: usize| format!(r"USB\VID_FFFF&PID_A2D1\S{session}R{round}");
+        std::thread::scope(|scope| {
+            for session in 0..SESSIONS {
+                let journal = &journal;
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        let id = instance(session, round);
+                        {
+                            // What `claim` records, under the lock.
+                            let mut held = exclusive();
+                            let mut state = journal.load();
+                            state
+                                .begin(
+                                    &id,
+                                    &[r"USB\VID_FFFF&PID_A2D1&REV_0100".to_owned()],
+                                    model,
+                                    None,
+                                    false,
+                                    "00",
+                                )
+                                .expect("a new claim");
+                            journal.save(&state).expect("saved");
+                            held.0.push(id.clone());
+                        }
+                        // Every other device is unticked (or its Deck left)
+                        // while the other sessions claim theirs.
+                        if round % 2 == 0 {
+                            release(journal, &id).expect("released");
+                        }
+                    }
+                });
+            }
+        });
+        let kept: Vec<String> = (0..SESSIONS)
+            .flat_map(|session| {
+                (0..ROUNDS)
+                    .filter(|round| round % 2 == 1)
+                    .map(move |round| instance(session, round))
+            })
+            .collect();
+        let mut recorded: Vec<String> = journal
+            .load()
+            .claims
+            .into_iter()
+            .map(|claim| claim.instance_id)
+            .collect();
+        recorded.sort();
+        let mut expected = kept.clone();
+        expected.sort();
+        assert_eq!(recorded, expected);
+        {
+            let held = exclusive();
+            assert!(kept.iter().all(|id| held.is_live(id)));
+            assert!(stale_instances(&journal.load(), &held.0).is_empty());
+        }
+        for id in &kept {
+            release(&journal, id).expect("released");
+        }
+        assert!(journal.load().claims.is_empty());
+        assert!(exclusive().0.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recovery while sessions hold devices releases only a crashed
+    /// session's claim, never a live one (instance ids compare without case).
+    #[test]
+    fn only_claims_no_live_session_holds_are_stale() {
+        let state = journal_of(&[r"USB\VID_FFFF&PID_A2D1\A", r"USB\VID_FFFF&PID_A2D1\B"]);
+        assert_eq!(
+            stale_instances(&state, &[r"usb\vid_ffff&pid_a2d1\a".to_owned()]),
+            vec![r"USB\VID_FFFF&PID_A2D1\B".to_owned()]
+        );
+        assert!(
+            stale_instances(
+                &state,
+                &[
+                    r"USB\VID_FFFF&PID_A2D1\A".to_owned(),
+                    r"USB\VID_FFFF&PID_A2D1\B".to_owned()
+                ]
+            )
+            .is_empty()
+        );
+        assert_eq!(stale_instances(&state, &[]).len(), 2);
     }
 }

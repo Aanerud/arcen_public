@@ -607,16 +607,7 @@ pub fn x11_forwarded_isolation() -> Result<(), bridge_seat::X11IsolationGap> {
     bridge_seat::x11_forwarded_isolation_in_force(true, &servers)
 }
 
-/// What one node of a forwarded device is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForwardedNodeKind {
-    /// `/dev/hidraw<N>`.
-    Hidraw,
-    /// `/dev/input/event<N>`.
-    Event,
-    /// `/dev/input/js<N>`.
-    Joystick,
-}
+pub use arcen_usb_bridge::bridge_seat::ForwardedNodeKind;
 
 /// One node of a forwarded device: where it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,7 +622,7 @@ pub struct ForwardedNode {
 /// receiver's child keyboard), refuses it then.
 pub const FORWARDED_RECHECK: Duration = Duration::from_secs(1);
 
-/// Finds every HID function and `hidraw`, `event` and `js` node of a
+/// Finds every HID function and `hidraw`, `event`, `js` and USB node of a
 /// forwarded device under `prefix` and proves them
 /// (`bridge_seat::prove_forwarded`), looking again until the set is proved
 /// and stable for a moment. The proof ends the moment anything disqualifies
@@ -810,8 +801,45 @@ fn scan_forwarded(roots: &Roots, prefix: &str) -> Result<Vec<ForwardedNode>, Str
             });
         }
     }
-    // hidraw, event and js per HID interface: bounded as the input nodes.
-    if nodes.len() > 3 * bridge_seat::MAX_BRIDGED_INPUT_NODES {
+    // The device's own usbfs node: interfaces (`3-1:1.0`) and root hubs
+    // (`usb3`) have none.
+    if let Ok(entries) = fs::read_dir(roots.sysfs.join("bus/usb/devices")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(':') || name.starts_with("usb") {
+                continue;
+            }
+            let Ok(real) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            let Ok(relative) = real.strip_prefix(&sysfs_root) else {
+                continue;
+            };
+            let devpath = format!("/{}", relative.display());
+            if !bridge_seat::assigns(prefix, &devpath) || devpath.contains("/../") {
+                continue;
+            }
+            let number = |attribute: &str| {
+                fs::read_to_string(real.join(attribute))
+                    .ok()?
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+            };
+            // Unreadable: no USB node, so the proof waits and then refuses.
+            let (Some(bus), Some(device)) = (number("busnum"), number("devnum")) else {
+                continue;
+            };
+            nodes.push(ForwardedNode {
+                devnode: format!("/dev/bus/usb/{bus:03}/{device:03}"),
+                devpath,
+                kind: ForwardedNodeKind::UsbDevice,
+            });
+        }
+    }
+    // hidraw, event and js per HID interface, and USB devices: bounded as the
+    // input nodes.
+    if nodes.len() > 4 * bridge_seat::MAX_BRIDGED_INPUT_NODES {
         return Err("the forwarded device presented too many nodes".to_owned());
     }
     nodes.sort_by(|left, right| left.devpath.cmp(&right.devpath));
@@ -836,6 +864,7 @@ fn forwarded_facts(
         ForwardedNodeKind::Event | ForwardedNodeKind::Joystick => {
             roots.sysfs.join("class/input").join(&leaf)
         }
+        ForwardedNodeKind::UsbDevice => roots.sysfs.join(node.devpath.trim_start_matches('/')),
     };
     let numbers = fs::read_to_string(class.join("dev"))
         .ok()
@@ -851,6 +880,7 @@ fn forwarded_facts(
         ForwardedNodeKind::Event | ForwardedNodeKind::Joystick => {
             roots.dev.join("input").join(&leaf)
         }
+        ForwardedNodeKind::UsbDevice => roots.dev.join(node.devnode.trim_start_matches("/dev/")),
     };
     let owned = fs::symlink_metadata(&dev).ok().map(|metadata| {
         let rdev = metadata.rdev();
@@ -864,8 +894,15 @@ fn forwarded_facts(
             });
         is_device && metadata.uid() == uid && metadata.mode() & 0o777 == 0o600
     });
+    let access_acl = access_acl(&dev);
     bridge_seat::ForwardedNodeFacts {
-        name: leaf,
+        name: if node.kind == ForwardedNodeKind::UsbDevice {
+            node.devnode.trim_start_matches("/dev/").to_owned()
+        } else {
+            leaf
+        },
+        kind: node.kind,
+        access_acl,
         udev_database,
         // An event node whose keys cannot be read counts as keys.
         key_bitmap: if node.kind == ForwardedNodeKind::Event {
@@ -874,6 +911,38 @@ fn forwarded_facts(
             None
         },
         owned,
+    }
+}
+
+/// A device node's POSIX access ACL (`system.posix_acl_access`), when it has
+/// one. A node that has none, or a file system without ACLs, gives `None`;
+/// any other failure to read it counts as an ACL that grants (an empty,
+/// malformed one), so the proof refuses.
+fn access_acl(node: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(node.as_os_str().as_bytes()).ok()?;
+    let mut buffer = vec![0_u8; 1024];
+    // SAFETY: a NUL-terminated path and attribute name, and a buffer of
+    // the length passed; `lgetxattr` does not follow a final symlink.
+    let read = unsafe {
+        nix::libc::lgetxattr(
+            path.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    match usize::try_from(read) {
+        Ok(length) => {
+            buffer.truncate(length);
+            Some(buffer)
+        }
+        Err(_) => match nix::errno::Errno::last() {
+            nix::errno::Errno::ENODATA
+            | nix::errno::Errno::EOPNOTSUPP
+            | nix::errno::Errno::ENOENT => None,
+            _ => Some(Vec::new()),
+        },
     }
 }
 
@@ -1213,8 +1282,9 @@ mod tests {
         };
         let pad = function("0003:054C:0CE6.0004", "hid-generic");
         let pad_db = format!(
-            "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags={}\nE:LIBINPUT_IGNORE_DEVICE=1\n",
-            arcen_usb_bridge::bridge_seat::XORG_BRIDGE_TAG
+            "E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_INPUT.tags={}\nE:LIBINPUT_IGNORE_DEVICE=1\nG:{}\n",
+            arcen_usb_bridge::bridge_seat::XORG_BRIDGE_TAG,
+            arcen_usb_bridge::bridge_seat::FORWARDED_UDEV_TAG
         );
         let node = |class: &str, path: PathBuf, numbers: &str, keys: Option<&str>, db: &str| {
             fs::create_dir_all(path.join("device/capabilities")).unwrap();
@@ -1231,7 +1301,7 @@ mod tests {
             pad.join("hidraw/hidraw3"),
             "241:3",
             None,
-            "E:DEVNAME=/dev/hidraw3\n",
+            "E:DEVNAME=/dev/hidraw3\nG:arcen_forwarded\n",
         );
         node(
             "class/input",
@@ -1240,9 +1310,41 @@ mod tests {
             Some("7fdb000000000000 0 0 0 0"),
             &pad_db,
         );
+        // The device's own usbfs node, and a root hub and an interface,
+        // which have none.
+        let usb = roots.sysfs.join(PREFIX.trim_start_matches('/'));
+        fs::create_dir_all(roots.sysfs.join("bus/usb/devices")).unwrap();
+        fs::write(usb.join("busnum"), "3\n").unwrap();
+        fs::write(usb.join("devnum"), "2\n").unwrap();
+        fs::write(usb.join("dev"), "189:257\n").unwrap();
+        fs::write(
+            roots.udev_data.join("c189:257"),
+            "E:DEVTYPE=usb_device\nG:arcen_forwarded\n",
+        )
+        .unwrap();
+        for (name, path) in [
+            ("3-1", usb.clone()),
+            ("usb3", usb.parent().unwrap().to_owned()),
+            ("3-1:1.0", usb.join("3-1:1.0")),
+        ] {
+            symlink(&path, roots.sysfs.join("bus/usb/devices").join(name)).unwrap();
+        }
         // Its nodes are not the user's device nodes yet: the proof waits.
         let (nodes, _, proof) = look_forwarded(&roots, PREFIX, &seat, OWN).unwrap();
-        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert_eq!(nodes.len(), 3, "{nodes:?}");
+        let usb_node = nodes
+            .iter()
+            .find(|node| node.kind == ForwardedNodeKind::UsbDevice)
+            .unwrap();
+        assert_eq!(usb_node.devnode, "/dev/bus/usb/003/002");
+        assert_eq!(usb_node.devpath, PREFIX);
+        let facts = forwarded_facts(&roots, usb_node, OWN);
+        assert_eq!(facts.name, "bus/usb/003/002");
+        assert_eq!(
+            facts.udev_database.as_deref(),
+            Some("E:DEVTYPE=usb_device\nG:arcen_forwarded\n")
+        );
+        assert_eq!(facts.owned, None, "no device node yet");
         assert!(
             matches!(proof, bridge_seat::ForwardedProof::Pending(_)),
             "{proof:?}"

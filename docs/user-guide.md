@@ -642,14 +642,25 @@ built yet, and nothing about Tablet support changes because of it.
 Keyboards and mice reach the host through Input; storage, cameras and audio
 devices are never forwarded, and each says so on its row. Controllers and
 panels can be ticked, several at once, while the pen stays on Tablet support;
-two identical devices are told apart by their serial numbers. A Linux host
-takes them by default, on any desktop with a signed-in user, the desktop on
-its own monitors included, unless its administrator turned forwarding off or
-denies the device. Neither Deck's USB component captures devices other
-than tablets yet, and macOS and Windows hosts do not take them yet: such a
-device keeps its tick in Settings, with the line "This Mac can't send this
-device yet." ("This PC" on a PC), and the Devices menu says the same during
-a session.
+two identical devices are told apart by their serial numbers. The Arcen USB
+component takes only the devices you ticked, and a device with other parts,
+such as a panel's firmware updater, shows the host only its HID part. A
+connection forwards at most 16 devices.
+
+A host takes them unless its administrator turned forwarding off or denies
+the device:
+
+- **Linux hosts**, on any desktop with a signed-in user, the desktop on its
+  own monitors included. Pads that need a Linux driver other than the
+  generic one, such as the DualSense and DualShock 4, are refused for now.
+- **Windows hosts**, while your session is on the PC's console and unlocked,
+  through usbip-win2, which the Pier installer installs. Locking the session
+  gives every device back.
+- **Mac hosts** take a DualSense and vendor devices such as colour panels;
+  generic game pads are refused for now.
+
+A device a host refuses stays on your computer, and the Devices menu says
+why. Forward only devices you would plug into that machine.
 
 ### The Devices menu during a session
 

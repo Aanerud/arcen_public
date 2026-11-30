@@ -102,6 +102,8 @@ of affected consumers before changing shared behavior.
 | The wire record and its relay | `cursor_position::{CursorPosition, CursorPositionRelay}` | `arcen-protocol` |
 | Is this device a tablet; may it be bridged | `tablet_claim`, `bridged_device_guard` | `arcen-usb-bridge` |
 | What any bridged device is (input path, tablet, admitted HID device, refused); the HID view that hides a composite device's other interfaces; the administrator's `usb.hid_devices` policy and each Pier's forwarding route (ADR 0030) | `hid_admission::{classify_captured_device, classify_claimed_device, HidForwardPolicy, ForwardRoute, admit_forwarded_device}`, `hid_view::HidView` | `arcen-usb-bridge` |
+| What a host may publish of a bridged device (tablet: `PenAndVendorOnly`; forwarded on macOS: `GameAndVendorOnly`), and which drivers a host may let hold a published device | `publishable`, `HidPublishPolicy`, `bound_driver_verdict` | `arcen-usb-bridge` |
+| One connection's forwarded devices on a Pier: handles, remembered refusals, input held until the host's check, which bridge a Deck's completion goes to | `device_lifecycle::{PierDevices, InputGate, completion_route}` | `arcen-usb-bridge` |
 | The Deck's list of devices it may forward, and when it may offer one | `hid_devices::{device_list, toggle, may_offer}` | `arcen-deck-core` |
 | Udev rule and Xorg classes for a bridged device | `bridge_seat` | `arcen-usb-bridge` |
 | Reading any tablet's pen (macOS and Windows Piers): generic reader, dedicated readers, the choice | `generic_pen::{GenericPenLayout, GenericPenReader}`, `wacom_intuos_pen::{IntuosPenReader, HOST_DECODED_INTUOS_MODELS}`, `host_pen::host_pen_route` | `arcen-usb-bridge` |
@@ -110,7 +112,10 @@ of affected consumers before changing shared behavior.
 | Which Native tablet route a session takes (host driver or host decoded) | `joined_pen::{native_tablet_route, JoinedPenRefusal}` | `arcen-usb-bridge` |
 | The proof that a joined desktop's typed input devices (keyboard, pointers, pen) reach it alone, and what a session does when it lapses | `joined_input::{prove_joined_device_confinement, classify_reader, JoinedDeviceFacts, JoinedInputGuard}` | `arcen-input` |
 | What a host-decoded pen claims (decoded within carried) and the Deck's wording | `bridged_pen::{host_decoded_capabilities, host_decoded_notice, host_decoded_tablet_result}` | `arcen-input` |
-| The bridge engine | `exporter` (Deck), `hid_host` (macOS and Windows Piers) | `arcen-usb-bridge` |
+| The bridge engine | `exporter` (Deck: `UsbExporter::new` for a tablet; `UsbExporter::forwarded`/`verify_forwarded_device` for any other admitted device, shown through its HID view), `hid_host` (macOS and Windows Piers) | `arcen-usb-bridge` |
+| A TCP USB/IP client's URB phase, bridged to the Deck's URB frames (one answer per URB, cancels, Linux wire status) | `usbip_bridge::UsbipUrbBridge`, after `usbip_op::UsbipOpEndpoint` (`UsbipExportedDevice::from_claim`) | `arcen-usb-bridge` |
+| The Windows Pier's usbip-win2 route: qualified install, `usbip.exe` command lines, `usbip port`, the loopback peer rule, the proof that Windows made only allowed device nodes | `windows_usbip::{UsbipWin2Facts, attach_args, stop_reattach_args, parse_imported_ports, admit_peer, prove_nodes, expected_collections}` | `arcen-usb-bridge` |
+| Emulated devices that are not tablets, for lab runs (a HID game pad, the colour panel's composite device) and their scripted input | `EmulatedHidDevice`, `EmulatedHidKind` (through `SyntheticDevice`) | `arcen-usb-bridge` |
 | The Deck's USB component status and its wording | `native_component::{NativeUsbComponentState, NativeComponentFacts}` | `arcen-usb-bridge` |
 | Framing between a Deck and its USB component (macOS helper, Windows service) | `component_ipc` | `arcen-usb-bridge` |
 | Serving one Deck connection from a component | `component_session::{serve_session, UrbCodec}` | `arcen-usb-bridge` |
