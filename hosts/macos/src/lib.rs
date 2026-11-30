@@ -43,10 +43,15 @@ pub mod console;
 pub mod cursor_probe;
 /// The desk kept private while a Deck is attached (ADR 0025 §5).
 pub mod desk_privacy;
+/// The `hid-injector` child that owns an attachment's published devices.
+#[cfg(feature = "native-tablet")]
+pub mod device_owner;
 pub mod display_truth;
 pub mod displays;
 #[cfg(target_os = "macos")]
 pub mod encode;
+/// Forwarded HID devices (ADR 0030 decision 6).
+pub mod forwarded_devices;
 pub mod handover;
 pub mod hdr_white;
 pub mod host_cert;

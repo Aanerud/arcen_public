@@ -31,13 +31,16 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::component_ipc::{
-    ComponentHello, TAG_CANCEL, TAG_COMPLETE, TAG_ERROR, TAG_HELLO, TAG_INFO, TAG_SUBMIT,
-    encode_error, encode_hello, encode_info, read_frame, write_frame,
+    ComponentHello, ComponentInfo, TAG_CANCEL, TAG_COMPLETE, TAG_ERROR, TAG_HELD, TAG_HELLO,
+    TAG_HOLD, TAG_INFO, TAG_SUBMIT, encode_error, encode_hello, read_frame, write_frame,
 };
 use crate::{AttachmentGeneration, ExportedCompletion, UrbId, UrbSubmission, UsbExporter};
 
 /// Completion frames queued for the writer before producers wait.
 pub const OUTBOUND_QUEUE_LIMIT: usize = 256;
+/// How long a hold ([`crate::component_ipc::TAG_HOLD`]) waits for the
+/// transfers in flight to end before the device is released instead.
+pub const HOLD_DRAIN: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 /// The `arcen-protocol` URB codec, supplied by the platform.
 pub trait UrbCodec: Send + Sync {
@@ -100,6 +103,8 @@ enum Outbound {
     Completion(Vec<u8>),
     /// The revocation notice; the writer aborts the stream after it.
     Notice(Vec<u8>),
+    /// The device is held ([`TAG_HELD`]).
+    Held,
 }
 
 type Abort = Arc<dyn Fn() + Send + Sync>;
@@ -242,7 +247,7 @@ impl SessionRevocation {
 pub fn serve_session<W: Write + Send + 'static>(
     exporter: &Arc<UsbExporter>,
     codec: &Arc<dyn UrbCodec>,
-    backend: &str,
+    info: &ComponentInfo,
     reader: &mut impl Read,
     mut writer: W,
     cleared_deadline: impl FnOnce(),
@@ -258,7 +263,7 @@ pub fn serve_session<W: Write + Send + 'static>(
     let hello = encode_hello(&hello_for(exporter))?;
     write_frame(&mut writer, TAG_HELLO, &hello)
         .map_err(|error| format!("send the handshake: {error}"))?;
-    write_frame(&mut writer, TAG_INFO, &encode_info(backend))
+    write_frame(&mut writer, TAG_INFO, &info.encode())
         .map_err(|error| format!("send the component info: {error}"))?;
 
     let (outbound, queued) = std::sync::mpsc::sync_channel::<Outbound>(OUTBOUND_QUEUE_LIMIT);
@@ -287,6 +292,7 @@ pub fn serve_session<W: Write + Send + 'static>(
     let end = run_requests(
         exporter,
         &**codec,
+        info.hold,
         reader,
         &outbound,
         cleared_deadline,
@@ -306,6 +312,7 @@ fn pump(queued: &Receiver<Outbound>, mut writer: impl Write, abort: &(dyn Fn() +
         let (tag, frame, last) = match item {
             Outbound::Completion(frame) => (TAG_COMPLETE, frame, false),
             Outbound::Notice(reason) => (TAG_ERROR, reason, true),
+            Outbound::Held => (TAG_HELD, Vec::new(), false),
         };
         if write_frame(&mut writer, tag, &frame).is_err() || last {
             abort();
@@ -317,6 +324,7 @@ fn pump(queued: &Receiver<Outbound>, mut writer: impl Write, abort: &(dyn Fn() +
 fn run_requests(
     exporter: &UsbExporter,
     codec: &dyn UrbCodec,
+    holds: bool,
     reader: &mut impl Read,
     outbound: &SyncSender<Outbound>,
     cleared_deadline: impl FnOnce(),
@@ -347,6 +355,16 @@ fn run_requests(
                 let _ = outbound.send(Outbound::Completion(frame));
                 Ok(())
             }),
+            // Completions queued before the answer are the old attachment's;
+            // the Deck discards everything until it reads the answer.
+            TAG_HOLD if holds => {
+                if exporter.rearm(HOLD_DRAIN) {
+                    let _ = outbound.send(Outbound::Held);
+                    Ok(())
+                } else {
+                    Err("the device could not wait: a transfer did not end".to_owned())
+                }
+            }
             other => Err(format!("unexpected frame tag {other:#04x}")),
         };
         if let Err(refusal) = outcome {
@@ -515,6 +533,16 @@ mod tests {
     }
 
     fn served(requests: &[Vec<u8>]) -> (SessionEnd, Vec<(u8, Vec<u8>)>, usize, bool) {
+        served_with(
+            requests,
+            &crate::component_ipc::ComponentInfo::legacy("synthetic"),
+        )
+    }
+
+    fn served_with(
+        requests: &[Vec<u8>],
+        info: &crate::component_ipc::ComponentInfo,
+    ) -> (SessionEnd, Vec<(u8, Vec<u8>)>, usize, bool) {
         let (device, _handle) = SyntheticDevice::capture().expect("synthetic tablet");
         let exporter = Arc::new(UsbExporter::new(Box::new(device)).expect("admitted"));
         let collected = Collected::default();
@@ -532,7 +560,7 @@ mod tests {
         let end = serve_session(
             &exporter,
             &codec,
-            "synthetic",
+            info,
             &mut input,
             collected.clone(),
             || cleared.store(true, Ordering::Release),
@@ -548,6 +576,25 @@ mod tests {
             aborts.load(Ordering::Acquire),
             cleared.load(Ordering::Acquire),
         )
+    }
+
+    #[test]
+    fn a_hold_drops_the_transfers_in_flight_and_answers_held() {
+        let hold =
+            crate::component_ipc::encode_frame(crate::component_ipc::TAG_HOLD, &[]).expect("frame");
+        let info = crate::component_ipc::ComponentInfo {
+            hold: true,
+            select: true,
+            ..crate::component_ipc::ComponentInfo::legacy("synthetic")
+        };
+        let (end, frames, _, _) = served_with(&[submit(2, 0x81, 64, None), hold.clone()], &info);
+        assert_eq!(end, SessionEnd::Closed);
+        let info_frame = crate::component_ipc::ComponentInfo::decode(&frames[1].1);
+        assert!(info_frame.hold && info_frame.select);
+        assert_eq!(frames.last().map(|frame| frame.0), Some(TAG_HELD));
+        // A component that does not hold refuses the request.
+        let (end, _, _, _) = served(&[hold]);
+        assert!(matches!(end, SessionEnd::Refused(_)), "{end:?}");
     }
 
     #[test]
@@ -635,7 +682,7 @@ mod tests {
         let outcome = serve_session(
             &exporter,
             &codec,
-            "synthetic",
+            &crate::component_ipc::ComponentInfo::legacy("synthetic"),
             &mut [].as_slice(),
             Broken,
             || {},
@@ -699,7 +746,7 @@ mod tests {
         let end = serve_session(
             &exporter,
             &codec,
-            "synthetic",
+            &crate::component_ipc::ComponentInfo::legacy("synthetic"),
             &mut input,
             collected.clone(),
             || {},
@@ -848,7 +895,7 @@ mod tests {
         let end = serve_session(
             &exporter,
             &codec,
-            "synthetic",
+            &crate::component_ipc::ComponentInfo::legacy("synthetic"),
             &mut input,
             collected.clone(),
             revoker,

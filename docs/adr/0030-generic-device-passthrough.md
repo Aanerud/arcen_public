@@ -6,13 +6,23 @@ joined console is admitted, game controllers get a typed path (decision 3),
 and the macOS vendor-page rule is narrowed (decision 6). Proposed
 2026-11-27, revised 2026-11-28. The shared admission, on by default and
 several devices at once (each with its own lifecycle, design §5.1) are
-implemented, with the Linux Pier forwarding; the Windows and macOS Piers and
-both Decks' USB components are the remaining work. The design is
+implemented, with the Linux Pier forwarding and the Windows Pier
+forwarding through usbip-win2; the macOS Pier and both Decks' USB
+components are the remaining work. The design is
 [`device-passthrough.md`](../architecture/device-passthrough.md).
+
+**Amended 2026-11-29 (decision 5):** the Windows Pier installer installs
+usbip-win2 itself, on by default, so a Windows Pier needs nothing else
+installed for forwarding: the unmodified upstream release, pinned by
+version and SHA-256 (`packaging/windows/usbip-win2/pin.toml`), with its
+signature checked. `--without-usbip-win2` leaves it out. Uninstalling the
+Pier removes usbip-win2 only when the Pier installed it. Release/Security
+reviews the redistribution, the upper filter on every USB 3 root hub, and
+upstream's statement that any local user may attach devices.
 
 > Touches shared admission (who may reach a host kernel through the bridge),
 > one wire capability, Pier policy in `pier.json`, and a third-party kernel
-> driver an operator installs on Windows hosts. Needs Shared/Architecture and
+> driver the Windows Pier installer installs (amended 2026-11-29). Needs Shared/Architecture and
 > Release/Security review.
 
 ## Context
@@ -94,7 +104,8 @@ Facts gathered (detail and sources in the design, §4 and §5):
 5. **One USB/IP path for the Linux and Windows Piers.** The Linux Pier keeps
    `vhci-hcd`. The Windows Pier serves the same device with the same shared
    `UsbipServerState` over a hardened loopback endpoint to an
-   operator-installed, unchanged usbip-win2. It spawns `usbip.exe` to attach
+   unchanged usbip-win2, which the Pier installer installs by default
+   (amended 2026-11-29; formerly operator-installed). It spawns `usbip.exe` to attach
    and detach, never uses persistent attach, and attaches only while the
    session owns the console. The shared codec gains the USB/IP import
    exchange. Arcen builds, ships and signs no driver. Tablets on a Windows
@@ -114,13 +125,27 @@ Facts gathered (detail and sources in the design, §4 and §5):
    GIP and the DualSense's audio; it needs the
    `com.apple.developer.usb.host-controller-interface` entitlement, which
    Apple grants on request, and the owner is to request it.
+
+   *Amended 2026-11-29 after Phase 0 on macOS 26.7* (`IOHIDUserDevice`s
+   published by the signed Pier with no report sent; the measurements are
+   in pull request #420 and design §7.4). Apple's dummy service does not
+   bind every game controller. A generic Gamepad gets Apple's
+   `AppleUserHIDEventDriver` (a driver extension), not
+   `AppleGCHIDEventDummyService`. A DualSense (`054c:0ce6`) gets
+   `IOHIDEventDummyService`, passes the driver check, and the
+   GameController framework lists it. A vendor panel's collection
+   (`0xFF00:0x01`) binds nothing. The driver check fails closed, so generic
+   pads are refused on the macOS Pier for now. That holds until the typed
+   gamepad path (decision 3, planned ADR 0031) serves them, or evidence
+   shows that `AppleUserHIDEventDriver` makes no pointer or keyboard events
+   from such a pad.
 7. **On by default, with no device limit.** There is one capability flag,
    `usb_hid_forward_v1`, in both hellos. It is additive; a Deck sends a
    non-tablet device only to a Pier that advertised it. Forwarding needs no
    setting on the Pier: absent `usb.hid_devices`, a Pier forwards every
    device the classifier admits and its route publishes, and an
    administrator can turn it off or deny devices there. A Windows Pier's one
-   prerequisite stays the operator-installed usbip-win2 (decision 5),
+   prerequisite stays usbip-win2 (decision 5), which its installer adds,
    because Windows has no USB/IP client of its own. Several devices go to
    the host at once; any resource cap is a generous safety bound, not a
    limit. A second capability, `usb_hard_devices_v1`, gives each device its
@@ -168,10 +193,22 @@ Facts gathered (detail and sources in the design, §4 and §5):
 - The loopback endpoint listens on `127.0.0.1`, accepts one connection, uses
   a random bus ID per attachment, opens only while attaching, and requires
   the system process as its peer.
-- usbip-win2 is a third-party kernel driver: operator-installed,
+- usbip-win2 is a third-party kernel driver: installed by the Pier
+  installer from a pinned release (an administrator can leave it out),
   version-qualified, and reviewed by Release/Security.
 - As with Native tablet today, the host reads the device's own descriptors,
   including its serial number.
+- **A forwarded device gives the Pier the same access a local HID host has
+  to its shown HID interfaces,** including feature and output reports
+  (`SET_REPORT`, interrupt OUT) and, for an all-HID device, vendor control
+  requests. That is inherent to forwarding: the host's own software (Resolve,
+  a pad's configuration tool) writes such reports, and an allow-list would
+  break real devices. Forward only devices you would plug into that machine;
+  the Deck's Settings › USB forwarding says so. What the view never passes,
+  on any forwarded device: a hidden interface or its endpoints, a firmware
+  update (DFU) interface, the MS OS 1.0 string `0xEE`, and a class request
+  to an interface other than a HID class request in its own direction
+  ([device-passthrough §8](../architecture/device-passthrough.md#8-composite-devices-the-hid-view)).
 
 ## Consequences
 

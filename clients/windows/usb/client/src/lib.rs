@@ -30,6 +30,7 @@ use arcen_deck_core::runtime::usb::UsbTabletResponder;
 use arcen_usb_bridge::NativeComponentFacts;
 use arcen_usb_bridge::winusb_package::{TabletPreparation, is_device_instance_id};
 
+pub use arcen_usb_bridge::component_ipc::CaptureRequest;
 pub use arcen_usb_bridge::{DeckPlatform, NativeComponentAction, NativeUsbComponentState};
 
 /// The platform whose wording the Windows Deck shows.
@@ -181,6 +182,25 @@ pub fn usb_devices() -> Vec<arcen_deck_core::hid_devices::AttachedDevice> {
     }
 }
 
+/// Prepares the model of the listed device whose key (its instance ID) is
+/// `key`, with one administrator approval. Blocks until the elevated step
+/// ends: call it off the UI thread.
+///
+/// # Errors
+///
+/// A one-line reason to show.
+pub fn prepare_device(key: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::prepare_instance(key)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        nothing_to_do(NativeComponentAction::Prepare)
+    }
+}
+
 /// Where the component stands ([`component_facts`], resolved).
 #[must_use]
 pub fn component_state() -> NativeUsbComponentState {
@@ -208,20 +228,24 @@ pub fn run_action(action: NativeComponentAction) -> Result<(), String> {
     }
 }
 
-/// Connects to the component, which captures the prepared tablet for this
-/// session; the tablet goes back to Windows when the responder shuts down or
-/// is dropped.
+/// Connects to the component, which captures the prepared device `request`
+/// names (the ticked tablet, or a ticked device that is not a tablet) for
+/// this session; it goes back to Windows when the responder shuts down or
+/// is dropped. Each device is its own connection.
 ///
 /// # Errors
 ///
-/// Why no tablet could be captured, in the Deck's words.
+/// Why the device could not be captured, in the Deck's words (`in use:`
+/// when another application holds it).
 #[cfg_attr(not(windows), allow(clippy::unused_async))]
-pub async fn start_responder() -> Result<Box<dyn UsbTabletResponder>, String> {
+pub async fn start_responder(
+    request: arcen_usb_bridge::component_ipc::CaptureRequest,
+) -> Result<Box<dyn UsbTabletResponder>, String> {
     #[cfg(windows)]
     {
         use arcen_observability::usb_forward::{self, UsbForwardLog};
         use arcen_usb_bridge::forward_trace::{ForwardRoute, ForwardSide};
-        let client = win::pipe::connect().await.inspect_err(|reason| {
+        let client = win::pipe::connect(&request).await.inspect_err(|reason| {
             usb_forward::capture_failed(ForwardSide::Deck, Some(ForwardRoute::WinUsb), reason);
         })?;
         let device = client.device();
@@ -229,8 +253,10 @@ pub async fn start_responder() -> Result<Box<dyn UsbTabletResponder>, String> {
             target: arcen_deck_core::log_target::USB,
             vendor_id = device.vendor_id,
             product_id = device.product_id,
+            request = %request.describe(),
             backend = client.backend(),
-            "Arcen USB component captured the tablet for Native tablet"
+            hold = client.can_hold(),
+            "Arcen USB component captured the device"
         );
         let route =
             ForwardRoute::from_component_backend(client.backend()).unwrap_or(ForwardRoute::WinUsb);
@@ -253,6 +279,7 @@ pub async fn start_responder() -> Result<Box<dyn UsbTabletResponder>, String> {
     }
     #[cfg(not(windows))]
     {
+        let _ = request;
         Err("the Arcen USB component exists on Windows only".to_owned())
     }
 }

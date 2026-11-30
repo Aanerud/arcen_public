@@ -222,6 +222,10 @@ mod imp {
         /// the address a Deck actually dials. The admin knows it; nothing on
         /// the host does.
         extra_sans: Vec<String>,
+        /// Install usbip-win2 for USB device forwarding (on unless
+        /// `--without-usbip-win2`); on uninstall, remove it when Arcen
+        /// installed it.
+        usbip_win2: bool,
     }
 
     impl Options {
@@ -239,6 +243,7 @@ mod imp {
                 tls_only: false,
                 service_name: SERVICE_NAME.to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             };
             let mut args = std::env::args().skip(1);
             while let Some(arg) = args.next() {
@@ -259,6 +264,7 @@ mod imp {
                     "--adopt-legacy" => opts.adopt_legacy = true,
                     "--renew" => opts.renew = true,
                     "--tls-only" => opts.tls_only = true,
+                    "--without-usbip-win2" => opts.usbip_win2 = false,
                     "--verbose" | "-v" => {
                         VERBOSE.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -355,7 +361,7 @@ mod imp {
              \x20                        [--uninstall] [--purge] [--version]\n\
              \x20                        [--force | --adopt-legacy | --renew] [--tls-only]\n\
              \x20                        [--verbose] [--service-name <name>]\n\
-             \x20                        [--extra-san <name-or-ip>]\n\
+             \x20                        [--extra-san <name-or-ip>] [--without-usbip-win2]\n\
              \n\
              --prefix     Install directory (default C:\\Program Files\\Arcen\\Pier).\n\
              --programdata  Configuration and TLS directory (default\n\
@@ -382,6 +388,11 @@ mod imp {
              --force      Replace the TLS key and certificate. Every paired Deck must\n\
              \x20            re-pin the host.\n\
              --verbose    Show every command and access-control check as it runs.\n\
+             --without-usbip-win2  Do not install usbip-win2, the signed USB/IP\n\
+             \x20            driver the Pier forwards a Deck's USB HID devices (game\n\
+             \x20            controllers, control panels) through. It is installed by\n\
+             \x20            default; Windows restarts its USB 3 hubs once while it\n\
+             \x20            installs. On --uninstall: keep it even when Arcen installed it.\n\
              \n\
              --extra-san  Add a DNS name or IP address to the generated TLS certificate.\n\
              \x20            Repeatable, or comma-separated. Use this when the host is\n\
@@ -615,6 +626,13 @@ mod imp {
         register_service(opts, &config)?;
         register_credential_provider(opts)?;
         open_firewall(opts);
+        recheck(&held)?;
+        if let Err(error) = install_usbip_win2(opts) {
+            eprintln!(
+                "warning: usbip-win2 was not installed, so this Pier forwards no USB \
+                 device; the rest of the install goes on: {error}"
+            );
+        }
         let outcome = start_service(opts)?;
         if !opts.dry_run && !opts.staging() {
             println!();
@@ -921,6 +939,9 @@ mod imp {
                 "warning: ArcenPier Event Log source removal failed; preserving the registry \
                  entry and continuing uninstall: {error}"
             );
+        }
+        if let Err(error) = uninstall_usbip_win2(opts) {
+            eprintln!("warning: usbip-win2 was not removed; continuing uninstall: {error}");
         }
         if !opts.staging() || opts.force {
             unregister_credential_provider(opts)?;
@@ -2197,6 +2218,139 @@ mod imp {
         }
     }
 
+    /// The pinned usbip-win2 installer, embedded when the build had it
+    /// (`packaging/windows/usbip-win2/pin.toml`, checked by `build.rs`).
+    #[cfg(usbip_win2_embedded)]
+    const USBIP_WIN2_SETUP: Option<&[u8]> = Some(include_bytes!(env!("ARCEN_EMBED_USBIP_WIN2")));
+    #[cfg(not(usbip_win2_embedded))]
+    const USBIP_WIN2_SETUP: Option<&[u8]> = None;
+    const USBIP_WIN2_VERSION: &str = env!("ARCEN_USBIP_WIN2_VERSION");
+    const USBIP_WIN2_ASSET: &str = env!("ARCEN_USBIP_WIN2_ASSET");
+    const USBIP_WIN2_SHA256: &str = env!("ARCEN_USBIP_WIN2_SHA256");
+    const USBIP_WIN2_SCRIPT: &str = include_str!("../../usbip-win2/usbip-win2.ps1");
+    const USBIP_WIN2_SCRIPT_NAME: &str = "usbip-win2.ps1";
+    /// Written by `usbip-win2.ps1` when it installed usbip-win2.
+    const USBIP_WIN2_MARKER: &str = "usbip-win2.installed-by-arcen.json";
+
+    /// Installs usbip-win2 (ADR 0030 decision 5) from the embedded, pinned
+    /// upstream installer: written beside the configuration, verified and
+    /// run by `usbip-win2.ps1`, then deleted. A newer or equal usbip-win2
+    /// already installed is kept.
+    fn install_usbip_win2(opts: &Options) -> Result<(), String> {
+        if !opts.usbip_win2 {
+            println!(
+                "usbip-win2: not installed (--without-usbip-win2); this Pier forwards no USB device"
+            );
+            return Ok(());
+        }
+        let Some(setup_bytes) = USBIP_WIN2_SETUP else {
+            return Err(
+                "this installer was built without usbip-win2 (ARCEN_INSTALLER_USBIP_WIN2=none)"
+                    .to_owned(),
+            );
+        };
+        if opts.staging() && !opts.force {
+            println!("staging mode: skipped installing usbip-win2");
+            return Ok(());
+        }
+        let script = opts.programdata.join(USBIP_WIN2_SCRIPT_NAME);
+        atomic_write(opts, &script, USBIP_WIN2_SCRIPT.as_bytes(), false)?;
+        let setup = opts.programdata.join(USBIP_WIN2_ASSET);
+        atomic_write(opts, &setup, setup_bytes, true)?;
+        let result = run_usbip_win2_script(
+            opts,
+            &script,
+            &[
+                "-Install".as_ref(),
+                "-Setup".as_ref(),
+                setup.as_os_str(),
+                "-Sha256".as_ref(),
+                USBIP_WIN2_SHA256.as_ref(),
+                "-Version".as_ref(),
+                USBIP_WIN2_VERSION.as_ref(),
+            ],
+        );
+        let cleanup = remove_file(opts, &setup);
+        result.and(cleanup)
+    }
+
+    /// Removes usbip-win2 when Arcen installed it (its marker), unless
+    /// `--without-usbip-win2` keeps it.
+    fn uninstall_usbip_win2(opts: &Options) -> Result<(), String> {
+        if !opts.usbip_win2 {
+            println!("usbip-win2: kept (--without-usbip-win2)");
+            return Ok(());
+        }
+        if opts.staging() && !opts.force {
+            println!("staging mode: skipped removing usbip-win2");
+            return Ok(());
+        }
+        // The marker says whether Arcen installed it; an install from before
+        // this script existed has none and installed no usbip-win2.
+        if !opts.dry_run && !opts.programdata.join(USBIP_WIN2_MARKER).is_file() {
+            println!("usbip-win2: not installed by Arcen; left as it is");
+            return Ok(());
+        }
+        // This installer's script, not the one an earlier install left (its
+        // removal steps are the current ones), written to a new file of its
+        // own: the data folder is not held or judged on uninstall.
+        if opts.dry_run {
+            let script = std::env::temp_dir().join("arcen-usbip-win2.ps1");
+            return run_usbip_win2_script(opts, &script, &["-Uninstall".as_ref()]);
+        }
+        let script = write_temporary_script("arcen-usbip-win2", USBIP_WIN2_SCRIPT)?;
+        let result = run_usbip_win2_script(opts, &script, &["-Uninstall".as_ref()]);
+        let cleanup = fs::remove_file(&script).map_err(|error| {
+            format!(
+                "remove temporary usbip-win2 script {}: {error}",
+                script.display()
+            )
+        });
+        result.and(cleanup)
+    }
+
+    fn run_usbip_win2_script(
+        opts: &Options,
+        script: &Path,
+        arguments: &[&std::ffi::OsStr],
+    ) -> Result<(), String> {
+        let mut command = Command::new("powershell.exe");
+        command
+            .env_remove("PSModulePath")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(script)
+            .args(arguments)
+            .arg("-StateDirectory")
+            .arg(&opts.programdata);
+        if opts.dry_run {
+            println!("dry-run: {command:?}");
+            return Ok(());
+        }
+        let output = command
+            .output()
+            .map_err(|error| format!("run {}: {error}", script.display()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+            println!("{line}");
+        }
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} failed: {}",
+                script.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+
     fn register_eventlog_source(opts: &Options, script: &Path) -> Result<(), String> {
         run_eventlog_source_script(opts, script, EventLogSourceAction::Install)
     }
@@ -2256,8 +2410,14 @@ mod imp {
     }
 
     fn write_temporary_eventlog_source_script() -> Result<PathBuf, String> {
+        write_temporary_script("arcen-eventlog-source", EVENTLOG_SOURCE_SCRIPT)
+    }
+
+    /// `text` in a new file of the temporary folder (never an existing
+    /// one), for a script run once.
+    fn write_temporary_script(prefix: &str, text: &str) -> Result<PathBuf, String> {
         let path = std::env::temp_dir().join(format!(
-            "arcen-eventlog-source-{}-{}.ps1",
+            "{prefix}-{}-{}.ps1",
             std::process::id(),
             timestamp()
         ));
@@ -2265,25 +2425,11 @@ mod imp {
             .write(true)
             .create_new(true)
             .open(&path)
-            .map_err(|error| {
-                format!(
-                    "create temporary Event Log source script {}: {error}",
-                    path.display()
-                )
-            })?;
-        file.write_all(EVENTLOG_SOURCE_SCRIPT.as_bytes())
-            .map_err(|error| {
-                format!(
-                    "write temporary Event Log source script {}: {error}",
-                    path.display()
-                )
-            })?;
-        file.sync_all().map_err(|error| {
-            format!(
-                "sync temporary Event Log source script {}: {error}",
-                path.display()
-            )
-        })?;
+            .map_err(|error| format!("create temporary script {}: {error}", path.display()))?;
+        file.write_all(text.as_bytes())
+            .map_err(|error| format!("write temporary script {}: {error}", path.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("sync temporary script {}: {error}", path.display()))?;
         Ok(path)
     }
 
@@ -2527,6 +2673,7 @@ mod imp {
                 tls_only: false,
                 service_name: SERVICE_NAME.to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             };
 
             preserve_config_before_purge(&opts).expect("preserve config");
@@ -2585,6 +2732,7 @@ mod imp {
                 tls_only: false,
                 service_name: SERVICE_NAME.to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             };
 
             purge_programdata(&opts).expect("purge programdata");
@@ -2624,6 +2772,7 @@ mod imp {
                 tls_only: false,
                 service_name: SERVICE_NAME.to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             };
 
             let alone = root.join("alone").join("Arcen");
@@ -2673,6 +2822,7 @@ mod imp {
                 tls_only: false,
                 service_name: SERVICE_NAME.to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             };
 
             preserve_config_before_purge(&opts).expect("absent config must not fail the purge");
@@ -2723,6 +2873,7 @@ mod imp {
                 tls_only: false,
                 service_name: "invalid\0service".to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             };
 
             atomic_write_with_acl(&opts, &path, b"replacement", true, AclClass::PublicFile)
@@ -2745,6 +2896,7 @@ mod imp {
                 tls_only: false,
                 service_name: "invalid\0service".to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             };
             set_preshutdown_timeout(&opts).expect("dry-run must not open the service");
         }
@@ -2956,6 +3108,7 @@ mod imp {
                 tls_only: false,
                 service_name: SERVICE_NAME.to_string(),
                 extra_sans: Vec::new(),
+                usbip_win2: true,
             }
         }
 
@@ -3970,6 +4123,23 @@ mod imp {
             assert!(EVENTLOG_SOURCE_SCRIPT.contains("$script:TypesSupportedValue = 7"));
             assert_eq!(EventLogSourceAction::Install.switch(), "-Install");
             assert_eq!(EventLogSourceAction::Uninstall.switch(), "-Uninstall");
+        }
+
+        #[test]
+        fn embedded_usbip_win2_script_takes_what_the_installer_passes() {
+            for parameter in [
+                "[switch]$Install",
+                "[switch]$Uninstall",
+                "[string]$Setup",
+                "[string]$Sha256",
+                "[string]$Version",
+                "[string]$StateDirectory",
+            ] {
+                assert!(USBIP_WIN2_SCRIPT.contains(parameter), "{parameter}");
+            }
+            assert!(USBIP_WIN2_SCRIPT.contains(&format!("'{USBIP_WIN2_MARKER}'")));
+            assert_eq!(USBIP_WIN2_SHA256.len(), 64);
+            assert!(USBIP_WIN2_ASSET.contains(USBIP_WIN2_VERSION));
         }
 
         /// A domain-joined host must answer to both names a person might type.

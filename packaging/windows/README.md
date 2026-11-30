@@ -74,6 +74,16 @@ those above it are the operator's, and are never changed or refused. Keep
 them administrator-only: the installer prints a warning naming the first
 one a non-administrator could replace.
 
+## usbip-win2 (USB device forwarding)
+
+`usbip-win2/` pins the upstream usbip-win2 release the installer embeds
+(`pin.toml`: version, URL, size, SHA-256), fetches and verifies it at build
+time (`fetch.ps1`, into the git-ignored `usbip-win2/payload/`), and installs
+or removes it on the host (`usbip-win2.ps1`, run by the installer). Upstream's
+licence is `usbip-win2/upstream-licence.txt`; its notice is in
+`legal/THIRD_PARTY_NOTICES.md`. Changing the pin is a Release/Security change.
+See [`docs/operations/windows-installer.md`](../../docs/operations/windows-installer.md#usb-device-forwarding-usbip-win2).
+
 ## Native codec/static-runtime boundary
 
 `hosts\windows\build.cmd` is the active source-build entry point. It requires an

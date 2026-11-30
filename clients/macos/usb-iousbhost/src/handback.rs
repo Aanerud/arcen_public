@@ -276,6 +276,7 @@ mod tests {
             device_class: None,
             speed: None,
             exclusive_owner: None,
+            serial: None,
         }
     }
 

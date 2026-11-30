@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
+# Copyright (C) 2026 TUTTIFRUTTI AS
+
+# The usbip-win2 release the Windows Pier installer carries (ADR 0030
+# decision 5): the unmodified upstream installer, BSD-2-Clause, its drivers
+# attestation-signed by Microsoft. `fetch.ps1` downloads it, the installer's
+# build script and `usbip-win2.ps1` refuse any other bytes. Changing a value
+# here is a Release/Security change: qualify the release on a Windows lab
+# Pier first, and raise the oldest release the Pier accepts with it (the
+# Windows Pier's usbip-win2 route, ADR 0030 §10).
+version = "0.9.8.1"
+tag = "v.0.9.8.1"
+asset = "USBip-0.9.8.1-x64.exe"
+url = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe"
+sha256 = "38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a"
+size = 26083632

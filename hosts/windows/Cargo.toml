@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-windows"
-version = "0.22.0"
+version = "0.22.1"
 edition = "2021"
 description = "Arcen Pier (Windows) — native Rust QUIC host with LogonUser auth, WTS session attachment, SendInput injection, and DXGI/WGC->NVENC capture."
 publish.workspace = true
@@ -21,6 +21,9 @@ default = ["lossless-refine"]
 # builds; it runs only when `video.lossless_refinement` is on, the Deck asks
 # for it and the shared plan grants the session.
 lossless-refine = ["arcen-capenc/lossless-refine"]
+# Lab only, never in a release Pier: `arcen-pier usb-forward-lab [SECONDS]`
+# plays a synthetic game pad through the Pier's USB device forwarding path.
+usb-forward-lab = []
 
 [dependencies]
 futures-util = "0.3"
@@ -83,6 +86,7 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",        # read-only OS version and uptime diagnostics
     "Wdk_System_SystemServices",             # RtlGetVersion read-only OS build diagnostics
     "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",    # the session agent hardens its own threads
     "Win32_System_Time",                     # exact dynamic time-zone snapshot/apply
     "Win32_UI_Input_KeyboardAndMouse",      # SendInput, INPUT, KEYBDINPUT, MOUSEINPUT
     "Win32_UI_Input_Pointer",               # InjectSyntheticPointerInput, POINTER_INFO/POINTER_PEN_INFO
@@ -96,6 +100,10 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Direct3D",              # host GPU capability probing
     "Win32_Graphics_Direct3D11",            # D3D11 feature/video-device probing
     "Win32_Globalization",                  # ordinal Unicode adapter-name matching
+    "Win32_Devices_DeviceAndDriverInstallation", # forwarded USB device nodes (configuration manager)
+    "Win32_Devices_Properties",             # their class, service, INF and hardware ids
+    "Win32_Security_WinTrust",              # usbip.exe signature before it is used
+    "Win32_Security_Cryptography",          # WINTRUST_DATA
     "Win32_Devices_Display",                # Query/restore exact active display topology
     "Win32_Devices_FunctionDiscovery",      # Audio endpoint identity property key
     "Win32_Graphics_Dxgi",                  # selected output desktop rectangle

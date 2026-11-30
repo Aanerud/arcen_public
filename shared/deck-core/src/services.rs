@@ -164,9 +164,11 @@ pub trait DeckServices: Send + Sync + 'static {
         false
     }
 
-    /// Captures the attached tablet for the Native tablet bridge. Called
-    /// only when [`Self::native_tablet_supported`] and the Pier offered the
-    /// bridge.
+    /// Captures the ticked tablet for the Native tablet bridge. Called only
+    /// when [`Self::native_tablet_supported`] and the Pier offered the
+    /// bridge. `request` names the ticked tablet (its ids, and its serial
+    /// number when it has one; no ids only for a tablet ticked before the
+    /// device list): a component must never capture another device.
     ///
     /// # Errors
     ///
@@ -175,10 +177,12 @@ pub trait DeckServices: Send + Sync + 'static {
     #[cfg(feature = "runtime")]
     fn start_usb_tablet_responder(
         &self,
+        request: arcen_usb_bridge::component_ipc::CaptureRequest,
     ) -> crate::runtime::usb::BoxFuture<
         'static,
         Result<Box<dyn crate::runtime::usb::UsbTabletResponder>, String>,
     > {
+        let _ = request;
         Box::pin(async { Err("this Deck has no Native tablet bridge".to_owned()) })
     }
 
@@ -251,6 +255,20 @@ pub trait DeckServices: Send + Sync + 'static {
     ) -> Result<(), String> {
         let _ = action;
         Err("this Deck has no Native tablet bridge".to_owned())
+    }
+
+    /// Prepares the model of the listed device whose
+    /// [`crate::hid_devices::AttachedDevice::key`] is `key`, once, for the
+    /// component (Windows: its `WinUSB` package, with one administrator
+    /// approval). The default runs the component's Prepare action. Call it
+    /// off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// A one-line reason to show.
+    fn prepare_usb_device(&self, key: &str) -> Result<(), String> {
+        let _ = key;
+        self.run_native_usb_component_action(arcen_usb_bridge::NativeComponentAction::Prepare)
     }
 
     /// SEC-raw-hid: the local opt-in for experimental raw-HID capture.

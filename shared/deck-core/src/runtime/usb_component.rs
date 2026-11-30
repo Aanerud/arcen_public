@@ -17,7 +17,8 @@ use arcen_input::PenEvent;
 use arcen_protocol::messages::{UsbHardDeviceMsg, UsbHidReportDescriptorMsg};
 use arcen_protocol::{UsbUrbSubmitHeader, encode_usb_urb_cancel, encode_usb_urb_submit};
 use arcen_usb_bridge::component_ipc::{
-    self, TAG_CANCEL, TAG_COMPLETE, TAG_ERROR, TAG_HELLO, TAG_INFO, TAG_SUBMIT,
+    self, CaptureKind, CaptureRequest, ComponentInfo, TAG_CANCEL, TAG_COMPLETE, TAG_ERROR,
+    TAG_HELD, TAG_HELLO, TAG_HOLD, TAG_INFO, TAG_SELECT, TAG_SUBMIT,
 };
 use arcen_usb_bridge::{AttachmentGeneration, UrbId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -31,6 +32,15 @@ pub const INFO_WAIT: Duration = Duration::from_millis(300);
 
 /// What the log says when the component did not name its backend.
 pub const BACKEND_UNREPORTED: &str = "unreported (older helper: libusb)";
+
+/// The error of [`ComponentClient::request`] when the component predates
+/// device requests (its info frame lacks `select=1`): it captured the
+/// device it picked itself, which the client already let go.
+pub const COMPONENT_OUTDATED: &str =
+    "the Arcen USB component on this computer predates device requests; update it";
+
+/// How long [`ComponentClient::hold`] waits for the component's answer.
+pub const HOLD_WAIT: Duration = Duration::from_secs(3);
 
 /// One connected component session: the tablet stays captured until it is
 /// dropped or [`ComponentClient::shutdown`].
@@ -46,8 +56,8 @@ pub struct ComponentClient<S> {
     /// [`Self::next_completion`] is polled inside a `tokio::select!`. A future
     /// dropped mid-frame must not take received bytes with it.
     rx: Vec<u8>,
-    /// The capture backend the component named in its info frame.
-    backend: Option<String>,
+    /// What the component said in its info frame.
+    info: Option<ComponentInfo>,
 }
 
 impl<S> std::fmt::Debug for ComponentClient<S> {
@@ -56,7 +66,7 @@ impl<S> std::fmt::Debug for ComponentClient<S> {
             .field("peer", &self.peer)
             .field("device", &(self.device.vendor_id, self.device.product_id))
             .field("buffered", &self.rx.len())
-            .field("backend", &self.backend)
+            .field("info", &self.info)
             .finish_non_exhaustive()
     }
 }
@@ -87,14 +97,103 @@ where
         }
         let device =
             hello_device(&payload).ok_or_else(|| format!("{peer} sent a short handshake"))?;
-        let backend = read_info(&mut stream, &mut rx, peer).await;
-        Ok(Self {
+        let info = read_info(&mut stream, &mut rx, peer).await;
+        let mut client = Self {
             stream,
             peer,
             device,
             rx,
-            backend,
-        })
+            info,
+        };
+        client.device.serial_number = client.info.as_ref().and_then(|info| info.serial.clone());
+        Ok(client)
+    }
+
+    /// Asks the component for the device `request` names ([`TAG_SELECT`],
+    /// the first frame), then reads its hello and info, on a stream whose
+    /// peer the caller has already verified. The device must be the one
+    /// asked for.
+    ///
+    /// # Errors
+    ///
+    /// [`COMPONENT_OUTDATED`] for a component that predates requests (the
+    /// stream is closed, which gives back whatever it captured); the
+    /// component's refusal (an `in use:` refusal keeps its prefix); a
+    /// device that is not the one asked for (given back at once); or the
+    /// handshake's error.
+    pub async fn request(
+        mut stream: S,
+        peer: &'static str,
+        request: &CaptureRequest,
+    ) -> Result<Self, String> {
+        write_frame(
+            &mut stream,
+            TAG_SELECT,
+            &component_ipc::encode_select(request),
+            peer,
+        )
+        .await?;
+        let client = Self::handshake(stream, peer).await.map_err(|error| {
+            // Keep the component's own `in use:` refusal recognisable.
+            error
+                .strip_prefix(&format!("{peer} refused: "))
+                .filter(|reason| reason.starts_with(component_ipc::IN_USE_PREFIX))
+                .map_or(error.clone(), str::to_owned)
+        })?;
+        if !client.info.as_ref().is_some_and(|info| info.select) {
+            client.shutdown().await;
+            return Err(COMPONENT_OUTDATED.to_owned());
+        }
+        if !request.names(
+            client.device.vendor_id,
+            client.device.product_id,
+            client.device.serial(),
+        ) {
+            let captured = (client.device.vendor_id, client.device.product_id);
+            client.shutdown().await;
+            return Err(format!(
+                "the {peer} captured {:04x}:{:04x}, not the device asked for ({})",
+                captured.0,
+                captured.1,
+                request.describe()
+            ));
+        }
+        Ok(client)
+    }
+
+    /// Whether the component can keep the device across a lost connection.
+    #[must_use]
+    pub fn can_hold(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| info.hold)
+    }
+
+    /// Asks the component to drop every transfer in flight and keep the
+    /// device captured for the next connection ([`TAG_HOLD`]); completions
+    /// still on their way are discarded. `false` when the component cannot,
+    /// did not answer within [`HOLD_WAIT`], or refused: the caller then
+    /// gives the device back.
+    pub async fn hold(&mut self) -> bool {
+        if !self.can_hold() {
+            return false;
+        }
+        if write_frame(&mut self.stream, TAG_HOLD, &[], self.peer)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let peer = self.peer;
+        let wait = async {
+            loop {
+                match take_frame(&mut self.rx, peer)? {
+                    Some((TAG_HELD, _)) => return Ok::<bool, String>(true),
+                    Some((TAG_ERROR, _)) => return Ok(false),
+                    Some(_) => {}
+                    None => fill(&mut self.stream, &mut self.rx, peer).await?,
+                }
+            }
+        };
+        matches!(tokio::time::timeout(HOLD_WAIT, wait).await, Ok(Ok(true)))
     }
 
     /// The device the component captured.
@@ -107,7 +206,11 @@ where
     /// `winusb`, `emulated`), or [`BACKEND_UNREPORTED`].
     #[must_use]
     pub fn backend(&self) -> &str {
-        self.backend.as_deref().unwrap_or(BACKEND_UNREPORTED)
+        self.info
+            .as_ref()
+            .map(|info| info.backend.as_str())
+            .filter(|backend| !backend.is_empty())
+            .unwrap_or(BACKEND_UNREPORTED)
     }
 
     /// Forwards one URB to the component.
@@ -169,8 +272,8 @@ where
                         ));
                     }
                     // Arrived after the handshake wait: note it once.
-                    TAG_INFO if self.backend.is_none() => {
-                        self.backend = component_ipc::info_backend(&payload);
+                    TAG_INFO if self.info.is_none() => {
+                        self.info = Some(ComponentInfo::decode(&payload));
                         tracing::info!(
                             target: crate::log_target::USB,
                             backend = self.backend(),
@@ -234,6 +337,56 @@ where
 
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(Self::shutdown(*self))
+    }
+
+    fn hold(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(Self::hold(self))
+    }
+}
+
+/// Opens the component (`open` connects and verifies the peer) and asks it
+/// for the device `request` names. A component that predates requests is
+/// asked again the old way for a tablet only, and its tablet is kept only
+/// when it is the one asked for; it is never asked for another device.
+///
+/// # Errors
+///
+/// As [`ComponentClient::request`]; for another device from an older
+/// component, [`crate::session_devices::CAPTURE_UNSUPPORTED`].
+pub async fn open_component<S, F, Fut>(
+    mut open: F,
+    peer: &'static str,
+    request: &CaptureRequest,
+) -> Result<ComponentClient<S>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<S, String>>,
+{
+    match ComponentClient::request(open().await?, peer, request).await {
+        Err(error) if error == COMPONENT_OUTDATED => {
+            tracing::warn!(
+                target: crate::log_target::USB,
+                request = %request.describe(),
+                "{peer} predates device requests"
+            );
+            if request.kind == CaptureKind::Device {
+                return Err(crate::session_devices::CAPTURE_UNSUPPORTED.to_owned());
+            }
+            let legacy = ComponentClient::handshake(open().await?, peer).await?;
+            let device = legacy.device();
+            // An older component reports no serial number: the ids decide.
+            if request.names_reported(device.vendor_id, device.product_id, device.serial()) {
+                Ok(legacy)
+            } else {
+                legacy.shutdown().await;
+                Err(format!(
+                    "the {peer} picked {:04x}:{:04x}, not the ticked tablet; it was given back",
+                    device.vendor_id, device.product_id
+                ))
+            }
+        }
+        other => other,
     }
 }
 
@@ -306,7 +459,7 @@ async fn read_info<S: AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut Vec<u8>,
     peer: &str,
-) -> Option<String> {
+) -> Option<ComponentInfo> {
     let wait = async {
         loop {
             match component_ipc::whole_frame_tag(buffer) {
@@ -314,7 +467,7 @@ async fn read_info<S: AsyncRead + Unpin>(
                     return take_frame(buffer, peer)
                         .ok()
                         .flatten()
-                        .and_then(|(_, payload)| component_ipc::info_backend(&payload));
+                        .map(|(_, payload)| ComponentInfo::decode(&payload));
                 }
                 Some(_) => return None,
                 // A header that can never complete (empty or oversized) is
@@ -573,6 +726,212 @@ mod tests {
             client.next_completion().await.unwrap_err(),
             "test component closed the connection"
         );
+    }
+
+    /// A component on the other end of a fresh stream: reads the Deck's
+    /// first frame when `current`, then answers with `answer`.
+    fn component(
+        current: bool,
+        answer: Vec<u8>,
+    ) -> (
+        DuplexStream,
+        tokio::task::JoinHandle<Option<CaptureRequest>>,
+    ) {
+        let (mut component, deck) = duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let mut asked = None;
+            if current {
+                let mut buffer = Vec::new();
+                loop {
+                    if let Some((tag, payload)) = component_ipc::take_frame(&mut buffer).unwrap() {
+                        assert_eq!(tag, TAG_SELECT);
+                        asked = component_ipc::decode_select(&payload);
+                        break;
+                    }
+                    let mut chunk = [0_u8; 256];
+                    let read = component.read(&mut chunk).await.unwrap();
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+            }
+            component.write_all(&answer).await.unwrap();
+            // Hold the stream open until the Deck closes it.
+            let mut rest = Vec::new();
+            let _ = component.read_to_end(&mut rest).await;
+            asked
+        });
+        (deck, task)
+    }
+
+    fn current_info(serial: Option<&str>, hold: bool) -> Vec<u8> {
+        ComponentInfo {
+            backend: "iousbhost".to_owned(),
+            select: true,
+            hold,
+            serial: serial.map(str::to_owned),
+        }
+        .encode()
+    }
+
+    #[tokio::test]
+    async fn a_current_component_is_asked_for_the_ticked_device_first() {
+        let request = CaptureRequest::tablet(Some((0x056a, 0x0317)), Some("8HQ".to_owned()));
+        let mut answer = wire(TAG_HELLO, &IDENTITY);
+        answer.extend(wire(TAG_INFO, &current_info(Some("8HQ"), true)));
+        let (deck, task) = component(true, answer);
+        let client = ComponentClient::request(deck, PEER, &request)
+            .await
+            .expect("captured");
+        assert_eq!(client.device().serial(), Some("8HQ"));
+        assert!(client.can_hold());
+        client.shutdown().await;
+        assert_eq!(task.await.unwrap(), Some(request));
+    }
+
+    #[tokio::test]
+    async fn a_device_that_is_not_the_one_asked_for_is_given_back() {
+        let request = CaptureRequest::tablet(Some((0x056a, 0x0318)), None);
+        let mut answer = wire(TAG_HELLO, &IDENTITY);
+        answer.extend(wire(TAG_INFO, &current_info(None, false)));
+        let (deck, _task) = component(true, answer);
+        let refusal = ComponentClient::request(deck, PEER, &request)
+            .await
+            .unwrap_err();
+        assert!(refusal.contains("not the device asked for"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn an_in_use_refusal_keeps_its_prefix() {
+        let request = CaptureRequest::device(0x054c, 0x0ce6, None);
+        let (deck, _task) = component(true, wire(TAG_ERROR, b"in use: another app"));
+        let refusal = ComponentClient::request(deck, PEER, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, "in use: another app");
+        assert_eq!(
+            crate::session_devices::NotSent::from_capture_error(&refusal),
+            crate::session_devices::NotSent::InUse
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_component_gets_a_tablet_the_old_way_and_never_another_device() {
+        let legacy_answer = || {
+            let mut answer = wire(TAG_HELLO, &IDENTITY);
+            answer.extend(wire(TAG_INFO, b"backend=libusb"));
+            answer
+        };
+        // The ticked tablet: asked twice, kept the second time.
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&opened);
+        let ticked = CaptureRequest::tablet(Some((0x056a, 0x0317)), None);
+        let client = open_component(
+            || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (deck, _task) = component(false, legacy_answer());
+                async move { Ok(deck) }
+            },
+            PEER,
+            &ticked,
+        )
+        .await
+        .expect("the ticked tablet");
+        assert_eq!(client.device().product_id, 0x0317);
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 2);
+        client.shutdown().await;
+        // A tick that carries a serial number: the older component reports
+        // none, which is unknown, not another tablet.
+        let with_serial = CaptureRequest::tablet(Some((0x056a, 0x0317)), Some("8HQ".to_owned()));
+        let client = open_component(
+            || {
+                let (deck, _task) = component(false, legacy_answer());
+                async move { Ok(deck) }
+            },
+            PEER,
+            &with_serial,
+        )
+        .await
+        .expect("the ticked tablet, whose serial number the component cannot report");
+        assert_eq!(client.device().product_id, 0x0317);
+        client.shutdown().await;
+        // Another tablet than the ticked one goes back.
+        let other = CaptureRequest::tablet(Some((0x056a, 0x0318)), None);
+        let refusal = open_component(
+            || {
+                let (deck, _task) = component(false, legacy_answer());
+                async move { Ok(deck) }
+            },
+            PEER,
+            &other,
+        )
+        .await
+        .unwrap_err();
+        assert!(refusal.contains("not the ticked tablet"), "{refusal}");
+        // Another kind of device is never asked of it.
+        let pad = CaptureRequest::device(0x054c, 0x0ce6, None);
+        let refusal = open_component(
+            || {
+                let (deck, _task) = component(false, legacy_answer());
+                async move { Ok(deck) }
+            },
+            PEER,
+            &pad,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refusal, crate::session_devices::CAPTURE_UNSUPPORTED);
+    }
+
+    #[tokio::test]
+    async fn a_hold_discards_late_completions_until_the_component_answers() {
+        let request = CaptureRequest::device(0x056a, 0x0317, None);
+        let mut answer = wire(TAG_HELLO, &IDENTITY);
+        answer.extend(wire(TAG_INFO, &current_info(None, true)));
+        let (mut far, deck) = duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            let mut buffer = Vec::new();
+            let mut answered = false;
+            loop {
+                while let Some((tag, _)) = component_ipc::take_frame(&mut buffer).unwrap() {
+                    match tag {
+                        TAG_SELECT => far.write_all(&answer).await.unwrap(),
+                        TAG_HOLD => {
+                            let mut reply = wire(TAG_COMPLETE, b"late");
+                            reply.extend(wire(TAG_HELD, &[]));
+                            far.write_all(&reply).await.unwrap();
+                            answered = true;
+                        }
+                        _ => {}
+                    }
+                }
+                let mut chunk = [0_u8; 256];
+                match far.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return answered,
+                    Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                }
+            }
+        });
+        let mut client: Box<dyn UsbTabletResponder> = Box::new(
+            ComponentClient::request(deck, PEER, &request)
+                .await
+                .expect("captured"),
+        );
+        assert!(client.hold().await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client.next_completion())
+                .await
+                .is_err(),
+            "the late completion was discarded"
+        );
+        client.shutdown().await;
+        assert!(serve.await.unwrap());
+        // A component that cannot hold is never asked.
+        let mut older = wire(TAG_HELLO, &IDENTITY);
+        older.extend(wire(TAG_INFO, &current_info(None, false)));
+        let (deck, _task) = component(true, older);
+        let mut client = ComponentClient::request(deck, PEER, &request)
+            .await
+            .expect("captured");
+        assert!(!client.hold().await);
     }
 
     #[test]

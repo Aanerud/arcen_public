@@ -113,6 +113,7 @@ fn capturing_a_device_that_is_not_attached_fails_before_anything_is_written() {
         },
         Vec::new(),
         &store,
+        false,
     )
     .unwrap_err();
     assert_eq!(error.stage, CaptureStage::Lookup);

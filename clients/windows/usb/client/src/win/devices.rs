@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! Which pen tablets are attached, as an ordinary user can see it: every
-//! present HID interface whose top-level collection names a pen digitizer
-//! (`arcen_usb_bridge::names_pen_digitizer`: Digitizer, Pen or Light Pen on
-//! the Digitizers page or its vendor mirror `0xFF0D`), whoever made it
-//! (Q-16), walked up the device tree to the USB device it belongs to. The
-//! service decides admission on the descriptors it reads itself; this only
-//! tells the Deck what to offer.
+//! Which USB HID devices are attached, as an ordinary user can see it: every
+//! present HID interface's top-level collection (usage page and usage),
+//! walked up the device tree to the USB device it belongs to, with its
+//! product name and serial number. A collection that names a pen digitizer
+//! (`arcen_usb_bridge::names_pen_digitizer`) makes the device a tablet,
+//! whoever made it (Q-16); the rest is classified by the shared classifier
+//! on its collections (`arcen_deck_core::hid_devices::devices_from_collections`).
+//! The service decides admission on the descriptors it reads itself; this
+//! only tells the Deck what to offer.
 
 use arcen_usb_bridge::winusb_package::{AttachedTablet, TabletModel, is_device_instance_id};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -15,7 +17,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HIDP_CAPS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
+    HIDP_CAPS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidD_GetProductString, HidP_GetCaps,
+    PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Foundation::HANDLE;
@@ -34,21 +37,46 @@ const MAX_DEPTH: usize = 4;
 /// Present tablets, one per USB device, in device-tree order.
 pub(crate) fn attached_tablets() -> Vec<AttachedTablet> {
     let mut tablets: Vec<AttachedTablet> = Vec::new();
-    for interface in hid_interfaces() {
-        if !is_digitizer(&interface) {
+    for collection in scanned_collections() {
+        if !arcen_usb_bridge::names_pen_digitizer(collection.usage_page, collection.usage) {
             continue;
         }
-        let Some(tablet) = usb_device_of(&interface) else {
+        let Some(model) = TabletModel::from_device_id(&collection.key) else {
             continue;
         };
         if !tablets
             .iter()
-            .any(|known| known.instance_id.eq_ignore_ascii_case(&tablet.instance_id))
+            .any(|known| known.instance_id.eq_ignore_ascii_case(&collection.key))
         {
-            tablets.push(tablet);
+            tablets.push(AttachedTablet {
+                instance_id: collection.key,
+                model,
+            });
         }
     }
     tablets
+}
+
+/// Every present HID collection that sits on a USB device, with that
+/// device's instance ID as its key.
+pub(crate) fn scanned_collections() -> Vec<arcen_deck_core::hid_devices::ScannedHidCollection> {
+    hid_interfaces()
+        .iter()
+        .filter_map(|interface| {
+            let (usage_page, usage, name) = collection_of(interface)?;
+            let device = usb_device_of(interface)?;
+            Some(arcen_deck_core::hid_devices::ScannedHidCollection {
+                serial: arcen_usb_bridge::winusb_package::instance_serial(&device.instance_id)
+                    .map(str::to_owned),
+                key: device.instance_id,
+                vendor_id: device.model.vendor_id,
+                product_id: device.model.product_id,
+                name,
+                usage_page,
+                usage,
+            })
+        })
+        .collect()
 }
 
 /// Paths of every present HID interface.
@@ -86,10 +114,10 @@ fn hid_interfaces() -> Vec<Vec<u16>> {
         .collect()
 }
 
-/// Whether the interface's top-level collection is a pen digitizer. Opened with
-/// no access rights, which is enough for the collection's capabilities and
-/// works on devices another driver holds exclusively.
-fn is_digitizer(path: &[u16]) -> bool {
+/// The interface's top-level collection (usage page, usage) and product
+/// name. Opened with no access rights, which is enough for the collection's
+/// capabilities and works on devices another driver holds exclusively.
+fn collection_of(path: &[u16]) -> Option<(u16, u16, Option<String>)> {
     // SAFETY: a NUL-terminated interface path; zero access, shared.
     let Ok(handle) = (unsafe {
         CreateFileW(
@@ -102,20 +130,37 @@ fn is_digitizer(path: &[u16]) -> bool {
             HANDLE::default(),
         )
     }) else {
-        return false;
+        return None;
     };
     let handle = OwnedHandle(handle);
     let mut data = PHIDP_PREPARSED_DATA::default();
     // SAFETY: a HID collection handle; the data is freed below.
     if !unsafe { HidD_GetPreparsedData(handle.0, &raw mut data) }.as_bool() {
-        return false;
+        return None;
     }
     let mut caps = HIDP_CAPS::default();
     // SAFETY: valid preparsed data from the call above.
     let ok = unsafe { HidP_GetCaps(data, &raw mut caps) }.is_ok();
     // SAFETY: frees the preparsed data once.
     let _ = unsafe { HidD_FreePreparsedData(data) };
-    ok && arcen_usb_bridge::names_pen_digitizer(caps.UsagePage, caps.Usage)
+    if !ok {
+        return None;
+    }
+    let mut name = [0_u16; 128];
+    // SAFETY: the buffer's size in bytes is passed; the string is
+    // NUL-terminated within it.
+    let named = unsafe {
+        HidD_GetProductString(
+            handle.0,
+            name.as_mut_ptr().cast(),
+            u32::try_from(size_of_val(&name)).unwrap_or(0),
+        )
+    }
+    .as_bool();
+    let name = named
+        .then(|| from_wide(&name))
+        .filter(|name| !name.is_empty());
+    Some((caps.UsagePage, caps.Usage, name))
 }
 
 /// The USB device (not an interface: no `&MI_`) a HID collection belongs to.

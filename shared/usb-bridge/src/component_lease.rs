@@ -3,7 +3,7 @@
 //! How long a Deck may hold the tablet: the component's lease policy.
 //!
 //! A privileged USB component (the Windows `ArcenUsbComponent` service)
-//! hands the physical tablet to one verified Deck. It verifies the Deck
+//! hands each physical device it captures to one verified Deck connection. It verifies the Deck
 //! **at accept**: the client runs in the active console session, as that
 //! session's user. The lease lasts only while that stays true. It is
 //! revoked when:
@@ -135,15 +135,19 @@ pub struct Lease {
     pub console_session: u32,
 }
 
-/// The component's single lease and the console generation it was granted
-/// under.
+/// Most leases a component grants at once: one per device a Deck holds
+/// through it (each device is its own connection), the tablet included.
+pub const MAX_LEASES: usize = crate::MAX_HID_FORWARD_DEVICES as usize + 1;
+
+/// The component's leases (one per served connection, all for the console
+/// session at the time) and the console generation they were granted under.
 #[derive(Debug, Default)]
 pub struct LeaseAuthority {
     /// Bumped by every notification that may move the console, so a grant
     /// can tell that the console changed while the client was verified.
     generation: u64,
     next_id: u64,
-    lease: Option<Lease>,
+    leases: Vec<Lease>,
 }
 
 impl LeaseAuthority {
@@ -153,7 +157,7 @@ impl LeaseAuthority {
         Self {
             generation: 0,
             next_id: 0,
-            lease: None,
+            leases: Vec::new(),
         }
     }
 
@@ -164,19 +168,26 @@ impl LeaseAuthority {
         self.generation
     }
 
-    /// The lease in force, if any.
+    /// The leases in force.
     #[must_use]
-    pub const fn lease(&self) -> Option<Lease> {
-        self.lease
+    pub fn leases(&self) -> &[Lease] {
+        &self.leases
     }
 
-    /// Grants the lease for a client verified against `console_session`
-    /// while the generation was `observed_generation`.
+    /// Whether lease `id` is in force.
+    #[must_use]
+    pub fn holds(&self, id: u64) -> bool {
+        self.leases.iter().any(|lease| lease.id == id)
+    }
+
+    /// Grants a lease for a client verified against `console_session` while
+    /// the generation was `observed_generation`.
     ///
     /// # Errors
     ///
     /// The console moved during verification, there is no console session,
-    /// or a lease is already held.
+    /// the leases in force belong to another console session, or
+    /// [`MAX_LEASES`] are held.
     pub fn grant(
         &mut self,
         observed_generation: u64,
@@ -190,80 +201,98 @@ impl LeaseAuthority {
         if console_session == NO_CONSOLE_SESSION {
             return Err("no session is attached to this PC's console".to_owned());
         }
-        if self.lease.is_some() {
-            return Err("the tablet is already leased to another Deck session".to_owned());
+        if self
+            .leases
+            .iter()
+            .any(|lease| lease.console_session != console_session)
+        {
+            return Err("the devices are leased to another session".to_owned());
+        }
+        if self.leases.len() >= MAX_LEASES {
+            return Err(format!(
+                "the Arcen USB component already holds {MAX_LEASES} devices"
+            ));
         }
         self.next_id += 1;
         let lease = Lease {
             id: self.next_id,
             console_session,
         };
-        self.lease = Some(lease);
+        self.leases.push(lease);
         Ok(lease)
     }
 
-    /// Applies a session notification; returns the lease it revoked.
-    pub fn on_change(&mut self, change: SessionChange) -> Option<(Lease, Revocation)> {
+    /// Applies a session notification; returns the leases it revoked.
+    pub fn on_change(&mut self, change: SessionChange) -> Vec<(Lease, Revocation)> {
         if change.moves_console() {
             self.generation = self.generation.wrapping_add(1);
         }
-        let lease = self.lease?;
-        let mine = lease.console_session;
-        let revocation = match change {
-            SessionChange::ConsoleDisconnect(session) if session == mine => {
-                Revocation::ConsoleDisconnected
-            }
-            SessionChange::ConsoleConnect(session) if session != mine => {
-                Revocation::ConsoleSwitched { to: session }
-            }
-            SessionChange::RemoteConnect(session) if session == mine => Revocation::RemoteTakeover,
-            SessionChange::Logoff(session) if session == mine => Revocation::LoggedOff,
-            _ => return None,
-        };
-        self.lease = None;
-        Some((lease, revocation))
+        let mut revoked = Vec::new();
+        self.leases.retain(|lease| {
+            let mine = lease.console_session;
+            let revocation = match change {
+                SessionChange::ConsoleDisconnect(session) if session == mine => {
+                    Revocation::ConsoleDisconnected
+                }
+                SessionChange::ConsoleConnect(session) if session != mine => {
+                    Revocation::ConsoleSwitched { to: session }
+                }
+                SessionChange::RemoteConnect(session) if session == mine => {
+                    Revocation::RemoteTakeover
+                }
+                SessionChange::Logoff(session) if session == mine => Revocation::LoggedOff,
+                _ => return true,
+            };
+            revoked.push((*lease, revocation));
+            false
+        });
+        revoked
     }
 
     /// Applies the console session the platform observes now (a poll that
     /// backs up notifications, and the only signal where none arrive).
-    pub fn on_console_observed(&mut self, console_session: u32) -> Option<(Lease, Revocation)> {
-        let lease = self.lease?;
-        if console_session == lease.console_session {
-            return None;
+    pub fn on_console_observed(&mut self, console_session: u32) -> Vec<(Lease, Revocation)> {
+        let mut revoked = Vec::new();
+        self.leases.retain(|lease| {
+            if console_session == lease.console_session {
+                return true;
+            }
+            revoked.push((
+                *lease,
+                if console_session == NO_CONSOLE_SESSION {
+                    Revocation::ConsoleDisconnected
+                } else {
+                    Revocation::ConsoleSwitched {
+                        to: console_session,
+                    }
+                },
+            ));
+            false
+        });
+        if !revoked.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
         }
-        self.generation = self.generation.wrapping_add(1);
-        self.lease = None;
-        Some((
-            lease,
-            if console_session == NO_CONSOLE_SESSION {
-                Revocation::ConsoleDisconnected
-            } else {
-                Revocation::ConsoleSwitched {
-                    to: console_session,
-                }
-            },
-        ))
+        revoked
     }
 
     /// Revokes lease `id` for a reason the platform observed itself (the
     /// client exited, the component stops).
     pub fn revoke(&mut self, id: u64, revocation: Revocation) -> Option<(Lease, Revocation)> {
-        let lease = self.lease.filter(|lease| lease.id == id)?;
-        self.lease = None;
-        Some((lease, revocation))
+        let index = self.leases.iter().position(|lease| lease.id == id)?;
+        Some((self.leases.remove(index), revocation))
     }
 
-    /// Revokes whatever lease is held (the component stops).
-    pub fn revoke_any(&mut self, revocation: Revocation) -> Option<(Lease, Revocation)> {
-        let lease = self.lease.take()?;
-        Some((lease, revocation))
+    /// Revokes every lease (the component stops).
+    pub fn revoke_any(&mut self, revocation: Revocation) -> Vec<(Lease, Revocation)> {
+        self.leases
+            .drain(..)
+            .map(|lease| (lease, revocation))
+            .collect()
     }
 
     /// Ends lease `id` normally (the Deck went away).
     pub fn release(&mut self, id: u64) {
-        if self.lease.is_some_and(|lease| lease.id == id) {
-            self.lease = None;
-        }
+        self.leases.retain(|lease| lease.id != id);
     }
 }
 
@@ -327,10 +356,10 @@ mod tests {
             let (mut authority, lease) = leased();
             assert_eq!(
                 authority.on_change(change),
-                Some((lease, expected)),
+                vec![(lease, expected)],
                 "{change:?}"
             );
-            assert_eq!(authority.lease(), None, "{change:?} ends the lease");
+            assert!(authority.leases().is_empty(), "{change:?} ends the lease");
         }
     }
 
@@ -343,9 +372,9 @@ mod tests {
             SessionChange::Unlock(CONSOLE),
             SessionChange::Other,
         ] {
-            assert_eq!(authority.on_change(change), None);
+            assert!(authority.on_change(change).is_empty());
         }
-        assert_eq!(authority.lease(), Some(lease));
+        assert_eq!(authority.leases(), [lease]);
         assert_eq!(
             authority.generation(),
             generation,
@@ -365,44 +394,68 @@ mod tests {
             SessionChange::Logoff(2),
             SessionChange::Lock(2),
         ] {
-            assert_eq!(authority.on_change(change), None, "{change:?}");
+            assert!(authority.on_change(change).is_empty(), "{change:?}");
         }
-        assert_eq!(authority.lease(), Some(lease));
+        assert_eq!(authority.leases(), [lease]);
     }
 
     #[test]
     fn a_console_change_during_verification_refuses_the_grant() {
         let mut authority = LeaseAuthority::new();
         let observed = authority.generation();
-        assert_eq!(authority.on_change(SessionChange::ConsoleConnect(2)), None);
+        assert!(
+            authority
+                .on_change(SessionChange::ConsoleConnect(2))
+                .is_empty()
+        );
         assert!(authority.grant(observed, CONSOLE).is_err());
         assert!(authority.grant(authority.generation(), CONSOLE).is_ok());
     }
 
     #[test]
-    fn no_console_session_or_a_second_lease_is_refused() {
+    fn several_leases_for_one_console_session_are_granted_up_to_the_bound() {
         let mut authority = LeaseAuthority::new();
         assert!(authority.grant(0, NO_CONSOLE_SESSION).is_err());
-        let (mut authority, _) = leased();
+        let (mut authority, first) = leased();
+        let second = authority
+            .grant(authority.generation(), CONSOLE)
+            .expect("a second device");
+        assert_ne!(first.id, second.id);
+        assert!(
+            authority
+                .grant(authority.generation(), CONSOLE + 1)
+                .is_err(),
+            "another session's"
+        );
+        while authority.leases().len() < MAX_LEASES {
+            authority
+                .grant(authority.generation(), CONSOLE)
+                .expect("within the bound");
+        }
         assert!(authority.grant(authority.generation(), CONSOLE).is_err());
+        // One console switch revokes every lease.
+        assert_eq!(
+            authority.on_change(SessionChange::ConsoleConnect(9)).len(),
+            MAX_LEASES
+        );
+        assert!(authority.leases().is_empty());
     }
 
     #[test]
     fn the_observed_console_backs_up_the_notifications() {
         let (mut authority, lease) = leased();
-        assert_eq!(authority.on_console_observed(CONSOLE), None);
+        assert!(authority.on_console_observed(CONSOLE).is_empty());
         assert_eq!(
             authority.on_console_observed(4),
-            Some((lease, Revocation::ConsoleSwitched { to: 4 }))
+            vec![(lease, Revocation::ConsoleSwitched { to: 4 })]
         );
         let (mut authority, lease) = leased();
         assert_eq!(
             authority.on_console_observed(NO_CONSOLE_SESSION),
-            Some((lease, Revocation::ConsoleDisconnected))
+            vec![(lease, Revocation::ConsoleDisconnected)]
         );
-        assert_eq!(
-            authority.on_console_observed(7),
-            None,
+        assert!(
+            authority.on_console_observed(7).is_empty(),
             "nothing left to revoke"
         );
     }
@@ -421,22 +474,22 @@ mod tests {
         let (mut authority, lease) = leased();
         assert_eq!(
             authority.revoke_any(Revocation::ComponentStopping),
-            Some((lease, Revocation::ComponentStopping))
+            vec![(lease, Revocation::ComponentStopping)]
         );
-        assert_eq!(authority.revoke_any(Revocation::ComponentStopping), None);
+        assert!(
+            authority
+                .revoke_any(Revocation::ComponentStopping)
+                .is_empty()
+        );
     }
 
     #[test]
     fn a_normal_release_frees_the_lease_and_ids_never_repeat() {
         let (mut authority, first) = leased();
         authority.release(first.id + 1);
-        assert_eq!(
-            authority.lease(),
-            Some(first),
-            "a stale id releases nothing"
-        );
+        assert_eq!(authority.leases(), [first], "a stale id releases nothing");
         authority.release(first.id);
-        assert_eq!(authority.lease(), None);
+        assert!(authority.leases().is_empty());
         let second = authority
             .grant(authority.generation(), CONSOLE)
             .expect("granted");

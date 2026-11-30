@@ -52,7 +52,7 @@ revised 2026-11-28 against 0.21.6.
 - **One USB/IP path for two Piers.** The Linux Pier already plays a bridged
   device to the in-tree `vhci-hcd` with the shared USB/IP server
   (`arcen_usb_bridge::usbip`). The Windows Pier plays the same device, with
-  the same server, to an operator-installed **usbip-win2** over a hardened
+  the same server, to **usbip-win2**, which the Pier installer installs, over a hardened
   loopback endpoint. Both hosts then see the real USB device, and their own
   drivers bind: Resolve finds its panel, and a DualSense binds its own
   driver. The macOS Pier keeps `IOHIDUserDevice`.
@@ -61,7 +61,8 @@ revised 2026-11-28 against 0.21.6.
   configuration descriptor.
 - **On by default.** No Arcen setting is needed on any Pier; an
   administrator can turn forwarding off or deny devices. A Windows Pier
-  still needs usbip-win2, because Windows has no USB/IP client of its own.
+  still needs usbip-win2, because Windows has no USB/IP client of its own;
+  its installer adds it.
 - **Several devices at once.** A panel, a pad and a tablet go to the host
   in the same connection. Any resource cap is a generous safety bound, not a
   limit.
@@ -112,7 +113,7 @@ moment to start shows as starting, not as a fault.
 | Piece | Where | What it does now |
 | --- | --- | --- |
 | Capture boundary | `backend.rs` `CapturedUsbDevice`, `CapturedDeviceFacts` | A platform captures the whole device and presents descriptors and transfers; acquisition stays in the platform (ADR 0019 §2) |
-| Exporter | `exporter.rs` `UsbExporter`, `verify_captured_tablet`, `admissible_tablet`, `control_dispatch` | Runs in the process that holds the device; re-runs admission on the descriptors it read itself; binds URBs to a generation; answers some standard requests locally |
+| Exporter | `exporter.rs` `UsbExporter`, `verify_captured_tablet`, `verify_forwarded_device`, `admissible_tablet`, `control_dispatch` | Runs in the process that holds the device; re-runs admission on the descriptors it read itself; binds URBs to a generation; answers some standard requests locally. A device that is not a tablet is admitted with `UsbExporter::forwarded` from the backend's raw device and configuration descriptors (`CapturedUsbDevice::raw_descriptors`) and shown only through its HID view ([§8](#8-composite-devices-the-hid-view)) |
 | Admission | `tablet_claim.rs` `authorize_hard_usb_tablet`; `hid_digitizer.rs` `classify_pen_tablet`; `policy.rs` `evaluate_profile`, `is_permanently_prohibited_class` | Every interface HID; the device must classify as a pen tablet; joystick, gamepad and multi-axis collections refused; storage, hubs, wireless controllers and others permanently prohibited |
 | Guard | `bridged_device_guard.rs` `BridgedDeviceGuard` | On the Pier, checks every descriptor the device serves against the claims: device class `0x00` or `0x03`, every interface HID, report descriptors exact |
 | USB/IP server | `usbip.rs` `UsbipServerState`, `decode_command`, `encode_ret_submit`, `encode_ret_unlink` | The URB phase of the kernel's USB/IP protocol, bounded, no isochronous transfers |
@@ -280,7 +281,9 @@ other device and the session running. The wire extension is additive:
 - **Identity.** A device record may carry its serial number
   (`serial_number`, at most 126 characters); with the ids it tells two
   identical pads apart in the Deck's settings and when a component
-  captures one. Without one, the ids name every such device. Logs say only
+  captures one. Without one, the ids name every such device, and a
+  component captures the first of them it does not hold already: identical
+  devices without serial numbers are interchangeable. Logs say only
   whether a device has a serial number, never the number.
 - **Shared state.** `arcen_deck_core::runtime::usb::UsbDevices` is the
   Deck's set (attach, result, give back, route by generation, one device
@@ -303,7 +306,7 @@ with the device's `handle` ([Monitoring § 8](../operations/monitoring.md#8-usb-
 | Shared session | `pier.json` `usb.native_tablet` | **`usb.hid_devices`**: absent = on, for every device the classifier admits and the route publishes; the administrator can turn it off or deny devices ([§7.3](#73-administrator-policy)) | `native_tablet` |
 | Shared deck-core | Settings › Tablet: the tablet mode picker (Tablet support, Native tablet, Mouse only), the component's row, the pen buttons | **Settings › USB forwarding** replaces Settings › Tablet: the component, then a device list with the shared verdict, any number ticked; ticking a tablet is Native tablet. The mode picker goes: Tablet support is always on, its pen buttons move to **Settings › Input › Pen**, and Mouse only is removed (saved Mouse only becomes Tablet support with a one-time notice). A ticked tablet the Pier cannot take, before or after its hello, falls back to Tablet support, not to a mouse ([§6.1](#61-the-decks-device-list)) | Tablet support's pen path, the wire values of the tablet mode, `tablet_mode_requested` still written for older Decks |
 | Linux Pier | `vhci-hcd` attach, seat rules (ADR 0021) | **Seat and udev rules** for the admitted classes: the session's seat, nodes owned by the session's user ([§9.1](#91-linux-pier)) | The attach mechanism, the kernel package, the tablet route |
-| Windows Pier | Reads the pen, publishes nothing | **A thin adapter**: a loopback USB/IP endpoint on the shared server plus attach and detach through the operator-installed usbip-win2 ([§10](#10-the-windows-pier-adapter)). Offered when a qualified usbip-win2 is present; no Arcen setting is needed, and the administrator can turn it off | Tablets keep today's route (`HostPenBridge`, Windows Ink) |
+| Windows Pier | Reads the pen, publishes nothing | **A thin adapter**: a loopback USB/IP endpoint on the shared server plus attach and detach through usbip-win2, which the Pier installer installs ([§10](#10-the-windows-pier-adapter)). Offered when a qualified usbip-win2 is present; no Arcen setting is needed, and the administrator can turn it off | Tablets keep today's route (`HostPenBridge`, Windows Ink) |
 | macOS Pier | `IOHIDUserDevice`s, `PenAndVendorOnly` | **The publish policy changed** for the admitted classes ([§7.4](#74-the-macos-publish-policy)): only Apple-assigned `0xFF00` collection usages refused, Joystick and Gamepad admitted, Multi-axis refused, a driver check after publishing; the console watch stays. Non-HID interfaces (Xbox GIP and XUSB) are refused here | `hid-injector`, the entitlement, the console watch, the pen route |
 | macOS Deck | Root helper captures the whole device | **The helper's admission widened** to the shared policy | `IOUSBHost` capture, the helper boundary |
 | Windows Deck | `LocalSystem` component; whole-device WinUSB package per VID/PID | **Admission widened.** The whole device is exported, so no per-interface (`MI_xx`) package is needed | The component, its claim journal and restore |
@@ -498,29 +501,92 @@ it: it checks only the virtual-HID entitlement. The hazard is the drivers
 macOS binds to what is published, not a page. The earlier blanket refusal of
 page `0xFF00` (`APPLE_EVENT_PAGES`, [ADR 0022](../adr/0022-macos-pier-native-tablet-hid-adapter.md)
 §5) was Arcen's own review hardening, not a macOS
-limit. For an admitted HID device the macOS route:
+limit. For an admitted HID device the macOS route
+(`ForwardRoute::MacosHidUserDevice`, whose publish policy is the shared
+`HidPublishPolicy::GameAndVendorOnly`):
 
 - refuses only the Apple-assigned `0xFF00` collection usages: `0x04` (an
   ambient-light and colour sensor), `0x16` (the Touch Bar), `0x23` (vendor
   messages), and `0x17` (an NX event, which macOS turns into pointer
-  events) inside `0x23`. Other vendor data inside an admitted collection is
-  allowed;
+  events) inside `0x23`. They are refused as collections of any type, at
+  any depth, because Apple's drivers and its vendor-message parser match a
+  collection's usage wherever it is. Other vendor data inside an admitted
+  collection is allowed;
 - admits Joystick (`0x01:0x04`) and Gamepad (`0x01:0x05`) collections with
-  any inputs. Apple's dummy game-controller service binds them, so they
-  produce no keyboard or pointer events; games read them through the
-  GameController framework or `IOHIDManager`;
-- refuses Multi-axis Controller (`0x01:0x08`), which macOS turns into
-  pointer motion, scroll and clicks;
+  any inputs, for the driver check to decide; games read them through the
+  GameController framework or `IOHIDManager`. *Measured 2026-11-29 on macOS
+  26.7 (the signed Pier, `IOHIDUserDevice`s published with no report sent;
+  the runs are recorded in pull request #420):* a DualSense (`054c:0ce6`, Virtual transport) gets
+  `IOHIDEventDummyService`, passes the check, and the GameController
+  framework lists it as a DualSense with the extended gamepad profile; a
+  generic Gamepad (`1209:a2d0`) gets the `AppleUserHIDEventDriver`
+  extension (`GameControllerType` 1), not `AppleGCHIDEventDummyService`,
+  so the check refuses it, and GameController does not list it. A vendor
+  collection (`0xFF00:0x01`) binds nothing and is kept; `0xFF00:0x23` and a
+  mouse get `AppleUserHIDEventDriver` and are refused within 0.4 s. Generic
+  pads are therefore refused on the macOS Pier for now (fail closed), until
+  the typed gamepad path (ADR 0030 decision 3, planned ADR 0031) serves
+  them or evidence shows `AppleUserHIDEventDriver` makes no pointer or
+  keyboard events from them (ADR 0030 decision 6, amended);
+- refuses Multi-axis Controller (`0x01:0x08`), as an application
+  collection or inside one, which macOS turns into pointer motion, scroll
+  and clicks;
+- refuses every other Application **or Physical** collection, at any
+  depth, Consumer Control among them: only game controllers and vendor
+  collections are published. macOS builds a device's `DeviceUsagePairs`
+  from every Application and Physical collection, and an event driver
+  matches any one pair, so a pen, pointer, mouse, keyboard, keypad or
+  consumer control nested as a Physical collection would bind one, inside a
+  game controller too (a joystick whose sticks sit in a Physical Pointer
+  collection is refused on this route for that reason). Logical
+  collections are not usage pairs;
+- refuses Digitizer-page inputs anywhere;
 - keeps refusing Apple's other event pages (`0xFF01` vendor keyboard,
   `0xFF02` mouse, `0xFF0C` motion, `0xFF11`/`0xFF12` Touch Bar, `0xFF50`,
   `0xFF60` multitouch, `0x00FF` top case) and Keyboard/Keypad, Consumer,
   Telephony and system-control usages anywhere.
 
-**Planned adapter check.** After creating a device and before its first
+A pen tablet keeps its own route and `PenAndVendorOnly` unchanged, page
+`0xFF00` refused included ([ADR 0022](../adr/0022-macos-pier-native-tablet-hid-adapter.md)
+§5): its outcome for every tablet descriptor the tests know is recorded
+and replayed.
+
+**The adapter check.** After creating a device and before its first
 report, the adapter reads which driver bound it, and cancels the device if
 an event driver did. Only no driver, or one of Apple's dummy services, may
-hold a forwarded device. This is the macOS form of the post-bind check
-([§7.2](#72-the-checks-that-stay)).
+hold a forwarded device; the decision is shared
+(`arcen_usb_bridge::bound_driver_verdict`, `INERT_DRIVER_CLASSES`:
+`IOHIDEventDummyService`, `AppleGCHIDEventDummyService`), and anything it
+cannot name as inert fails closed. One read is not a verdict: an event
+driver's personality may defer its matching (`IOMatchDefer`), so "nothing
+bound yet" reads like "nothing bound". The shared `DriverGate` keeps a
+device only after inert reads, with the host's matching quiet, spanning
+`DRIVER_SETTLE` (1 s); any other driver refuses at once, and no verdict by
+`DRIVER_DEADLINE` (5 s) refuses too. Until it keeps the device it holds
+every input report (at most `MAX_HELD_REPORTS`, the same rule as the
+Linux `InputGate`), and the adapter keeps reading while the device exists.
+
+On the macOS Pier the `hid-injector --bridged-usb --forwarded` child owns
+the gates: it reads each published interface every 250 ms
+(`IOServiceWaitQuiet` with a short bound says whether macOS is still
+matching; the drivers are the classes under the device's `IOHIDInterface`
+nubs, a driver extension's `IOUserClass` first, and anything else under the
+device but a user client counts as a driver). It finds each device by its
+`LocationID` and its serial number, which carries a random 64-bit nonce
+of the child's: a location id alone repeats across attachments and
+children, and a read that finds no such device, or several, is not
+settled, so the gate refuses at its deadline. It then answers `Ready` only when
+every gate keeps its device, and otherwise cancels the devices and answers
+`Refused`. The session starts the device's interrupt transfers, the only
+transfers that carry input, after `Ready` (the shared `ForwardedHidSession`
+enforces that order), and every report still passes its gate. While the
+devices exist the child reads again every second; a refusal closes the
+gate, so no further report reaches the device, and the session ends the
+child. A refused device is remembered for the connection by its ids, as on
+Linux. A completion that arrives after its device went (a cancel's answer,
+an interrupt transfer in flight) never reaches the tablet's bridge: the
+device's ending log takes it, or it is dropped. This is the macOS form of the post-bind
+check ([§7.2](#72-the-checks-that-stay)).
 
 **Phase 0 checks on a macOS lab Pier:** which driver bound each published
 device (`ioreg`), an event tap that shows no keyboard or pointer events
@@ -565,9 +631,28 @@ The rewrite, in shared code beside `UsbExporter`:
 
 The recommendation is to keep the numbers if both hosts accept them.
 
+**Where it runs.** The Deck's exporter serves the view
+(`UsbExporter::forwarded`): it answers the device and configuration
+descriptors from the view, stalls every request to a hidden interface or
+its endpoints, and offers the Pier the view's device class and the kept
+interfaces' report descriptors. A Pier does no rewrite. Interface numbers
+are kept. Lab builds emulate two such devices through the same path
+(`EmulatedHidDevice`: a HID game pad, and the colour panel's composite
+device, whose vendor and DFU interfaces the view hides).
+
 The view also hides any interface with isochronous endpoints (a DualSense's
 audio), which the USB/IP codec refuses anyway
 (`UsbipError::Isochronous`).
+
+**What the host may still do.** A forwarded device gives the Pier the same
+access a local HID host has to its shown HID interfaces, including feature
+and output reports and, for an all-HID device, vendor control requests.
+Forward only devices you would plug into that machine. On every forwarded
+device, rewritten or not, the view stalls the MS OS 1.0 string `0xEE`, a
+class request to an interface that is not a HID class request in its own
+direction (`GET_REPORT`, `GET_IDLE`, `GET_PROTOCOL` as `0xA1`; `SET_REPORT`,
+`SET_IDLE`, `SET_PROTOCOL` as `0x21`), so a DFU `DNLOAD` never reaches a kept
+interface, and it never shows a firmware-update (DFU, `FE/01`) interface.
 
 ## 9. Isolation and lifecycle
 
@@ -581,7 +666,23 @@ compositor; a panel's or a pad's are opened by applications running as the
 user (Resolve reads `hidraw`, a game reads `event` and `hidraw`). So
 `bridge_seat`'s rule for an admitted HID device also sets the owner of its
 `hidraw`, `event` and `js` nodes to the session's user, mode `0600`, and the
-desktop's own class does not re-admit it.
+desktop's own class does not re-admit it. The device's own USB node
+(`/dev/bus/usb/<bus>/<device>`) gets the same owner and mode: whoever opens
+it can claim an interface through usbfs, and a distribution's or a
+vendor's rule may open a vendor ID to everyone (`MODE="0666"`), while the
+remote user chooses the vendor ID.
+
+The forwarded rule assigns one tag of its own (`TAG="arcen_forwarded"`)
+rather than removing `uaccess`, `seat` and `power-switch` one by one:
+`70-uaccess.rules` tags a joystick (`ID_INPUT_JOYSTICK`), an A/V production
+controller, a 3D mouse's `hidraw` and more with `uaccess`, `71-seat.rules`
+adds `seat`, and since systemd 247 a `TAG-=` removes only the current tag
+while the sticky one stays and `73-seat-late.rules` still grants the
+console user an ACL. A tag assignment clears both sets on systemd 239 to
+256. The proof covers the USB node as well as the HID nodes, and waits for
+it. For every node it requires the rule's tag, no `uaccess`, `seat` or
+`power-switch` tag, the session user as the owner with mode `0600`, and no
+ACL that names a user or group.
 
 | Session (`HardUsbSessionSeat`) | Admitted HID device |
 | --- | --- |
@@ -645,6 +746,70 @@ operating system when the attachment ends.
 Tablets do not take this route: a pen tablet keeps today's host-decoded route
 (`HidPublishPolicy::Nothing`, Windows Ink).
 
+**As built (2026-11-29).** The session agent runs the endpoint, the import,
+the URB phase (`arcen_usb_bridge::UsbipUrbBridge`), the input gate and the
+node proof (`windows_usbip::prove_nodes`, read through the configuration
+manager every 250 ms until proved, then every second). Before any attach it
+runs the shared admission with `ForwardRoute::WindowsUsbip` and
+`windows_usbip::check_before_attach`. usbip-win2's controller is
+administrators-only (the installer sets its security descriptor), so the
+LocalSystem service runs every `usbip.exe` command for the agent. The agent
+runs as the user, so the service does not trust it:
+
+- **Before each attach** it checks:
+  - that the endpoint is the only listener on its port, on loopback, and
+    belongs to the agent's own process (the agent binds it with
+    `SO_EXCLUSIVEADDRUSE`);
+  - that the attachment's session is on the console and unlocked;
+  - that the controller's *live* DACL (read from its device object, not the
+    stored property) grants only SYSTEM and Administrators;
+  - the lease count, taken under one lock.
+- **While attached,** every 250 ms it re-checks the console and lock, and
+  runs the shared `windows_usbip::refuse_nodes` on the device's nodes. Nodes
+  that cannot be read, or more than `MAX_PNP_NODES` of them, are refused too.
+  A refusal detaches every device of the attachment at once and ends
+  forwarding for it.
+- **Hub ports** come only from `usbip.exe`.
+- **Leases.**
+  - **Journal.** It journals each lease in an administrators-only file
+    before the attach runs. If the lease cannot be journalled, the attach is
+    refused.
+  - **When the attachment ends,** whatever ended it, the service waits for
+    the commands still running. It then detaches every device and always
+    stops the driver's reconnects (`attach -x`).
+  - **A device that will not go** stays in the journal, and the service
+    retries it every ten seconds.
+  - **At stop,** the service releases every attachment's devices within
+    their own budget, before sessions are cancelled.
+  - **At start,** before any Deck is served, it releases every journalled
+    lease and removes only those it released. It then detaches any loopback
+    import an earlier run left. Once the controller's live DACL is confirmed
+    administrators-only, it purges stored persistent attaches.
+
+The agent is created at **High integrity**, so the user's own processes,
+which run at Medium, cannot write into it or its threads from creation on,
+or hook it (UIPI). An administrator's elevated agent was already High. It
+is also created:
+
+- with the extension-point mitigation policy, so no global hook DLL,
+  AppInit DLL or legacy IME loads into it;
+- with process and thread descriptors that leave its own user only
+  terminate, query, read-control and synchronize.
+
+The agent's environment is the user's (`HKCU\Environment` included), so
+nothing it runs or loads is located through an environment variable. Machine
+folders come from the kernel and HKLM (`system_paths`); the usbip-win2
+client is run only after its signature checks. At start, the agent also
+clears the inherit flag on every handle the service passed in.
+
+So code the user runs cannot inject into the agent or take its service
+pipe. Checked on a
+Windows lab Pier: the import connection belongs to the System process
+(PID 4), the hub port `usbip attach` prints is the device's
+`DEVPKEY_Device_Address` (location `Port_#0001.Hub_#0009`), a game pad
+proves in about 0.35 s with its first input reports held until then, and
+`usbip port` lists nothing after the give-back.
+
 ## 11. What to learn from usbip-win2
 
 Read and cited, never copied.
@@ -657,8 +822,10 @@ Read and cited, never copied.
   `SET_CONFIGURATION` and `SET_INTERFACE` arriving this way exactly as they
   do from `vhci-hcd`. An interop test records usbip-win2's enumeration
   sequence against the shared server. The same readme notes that installing
-  the filter restarts every USB 3 hub, so the operator installs it in a
-  maintenance window; Arcen never installs it.
+  the filter restarts every USB 3 hub once. The Pier installer installs the
+  pinned release (amended 2026-11-29) and says so; an administrator who
+  needs a maintenance window for that runs it in one, or passes
+  `--without-usbip-win2`.
 - **Its receive modes.** "Zero Copy" (the default: a receive thread per
   virtual device, data straight into the URB buffer) and "Low Latency" (WSK
   event callbacks, a ring buffer, no receive thread)
@@ -727,7 +894,7 @@ publishes HID interfaces with `IOHIDUserDevice`.
 | Product | Driver or entitlement | Signing | Packaging |
 | --- | --- | --- | --- |
 | Linux Pier | In-tree `vhci-hcd` (ADR 0020) | unchanged | unchanged |
-| Windows Pier | usbip-win2, **operator-installed** | Upstream's (WHLK or attestation, through OSSign) | Not bundled; detected; versions qualified by Arcen |
+| Windows Pier | usbip-win2, **installed by the Pier installer** (on by default, `--without-usbip-win2` leaves it out) | Upstream's (WHLK or attestation, through OSSign) | The unmodified upstream installer, embedded; version and SHA-256 pinned in `packaging/windows/usbip-win2/pin.toml`, signature checked at build and install; detected and qualified at run time |
 | macOS Pier | `com.apple.developer.hid.virtual.device`, held; `com.apple.developer.usb.host-controller-interface` to be requested for a whole-device route ([§12](#12-game-controllers)) | unchanged | unchanged |
 | macOS Deck | Root helper (ADR 0011) | unchanged | unchanged |
 | Windows Deck | WinUSB, in-box | unchanged (per-install catalog key) | unchanged |
@@ -746,7 +913,7 @@ conclusions are Release/Security's:
 
 | Project | Licence | Use |
 | --- | --- | --- |
-| usbip-win2 | BSD-2-Clause | Operator-installed; `usbip.exe` spawned, nothing linked |
+| usbip-win2 | BSD-2-Clause | Redistributed unmodified inside the Pier installer (notice in `legal/THIRD_PARTY_NOTICES.md`); `usbip.exe` spawned, nothing linked |
 
 No new Rust dependency; `deny.toml` is unchanged.
 
@@ -815,7 +982,7 @@ The typed gamepad path, Xbox pads included, has its own phases in ADR 0031
    stays.
 3. LAN only; no report streaming and no latency rework.
 4. One USB/IP path for the Linux and Windows Piers; on Windows through an
-   operator-installed usbip-win2. The macOS Pier keeps `IOHIDUserDevice`.
+   usbip-win2 (installed by the Pier installer). The macOS Pier keeps `IOHIDUserDevice`.
 5. Composite devices: hide non-HID interfaces (the panel's DFU and vendor
    interfaces) with the HID view.
 6. On by default on the Pier; an administrator can turn it off or deny
@@ -878,7 +1045,7 @@ the first product code.
 id = "PD-0xx"
 area = "HID device forwarding route"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "How a Pier brings a forwarded HID device into the desktop. Linux and Windows play the real device with the shared USB/IP server (arcen_usb_bridge::usbip): Linux to the in-tree vhci-hcd, Windows to an operator-installed usbip-win2 over a loopback endpoint, console session only. macOS publishes its HID interfaces with IOHIDUserDevice under its publish policy and refuses non-HID interfaces."
+difference = "How a Pier brings a forwarded HID device into the desktop. Linux and Windows play the real device with the shared USB/IP server (arcen_usb_bridge::usbip): Linux to the in-tree vhci-hcd, Windows to usbip-win2 (installed by the Pier installer) over a loopback endpoint, console session only. macOS publishes its HID interfaces with IOHIDUserDevice under its publish policy and refuses non-HID interfaces."
 earned_by = "Linux has an in-tree USB/IP client (vhci-hcd); Windows has none in the box, and usbip-win2 is a signed UDE USB/IP client; macOS's virtual host controller (IOUSBHostControllerInterface) needs a managed entitlement Arcen has not been granted, so the macOS Pier publishes HID interfaces with IOHIDUserDevice, which is system-wide."
 decision = "docs/adr/0030-generic-device-passthrough.md"
 

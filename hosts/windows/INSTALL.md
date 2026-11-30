@@ -652,6 +652,32 @@ fields). Native delivery is best-effort: registration failure never blocks
 service startup, and the existing file logs under
 `%ProgramData%\Arcen\logs\` remain the primary record either way.
 
+## Install usbip-win2 (USB device forwarding)
+
+The installer does this by default. By hand, from the repository root in an
+elevated PowerShell, fetch the pinned release, check it and install it the
+way the installer does:
+
+```powershell
+$setup = .\packaging\windows\usbip-win2\fetch.ps1
+$pin = Get-Content .\packaging\windows\usbip-win2\pin.toml | Select-String '^sha256|^version'
+.\packaging\windows\usbip-win2\usbip-win2.ps1 -Install -Setup $setup `
+  -Sha256 (($pin | Where-Object Line -like 'sha256*').Line -replace '.*"(.*)"', '$1') `
+  -Version (($pin | Where-Object Line -like 'version*').Line -replace '.*"(.*)"', '$1') `
+  -StateDirectory "$env:ProgramData\Arcen"
+```
+
+Windows restarts its USB 3 hubs once while the driver's filter installs.
+The script also gives usbip-win2's controller an administrator-only
+security descriptor, `D:P(A;;GA;;;SY)(A;;GA;;;BA)`: as upstream installs
+it, every local account may attach USB/IP devices, persistent ones
+included. It checks the controller's live DACL, clears stored persistent
+attaches, and fails while a vetoed restart leaves the controller open
+(close what holds it, or restart Windows, and run it again; the Pier
+refuses devices meanwhile). Run the script again after upgrading
+usbip-win2, which recreates the controller without it. Skip this section to run a Pier that forwards no
+USB device.
+
 ## Install the LocalSystem service
 
 Remove an `ArcenPier` scheduled task left by an earlier manual install, if

@@ -175,13 +175,14 @@ mod windows_main {
         println!("prior driver: {:?}", devices::driver_inf(instance)?);
         let started = std::time::Instant::now();
         let journal = config.journal();
-        let path = claim::claim(&journal, &package, instance)?;
+        let path = claim::claim(&mut claim::exclusive(), &journal, &package, instance)?;
         println!("claimed in {} ms: {path}", started.elapsed().as_millis());
         let hook_journal = journal.clone();
         let hook_instance = instance.to_owned();
         let device = winusb::WinUsbDevice::open(
             &path,
             (model.vendor_id, model.product_id),
+            false,
             Box::new(move |_| claim::release(&hook_journal, &hook_instance)),
         );
         match device {

@@ -1187,7 +1187,7 @@ pub fn nvenc_runtime_dll() -> bool {
 }
 
 fn vmware_resolution_tool() -> Option<std::path::PathBuf> {
-    let path = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?)
+    let path = crate::system_paths::program_files()
         .join("VMware")
         .join("VMware Tools")
         .join("VMwareResolutionSet.exe");
@@ -1195,9 +1195,7 @@ fn vmware_resolution_tool() -> Option<std::path::PathBuf> {
 }
 
 fn system_file(name: &str) -> Option<std::path::PathBuf> {
-    let path = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
-        .join("System32")
-        .join(name);
+    let path = crate::system_paths::system32().join(name);
     path.is_file().then_some(path)
 }
 

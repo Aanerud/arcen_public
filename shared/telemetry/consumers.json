@@ -624,6 +624,20 @@
           "owner": "Windows Host"
         }
       ]
+    },
+    {
+      "package": "arcen-usb-client",
+      "dependency_kind": "dev",
+      "contracts": ["crate"],
+      "paths": [
+        {
+          "id": "windows-usb-forward-lab",
+          "entry_points": ["clients/windows/usb/client/examples/forward_lab.rs"],
+          "build_profiles": ["windows-usb-client"],
+          "validation": ["windows-usb-component-lab"],
+          "owner": "Windows Client"
+        }
+      ]
     }
   ]
 }

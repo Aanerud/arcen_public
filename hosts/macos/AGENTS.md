@@ -445,6 +445,34 @@ only with `--features lab-bridged-hid-probe`.
   (a Pier built with `--features lab-bridged-hid-probe`).
   The test hovers the emulated pen and never clicks.
 
+## Forwarded HID devices (ADR 0030 decision 6)
+
+A Deck's admitted game controllers and vendor devices are published like a
+tablet's interfaces, each device by its own `hid-injector --bridged-usb
+--forwarded` child (`device_owner.rs`). `forwarded_devices.rs` is the I/O:
+the `usb_hard_devices_v1` records (`usb_device_attach`, `usb_device_detach`,
+`usb_device_result` ahead of the first URB), routing completions by
+generation (shared `completion_route`), and Level 2 records for every
+decision. `bridged_tablet::SessionTablet` carries both, under one console
+watch: when the console leaves the account, every child is killed.
+
+- The decisions are shared: `admit_forwarded_device` on
+  `ForwardRoute::MacosHidUserDevice` (publish policy `GameAndVendorOnly`),
+  `PierDevices`, `arcen_input::forwarded_hid::ForwardedHidSession`, and
+  `bound_driver_verdict`. Do not add policy here.
+- **The driver check is in the child** (`input/bridged_hid.rs`,
+  `DriverCheck::BoundDrivers`), on the shared `DriverGate`: it reads the
+  classes under each device's `IOHIDInterface` (`IOUserClass` for a driver
+  extension) every 250 ms, with `IOServiceWaitQuiet` saying whether macOS
+  is still matching, and answers `Ready` only once every gate keeps its
+  device (inert reads, quiet, for `DRIVER_SETTLE`: a driver may defer its
+  matching); then rereads every second. Every report passes the gate. The
+  session starts interrupt transfers only after `Ready`. A tablet's child
+  (`DriverCheck::Off`) is unchanged.
+- Prove it with a signed build (the entitlement is the gate) from a
+  terminal with Accessibility: `ioreg -r -c IOHIDUserDevice -l` shows what
+  bound. Never run unfiltered Pier tests on a Mac someone uses.
+
 ## The login window: what is measured, and what is not claimed
 
 The login window is a different GUI session, not a logged-in one. Reaching it

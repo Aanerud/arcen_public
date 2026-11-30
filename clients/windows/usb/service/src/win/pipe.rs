@@ -2,9 +2,11 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! The named pipe the Deck reaches the service on, and who may use it.
 //!
-//! - The pipe is created first (`FILE_FLAG_FIRST_PIPE_INSTANCE`), one
-//!   instance, local clients only (`PIPE_REJECT_REMOTE_CLIENTS`), with a DACL
-//!   that grants SYSTEM everything and interactive users read and write.
+//! - The pipe is created first (`FILE_FLAG_FIRST_PIPE_INSTANCE`), local
+//!   clients only (`PIPE_REJECT_REMOTE_CLIENTS`), with a DACL that grants
+//!   SYSTEM everything and interactive users read and write. One instance
+//!   serves one device; the service keeps one more listening, up to
+//!   [`MAX_INSTANCES`].
 //! - A connected client is accepted only when, on a **held** process handle
 //!   (never a bare PID): it runs in the active console session, its
 //!   process token is that session's user, and its image is an allowed
@@ -36,7 +38,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     GetNamedPipeClientSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    PIPE_WAIT, PeekNamedPipe,
 };
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::Threading::{
@@ -63,6 +65,10 @@ const LAB_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;OW)(A;;0x12018b;;;IU)(A;;0x
 // A Deck opens the pipe with exactly 0x0012_018b (the rights the DACL grants
 // users), never GENERIC_WRITE; see examples/pipe_probe.rs.
 const BUFFER: u32 = 64 * 1024;
+/// Pipe instances at most: one per device the component holds at once
+/// (`component_lease::MAX_LEASES`), and one listening.
+#[allow(clippy::cast_possible_truncation)] // MAX_LEASES is 17
+const MAX_INSTANCES: u32 = arcen_usb_bridge::component_lease::MAX_LEASES as u32 + 1;
 
 /// Who may connect.
 #[derive(Debug, Clone)]
@@ -141,6 +147,29 @@ impl Connection {
         Arc::clone(&self.pipe)
     }
 
+    /// Whether the client sent anything within `wait` (polled without
+    /// reading): a current Deck sends its device request at once.
+    pub(crate) fn readable_within(&self, wait: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let mut available = 0_u32;
+            // SAFETY: peeks at our own pipe without reading.
+            let peeked = unsafe {
+                PeekNamedPipe(self.pipe.0.0, None, 0, None, Some(&raw mut available), None)
+            };
+            if peeked.is_err() {
+                return false;
+            }
+            if available > 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Whether the verified client process has exited (the connection
     /// holds its handle, so the answer is about that very process).
     pub(crate) fn client_exited(&self) -> bool {
@@ -209,27 +238,35 @@ impl Write for PipeIo {
     }
 }
 
-/// The pipe instance currently waiting or serving, so a service stop can
-/// end it.
-static ACTIVE: std::sync::Mutex<Option<Arc<PipeHandle>>> = std::sync::Mutex::new(None);
+/// The pipe instances waiting or serving, so a service stop can end them.
+static ACTIVE: std::sync::Mutex<Vec<Arc<PipeHandle>>> = std::sync::Mutex::new(Vec::new());
 
-fn active() -> std::sync::MutexGuard<'static, Option<Arc<PipeHandle>>> {
+fn active() -> std::sync::MutexGuard<'static, Vec<Arc<PipeHandle>>> {
     ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Cancels whatever the active pipe instance is doing (waiting for a Deck
-/// or serving one).
-pub(crate) fn abort_active() {
-    if let Some(pipe) = active().as_ref() {
+/// The instance waiting for the next Deck, so a stop can end the wait
+/// without touching the sessions being served.
+static LISTENING: std::sync::Mutex<Option<Arc<PipeHandle>>> = std::sync::Mutex::new(None);
+
+fn listening() -> std::sync::MutexGuard<'static, Option<Arc<PipeHandle>>> {
+    LISTENING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ends the wait for the next Deck.
+pub(crate) fn abort_listening() {
+    if let Some(pipe) = listening().as_ref() {
         pipe.abort();
     }
 }
 
-/// Drops the finished session's pipe instance.
-pub(crate) fn forget_active() {
-    active().take();
+/// Drops a finished session's pipe instance.
+pub(crate) fn forget_active(pipe: &Arc<PipeHandle>) {
+    active().retain(|active| !Arc::ptr_eq(active, pipe));
 }
 
 /// The next listening instance, created while the current one is still
@@ -238,8 +275,9 @@ static SPARE: std::sync::Mutex<Option<Arc<PipeHandle>>> = std::sync::Mutex::new(
 
 /// Creates one pipe instance: the very first with
 /// `FILE_FLAG_FIRST_PIPE_INSTANCE` (fails if anyone else owns the name), the
-/// following ones beside an instance the service still holds. Two instances
-/// at most; a user cannot add one (the DACL grants no create-instance right).
+/// following ones beside an instance the service still holds. At most
+/// [`MAX_INSTANCES`]; a user cannot add one (the DACL grants no
+/// create-instance right).
 #[cfg_attr(not(feature = "lab-emulate"), allow(unused_variables))]
 fn create_instance(policy: &ClientPolicy, first: bool) -> Result<Arc<PipeHandle>, String> {
     let name = wide(PIPE_NAME);
@@ -277,7 +315,7 @@ fn create_instance(policy: &ClientPolicy, first: bool) -> Result<Arc<PipeHandle>
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
             },
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            2,
+            MAX_INSTANCES,
             BUFFER,
             BUFFER,
             0,
@@ -330,9 +368,11 @@ pub(crate) fn accept(
         // Published before the stop flag is read: a stop either sees this
         // instance and cancels it, or is seen here.
         let mut slot = active();
-        *slot = Some(Arc::clone(&pipe));
+        slot.push(Arc::clone(&pipe));
+        *listening() = Some(Arc::clone(&pipe));
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
-            slot.take();
+            slot.retain(|active| !Arc::ptr_eq(active, &pipe));
+            listening().take();
             return Err("stopping".to_owned());
         }
     }
@@ -342,8 +382,10 @@ pub(crate) fn accept(
     let connected = overlapped_io(handle, |overlapped| unsafe {
         ConnectNamedPipe(handle, Some(overlapped))
     });
+    listening().take();
     if let Err(error) = connected {
         if !error.to_string().contains("0x80070217") {
+            forget_active(&pipe);
             return Err(format!("wait for the Deck: {error}"));
         }
     }
@@ -359,6 +401,7 @@ pub(crate) fn accept(
         }),
         Err(refusal) => {
             pipe.abort();
+            forget_active(&pipe);
             Err(refusal)
         }
     }

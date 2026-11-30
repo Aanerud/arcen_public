@@ -2307,6 +2307,7 @@ async fn run_correlated_broker(
                 agent_lease.service_health(),
                 &mut departure,
                 &mut hold,
+                process_id,
             )
             .await;
             if let Some(hold) = hold {
@@ -2328,6 +2329,7 @@ async fn run_correlated_broker(
                 refine_grant,
                 agent_lease.service_health(),
                 &mut departure,
+                process_id,
             )
             .await;
             if incumbent
@@ -5447,8 +5449,10 @@ where
                 preferences.clipboard,
                 NativeTabletPlan {
                     tablet: preferences.native_tablet,
+                    record: preferences.native_tablet_record,
                     result: preferences.tablet_mode_result.clone(),
                     deck_cursor_positions: preferences.deck_cursor_positions,
+                    usb_forward: preferences.usb_forward,
                 },
                 &mut display,
                 prepared_media,
@@ -5658,9 +5662,13 @@ struct AttachmentPreferences {
     /// The bridged tablet this attachment reads, when Native tablet is
     /// active.
     native_tablet: Option<arcen_input::bridged_pen::AuthorizedTablet>,
+    /// The hello's tablet, for a Deck that reads `usb_device_result`.
+    native_tablet_record: Option<arcen_protocol::messages::UsbHardDeviceMsg>,
     /// The Deck draws its cursor at host positions (`cursor_position_v1`).
     deck_cursor_positions: bool,
     clipboard: Option<ClipboardNegotiation>,
+    /// USB HID device forwarding for this attachment (ADR 0030).
+    usb_forward: crate::usb_forward::ForwardPlan,
 }
 
 #[derive(Clone)]
@@ -5752,6 +5760,13 @@ where
             .with_multi_monitor_v1(capability)
             .map_err(|error| format!("attach multi-monitor ServerHello capability: {error}"))?;
     }
+    // USB HID device forwarding (ADR 0030): offered when the policy is on
+    // and usbip-win2 is installed, signed and qualified; the reason it is
+    // not is written at Level 2 and given to each device the Deck offers.
+    let usb_forward_unavailable = crate::usb_forward::unavailable_reason(&cfg.hid_forward).await;
+    hello = hello
+        .with_usb_hid_forward(usb_forward_unavailable.is_none())
+        .with_usb_hard_devices(cfg.hid_forward.max_devices());
     send_json(ws, &hello, "server_hello").await?;
     let client_hello: ClientHelloMsg =
         recv_typed(ws, CLIENT_HELLO, HANDSHAKE_MESSAGE_TIMEOUT).await?;
@@ -6223,7 +6238,26 @@ where
         deck_text_commit: arcen_protocol::messages::supports_text_commit_v1(
             client_hello.input_capabilities,
         ),
+        usb_forward: crate::usb_forward::ForwardPlan {
+            policy: cfg.hid_forward.clone(),
+            unavailable: usb_forward_unavailable,
+            records: client_hello.usb_hard_devices_v1(),
+            deck_forwards: client_hello.usb_hid_forward_v1(),
+            // The hello's device is a forwarded one rather than a tablet: it
+            // takes the forwarding path as device 0, beside Tablet support.
+            hello_device: client_hello
+                .usb_hard_device
+                .clone()
+                .filter(crate::usb_forward::is_forwardable),
+            others: usize::from(native_tablet.is_some()),
+        },
         tablet_mode_result,
+        // A Deck that speaks the per-device records routes a device's URBs
+        // only after it hears that device's generation (ADR 0030).
+        native_tablet_record: native_tablet
+            .as_ref()
+            .and(client_hello.usb_hard_devices_v1().then_some(()))
+            .and_then(|()| client_hello.usb_hard_device.clone()),
         native_tablet,
         deck_cursor_positions: client_hello.cursor_position_v1,
         clipboard,
@@ -7311,6 +7345,7 @@ fn start_native_tablet(
 ) -> (
     arcen_input::bridged_pen::NativeTabletAttachment,
     arcen_input::bridged_pen::NativeTabletOutput,
+    arcen_usb_bridge::AttachmentGeneration,
 ) {
     let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7339,14 +7374,33 @@ fn start_native_tablet(
             tablet.identity,
         )) as std::sync::Arc<dyn arcen_usb_bridge::forward_trace::FrameObserver>
     });
-    arcen_input::bridged_pen::NativeTabletAttachment::start_observed(
+    let (attachment, first) = arcen_input::bridged_pen::NativeTabletAttachment::start_observed(
         tablet,
         result,
         NATIVE_TABLET_POLICY,
         generation,
         std::time::Instant::now(),
         forward,
-    )
+    );
+    (attachment, first, generation)
+}
+
+/// `usb_device_result` for the hello's tablet (device 0) and its
+/// generation, for a Deck that reads the per-device records: it routes a
+/// device's URBs only for a generation it was told (ADR 0030).
+fn native_tablet_attached_record(
+    active: bool,
+    device: Option<&arcen_protocol::messages::UsbHardDeviceMsg>,
+    generation: arcen_usb_bridge::AttachmentGeneration,
+) -> Option<String> {
+    let device = device.filter(|_| active)?;
+    let generation = std::num::NonZeroU64::new(generation.get())?;
+    let record = arcen_protocol::messages::UsbDeviceResultMsg::attached(
+        arcen_protocol::messages::HELLO_USB_DEVICE,
+        device,
+        generation,
+    );
+    serde_json::to_string(&record).ok()
 }
 
 /// Logs what a Native tablet step says about the pen and the attachment.
@@ -9583,10 +9637,15 @@ impl Drop for RateTask {
 struct NativeTabletPlan {
     /// The bridged tablet to read, when Native tablet is active.
     tablet: Option<arcen_input::bridged_pen::AuthorizedTablet>,
+    /// The hello's tablet, when the Deck reads `usb_device_result`: it hears
+    /// the tablet's generation as device 0 before the first URB.
+    record: Option<arcen_protocol::messages::UsbHardDeviceMsg>,
     /// The tablet-mode result the Deck was sent.
     result: TabletModeResultMsg,
     /// The Deck draws its cursor at host positions (`cursor_position_v1`).
     deck_cursor_positions: bool,
+    /// USB HID device forwarding for this attachment (ADR 0030).
+    usb_forward: crate::usb_forward::ForwardPlan,
 }
 
 /// The host pointer a bridged pen moves on a single captured display, for a
@@ -9639,6 +9698,27 @@ async fn send_native_tablet_output(
     if let Some(notice) = output.notice {
         control
             .send(WriterControl::Message(Message::Text(notice)))
+            .await
+            .map_err(|_| "outbound writer closed".to_string())?;
+    }
+    Ok(())
+}
+
+/// Sends what device forwarding produced, in order: records and URB frames
+/// for the Deck, `usbip.exe` requests for the service.
+async fn send_usb_forward_output(
+    control: &mpsc::Sender<WriterControl>,
+    output: Vec<crate::usb_forward::forwarding::Outbound>,
+) -> Result<(), String> {
+    for item in output {
+        let message = match item {
+            crate::usb_forward::forwarding::Outbound::Text(text) => Message::Text(text.into()),
+            crate::usb_forward::forwarding::Outbound::Binary(bytes) => {
+                Message::Binary(bytes.into())
+            }
+        };
+        control
+            .send(WriterControl::Message(message))
             .await
             .map_err(|_| "outbound writer closed".to_string())?;
     }
@@ -10160,9 +10240,14 @@ where
 
     // Native tablet (ADR 0023 amendment): inactive unless the handshake
     // accepted it. The pen is read here and injected through `pen`.
-    let (mut native_tablet, native_tablet_first) = start_native_tablet(
+    let (mut native_tablet, native_tablet_first, native_tablet_generation) = start_native_tablet(
         native_tablet_plan.tablet.as_ref(),
         &native_tablet_plan.result,
+    );
+    let native_tablet_record = native_tablet_attached_record(
+        native_tablet.is_active(),
+        native_tablet_plan.record.as_ref(),
+        native_tablet_generation,
     );
     let mut native_tablet_tick = tokio::time::interval(arcen_input::bridged_pen::BRIDGED_PEN_POLL);
     native_tablet_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -10178,9 +10263,20 @@ where
         None
     };
     let cursor_positions_active = host_pen_pointer.is_some();
+    // USB HID device forwarding (ADR 0030): each device on its own loopback
+    // endpoint, its input held until Windows' nodes are proved.
+    let mut usb_forwarding = crate::usb_forward::forwarding::DeviceForwarding::new(
+        native_tablet_plan.usb_forward.clone(),
+    );
     let mut pending_pointer_message: Option<Message> = None;
     let mut fatal_cleanup = None;
     let stream_result: Result<(), String> = async {
+        if let Some(record) = native_tablet_record {
+            control_tx
+                .send(WriterControl::Message(Message::Text(record.into())))
+                .await
+                .map_err(|_| "outbound writer closed".to_string())?;
+        }
         send_native_tablet_output(
             &control_tx,
             native_tablet_first,
@@ -10189,6 +10285,8 @@ where
             &mut pending_pointer_message,
         )
         .await?;
+        let usb_start = usb_forwarding.start().await;
+        send_usb_forward_output(&control_tx, usb_start).await?;
         if audio_capture.audio.resolve().is_enabled() && !audio_capture.send_state.is_enabled() {
             writer_audio_result_barrier(
                 &control_tx,
@@ -10203,6 +10301,10 @@ where
             .as_ref()
             .and_then(arcen_input::bridged_pen::HostPenPointer::due_at);
         tokio::select! {
+            event = usb_forwarding.next_event() => {
+                let output = usb_forwarding.handle(event).await;
+                send_usb_forward_output(&control_tx, output).await?;
+            }
             _ = native_tablet_tick.tick(), if native_tablet.needs_poll() => {
                 let output = native_tablet.poll(std::time::Instant::now());
                 send_native_tablet_output(
@@ -10416,6 +10518,28 @@ where
                                 continue;
                             }
                             _ => {}
+                        }
+                        if let Some(reply) = crate::usb_forward::UsbipReply::decode(&text) {
+                            usb_forwarding.deliver(reply);
+                            continue;
+                        }
+                        if let Some(record) = arcen_protocol::messages::DeckUsbDeviceRecord::parse(&text) {
+                            let output = match record {
+                                arcen_protocol::messages::DeckUsbDeviceRecord::Attach(attach) => {
+                                    usb_forwarding
+                                        .attach(attach.device, attach.usb_device, attach.reason.as_str())
+                                        .await
+                                }
+                                arcen_protocol::messages::DeckUsbDeviceRecord::Detach(detach) => {
+                                    usb_forwarding.detach(detach.device, detach.reason.as_str()).await
+                                }
+                                arcen_protocol::messages::DeckUsbDeviceRecord::Malformed => {
+                                    tracing::warn!(target: INPUT, "malformed USB device record from the Deck ignored");
+                                    Vec::new()
+                                }
+                            };
+                            send_usb_forward_output(&control_tx, output).await?;
+                            continue;
                         }
                        let microphone_stop = serde_json::from_str::<serde_json::Value>(&text)
                            .ok()
@@ -10922,7 +11046,12 @@ where
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        if native_tablet.takes(&bytes) {
+                        // A forwarded device's completion goes to its own
+                        // gate; the tablet's (or any for an older Deck) to
+                        // Native tablet, as before.
+                        if let Some(output) = usb_forwarding.deck_frame(&bytes).await {
+                            send_usb_forward_output(&control_tx, output).await?;
+                        } else if native_tablet.takes(&bytes) {
                             let output = native_tablet.on_deck_frame(&bytes, std::time::Instant::now());
                             send_native_tablet_output(
                                 &control_tx,
@@ -11401,6 +11530,7 @@ where
         result = Err(AttachmentError::FatalCleanup(error));
     }
     log_state(peer, ServerState::Draining);
+    usb_forwarding.shutdown("the attachment ended").await;
     if let Some(counts) = native_tablet.shutdown() {
         tracing::info!(
             target: INPUT,
@@ -13543,6 +13673,7 @@ async fn relay_client_and_agent<C, CE, A>(
     refine_grant: bool,
     service_health: &arcen_observability::ServiceHealth,
     departure: &mut Departure,
+    agent_process_id: u32,
 ) -> Result<(), String>
 where
     C: Sink<Message> + Stream<Item = Result<Message, CE>> + Unpin,
@@ -13562,6 +13693,7 @@ where
         path_signal_connection,
         refine_grant,
         service_health,
+        agent_process_id,
     )
     .await;
     *departure = match &outcome {
@@ -13712,6 +13844,7 @@ async fn relay_resumable_client_and_agent<A>(
     service_health: &arcen_observability::ServiceHealth,
     departure: &mut Departure,
     hold_report: &mut Option<ResumeHoldReport>,
+    agent_process_id: u32,
 ) -> Result<(), String>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -13749,6 +13882,7 @@ where
             path_signal_connection,
             refine_grant,
             service_health,
+            agent_process_id,
         )
         .await
         {
@@ -14212,8 +14346,53 @@ where
     .map_err(|_| "session agent attachment control timed out".to_string())?
 }
 
+/// One attachment's relay. The service runs the agent's `usbip.exe`
+/// requests during it (USB device forwarding), and every device it attached
+/// is detached when the relay ends, whatever ended it.
 #[allow(clippy::too_many_arguments)]
 async fn relay_one_attachment<C, CE, A>(
+    client: &mut C,
+    agent: &mut WebSocketStream<A>,
+    windows_session: &WindowsSessionIdentity,
+    native_user_sid: &str,
+    controls: &mut watch::Receiver<AgentControl>,
+    resumable: Option<ResumableAttachment<'_>>,
+    session_shutdown: &mut watch::Receiver<bool>,
+    lanes: Option<arcen_transport::quic::LaneConnection>,
+    path_signal_connection: Option<quinn::Connection>,
+    refine_grant: bool,
+    service_health: &arcen_observability::ServiceHealth,
+    agent_process_id: u32,
+) -> RelayOutcome
+where
+    C: Sink<Message> + Stream<Item = Result<Message, CE>> + Unpin,
+    C::Error: std::fmt::Display,
+    CE: std::fmt::Display,
+    A: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut usbip =
+        crate::usb_forward::broker::UsbipService::new(windows_session.session_id, agent_process_id);
+    let outcome = relay_attachment_with_usbip(
+        client,
+        agent,
+        windows_session,
+        native_user_sid,
+        controls,
+        resumable,
+        session_shutdown,
+        lanes,
+        path_signal_connection,
+        refine_grant,
+        service_health,
+        &mut usbip,
+    )
+    .await;
+    usbip.release_all("the attachment ended").await;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_attachment_with_usbip<C, CE, A>(
     client: &mut C,
     agent: &mut WebSocketStream<A>,
     windows_session: &WindowsSessionIdentity,
@@ -14231,6 +14410,7 @@ async fn relay_one_attachment<C, CE, A>(
     // relay carries refinement, only for `refine_lane_grant`.
     refine_grant: bool,
     service_health: &arcen_observability::ServiceHealth,
+    usbip: &mut crate::usb_forward::broker::UsbipService,
 ) -> RelayOutcome
 where
     C: Sink<Message> + Stream<Item = Result<Message, CE>> + Unpin,
@@ -14240,6 +14420,8 @@ where
 {
     let mut session_monitor = tokio::time::interval(Duration::from_secs(2));
     session_monitor.tick().await;
+    let mut usbip_watch = tokio::time::interval(crate::usb_forward::broker::WATCH_INTERVAL);
+    usbip_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut path_signal_tick = tokio::time::interval(Duration::from_secs(1));
     path_signal_tick.tick().await;
     let mut path_signal_state = arcen_telemetry::PathSignalState::default();
@@ -14387,6 +14569,7 @@ where
                         || AgentStreamingReady::is(text.as_ref())
                         || AgentHealth::decode(text.as_ref()).is_some()
                         || AgentAttachmentCommand::is_reserved(text.as_ref())
+                        || crate::usb_forward::is_reserved(text.as_ref())
                         || serde_json::from_str::<serde_json::Value>(text.as_ref())
                             .ok()
                             .and_then(|value| value.get("type")?.as_str().map(str::to_owned))
@@ -14480,6 +14663,10 @@ where
                         service_health.record(health.committed);
                         continue;
                     }
+                    if let Some(request) = crate::usb_forward::UsbipRequest::decode(text.as_ref()) {
+                        usbip.request(request);
+                        continue;
+                    }
                     let text = match path_signal_connection.as_ref().and_then(|connection| {
                         arcen_observability::health_stats_with_path(text.as_ref(), || {
                             path_quality.sample(path_signal_started.elapsed(), connection)
@@ -14517,6 +14704,16 @@ where
                 Some(Ok(_)) => {}
                 Some(Err(_)) => return RelayOutcome::AgentFailure("session agent IPC failed".to_string()),
                 None => return RelayOutcome::AgentFailure("session agent IPC closed".to_string()),
+            },
+            _ = usbip_watch.tick() => usbip.watch(),
+            Some(reply) = usbip.next_reply() => {
+                let text = match serde_json::to_string(&reply) {
+                    Ok(text) => text,
+                    Err(error) => return RelayOutcome::AgentFailure(format!("usbip reply encode failed: {error}")),
+                };
+                if send_ws_with_timeout(agent, Message::Text(text.into()), write_timeout).await.is_err() {
+                    return RelayOutcome::AgentFailure("session agent IPC usbip-reply send failed".to_string());
+                }
             },
             _ = session_monitor.tick() => {
                 let identity = windows_session.clone();
@@ -15246,6 +15443,31 @@ mod tests {
     }
 
     #[test]
+    fn native_tablet_tells_a_per_device_deck_its_generation_before_the_first_urb() {
+        let mut result = native_requested();
+        let hello = native_hello(Some(native_intuos5()));
+        let tablet = negotiate_native_tablet(&hello, &Ok(()), &mut result).unwrap();
+        let (mut attachment, first, generation) = start_native_tablet(Some(&tablet), &result);
+        let device = hello.usb_hard_device.as_ref();
+        let text = native_tablet_attached_record(attachment.is_active(), device, generation)
+            .expect("a per-device Deck hears device 0");
+        let record: arcen_protocol::messages::UsbDeviceResultMsg =
+            serde_json::from_str(&text).unwrap();
+        assert_eq!(record.device, arcen_protocol::messages::HELLO_USB_DEVICE);
+        assert!(record.accepted);
+        let (header, _) = arcen_protocol::decode_usb_urb_submit(&first.frames[0]).unwrap();
+        assert_eq!(
+            record.generation.map(std::num::NonZeroU64::get),
+            Some(header.generation.get())
+        );
+        assert_eq!(header.generation, generation);
+        assert!(attachment.shutdown().is_some());
+
+        assert!(native_tablet_attached_record(false, device, generation).is_none());
+        assert!(native_tablet_attached_record(true, None, generation).is_none());
+    }
+
+    #[test]
     fn native_tablet_accepts_an_intuos_or_any_standard_pen_and_publishes_nothing() {
         let mut result = native_requested();
         let tablet =
@@ -15255,7 +15477,7 @@ mod tests {
         assert_eq!(result.reason.as_str(), NATIVE_TABLET_NOTICES.dedicated);
         assert!(tablet.published.is_empty(), "this Pier publishes no device");
         assert_eq!(tablet.pen_interface, 0);
-        let (mut attachment, first) = start_native_tablet(Some(&tablet), &result);
+        let (mut attachment, first, _) = start_native_tablet(Some(&tablet), &result);
         assert!(attachment.is_active());
         assert_eq!(first.frames.len(), 1, "GET_DESCRIPTOR(Device)");
         assert!(attachment.shutdown().is_some());
@@ -15632,6 +15854,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         let start = AgentStart::new(
             "peer".to_string(),
@@ -16658,6 +16881,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         assert_eq!(next_adaptive_nvenc_codec(&config), Some(VideoCodec::H265));
         config.codec = VideoCodec::H265;
@@ -16891,6 +17115,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
 
         assert!(
@@ -16970,6 +17195,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -17788,6 +18014,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -18038,6 +18265,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -19859,6 +20087,7 @@ mod lane_relay_tests {
                 None,
                 false,
                 &arcen_observability::ServiceHealth::new(),
+                std::process::id(),
             )
             .await;
             matches!(outcome, RelayOutcome::ExplicitClose)
@@ -20011,6 +20240,7 @@ mod lane_relay_tests {
                 None,
                 false,
                 &relay_health,
+                std::process::id(),
             )
             .await;
             matches!(outcome, RelayOutcome::ExplicitClose)

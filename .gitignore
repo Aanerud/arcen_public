@@ -2,6 +2,9 @@
 # Copyright (C) 2026 TUTTIFRUTTI AS
 
 /target/
+# The verified usbip-win2 installer packaging/windows/usbip-win2/fetch.ps1
+# downloads; the pin is tracked, the upstream binary is not.
+/packaging/windows/usbip-win2/payload/
 # Scratch directories some crate tests create beside their manifest.
 /hosts/*/target/
 /clients/*/target/

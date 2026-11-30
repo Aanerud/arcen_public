@@ -67,9 +67,24 @@ const RECIPIENT_DEVICE: u8 = 0x00;
 const REQUEST_KIND_MASK: u8 = 0x60;
 const REQUEST_KIND_STANDARD: u8 = 0x00;
 const REQUEST_KIND_CLASS: u8 = 0x20;
-/// HID class requests: `GET_REPORT`, `GET_IDLE`, `GET_PROTOCOL`,
-/// `SET_REPORT`, `SET_IDLE`, `SET_PROTOCOL`.
-const HID_CLASS_REQUESTS: [u8; 6] = [0x01, 0x02, 0x03, 0x09, 0x0A, 0x0B];
+/// HID class requests to an interface, each only in its own direction
+/// (`bmRequestType`, `bRequest`): `GET_REPORT`, `GET_IDLE`, `GET_PROTOCOL`
+/// device-to-host (`0xA1`), `SET_REPORT`, `SET_IDLE`, `SET_PROTOCOL`
+/// host-to-device (`0x21`). So a DFU `DNLOAD` (`0x21`/`0x01`) never reaches
+/// a kept interface; `0xA1`/`0x02` and `0xA1`/`0x03` are `GET_IDLE` and
+/// `GET_PROTOCOL`, which a HID host sends, and the DFU interface whose
+/// `UPLOAD` and `GETSTATUS` share those codes is never shown.
+const HID_CLASS_REQUESTS: [(u8, u8); 6] = [
+    (0xA1, 0x01),
+    (0xA1, 0x02),
+    (0xA1, 0x03),
+    (0x21, 0x09),
+    (0x21, 0x0A),
+    (0x21, 0x0B),
+];
+/// `bInterfaceClass` application-specific with `bInterfaceSubClass` DFU:
+/// a firmware-update interface, which a view never shows.
+const DFU_INTERFACE: (u8, u8) = (0xFE, 0x01);
 const RECIPIENT_MASK: u8 = 0x1F;
 const RECIPIENT_INTERFACE: u8 = 0x01;
 const RECIPIENT_ENDPOINT: u8 = 0x02;
@@ -126,7 +141,8 @@ pub enum HidViewError {
     },
     /// More than [`MAX_RAW_INTERFACE_DESCRIPTORS`] interface descriptors.
     TooManyInterfaces,
-    /// The kept set names no interface, or one the device lacks.
+    /// The kept set names no interface, one the device lacks, or a
+    /// firmware-update (DFU) interface.
     KeptInterfaces,
     /// The view fails the bridge's own configuration parser (a kept
     /// interface with a bulk or isochronous endpoint, too many endpoints).
@@ -328,8 +344,8 @@ impl HidView {
     /// # Errors
     ///
     /// Returns [`HidViewError`] for malformed or out-of-bounds descriptors,
-    /// a `keep` set that names no interface of the device, or a view the
-    /// bridge cannot carry.
+    /// a `keep` set that names no interface of the device or names a DFU
+    /// interface, or a view the bridge cannot carry.
     pub fn build(
         device: &[u8],
         configuration: &[u8],
@@ -348,6 +364,14 @@ impl HidView {
         let layout = ConfigurationLayout::parse(configuration)?;
         let present: BTreeSet<u8> = layout.interfaces().map(|raw| raw.number).collect();
         if keep.is_empty() || keep.len() > MAX_INTERFACES || !keep.is_subset(&present) {
+            return Err(HidViewError::KeptInterfaces);
+        }
+        // Whatever the caller kept, a firmware-update interface (in any of
+        // its alternate settings) is never shown.
+        if layout
+            .interfaces()
+            .any(|raw| keep.contains(&raw.number) && (raw.class, raw.subclass) == DFU_INTERFACE)
+        {
             return Err(HidViewError::KeptInterfaces);
         }
         let interfaces: Vec<(u8, u8)> = keep
@@ -518,9 +542,11 @@ impl HidView {
     /// endpoints. When the view rewrites the device, the rest is an
     /// allow-list: of the requests to the device itself only `GET_STATUS`,
     /// `GET_CONFIGURATION`, `SET_CONFIGURATION` of the shown configuration and
-    /// string descriptors (not the vendor string `0xEE`) reach it; a kept
-    /// interface takes standard and HID class requests only, and an
-    /// endpoint standard ones only. The device
+    /// string descriptors reach it; a kept interface takes standard and HID
+    /// class requests only, and an endpoint standard ones only. On every
+    /// view, rewritten or not, the MS OS string `0xEE` is stalled and a
+    /// class request to an interface passes only as a HID class request in
+    /// its own direction. The device
     /// qualifier is stalled, as a device without another speed does,
     /// because it would describe the hidden device's class and an
     /// other-speed configuration the view does not show. Class and vendor
@@ -540,6 +566,15 @@ impl HidView {
                 ViewRequest::Answer(bytes[..bytes.len().min(usize::from(setup.length))].to_vec())
             };
             match setup.descriptor_type() {
+                // Windows' probe for an MS OS 1.0 descriptor, which names a
+                // vendor request for the host to send: stalled on every
+                // forwarded device, rewritten or not.
+                DESCRIPTOR_STRING if setup.descriptor_index() == MS_OS_STRING_INDEX => {
+                    return ViewRequest::Stall(HiddenTarget::Request {
+                        request_type: setup.request_type,
+                        request: setup.request,
+                    });
+                }
                 DESCRIPTOR_DEVICE => return answer(&self.device),
                 DESCRIPTOR_CONFIGURATION if setup.descriptor_index() == 0 => {
                     return answer(&self.configuration);
@@ -572,11 +607,16 @@ impl HidView {
         // endpoint, reach a hidden one: a rewritten view passes only
         // standard and HID class requests to interfaces, and standard ones
         // to endpoints.
-        let interface_kind = request_kind == REQUEST_KIND_STANDARD
-            || (request_kind == REQUEST_KIND_CLASS && HID_CLASS_REQUESTS.contains(&setup.request));
+        // Every interface a view shows is HID, rewritten or not: a class
+        // request to one is a HID class request in its own direction, or
+        // it is stalled.
+        let hid_class = request_kind == REQUEST_KIND_CLASS
+            && HID_CLASS_REQUESTS.contains(&(setup.request_type, setup.request));
+        let interface_kind = request_kind == REQUEST_KIND_STANDARD || hid_class;
         match setup.request_type & RECIPIENT_MASK {
             RECIPIENT_INTERFACE => match self.device_interface(target) {
                 None => ViewRequest::Stall(HiddenTarget::Interface(target)),
+                Some(_) if request_kind == REQUEST_KIND_CLASS && !hid_class => refused,
                 Some(_) if self.rewritten && !interface_kind => refused,
                 Some(number) => ViewRequest::Forward(SetupPacket {
                     index: u16::from_le_bytes([number, high]),

@@ -6,6 +6,83 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.22.1] — 2026-11-30
+
+USB device forwarding now works end to end: tick a game controller, a colour
+panel or another HID device on your Deck, and it appears on the host. Linux,
+Windows and macOS Piers all take them, and the Windows Pier installer brings
+the driver it needs.
+
+### Linux Pier
+
+- Game controllers and joysticks now stay attached. On hosts with systemd
+  247 or later, 0.22.0 gave them back the moment they attached, although its
+  notes said they worked.
+- A forwarded device and all its nodes, its own USB node
+  (`/dev/bus/usb/…`) included, belong to the session's user alone, mode
+  `0600`, and are checked before any input reaches the host, so no other
+  local user can open the device.
+
+### Windows Pier
+
+- USB device forwarding: game controllers, colour panels, 3D mice and other
+  HID devices a Deck forwards reach the host while the session is on its
+  console and unlocked, several at once, each given back on its own.
+  Locking the session or leaving the console gives them all back at once.
+  Keyboards, mice, pens and media keys still come through Arcen's own input,
+  and a device Windows would treat as one of them is refused.
+- The Pier installer installs usbip-win2 0.9.8.1, the signed open-source
+  USB/IP driver forwarding uses, so the host needs nothing else.
+  `--without-usbip-win2` leaves it out; the Pier then refuses forwarded
+  devices and says why. A usbip-win2 0.9.8.1 or newer that is already
+  installed is kept, and `--uninstall` removes usbip-win2 only when Arcen's
+  installer installed it.
+- Only administrators and the Pier service can attach devices through
+  usbip-win2: the installer restricts its controller to administrators, and
+  the Pier service makes every attach and checks it.
+
+### macOS Pier
+
+- Colour panels, a DualSense and other vendor HID devices a Deck forwards
+  now reach a signed-in Mac, several at once, each attaching and going back
+  on its own. A device stays only while macOS gives it no driver that types,
+  points or scrolls.
+
+### macOS Deck and Windows Deck
+
+- The Arcen USB component forwards any device you tick that Arcen admits,
+  not only your pen tablet: game controllers, colour panels, 3D mice. It
+  takes only a device you ticked, matched by its vendor, product and serial
+  number, and a composite device shows the host only its HID part.
+- A device another app is using shows as "in use" in the Devices menu. A
+  forwarded device is held across a reconnect and given back when you untick
+  it, disconnect or quit.
+- Windows: "Prepare this device…" works for every forwardable device, with
+  the same administrator prompt as for a tablet.
+- Update the Arcen USB component with the Deck; on Windows, install the
+  0.22.1 USB component MSI too. An older component still forwards a tablet,
+  and asks to be updated for anything else.
+
+### Known limits
+
+- Forwarding has been tested with emulated devices only: a game pad, a
+  colour panel and a tablet, played through the same path a real device
+  takes. Tests with real controllers and panels are still to come.
+- The macOS Pier refuses generic game pads for now: macOS gives them a
+  driver that can move the pointer and type. A DualSense and vendor panels
+  work.
+- The Linux Pier refuses, for now, pads and devices that need a Linux driver
+  other than the generic one: the DualSense and DualShock 4, pads under
+  `hid-nintendo`, `hid-steam` or `hid-lg`, and older 3D mice such as the
+  SpaceNavigator and SpaceTraveller.
+- A connection forwards at most 16 devices at once.
+- On a Windows Pier, usbip-win2 adds a filter driver to every USB 3 root hub
+  of the host. Installing it restarts those hubs once, so USB 3 devices on
+  the host disconnect for a moment; no reboot is needed.
+- A tablet still moves to the host only when you connect, not from the
+  Devices menu during a session.
+- Forward only devices you would plug into that machine.
+
 ## [0.22.0] — 2026-11-29
 
 Your Deck now decides which USB devices go to the host: Settings › USB
@@ -1658,7 +1735,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.1...HEAD
+[0.22.1]: https://github.com/Aanerud/arcen_public/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/Aanerud/arcen_public/compare/v0.21.6...v0.22.0
 [0.21.6]: https://github.com/Aanerud/arcen_public/compare/v0.21.5...v0.21.6
 [0.21.5]: https://github.com/Aanerud/arcen_public/compare/v0.21.4...v0.21.5

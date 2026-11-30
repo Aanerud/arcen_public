@@ -31,6 +31,13 @@ licence, and every one of them is recorded with its full notice in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). That file is exhaustive by
 policy: if a dependency ships in a release artefact, its notice belongs there.
 
+## Redistributed third-party installers
+
+The Windows Pier installer carries the unmodified upstream usbip-win2
+installer (BSD-2-Clause), pinned by version and SHA-256 in
+`packaging/windows/usbip-win2/pin.toml` and downloaded at build time. Its
+source is not vendored. Its notice is in `THIRD_PARTY_NOTICES.md`.
+
 ## Contributions
 
 Contributions are accepted under the [Contributor License Agreement](../CLA.md),

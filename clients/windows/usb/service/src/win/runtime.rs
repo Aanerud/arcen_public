@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! The service's work: recover at start, then serve one verified Deck at a
-//! time — claim a prepared tablet, bridge it through the shared exporter and
-//! session, and put it back when the Deck goes away.
+//! The service's work: recover at start, then serve verified Deck
+//! connections, one device each and several at once — claim the prepared
+//! device the Deck asked for (`component_ipc::TAG_SELECT`; an older Deck
+//! gets the tablet the service picks), bridge it through the shared
+//! exporter and session, and put it back when the Deck goes away.
 //!
-//! Each session holds the one lease of the shared
+//! Each session holds a lease of the shared
 //! `arcen_usb_bridge::component_lease` policy, granted for the console
 //! session and user verified at accept. Session notifications
 //! ([`session_changed`]), a console poll, the client's exit and a stop
@@ -18,12 +20,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arcen_usb_bridge::component_ipc::{TAG_ERROR, encode_error, write_frame};
+use arcen_usb_bridge::component_ipc::{
+    CaptureKind, CaptureRequest, ComponentInfo, SELECT_WAIT, TAG_ERROR, encode_error, read_select,
+    write_frame,
+};
 use arcen_usb_bridge::component_lease::{Lease, LeaseAuthority, Revocation, SessionChange};
 use arcen_usb_bridge::component_session::{
     SessionEnd, SessionRevocation, SessionStop, UrbCodec, serve_session,
 };
-use arcen_usb_bridge::winusb_package::TabletModel;
+use arcen_usb_bridge::winusb_package::{ClaimChoice, choose_instance, instance_serial};
 use arcen_usb_bridge::{CapturedUsbDevice, UsbExporter};
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 
@@ -40,10 +45,10 @@ const WATCH_STEP: Duration = Duration::from_millis(50);
 /// stream is aborted anyway (a Deck that stopped reading).
 const NOTICE_GRACE: Duration = Duration::from_millis(300);
 
-/// The component's one lease.
+/// The component's leases.
 static AUTHORITY: Mutex<LeaseAuthority> = Mutex::new(LeaseAuthority::new());
-/// The served session's lease and revocation, for the control handler.
-static CURRENT: Mutex<Option<(u64, Arc<SessionRevocation>)>> = Mutex::new(None);
+/// The served sessions' leases and revocations, for the control handler.
+static CURRENT: Mutex<Vec<(u64, Arc<SessionRevocation>)>> = Mutex::new(Vec::new());
 /// The running service's log, for revocations from the control handler.
 static LEASE_LOG: std::sync::OnceLock<Log> = std::sync::OnceLock::new();
 
@@ -53,20 +58,23 @@ fn authority() -> std::sync::MutexGuard<'static, LeaseAuthority> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn current() -> std::sync::MutexGuard<'static, Option<(u64, Arc<SessionRevocation>)>> {
+fn current() -> std::sync::MutexGuard<'static, Vec<(u64, Arc<SessionRevocation>)>> {
     CURRENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Ends the served session if it holds `revoked`'s lease.
-fn revoke_current(revoked: Option<(Lease, Revocation)>) {
-    let Some((lease, revocation)) = revoked else {
-        return;
-    };
+/// Ends the served sessions that hold `revoked`'s leases.
+fn revoke_current(revoked: Vec<(Lease, Revocation)>) {
+    for (lease, revocation) in revoked {
+        revoke_one(lease, revocation);
+    }
+}
+
+fn revoke_one(lease: Lease, revocation: Revocation) {
     let session = current()
-        .as_ref()
-        .filter(|(id, _)| *id == lease.id)
+        .iter()
+        .find(|(id, _)| *id == lease.id)
         .map(|(_, session)| Arc::clone(session));
     let reason = revocation.to_string();
     if let Some(log) = LEASE_LOG.get() {
@@ -203,49 +211,55 @@ pub(crate) fn run(config: &Config, stop: &AtomicBool) {
     for line in claim::recover(&config.journal()) {
         log.line(&line);
     }
-    while !stop.load(Ordering::SeqCst) {
-        match pipe::accept(&config.policy, stop, || authority().generation()) {
-            Ok(connection) => {
-                if stop.load(Ordering::SeqCst) {
-                    connection.handle().abort();
-                    pipe::forget_active();
-                    break;
+    // One thread per connection (one device each); the scope waits for every
+    // session to give its device back before the service stops.
+    std::thread::scope(|scope| {
+        while !stop.load(Ordering::SeqCst) {
+            match pipe::accept(&config.policy, stop, || authority().generation()) {
+                Ok(connection) => {
+                    let handle = connection.handle();
+                    if stop.load(Ordering::SeqCst) {
+                        handle.abort();
+                        pipe::forget_active(&handle);
+                        break;
+                    }
+                    log.line(&format!(
+                        "Deck connected: pid {} {}",
+                        connection.client_pid,
+                        connection.client_image.display()
+                    ));
+                    let log = log.clone();
+                    scope.spawn(move || {
+                        serve_one(config, &log, &connection);
+                        pipe::forget_active(&handle);
+                        log.line("Deck disconnected; device released");
+                    });
                 }
-                log.line(&format!(
-                    "Deck connected: pid {} {}",
-                    connection.client_pid,
-                    connection.client_image.display()
-                ));
-                serve_one(config, &log, &connection);
-                pipe::forget_active();
-                log.line("Deck disconnected; tablet released");
-            }
-            Err(refusal) => {
-                pipe::forget_active();
-                log.line(&refusal);
-                if refusal.contains("another process may own the name") {
-                    // Never fight for the pipe name: a squatter means the
-                    // service must not serve at all.
-                    std::thread::sleep(Duration::from_secs(5));
+                Err(refusal) => {
+                    log.line(&refusal);
+                    if refusal.contains("another process may own the name") {
+                        // Never fight for the pipe name: a squatter means the
+                        // service must not serve at all.
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
                 }
             }
         }
-    }
-    log.line("arcen-usb-service stopping");
+        log.line("arcen-usb-service stopping; waiting for sessions to give their devices back");
+    });
+    log.line("arcen-usb-service stopped");
 }
 
 /// Ends a blocked `accept` or a running session so the loop can see
 /// `stop`; a session is revoked and ends through its normal path, which
 /// restores the tablet's driver.
 pub(crate) fn wake() {
+    // Served sessions end through their revocation (the Deck reads the
+    // notice; the watcher disconnects a Deck that does not); the wait for
+    // the next Deck is ended outright.
     let revoked = authority().revoke_any(Revocation::ComponentStopping);
-    if revoked.is_some() {
-        // A served session ends through its revocation (the Deck reads the
-        // notice; the watcher disconnects a Deck that does not).
-        revoke_current(revoked);
-    } else {
-        pipe::abort_active();
-    }
+    revoke_current(revoked);
+    pipe::abort_listening();
 }
 
 fn refuse(connection: &Connection, log: &Log, reason: &str) {
@@ -266,7 +280,7 @@ fn serve_one(config: &Config, log: &Log, connection: &Connection) {
         let mut authority = authority();
         let granted = authority.grant(connection.generation, connection.console_session);
         if let Ok(lease) = &granted {
-            *current() = Some((lease.id, Arc::clone(&revocation)));
+            current().push((lease.id, Arc::clone(&revocation)));
         }
         granted
     };
@@ -280,7 +294,16 @@ fn serve_one(config: &Config, log: &Log, connection: &Connection) {
     ));
     serve_leased(config, log, connection, lease, &revocation);
     authority().release(lease.id);
-    current().take();
+    current().retain(|(id, _)| *id != lease.id);
+}
+
+/// What a connection captured.
+struct Captured {
+    device: Box<dyn CapturedUsbDevice>,
+    /// Forwarded through its HID view (not a tablet).
+    forwarded: bool,
+    /// Its serial number, when it has one.
+    serial: Option<String>,
 }
 
 fn serve_leased(
@@ -290,25 +313,50 @@ fn serve_leased(
     lease: Lease,
     revocation: &Arc<SessionRevocation>,
 ) {
-    let device: Box<dyn CapturedUsbDevice> = if config.emulate {
-        match emulated() {
-            Ok(device) => device,
+    // A current Deck names the device first; an older one sends nothing
+    // until the hello and gets the tablet the service picks.
+    let request = if connection.readable_within(SELECT_WAIT) {
+        match read_select(&mut connection.reader()) {
+            Ok(request) => Some(request),
             Err(error) => return refuse(connection, log, &error),
         }
     } else {
-        match claim_attached(config, log) {
-            Ok(device) => device,
-            Err(error) => return refuse(connection, log, &error),
-        }
+        None
     };
-    let exporter = match UsbExporter::new(device) {
+    log.line(&format!(
+        "lease {}: {}",
+        lease.id,
+        request.as_ref().map_or_else(
+            || "an older Deck: the attached tablet".to_owned(),
+            |request| format!("asks for {}", request.describe())
+        )
+    ));
+    let captured = if config.emulate {
+        emulated(request.as_ref())
+    } else {
+        claim_requested(config, log, request.as_ref())
+    };
+    let Captured {
+        device,
+        forwarded,
+        serial,
+    } = match captured {
+        Ok(captured) => captured,
+        Err(error) => return refuse(connection, log, &error),
+    };
+    let admitted = if forwarded {
+        UsbExporter::forwarded(device)
+    } else {
+        UsbExporter::new(device)
+    };
+    let exporter = match admitted {
         Ok(exporter) => Arc::new(exporter),
         Err((refusal, outcome)) => {
             return refuse(
                 connection,
                 log,
                 &format!(
-                    "the attached device is not a bridgeable tablet: {refusal} (release: {outcome:?})"
+                    "the attached device may not be forwarded: {refusal} (release: {outcome:?})"
                 ),
             );
         }
@@ -333,6 +381,16 @@ fn serve_leased(
     let cleared = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
     let backend = if config.emulate { "emulated" } else { "winusb" };
+    let info = if request.is_some() {
+        ComponentInfo {
+            backend: backend.to_owned(),
+            select: true,
+            hold: true,
+            serial,
+        }
+    } else {
+        ComponentInfo::legacy(backend)
+    };
     let outcome = std::thread::scope(|scope| {
         scope.spawn(|| watch(connection, lease, &stop, &cleared, &finished));
         // Set however the session ends (a panic included), or the scope
@@ -341,7 +399,7 @@ fn serve_leased(
         serve_session(
             &exporter,
             &codec,
-            backend,
+            &info,
             &mut connection.reader(),
             connection.writer(),
             || cleared.store(true, Ordering::Release),
@@ -405,11 +463,11 @@ fn watch(
         revoke_current(moved);
         if connection.client_exited() {
             let exited = authority().revoke(lease.id, Revocation::ClientExited);
-            revoke_current(exited);
+            revoke_current(exited.into_iter().collect());
         }
         // Fail closed: a lease the authority no longer holds ends the
         // session even if its revocation was never delivered.
-        let held = authority().lease().is_some_and(|held| held.id == lease.id);
+        let held = authority().holds(lease.id);
         if !held && !stop.revocation.is_revoked() {
             stop.revocation
                 .revoke("the tablet was released: this Deck's lease is no longer valid");
@@ -429,34 +487,58 @@ fn watch(
     }
 }
 
-/// Claims the first attached tablet that has a prepared package.
-fn claim_attached(config: &Config, log: &Log) -> Result<Box<dyn CapturedUsbDevice>, String> {
-    if !config.journal().load().claims.is_empty() {
-        for line in claim::recover(&config.journal()) {
+/// Claims the attached, prepared device `request` names (an older Deck's
+/// request is the first attached tablet), and nothing else
+/// (`winusb_package::choose_instance`).
+fn claim_requested(
+    config: &Config,
+    log: &Log,
+    request: Option<&CaptureRequest>,
+) -> Result<Captured, String> {
+    let journal = config.journal();
+    // Recovery, the choice and the claim run under the journal's one lock,
+    // so concurrent sessions never pick the same instance or lose a record.
+    // A crashed session's claim is undone first; a live session's is kept.
+    let mut held = claim::exclusive();
+    if claim::has_stale_claims(&held, &journal) {
+        for line in claim::recover_held(&mut held, &journal) {
             log.line(&line);
         }
     }
+    let request = request
+        .cloned()
+        .unwrap_or_else(|| CaptureRequest::tablet(None, None));
     let models = Package::prepared_models(&config.packages());
-    if models.is_empty() {
-        return Err("no tablet model is prepared for Native tablet on this PC".to_owned());
-    }
-    let instances = super::devices::present_usb_instances()?;
-    let (instance, model) = instances
+    let attached = super::devices::present_usb_instances()?;
+    let claimed: Vec<String> = journal
+        .load()
+        .claims
         .iter()
-        .filter(|id| id.matches('\\').count() == 2)
-        .find_map(|id| {
-            let model = TabletModel::from_device_id(id)?;
-            models.contains(&model).then(|| (id.clone(), model))
-        })
-        .ok_or("no prepared tablet is attached")?;
+        .map(|claim| claim.instance_id.clone())
+        .collect();
+    let tablets = if request.ids.is_none() {
+        super::devices::pen_tablet_models()
+    } else {
+        Vec::new()
+    };
+    let (instance, model) = match choose_instance(&request, &attached, &models, &claimed, &tablets)
+    {
+        ClaimChoice::Claim { instance_id, model } => (instance_id, model),
+        refused => {
+            return Err(refused
+                .refusal()
+                .unwrap_or_else(|| "no device to claim".to_owned()));
+        }
+    };
     let package = Package::load(&config.packages(), model)?;
     log.line(&format!("claiming {instance}"));
-    let journal = config.journal();
-    let path = claim::claim(&journal, &package, &instance)?;
+    let path = claim::claim(&mut held, &journal, &package, &instance)?;
+    drop(held);
     let hook_log = log.clone();
     let hook_instance = instance.clone();
+    let hook_journal = journal.clone();
     let hook: super::winusb::ReleaseHook = Box::new(move |reason| {
-        let outcome = claim::release(&journal, &hook_instance);
+        let outcome = claim::release(&hook_journal, &hook_instance);
         hook_log.line(&format!(
             "released {hook_instance} ({reason}): {}",
             outcome
@@ -465,18 +547,73 @@ fn claim_attached(config: &Config, log: &Log) -> Result<Box<dyn CapturedUsbDevic
         ));
         outcome
     });
-    WinUsbDevice::open(&path, (model.vendor_id, model.product_id), hook)
-        .map(|device| Box::new(device) as Box<dyn CapturedUsbDevice>)
-        .inspect_err(|_| {
-            // Opening failed after the swap: put the tablet back now.
-            let _ = claim::release(&config.journal(), &instance);
+    let forwarded = request.kind == CaptureKind::Device;
+    WinUsbDevice::open(&path, (model.vendor_id, model.product_id), forwarded, hook)
+        .map(|device| Captured {
+            device: Box::new(device),
+            forwarded,
+            serial: instance_serial(&instance).map(str::to_owned),
         })
+        .inspect_err(|_| {
+            // Opening failed after the swap: put the device back now.
+            let _ = claim::release(&journal, &instance);
+        })
+}
+
+/// Lab only: the emulated device a request names (`gamepad`,
+/// `resolve-panel`; `arcen_usb_bridge::EmulatedHidKind`), played on a
+/// loop, or for a tablet request the emulated Intuos5 (or, with
+/// `ARCEN_USB_EMULATE_DEVICE=generic-pen`, a generic pen).
+#[cfg(feature = "lab-emulate")]
+fn emulated(request: Option<&CaptureRequest>) -> Result<Captured, String> {
+    if let Some(request) = request.filter(|request| request.kind == CaptureKind::Device) {
+        let kind = arcen_usb_bridge::EmulatedHidKind::ALL
+            .into_iter()
+            .find(|kind| {
+                let id = kind.identity();
+                request.names(id.vendor_id, id.product_id, Some(kind.serial()))
+            })
+            .ok_or("no emulated device has these ids")?;
+        let (device, handle) = arcen_usb_bridge::SyntheticDevice::emulate(kind.device())
+            .map_err(|error| format!("emulated {}: {error:?}", kind.name()))?;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                for step in kind.script() {
+                    if !handle.deliver_when_polled(
+                        kind.input_endpoint(),
+                        step.report,
+                        Duration::from_secs(30),
+                    ) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        });
+        return Ok(Captured {
+            device: Box::new(device),
+            forwarded: true,
+            serial: Some(kind.serial().to_owned()),
+        });
+    }
+    emulated_tablet().map(|device| Captured {
+        device,
+        forwarded: false,
+        serial: None,
+    })
+}
+
+#[cfg(not(feature = "lab-emulate"))]
+fn emulated(request: Option<&CaptureRequest>) -> Result<Captured, String> {
+    let _ = request;
+    Err("this build has no emulated device".to_owned())
 }
 
 /// Lab only: `ARCEN_USB_EMULATE_DEVICE=generic-pen` serves a standard HID
 /// pen no host has a dedicated reader for (Q-16) instead of the Intuos5.
 #[cfg(feature = "lab-emulate")]
-fn emulated() -> Result<Box<dyn CapturedUsbDevice>, String> {
+fn emulated_tablet() -> Result<Box<dyn CapturedUsbDevice>, String> {
     if std::env::var("ARCEN_USB_EMULATE_DEVICE").as_deref() == Ok("generic-pen") {
         return emulated_generic_pen();
     }
@@ -523,9 +660,4 @@ fn emulated_generic_pen() -> Result<Box<dyn CapturedUsbDevice>, String> {
         }
     });
     Ok(Box::new(device))
-}
-
-#[cfg(not(feature = "lab-emulate"))]
-fn emulated() -> Result<Box<dyn CapturedUsbDevice>, String> {
-    Err("this build has no emulated tablet".to_owned())
 }

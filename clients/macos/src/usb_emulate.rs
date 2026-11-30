@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! Lab-only emulated Hard USB device (`--usb-emulate wacom-intuos5|generic-pen`).
+//! Lab-only emulated Hard USB device
+//! (`--usb-emulate wacom-intuos5|generic-pen|gamepad|resolve-panel`).
 //!
 //! Instead of asking the privileged helper to capture a physical tablet, the
 //! Deck feeds an emulated Wacom Intuos5 (`arcen_usb_bridge::WacomIntuos5`,
@@ -16,6 +17,13 @@
 //! (`arcen_usb_bridge::GenericPenTablet`, the pid.codes test PID): it needs
 //! no mode switch, and proves the "any tablet" path (Q-16) end to end.
 //!
+//! `gamepad` and `resolve-panel` are HID devices that are not tablets
+//! (`arcen_usb_bridge::EmulatedHidDevice`, ADR 0030): a generic HID game pad
+//! and the colour grading panel's composite device. They are admitted by
+//! `UsbExporter::forwarded` and shown through their HID view exactly as a
+//! captured device, offered to the Pier as a ticked device (not the pen's
+//! tablet), and play a scripted input sequence once the host polls them.
+//!
 //! Compiled only with the `usb-emulate-lab` feature, which no packaging
 //! script enables, and active only when a CLI smoke asks for it.
 
@@ -24,11 +32,11 @@ use arcen_protocol::{encode_usb_urb_complete, UsbUrbCompletionHeader, UsbUrbSubm
 use arcen_usb_bridge::{
     intuos5_landing_stroke, intuos5_realistic_stroke, intuos5_resting_stroke,
     intuos5_scripted_stroke, with_upper_switch_held, AttachmentGeneration, CapturedUsbDevice,
-    ExportedCompletion, GenericPenState, GenericPenTablet, Intuos5PenReport, Intuos5PenState,
-    ReleaseReason, ScriptedReport, SyntheticDevice, SyntheticHandle, UrbId, UrbStatus,
-    UrbSubmission, UsbExporter, WacomIntuos5, GENERIC_PEN_IN, GENERIC_PEN_MAX_PRESSURE,
-    INTUOS5_GRIP_PEN_TOOL_ID, INTUOS5_MAX_PRESSURE, INTUOS5_PEN_IN, RESTING_HOLD,
-    SCRIPTED_HOVER_DISTANCE, SCRIPTED_MINIMUM_INTERVAL, SCRIPTED_PEN_SERIAL,
+    EmulatedHidDevice, EmulatedHidKind, ExportedCompletion, GenericPenState, GenericPenTablet,
+    Intuos5PenReport, Intuos5PenState, ReleaseReason, ScriptedReport, SyntheticDevice,
+    SyntheticHandle, UrbId, UrbStatus, UrbSubmission, UsbExporter, WacomIntuos5, GENERIC_PEN_IN,
+    GENERIC_PEN_MAX_PRESSURE, INTUOS5_GRIP_PEN_TOOL_ID, INTUOS5_MAX_PRESSURE, INTUOS5_PEN_IN,
+    RESTING_HOLD, SCRIPTED_HOVER_DISTANCE, SCRIPTED_MINIMUM_INTERVAL, SCRIPTED_PEN_SERIAL,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -51,6 +59,8 @@ pub enum EmulatedDevice {
     /// A standard HID pen no host has a dedicated reader for
     /// (`1209:000f`, the pid.codes test PID).
     GenericPen,
+    /// A HID device that is not a tablet, forwarded beside Tablet support.
+    Forwarded(EmulatedHidKind),
 }
 
 impl EmulatedDevice {
@@ -63,9 +73,14 @@ impl EmulatedDevice {
         match name {
             "wacom-intuos5" => Ok(Self::WacomIntuos5),
             "generic-pen" => Ok(Self::GenericPen),
-            other => Err(format!(
-                "invalid --usb-emulate '{other}'; accepted values: wacom-intuos5, generic-pen"
-            )),
+            other => EmulatedHidKind::parse(other)
+                .map(Self::Forwarded)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid --usb-emulate '{other}'; accepted values: wacom-intuos5, \
+                         generic-pen, gamepad, resolve-panel"
+                    )
+                }),
         }
     }
 
@@ -74,8 +89,30 @@ impl EmulatedDevice {
         match self {
             Self::WacomIntuos5 => "wacom-intuos5",
             Self::GenericPen => "generic-pen",
+            Self::Forwarded(kind) => kind.name(),
         }
     }
+
+    /// The device that is not a tablet, when it is one.
+    #[must_use]
+    pub const fn forwarded(self) -> Option<EmulatedHidKind> {
+        match self {
+            Self::Forwarded(kind) => Some(kind),
+            Self::WacomIntuos5 | Self::GenericPen => None,
+        }
+    }
+}
+
+/// The selected emulated device that is not a tablet, if any.
+#[must_use]
+pub fn selected_forwarded() -> Option<EmulatedHidKind> {
+    selected().and_then(|(device, _)| device.forwarded())
+}
+
+/// The selected emulated tablet, if any.
+#[must_use]
+pub fn selected_tablet() -> Option<(EmulatedDevice, Playback)> {
+    selected().filter(|(device, _)| device.forwarded().is_none())
 }
 
 /// How the scripted strokes are played.
@@ -387,14 +424,25 @@ impl EmulatedResponder {
                     SyntheticDevice::emulate(GenericPenTablet::default()).map_err(failed)?;
                 (Box::new(emulated), Handle::Generic(handle))
             }
+            EmulatedDevice::Forwarded(kind) => {
+                let (emulated, handle) = SyntheticDevice::emulate(kind.device()).map_err(failed)?;
+                (Box::new(emulated), Handle::Hid(handle, kind))
+            }
         };
-        let exporter = UsbExporter::new(emulated).map_err(|(refusal, _)| {
+        let refused = |(refusal, _): (
+            arcen_usb_bridge::CaptureRefusal,
+            arcen_usb_bridge::ReleaseOutcome,
+        )| {
             format!(
                 "emulated {} refused by the shared policy: {refusal}",
                 device.name()
             )
-        })?;
-        let device_msg = device_message(&exporter);
+        };
+        let exporter = match device.forwarded() {
+            None => UsbExporter::new(emulated).map_err(refused)?,
+            Some(_) => UsbExporter::forwarded(emulated).map_err(refused)?,
+        };
+        let device_msg = device_message(&exporter, device.forwarded().map(EmulatedHidKind::serial));
         let exporter = Arc::new(exporter);
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, completions) = tokio::sync::mpsc::unbounded_channel();
@@ -486,6 +534,26 @@ impl EmulatedResponder {
             .ok_or_else(|| "emulated USB device stopped".to_owned())
     }
 
+    /// Keeps the emulated device for the next connection with nothing in
+    /// flight, as a component does ([`UsbExporter::rearm`]); completions
+    /// the pump had already taken are discarded.
+    pub async fn hold(&mut self) -> bool {
+        let exporter = Arc::clone(&self.exporter);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "awaited to completion; the rearm waits at most HOLD_DRAIN"
+        )]
+        let rearmed = tokio::task::spawn_blocking(move || {
+            exporter.rearm(arcen_usb_bridge::component_session::HOLD_DRAIN)
+        })
+        .await
+        .unwrap_or(false);
+        // One pump turn for a completion it held while the queue was emptied.
+        tokio::time::sleep(PUMP_WAIT * 2).await;
+        while self.completions.try_recv().is_ok() {}
+        rearmed
+    }
+
     /// Stops the player and the pump and releases the device.
     pub async fn shutdown(self) {
         self.stop.store(true, Ordering::Release);
@@ -505,7 +573,9 @@ impl EmulatedResponder {
     }
 }
 
-fn device_message(exporter: &UsbExporter) -> UsbHardDeviceMsg {
+/// What the Pier is offered: the facts the exporter admitted (a forwarded
+/// device's HID view), with the serial number the device carries.
+fn device_message(exporter: &UsbExporter, serial: Option<&str>) -> UsbHardDeviceMsg {
     let facts = exporter.facts();
     UsbHardDeviceMsg {
         vendor_id: facts.snapshot.id.vendor_id,
@@ -518,7 +588,7 @@ fn device_message(exporter: &UsbExporter) -> UsbHardDeviceMsg {
             .iter()
             .map(|report| UsbHidReportDescriptorMsg::new(report.interface, &report.descriptor))
             .collect(),
-        serial_number: None,
+        serial_number: serial.map(str::to_owned),
     }
 }
 
@@ -591,6 +661,7 @@ fn wait_until(stop: &AtomicBool, timeout: Duration, ready: impl Fn() -> bool) ->
 enum Handle {
     Intuos(SyntheticHandle<WacomIntuos5>),
     Generic(SyntheticHandle<GenericPenTablet>),
+    Hid(SyntheticHandle<EmulatedHidDevice>, EmulatedHidKind),
 }
 
 impl Handle {
@@ -599,7 +670,7 @@ impl Handle {
     fn host_prepared(&self) -> bool {
         match self {
             Self::Intuos(handle) => handle.inspect(WacomIntuos5::wacom_mode),
-            Self::Generic(_) => true,
+            Self::Generic(_) | Self::Hid(..) => true,
         }
     }
 
@@ -607,6 +678,7 @@ impl Handle {
         match self {
             Self::Intuos(handle) => handle.held_on(INTUOS5_PEN_IN) > 0,
             Self::Generic(handle) => handle.held_on(GENERIC_PEN_IN) > 0,
+            Self::Hid(handle, kind) => handle.held_on(kind.input_endpoint()) > 0,
         }
     }
 
@@ -617,6 +689,9 @@ impl Handle {
             }
             Self::Generic(handle) => {
                 handle.deliver_when_polled(GENERIC_PEN_IN, report, POLL_TIMEOUT)
+            }
+            Self::Hid(handle, kind) => {
+                handle.deliver_when_polled(kind.input_endpoint(), report, POLL_TIMEOUT)
             }
         }
     }
@@ -637,6 +712,12 @@ impl Handle {
             Self::Generic(_) => arcen_usb_bridge::generic_pen_scripted_stroke()
                 .into_iter()
                 .map(|step| (step.phase, step.state.encode().to_vec()))
+                .collect(),
+            // One run of the device's own sequence per "stroke".
+            Self::Hid(_, kind) => kind
+                .script()
+                .into_iter()
+                .map(|step| (step.phase, step.report))
                 .collect(),
         }
     }
@@ -678,7 +759,7 @@ fn play_strokes(handle: &Handle, playback: Playback, stop: &AtomicBool) -> Resul
     );
     if !wait_until(stop, HOST_READY_TIMEOUT, || handle.polled()) {
         return Err(
-            "the host never polled the pen endpoint (nobody opened the pen device)".to_owned(),
+            "the host never polled the input endpoint (nobody opened the device)".to_owned(),
         );
     }
     tracing::info!(
@@ -865,8 +946,18 @@ mod tests {
             EmulatedDevice::parse("generic-pen"),
             Ok(EmulatedDevice::GenericPen)
         );
-        let refused = EmulatedDevice::parse("gamepad").unwrap_err();
-        assert!(refused.contains("wacom-intuos5") && refused.contains("generic-pen"));
+        assert_eq!(
+            EmulatedDevice::parse("gamepad"),
+            Ok(EmulatedDevice::Forwarded(EmulatedHidKind::Gamepad))
+        );
+        assert_eq!(
+            EmulatedDevice::parse("resolve-panel"),
+            Ok(EmulatedDevice::Forwarded(EmulatedHidKind::ResolvePanel))
+        );
+        let refused = EmulatedDevice::parse("joystick").unwrap_err();
+        for name in ["wacom-intuos5", "generic-pen", "gamepad", "resolve-panel"] {
+            assert!(refused.contains(name), "{refused}");
+        }
     }
 
     /// The two branches' new strokes live side by side: every name parses

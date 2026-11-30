@@ -391,7 +391,12 @@ impl DesksideRecoveryEntry {
 /// `recovery/` is no better; only the service writes there. The agent-writable
 /// runtime directory is the one place both requirements hold.
 pub fn default_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("ARCEN_DISPLAY_RECOVERY_JOURNAL") {
+    // Tests only: the session agent's environment is the user's, so no
+    // product path comes from it.
+    if let Some(path) = cfg!(test)
+        .then(|| std::env::var_os("ARCEN_DISPLAY_RECOVERY_JOURNAL"))
+        .flatten()
+    {
         return PathBuf::from(path);
     }
     crate::paths::agent_runtime_dir().join("display-recovery.json")

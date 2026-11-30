@@ -214,7 +214,12 @@ impl RecoveryJournal {
     }
 }
 fn default_journal_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("ARCEN_NVAPI_HEADLESS_RECOVERY_JOURNAL") {
+    // Tests only: the session agent's environment is the user's, so no
+    // product path comes from it.
+    if let Some(path) = cfg!(test)
+        .then(|| std::env::var_os("ARCEN_NVAPI_HEADLESS_RECOVERY_JOURNAL"))
+        .flatten()
+    {
         return PathBuf::from(path);
     }
     crate::paths::agent_runtime_dir().join("nvapi-headless-recovery.json")

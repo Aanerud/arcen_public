@@ -9,7 +9,12 @@
 //! Accessory Access, in a future non-Apple client, and in tests. It owns:
 //!
 //! - re-running the shared admission policy on the descriptors the backend
-//!   read itself ([`verify_captured_tablet`]);
+//!   read itself ([`verify_captured_tablet`] for a pen tablet,
+//!   [`verify_forwarded_device`] for any other admitted HID device);
+//! - for a forwarded device, presenting only its HID view (ADR 0030 §8):
+//!   the device and configuration descriptors are answered from the view,
+//!   and every request to a hidden interface or its endpoints is stalled
+//!   here, so the device never sees one;
 //! - generation binding and URB admission against [`MAX_IN_FLIGHT_URBS`] and
 //!   [`MAX_TRANSFER_BYTES`];
 //! - cancellation bookkeeping in [`InFlightLedger`], with tombstones so a
@@ -24,9 +29,13 @@
 
 use crate::backend::{
     BackendRefusal, BackendStatus, CapturedDeviceFacts, CapturedUsbDevice, CompletionSink,
-    ControlOperation, PendingCompletion, ReleaseOutcome, ReleaseReason,
+    ControlOperation, PendingCompletion, RawDescriptors, ReleaseOutcome, ReleaseReason,
 };
 use crate::forward_trace::{ForwardCounters, ForwardSide, ForwardTracer};
+use crate::{
+    AdmittedHidDevice, DeviceAdmission, HidView, InterfaceNumbering, ViewRequest,
+    classify_captured_device, parse_configuration_descriptor,
+};
 use crate::{
     AlternateSetting, AttachmentGeneration, DeviceProfile, DeviceSnapshot, EndpointAddress,
     HardUsbTabletDenial, InFlightLedger, InterfaceNumber, InterfaceRule, LedgerError,
@@ -201,6 +210,9 @@ pub enum CaptureRefusal {
     Inadmissible(String),
     /// The shared profile policy refused it.
     DeniedByProfile(PolicyDenial),
+    /// A device asked for as a forwarded HID device that the shared
+    /// classifier does not forward (ADR 0030 §7): what it is instead.
+    NotForwardable(Box<DeviceAdmission>),
 }
 
 impl Display for CaptureRefusal {
@@ -210,6 +222,19 @@ impl Display for CaptureRefusal {
             Self::Denied(denial) => Display::fmt(denial, formatter),
             Self::Inadmissible(reason) => formatter.write_str(reason),
             Self::DeniedByProfile(denial) => write!(formatter, "denied by profile: {denial}"),
+            Self::NotForwardable(admission) => match admission.as_ref() {
+                DeviceAdmission::InputPath(kind) => write!(
+                    formatter,
+                    "not forwarded: it is {kind}, which reaches the host through Arcen's own input"
+                ),
+                DeviceAdmission::Tablet(_) => {
+                    formatter.write_str("not forwarded: it is a pen tablet (Native tablet)")
+                }
+                DeviceAdmission::Refused(refusal) => write!(formatter, "not forwarded: {refusal}"),
+                DeviceAdmission::AdmittedHid(_) => {
+                    formatter.write_str("not forwarded: its HID view could not be built")
+                }
+            },
         }
     }
 }
@@ -252,6 +277,99 @@ pub fn verify_captured_tablet(
     evaluate_profile(true, &tablet_profile_for(&facts.snapshot), &facts.snapshot)
         .map_err(CaptureRefusal::DeniedByProfile)?;
     Ok(profile)
+}
+
+/// A forwarded device as the shared policy admitted it: what the host is
+/// shown, and the view that hides the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedDevice {
+    /// The facts the host is shown: the view's device class and
+    /// configuration, and only the kept interfaces' report descriptors.
+    pub facts: CapturedDeviceFacts,
+    /// Its classes.
+    pub device: AdmittedHidDevice,
+    /// The view the host enumerates.
+    pub view: HidView,
+}
+
+/// Runs every shared admission check for a device that is not a pen tablet,
+/// against what the backend read itself (ADR 0030 §7, §8): the classifier on
+/// the device's own descriptors must admit it for forwarding, and the HID
+/// view it builds must pass [`admissible_tablet`]'s every-interface-HID rule
+/// and [`evaluate_profile`]. Interface numbers are kept
+/// ([`InterfaceNumbering::Keep`]).
+///
+/// # Errors
+///
+/// Returns the first [`CaptureRefusal`]: no raw descriptors, an identity
+/// that differs from the facts, a device the classifier does not forward,
+/// or a view the policy refuses.
+pub fn verify_forwarded_device(
+    facts: &CapturedDeviceFacts,
+    raw: Option<&RawDescriptors>,
+) -> Result<ForwardedDevice, CaptureRefusal> {
+    let raw = raw.ok_or_else(|| {
+        CaptureRefusal::Inadmissible(
+            "the capture backend read no device or configuration descriptor".to_owned(),
+        )
+    })?;
+    let ids = raw
+        .device
+        .get(8..12)
+        .map(|ids| {
+            (
+                u16::from_le_bytes([ids[0], ids[1]]),
+                u16::from_le_bytes([ids[2], ids[3]]),
+            )
+        })
+        .ok_or_else(|| {
+            CaptureRefusal::Inadmissible("the device descriptor is malformed".to_owned())
+        })?;
+    if ids != (facts.snapshot.id.vendor_id, facts.snapshot.id.product_id) {
+        return Err(CaptureRefusal::Inadmissible(format!(
+            "the device descriptor names {:04x}:{:04x}, not the captured {:04x}:{:04x}",
+            ids.0, ids.1, facts.snapshot.id.vendor_id, facts.snapshot.id.product_id
+        )));
+    }
+    let classification = classify_captured_device(
+        &raw.device,
+        &raw.configuration,
+        &facts.report_descriptors,
+        InterfaceNumbering::Keep,
+    );
+    let (device, view) = match (classification.admission, classification.view) {
+        (DeviceAdmission::AdmittedHid(device), Some(view)) => (device, view),
+        (admission, _) => return Err(CaptureRefusal::NotForwardable(Box::new(admission))),
+    };
+    let configuration = parse_configuration_descriptor(view.configuration_descriptor())
+        .map_err(|error| CaptureRefusal::Inadmissible(format!("the HID view: {error}")))?;
+    let snapshot = DeviceSnapshot {
+        id: facts.snapshot.id,
+        device_class: view.device_class(),
+        configuration,
+    };
+    admissible_tablet(&snapshot).map_err(CaptureRefusal::Inadmissible)?;
+    evaluate_profile(true, &tablet_profile_for(&snapshot), &snapshot)
+        .map_err(CaptureRefusal::DeniedByProfile)?;
+    Ok(ForwardedDevice {
+        facts: CapturedDeviceFacts {
+            snapshot,
+            speed: facts.speed,
+            report_descriptors: classification.host_claims,
+        },
+        device,
+        view,
+    })
+}
+
+/// What a device was admitted as.
+#[derive(Debug)]
+enum Admitted {
+    Tablet(Box<PenTabletProfile>),
+    Forwarded {
+        device: AdmittedHidDevice,
+        view: HidView,
+    },
 }
 
 /// One URB request as the peer sent it, already decoded by the transport.
@@ -517,7 +635,7 @@ impl LedgerState {
 pub struct UsbExporter {
     device: Mutex<Option<Box<dyn CapturedUsbDevice>>>,
     facts: CapturedDeviceFacts,
-    profile: PenTabletProfile,
+    admitted: Admitted,
     sink: Arc<QueueSink>,
     completions: Mutex<Receiver<RawCompletion>>,
     stopping: AtomicBool,
@@ -552,15 +670,53 @@ impl UsbExporter {
             Ok(profile) => profile,
             Err(refusal) => return Err((refusal, device.release(ReleaseReason::Error))),
         };
+        Ok(Self::admitted(
+            device,
+            facts,
+            Admitted::Tablet(Box::new(profile)),
+        ))
+    }
+
+    /// Takes ownership of a captured device that is not a pen tablet after
+    /// verifying it with the shared policy ([`verify_forwarded_device`]),
+    /// and from then on shows the host only its HID view.
+    ///
+    /// # Errors
+    ///
+    /// When the policy refuses the device (or the backend read no raw
+    /// descriptors), it is released at once with [`ReleaseReason::Error`],
+    /// and the refusal is returned with the release outcome.
+    pub fn forwarded(
+        device: Box<dyn CapturedUsbDevice>,
+    ) -> Result<Self, (CaptureRefusal, ReleaseOutcome)> {
+        let raw = device.raw_descriptors();
+        match verify_forwarded_device(device.facts(), raw.as_ref()) {
+            Ok(forwarded) => Ok(Self::admitted(
+                device,
+                forwarded.facts,
+                Admitted::Forwarded {
+                    device: forwarded.device,
+                    view: forwarded.view,
+                },
+            )),
+            Err(refusal) => Err((refusal, device.release(ReleaseReason::Error))),
+        }
+    }
+
+    fn admitted(
+        device: Box<dyn CapturedUsbDevice>,
+        facts: CapturedDeviceFacts,
+        admitted: Admitted,
+    ) -> Self {
         // Bounded. At most `MAX_IN_FLIGHT_URBS` live transfers plus that many
         // cancelled-but-still-running ones can exist, and each completes
         // exactly once, so correct operation never fills it; it stops a peer
         // that no longer drains from growing the queue without limit.
         let (sender, receiver) =
             std::sync::mpsc::sync_channel(MAX_IN_FLIGHT_URBS.saturating_mul(2));
-        Ok(Self {
+        Self {
             device: Mutex::new(Some(device)),
-            profile,
+            admitted,
             sink: Arc::new(QueueSink {
                 sender,
                 outstanding: AtomicUsize::new(0),
@@ -570,10 +726,11 @@ impl UsbExporter {
             ended: Arc::new(Mutex::new(None)),
             state: Mutex::new(LedgerState::new(facts.snapshot.id)),
             facts,
-        })
+        }
     }
 
-    /// What the backend read from the device.
+    /// What the host is shown: what the backend read from a tablet, or a
+    /// forwarded device's HID view.
     #[must_use]
     pub const fn facts(&self) -> &CapturedDeviceFacts {
         &self.facts
@@ -591,10 +748,33 @@ impl UsbExporter {
             .counters()
     }
 
-    /// The pen-tablet classification the device was admitted with.
+    /// The pen-tablet classification a tablet was admitted with; `None`
+    /// for a forwarded device.
     #[must_use]
-    pub const fn profile(&self) -> &PenTabletProfile {
-        &self.profile
+    pub fn profile(&self) -> Option<&PenTabletProfile> {
+        match &self.admitted {
+            Admitted::Tablet(profile) => Some(profile),
+            Admitted::Forwarded { .. } => None,
+        }
+    }
+
+    /// A forwarded device's classes; `None` for a tablet.
+    #[must_use]
+    pub const fn forwarded_device(&self) -> Option<&AdmittedHidDevice> {
+        match &self.admitted {
+            Admitted::Forwarded { device, .. } => Some(device),
+            Admitted::Tablet(_) => None,
+        }
+    }
+
+    /// The HID view a forwarded device is shown through; `None` for a
+    /// tablet, which is shown whole.
+    #[must_use]
+    pub fn view(&self) -> Option<&HidView> {
+        match &self.admitted {
+            Admitted::Forwarded { view, .. } => Some(view),
+            Admitted::Tablet(_) => None,
+        }
     }
 
     /// A handle the backend uses to report that the device ended.
@@ -665,6 +845,21 @@ impl UsbExporter {
                     completion.complete(BackendStatus::Protocol, Vec::new());
                     return;
                 };
+                let setup = match self.view().map(|view| view.route_control(setup)) {
+                    None => setup,
+                    Some(ViewRequest::Forward(setup)) => setup,
+                    Some(ViewRequest::Answer(mut data)) => {
+                        let declared =
+                            usize::try_from(submission.declared_length).unwrap_or(usize::MAX);
+                        data.truncate(declared);
+                        completion.complete(BackendStatus::Completed, data);
+                        return;
+                    }
+                    Some(ViewRequest::Stall(_)) => {
+                        completion.complete(BackendStatus::Stall, Vec::new());
+                        return;
+                    }
+                };
                 let configuration_value = self.facts.snapshot.configuration.configuration_value;
                 let operation = match control_dispatch(setup, configuration_value) {
                     ControlDispatch::Ack => {
@@ -705,6 +900,15 @@ impl UsbExporter {
                 self.with_device(completion, |device, completion| {
                     device.submit_control(operation, timeout, completion);
                 });
+            }
+            // An endpoint of an interface the view hides does not exist for
+            // the host.
+            TransferKind::Interrupt
+                if self
+                    .view()
+                    .is_some_and(|view| !view.shows_endpoint(submission.endpoint)) =>
+            {
+                completion.complete(BackendStatus::Stall, Vec::new());
             }
             TransferKind::Interrupt if submission.endpoint.direction() == TransferDirection::In => {
                 let Ok(length) = usize::try_from(submission.declared_length) else {
@@ -877,6 +1081,50 @@ impl UsbExporter {
                 let _ = receiver.recv_timeout(SHUTDOWN_POLL);
             }
         }
+    }
+
+    /// Gets a live device ready for another attachment while it stays
+    /// captured: every transfer in flight is cancelled, and once each has
+    /// ended (within `within`) the completion queue is emptied and the
+    /// generation, ledger and tombstones start afresh, so nothing of this
+    /// attachment can answer the next one's URBs. Returns `false` when a
+    /// transfer did not end in time, the device ended or the exporter is
+    /// stopping; the caller then releases the device.
+    pub fn rearm(&self, within: Duration) -> bool {
+        if self.stopping.load(Ordering::Acquire) || self.ended().is_some() {
+            return false;
+        }
+        let Ok(drained) = self.state.lock().map(|mut state| state.drain()) else {
+            return false;
+        };
+        if !drained.is_empty() {
+            let device = self.device.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(device) = device.as_deref() {
+                for urb in drained {
+                    device.cancel(urb);
+                }
+            }
+        }
+        let deadline = Instant::now() + within;
+        while self.sink.outstanding.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(SHUTDOWN_POLL);
+        }
+        // Held while the queue is emptied and the ledger reset: a pump
+        // cannot take a stale completion in between.
+        let Ok(receiver) = self.completions.lock() else {
+            return false;
+        };
+        while receiver.try_recv().is_ok() {}
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        *state = LedgerState::new(self.facts.snapshot.id);
+        drop(state);
+        drop(receiver);
+        self.ended().is_none()
     }
 
     /// Shuts down and returns the device to the local operating system.

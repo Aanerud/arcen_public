@@ -115,6 +115,7 @@ pub const fn publish_refusal_token(refusal: &PublishRefusal) -> &'static str {
         PublishRefusal::ApplePage { .. } => "apple_page",
         PublishRefusal::HostPublishesNone => "host_publishes_none",
         PublishRefusal::Pointer { .. } => "pointer",
+        PublishRefusal::MultiAxis { .. } => "multi_axis",
     }
 }
 

@@ -169,7 +169,31 @@ pub fn held_or_captured_tablet(
 ) -> BoxFuture<'static, Result<Box<dyn UsbTabletResponder>, String>> {
     match take_held(|device| crate::hid_devices::captured_is_chosen(choice, device)) {
         Some(responder) => Box::pin(async move { Ok(responder) }),
-        None => services.start_usb_tablet_responder(),
+        None => services.start_usb_tablet_responder(tablet_request(choice)),
+    }
+}
+
+/// What the component is asked for when `choice`'s tablet is captured: its
+/// ids and serial number, or any tablet for one ticked before the device
+/// list.
+#[must_use]
+pub fn tablet_request(
+    choice: &crate::hid_devices::ForwardChoice,
+) -> arcen_usb_bridge::component_ipc::CaptureRequest {
+    use crate::hid_devices::ForwardTick;
+    match choice.tablet() {
+        Some(ForwardTick::Device {
+            vendor_id,
+            product_id,
+            serial,
+            ..
+        }) => arcen_usb_bridge::component_ipc::CaptureRequest::tablet(
+            Some((*vendor_id, *product_id)),
+            serial.clone(),
+        ),
+        Some(ForwardTick::FirstTablet) | None => {
+            arcen_usb_bridge::component_ipc::CaptureRequest::tablet(None, None)
+        }
     }
 }
 

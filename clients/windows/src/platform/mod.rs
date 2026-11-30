@@ -321,18 +321,43 @@ impl DeckServices for WindowsDeckServices {
 
     fn start_usb_tablet_responder(
         &self,
+        request: arcen_usb_client::CaptureRequest,
     ) -> arcen_deck_core::runtime::usb::BoxFuture<
         'static,
         Result<Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>, String>,
     > {
-        Box::pin(arcen_usb_client::start_responder())
+        Box::pin(arcen_usb_client::start_responder(request))
     }
 
-    /// The HID scan's pen tablets; off the UI thread.
+    fn start_usb_device_responder(
+        &self,
+        vendor_id: u16,
+        product_id: u16,
+        serial: Option<String>,
+    ) -> arcen_deck_core::runtime::usb::BoxFuture<
+        'static,
+        Result<Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>, String>,
+    > {
+        Box::pin(arcen_usb_client::start_responder(
+            arcen_usb_client::CaptureRequest::device(vendor_id, product_id, serial),
+        ))
+    }
+
+    /// The component captures any ticked device the shared classifier
+    /// admits; one that predates device requests refuses it visibly.
+    fn forwards_usb_devices(&self) -> bool {
+        true
+    }
+
+    /// The HID scan's USB devices, each classified; off the UI thread.
     fn usb_devices(
         &self,
     ) -> Option<Result<Vec<arcen_deck_core::hid_devices::AttachedDevice>, String>> {
         Some(Ok(arcen_usb_client::usb_devices()))
+    }
+
+    fn prepare_usb_device(&self, key: &str) -> Result<(), String> {
+        arcen_usb_client::prepare_device(key)
     }
 
     /// SCM calls and a HID scan: once per settings visit.

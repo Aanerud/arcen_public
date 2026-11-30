@@ -140,6 +140,10 @@ pub struct AgentConfig {
     /// as in `pier.json`.
     #[serde(default = "default_lossless_refinement")]
     lossless_refinement: bool,
+    /// `usb.hid_devices` as the service resolved it; the agent cannot read
+    /// `pier.json`. Absent (an older service): on.
+    #[serde(default)]
+    hid_forward: arcen_usb_bridge::HidForwardPolicy,
 }
 
 const fn media_foundation_hardware_default() -> bool {
@@ -216,6 +220,7 @@ impl AgentConfig {
             desk_privacy_required: config.desk_privacy.required(),
             iddcx: config.iddcx.clone(),
             multi_monitor: config.multi_monitor.clone(),
+            hid_forward: config.hid_forward.clone(),
         }
     }
 
@@ -354,6 +359,7 @@ impl AgentConfig {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
+            hid_forward: self.hid_forward,
         };
         config.apply_software_h264_backend(encoder)?;
         Ok(config)
@@ -1199,6 +1205,59 @@ pub(crate) fn own_session_locked() -> Option<bool> {
     platform::own_session_locked()
 }
 
+/// Starts the session agent's thread guard: every thread of this process
+/// gets [`agent_thread_sddl`] (its first thread got it at creation), so code
+/// the user runs cannot set a thread's context or queue to it. Threads are
+/// swept at start and every 250 ms.
+pub(crate) fn guard_agent_threads() {
+    platform::guard_agent_threads();
+}
+
+/// At session agent start: no handle the service passed in (the IPC pipe
+/// ends, the IddCx control handle, the log on standard output and error)
+/// is inherited by anything the agent starts.
+pub(crate) fn seal_inherited_handles(handles: &[isize]) {
+    platform::seal_inherited_handles(handles);
+}
+
+/// Ok when Windows session `session_id` is on the console and unlocked.
+pub(crate) fn session_on_console_unlocked(session_id: u32) -> Result<(), String> {
+    platform::session_on_console_unlocked(session_id)
+}
+
+/// The session agent's integrity level, High (`S-1-16-12288`).
+pub(crate) const AGENT_INTEGRITY_SID: &str = "S-1-16-12288";
+/// `PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON`.
+pub(crate) const AGENT_MITIGATION_POLICY: u64 = 1 << 32;
+
+/// Rights the agent's own user keeps on its process: terminate, query,
+/// read its security and wait on it; never write its memory, create a
+/// thread in it, duplicate its handles or change its security.
+const AGENT_PROCESS_USER_RIGHTS: u32 = 0x0012_1401;
+/// Rights the agent's own user keeps on its first thread: query and wait;
+/// never set its context, suspend it or queue to it.
+const AGENT_THREAD_USER_RIGHTS: u32 = 0x0012_0840;
+
+/// The session agent's process security descriptor, in SDDL: SYSTEM and
+/// Administrators have every right; the user (`user_sid`) and the owner
+/// (`OWNER RIGHTS`, which removes the owner's implicit `WRITE_DAC`) only
+/// [`AGENT_PROCESS_USER_RIGHTS`].
+pub(crate) fn agent_process_sddl(user_sid: &str) -> String {
+    format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{AGENT_PROCESS_USER_RIGHTS:#x};;;{user_sid})\
+         (A;;{AGENT_PROCESS_USER_RIGHTS:#x};;;OW)"
+    )
+}
+
+/// The session agent's first thread's security descriptor, as
+/// [`agent_process_sddl`] with [`AGENT_THREAD_USER_RIGHTS`].
+pub(crate) fn agent_thread_sddl(user_sid: &str) -> String {
+    format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{AGENT_THREAD_USER_RIGHTS:#x};;;{user_sid})\
+         (A;;{AGENT_THREAD_USER_RIGHTS:#x};;;OW)"
+    )
+}
+
 /// Who a WTS session belongs to: the account and its logon. A session id
 /// comes back for later logons; the logon id (the token's
 /// `AuthenticationId`) does not, within one boot.
@@ -1408,6 +1467,8 @@ pub(crate) use platform::{
     grant_session_log_access, reset_session_log_access, revoke_session_log_access, SessionLogGrant,
 };
 
+#[cfg(all(windows, feature = "usb-forward-lab"))]
+pub(crate) use platform::{agent_attribute_list, raise_agent_integrity, AgentDescriptor};
 #[cfg(windows)]
 pub(crate) use platform::{inherited_handle_list, quote_windows_argument};
 
@@ -1520,6 +1581,7 @@ mod platform {
         // a copy; the kernel reads it at CreateProcess* time, so the array must
         // live as long as the initialized list.
         _handles: Box<[HANDLE]>,
+        _mitigation: Box<u64>,
     }
 
     impl Drop for AttributeList {
@@ -1989,6 +2051,202 @@ mod platform {
         Ok(protocol)
     }
 
+    pub fn seal_inherited_handles(handles: &[isize]) {
+        use windows::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let standard = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            // SAFETY: plain reads of this process's standard handles.
+            .filter_map(|which| unsafe { GetStdHandle(which) }.ok())
+            .filter(|handle| !handle.is_invalid() && !handle.0.is_null());
+        let passed = handles
+            .iter()
+            .map(|raw| HANDLE(*raw as *mut std::ffi::c_void));
+        let mut sealed = 0_u32;
+        for handle in passed.chain(standard) {
+            // SAFETY: a handle of this process; only its inherit flag changes.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, Default::default()) }
+                .is_ok()
+            {
+                sealed += 1;
+            }
+        }
+        tracing::info!(
+            target: crate::logging::SESSION,
+            sealed,
+            "session agent: the handles the service passed in are no longer inheritable"
+        );
+    }
+
+    pub fn guard_agent_threads() {
+        use windows::Win32::Security::Authorization::{SetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows::Win32::Security::{
+            GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcessToken, OpenThread, THREAD_ACCESS_RIGHTS,
+        };
+        let mut token = HANDLE::default();
+        // SAFETY: the pseudo handle and out-parameter are valid.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            tracing::warn!(target: crate::logging::SESSION, "session agent thread guard: own token unreadable");
+            return;
+        }
+        let token = own(token);
+        let sid = match crate::auth::token_string_sid(raw(&token)) {
+            Ok(sid) => sid,
+            Err(error) => {
+                tracing::warn!(target: crate::logging::SESSION, %error, "session agent thread guard: own SID unreadable");
+                return;
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("arcen-thread-guard".to_owned())
+            .spawn(move || {
+                let descriptor = match AgentDescriptor::from_sddl(&super::agent_thread_sddl(&sid)) {
+                    Ok(descriptor) => descriptor,
+                    Err(error) => {
+                        tracing::warn!(target: crate::logging::SESSION, %error, "session agent thread guard: descriptor");
+                        return;
+                    }
+                };
+                let mut present = windows::Win32::Foundation::BOOL::default();
+                let mut defaulted = windows::Win32::Foundation::BOOL::default();
+                let mut dacl: *mut ACL = std::ptr::null_mut();
+                // SAFETY: the descriptor lives as long as this thread.
+                if unsafe {
+                    GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
+                }
+                .is_err()
+                    || dacl.is_null()
+                {
+                    return;
+                }
+                let own_pid = std::process::id();
+                let mut guarded = std::collections::HashSet::new();
+                loop {
+                    // SAFETY: a snapshot handle, owned below.
+                    if let Ok(snapshot) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }
+                    {
+                        let snapshot = own(snapshot);
+                        let mut entry = THREADENTRY32 {
+                            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                            ..Default::default()
+                        };
+                        // SAFETY: a live snapshot and a sized entry.
+                        let mut more = unsafe { Thread32First(raw(&snapshot), &mut entry) }.is_ok();
+                        let mut alive = std::collections::HashSet::new();
+                        while more {
+                            if entry.th32OwnerProcessID == own_pid {
+                                alive.insert(entry.th32ThreadID);
+                                if !guarded.contains(&entry.th32ThreadID) {
+                                    // WRITE_DAC | READ_CONTROL on our own thread.
+                                    // SAFETY: plain OpenThread; the handle is owned below.
+                                    if let Ok(thread) = unsafe {
+                                        OpenThread(
+                                            THREAD_ACCESS_RIGHTS(0x0006_0000),
+                                            false,
+                                            entry.th32ThreadID,
+                                        )
+                                    } {
+                                        let thread = own(thread);
+                                        // SAFETY: a live handle and a valid DACL.
+                                        let set = unsafe {
+                                            SetSecurityInfo(
+                                                raw(&thread),
+                                                SE_KERNEL_OBJECT,
+                                                DACL_SECURITY_INFORMATION
+                                                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                                                None,
+                                                None,
+                                                Some(dacl),
+                                                None,
+                                            )
+                                        };
+                                        if set.is_ok() {
+                                            guarded.insert(entry.th32ThreadID);
+                                        }
+                                    } else {
+                                        // Already guarded (the first thread): no WRITE_DAC.
+                                        guarded.insert(entry.th32ThreadID);
+                                    }
+                                }
+                            }
+                            // SAFETY: as above.
+                            more = unsafe { Thread32Next(raw(&snapshot), &mut entry) }.is_ok();
+                        }
+                        guarded.retain(|id| alive.contains(id));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(target: crate::logging::SESSION, %error, "session agent thread guard did not start");
+        }
+    }
+
+    /// A security descriptor made from SDDL, freed on drop.
+    pub(crate) struct AgentDescriptor(pub(crate) windows::Win32::Security::PSECURITY_DESCRIPTOR);
+
+    impl AgentDescriptor {
+        pub(crate) fn from_sddl(sddl: &str) -> Result<Self, String> {
+            use windows::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            let text = wide(sddl);
+            let mut descriptor = windows::Win32::Security::PSECURITY_DESCRIPTOR::default();
+            // SAFETY: the text is NUL terminated; the descriptor is freed on drop.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(text.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    None,
+                )
+            }
+            .map_err(|error| format!("agent security descriptor {sddl}: {error}"))?;
+            Ok(Self(descriptor))
+        }
+    }
+
+    impl Drop for AgentDescriptor {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                // SAFETY: LocalAlloc'd by the conversion API, freed once.
+                unsafe {
+                    let _ = windows::Win32::Foundation::LocalFree(
+                        windows::Win32::Foundation::HLOCAL(self.0 .0),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ok when Windows session `session_id` is on the host's console and
+    /// unlocked; why not otherwise. The service's own check for USB device
+    /// forwarding (it does not take the agent's word).
+    pub fn session_on_console_unlocked(session_id: u32) -> Result<(), String> {
+        // SAFETY: no arguments, no failure side effects.
+        let console = unsafe { WTSGetActiveConsoleSessionId() };
+        if console != session_id {
+            return Err(format!(
+                "session {session_id} is not on the host's console (the console is {console})"
+            ));
+        }
+        match query_session_unlocked(session_id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("session {session_id} is locked")),
+            Err(error) => Err(format!(
+                "session {session_id}'s lock state is unreadable: {error}"
+            )),
+        }
+    }
+
     fn query_session_unlocked(session_id: u32) -> Result<bool, String> {
         let mut buffer = PWSTR::null();
         let mut bytes = 0u32;
@@ -2294,7 +2552,7 @@ mod platform {
         if let Some(handle) = iddcx_handle {
             inherited_handles.push(handle);
         }
-        let attribute_list = inherited_handle_list(inherited_handles)?;
+        let attribute_list = agent_attribute_list(inherited_handles)?;
         let iddcx_argument = iddcx_handle.map_or_else(String::new, |handle| {
             format!(" --iddcx-control {}", handle.0 as isize)
         });
@@ -2335,6 +2593,23 @@ mod platform {
             lpAttributeList: attribute_list.raw,
         };
         let job = create_kill_on_close_job()?;
+        // The agent runs as the user, but nothing the user runs may write
+        // into it, start a thread in it or take its handles: it holds the
+        // service's IPC pipe (USB device forwarding, ADR 0030).
+        let user_sid = crate::auth::token_string_sid(raw(&primary))?;
+        raise_agent_integrity(raw(&primary))?;
+        let process_descriptor = AgentDescriptor::from_sddl(&super::agent_process_sddl(&user_sid))?;
+        let thread_descriptor = AgentDescriptor::from_sddl(&super::agent_thread_sddl(&user_sid))?;
+        let process_attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: process_descriptor.0 .0,
+            bInheritHandle: false.into(),
+        };
+        let thread_attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: thread_descriptor.0 .0,
+            bInheritHandle: false.into(),
+        };
         let mut process_info = PROCESS_INFORMATION::default();
         // SAFETY: all buffers are initialized, mutable command storage is NUL-terminated, only the
         // handles named in the attribute list are inherited, and environment remains live.
@@ -2343,8 +2618,8 @@ mod platform {
                 raw(&primary),
                 PCWSTR(executable_wide.as_ptr()),
                 PWSTR(command_wide.as_mut_ptr()),
-                None,
-                None,
+                Some(&process_attributes),
+                Some(&thread_attributes),
                 true,
                 CREATE_UNICODE_ENVIRONMENT
                     | CREATE_SUSPENDED
@@ -2575,10 +2850,7 @@ mod platform {
         arguments: &[std::ffi::OsString],
         operation: &str,
     ) -> Result<(), String> {
-        let system_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let output = std::process::Command::new(system_root.join(r"System32\icacls.exe"))
+        let output = std::process::Command::new(crate::system_paths::system32().join("icacls.exe"))
             .arg(path)
             .args(arguments)
             .arg("/q")
@@ -2614,13 +2886,29 @@ mod platform {
     }
 
     pub(crate) fn inherited_handle_list(handles: Vec<HANDLE>) -> Result<AttributeList, String> {
+        attribute_list(handles, None)
+    }
+
+    /// The session agent's attributes: its inherited handles, and the
+    /// mitigation policy that keeps third-party extension points (global
+    /// window hooks, AppInit DLLs, legacy IMEs, Winsock LSPs) out of it.
+    pub(crate) fn agent_attribute_list(handles: Vec<HANDLE>) -> Result<AttributeList, String> {
+        attribute_list(handles, Some(super::AGENT_MITIGATION_POLICY))
+    }
+
+    fn attribute_list(
+        handles: Vec<HANDLE>,
+        mitigation: Option<u64>,
+    ) -> Result<AttributeList, String> {
+        use windows::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY;
         let handles: Box<[HANDLE]> = handles.into_boxed_slice();
+        let count = u32::from(!handles.is_empty()) + u32::from(mitigation.is_some());
         let mut bytes = 0usize;
         // SAFETY: documented sizing call writes the required allocation size.
         let _ = unsafe {
             InitializeProcThreadAttributeList(
                 LPPROC_THREAD_ATTRIBUTE_LIST(std::ptr::null_mut()),
-                1,
+                count,
                 0,
                 &mut bytes,
             )
@@ -2635,28 +2923,90 @@ mod platform {
         let mut storage = vec![0usize; words];
         let raw_list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
         // SAFETY: storage has the exact size requested and remains live in AttributeList.
-        unsafe { InitializeProcThreadAttributeList(raw_list, 1, 0, &mut bytes) }
+        unsafe { InitializeProcThreadAttributeList(raw_list, count, 0, &mut bytes) }
             .map_err(|error| format!("initialize process attribute list: {error}"))?;
         let list = AttributeList {
             raw: raw_list,
             _storage: storage,
             _handles: handles,
+            _mitigation: Box::new(mitigation.unwrap_or_default()),
         };
-        // SAFETY: list is initialized; the handle array is owned by `list` (Box
-        // heap memory is address-stable across moves) and outlives the list.
-        unsafe {
-            UpdateProcThreadAttribute(
-                list.raw,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                Some(list._handles.as_ptr().cast()),
-                std::mem::size_of_val(&*list._handles),
-                None,
-                None,
+        if !list._handles.is_empty() {
+            // SAFETY: list is initialized; the handle array is owned by `list` (Box
+            // heap memory is address-stable across moves) and outlives the list.
+            unsafe {
+                UpdateProcThreadAttribute(
+                    list.raw,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(list._handles.as_ptr().cast()),
+                    std::mem::size_of_val(&*list._handles),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|error| format!("set inherited IPC handle list: {error}"))?;
+        }
+        if mitigation.is_some() {
+            // SAFETY: as above; the policy value is owned by `list` too.
+            unsafe {
+                UpdateProcThreadAttribute(
+                    list.raw,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+                    Some(std::ptr::from_ref::<u64>(&list._mitigation).cast()),
+                    std::mem::size_of::<u64>(),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|error| format!("set the agent's mitigation policy: {error}"))?;
+        }
+        Ok(list)
+    }
+
+    /// Raises a session agent token to High integrity. A process of the
+    /// user at Medium integrity then cannot write into the agent or its
+    /// threads (no write up, from creation on), hook it or send its
+    /// windows messages (UIPI). An administrator's elevated token is High
+    /// already.
+    pub(crate) fn raise_agent_integrity(token: HANDLE) -> Result<(), String> {
+        use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows::Win32::Security::{
+            GetLengthSid, SetTokenInformation, TokenIntegrityLevel, PSID, SID_AND_ATTRIBUTES,
+            TOKEN_MANDATORY_LABEL,
+        };
+        const SE_GROUP_INTEGRITY: u32 = 0x20;
+        let text = wide(super::AGENT_INTEGRITY_SID);
+        let mut sid = PSID::default();
+        // SAFETY: NUL-terminated text; the SID is LocalFree'd below.
+        unsafe { ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut sid) }
+            .map_err(|error| format!("integrity SID: {error}"))?;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        // SAFETY: a valid SID from the conversion.
+        let length =
+            std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 + unsafe { GetLengthSid(sid) };
+        // SAFETY: the label and its SID live through the call.
+        let set = unsafe {
+            SetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                std::ptr::from_ref(&label).cast(),
+                length,
             )
         }
-        .map_err(|error| format!("set inherited IPC handle list: {error}"))?;
-        Ok(list)
+        .map_err(|error| format!("raise the session agent to High integrity: {error}"));
+        // SAFETY: allocated by ConvertStringSidToSidW.
+        unsafe {
+            let _ =
+                windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(sid.0));
+        }
+        set
     }
 
     fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
@@ -3412,6 +3762,14 @@ mod platform {
         None
     }
 
+    pub fn guard_agent_threads() {}
+
+    pub fn seal_inherited_handles(_handles: &[isize]) {}
+
+    pub fn session_on_console_unlocked(_session_id: u32) -> Result<(), String> {
+        Err("Windows WTS sessions are unavailable on this platform".to_string())
+    }
+
     pub fn lock_own_session() -> Result<bool, String> {
         Err("LockWorkStation is only available on Windows".to_string())
     }
@@ -3424,6 +3782,28 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_user_cannot_write_into_inject_into_or_take_handles_from_its_agent() {
+        // PROCESS_CREATE_THREAD, VM_OPERATION, VM_WRITE, DUP_HANDLE,
+        // CREATE_PROCESS, SET_INFORMATION, SUSPEND_RESUME, WRITE_DAC, WRITE_OWNER.
+        let process_denied = 0x2 | 0x8 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x4_0000 | 0x8_0000;
+        assert_eq!(AGENT_PROCESS_USER_RIGHTS & process_denied, 0);
+        // THREAD_SUSPEND_RESUME, SET_CONTEXT, SET_INFORMATION, IMPERSONATE,
+        // DIRECT_IMPERSONATION, SET_THREAD_TOKEN, WRITE_DAC, WRITE_OWNER.
+        let thread_denied = 0x2 | 0x10 | 0x20 | 0x80 | 0x100 | 0x200 | 0x4_0000 | 0x8_0000;
+        assert_eq!(AGENT_THREAD_USER_RIGHTS & thread_denied, 0);
+        let sid = "S-1-5-21-1-2-3-1001";
+        for sddl in [agent_process_sddl(sid), agent_thread_sddl(sid)] {
+            assert!(sddl.starts_with("D:P(A;;GA;;;SY)(A;;GA;;;BA)"), "{sddl}");
+            assert!(sddl.contains(&format!(";;;{sid})")), "{sddl}");
+            assert!(
+                sddl.ends_with(";;;OW)"),
+                "OWNER RIGHTS removes the implicit WRITE_DAC: {sddl}"
+            );
+            assert!(!sddl.contains("GA;;;S-1-5-21"), "{sddl}");
+        }
+    }
 
     #[test]
     fn a_held_session_taken_off_the_console_is_still_held_and_secured() {
@@ -3509,6 +3889,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         let decoded: AgentConfig =
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
@@ -4815,6 +5196,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         assert!(config.into_host().is_err());
     }
@@ -4856,6 +5238,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         assert!(config.into_host().is_err());
     }
@@ -4897,6 +5280,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         assert_eq!(
             software.into_host().unwrap().encoder,
@@ -4944,6 +5328,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
+            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
         };
         let mode = |config: AgentConfig| {
             let decoded: AgentConfig =

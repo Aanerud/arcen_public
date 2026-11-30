@@ -36,7 +36,7 @@ use crate::status::{CaptureError, CaptureStage, IoReturn, transfer_status};
 use arcen_usb_bridge::{
     BackendRefusal, BackendStatus, CapturedDeviceFacts, CapturedUsbDevice, ControlOperation,
     EndSignal, EndpointAddress, InterfaceReportDescriptor, ParsedConfiguration, PendingCompletion,
-    ReleaseOutcome, ReleaseReason, UrbId,
+    RawDescriptors, ReleaseOutcome, ReleaseReason, UrbId,
 };
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -220,6 +220,8 @@ fn read_usb_device(entry: &IoObject) -> Option<RegistryUsbDevice> {
             .and_then(|value| u8::try_from(value).ok()),
         speed: number_property(entry, "USBSpeed").and_then(speed_from_registry),
         exclusive_owner: string_property(entry, "UsbExclusiveOwner"),
+        serial: string_property(entry, "USB Serial Number")
+            .or_else(|| string_property(entry, "kUSBSerialNumberString")),
     })
 }
 
@@ -857,6 +859,9 @@ fn completion_block(
 /// with [`ReleaseReason::SessionEnded`] does.
 pub struct IoUsbHostDevice {
     facts: CapturedDeviceFacts,
+    /// The device's own descriptors, for a device forwarded through its
+    /// HID view.
+    raw: Option<RawDescriptors>,
     shared: Arc<Shared>,
     commands: Sender<Command>,
     released: bool,
@@ -964,6 +969,10 @@ impl IoUsbHostDevice {
 impl CapturedUsbDevice for IoUsbHostDevice {
     fn facts(&self) -> &CapturedDeviceFacts {
         &self.facts
+    }
+
+    fn raw_descriptors(&self) -> Option<RawDescriptors> {
+        self.raw.clone()
     }
 
     fn submit_control(
@@ -1233,7 +1242,9 @@ fn read_descriptors(device: &IOUSBHostDevice) -> Result<(Vec<u8>, Vec<u8>), Capt
 ///
 /// `report_descriptors` are the descriptors classification read from the
 /// registry before capture; the shared engine re-checks them together with
-/// the descriptors read here.
+/// the descriptors read here. `forwarded` captures a device that is not a
+/// tablet: its facts are its HID view's, only the view's interfaces are
+/// opened, and its raw descriptors are kept for the shared engine.
 ///
 /// # Errors
 ///
@@ -1242,6 +1253,7 @@ pub fn capture(
     target: &CaptureTarget,
     report_descriptors: Vec<InterfaceReportDescriptor>,
     markers: &MarkerStore,
+    forwarded: bool,
 ) -> Result<IoUsbHostDevice, CaptureError> {
     let services = usb_device_services()
         .map_err(|error| CaptureError::new(CaptureStage::Lookup, error.to_string()))?;
@@ -1317,8 +1329,15 @@ pub fn capture(
         _interest: interest,
         queue,
     };
-    match set_up(&mut shared, service, &found, &target, report_descriptors) {
-        Ok(facts) => {
+    match set_up(
+        &mut shared,
+        service,
+        &found,
+        &target,
+        report_descriptors,
+        forwarded,
+    ) {
+        Ok((facts, raw)) => {
             let shared = Arc::new(shared);
             let thread_shared = Arc::clone(&shared);
             std::thread::Builder::new()
@@ -1330,6 +1349,7 @@ pub fn capture(
                 })?;
             Ok(IoUsbHostDevice {
                 facts,
+                raw,
                 shared,
                 commands,
                 released: false,
@@ -1342,22 +1362,61 @@ pub fn capture(
     }
 }
 
+/// The captured device's facts: a forwarded device's from its HID view
+/// (with the raw descriptors kept for the exporter to re-verify), a
+/// tablet's from its descriptors as they are.
+fn device_facts(
+    device_descriptor: Vec<u8>,
+    configuration: Vec<u8>,
+    found: &RegistryUsbDevice,
+    target: &CaptureTarget,
+    report_descriptors: Vec<InterfaceReportDescriptor>,
+    forwarded: bool,
+) -> Result<(CapturedDeviceFacts, Option<RawDescriptors>), CaptureError> {
+    if forwarded {
+        let facts = arcen_usb_bridge::captured_facts::forwarded_facts_from_descriptors(
+            &device_descriptor,
+            &configuration,
+            found.speed,
+            (target.vendor_id, target.product_id),
+            report_descriptors,
+        )
+        .map_err(|reason| CaptureError::new(CaptureStage::Descriptors, reason))?;
+        let raw = RawDescriptors {
+            device: device_descriptor,
+            configuration,
+        };
+        Ok((facts, Some(raw)))
+    } else {
+        let facts = captured_facts(
+            &device_descriptor,
+            &configuration,
+            found.speed,
+            target,
+            report_descriptors,
+        )
+        .map_err(|reason| CaptureError::new(CaptureStage::Descriptors, reason))?;
+        Ok((facts, None))
+    }
+}
+
 fn set_up(
     shared: &mut Shared,
     service: &IoObject,
     found: &RegistryUsbDevice,
     target: &CaptureTarget,
     report_descriptors: Vec<InterfaceReportDescriptor>,
-) -> Result<CapturedDeviceFacts, CaptureError> {
+    forwarded: bool,
+) -> Result<(CapturedDeviceFacts, Option<RawDescriptors>), CaptureError> {
     let (device_descriptor, configuration) = read_descriptors(&shared.objects().device)?;
-    let facts = captured_facts(
-        &device_descriptor,
-        &configuration,
-        found.speed,
+    let (facts, raw) = device_facts(
+        device_descriptor,
+        configuration,
+        found,
         target,
         report_descriptors,
-    )
-    .map_err(|reason| CaptureError::new(CaptureStage::Descriptors, reason))?;
+        forwarded,
+    )?;
     let parsed = facts.snapshot.configuration.clone();
     {
         let objects = shared.objects();
@@ -1392,7 +1451,14 @@ fn set_up(
     let queue = shared.queue.clone();
     let mut opened: Vec<OpenInterface> = Vec::new();
     for (child, number) in &children {
-        if opened.iter().any(|open| open.number == *number) {
+        // A forwarded device's hidden interfaces (DFU, vendor, audio) are
+        // never opened.
+        if opened.iter().any(|open| open.number == *number)
+            || !parsed
+                .interfaces
+                .iter()
+                .any(|interface| interface.number.0 == *number)
+        {
             continue;
         }
         let mut error = None;
@@ -1452,7 +1518,7 @@ fn set_up(
         .lifecycle()
         .activate()
         .map_err(|error| CaptureError::new(CaptureStage::Capture, error.to_string()))?;
-    Ok(facts)
+    Ok((facts, raw))
 }
 
 fn destroy_interfaces(opened: &[OpenInterface]) {

@@ -332,3 +332,53 @@ fn fuzz_random_op_input_never_panics_and_never_imports_by_accident() {
     }
     assert!(imports > 1_000, "{imports}");
 }
+
+#[test]
+fn a_device_described_from_the_decks_claim_imports_with_its_ids_speed_and_hid_interfaces() {
+    let claimed = UsbipExportedDevice::from_claim(
+        UsbipBusId::new("41-7").unwrap(),
+        1,
+        2,
+        UsbSpeed::Full,
+        0x1EDB,
+        0xDA0F,
+        0x0100,
+        0,
+        2,
+    )
+    .unwrap();
+    let mut endpoint = UsbipOpEndpoint::new(claimed, UsbipDevlistPolicy::Hidden);
+    let mut input = request(0x8003);
+    input.extend_from_slice(&busid_field(b"41-7"));
+    let UsbipOpStep::Imported { reply, .. } = run(&mut endpoint, &input) else {
+        panic!("expected an import");
+    };
+    let device = &reply[8..];
+    assert_eq!(&device[0x100..0x105], b"41-7\0");
+    assert_eq!(be32(device, 0x128), 2, "speed: full");
+    assert_eq!(be16(device, 0x12C), 0x1EDB);
+    assert_eq!(be16(device, 0x12E), 0xDA0F);
+    assert_eq!(be16(device, 0x130), 0x0100);
+    assert_eq!(&device[0x132..0x138], &[0, 0, 0, 1, 1, 2]);
+    assert!(
+        endpoint
+            .device()
+            .interfaces()
+            .iter()
+            .all(|interface| interface.class == 3)
+    );
+    assert_eq!(
+        UsbipExportedDevice::from_claim(
+            UsbipBusId::new("1-1").unwrap(),
+            1,
+            2,
+            UsbSpeed::Full,
+            1,
+            1,
+            1,
+            0,
+            0
+        ),
+        Err(UsbipOpError::InvalidConfiguration)
+    );
+}

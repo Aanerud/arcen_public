@@ -596,17 +596,36 @@ impl NativeTabletComponent {
         self.run(action, services, wake);
     }
 
-    /// A device row's Prepare button: prepares the attached tablet's model
-    /// (Windows) on its own thread.
+    /// A device's Prepare: prepares the model of the device whose list key
+    /// is `key` (Windows) on its own thread
+    /// ([`crate::DeckServices::prepare_usb_device`]). Without a key (a
+    /// Settings row's button) the first listed device that needs preparing.
     pub fn prepare(
         &mut self,
+        key: Option<String>,
         services: std::sync::Arc<dyn crate::DeckServices>,
         wake: impl FnOnce() + Send + 'static,
     ) {
-        self.run(
+        let key = key.or_else(|| match &self.devices {
+            DeviceReading::Read(crate::hid_devices::DeviceListing::Listed(devices)) => devices
+                .iter()
+                .find(|device| device.needs_preparing)
+                .map(|device| device.key.clone()),
+            _ => None,
+        });
+        let Some(key) = key else {
+            self.run(
+                arcen_usb_bridge::NativeComponentAction::Prepare,
+                services,
+                wake,
+            );
+            return;
+        };
+        self.run_with(
             arcen_usb_bridge::NativeComponentAction::Prepare,
             services,
             wake,
+            move |services| services.prepare_usb_device(&key),
         );
     }
 
@@ -615,6 +634,18 @@ impl NativeTabletComponent {
         action: arcen_usb_bridge::NativeComponentAction,
         services: std::sync::Arc<dyn crate::DeckServices>,
         wake: impl FnOnce() + Send + 'static,
+    ) {
+        self.run_with(action, services, wake, move |services| {
+            services.run_native_usb_component_action(action)
+        });
+    }
+
+    fn run_with(
+        &mut self,
+        action: arcen_usb_bridge::NativeComponentAction,
+        services: std::sync::Arc<dyn crate::DeckServices>,
+        wake: impl FnOnce() + Send + 'static,
+        work: impl FnOnce(&dyn crate::DeckServices) -> Result<(), String> + Send + 'static,
     ) {
         if self.running.is_some() {
             return;
@@ -625,7 +656,7 @@ impl NativeTabletComponent {
         let spawned = std::thread::Builder::new()
             .name("arcen-native-tablet".to_owned())
             .spawn(move || {
-                let outcome = services.run_native_usb_component_action(action);
+                let outcome = work(services.as_ref());
                 if let Ok(mut result) = result.lock() {
                     *result = Some(outcome);
                 }
@@ -2091,6 +2122,23 @@ fn skeleton_row(ui: &mut egui::Ui) {
 /// across lines: at the end of a wrapped line it moves to the next one
 /// whole.
 fn learn_more(ui: &mut egui::Ui, section: &str) {
+    // The scope below starts at the cursor and cannot open a new row itself,
+    // so the row ends here when the whole link does not fit on it.
+    let width = egui::WidgetText::from(choices::LEARN_MORE)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size()
+        .x;
+    if ui.layout().main_wrap()
+        && ui.cursor().left() > ui.max_rect().left()
+        && ui.available_size_before_wrap().x < width
+    {
+        ui.end_row();
+    }
     ui.scope(|ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         ui.hyperlink_to(choices::LEARN_MORE, choices::user_guide_url(section));

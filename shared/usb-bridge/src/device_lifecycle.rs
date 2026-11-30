@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 
 use crate::{
-    EndpointAddress, HostCompletion, HostUrbLedger, LedgerError, MAX_IN_FLIGHT_URBS,
-    TransferDirection, TransferKind, UrbId,
+    AttachmentGeneration, EndpointAddress, HostCompletion, HostUrbLedger, LedgerError,
+    MAX_IN_FLIGHT_URBS, TransferDirection, TransferKind, UrbId,
 };
 
 /// Why an attach is refused before any bridge is started.
@@ -398,6 +398,35 @@ impl InputGate {
     #[must_use]
     pub fn held(&self) -> usize {
         self.held.len()
+    }
+}
+
+/// Where a completion from the Deck goes on a Pier that carries the
+/// hello's tablet beside forwarded devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionRoute {
+    /// The hello tablet's bridge: its generation, or one that does not
+    /// decode (an older Deck; the tablet's bridge refuses a malformed one).
+    Tablet,
+    /// A forwarded device's, or a device's that is gone: never the tablet's
+    /// bridge, which would end on a generation it does not own.
+    Forwarded(AttachmentGeneration),
+    /// No bridge takes it.
+    Drop,
+}
+
+/// The route of a completion carrying `generation` (`None`: it does not
+/// decode) while the hello tablet's bridge has `tablet`.
+#[must_use]
+pub fn completion_route(
+    generation: Option<AttachmentGeneration>,
+    tablet: Option<AttachmentGeneration>,
+) -> CompletionRoute {
+    match (generation, tablet) {
+        (Some(generation), Some(tablet)) if generation == tablet => CompletionRoute::Tablet,
+        (Some(generation), _) => CompletionRoute::Forwarded(generation),
+        (None, Some(_)) => CompletionRoute::Tablet,
+        (None, None) => CompletionRoute::Drop,
     }
 }
 

@@ -32,7 +32,7 @@ const DEV_TOOLS_USAGE: &str = "";
 #[cfg(not(feature = "usb-emulate-lab"))]
 const USB_EMULATE_USAGE: &str = "";
 #[cfg(feature = "usb-emulate-lab")]
-const USB_EMULATE_USAGE: &str = "arcen-client input-smoke <host> [port] ... --usb-emulate wacom-intuos5|generic-pen [--usb-emulate-strokes N] [--usb-emulate-lead-in-ms MS] [--usb-emulate-stroke scripted|landing|alternate|realistic|tilted|rest|hover-rest|upper-held|ladder|eraser|barrel]   (lab-only; implies --tablet-mode hard; plays a scripted pen stroke through an emulated Wacom Intuos5 (or, with generic-pen, a standard HID pen no host has a dedicated reader for, which plays its own stroke for every script but ladder; ladder plays one stroke per pressure level 0.1/0.25/0.5/0.75/1.0 on either pen) instead of capturing a tablet; the same flags after `--connect HOST PORT` give the GUI the emulated pen)\n";
+const USB_EMULATE_USAGE: &str = "arcen-client input-smoke <host> [port] ... --usb-emulate wacom-intuos5|generic-pen|gamepad|resolve-panel [--usb-emulate-strokes N] [--usb-emulate-lead-in-ms MS] [--usb-emulate-stroke scripted|landing|alternate|realistic|tilted|rest|hover-rest|upper-held|ladder|eraser|barrel]   (lab-only; implies --tablet-mode hard; plays a scripted pen stroke through an emulated Wacom Intuos5 (or, with generic-pen, a standard HID pen no host has a dedicated reader for, which plays its own stroke for every script but ladder; ladder plays one stroke per pressure level 0.1/0.25/0.5/0.75/1.0 on either pen) instead of capturing a tablet; gamepad and resolve-panel are HID devices that are not tablets: the emulated device is ticked for the host, attached after the hello, plays its scripted input N times, is unticked and released; the same flags after `--connect HOST PORT` give the GUI the emulated device)\n";
 #[cfg(feature = "dev-tools")]
 const DEV_TOOLS_USAGE: &str = "arcen-client virtual-monitor-lab [2|4] [--timeout-secs N]   (developer-only; requires ARCEN_ENABLE_VIRTUAL_MONITOR_LAB=1)\narcen-client probe-matrix [--parameter-sets <dir>] [--output <path>]   (developer-only; see docs/testing/color-matrix-results.json)\n";
 
@@ -1265,7 +1265,14 @@ fn connect_options_from_parts_with_monitors(
     }
 
     let tablet_mode = flag_value(args, "--tablet-mode");
-    let tablet_mode = match (tablet_mode.as_deref(), flag_value(args, "--usb-emulate")) {
+    // An emulated device that is not a tablet is ticked for the host and
+    // rides beside the pen's own mode, as a ticked device in Settings does.
+    let emulated_tick = flag_value(args, "--usb-emulate")
+        .as_deref()
+        .and_then(arcen_usb_bridge::EmulatedHidKind::parse)
+        .map(emulated_forward_tick);
+    let emulated_tablet = flag_value(args, "--usb-emulate").filter(|_| emulated_tick.is_none());
+    let tablet_mode = match (tablet_mode.as_deref(), emulated_tablet) {
         (None | Some("hard"), Some(_)) => Some("hard".to_owned()),
         (Some(other), Some(_)) => {
             return Err(format!(
@@ -1310,9 +1317,13 @@ fn connect_options_from_parts_with_monitors(
         tablet_input_enabled: !matches!(tablet_mode_requested, TabletModeMsg::DisabledMouseCompat),
         tablet_mode_requested,
         // The bridge forwards the first tablet attached (or the emulated
-        // one); there is no device list on the command line.
+        // one), and an emulated device that is not a tablet is ticked; there
+        // is no device list on the command line.
         usb_forward: arcen_deck_core::hid_devices::effective_choice(
-            arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+            emulated_tick.map_or_else(
+                arcen_deck_core::hid_devices::ForwardChoice::nothing,
+                |tick| arcen_deck_core::hid_devices::ForwardChoice::nothing().with(tick),
+            ),
             tablet_mode_requested,
         ),
         telemetry: std::sync::Arc::new(arcen_deck::observability::ClientTelemetry::default()),
@@ -1465,6 +1476,145 @@ async fn emulated_pen_smoke(session: &mut SessionHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// What an emulated device's smoke learnt about it.
+#[cfg(feature = "usb-emulate-lab")]
+#[derive(Debug, Default)]
+struct DeviceSmokeNews {
+    attached: bool,
+    detached: bool,
+}
+
+#[cfg(feature = "usb-emulate-lab")]
+impl DeviceSmokeNews {
+    /// Notes one piece of news; returns its log line.
+    fn note(&mut self, news: &arcen_deck_core::session_devices::UsbDeviceNews) -> String {
+        use arcen_deck_core::session_devices::UsbDeviceNews;
+        match news {
+            UsbDeviceNews::Asked { handle, .. } => format!("usb-device asked handle={handle}"),
+            UsbDeviceNews::HostResult(result) => {
+                if result.accepted && result.generation.is_some() {
+                    self.attached = true;
+                } else if self.attached {
+                    self.detached = true;
+                }
+                format!(
+                    "usb-device host-result handle={} accepted={} generation={:?} reason={}",
+                    result.device,
+                    result.accepted,
+                    result.generation,
+                    result.reason.as_str()
+                )
+            }
+            UsbDeviceNews::NotSent { why, .. } => format!("usb-device not-sent why={why:?}"),
+        }
+    }
+}
+
+/// Handles one session event during the emulated device smoke.
+#[cfg(feature = "usb-emulate-lab")]
+fn device_smoke_event(
+    session: &mut SessionHandle,
+    event: Option<SessionEvent>,
+    news: &mut DeviceSmokeNews,
+) -> Result<(), String> {
+    match event {
+        Some(SessionEvent::Ended(end)) => Err(end.message),
+        Some(SessionEvent::MediaReady) => {
+            let _ = session.media.take_batch();
+            Ok(())
+        }
+        Some(SessionEvent::UsbDevice(item)) => {
+            println!("input-smoke {}", news.note(&item));
+            Ok(())
+        }
+        // The host's answer is a control record the GUI's media worker
+        // turns into news; the smoke reads it here.
+        Some(SessionEvent::Json(value))
+            if msg_type(&value) == Some(arcen_protocol::messages::USB_DEVICE_RESULT) =>
+        {
+            if let Ok(result) =
+                serde_json::from_value::<arcen_protocol::messages::UsbDeviceResultMsg>(value)
+            {
+                let item = arcen_deck_core::session_devices::UsbDeviceNews::HostResult(result);
+                println!("input-smoke {}", news.note(&item));
+            }
+            Ok(())
+        }
+        None => Err("session ended during the emulated device smoke".to_string()),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Holds the session while the emulated device (not a tablet) is attached
+/// on the host and plays its scripted input, then unticks it (the host
+/// detaches it) and closes the session (the device is released).
+#[cfg(feature = "usb-emulate-lab")]
+async fn emulated_device_smoke(
+    session: &mut SessionHandle,
+    kind: arcen_usb_bridge::EmulatedHidKind,
+) -> Result<(), String> {
+    use arcen_deck::usb_emulate::{selected, status, PlaybackStatus};
+    let (_, playback) = selected().ok_or_else(|| "no emulated USB device".to_string())?;
+    let budget = Duration::from_secs(150)
+        + playback.lead_in
+        + playback.gap * u32::try_from(playback.strokes).unwrap_or(u32::MAX);
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut news = DeviceSmokeNews::default();
+    let played = loop {
+        match status() {
+            PlaybackStatus::Done { strokes, reports } => break Ok((strokes, reports)),
+            PlaybackStatus::Failed(error) => break Err(error),
+            _ if tokio::time::Instant::now() >= deadline => {
+                break Err(format!(
+                    "emulated playback did not finish within {budget:?}"
+                ));
+            }
+            _ => {}
+        }
+        if let Ok(event) =
+            tokio::time::timeout(Duration::from_millis(100), session.events.recv()).await
+        {
+            if let Err(error) = device_smoke_event(session, event, &mut news) {
+                break Err(error);
+            }
+        }
+    };
+    // Let the host read the last reports before the device leaves.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let identity = kind.identity();
+    let _ = session.commands.send(SessionCommand::UsbDevice(
+        arcen_deck_core::runtime::session::UsbDeviceCommand::GiveBack {
+            vendor_id: identity.vendor_id,
+            product_id: identity.product_id,
+            serial: Some(kind.serial().to_owned()),
+            reason: "unticked by the input smoke".to_owned(),
+        },
+    ));
+    println!("input-smoke usb-device unticked");
+    let untick_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !news.detached && tokio::time::Instant::now() < untick_deadline {
+        if let Ok(event) =
+            tokio::time::timeout(Duration::from_millis(100), session.events.recv()).await
+        {
+            if device_smoke_event(session, event, &mut news).is_err() {
+                break;
+            }
+        }
+    }
+    close_smoke_session(session).await;
+    let (strokes, reports) = played?;
+    println!(
+        "input-smoke complete usb_device={} attached={} detached={} sequences={strokes} reports={reports}",
+        kind.name(),
+        news.attached,
+        news.detached
+    );
+    if !news.attached {
+        return Err("the host never attached the emulated device".to_string());
+    }
+    Ok(())
+}
+
 async fn input_smoke(
     mut options: ConnectOptions,
     texts: Vec<String>,
@@ -1579,6 +1729,10 @@ async fn input_smoke(
     }
 
     tokio::time::sleep(Duration::from_millis(500)).await;
+    #[cfg(feature = "usb-emulate-lab")]
+    if let Some(kind) = arcen_deck::usb_emulate::selected_forwarded() {
+        return emulated_device_smoke(&mut session, kind).await;
+    }
     #[cfg(feature = "usb-emulate-lab")]
     if hard_mode && arcen_deck::usb_emulate::selected().is_some() {
         return emulated_pen_smoke(&mut session).await;
@@ -4264,6 +4418,20 @@ fn send_multi_monitor_input_probe(
     Ok(())
 }
 
+/// The tick for an emulated device that is not a tablet: its ids and serial
+/// number, as the device list makes it.
+fn emulated_forward_tick(
+    kind: arcen_usb_bridge::EmulatedHidKind,
+) -> arcen_deck_core::hid_devices::ForwardTick {
+    let identity = kind.identity();
+    arcen_deck_core::hid_devices::ForwardTick::Device {
+        vendor_id: identity.vendor_id,
+        product_id: identity.product_id,
+        serial: Some(kind.serial().to_owned()),
+        tablet: false,
+    }
+}
+
 /// `--usb-emulate NAME`: emulate a USB device for the Hard USB bridge instead
 /// of capturing one (lab builds with `usb-emulate-lab` only).
 #[cfg(feature = "usb-emulate-lab")]
@@ -4923,6 +5091,36 @@ mod tests {
         let options = connect_options_from_cli_args(&args).unwrap();
         assert_eq!(options.port, 18_444);
         assert!(options.use_tls);
+    }
+
+    #[test]
+    fn an_emulated_device_that_is_not_a_tablet_is_ticked_beside_tablet_support() {
+        use arcen_deck_core::hid_devices::{ForwardChoice, ForwardTick};
+        let args: Vec<String> = [
+            "arcen-client",
+            "--connect",
+            "host.example",
+            "--quic",
+            "--usb-emulate",
+            "gamepad",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+        let options = quick_connect_options_from_cli_args(&args).unwrap().unwrap();
+        assert_eq!(
+            options.tablet_mode_requested,
+            TabletModeMsg::LocalTermination
+        );
+        assert_eq!(
+            options.usb_forward,
+            ForwardChoice::nothing().with(ForwardTick::Device {
+                vendor_id: arcen_usb_bridge::ARCEN_LAB_VENDOR_ID,
+                product_id: arcen_usb_bridge::EMULATED_GAMEPAD_PRODUCT_ID,
+                serial: Some(arcen_usb_bridge::EMULATED_GAMEPAD_SERIAL.to_owned()),
+                tablet: false,
+            })
+        );
     }
 
     #[test]

@@ -262,6 +262,128 @@ pub fn is_device_instance_id(id: &str) -> bool {
         && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// The serial number a device-level instance ID carries: Windows names a USB
+/// device whose serial number is valid and unique by it
+/// (`USB\VID_…&PID_…\<serial>`); a generated instance part has `&` in it.
+#[must_use]
+pub fn instance_serial(instance_id: &str) -> Option<&str> {
+    let (_, instance) = TabletModel::split_device_id(instance_id)?;
+    instance.filter(|part| !part.is_empty() && !part.contains('&') && !part.contains('\\'))
+}
+
+/// The model and top-level collection a HID collection device node names in
+/// its hardware IDs (`HID\VID_xxxx&PID_yyyy…` and
+/// `HID_DEVICE_UP:pppp_U:uuuu`), read without opening anything.
+#[must_use]
+pub fn hid_collection_ids(hardware_ids: &[String]) -> Option<(TabletModel, u16, u16)> {
+    let model = hardware_ids.iter().find_map(|id| {
+        let rest = strip_prefix_ignore_case(id, "HID\\VID_")?;
+        let vendor_id = hex4(rest.get(..4)?)?;
+        let product_id = hex4(strip_prefix_ignore_case(rest.get(4..)?, "&PID_")?.get(..4)?)?;
+        Some(TabletModel {
+            vendor_id,
+            product_id,
+        })
+    })?;
+    let (page, usage) = hardware_ids.iter().find_map(|id| {
+        let rest = strip_prefix_ignore_case(id, "HID_DEVICE_UP:")?;
+        let page = hex4(rest.get(..4)?)?;
+        let usage = hex4(strip_prefix_ignore_case(rest.get(4..)?, "_U:")?.get(..4)?)?;
+        Some((page, usage))
+    })?;
+    Some((model, page, usage))
+}
+
+/// What the service does for one device request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimChoice {
+    /// Claim this instance.
+    Claim {
+        /// Its device-level instance ID.
+        instance_id: String,
+        /// Its model.
+        model: TabletModel,
+    },
+    /// No attached device is the one asked for.
+    NotAttached,
+    /// It is attached, but its model has no package yet.
+    NotPrepared {
+        /// The model to prepare.
+        model: TabletModel,
+    },
+    /// Every attached device the request names is already claimed (another
+    /// connection holds it).
+    InUse,
+}
+
+impl ClaimChoice {
+    /// The refusal a Deck is sent; `in use:` keeps its prefix.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Claim { .. } => None,
+            Self::NotAttached => Some("the ticked device is not attached to this PC".to_owned()),
+            Self::NotPrepared { model } => Some(format!(
+                "the device {:04x}:{:04x} needs preparing once: Settings › USB forwarding › \
+                 {}",
+                model.vendor_id, model.product_id, "Prepare this device…"
+            )),
+            Self::InUse => Some(format!(
+                "{} another Arcen connection on this PC holds the device",
+                crate::component_ipc::IN_USE_PREFIX
+            )),
+        }
+    }
+}
+
+/// Chooses the instance to claim for `request`: an attached device-level
+/// USB instance the request names (its ids, and its serial number from the
+/// instance ID when the request has one; for a tablet ticked without ids,
+/// a model in `tablet_models`), not already `claimed`, whose model is
+/// `prepared`. Nothing else is ever chosen. Without a serial number the
+/// first such instance is taken: identical devices without one are
+/// interchangeable.
+#[must_use]
+pub fn choose_instance(
+    request: &crate::component_ipc::CaptureRequest,
+    attached: &[String],
+    prepared: &[TabletModel],
+    claimed: &[String],
+    tablet_models: &[TabletModel],
+) -> ClaimChoice {
+    let named: Vec<(&String, TabletModel)> = attached
+        .iter()
+        .filter(|id| is_device_instance_id(id))
+        .filter_map(|id| Some((id, TabletModel::from_device_id(id)?)))
+        .filter(|(id, model)| match request.ids {
+            Some(_) => request.names(model.vendor_id, model.product_id, instance_serial(id)),
+            None => {
+                tablet_models.contains(model)
+                    && request.names(model.vendor_id, model.product_id, instance_serial(id))
+            }
+        })
+        .collect();
+    if named.is_empty() {
+        return ClaimChoice::NotAttached;
+    }
+    let free: Vec<&(&String, TabletModel)> = named
+        .iter()
+        .filter(|(id, _)| !claimed.iter().any(|taken| taken.eq_ignore_ascii_case(id)))
+        .collect();
+    if free.is_empty() {
+        return ClaimChoice::InUse;
+    }
+    free.iter()
+        .find(|(_, model)| prepared.contains(model))
+        .map_or(
+            ClaimChoice::NotPrepared { model: free[0].1 },
+            |(id, model)| ClaimChoice::Claim {
+                instance_id: (*id).clone(),
+                model: *model,
+            },
+        )
+}
+
 /// A pen tablet the Deck sees attached (a USB device with a digitizer
 /// collection): its device-level instance ID and model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -614,6 +736,116 @@ fn push_unstage(claim: &ClaimRecord, steps: &mut Vec<ReleaseStep>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hid_collection_node_names_its_model_and_collection() {
+        let ids = vec![
+            "HID\\VID_054C&PID_0CE6&REV_0100&MI_03".to_owned(),
+            "HID\\VID_054C&PID_0CE6&MI_03".to_owned(),
+            "HID_DEVICE_UP:0001_U:0005".to_owned(),
+            "HID_DEVICE".to_owned(),
+        ];
+        assert_eq!(
+            hid_collection_ids(&ids),
+            Some((
+                TabletModel {
+                    vendor_id: 0x054C,
+                    product_id: 0x0CE6
+                },
+                0x0001,
+                0x0005
+            ))
+        );
+        assert_eq!(hid_collection_ids(&ids[2..]), None);
+    }
+
+    #[test]
+    fn the_service_claims_only_the_device_asked_for() {
+        use crate::component_ipc::CaptureRequest;
+        let pad = TabletModel {
+            vendor_id: 0x054C,
+            product_id: 0x0CE6,
+        };
+        let tablet = TabletModel {
+            vendor_id: 0x056A,
+            product_id: 0x0317,
+        };
+        let attached = vec![
+            "USB\\VID_056A&PID_0317\\8&1&0&1".to_owned(),
+            "USB\\VID_054C&PID_0CE6\\SERIAL1".to_owned(),
+            "USB\\VID_054C&PID_0CE6\\SERIAL2".to_owned(),
+            "USB\\VID_054C&PID_0CE6&MI_03\\9&1&0&3".to_owned(),
+        ];
+        let prepared = vec![pad, tablet];
+        let choose = |request: &CaptureRequest, claimed: &[String]| {
+            choose_instance(request, &attached, &prepared, claimed, &[tablet])
+        };
+        let second = CaptureRequest::device(0x054C, 0x0CE6, Some("SERIAL2".to_owned()));
+        assert_eq!(
+            choose(&second, &[]),
+            ClaimChoice::Claim {
+                instance_id: attached[2].clone(),
+                model: pad
+            }
+        );
+        // Another connection holds it: in use, never its twin.
+        assert_eq!(choose(&second, &[attached[2].clone()]), ClaimChoice::InUse);
+        assert!(
+            ClaimChoice::InUse
+                .refusal()
+                .unwrap()
+                .starts_with(crate::component_ipc::IN_USE_PREFIX)
+        );
+        // Without a serial number, the first free one.
+        let any = CaptureRequest::device(0x054C, 0x0CE6, None);
+        assert_eq!(
+            choose(&any, &[attached[1].clone()]),
+            ClaimChoice::Claim {
+                instance_id: attached[2].clone(),
+                model: pad
+            }
+        );
+        // A tablet ticked before the list: only a known tablet model.
+        assert_eq!(
+            choose(&CaptureRequest::tablet(None, None), &[]),
+            ClaimChoice::Claim {
+                instance_id: attached[0].clone(),
+                model: tablet
+            }
+        );
+        assert_eq!(
+            choose_instance(
+                &CaptureRequest::tablet(None, None),
+                &attached,
+                &prepared,
+                &[],
+                &[]
+            ),
+            ClaimChoice::NotAttached
+        );
+        assert_eq!(
+            choose(&CaptureRequest::device(0x1234, 0x5678, None), &[]),
+            ClaimChoice::NotAttached
+        );
+        assert_eq!(
+            choose_instance(&any, &attached, &[tablet], &[], &[tablet]),
+            ClaimChoice::NotPrepared { model: pad }
+        );
+    }
+
+    #[test]
+    fn a_serial_number_is_read_from_a_device_instance_id_only_when_windows_used_it() {
+        assert_eq!(
+            instance_serial("USB\\VID_054C&PID_0CE6\\A1B2C3"),
+            Some("A1B2C3")
+        );
+        assert_eq!(
+            instance_serial("USB\\VID_056A&PID_0317\\8&2A1B3C4D&0&1"),
+            None
+        );
+        assert_eq!(instance_serial("USB\\VID_056A&PID_0317"), None);
+        assert_eq!(instance_serial("HID\\VID_056A&PID_0317\\X"), None);
+    }
 
     const INTUOS5: TabletModel = TabletModel {
         vendor_id: 0x056a,

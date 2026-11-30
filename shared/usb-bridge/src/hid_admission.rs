@@ -40,7 +40,7 @@ use crate::{
     USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_VENDOR_DEFINED_MIN, USAGE_PAGE_VENDOR_DIGITIZER,
     authorize_hard_usb_tablet, parse_report_descriptor, publishable,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
@@ -860,17 +860,29 @@ impl Display for HidForwardPolicyError {
 
 impl std::error::Error for HidForwardPolicyError {}
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HidForwardPolicyFile {
     #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     allow: Option<Vec<String>>,
     #[serde(default)]
     deny: Vec<String>,
     #[serde(default)]
     max_devices: Option<u64>,
+}
+
+impl From<HidForwardPolicy> for HidForwardPolicyFile {
+    fn from(policy: HidForwardPolicy) -> Self {
+        let text = |rules: &[HidForwardRule]| rules.iter().map(ToString::to_string).collect();
+        Self {
+            enabled: Some(policy.enabled),
+            allow: policy.allow.as_deref().map(text),
+            deny: text(&policy.deny),
+            max_devices: Some(u64::from(policy.max_devices)),
+        }
+    }
 }
 
 /// The administrator's device-forwarding policy, `usb.hid_devices` in
@@ -882,8 +894,10 @@ struct HidForwardPolicyFile {
 /// entry matches it, and, when `allow` is written, an `allow` entry names
 /// its id or every one of its classes. Keyboards, mice, pens and refused
 /// devices cannot be allowed: they never reach the policy.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "HidForwardPolicyFile")]
+/// It serializes back to the same shape, so a Pier can hand the effective
+/// policy to another of its processes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "HidForwardPolicyFile", into = "HidForwardPolicyFile")]
 pub struct HidForwardPolicy {
     enabled: bool,
     /// `None`: every admitted class.
@@ -1048,7 +1062,7 @@ impl ForwardRoute {
         match self {
             Self::LinuxVhci => HidPublishPolicy::AllAuthorized,
             Self::WindowsUsbip => HidPublishPolicy::NoPointers,
-            Self::MacosHidUserDevice => HidPublishPolicy::PenAndVendorOnly,
+            Self::MacosHidUserDevice => HidPublishPolicy::GameAndVendorOnly,
         }
     }
 }

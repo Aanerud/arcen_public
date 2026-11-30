@@ -8,7 +8,4 @@
 //! The URB payloads are the existing `arcen-protocol` frames, forwarded
 //! verbatim. See `docs/adr/0011-macos-privileged-usb-helper.md`.
 
-pub use arcen_usb_bridge::component_ipc::{
-    encode_error, encode_hello, encode_info, hello_fits, read_frame, write_frame, ComponentHello,
-    TAG_CANCEL, TAG_COMPLETE, TAG_ERROR, TAG_HELLO, TAG_INFO, TAG_SUBMIT,
-};
+pub use arcen_usb_bridge::component_ipc::{encode_error, hello_fits, write_frame, TAG_ERROR};

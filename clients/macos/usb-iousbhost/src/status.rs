@@ -156,6 +156,13 @@ impl CaptureError {
         }
     }
 
+    /// Whether another process holds the device (an exclusive open, a
+    /// capture by another client).
+    #[must_use]
+    pub const fn is_in_use(&self) -> bool {
+        matches!(self.code, Some(codes::EXCLUSIVE_ACCESS | codes::BUSY))
+    }
+
     /// Whether the failure means the process lacks the privilege to capture.
     #[must_use]
     pub const fn is_privilege(&self) -> bool {

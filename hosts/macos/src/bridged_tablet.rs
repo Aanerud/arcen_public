@@ -297,10 +297,14 @@ pub fn tablet_result(
     )
 }
 
-/// What a session must send after a Native tablet step: wire frames for the
-/// Deck's bulk lane, and a tablet-mode result when Native tablet ended.
+/// What a session must send after a Native tablet or forwarded-device step:
+/// records and wire frames for the Deck's bulk lane, and a tablet-mode result
+/// when Native tablet ended.
 #[derive(Debug, Default)]
 pub struct SessionOutput {
+    /// Forwarded devices' records and frames, in order: each device's
+    /// `usb_device_result` ahead of its first URB. Sent before `frames`.
+    pub usb: Vec<crate::forwarded_devices::Outbound>,
     pub frames: Vec<Vec<u8>>,
     pub notice: Option<String>,
     /// Tablet events this host read from the bridged pen itself, for the
@@ -395,17 +399,24 @@ pub fn set_console_holder_for_lab_tests(holder: Option<arcen_session::agent_rela
         .unwrap_or_else(PoisonError::into_inner) = holder;
 }
 
-/// Native tablet inside one streaming session: inactive unless the handshake
-/// accepted it; ends itself (and tells the Deck) on any failure or when the
-/// console leaves this session's account, while the session goes on.
+/// Native tablet and forwarded HID devices inside one streaming session:
+/// Native tablet is inactive unless the handshake accepted it; each ends
+/// itself (and tells the Deck) on any failure, and all end when the console
+/// leaves this session's account, while the session goes on.
 #[derive(Debug)]
 pub struct SessionTablet {
     #[cfg(feature = "native-tablet")]
     attachment: Option<BridgedTablet>,
+    /// The connection's forwarded devices (ADR 0030 decision 6).
+    #[cfg(feature = "native-tablet")]
+    forwarded: crate::forwarded_devices::ForwardedDevices,
     /// The forwarding log of an attachment that ended while the Deck is
     /// still there, until the Deck answered its last frames.
     #[cfg(feature = "native-tablet")]
     ending: Option<arcen_input::bridged_pen::EndingLog>,
+    /// The generation of the attachment `ending` follows.
+    #[cfg(feature = "native-tablet")]
+    ending_generation: Option<arcen_usb_bridge::AttachmentGeneration>,
     #[cfg(feature = "native-tablet")]
     console: Console,
     #[cfg_attr(not(feature = "native-tablet"), allow(dead_code))]
@@ -419,7 +430,7 @@ struct Console {
     watch: ConsoleWatch,
     holder: fn() -> arcen_session::agent_relay::ConsoleHolder,
     checked: Option<Instant>,
-    tick: Option<tokio::time::Interval>,
+    tick: tokio::time::Interval,
 }
 
 #[cfg(feature = "native-tablet")]
@@ -451,12 +462,14 @@ impl SessionTablet {
     pub fn start(
         tablet: Option<AuthorizedTablet>,
         result: &arcen_protocol::messages::TabletModeResultMsg,
+        forwarding: &crate::forwarded_devices::ForwardingTerms,
     ) -> (Self, SessionOutput) {
         #[cfg(feature = "native-tablet")]
         {
             Self::start_with(
                 tablet,
                 result,
+                forwarding,
                 program(),
                 ConsoleWatch::for_this_process(),
                 console_holder_now,
@@ -464,7 +477,7 @@ impl SessionTablet {
         }
         #[cfg(not(feature = "native-tablet"))]
         {
-            let _ = tablet;
+            let _ = (tablet, forwarding);
             (
                 Self {
                     result: result.clone(),
@@ -481,58 +494,64 @@ impl SessionTablet {
     pub fn start_with(
         tablet: Option<AuthorizedTablet>,
         result: &arcen_protocol::messages::TabletModeResultMsg,
+        forwarding: &crate::forwarded_devices::ForwardingTerms,
         program: Option<&Path>,
         watch: ConsoleWatch,
         holder: fn() -> arcen_session::agent_relay::ConsoleHolder,
     ) -> (Self, SessionOutput) {
+        let mut tick = tokio::time::interval(CONSOLE_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut session = Self {
             attachment: None,
+            forwarded: crate::forwarded_devices::ForwardedDevices::new(
+                forwarding.clone(),
+                program.map(Path::to_path_buf),
+                tablet.is_some(),
+                fresh_generation,
+            ),
             ending: None,
+            ending_generation: None,
             console: Console {
                 watch,
                 holder,
                 checked: None,
-                tick: None,
+                tick,
             },
             result: result.clone(),
         };
-        let Some(tablet) = tablet else {
-            return (session, SessionOutput::default());
-        };
-        let ended = |session: &Self, reason: &str| SessionOutput {
-            notice: session.ended_notice(reason),
-            ..SessionOutput::default()
-        };
-        if let Err(reason) = session.console.check(true) {
-            let output = ended(&session, reason);
-            return (session, output);
-        }
-        let Some(program) = program else {
-            let output = ended(&session, NO_PROGRAM);
-            return (session, output);
-        };
-        match contained(|| BridgedTablet::start(program, &tablet, fresh_generation())) {
-            Ok((attachment, frames)) => {
-                let mut tick = tokio::time::interval(CONSOLE_POLL);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                session.console.tick = Some(tick);
-                session.attachment = Some(attachment);
-                (
-                    session,
-                    SessionOutput {
-                        frames,
-                        ..SessionOutput::default()
-                    },
-                )
-            }
-            Err(reason) => {
-                let output = ended(&session, &reason);
-                (session, output)
+        let console = session.console.check(true);
+        let mut output = SessionOutput::default();
+        if let Some(tablet) = tablet {
+            let started = match (console, program) {
+                (Err(reason), _) => Err(reason.to_owned()),
+                (Ok(()), None) => Err(NO_PROGRAM.to_owned()),
+                (Ok(()), Some(program)) => {
+                    contained(|| BridgedTablet::start(program, &tablet, fresh_generation()))
+                }
+            };
+            match started {
+                Ok((attachment, frames)) => {
+                    // A Deck that reads the per-device records hears the
+                    // tablet's generation ahead of its first URB.
+                    if forwarding.records {
+                        output
+                            .usb
+                            .extend(hello_tablet_record(&tablet, attachment.generation()));
+                    }
+                    session.attachment = Some(attachment);
+                    output.frames = frames;
+                }
+                Err(reason) => {
+                    session.forwarded.tablet_ended();
+                    output.notice = session.ended_notice(&reason);
+                }
             }
         }
+        output.usb.extend(session.forwarded.start(console));
+        (session, output)
     }
 
-    /// Whether an attachment is running.
+    /// Whether a Native tablet attachment is running.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         #[cfg(feature = "native-tablet")]
@@ -549,10 +568,10 @@ impl SessionTablet {
     /// attachment, or the forwarding log of one that ended, waiting for the
     /// Deck's last answers.
     #[must_use]
-    pub const fn needs_next(&self) -> bool {
+    pub fn needs_next(&self) -> bool {
         #[cfg(feature = "native-tablet")]
         {
-            self.attachment.is_some() || self.ending.is_some()
+            self.attachment.is_some() || self.ending.is_some() || self.forwarded.needs_next()
         }
         #[cfg(not(feature = "native-tablet"))]
         {
@@ -560,21 +579,54 @@ impl SessionTablet {
         }
     }
 
-    /// Whether `bytes` is a USB completion this session must handle (also,
-    /// for the forwarding log, an answer to an ended attachment's last
-    /// frames).
+    /// Whether `bytes` is a USB completion this session must handle: the
+    /// tablet's, a forwarded device's, or (for the forwarding log) an answer
+    /// to an ended attachment's last frames.
     #[must_use]
     pub fn takes(&self, bytes: &[u8]) -> bool {
         self.needs_next()
             && bytes.first() == Some(&(arcen_protocol::FrameType::UsbBridgeUrbComplete as u8))
     }
 
-    /// One USB completion from the Deck. Nothing reaches a device unless
-    /// this session's account holds the console.
+    /// One USB completion from the Deck, routed by its generation to the
+    /// tablet or a forwarded device. Nothing reaches a device unless this
+    /// session's account holds the console.
     #[must_use]
     pub fn on_deck_frame(&mut self, bytes: &[u8]) -> SessionOutput {
         #[cfg(feature = "native-tablet")]
         {
+            use arcen_usb_bridge::device_lifecycle::{CompletionRoute, completion_route};
+            let generation = arcen_protocol::decode_usb_urb_complete(bytes)
+                .ok()
+                .map(|(header, _)| header.generation);
+            // The tablet's generation, or the ended tablet's while its log
+            // waits for the Deck's last answers.
+            let tablet = self
+                .attachment
+                .as_ref()
+                .map(BridgedTablet::generation)
+                .or(self.ending.as_ref().and(self.ending_generation));
+            match completion_route(generation, tablet) {
+                // A forwarded device's, or one that is gone (a cancel's late
+                // answer, an interrupt transfer in flight at its end): never
+                // the tablet's, which would end on a generation it does not
+                // own.
+                CompletionRoute::Forwarded(generation) => {
+                    if !self.forwarded.owns(generation) {
+                        self.forwarded.late_frame(generation, bytes);
+                        return SessionOutput::default();
+                    }
+                    if let Err(reason) = self.console.check(false) {
+                        return self.revoke(reason);
+                    }
+                    return SessionOutput {
+                        usb: self.forwarded.on_deck_frame(generation, bytes),
+                        ..SessionOutput::default()
+                    };
+                }
+                CompletionRoute::Drop => return SessionOutput::default(),
+                CompletionRoute::Tablet => {}
+            }
             if self.attachment.is_none() {
                 if self
                     .ending
@@ -596,9 +648,9 @@ impl SessionTablet {
                     let (pens, positions) = attachment.take_pens();
                     SessionOutput {
                         frames,
-                        notice: None,
                         pens,
                         positions,
+                        ..SessionOutput::default()
                     }
                 }
                 Err(reason) => self.end(&reason, true),
@@ -611,44 +663,121 @@ impl SessionTablet {
         }
     }
 
-    /// Waits for the attachment's next step, or for the console to leave
-    /// this session's account; never resolves when inactive.
+    /// The Deck's per-device record (`usb_device_attach`,
+    /// `usb_device_detach`) in `text`, if it is one.
+    #[must_use]
+    pub fn device_record(text: &str) -> Option<arcen_protocol::messages::DeckUsbDeviceRecord> {
+        arcen_protocol::messages::DeckUsbDeviceRecord::parse(text)
+    }
+
+    /// One per-device record from the Deck. A device is attached only while
+    /// this session's account holds the console.
+    #[must_use]
+    pub fn on_device_record(
+        &mut self,
+        record: arcen_protocol::messages::DeckUsbDeviceRecord,
+    ) -> SessionOutput {
+        #[cfg(feature = "native-tablet")]
+        {
+            use arcen_protocol::messages::{DeckUsbDeviceRecord, UsbDeviceResultMsg};
+            if let (DeckUsbDeviceRecord::Attach(attach), Err(reason)) =
+                (&record, self.console.check(false))
+            {
+                let refused =
+                    UsbDeviceResultMsg::refused(attach.device, &attach.usb_device, reason);
+                return SessionOutput {
+                    usb: self.forwarded.answer(&refused),
+                    ..SessionOutput::default()
+                };
+            }
+            SessionOutput {
+                usb: self.forwarded.on_record(record),
+                ..SessionOutput::default()
+            }
+        }
+        #[cfg(not(feature = "native-tablet"))]
+        {
+            let _ = record;
+            SessionOutput::default()
+        }
+    }
+
+    /// Waits for the next step of the tablet or a forwarded device, or for
+    /// the console to leave this session's account; never resolves when
+    /// inactive.
     pub async fn next(&mut self) -> SessionOutput {
         #[cfg(feature = "native-tablet")]
         {
             use futures_util::FutureExt as _;
             enum Woke {
                 Step(Result<TabletStep, String>),
+                Forwarded(Vec<crate::forwarded_devices::Outbound>),
+                Ending,
                 Console,
             }
-            if self.attachment.is_none() {
-                if let Some(deadline) = self.ending.as_ref().map(|ending| ending.deadline()) {
+            let forwarding = self.forwarded.needs_next();
+            let ending = self
+                .attachment
+                .is_none()
+                .then(|| {
+                    self.ending
+                        .as_ref()
+                        .map(arcen_input::bridged_pen::EndingLog::deadline)
+                })
+                .flatten();
+            if self.attachment.is_none() && !forwarding {
+                if let Some(deadline) = ending {
                     tokio::time::sleep_until(deadline.into()).await;
                     // Dropping it reports the end with what is still
                     // unanswered.
                     self.ending = None;
                     return SessionOutput::default();
                 }
-            }
-            let (Some(attachment), Some(tick)) =
-                (self.attachment.as_mut(), self.console.tick.as_mut())
-            else {
                 return std::future::pending().await;
-            };
+            }
+            let attachment = &mut self.attachment;
+            let forwarded = &mut self.forwarded;
+            let tick = &mut self.console.tick;
             let woke = tokio::select! {
                 biased;
                 _ = tick.tick() => Woke::Console,
-                step = std::panic::AssertUnwindSafe(attachment.next()).catch_unwind() => {
-                    Woke::Step(step.map_err(|_| {
-                        "an internal fault in the Native tablet adapter".to_owned()
-                    }))
-                }
+                step = async {
+                    match attachment.as_mut() {
+                        Some(attachment) => std::panic::AssertUnwindSafe(attachment.next())
+                            .catch_unwind()
+                            .await,
+                        None => std::future::pending().await,
+                    }
+                } => Woke::Step(step.map_err(|_| {
+                    "an internal fault in the Native tablet adapter".to_owned()
+                })),
+                out = async {
+                    if forwarding {
+                        std::panic::AssertUnwindSafe(forwarded.next()).catch_unwind().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => Woke::Forwarded(out.unwrap_or_default()),
+                () = async {
+                    match ending {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => Woke::Ending,
             };
             match woke {
                 Woke::Console => match self.console.check(true) {
                     Ok(()) => SessionOutput::default(),
                     Err(reason) => self.revoke(reason),
                 },
+                Woke::Forwarded(usb) => SessionOutput {
+                    usb,
+                    ..SessionOutput::default()
+                },
+                Woke::Ending => {
+                    self.ending = None;
+                    SessionOutput::default()
+                }
                 Woke::Step(Ok(TabletStep::Frames(frames))) => {
                     let (pens, positions) = self
                         .attachment
@@ -657,9 +786,9 @@ impl SessionTablet {
                         .unwrap_or_default();
                     SessionOutput {
                         frames,
-                        notice: None,
                         pens,
                         positions,
+                        ..SessionOutput::default()
                     }
                 }
                 Woke::Step(Ok(TabletStep::Ended(reason)) | Err(reason)) => self.end(&reason, true),
@@ -679,9 +808,17 @@ impl SessionTablet {
         if let Some(attachment) = self.attachment.as_mut() {
             attachment.kill_device_owner();
         }
+        let mut usb = self.forwarded.revoke(reason);
         // No pen event either, not even a release: the desktop on the
         // console is no longer this session's.
-        self.end_because(reason, false, false)
+        let mut output = if self.attachment.is_some() {
+            self.end_because(reason, false, false)
+        } else {
+            SessionOutput::default()
+        };
+        usb.append(&mut output.usb);
+        output.usb = usb;
+        output
     }
 
     /// Ends the attachment. `release` lifts a pen this host read itself and
@@ -701,7 +838,9 @@ impl SessionTablet {
             %reason,
             "Native tablet ended for this attachment; the session goes on"
         );
-        self.console.tick = None;
+        if self.attachment.is_some() {
+            self.forwarded.tablet_ended();
+        }
         let (frames, pens) = self
             .attachment
             .take()
@@ -711,6 +850,7 @@ impl SessionTablet {
                 // this host's desktop, so it is sent on a console change too.
                 let ended = contained(|| Ok(attachment.end(release))).unwrap_or_default();
                 self.ending = attachment.ending_log(reason, failure);
+                self.ending_generation = Some(attachment.generation());
                 ended
             })
             .unwrap_or_default();
@@ -718,7 +858,7 @@ impl SessionTablet {
             frames,
             notice: self.ended_notice(reason),
             pens,
-            positions: Vec::new(),
+            ..SessionOutput::default()
         }
     }
 
@@ -733,10 +873,33 @@ impl SessionTablet {
 impl Drop for SessionTablet {
     fn drop(&mut self) {
         #[cfg(feature = "native-tablet")]
-        if let Some(attachment) = self.attachment.take() {
-            let _ = contained(|| Ok(attachment.shutdown()));
+        {
+            if let Some(attachment) = self.attachment.take() {
+                let _ = contained(|| Ok(attachment.shutdown()));
+            }
+            self.forwarded.shutdown();
         }
     }
+}
+
+/// The `usb_device_result` naming the hello tablet's generation.
+#[cfg(feature = "native-tablet")]
+fn hello_tablet_record(
+    tablet: &AuthorizedTablet,
+    generation: arcen_usb_bridge::AttachmentGeneration,
+) -> Vec<crate::forwarded_devices::Outbound> {
+    let record = arcen_protocol::messages::UsbDeviceResultMsg {
+        msg_type: arcen_protocol::messages::USB_DEVICE_RESULT.to_owned(),
+        device: arcen_protocol::messages::HELLO_USB_DEVICE,
+        vendor_id: tablet.identity.vendor_id,
+        product_id: tablet.identity.product_id,
+        accepted: true,
+        generation: std::num::NonZeroU64::new(generation.get()),
+        reason: arcen_protocol::messages::TabletModeReason::default(),
+    };
+    serde_json::to_string(&record)
+        .map(|text| vec![crate::forwarded_devices::Outbound::Text(text)])
+        .unwrap_or_default()
 }
 
 /// A generation no earlier attachment of this or a previous agent used.
@@ -756,27 +919,16 @@ pub use attachment::{BridgedTablet, TabletStep};
 #[cfg(feature = "native-tablet")]
 mod attachment {
     use super::AuthorizedTablet;
+    use crate::device_owner::{ChildEvent, DeviceOwner};
     use arcen_input::bridged_pen::{BridgedPenSession, BridgedPenStep};
     use arcen_protocol::messages::PenEventMsg;
     use arcen_usb_bridge::hid_device_ipc::HidDeviceFrame;
     use arcen_usb_bridge::{AttachmentGeneration, HidReportKind, HidReportRequest, HostPenNote};
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
-    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
     use std::time::{Duration, Instant};
 
     /// How long the child may take to publish the devices.
     const READY_DEADLINE: Duration = Duration::from_secs(5);
-    /// Frames waiting for the child; a child that falls this far behind ends
-    /// the attachment rather than losing a report.
-    const CHILD_BACKLOG: usize = 512;
-    /// How long the child gets to exit after its input closes.
-    const CHILD_EXIT: Duration = Duration::from_millis(500);
-
-    enum ChildEvent {
-        Frame(HidDeviceFrame),
-        Gone(String),
-    }
 
     /// What the session must do after an attachment step.
     #[derive(Debug)]
@@ -794,9 +946,8 @@ mod attachment {
     pub struct BridgedTablet {
         pen: BridgedPenSession,
         program: std::path::PathBuf,
-        child: Option<Child>,
-        to_child: Option<SyncSender<HidDeviceFrame>>,
-        from_child: Option<tokio::sync::mpsc::Receiver<ChildEvent>>,
+        owner: Option<DeviceOwner>,
+        from_child: Option<tokio::sync::mpsc::Receiver<(u64, ChildEvent)>>,
         ready_by: Option<Instant>,
         tick: tokio::time::Interval,
         devices: usize,
@@ -844,8 +995,7 @@ mod attachment {
             let mut attachment = Self {
                 pen,
                 program: program.to_path_buf(),
-                child: None,
-                to_child: None,
+                owner: None,
                 from_child: None,
                 ready_by: None,
                 tick,
@@ -888,7 +1038,7 @@ mod attachment {
         pub async fn next(&mut self) -> TabletStep {
             let event = if let Some(events) = self.from_child.as_mut() {
                 tokio::select! {
-                    event = events.recv() => event.or_else(|| Some(ChildEvent::Gone("the device owner stopped".to_owned()))),
+                    event = events.recv() => Some(event.map_or_else(|| ChildEvent::Gone("the device owner stopped".to_owned()), |(_, event)| event)),
                     _ = self.tick.tick() => None,
                 }
             } else {
@@ -904,6 +1054,12 @@ mod attachment {
                 Ok(frames) => TabletStep::Frames(frames),
                 Err(reason) => TabletStep::Ended(reason),
             }
+        }
+
+        /// The generation every URB of this attachment carries.
+        #[must_use]
+        pub const fn generation(&self) -> AttachmentGeneration {
+            self.pen.bridge().generation()
         }
 
         /// Tablet events read from the pen since the last call, and the
@@ -924,9 +1080,8 @@ mod attachment {
         /// kernel destroys its devices with it, and no report still queued
         /// for it is delivered.
         pub fn kill_device_owner(&mut self) {
-            drop(self.to_child.take());
-            if let Some(child) = self.child.as_mut() {
-                let _ = child.kill();
+            if let Some(owner) = self.owner.as_mut() {
+                owner.kill();
             }
         }
 
@@ -1137,53 +1292,13 @@ mod attachment {
                 pen_reader = self.pen.bridge().reader_kind(),
                 "Native tablet: this host reads the pen itself and posts tablet events"
             );
-            let mut child = Command::new(&self.program)
-                .args(["hid-injector", "--bridged-usb"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|error| format!("could not start the device owner: {error}"))?;
-            let input = child.stdin.take();
-            let output = child.stdout.take();
-            let (Some(mut input), Some(mut output)) = (input, output) else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("the device owner has no pipes".to_owned());
-            };
-            let (to_child, queue) = sync_channel::<HidDeviceFrame>(CHILD_BACKLOG);
-            std::thread::Builder::new()
-                .name("arcen-native-tablet-writer".to_owned())
-                .spawn(move || {
-                    while let Ok(frame) = queue.recv() {
-                        if frame.write_to(&mut input).is_err() {
-                            return;
-                        }
-                    }
-                    // The queue closed: dropping `input` closes the child's
-                    // standard input, which is its signal to cancel the
-                    // devices and exit.
-                })
-                .map_err(|error| format!("could not start the device writer: {error}"))?;
             let (events, from_child) = tokio::sync::mpsc::channel(64);
-            std::thread::Builder::new()
-                .name("arcen-native-tablet-reader".to_owned())
-                .spawn(move || {
-                    loop {
-                        let event = match HidDeviceFrame::read_from(&mut output) {
-                            Ok(Some(frame)) => ChildEvent::Frame(frame),
-                            Ok(None) => ChildEvent::Gone("the device owner exited".to_owned()),
-                            Err(error) => ChildEvent::Gone(format!("the device owner: {error}")),
-                        };
-                        let gone = matches!(event, ChildEvent::Gone(_));
-                        if events.blocking_send(event).is_err() || gone {
-                            return;
-                        }
-                    }
-                })
-                .map_err(|error| format!("could not start the device reader: {error}"))?;
-            self.child = Some(child);
-            self.to_child = Some(to_child);
+            self.owner = Some(DeviceOwner::spawn(
+                &self.program,
+                &["--bridged-usb"],
+                0,
+                events,
+            )?);
             self.from_child = Some(from_child);
             self.devices = plan.len();
             for device in plan {
@@ -1195,37 +1310,10 @@ mod attachment {
         }
 
         fn to_child(&self, frame: HidDeviceFrame) -> Result<(), String> {
-            let sender = self
-                .to_child
+            self.owner
                 .as_ref()
-                .ok_or_else(|| "the device owner is not running".to_owned())?;
-            sender.try_send(frame).map_err(|error| match error {
-                TrySendError::Full(_) => "the device owner fell behind".to_owned(),
-                TrySendError::Disconnected(_) => "the device owner stopped".to_owned(),
-            })
-        }
-    }
-
-    impl Drop for BridgedTablet {
-        fn drop(&mut self) {
-            drop(self.to_child.take());
-            if let Some(mut child) = self.child.take() {
-                // Off the session's thread: the child normally exits within
-                // milliseconds of its input closing.
-                let _ = std::thread::Builder::new()
-                    .name("arcen-native-tablet-reaper".to_owned())
-                    .spawn(move || {
-                        let deadline = Instant::now() + CHILD_EXIT;
-                        while Instant::now() < deadline {
-                            if child.try_wait().is_ok_and(|status| status.is_some()) {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    });
-            }
+                .ok_or_else(|| "the device owner is not running".to_owned())?
+                .send(frame)
         }
     }
 }
@@ -1456,6 +1544,94 @@ mod tests {
         );
     }
 
+    /// A forwarded device given back while a tablet is attached: the
+    /// completions that arrive after (its cancel's answer, an interrupt
+    /// transfer in flight) carry its old generation and never reach the
+    /// tablet, which stays attached.
+    #[cfg(feature = "native-tablet")]
+    #[tokio::test]
+    async fn a_late_completion_for_a_device_given_back_never_ends_the_tablet() {
+        use arcen_protocol::messages::{
+            DeckUsbDeviceRecord, UsbDeviceAttachMsg, UsbDeviceDetachMsg, UsbDeviceResultMsg,
+        };
+        fn holder() -> arcen_session::agent_relay::ConsoleHolder {
+            arcen_session::agent_relay::ConsoleHolder::User(501)
+        }
+        let terms = crate::forwarded_devices::ForwardingTerms {
+            offered: true,
+            records: true,
+            deck_forwards: true,
+            ..crate::forwarded_devices::ForwardingTerms::default()
+        };
+        let (mut session, _) = SessionTablet::start_with(
+            Some(authorize(Some(&intuos5())).unwrap()),
+            &requested_native(true),
+            &terms,
+            Some(Path::new("/nonexistent/arcen-pier-macos")),
+            ConsoleWatch::for_uid(501),
+            holder,
+        );
+        assert!(session.is_active());
+        let pad = UsbHardDeviceMsg {
+            vendor_id: 0x1209,
+            product_id: 0x0042,
+            hid_report_descriptors: vec![UsbHidReportDescriptorMsg::new(
+                0,
+                arcen_usb_bridge::descriptor_fixtures::GAMEPAD,
+            )],
+            ..intuos5()
+        };
+        let attached = session.on_device_record(DeckUsbDeviceRecord::Attach(
+            UsbDeviceAttachMsg::new(1, pad, "ticked"),
+        ));
+        let result = attached
+            .usb
+            .iter()
+            .find_map(|record| match record {
+                crate::forwarded_devices::Outbound::Text(text) => {
+                    serde_json::from_str::<UsbDeviceResultMsg>(text).ok()
+                }
+                crate::forwarded_devices::Outbound::Binary(_) => None,
+            })
+            .expect("an answer");
+        assert!(result.accepted, "{}", result.reason.as_str());
+        let generation = arcen_usb_bridge::AttachmentGeneration::new(result.generation.unwrap());
+        let given_back = session.on_device_record(DeckUsbDeviceRecord::Detach(
+            UsbDeviceDetachMsg::new(1, "unticked"),
+        ));
+        assert!(!given_back.usb.is_empty());
+        // The Deck's answer to the cancel of the device's first request.
+        let late = arcen_protocol::encode_usb_urb_complete(
+            arcen_protocol::UsbUrbCompletionHeader {
+                generation,
+                urb_id: arcen_usb_bridge::UrbId::new(std::num::NonZeroU32::MIN),
+                status: arcen_usb_bridge::UrbStatus::Cancelled,
+                actual_length: 0,
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(session.takes(&late));
+        let output = session.on_deck_frame(&late);
+        assert!(output.notice.is_none() && output.frames.is_empty());
+        assert!(session.is_active(), "the tablet stays attached");
+        // A completion for a generation nobody had is dropped the same way.
+        let stray = arcen_protocol::encode_usb_urb_complete(
+            arcen_protocol::UsbUrbCompletionHeader {
+                generation: arcen_usb_bridge::AttachmentGeneration::new(
+                    std::num::NonZeroU64::new(0x5eed).unwrap(),
+                ),
+                urb_id: arcen_usb_bridge::UrbId::new(std::num::NonZeroU32::MIN),
+                status: arcen_usb_bridge::UrbStatus::Success,
+                actual_length: 0,
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(session.on_deck_frame(&stray).notice.is_none());
+        assert!(session.is_active());
+    }
+
     #[cfg(feature = "native-tablet")]
     #[tokio::test]
     async fn native_tablet_ends_the_moment_the_console_changes_hands() {
@@ -1474,6 +1650,7 @@ mod tests {
             SessionTablet::start_with(
                 Some(authorize(Some(&intuos5())).unwrap()),
                 &accepted,
+                &crate::forwarded_devices::ForwardingTerms::default(),
                 Some(Path::new("/usr/bin/true")),
                 ConsoleWatch::for_uid(501),
                 holder,
@@ -1620,6 +1797,7 @@ mod tests {
         let (mut session, first) = SessionTablet::start_with(
             Some(tablet),
             &requested_native(true),
+            &crate::forwarded_devices::ForwardingTerms::default(),
             Some(Path::new("/nonexistent/arcen-pier-macos")),
             ConsoleWatch::for_uid(501),
             holder,

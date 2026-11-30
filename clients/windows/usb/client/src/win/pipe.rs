@@ -14,7 +14,8 @@
 //!   pipe instance at all times, and users cannot create instances, so an
 //!   impostor can neither hold the name nor pass this check.
 
-use arcen_deck_core::runtime::usb_component::ComponentClient;
+use arcen_deck_core::runtime::usb_component::{ComponentClient, open_component};
+use arcen_usb_bridge::component_ipc::CaptureRequest;
 use arcen_usb_bridge::winusb_package::PIPE_NAME;
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use windows::Win32::Foundation::{
@@ -35,18 +36,25 @@ const PIPE_ACCESS: u32 = 0x0012_018B;
 /// How long a busy pipe is waited for once (a previous session ending).
 const BUSY_WAIT_MS: u32 = 2_000;
 
-/// Opens the pipe, proves the service serves it, and completes the
-/// component handshake (which captures the tablet).
-pub(crate) async fn connect() -> Result<ComponentClient<NamedPipeClient>, String> {
+/// Opens the pipe, proves the service serves it, and asks the component for
+/// the device `request` names (an older component is asked the old way for
+/// a tablet only; `open_component`).
+pub(crate) async fn connect(
+    request: &CaptureRequest,
+) -> Result<ComponentClient<NamedPipeClient>, String> {
+    open_component(|| async { verified() }, PEER, request).await
+}
+
+/// One verified pipe instance.
+fn verified() -> Result<NamedPipeClient, String> {
     let handle = open()?;
     verify_server(handle.0)?;
     let raw = handle.0.0;
     std::mem::forget(handle);
     // SAFETY: `raw` is an overlapped pipe handle we own; tokio takes
     // ownership (and closes it on error).
-    let pipe = unsafe { NamedPipeClient::from_raw_handle(raw) }
-        .map_err(|error| format!("attach the {PEER} pipe: {error}"))?;
-    ComponentClient::handshake(pipe, PEER).await
+    unsafe { NamedPipeClient::from_raw_handle(raw) }
+        .map_err(|error| format!("attach the {PEER} pipe: {error}"))
 }
 
 fn open() -> Result<OwnedHandle, String> {

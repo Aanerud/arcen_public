@@ -89,7 +89,19 @@ fn main() -> ExitCode {
             // The same child, owning a bridged tablet's devices (ADR 0022).
             #[cfg(feature = "native-tablet")]
             Some("--bridged-usb") if support_args.len() == 1 => {
-                arcen_pier_macos::input::bridged_hid::run_bridged_injector()
+                arcen_pier_macos::input::bridged_hid::run_bridged_injector(
+                    arcen_pier_macos::input::bridged_hid::DriverCheck::Off,
+                )
+            }
+            // A forwarded HID device's (ADR 0030): its drivers are checked.
+            #[cfg(feature = "native-tablet")]
+            Some("--bridged-usb")
+                if support_args.get(1).map(String::as_str) == Some("--forwarded")
+                    && support_args.len() == 2 =>
+            {
+                arcen_pier_macos::input::bridged_hid::run_bridged_injector(
+                    arcen_pier_macos::input::bridged_hid::DriverCheck::BoundDrivers,
+                )
             }
             #[cfg(not(feature = "native-tablet"))]
             Some("--bridged-usb") => {

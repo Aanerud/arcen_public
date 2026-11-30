@@ -92,7 +92,7 @@ fn a_real_tablet_is_captured_bridged_and_given_back() {
     let uid = std::fs::metadata(&probe).unwrap().uid();
     let markers = MarkerStore::new(directory.join("run"), uid);
 
-    let device = match capture(&CaptureTarget::of(&tablet), descriptors, &markers) {
+    let device = match capture(&CaptureTarget::of(&tablet), descriptors, &markers, false) {
         Ok(device) => device,
         Err(error) if error.is_privilege() => panic!("run this test as root: {error}"),
         Err(error) => panic!("capture failed: {error}"),

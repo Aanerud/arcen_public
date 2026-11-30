@@ -50,7 +50,7 @@ pub use lifecycle::{
 };
 pub use marker::{
     CaptureMarker, DEFAULT_MARKER_DIRECTORY, DEFAULT_MARKER_PATH, MARKER_DIRECTORY_MODE,
-    MARKER_FILE_NAME, MarkerRead, MarkerStore, RecoveryPlan, plan_recovery,
+    MARKER_FILE_NAME, MARKER_SLOTS, MarkerRead, MarkerStore, RecoveryPlan, plan_recovery,
 };
 pub use matching::{
     CaptureTarget, ControlRoute, LookupError, MatchedBy, RegistryHid, RegistryUsbDevice,

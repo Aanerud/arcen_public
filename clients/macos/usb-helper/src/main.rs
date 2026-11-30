@@ -24,14 +24,15 @@ mod iousbhost;
 mod registry;
 
 use arcen_secure_dir::{DirPolicy, TrustedDir};
-use capture::{Backend, PhysicalDevice};
-use frame::{
-    encode_error, encode_hello, encode_info, read_frame, write_frame, ComponentHello, TAG_CANCEL,
-    TAG_COMPLETE, TAG_ERROR, TAG_HELLO, TAG_INFO, TAG_SUBMIT,
+use arcen_usb_bridge::component_ipc::{read_select, CaptureRequest, ComponentInfo, SELECT_WAIT};
+use arcen_usb_bridge::component_session::{
+    serve_session, SessionEnd, SessionRevocation, SessionStop, UrbCodec,
 };
+use capture::{Backend, PhysicalDevice};
+use frame::{encode_error, write_frame, TAG_ERROR};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Default rendezvous path; the Deck and the launchd plist name the same one.
@@ -50,11 +51,9 @@ const DEFAULT_SOCKET: &str = "/private/var/db/arcen/run/usb-helper.sock";
 /// creates it.
 const SOCKET_DIRECTORY_MODE: u32 = 0o755;
 
-/// Outbound completion frames buffered before the producer is made to wait.
-///
-/// Generous enough that ordinary bursts never touch it, small enough that a
-/// client which stops reading cannot cost this root process real memory.
-const OUTBOUND_QUEUE_LIMIT: usize = 256;
+/// Sessions served at once: one device each, every one with its own marker
+/// slot for crash recovery.
+const MAX_SESSIONS: usize = 17;
 
 /// How long one socket write may block before the session is abandoned.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -253,8 +252,8 @@ fn console_owner_uid() -> u32 {
 /// Captures and immediately releases, proving privilege and profile match
 /// without opening a socket.
 fn probe(backend: Backend) {
-    match PhysicalDevice::capture(backend) {
-        Ok(device) => {
+    match PhysicalDevice::capture(backend, &CaptureRequest::tablet(None, None), 0, &[]) {
+        Ok((device, _, _)) => {
             let id = device.identity();
             println!(
                 "arcen-usb-helper probe backend={} device={:04x}:{:04x} bcd={:04x} capture=ok",
@@ -334,41 +333,90 @@ fn serve(socket_path: &Path, policy: ClientPolicy, backend: Backend) -> Result<(
         ),
     }
 
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(error) => {
-                eprintln!("arcen-usb-helper: accept failed: {error}");
+    std::thread::scope(|scope| {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(error) => {
+                    eprintln!("arcen-usb-helper: accept failed: {error}");
+                    continue;
+                }
+            };
+            let uid = match peer_uid(&stream) {
+                Ok(uid) if policy.permits(uid, console_owner_uid) => uid,
+                Ok(uid) => {
+                    eprintln!("arcen-usb-helper: rejected connection from uid {uid}");
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("arcen-usb-helper: could not read peer credentials: {error}");
+                    continue;
+                }
+            };
+            let Some(slot) = take_slot() else {
+                eprintln!("arcen-usb-helper: refusing a connection: {MAX_SESSIONS} sessions run");
+                let _ = write_frame(
+                    &mut &stream,
+                    TAG_ERROR,
+                    &encode_error(&format!(
+                        "the privileged USB helper already serves {MAX_SESSIONS} devices"
+                    )),
+                );
                 continue;
-            }
-        };
-        let uid = match peer_uid(&stream) {
-            Ok(uid) if policy.permits(uid, console_owner_uid) => uid,
-            Ok(uid) => {
-                eprintln!("arcen-usb-helper: rejected connection from uid {uid}");
-                continue;
-            }
-            Err(error) => {
-                eprintln!("arcen-usb-helper: could not read peer credentials: {error}");
-                continue;
-            }
-        };
-        let permitted = move || policy.permits(uid, console_owner_uid);
-        if let Err(error) = handle_client(&stream, backend, permitted) {
-            eprintln!("arcen-usb-helper: session ended: {error}");
-            let _ = write_frame(&mut &stream, TAG_ERROR, &encode_error(&error));
+            };
+            let permitted = move || policy.permits(uid, console_owner_uid);
+            scope.spawn(move || {
+                if let Err(error) = handle_client(&stream, backend, permitted, slot) {
+                    eprintln!("arcen-usb-helper: session ended: {error}");
+                    let _ = write_frame(&mut &stream, TAG_ERROR, &encode_error(&error));
+                }
+                free_slot(slot);
+                eprintln!("arcen-usb-helper: device released (session slot {slot})");
+            });
         }
-        eprintln!("arcen-usb-helper: device released, awaiting next client");
-    }
+    });
     Ok(())
 }
 
-/// Ends the session (shuts its socket down) once `permitted` turns false,
-/// checking every [`CONSOLE_POLL`] until `done` is dropped: an idle session
-/// sends no request to check on.
+/// One running session: its marker slot, and the registry ID of the device
+/// it holds once captured.
+#[derive(Debug, Clone, Copy)]
+struct Session {
+    slot: usize,
+    registry_id: Option<u64>,
+}
+
+/// The running sessions. Captures run one at a time under this lock, so two
+/// sessions never take one device.
+static SESSIONS: Mutex<Vec<Session>> = Mutex::new(Vec::new());
+
+fn sessions() -> std::sync::MutexGuard<'static, Vec<Session>> {
+    SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The lowest free marker slot, now taken.
+fn take_slot() -> Option<usize> {
+    let mut sessions = sessions();
+    let slot =
+        (0..MAX_SESSIONS).find(|slot| !sessions.iter().any(|session| session.slot == *slot))?;
+    sessions.push(Session {
+        slot,
+        registry_id: None,
+    });
+    Some(slot)
+}
+
+fn free_slot(slot: usize) {
+    sessions().retain(|session| session.slot != slot);
+}
+
+/// Revokes the session once `permitted` turns false, checking every
+/// [`CONSOLE_POLL`] until `done` is dropped (an idle session sends no
+/// request to check on), and shuts its socket down shortly after the notice.
 fn revoke_when_not_permitted(
     stream: &UnixStream,
     permitted: impl Fn() -> bool + Send + 'static,
+    revocation: Arc<SessionRevocation>,
 ) -> Result<std::sync::mpsc::Sender<()>, String> {
     let socket = stream
         .try_clone()
@@ -382,6 +430,10 @@ fn revoke_when_not_permitted(
             {
                 if !permitted() {
                     eprintln!("arcen-usb-helper: the client no longer owns the console; ending the session");
+                    revocation.revoke("the device was released: the client no longer owns the console");
+                    // The notice had its moment; a Deck that stopped reading
+                    // loses the session anyway.
+                    std::thread::sleep(Duration::from_millis(300));
                     let _ = socket.shutdown(std::net::Shutdown::Both);
                     return;
                 }
@@ -408,189 +460,182 @@ fn peer_uid(stream: &UnixStream) -> Result<u32, String> {
     Ok(uid)
 }
 
-/// Serves one Deck connection: capture, handshake, then pump URBs until the
-/// peer disconnects. The device is released on every exit path.
+/// A reader that checks, before every read, that its client still owns the
+/// console: a user who switched away loses the device at once, not at the
+/// next poll.
+struct PermittedReader<'a, P: Fn() -> bool> {
+    stream: &'a UnixStream,
+    permitted: P,
+    revocation: &'a SessionRevocation,
+}
+
+impl<P: Fn() -> bool> std::io::Read for PermittedReader<'_, P> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if !(self.permitted)() {
+            self.revocation
+                .revoke("the device was released: the client no longer owns the console");
+            return Ok(0);
+        }
+        std::io::Read::read(&mut self.stream, buffer)
+    }
+}
+
+/// Waits (up to the socket's read timeout) for the Deck's first byte
+/// without taking it: `Ok(false)` when the Deck closed the connection.
+fn peek_byte(stream: &UnixStream) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut first = [0_u8; 1];
+    loop {
+        // SAFETY: `first` is a live one-byte buffer for the whole call, and
+        // the descriptor belongs to `stream`, which outlives it.
+        let read = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                first.as_mut_ptr().cast(),
+                first.len(),
+                libc::MSG_PEEK,
+            )
+        };
+        if read >= 0 {
+            return Ok(read > 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// The device the Deck asks for: a current Deck writes its request the
+/// moment it connects; an older one sends nothing until the hello and gets
+/// the first attached tablet, as before.
+fn read_request(stream: &UnixStream) -> Result<Option<CaptureRequest>, String> {
+    stream
+        .set_read_timeout(Some(SELECT_WAIT))
+        .map_err(|error| format!("set socket read timeout: {error}"))?;
+    let request = match peek_byte(stream) {
+        Ok(true) => Some(read_select(&mut &*stream)?),
+        Ok(false) => return Err("the Deck closed the connection".to_owned()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            None
+        }
+        Err(error) => return Err(format!("read the Deck's request: {error}")),
+    };
+    stream
+        .set_read_timeout(Some(FIRST_REQUEST_TIMEOUT))
+        .map_err(|error| format!("set socket read timeout: {error}"))?;
+    Ok(request)
+}
+
+/// Serves one Deck connection through the shared component session
+/// (`arcen_usb_bridge::component_session`): the device it asked for is
+/// captured, served, and released on every exit path.
 fn handle_client(
     stream: &UnixStream,
     backend: Backend,
     permitted: impl Fn() -> bool + Clone + Send + 'static,
+    slot: usize,
 ) -> Result<(), String> {
+    let revocation = Arc::new(SessionRevocation::new());
     // Before the device is captured, so a session is never without it.
-    let _revoke = revoke_when_not_permitted(stream, permitted.clone())?;
+    let _revoke = revoke_when_not_permitted(stream, permitted.clone(), Arc::clone(&revocation))?;
+    let request = read_request(stream)?;
+    let asked = request
+        .clone()
+        .unwrap_or_else(|| CaptureRequest::tablet(None, None));
     eprintln!(
-        "arcen-usb-helper: client connected; capturing device with {}",
+        "arcen-usb-helper: client connected (slot {slot}); {} with {}",
+        request.as_ref().map_or_else(
+            || "an older Deck: capturing the first tablet".to_owned(),
+            |request| format!("capturing {}", request.describe())
+        ),
         backend.name()
     );
-    let device = Arc::new(PhysicalDevice::capture(backend)?);
-    let identity = device.identity();
+    let (device, serial) = {
+        // One capture at a time: the devices other sessions hold are known.
+        let mut running = sessions();
+        let held: Vec<u64> = running
+            .iter()
+            .filter_map(|session| session.registry_id)
+            .collect();
+        let (device, registry_id, serial) = PhysicalDevice::capture(backend, &asked, slot, &held)?;
+        if let Some(session) = running.iter_mut().find(|session| session.slot == slot) {
+            session.registry_id = registry_id;
+        }
+        (device, serial)
+    };
+    let identity = device.identity().clone();
     eprintln!(
         "arcen-usb-helper: captured {:04x}:{:04x} with {}",
         identity.vendor_id,
         identity.product_id,
         backend.name()
     );
-
-    let mut writer = stream
+    let exporter = Arc::new(device.into_exporter());
+    let info = if request.is_some() {
+        ComponentInfo {
+            backend: backend.name().to_owned(),
+            select: true,
+            hold: true,
+            serial,
+        }
+    } else {
+        ComponentInfo::legacy(backend.name())
+    };
+    let writer = stream
         .try_clone()
         .map_err(|error| format!("clone socket: {error}"))?;
-    let mut reader = std::io::BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|error| format!("clone socket: {error}"))?,
-    );
-
-    let hello = encode_hello(&ComponentHello {
-        vendor_id: identity.vendor_id,
-        product_id: identity.product_id,
-        bcd_device: identity.bcd_device,
-        device_class: identity.device_class,
-        speed: identity.speed,
-        report_descriptors: identity
-            .report_descriptors
-            .iter()
-            .map(|entry| (entry.interface, entry.descriptor.clone()))
-            .collect(),
-    })?;
-    write_frame(&mut writer, TAG_HELLO, &hello).map_err(|error| {
-        format!("send handshake with the tablet's HID report descriptors: {error}")
-    })?;
-    // Before the pump exists, so it precedes every completion. Older Decks
-    // skip the tag.
-    write_frame(&mut writer, TAG_INFO, &encode_info(backend.name()))
-        .map_err(|error| format!("send helper info: {error}"))?;
-
-    // Every outbound completion funnels through one channel and one writer, so
-    // worker completions and synchronous cancellation acknowledgements cannot
-    // interleave mid-frame on the socket.
-    //
-    // Bounded, and this bound is the load-bearing part. This is a root process,
-    // and a connected client can make it produce frames faster than it reads
-    // them — cancellation acknowledgements are emitted synchronously, one per
-    // request, whether or not the URB was ever in flight. An unbounded queue
-    // therefore grew without limit for any client that stopped draining its
-    // socket. A full queue now blocks the producer instead, which stalls that
-    // one misbehaving session and nothing else.
-    let (outbound_tx, outbound_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(OUTBOUND_QUEUE_LIMIT);
-
     // A client that never reads would otherwise leave the writer blocked
-    // forever, and the accept loop is serial, so that one session would hold
-    // the helper — and the captured tablet — closed to every later client.
-    // Bound both directions in time.
-    //
-    // These must succeed. Continuing without them silently restores exactly
-    // the unbounded wait they exist to prevent.
+    // forever, with the device held. These must succeed.
     writer
         .set_write_timeout(Some(WRITE_TIMEOUT))
         .map_err(|error| format!("set socket write timeout: {error}"))?;
-    reader
-        .get_ref()
-        .set_read_timeout(Some(FIRST_REQUEST_TIMEOUT))
-        .map_err(|error| format!("set socket read timeout: {error}"))?;
-
-    // The pump owns a socket handle purely so it can end the session. Breaking
-    // out of its loop is not enough: dropping this clone leaves the original
-    // and the reader's clone open, so `run_requests` would stay blocked in
-    // `read_frame` and the session would never reach `device.shutdown()`.
-    let pump_socket = stream
+    let abort_socket = stream
         .try_clone()
         .map_err(|error| format!("clone socket: {error}"))?;
-    let pump = std::thread::spawn(move || {
-        while let Ok(frame) = outbound_rx.recv() {
-            if let Err(error) = write_frame(&mut writer, TAG_COMPLETE, &frame) {
-                eprintln!("arcen-usb-helper: write failed, ending session: {error}");
-                // Whatever went wrong — a timeout, a closed peer, a partial
-                // frame — the stream's framing can no longer be trusted, so
-                // tear the session down rather than leave a desynchronised
-                // client reading garbage.
-                let _ = pump_socket.shutdown(std::net::Shutdown::Both);
-                break;
-            }
-        }
+    let abort: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = abort_socket.shutdown(std::net::Shutdown::Both);
     });
-
-    let drain_device = Arc::clone(&device);
-    let drain_tx = outbound_tx.clone();
-    let drain = std::thread::spawn(move || {
-        while let Ok(frame) = drain_device.next_completion() {
-            if drain_tx.send(frame).is_err() {
-                break;
-            }
-        }
-    });
-
-    let outcome = run_requests(&device, &mut reader, &outbound_tx, stream, &permitted);
-    drop(outbound_tx);
-
-    device.shutdown();
-    // Closing the socket unblocks the pump; dropping the last device reference
-    // makes the shared exporter release the device exactly once, which
-    // releases every interface and restores the macOS driver stack
-    // (`RusbDevice::release`, or the last running transfer if one outlives
-    // the drain).
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    let _ = drain.join();
-    let _ = pump.join();
+    let codec: Arc<dyn UrbCodec> = Arc::new(arcen_protocol::usb_component::ProtocolUrbCodec);
+    let mut reader = PermittedReader {
+        stream,
+        permitted,
+        revocation: &revocation,
+    };
+    let outcome = serve_session(
+        &exporter,
+        &codec,
+        &info,
+        &mut reader,
+        writer,
+        // A real client has asked for something: an established session may
+        // be silent for as long as the device is idle.
+        || {
+            let _ = stream.set_read_timeout(None);
+        },
+        &SessionStop {
+            abort,
+            revocation: Arc::clone(&revocation),
+        },
+    );
     // The Deck's and the Pier's logs carry the same counters
     // (`usb.forward.summary`); this is the device's side of them.
     eprintln!(
         "arcen-usb-helper: forwarding counters {:04x}:{:04x}: {}",
         identity.vendor_id,
         identity.product_id,
-        device.forward_counters().tokens()
+        exporter.forward_counters().tokens()
     );
-    outcome
-}
-
-fn run_requests(
-    device: &PhysicalDevice,
-    reader: &mut impl std::io::Read,
-    outbound: &std::sync::mpsc::SyncSender<Vec<u8>>,
-    socket: &UnixStream,
-    permitted: &impl Fn() -> bool,
-) -> Result<(), String> {
-    let mut deadline_cleared = false;
-    loop {
-        let (tag, payload) = match read_frame(reader) {
-            Ok(framed) => framed,
-            // End of stream is the ordinary way a session finishes. So is the
-            // first-request deadline expiring, which is why that deadline must
-            // not still be armed once a session is genuinely under way.
-            Err(_) => return Ok(()),
-        };
-        // Every request is the console owner's: a user who switched away
-        // loses the device at once, not at the next poll.
-        if !permitted() {
-            return Err("the client no longer owns the console".to_owned());
-        }
-        if !deadline_cleared {
-            // A real client has now asked for something, so it is not the
-            // silent squatter the deadline exists for. Remove it: an
-            // established session may legitimately be silent for as long as
-            // the operator leaves the tablet alone, because the interrupt
-            // transfer it is waiting on stays pending inside this process.
-            socket
-                .set_read_timeout(None)
-                .map_err(|error| format!("clear socket read timeout: {error}"))?;
-            deadline_cleared = true;
-        }
-        match tag {
-            TAG_SUBMIT => {
-                let (header, body) = arcen_protocol::decode_usb_urb_submit(&payload)
-                    .map_err(|error| format!("invalid submit frame: {error:?}"))?;
-                device.submit(header, body)?;
-            }
-            TAG_CANCEL => {
-                let (generation, urb_id) = arcen_protocol::decode_usb_urb_cancel(&payload)
-                    .map_err(|error| format!("invalid cancel frame: {error:?}"))?;
-                // The terminal cancellation completion must reach Deck; the
-                // worker's own late completion is dropped by the tombstone.
-                let frame = device.cancel(generation, urb_id)?;
-                if outbound.send(frame).is_err() {
-                    return Ok(());
-                }
-            }
-            other => return Err(format!("unexpected helper frame tag {other:#04x}")),
-        }
+    // Dropping the last reference releases the device exactly once.
+    drop(exporter);
+    match outcome? {
+        SessionEnd::Closed => Ok(()),
+        SessionEnd::Refused(reason) | SessionEnd::Revoked(reason) => Err(reason),
     }
 }
 

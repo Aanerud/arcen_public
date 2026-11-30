@@ -55,7 +55,7 @@ the head weakened keeps `--gate` closed until its owner acknowledges it
 with `--acknowledge-retired ID`, which the output records. With
 `--format json`, stdout is one JSON document; diagnostics go to stderr.
 
-**12 shared crates, 130 consumer records, 105 distinct paths, 124 validations.**
+**12 shared crates, 131 consumer records, 107 distinct paths, 125 validations.**
 
 ## `arcen-deck-core`
 
@@ -468,7 +468,7 @@ Indirect consumers (reverse-dependency closure, including registered embedding a
 ## `arcen-telemetry`
 
 Owner: Shared/Architecture. Own validation: `shared-telemetry-test`<br>`shared-telemetry-clippy`<br>`shared-observability-conformance`<br>`workspace-boundaries`.
-Indirect consumers (reverse-dependency closure, including registered embedding and source edges): `arcen-iddcx-provider`<br>`arcen-input`<br>`arcen-pam-greeter`<br>`arcen-pier-linux-installer`<br>`arcen-pier-windows-installer`<br>`arcen-protocol`<br>`arcen-region-patch-benchmark`<br>`arcen-usb-client`<br>`arcen-usb-helper`<br>`arcen-usb-service`.
+Indirect consumers (reverse-dependency closure, including registered embedding and source edges): `arcen-iddcx-provider`<br>`arcen-input`<br>`arcen-pam-greeter`<br>`arcen-pier-linux-installer`<br>`arcen-pier-windows-installer`<br>`arcen-protocol`<br>`arcen-region-patch-benchmark`<br>`arcen-usb-helper`<br>`arcen-usb-service`.
 
 | Consumer | Kind | Contracts | Path | Entry points | Build profiles | Validation |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -535,6 +535,7 @@ Indirect consumers (reverse-dependency closure, including registered embedding a
 | `arcen-pier-windows-installer` | embedded (embeds arcen-pier-windows) | `crate` | `windows-installer` (Windows Host) | `packaging/windows/installer/src/main.rs`<br>`packaging/windows/installer/build.rs` | `windows-pier-installer` | `windows-pier-installer-build` |
 | `arcen-session` | normal | `health`<br>`log_policy`<br>`path_signal` | via its own register | — | — | — |
 | `arcen-transport` | normal | `crate`<br>`lifecycle`<br>`lifecycle_fields`<br>`names`<br>`path_signal`<br>`schema` | via its own register | — | — | — |
+| `arcen-usb-client` | dev | `crate` | `windows-usb-forward-lab` (Windows Client) | `clients/windows/usb/client/examples/forward_lab.rs` | `windows-usb-client` | `windows-usb-component-lab` |
 
 ## `arcen-transport`
 
@@ -587,7 +588,8 @@ Indirect consumers (reverse-dependency closure, including registered embedding a
 | `arcen-pier-linux-installer` | embedded (embeds arcen-pier-linux) | `crate` | `linux-installer` (Linux Host) | `packaging/linux/installer/src/main.rs`<br>`packaging/linux/installer/build.rs` | `linux-pier-installer` | `linux-pier-installer-build` |
 | `arcen-pier-macos` | normal | `crate`<br>`descriptor_fixtures`<br>`exporter`<br>`forward_trace`<br>`generic_pen`<br>`generic_pen_tablet`<br>`hid_device_ipc`<br>`hid_host`<br>`hid_publish`<br>`host_pen`<br>`synthetic_device`<br>`tablet_claim`<br>`types`<br>`wacom_intuos5`<br>`wacom_intuos_pen` | `macos-pier-session` (macOS Host) | `hosts/macos/src/bridged_tablet.rs`<br>`hosts/macos/src/session.rs` | `macos-pier` | `macos-pier-test` |
 | `arcen-pier-macos` | normal | `crate`<br>`descriptor_fixtures`<br>`exporter`<br>`forward_trace`<br>`generic_pen`<br>`generic_pen_tablet`<br>`hid_device_ipc`<br>`hid_host`<br>`hid_publish`<br>`host_pen`<br>`synthetic_device`<br>`tablet_claim`<br>`types`<br>`wacom_intuos5`<br>`wacom_intuos_pen` | `macos-pier-native-tablet` (macOS Host) | `hosts/macos/src/bridged_tablet.rs`<br>`hosts/macos/src/input/bridged_hid.rs`<br>`hosts/macos/src/bridged_hid_probe.rs`<br>`hosts/macos/src/stream.rs` | `macos-pier-native-tablet` | `macos-pier-native-tablet-test`<br>`macos-pier-native-tablet-lab` |
-| `arcen-pier-windows` | normal | `crate`<br>`descriptor_fixtures`<br>`forward_trace`<br>`hid_host`<br>`hid_publish`<br>`host_pen_bridge`<br>`types`<br>`wacom_intuos5` | `windows-native-tablet` (Windows Host) | `hosts/windows/src/session.rs` | `windows-pier` | `windows-pier-test`<br>`windows-pier-native-tablet-lab` |
+| `arcen-pier-windows` | normal | `backend`<br>`bridged_device_guard`<br>`crate`<br>`descriptor_fixtures`<br>`device_lifecycle`<br>`exporter`<br>`forward_trace`<br>`hid_admission`<br>`hid_host`<br>`hid_publish`<br>`host_pen_bridge`<br>`ledger`<br>`synthetic`<br>`synthetic_device`<br>`types`<br>`usbip`<br>`usbip_bridge`<br>`usbip_op`<br>`wacom_intuos5`<br>`windows_usbip` | `windows-native-tablet` (Windows Host) | `hosts/windows/src/session.rs` | `windows-pier` | `windows-pier-test`<br>`windows-pier-native-tablet-lab` |
+| `arcen-pier-windows` | normal | `backend`<br>`bridged_device_guard`<br>`crate`<br>`descriptor_fixtures`<br>`device_lifecycle`<br>`exporter`<br>`forward_trace`<br>`hid_admission`<br>`hid_host`<br>`hid_publish`<br>`host_pen_bridge`<br>`ledger`<br>`synthetic`<br>`synthetic_device`<br>`types`<br>`usbip`<br>`usbip_bridge`<br>`usbip_op`<br>`wacom_intuos5`<br>`windows_usbip` | `windows-usb-forward` (Windows Host) | `hosts/windows/src/usb_forward/forwarding.rs`<br>`hosts/windows/src/usb_forward/device.rs`<br>`hosts/windows/src/usb_forward/broker.rs` | `windows-pier` | `windows-pier-test`<br>`windows-pier-usb-forward-lab` |
 | `arcen-pier-windows-installer` | embedded (embeds arcen-pier-windows) | `crate` | `windows-installer` (Windows Host) | `packaging/windows/installer/src/main.rs`<br>`packaging/windows/installer/build.rs` | `windows-pier-installer` | `windows-pier-installer-build` |
 | `arcen-protocol` | normal | `crate`<br>`hid_digitizer`<br>`synthetic`<br>`tablet_claim`<br>`types` | via its own register | — | — | — |
 | `arcen-session` | normal | `crate`<br>`hid_admission` | via its own register | — | — | — |
@@ -716,6 +718,7 @@ Indirect consumers (reverse-dependency closure, including registered embedding a
 | `windows-pier-installer-build` | build | x86_64-pc-windows-msvc | — | yes | recorded evidence | Windows Host |
 | `windows-pier-native-tablet-lab` | hardware | x86_64-pc-windows-msvc | — | yes | recorded evidence | Windows Host |
 | `windows-pier-test` | unit | x86_64-pc-windows-msvc | — | yes | `cargo test --locked --target x86_64-pc-windows-msvc -p arcen-pier-windows` | Windows Host |
+| `windows-pier-usb-forward-lab` | hardware | x86_64-pc-windows-msvc | — | yes | recorded evidence | Windows Host |
 | `windows-session-lab` | hardware | x86_64-pc-windows-msvc | — | yes | recorded evidence | Windows Host |
 | `windows-software-h264-lab` | hardware | x86_64-pc-windows-msvc | — | yes | recorded evidence | Windows Host |
 | `windows-speed-lab` | hardware | x86_64-pc-windows-msvc | — | yes | recorded evidence | Windows Host |
