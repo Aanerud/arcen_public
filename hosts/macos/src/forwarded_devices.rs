@@ -425,15 +425,16 @@ mod attached {
                 reason,
             );
             match self.devices.detach(handle) {
-                DetachOutcome::Detached(forwarded) => {
-                    let device = forwarded.device.clone();
-                    let mut out = self.end_quietly(forwarded, "given back to the Deck", false);
-                    out.extend(self.result(&UsbDeviceResultMsg::refused(
+                DetachOutcome::Detached(mut forwarded) => {
+                    // The Deck released it already: nothing outstanding is
+                    // cancelled on the wire, as on the Linux and Windows
+                    // Piers.
+                    forwarded.session.released("given back to the Deck");
+                    self.result(&UsbDeviceResultMsg::refused(
                         handle,
-                        &device,
+                        &forwarded.device,
                         "given back to the Deck",
-                    )));
-                    out
+                    ))
                 }
                 DetachOutcome::WhenAttached | DetachOutcome::Unknown => Vec::new(),
             }
@@ -498,8 +499,7 @@ mod attached {
         pub fn shutdown(&mut self) {
             self.ending.clear();
             for (_, mut forwarded) in self.devices.drain() {
-                let _ = forwarded.session.end();
-                forwarded.session.notify_ended("the session ended", false);
+                forwarded.session.released("the session ended");
             }
         }
 
@@ -830,9 +830,10 @@ mod attached {
             assert!(matches!(out.first(), Some(Outbound::Text(_))));
             assert!(matches!(out.get(1), Some(Outbound::Binary(_))));
             assert!(devices.owns(generation()));
-            // Given back: its transfer is cancelled, then the answer.
+            // Given back: the Deck released its transfer already, so the
+            // answer alone goes out, no cancellation.
             let out = devices.detach(1, "unticked");
-            assert!(matches!(out.first(), Some(Outbound::Binary(_))));
+            assert_eq!(out.len(), 1);
             assert!(!answer(&out).accepted);
             assert!(!devices.active());
         }

@@ -1086,7 +1086,7 @@ pub const CLIENT_SETTINGS_VERSION: u32 = 4;
 /// - Tablet support unticks a ticked tablet (a Deck from before the device
 ///   list wrote the mode the user chose there);
 /// - Mouse only, which is gone, is Tablet support with a notice
-///   ([`ClientSettings::take_pen_notice`]).
+///   ([`ClientSettings::pen_notice_pending`]).
 ///
 /// The same step runs again for a file an older Deck edited after it (its
 /// `tablet_mode_requested` no longer matches `usb_forward_mode`).
@@ -1657,8 +1657,7 @@ mod tests {
         assert_eq!(out["pen_notice_pending"], true);
         let mut reread = settings(out);
         assert!(reread.pen_notice_pending, "kept until it is shown");
-        assert_eq!(reread.take_pen_notice(), Some(crate::settings::PEN_NOTICE));
-        assert_eq!(reread.take_pen_notice(), None);
+        reread.pen_notice_pending = false;
         assert!(written(&reread).get("pen_notice_pending").is_none());
 
         // Tablet support stays as it is.

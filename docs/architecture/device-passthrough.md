@@ -636,9 +636,10 @@ The recommendation is to keep the numbers if both hosts accept them.
 descriptors from the view, stalls every request to a hidden interface or
 its endpoints, and offers the Pier the view's device class and the kept
 interfaces' report descriptors. A Pier does no rewrite. Interface numbers
-are kept. Lab builds emulate two such devices through the same path
-(`EmulatedHidDevice`: a HID game pad, and the colour panel's composite
-device, whose vendor and DFU interfaces the view hides).
+are kept. Lab builds emulate three such devices through the same path
+(`EmulatedHidDevice`: a HID game pad, a game pad with DualSense ids and its
+own report layout, and the colour panel's composite device, whose vendor and
+DFU interfaces the view hides).
 
 The view also hides any interface with isochronous endpoints (a DualSense's
 audio), which the USB/IP codec refuses anyway

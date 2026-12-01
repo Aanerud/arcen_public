@@ -56,7 +56,10 @@ These are the rules. Why each holds, and how the code meets it, is in
   launcher generates it with `arcen_outputs::edid::generate` from the facts in
   the open request and names it with `CustomEDID` beside `ConnectedMonitor`.
   Never pass EDID bytes across the launcher boundary; pass facts. A display
-  the generator refuses keeps the EDID-less head rather than failing.
+  the generator refuses keeps the EDID-less head rather than failing. Each
+  head of a multi-head session (dedicated or login session) likewise takes
+  its Deck monitor's EDID (`plan_head_edids`, one `CustomEDID` list): a
+  forced head without one lists no mode on a physical board.
 - Capture reports what it encoded: capenc logs `encoded stream truth` from
   each new HEVC SPS, to compare with the Deck's `received stream truth`.
 - Never drop an encoded P-frame to relieve a full send queue while waiting
@@ -86,6 +89,13 @@ These are the rules. Why each holds, and how the code meets it, is in
   launcher's `with_session_input_isolation` classes on every rendered
   configuration. Never add another input device to a session's X server, and
   never let console devices reach a remote desktop.
+- Turn a session's uinput devices off in its X server (`Device Enabled` 0)
+  before destroying them (`InputController::turn_off_in_x`). xf86-input-libinput
+  reads every device through one descriptor registered to the device it
+  turned on first. If that device is destroyed while another is still on,
+  and the desk's devices are off (a private session), the descriptor stays
+  registered to freed memory. Xorg then crashes and takes the whole session
+  with it.
 - The one exception is a Native tablet (ADR 0021). It stays on `seat0`,
   tagged for one display only; the launcher appends, last and after the
   isolation classes, a class ignoring every `arcen_bridge` again and the one
@@ -378,7 +388,12 @@ older deployments may be removed from `/opt/arcen/bin/`.
   (ADR 0025 §10, `session/login_session.rs`, shared
   `console_session::login_session`). Never tie its lifetime to
   a connection or to the Pier's process tree, and never authenticate with
-  `arcen-login` (its stack denies `auth`). Only a complete read of logind's
+  `arcen-login` (its stack denies `auth`). A first sign-in with several
+  monitors creates its X server with one head per monitor from the
+  admitted plan, on the first of the start-time discovered heads in order
+  (`gpu_heads`, shared `console_layout::login_session_heads`); never use a
+  plan's or a live console's head names for an X server Arcen creates, and
+  never start it on one head and expect the console layout to add outputs. Only a complete read of logind's
   sessions proves the account has none (`console::read_sessions` returns a
   shared `console_session::SessionRead`): never turn a `loginctl` failure,
   timeout or partial answer into an empty list; decide with the `*_read`

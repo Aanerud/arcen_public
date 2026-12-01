@@ -18,8 +18,15 @@
 //!   vendor-page report descriptor of
 //!   [`crate::descriptor_fixtures::COLOUR_PANEL_REPORT_ITEMS`]. The HID view
 //!   hides its vendor and DFU interfaces.
+//! - [`EmulatedHidDevice::dualsense_ids`]: a lab game pad that carries a
+//!   `DualSense`'s vendor and product ids (`054c:0ce6`) and nothing else of
+//!   it: its report layout is Arcen's own, so software that reads a
+//!   `DualSense` by its ids misreads it. The ids are what a host matches its
+//!   drivers on, and they are all this device is for: macOS binds
+//!   `IOHIDEventDummyService` to them, not an event driver, so it proves the
+//!   macOS Pier's keep path (ADR 0030 decision 6).
 //!
-//! Both answer the standard and HID class requests a host sends while it
+//! All answer the standard and HID class requests a host sends while it
 //! enumerates and binds a HID driver, carry a serial number string, and
 //! play a scripted input sequence ([`EmulatedHidDevice::script`]).
 
@@ -48,7 +55,6 @@ pub const EMULATED_PANEL_IN: EndpointAddress = EndpointAddress(0x81);
 pub const EMULATED_PANEL_OUT: EndpointAddress = EndpointAddress(0x01);
 /// The game pad's hat switch value for "not pressed" (outside 0–7).
 pub const GAMEPAD_HAT_NULL: u8 = 8;
-
 /// The game pad's report descriptor: Generic Desktop Gamepad with 16
 /// buttons, X, Y, Z and Rz (0–255), and an eight-way hat switch with a null
 /// state, padded to a byte. Report (7 bytes, no report id):
@@ -92,6 +98,67 @@ pub const EMULATED_GAMEPAD_REPORT_DESCRIPTOR: &[u8] = &[
     0xC0, // End Collection
 ];
 
+/// The lab pad with `DualSense` ids: its vendor id (a `DualSense`'s).
+pub const EMULATED_DUALSENSE_VENDOR_ID: u16 = 0x054C;
+/// Its product id (a `DualSense`'s).
+pub const EMULATED_DUALSENSE_PRODUCT_ID: u16 = 0x0CE6;
+/// Its serial number.
+pub const EMULATED_DUALSENSE_SERIAL: &str = "ARCEN-LAB-DUALSENSE-IDS-1";
+/// Its interrupt IN endpoint.
+pub const EMULATED_DUALSENSE_IN: EndpointAddress = EndpointAddress(0x81);
+/// Its input report's length, the report id included.
+pub const EMULATED_DUALSENSE_REPORT_LEN: usize = 64;
+/// Its vendor usage page (Arcen's lab page; not Apple's `0xFF00`).
+pub const EMULATED_LAB_VENDOR_PAGE: u16 = 0xFF42;
+
+/// The lab pad with `DualSense` ids: its report descriptor, Arcen's own,
+/// written from the HID Usage Tables' Generic Desktop, Button and Hat
+/// switch items. Input report 1, 64 bytes with its id:
+/// `[1, buttons 1–8, buttons 9–16, hat | padding, x, y, rx, ry, z, rz,
+/// sequence (u16 LE), 52 bytes of constant padding]`. No output or feature
+/// report.
+pub const EMULATED_DUALSENSE_REPORT_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x05, // Usage (Gamepad)
+    0xA1, 0x01, // Collection (Application)
+    0x85, 0x01, //   Report ID (1)
+    0x05, 0x09, //   Usage Page (Button)
+    0x19, 0x01, //   Usage Minimum (1)
+    0x29, 0x10, //   Usage Maximum (16)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x10, //   Report Count (16)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    0x05, 0x01, //   Usage Page (Generic Desktop)
+    0x09, 0x39, //   Usage (Hat switch)
+    0x25, 0x07, //   Logical Maximum (7)
+    0x75, 0x04, //   Report Size (4)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x42, //   Input (Data,Var,Abs,Null)
+    0x81, 0x03, //   Input (Const): 4 bits of padding
+    0x09, 0x30, //   Usage (X)
+    0x09, 0x31, //   Usage (Y)
+    0x09, 0x33, //   Usage (Rx)
+    0x09, 0x34, //   Usage (Ry)
+    0x09, 0x32, //   Usage (Z)
+    0x09, 0x35, //   Usage (Rz)
+    0x26, 0xFF, 0x00, //   Logical Maximum (255)
+    0x75, 0x08, //   Report Size (8)
+    0x95, 0x06, //   Report Count (6)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    0x06, 0x42, 0xFF, //   Usage Page (Arcen lab vendor page 0xFF42)
+    0x09, 0x01, //   Usage (1): report sequence
+    0x27, 0xFF, 0xFF, 0x00, 0x00, //   Logical Maximum (65535)
+    0x75, 0x10, //   Report Size (16)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    0x75, 0x08, //   Report Size (8)
+    0x95, 0x34, //   Report Count (52)
+    0x81, 0x03, //   Input (Const): padding to 64 bytes
+    0xC0, // End Collection
+];
+
 const REQUEST_GET_STATUS: u8 = 0x00;
 const REQUEST_CLEAR_FEATURE: u8 = 0x01;
 const REQUEST_SET_FEATURE: u8 = 0x03;
@@ -122,11 +189,13 @@ pub enum EmulatedHidKind {
     Gamepad,
     /// [`EmulatedHidDevice::resolve_panel`].
     ResolvePanel,
+    /// [`EmulatedHidDevice::dualsense_ids`].
+    DualSenseIds,
 }
 
 impl EmulatedHidKind {
-    /// Both, in order.
-    pub const ALL: [Self; 2] = [Self::Gamepad, Self::ResolvePanel];
+    /// Every one, in order.
+    pub const ALL: [Self; 3] = [Self::Gamepad, Self::ResolvePanel, Self::DualSenseIds];
 
     /// The name lab tools use (`--usb-emulate gamepad`).
     #[must_use]
@@ -134,6 +203,7 @@ impl EmulatedHidKind {
         match self {
             Self::Gamepad => "gamepad",
             Self::ResolvePanel => "resolve-panel",
+            Self::DualSenseIds => "dualsense-ids",
         }
     }
 
@@ -149,6 +219,7 @@ impl EmulatedHidKind {
         let device = match self {
             Self::Gamepad => gamepad_device_descriptor().to_vec(),
             Self::ResolvePanel => COLOUR_PANEL_DEVICE_DESCRIPTOR.to_vec(),
+            Self::DualSenseIds => dualsense_device_descriptor().to_vec(),
         };
         UsbDeviceId {
             vendor_id: u16::from_le_bytes([device[8], device[9]]),
@@ -163,6 +234,7 @@ impl EmulatedHidKind {
         match self {
             Self::Gamepad => EMULATED_GAMEPAD_SERIAL,
             Self::ResolvePanel => EMULATED_PANEL_SERIAL,
+            Self::DualSenseIds => EMULATED_DUALSENSE_SERIAL,
         }
     }
 
@@ -172,6 +244,7 @@ impl EmulatedHidKind {
         match self {
             Self::Gamepad => EMULATED_GAMEPAD_IN,
             Self::ResolvePanel => EMULATED_PANEL_IN,
+            Self::DualSenseIds => EMULATED_DUALSENSE_IN,
         }
     }
 
@@ -181,6 +254,7 @@ impl EmulatedHidKind {
         match self {
             Self::Gamepad => EmulatedHidDevice::gamepad(),
             Self::ResolvePanel => EmulatedHidDevice::resolve_panel(),
+            Self::DualSenseIds => EmulatedHidDevice::dualsense_ids(),
         }
     }
 
@@ -190,6 +264,7 @@ impl EmulatedHidKind {
         match self {
             Self::Gamepad => gamepad_scripted_sequence(),
             Self::ResolvePanel => panel_scripted_sequence(),
+            Self::DualSenseIds => dualsense_ids_scripted_sequence(),
         }
     }
 }
@@ -227,6 +302,31 @@ impl GamepadState {
         let [low, high] = self.buttons.to_le_bytes();
         [low, high, self.x, self.y, self.z, self.rz, self.hat & 0x0F]
     }
+
+    /// The lab pad with `DualSense` ids' input report 1
+    /// ([`EMULATED_DUALSENSE_REPORT_DESCRIPTOR`]): Rx and Ry centred,
+    /// `sequence` after the axes, the padding zero.
+    #[must_use]
+    pub fn encode_dualsense_ids(self, sequence: u16) -> Vec<u8> {
+        let mut report = vec![0_u8; EMULATED_DUALSENSE_REPORT_LEN];
+        let [low, high] = self.buttons.to_le_bytes();
+        let [sequence_low, sequence_high] = sequence.to_le_bytes();
+        report[..12].copy_from_slice(&[
+            1,
+            low,
+            high,
+            self.hat & 0x0F,
+            self.x,
+            self.y,
+            0x80,
+            0x80,
+            self.z,
+            self.rz,
+            sequence_low,
+            sequence_high,
+        ]);
+        report
+    }
 }
 
 /// One step of a scripted input sequence.
@@ -243,10 +343,31 @@ pub struct EmulatedHidReport {
 /// both ends; Z and Rz to both ends; centred again.
 #[must_use]
 pub fn gamepad_scripted_sequence() -> Vec<EmulatedHidReport> {
-    let step = |phase, state: GamepadState| EmulatedHidReport {
-        phase,
-        report: state.encode().to_vec(),
-    };
+    gamepad_steps()
+        .into_iter()
+        .map(|(phase, state)| EmulatedHidReport {
+            phase,
+            report: state.encode().to_vec(),
+        })
+        .collect()
+}
+
+/// The lab pad with `DualSense` ids' scripted sequence: the game pad's
+/// ([`gamepad_scripted_sequence`]) in its report 1, numbered.
+#[must_use]
+pub fn dualsense_ids_scripted_sequence() -> Vec<EmulatedHidReport> {
+    gamepad_steps()
+        .into_iter()
+        .zip(0_u16..)
+        .map(|((phase, state), sequence)| EmulatedHidReport {
+            phase,
+            report: state.encode_dualsense_ids(sequence),
+        })
+        .collect()
+}
+
+fn gamepad_steps() -> Vec<(&'static str, GamepadState)> {
+    let step = |phase, state: GamepadState| (phase, state);
     let neutral = GamepadState::default();
     let mut steps = vec![step("centred", neutral)];
     for (phase, button) in [
@@ -332,6 +453,26 @@ fn gamepad_device_descriptor() -> [u8; 18] {
     let [pid_lo, pid_hi] = EMULATED_GAMEPAD_PRODUCT_ID.to_le_bytes();
     [
         18, 1, 0x00, 0x02, 0, 0, 0, 64, vid_lo, vid_hi, pid_lo, pid_hi, 0x00, 0x01, 1, 2, 3, 1,
+    ]
+}
+
+fn dualsense_device_descriptor() -> [u8; 18] {
+    let [vid_lo, vid_hi] = EMULATED_DUALSENSE_VENDOR_ID.to_le_bytes();
+    let [pid_lo, pid_hi] = EMULATED_DUALSENSE_PRODUCT_ID.to_le_bytes();
+    [
+        18, 1, 0x00, 0x02, 0, 0, 0, 64, vid_lo, vid_hi, pid_lo, pid_hi, 0x00, 0x01, 1, 2, 3, 1,
+    ]
+}
+
+fn dualsense_configuration_descriptor() -> Vec<u8> {
+    let [report_lo, report_hi] = u16::try_from(EMULATED_DUALSENSE_REPORT_DESCRIPTOR.len())
+        .unwrap_or(u16::MAX)
+        .to_le_bytes();
+    vec![
+        9, 2, 34, 0, 1, 1, 0, 0x80, 250, // configuration
+        9, 4, 0, 0, 1, 3, 0, 0, 0, // HID interface, no boot protocol
+        9, 0x21, 0x11, 0x01, 0, 1, 0x22, report_lo, report_hi, // HID 1.11
+        7, 5, 0x81, 3, 64, 0, 4, // interrupt IN 1, 64 bytes, 4 ms
     ]
 }
 
@@ -439,6 +580,29 @@ impl EmulatedHidDevice {
             idle_rate: 0,
             protocol: 1,
             last_input: GamepadState::default().encode().to_vec(),
+            outputs: 0,
+        }
+    }
+
+    /// The lab pad with `DualSense` ids (see the module docs).
+    #[must_use]
+    pub fn dualsense_ids() -> Self {
+        Self {
+            kind: EmulatedHidKind::DualSenseIds,
+            device: dualsense_device_descriptor().to_vec(),
+            configuration: dualsense_configuration_descriptor(),
+            reports: vec![(0, EMULATED_DUALSENSE_REPORT_DESCRIPTOR)],
+            strings: [
+                "Arcen lab",
+                "Pad with DualSense ids (lab)",
+                EMULATED_DUALSENSE_SERIAL,
+            ],
+            interrupt_in: vec![EMULATED_DUALSENSE_IN],
+            interrupt_out: Vec::new(),
+            configuration_value: 0,
+            idle_rate: 0,
+            protocol: 1,
+            last_input: GamepadState::default().encode_dualsense_ids(0),
             outputs: 0,
         }
     }

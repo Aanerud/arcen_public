@@ -1677,8 +1677,12 @@ async fn with_live_console_heads(cfg: Arc<Config>) -> Arc<Config> {
                 "console outputs read from the console's X server for this sign-in"
             );
             let mut config = (*cfg).clone();
-            config.multi_monitor.heads =
-                arcen_outputs::console_layout::default_forced_heads(live.monitors);
+            // The discovered names, so a plan built on this inventory never
+            // names a head the board lacks.
+            config.multi_monitor.heads = arcen_outputs::console_layout::console_inventory_heads(
+                live.monitors,
+                &cfg.multi_monitor.gpu_heads,
+            );
             Arc::new(config)
         }
         Err(error) => {
@@ -2543,6 +2547,7 @@ where
         pam_service: cfg.pam_service.clone(),
         display: cfg.session_display.clone(),
         gpu_head: cfg.session_gpu_head.clone(),
+        gpu_heads: cfg.multi_monitor.gpu_heads.clone(),
         xorg_binary: cfg.xorg_bin.clone(),
         xorg_config_template: cfg.xorg_config_template.clone(),
         runtime_root: cfg.session_runtime_root.clone(),

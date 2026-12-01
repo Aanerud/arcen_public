@@ -149,13 +149,37 @@ fn a_forwarded_pad_reports_to_its_published_device_only_after_the_hosts_check() 
     assert_eq!(deck.held.len(), 1);
     assert_eq!(deck.report(&mut session, &[0x01; 6]), [(0, vec![0x01; 6])]);
     assert_eq!(deck.report(&mut session, &[0x02; 6]), [(0, vec![0x02; 6])]);
-    // Given back: the outstanding transfer is cancelled, once.
+    // Ended by this host with the Deck still there: the outstanding
+    // transfer is cancelled, once.
     let cancels = session.end();
     assert_eq!(cancels.len(), 1);
     assert_eq!(
         cancels[0].first(),
         Some(&(FrameType::UsbBridgeUrbCancel as u8))
     );
+    assert!(session.end().is_empty());
+}
+
+#[test]
+fn a_device_the_deck_released_ends_without_a_cancellation() {
+    let mut deck = Deck::new();
+    let generation = AttachmentGeneration::new(NonZeroU64::new(0x54).unwrap());
+    let (mut session, first) = ForwardedHidSession::start(
+        &deck.claim(),
+        HidPublishPolicy::GameAndVendorOnly,
+        generation,
+        Instant::now(),
+        None,
+    )
+    .unwrap();
+    let (publish, _) = deck.run(&mut session, first.frames);
+    assert!(publish.is_some());
+    let step = session.devices_created(Instant::now()).unwrap();
+    let _ = deck.run(&mut session, step.frames);
+    assert_eq!(deck.held.len(), 1, "an input transfer is outstanding");
+    // Given back by the Deck: the transfer ended there; nothing goes out
+    // now, and nothing is left for a later end to cancel.
+    session.released("given back to the Deck");
     assert!(session.end().is_empty());
 }
 

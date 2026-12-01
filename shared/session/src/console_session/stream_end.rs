@@ -77,6 +77,11 @@ pub enum StreamEnd {
     TransportLost,
     /// The host failed while streaming.
     Failed,
+    /// The session whose lock screen was served was unlocked: the Deck
+    /// follows it into the desktop as from a sign-in screen
+    /// (`ServerHelloMsg::login_window`), and the session is not locked
+    /// behind it ([`Departure::SignedInAtLockScreen`]).
+    SignedIn,
 }
 
 impl StreamEnd {
@@ -102,27 +107,33 @@ impl StreamEnd {
             Self::CaptureStopped => "capture_stopped",
             Self::TransportLost => "transport_error",
             Self::CaptureStartFailed | Self::Failed => "failed",
+            Self::SignedIn => "signed_in",
         }
     }
 
     /// The close reason the Deck is sent before the hand-back, or `None`
     /// when the Deck already knows (it left, or its transport did) or the
-    /// stream ended cleanly.
+    /// stream ended cleanly. A session unlocked at its lock screen closes
+    /// without one, as a sign-in screen does when someone signs in: that
+    /// close is what the Deck follows into the desktop.
     #[must_use]
     pub const fn deck_reason(self) -> Option<&'static str> {
         match self {
             Self::CaptureStopped => Some(DECK_REASON_SHARING_STOPPED),
             Self::CaptureStartFailed => Some(DECK_REASON_CAPTURE_START_FAILED),
-            Self::Completed | Self::TransportLost | Self::Failed => None,
+            Self::Completed | Self::TransportLost | Self::Failed | Self::SignedIn => None,
         }
     }
 
     /// Why the Deck's attachment ended, for the hand-back. Every ending
-    /// locks the session (ADR 0025: disconnect locks, never ends).
+    /// locks the session (ADR 0025: disconnect locks, never ends), except a
+    /// session unlocked at its lock screen, which the Deck follows into the
+    /// desktop under the hand-over's guard.
     #[must_use]
     pub const fn departure(self) -> Departure {
         match self {
             Self::CaptureStopped => Departure::CaptureStopped,
+            Self::SignedIn => Departure::SignedInAtLockScreen,
             Self::Completed | Self::CaptureStartFailed | Self::TransportLost | Self::Failed => {
                 Departure::DeckLeft
             }
@@ -132,7 +143,7 @@ impl StreamEnd {
     /// Whether the host failed: the process reports a failed session.
     #[must_use]
     pub const fn is_failure(self) -> bool {
-        !matches!(self, Self::Completed)
+        !matches!(self, Self::Completed | Self::SignedIn)
     }
 }
 
@@ -254,6 +265,22 @@ mod tests {
             assert_eq!(end.departure(), Departure::CaptureStopped);
             assert!(end.departure().locks_session());
         }
+    }
+
+    #[test]
+    fn an_unlocked_lock_screen_closes_quietly_and_is_not_locked_behind() {
+        // Decided by the host's unlock watch, not by the streamer.
+        let end = StreamEnd::SignedIn;
+        assert_eq!(end.reason_class(), "signed_in");
+        assert_eq!(end.deck_reason(), None, "the Deck follows a plain close");
+        assert!(!end.is_failure());
+        assert_eq!(leave_departure(Some(end)), Departure::SignedInAtLockScreen);
+        assert!(!end.departure().locks_session());
+        let steps = leave_steps(Some(end), &DETACH_STEPS);
+        assert_eq!(
+            steps.first(),
+            Some(&LeaveStep::Detach(DetachStep::LockSession))
+        );
     }
 
     #[test]

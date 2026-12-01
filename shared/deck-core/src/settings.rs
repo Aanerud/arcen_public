@@ -752,8 +752,9 @@ pub struct ClientSettings {
     pub tablet_mode_requested: TabletModeMsg,
     /// Settings › USB forwarding: the one device forwarded to the host.
     pub usb_forward: crate::hid_devices::ForwardChoice,
-    /// The settings held Mouse only, which is gone: the Deck says so once
-    /// ([`Self::take_pen_notice`]).
+    /// The settings held Mouse only, which is gone: Home says so once,
+    /// and the flag clears on the frame that draws it
+    /// (`screens::home::show_pending_pen_notice`).
     pub pen_notice_pending: bool,
     /// What the pen's barrel buttons click on the host (Tablet support).
     pub pen_buttons: arcen_input::pen_buttons::PenButtonSettings,
@@ -960,12 +961,6 @@ impl SystemShortcutCapture {
 pub const PEN_NOTICE: &str = "Your pen now works as a pen. Mouse only is gone.";
 
 impl ClientSettings {
-    /// The once-only notice for settings that held Mouse only, cleared as
-    /// it is taken; save the settings afterwards.
-    pub fn take_pen_notice(&mut self) -> Option<&'static str> {
-        std::mem::take(&mut self.pen_notice_pending).then_some(PEN_NOTICE)
-    }
-
     /// Sets the forwarded devices and the tablet mode that follows from
     /// them.
     pub fn set_usb_forward(&mut self, choice: crate::hid_devices::ForwardChoice) {

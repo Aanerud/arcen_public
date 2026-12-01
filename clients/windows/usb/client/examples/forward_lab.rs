@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! forward_lab <host> [port] --pin-sha256 FP [--seconds N] [--state] [--log-dir DIR]
-//!             [--usb-forward gamepad|resolve-panel[,…]]
+//!             [--usb-forward gamepad|resolve-panel|dualsense-ids[,…]]
 //! ```
 //!
 //! `--usb-forward` ticks a forwarded device instead of asking for Native
@@ -361,7 +361,7 @@ mod lab {
                     .split(',')
                     .map(|name| {
                         EmulatedHidKind::parse(name).ok_or_else(|| {
-                            format!("--usb-forward {name}: gamepad or resolve-panel")
+                            format!("--usb-forward {name}: gamepad, resolve-panel or dualsense-ids")
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()

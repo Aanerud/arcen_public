@@ -544,6 +544,20 @@ answered while somebody is logged in.
   (`console::console_is_ours`, shared `console_still_ours`: the console
   user, or this session's own `kCGSessionOnConsoleKey`), so a failed read
   never skips the lock.
+* **A locked session is a sign-in surface** (ADR 0025 §15, PD-045, shared
+  `lock_screen_sign_in`). A `CGVirtualDisplay` made while the session is
+  locked cannot be removed until that lock ends (the window server answers
+  "not found"; the display outlives its process). So a Deck that attaches
+  to a locked session gets the existing display, no virtual display (a
+  Match My Layout request gets its primary monitor there, the rest omitted:
+  `multi_monitor::admit_on_existing_display`), and a hello that says
+  `login_window`; the unlock (read twice, on the console)
+  ends the attachment as `Departure::SignedInAtLockScreen`, which does not
+  lock, and the Deck follows it into the desktop. The desk stays private and
+  the lock guard armed through the hand-over (`hold_handover`); no Deck of
+  the account back within `HANDOVER_GUARD` locks the session. A Deck that
+  comes back takes it (`HandoverTakeover`) and commits only once it streams;
+  any earlier end locks first (`abandon`, or the drop).
 * **Stop Sharing ends the attachment, never the session.** Since macOS 14
   every `ScreenCaptureKit` stream shows the system's "Currently Sharing"
   menu-bar item with **Stop Sharing**, which anyone at the desk or on the

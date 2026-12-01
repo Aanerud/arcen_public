@@ -262,8 +262,14 @@ impl Default for SessionPolicy {
 // would mean two owners each removing it on drop.
 #[derive(Debug)]
 pub struct Handshake {
-    /// This session serves the login window rather than a user's desktop.
+    /// This session serves the login window rather than a user's desktop,
+    /// or a locked session's lock screen as one ([`Self::lock_screen`]).
     pub login_window: bool,
+    /// This session serves a signed-in user's locked session at its lock
+    /// screen as a sign-in surface (shared
+    /// `console_session::lock_screen_sign_in`): no virtual display was made
+    /// for it, its hello says `login_window`, and the unlock ends it.
+    pub lock_screen: bool,
     /// This session's hold on the host's one session slot, taken after the
     /// password was proved and released when the handshake is dropped.
     pub admission: Option<AdmissionGuard>,
@@ -1518,6 +1524,7 @@ async fn perform_application_handshake(
         admitted_video,
         multi_monitor,
         deck_desk_privacy,
+        lock_screen,
     ) = authenticate(
         socket,
         &advertised,
@@ -1562,8 +1569,20 @@ async fn perform_application_handshake(
             "client display colour contract"
         );
     }
+    // A locked session is served at its lock screen on the display it
+    // already has: a display made while it is locked cannot be removed until
+    // it is unlocked (`lock_screen_sign_in`).
+    if lock_screen {
+        advertised.login_window = true;
+        tracing::info!(
+            target: arcen_telemetry::names::target::SESSION,
+            multi_monitor_requested = requested_multi_monitor.is_some(),
+            "the session is locked: its lock screen is served as a sign-in surface on the \
+             existing display, and the Deck follows the unlock into the desktop"
+        );
+    }
     let single_monitor_session = requested_multi_monitor.is_none();
-    let arranged = if single_monitor_session {
+    let arranged = if single_monitor_session && !lock_screen {
         requested_desktop.arrange(
             advertised.display_id,
             admitted_video.session_fps(),
@@ -1590,8 +1609,9 @@ async fn perform_application_handshake(
     // this session will actually be served. Resolving after would let the host
     // advertise one contract and start another.
     let headroom = crate::displays::potential_headroom(display_id);
-    let mut hdr_output = hdr_is_proven(pq_requested, headroom);
-    if requested_multi_monitor.is_some() {
+    // A lock screen is a sign-in surface, served SDR.
+    let mut hdr_output = !lock_screen && hdr_is_proven(pq_requested, headroom);
+    if requested_multi_monitor.is_some() && !lock_screen {
         // In Match My Layout every monitor gets its own virtual display and HDR
         // proof is per display after creation, so the primary physical display
         // must not decide the session's video tier.
@@ -1634,7 +1654,7 @@ async fn perform_application_handshake(
         )
     };
     let (multi_monitor, multi_monitor_displays) = match multi_monitor {
-        Some((plan, displays)) => (Some(plan), Some(displays)),
+        Some((plan, displays)) => (Some(plan), displays),
         None => (None, None),
     };
     // A multi-monitor session states its primary monitor's own rate.
@@ -1802,7 +1822,8 @@ async fn perform_application_handshake(
         cursor_mode: input_mode_results.cursor.active,
         input_mode_results,
         admission,
-        login_window: policy.login_window,
+        login_window: policy.login_window || lock_screen,
+        lock_screen,
         authenticated_timezone,
         refine,
         desk_privacy: policy.desk_privacy_plan(deck_desk_privacy),
@@ -2561,11 +2582,26 @@ struct AuthenticatedCursor {
 /// correct password, and does so in a way that looks exactly like a bad
 /// password, which is why this is separated out and tested directly.
 #[must_use]
+/// Whether a signed-in user's agent (`serving_uid`) serves this attachment
+/// at the session's lock screen (shared `lock_screen_sign_in`): the
+/// session reads as locked. Never the login window or `serve`, which serve
+/// no account of their own.
+fn serves_lock_screen(serving_uid: Option<u32>) -> bool {
+    let signed_in_user = serving_uid.is_some();
+    arcen_session::console_session::lock_screen_sign_in::serves_lock_screen(
+        signed_in_user,
+        signed_in_user
+            .then(crate::screen_lock::screen_is_locked)
+            .flatten(),
+    )
+}
+
 /// Match My Layout's plan and the virtual displays it runs on, when the Deck
-/// asked for it.
+/// asked for it; no displays when it is served on the session's own display
+/// at the lock screen ([`admit_lock_screen_monitor`]).
 type AdmittedMultiMonitor = Option<(
     crate::multi_monitor::MacOsMultiMonitorPlan,
-    crate::multi_monitor::MacOsVirtualDisplays,
+    Option<crate::multi_monitor::MacOsVirtualDisplays>,
 )>;
 
 /// Whether `ARCEN_HDR_PANEL=sdr` asks for an HDR request to be served on an
@@ -2617,6 +2653,59 @@ fn admit_multi_monitor(
         pq_requested,
         force_sdr_panel(),
     )
+    .map(|admitted| admitted.map(|(plan, displays)| (plan, Some(displays))))
+    .map_err(|error| error.to_string())
+}
+
+/// Admits a Match My Layout request at a locked session's lock screen
+/// (`lock_screen_sign_in`): the Deck's primary monitor is served on the
+/// session's own main display, as it is, and no display is made; every other
+/// monitor is omitted, which the Deck reports. SDR: a lock screen proves no
+/// HDR. The Deck asks for its whole layout again when it follows the unlock.
+///
+/// # Errors
+///
+/// The reason the layout cannot be served.
+fn admit_lock_screen_monitor(
+    capabilities: &AdvertisedCapabilities,
+    request: Option<&arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
+    video: &AdmittedInitialVideo,
+) -> Result<AdmittedMultiMonitor, String> {
+    if request.is_none() {
+        return Ok(None);
+    }
+    let resolved = plan_initial_video(video.clone(), capabilities, false);
+    let stream_rate = arcen_media::video::served_stream_rate(
+        resolved.frame_rate,
+        resolved.fps,
+        arcen_media::video::FrameRateBasis::Encoder,
+    );
+    let monitor_fps = |client_display_id: &str| {
+        monitor_rate_for(
+            stream_rate,
+            resolved.requested_pipeline,
+            &video.monitor_refresh_hz,
+            client_display_id,
+        )
+        .fps
+    };
+    let main = crate::displays::probe()
+        .ok()
+        .and_then(|displays| {
+            displays
+                .into_iter()
+                .find(|display| display.display_id == capabilities.display_id)
+        })
+        .ok_or_else(|| "the session's main display could not be read".to_owned())?;
+    crate::multi_monitor::admit_on_existing_display(
+        capabilities.multi_monitor_v1.as_ref(),
+        request,
+        resolved.plan,
+        resolved.codec,
+        &monitor_fps,
+        main,
+    )
+    .map(|plan| plan.map(|plan| (plan, None)))
     .map_err(|error| error.to_string())
 }
 
@@ -2676,6 +2765,7 @@ async fn authenticate(
         AdmittedInitialVideo,
         AdmittedMultiMonitor,
         arcen_session::console_session::desk_privacy::DeckDeskPrivacy,
+        bool,
     ),
     HandshakeError,
 > {
@@ -2835,13 +2925,19 @@ async fn authenticate(
     // is answered, as the Linux Pier admits its topology: a layout this host
     // cannot build is refused with its reason (`multi_monitor_refused`), not
     // closed without a word after "authenticated".
+    // Read once the account is proved, before any display is made.
+    let lock_screen = outcome.is_ok() && serves_lock_screen(serving_uid);
     let outcome = match outcome {
-        Ok((authenticated, admission, video)) => match admit_multi_monitor(
-            capabilities,
-            response.initial_video.as_ref(),
-            response.multi_monitor_v1.as_ref(),
-            &video,
-        ) {
+        Ok((authenticated, admission, video)) => match if lock_screen {
+            admit_lock_screen_monitor(capabilities, response.multi_monitor_v1.as_ref(), &video)
+        } else {
+            admit_multi_monitor(
+                capabilities,
+                response.initial_video.as_ref(),
+                response.multi_monitor_v1.as_ref(),
+                &video,
+            )
+        } {
             Ok(multi_monitor) => Ok((authenticated, admission, video, multi_monitor)),
             Err(detail) => {
                 drop(admission);
@@ -2911,6 +3007,7 @@ async fn authenticate(
             arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
                 response.desk_privacy_request.as_deref(),
             ),
+            lock_screen,
         )),
         Err(failure) => Err(HandshakeError::Rejected(failure)),
     }

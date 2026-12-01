@@ -353,17 +353,10 @@ impl Launcher {
         let decode_report = probe_decode_report(&services);
         let repository = ClientConfigRepository::new(services.directories().config);
         let mut status = "Ready".to_owned();
-        let mut settings = load_client_settings(&repository).unwrap_or_else(|error| {
+        let settings = load_client_settings(&repository).unwrap_or_else(|error| {
             status = format!("Settings were not loaded: {error}");
             ClientSettings::default()
         });
-        // Settings that held Mouse only say once that it is gone.
-        if let Some(notice) = settings.take_pen_notice() {
-            let _ = save_client_settings(&repository, &settings);
-            if status == "Ready" {
-                notice.clone_into(&mut status);
-            }
-        }
         // As on the Mac: the saved "Log level" applies to the logging the
         // process started with (ARCEN_LOG_LEVEL or the default).
         arcen_deck_core::logging::set_level(settings.log_level.profile());
@@ -1023,6 +1016,14 @@ impl Launcher {
              Anyone able to intercept the connection can read and control \
              this session.",
             );
+        // Settings that held Mouse only say once, on Home, that it is gone.
+        if arcen_deck_core::screens::home::show_pending_pen_notice(
+            &mut self.settings.pen_notice_pending,
+            &mut self.home_notice,
+        ) && let Err(error) = save_client_settings(&self.repository, &self.settings)
+        {
+            tracing::warn!(%error, "settings were not saved after the pen notice");
+        }
         let mut state = HomeViewState {
             direct: &mut self.direct,
             saved_connections: &self.saved,

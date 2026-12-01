@@ -143,6 +143,9 @@ pub struct LauncherConfig {
     pub pam_service: String,
     pub display: String,
     pub gpu_head: String,
+    /// The GPU's own heads from start-time discovery (or configuration), in
+    /// order: the only heads a login session's X server may take.
+    pub gpu_heads: Vec<String>,
     pub xorg_binary: PathBuf,
     pub xorg_config_template: PathBuf,
     pub runtime_root: PathBuf,
@@ -421,7 +424,7 @@ impl SessionDisplayMsg {
 /// for this one same-host, same-build-version local process boundary, never
 /// sent to a client.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct MultiHeadPlanMsg {
+pub(crate) struct MultiHeadPlanMsg {
     #[serde(default = "dedicated_xorg_backend")]
     backend: crate::display::topology::LinuxTopologyBackend,
     generation: u64,
@@ -469,7 +472,26 @@ const fn default_refresh_hz() -> u32 {
 }
 
 impl MultiHeadPlanMsg {
-    fn from_plan(plan: &crate::display::topology::LinuxTopologyPlan) -> Self {
+    /// The same plan with its monitors on `heads`, in order (one each).
+    pub(crate) fn on_heads(mut self, heads: &[String]) -> Option<Self> {
+        if heads.len() != self.monitors.len() {
+            return None;
+        }
+        for (monitor, head) in self.monitors.iter_mut().zip(heads) {
+            monitor.head.clone_from(head);
+        }
+        Some(self)
+    }
+
+    /// The GPU head each monitor was assigned, in the plan's order.
+    pub(crate) fn heads(&self) -> Vec<&str> {
+        self.monitors
+            .iter()
+            .map(|monitor| monitor.head.as_str())
+            .collect()
+    }
+
+    pub(crate) fn from_plan(plan: &crate::display::topology::LinuxTopologyPlan) -> Self {
         Self {
             backend: plan.backend,
             generation: plan.generation.get(),
@@ -493,7 +515,9 @@ impl MultiHeadPlanMsg {
     /// produced via [`MultiHeadPlanMsg::from_plan`], but rejected
     /// defensively rather than panicking on malformed input crossing this
     /// privileged process's stdin boundary.
-    fn into_plan(self) -> Result<crate::display::topology::LinuxTopologyPlan, LauncherError> {
+    pub(crate) fn into_plan(
+        self,
+    ) -> Result<crate::display::topology::LinuxTopologyPlan, LauncherError> {
         let generation = arcen_media::TopologyGeneration::new(self.generation)
             .map_err(|_| LauncherError::XorgConfig)?;
         let monitors = self
@@ -1172,6 +1196,12 @@ impl AuthenticatedLauncher {
             .arg(&config.display)
             .arg("--gpu-head")
             .arg(&config.gpu_head)
+            .args(
+                (!config.gpu_heads.is_empty())
+                    .then(|| [GPU_HEADS_FLAG.to_owned(), config.gpu_heads.join(",")])
+                    .into_iter()
+                    .flatten(),
+            )
             .arg("--xorg-bin")
             .arg(&config.xorg_binary)
             .arg("--xorg-config-template")
@@ -2054,7 +2084,7 @@ fn console_layout_requests(
 /// layout or not: the shared `connect_layout::console_layout_ask`, in
 /// requests.
 #[cfg(target_os = "linux")]
-fn deck_console_layout(
+pub(super) fn deck_console_layout(
     plan: Option<&MultiHeadPlanMsg>,
     display: Option<&SessionDisplayMsg>,
     match_layout: bool,
@@ -2904,6 +2934,7 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
     let pam_service = required_argument(args, "--pam-service")?;
     let display = required_argument(args, "--display")?;
     let gpu_head = required_argument(args, "--gpu-head")?;
+    let gpu_heads = parse_gpu_heads(argument_value(args, GPU_HEADS_FLAG).as_deref())?;
     let xorg_binary = PathBuf::from(required_argument(args, "--xorg-bin")?);
     let xorg_config_template = PathBuf::from(required_argument(args, "--xorg-config-template")?);
     let runtime_root = PathBuf::from(required_argument(args, "--runtime-root")?);
@@ -3091,11 +3122,13 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
             xorg_config_template: xorg_config_template.clone(),
             runtime_root: runtime_root.clone(),
             gpu_head: gpu_head.clone(),
+            gpu_heads: gpu_heads.clone(),
             reserved_display: display.clone(),
             desktop: desktop.clone(),
             default_desktop: default_desktop.clone(),
             depth: x11_desktop_depth.map(arcen_media::video::DesktopDepth::x11_depth),
             display: open.display.clone(),
+            multi_head: open.multi_monitor.clone(),
         };
         return run_console(
             &identity,
@@ -5167,6 +5200,37 @@ fn with_console_input(config: &str) -> String {
     rendered
 }
 
+/// A session X server's configuration before its screen is sized: the
+/// plan's heads, one per monitor, or the template's one head, each naming
+/// the EDID file `edids` gives it, then the seat's input rule and
+/// `DontZap`. The same for a dedicated desktop and a login session (ADR
+/// 0025 §10).
+#[cfg(target_os = "linux")]
+pub(super) fn session_xorg_config(
+    template_text: &str,
+    gpu_head: &str,
+    plan: Option<&crate::display::topology::LinuxTopologyPlan>,
+    edids: &[(&str, &Path)],
+    seat: XorgSeat,
+    x_display: &str,
+) -> Result<String, LauncherError> {
+    let config_text = match plan {
+        Some(plan) => super::xorg_multihead::render_multi_head_xorg_config(template_text, plan)
+            .map_err(|_| LauncherError::XorgConfig)?,
+        None => render_xorg_config(template_text, gpu_head)?,
+    };
+    let config_text = if edids.is_empty() {
+        config_text
+    } else {
+        with_custom_edids(&config_text, edids)?
+    };
+    let config_text = match seat {
+        XorgSeat::Dedicated => with_session_input_isolation(&config_text, x_display)?,
+        XorgSeat::Console { .. } => with_console_input(&config_text),
+    };
+    Ok(with_dont_zap(&config_text))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) struct PreparedDedicatedXorg {
     display_number: u16,
@@ -5175,8 +5239,9 @@ pub(super) struct PreparedDedicatedXorg {
     config_text: String,
     /// The NVIDIA GPU `config_text` names, when the host has it.
     gpu_pci: Option<arcen_outputs::PciAddress>,
-    /// The EDID the configuration's `CustomEDID` names, written beside it.
-    edid: Option<Vec<u8>>,
+    /// The EDIDs the configuration's `CustomEDID` names, by file name in
+    /// the session directory, written beside it.
+    edids: Vec<(String, Vec<u8>)>,
     /// The topology this attempt applies, cloned out of the caller's plan so
     /// the binding -- not the provider -- owns it for `verify`.
     plan: super::output_provider::DedicatedXorgPlan,
@@ -5300,31 +5365,39 @@ impl arcen_outputs::OutputProvider for DedicatedXorgProvider<'_> {
             self.template,
             &template_text,
         );
-        let config_text = match plan.as_ref() {
-            Some(plan) => {
-                super::xorg_multihead::render_multi_head_xorg_config(&template_text, plan)
-                    .map_err(|_| LauncherError::XorgConfig)?
-            }
-            None => render_xorg_config(&template_text, self.gpu_head)?,
+        let head_edids: Vec<(String, [u8; 128])> = match plan.as_ref() {
+            Some(plan) => plan_head_edids(plan),
+            None => self
+                .edid
+                .map(|edid| (self.gpu_head.to_owned(), *edid))
+                .into_iter()
+                .collect(),
         };
-        let (config_text, edid) = match (plan.as_ref(), self.edid) {
-            (None, Some(edid)) => {
-                let path = self
-                    .runtime_root
-                    .join(self.session_id)
-                    .join(SESSION_EDID_FILE);
+        let session_dir = self.runtime_root.join(self.session_id);
+        let edid_files: Vec<(&str, PathBuf)> = head_edids
+            .iter()
+            .map(|(head, _)| {
                 (
-                    with_custom_edid(&config_text, self.gpu_head, &path)?,
-                    Some(edid.to_vec()),
+                    head.as_str(),
+                    session_dir.join(head_edid_file(plan.is_some(), head)),
                 )
-            }
-            _ => (config_text, None),
-        };
-        let config_text = match self.seat {
-            XorgSeat::Dedicated => with_session_input_isolation(&config_text, self.x_display)?,
-            XorgSeat::Console { .. } => with_console_input(&config_text),
-        };
-        let config_text = with_dont_zap(&config_text);
+            })
+            .collect();
+        let config_text = session_xorg_config(
+            &template_text,
+            self.gpu_head,
+            plan.as_ref(),
+            &edid_files
+                .iter()
+                .map(|(head, path)| (*head, path.as_path()))
+                .collect::<Vec<_>>(),
+            self.seat,
+            self.x_display,
+        )?;
+        let edids = head_edids
+            .iter()
+            .map(|(head, edid)| (head_edid_file(plan.is_some(), head), edid.to_vec()))
+            .collect();
         // A multi-head plan already sized its own `Virtual`.
         // A single head's `Virtual` is raised to the served display if the
         // template's is smaller, never lowered: later resizes and larger
@@ -5354,7 +5427,7 @@ impl arcen_outputs::OutputProvider for DedicatedXorgProvider<'_> {
             vt: self.seat.vt(),
             config_text,
             gpu_pci,
-            edid,
+            edids,
             plan: plan.clone(),
             session_log_id: context.session_log_id().clone(),
         })
@@ -5627,8 +5700,8 @@ impl DedicatedXorg {
         let config_path = session_dir.join("xorg.conf");
         std::fs::write(&config_path, &prepared.config_text)?;
         std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))?;
-        if let Some(edid) = &prepared.edid {
-            let edid_path = session_dir.join(SESSION_EDID_FILE);
+        for (file, edid) in &prepared.edids {
+            let edid_path = session_dir.join(file);
             std::fs::write(&edid_path, edid)?;
             std::fs::set_permissions(&edid_path, std::fs::Permissions::from_mode(0o600))?;
         }
@@ -6053,15 +6126,116 @@ fn read_secure_xorg_template(path: &Path) -> Result<String, LauncherError> {
 /// The session EDID's file name in the session directory.
 const SESSION_EDID_FILE: &str = "edid.bin";
 
+/// The GPU's own heads, comma-separated, in discovery order (launcher and
+/// `login-session` arguments).
+pub(crate) const GPU_HEADS_FLAG: &str = "--gpu-heads";
+
+/// The heads of [`GPU_HEADS_FLAG`]: none when absent, refused unless every
+/// one is a distinct NVIDIA `DFP-N` token (shared
+/// `console_layout::gpu_heads`).
+pub(crate) fn parse_gpu_heads(value: Option<&str>) -> Result<Vec<String>, LauncherError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let heads: Vec<String> = value.split(',').map(str::to_owned).collect();
+    if heads.len() > 8 {
+        return Err(LauncherError::Protocol);
+    }
+    arcen_outputs::console_layout::gpu_heads(&heads)
+        .map(<[String]>::to_vec)
+        .ok_or(LauncherError::Protocol)
+}
+
+/// The EDID file name of `head` in the session directory: the single head's
+/// is [`SESSION_EDID_FILE`], each head of a multi-head session its own.
+#[cfg(target_os = "linux")]
+pub(super) fn head_edid_file(multi_head: bool, head: &str) -> String {
+    if multi_head {
+        format!("edid-{head}.bin")
+    } else {
+        SESSION_EDID_FILE.to_owned()
+    }
+}
+
+/// The EDID each head of a multi-head session takes: its Deck monitor's
+/// native raster and size, at the refresh the head runs at (a dedicated
+/// desktop's heads at [`DEDICATED_XORG_HEAD_REFRESH_HZ`], a console's at
+/// the refresh its layout asks for). A forced head without an EDID lists
+/// no mode on a physical board, as a single head's would. A monitor the
+/// generator refuses keeps an EDID-less head, as a single head does.
+///
+/// [`DEDICATED_XORG_HEAD_REFRESH_HZ`]: crate::display::topology::DEDICATED_XORG_HEAD_REFRESH_HZ
+#[cfg(target_os = "linux")]
+pub(super) fn plan_head_edids(
+    plan: &crate::display::topology::LinuxTopologyPlan,
+) -> Vec<(String, [u8; 128])> {
+    use crate::display::topology::{LinuxTopologyBackend, DEDICATED_XORG_HEAD_REFRESH_HZ};
+    plan.monitors
+        .iter()
+        .filter_map(|monitor| {
+            let refresh_hz = match plan.backend {
+                LinuxTopologyBackend::DedicatedXorg => DEDICATED_XORG_HEAD_REFRESH_HZ,
+                LinuxTopologyBackend::ConsoleOutputs | LinuxTopologyBackend::VirtualOutputs => {
+                    monitor.refresh_hz
+                }
+            };
+            let id = monitor.session_monitor_id.get();
+            let request = arcen_outputs::edid::EdidRequest {
+                width: monitor.physical_size.width(),
+                height: monitor.physical_size.height(),
+                refresh_hz,
+                width_mm: monitor.width_mm as f32,
+                height_mm: monitor.height_mm as f32,
+                scale: monitor.scale.get() as f32 / 120.0,
+                product_id: id,
+                serial: u32::from(id),
+                // shared-contract colourless-edid: a multi-head plan carries
+                // no per-monitor colour yet; these heads had no EDID at all.
+                color: None,
+            };
+            match arcen_outputs::edid::generate(request) {
+                Ok(edid) => Some((monitor.head.clone(), edid)),
+                Err(error) => {
+                    tracing::warn!(
+                        target: target::SESSION,
+                        head = %monitor.head,
+                        %error,
+                        width = request.width,
+                        height = request.height,
+                        refresh_hz,
+                        "the Deck monitor's EDID could not be generated; its head keeps no EDID"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 /// Names `edid` as `head`'s EDID, beside the `ConnectedMonitor` line that
 /// forces the head on. The template keeps `AllowNonEdidModes`, so the
 /// NV-CONTROL `ViewPortIn` resize still works on an EDID-backed head.
 #[cfg(any(target_os = "linux", test))]
 fn with_custom_edid(config: &str, head: &str, edid: &Path) -> Result<String, LauncherError> {
-    let edid = edid.to_str().ok_or(LauncherError::XorgConfig)?;
-    if edid.contains('"') || head.contains('"') || edid.contains(';') {
+    with_custom_edids(config, &[(head, edid)])
+}
+
+/// Names each `(head, file)` EDID, in one `CustomEDID` option beside the
+/// `ConnectedMonitor` line (NVIDIA's `head:file; head:file` list).
+#[cfg(any(target_os = "linux", test))]
+fn with_custom_edids(config: &str, edids: &[(&str, &Path)]) -> Result<String, LauncherError> {
+    let mut entries = Vec::with_capacity(edids.len());
+    for (head, edid) in edids {
+        let edid = edid.to_str().ok_or(LauncherError::XorgConfig)?;
+        if edid.contains('"') || head.contains('"') || edid.contains(';') || head.contains(';') {
+            return Err(LauncherError::XorgConfig);
+        }
+        entries.push(format!("{head}:{edid}"));
+    }
+    if entries.is_empty() {
         return Err(LauncherError::XorgConfig);
     }
+    let edid = entries.join("; ");
     let mut hits = 0usize;
     let mut out = Vec::with_capacity(config.lines().count() + 1);
     for line in config.lines() {
@@ -6070,9 +6244,7 @@ fn with_custom_edid(config: &str, head: &str, edid: &Path) -> Result<String, Lau
         if trimmed.starts_with("Option") && trimmed.contains("\"ConnectedMonitor\"") {
             hits += 1;
             let indent = &line[..line.len() - trimmed.len()];
-            out.push(format!(
-                "{indent}Option         \"CustomEDID\" \"{head}:{edid}\""
-            ));
+            out.push(format!("{indent}Option         \"CustomEDID\" \"{edid}\""));
         }
     }
     if hits != 1 || config.contains("\"CustomEDID\"") {

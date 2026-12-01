@@ -145,13 +145,15 @@ pub struct HomeViewState<'a> {
     pub remember_username: &'a mut bool,
     /// The connection test shown in the editor or detail panel, if any.
     pub connection_test: Option<&'a super::connection_test::ConnectionTest>,
-    /// What Export or Import last did, under the connection list until
+    /// What Export or Import last did, or the once-only Mouse only notice
+    /// ([`show_pending_pen_notice`]), under the connection list until
     /// dismissed ([`super::profile::ProfileOutcome::home_notice`]).
     pub notice: &'a mut Option<HomeNotice>,
 }
 
 /// A quiet line under Home's connection list saying what Export or Import
-/// did (a sign-in outcome never shows here: it is under its field).
+/// did, or that Mouse only is gone (a sign-in outcome never shows here: it
+/// is under its field).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeNotice {
     /// What happened, in plain words.
@@ -710,7 +712,26 @@ fn sidebar(
     action
 }
 
-/// Export's or Import's notice under the list, with Dismiss. Returns
+/// Says once, on Home, that Mouse only is gone, for settings that held it
+/// ([`crate::settings::ClientSettings::pen_notice_pending`]). Call it on
+/// each Home frame just before [`render_home`]: while `pending` and no
+/// other notice is under the list, the notice takes that place (it stays
+/// until dismissed) and `pending` clears. Returns whether it did, so the
+/// shell saves its settings; the flag is cleared only on the frame that
+/// draws the notice, so a start that never reaches Home keeps it.
+pub fn show_pending_pen_notice(pending: &mut bool, notice: &mut Option<HomeNotice>) -> bool {
+    if !*pending || notice.is_some() {
+        return false;
+    }
+    *notice = Some(HomeNotice {
+        text: crate::settings::PEN_NOTICE.to_owned(),
+        problem: false,
+    });
+    *pending = false;
+    true
+}
+
+/// Home's notice under the list, with Dismiss. Returns
 /// whether it was dismissed.
 fn home_notice(ui: &mut egui::Ui, notice: Option<&HomeNotice>) -> bool {
     let Some(notice) = notice else {
@@ -4244,6 +4265,90 @@ mod tests {
         assert_eq!(home.notice, None);
         let (shown, _) = home_frame(&ctx, &mut home, Vec::new());
         assert!(at(&shown, "Not imported").is_none());
+    }
+
+    #[test]
+    fn settings_that_held_mouse_only_say_so_once_on_home() {
+        use crate::settings::{ClientConfigRepository, PEN_NOTICE};
+        let directory = std::env::temp_dir().join(format!(
+            "arcen-pen-notice-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&directory).expect("create");
+        let repository = ClientConfigRepository::at(directory.clone());
+        // A 0.21 Deck's settings with Mouse only.
+        std::fs::write(
+            repository.settings_file().expect("a file"),
+            br#"{"version":2,"tablet_mode_requested":"disabled_mouse_compat","tablet_input_enabled":false}"#,
+        )
+        .expect("write");
+        let pen_notices = |shown: &[(String, egui::Pos2)]| {
+            shown
+                .iter()
+                .filter(|(text, _)| text == PEN_NOTICE)
+                .map(|(_, at)| *at)
+                .collect::<Vec<_>>()
+        };
+        // One Home frame as a shell draws it, saving when the notice moved
+        // onto Home.
+        let frame = |ctx: &egui::Context,
+                     home: &mut HomeFixture,
+                     settings: &mut crate::settings::ClientSettings,
+                     events: Vec<egui::Event>| {
+            if show_pending_pen_notice(&mut settings.pen_notice_pending, &mut home.notice) {
+                crate::config::save_client_settings(&repository, settings).expect("save");
+            }
+            home_frame(ctx, home, events).0
+        };
+
+        let mut settings = crate::config::load_client_settings(&repository).expect("load");
+        assert!(settings.pen_notice_pending, "the migration asks for it");
+        // Starting does not clear it: only Home drawing it does.
+        let mut home = HomeFixture::new();
+        let ctx = egui::Context::default();
+        let shown = frame(&ctx, &mut home, &mut settings, Vec::new());
+        let at = pen_notices(&shown);
+        assert_eq!(at.len(), 1, "once, on Home: {shown:?}");
+        assert!(at[0].x < SIDEBAR_W, "under the list: {at:?}");
+        let reread = crate::config::load_client_settings(&repository).expect("reload");
+        assert!(!reread.pen_notice_pending, "saved as said");
+
+        // It stays until dismissed, then is gone for good.
+        let shown = frame(&ctx, &mut home, &mut settings, Vec::new());
+        assert_eq!(pen_notices(&shown).len(), 1);
+        let dismiss = shown
+            .iter()
+            .find(|(text, _)| text == "Dismiss")
+            .map(|(_, at)| *at)
+            .expect("Dismiss");
+        let _ = frame(&ctx, &mut home, &mut settings, click_at(dismiss));
+        assert_eq!(home.notice, None);
+        assert!(pen_notices(&frame(&ctx, &mut home, &mut settings, Vec::new())).is_empty());
+
+        // A restart says nothing.
+        let mut settings = crate::config::load_client_settings(&repository).expect("restart");
+        let mut home = HomeFixture::new();
+        assert!(pen_notices(&frame(&ctx, &mut home, &mut settings, Vec::new())).is_empty());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_pen_notice_waits_while_another_notice_is_on_home() {
+        let mut pending = true;
+        let mut notice = Some(HomeNotice {
+            text: "Imported Studio".to_owned(),
+            problem: false,
+        });
+        assert!(!show_pending_pen_notice(&mut pending, &mut notice));
+        assert!(pending, "kept until it can be shown");
+        notice = None;
+        assert!(show_pending_pen_notice(&mut pending, &mut notice));
+        assert!(!pending);
+        assert_eq!(
+            notice.map(|notice| notice.text).as_deref(),
+            Some(crate::settings::PEN_NOTICE)
+        );
     }
 
     fn click_at(at: egui::Pos2) -> Vec<egui::Event> {

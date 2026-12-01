@@ -626,6 +626,19 @@ code = [
 ]
 decision = "docs/adr/0025-arcen-joins-the-users-session.md"
 
+[[difference]]
+id = "PD-045"
+area = "displays"
+products = ["hosts/macos"]
+difference = "A Deck that attaches to a locked session is served its lock screen as a sign-in surface on the macOS Pier: no virtual display is made, the existing display is served (a Match My Layout request as its primary monitor alone), the hello says `login_window`, and the unlock ends the attachment without a lock so the Deck follows it into the desktop and is given its whole layout there; no Deck back within the hand-over guard locks the session (shared `console_session::lock_screen_sign_in`). The Linux and Windows Piers lay out the locked session's displays for the Deck as for an unlocked one."
+earned_by = "macOS WindowServer cannot remove a CGVirtualDisplay created while the session is locked until that lock ends: CGXVirtualDisplayDestroy answers \"not found\" and changes nothing, the display outlives the process that made it and is reaped at the next unlock or sign-out (macOS 26, measured). Displays created while the session is unlocked are removed normally, even after the session is locked again. Xorg RandR and Windows DisplayConfig change the lock screen's displays and put them back whatever the lock state."
+code = [
+  { path = "shared/session/src/console_session/lock_screen_sign_in.rs", symbol = "pub const fn serves_lock_screen" },
+  { path = "hosts/macos/src/session.rs", symbol = "fn serves_lock_screen" },
+  { path = "hosts/macos/src/main.rs", symbol = "fn hold_handover" },
+]
+decision = "docs/adr/0025-arcen-joins-the-users-session.md"
+
 # --- Open gaps (unearned) -------------------------------------------------------
 
 [[gap]]

@@ -64,8 +64,8 @@ use std::time::{Duration, Instant};
 use arcen_protocol::cursor::CursorRecordRelay;
 use arcen_protocol::cursor_position::CursorPositionRelay;
 use arcen_protocol::lanes::{
-    LaneRole, SessionRecord, clipboard_transfer_sequence, lane_for_binary_message,
-    lane_for_session_text, session_text_record,
+    LaneRole, SessionRecord, clipboard_transfer_sequence, is_usb_bridge_session_text,
+    lane_for_binary_message, lane_for_session_text, session_text_record,
 };
 use arcen_protocol::messages::{
     AudioStreamReason, AudioStreamResultMsg, ClipboardTransferFailedMsg, ClipboardTransferFailure,
@@ -1321,21 +1321,25 @@ async fn bulk_reader(
     }
 }
 
-/// A USB bridge frame (URB submit, cancel or completion).
+/// A URB frame, or a per-device record that must stay in order with them
+/// (`arcen_protocol::lanes::USB_BRIDGE_MESSAGE_TYPES`): both take the USB
+/// queue, which the bulk writer serves first, so a device's
+/// `usb_device_result` is never overtaken by its first URB.
 fn is_usb_bridge_record(record: &SessionRecord) -> bool {
-    let SessionRecord::Binary(bytes) = record else {
-        return false;
-    };
-    matches!(
-        bytes
-            .first()
-            .and_then(|first| FrameType::try_from(*first).ok()),
-        Some(
-            FrameType::UsbBridgeUrbSubmit
-                | FrameType::UsbBridgeUrbCancel
-                | FrameType::UsbBridgeUrbComplete
-        )
-    )
+    match record {
+        SessionRecord::Binary(bytes) => matches!(
+            bytes
+                .first()
+                .and_then(|first| FrameType::try_from(*first).ok()),
+            Some(
+                FrameType::UsbBridgeUrbSubmit
+                    | FrameType::UsbBridgeUrbCancel
+                    | FrameType::UsbBridgeUrbComplete
+            )
+        ),
+        SessionRecord::Text(text) => is_usb_bridge_session_text(text),
+        _ => false,
+    }
 }
 
 fn is_bulk_record(record: &SessionRecord) -> bool {
@@ -1440,6 +1444,52 @@ mod tests {
         assert!(!resync.admits(0, false), "frames of the broken generation");
         assert!(resync.admits(0, true), "the reset");
         assert!(resync.admits(0, false));
+    }
+
+    /// A forwarded device's answer names the generation its first URB
+    /// carries, and the Deck routes that URB by it: queued together, in
+    /// order, ahead of anything else waiting for the bulk lane.
+    #[tokio::test]
+    async fn a_usb_device_result_keeps_its_place_ahead_of_the_first_urb() {
+        use super::{BulkRecord, LaneRole, RelayRoute, SessionRecord, mpsc};
+        let mut relay = stopped_relay();
+        let (bulk, mut bulk_rx) = mpsc::channel::<BulkRecord>(8);
+        let (usb, mut usb_rx) = mpsc::channel(8);
+        relay.bulk = bulk;
+        relay.usb = usb;
+        let clipboard = r#"{"type":"clipboard_data","sequence":1}"#.to_owned();
+        let result = r#"{"type":"usb_device_result","device":1,"accepted":true}"#.to_owned();
+        let urb = vec![
+            arcen_protocol::wire::FrameType::UsbBridgeUrbSubmit as u8,
+            1,
+            2,
+            3,
+        ];
+        for record in [
+            SessionRecord::Text(clipboard),
+            SessionRecord::Text(result.clone()),
+            SessionRecord::Binary(urb.clone()),
+        ] {
+            assert_eq!(
+                relay.route_to_deck(record),
+                RelayRoute::Queued(LaneRole::BulkAux)
+            );
+        }
+        assert_eq!(
+            usb_rx.recv().await.unwrap(),
+            super::session_record_bytes(&SessionRecord::Text(result))
+        );
+        assert_eq!(
+            usb_rx.recv().await.unwrap(),
+            super::session_record_bytes(&SessionRecord::Binary(urb))
+        );
+        assert!(bulk_rx.recv().await.unwrap().clipboard.is_none());
+        assert!(super::is_usb_bridge_record(&SessionRecord::Text(
+            r#"{"type":"usb_device_detach","device":1}"#.to_owned()
+        )));
+        assert!(!super::is_usb_bridge_record(&SessionRecord::Text(
+            r#"{"type":"cursor_shape"}"#.to_owned()
+        )));
     }
 
     #[test]

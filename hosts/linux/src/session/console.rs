@@ -847,6 +847,21 @@ fn set_x_devices_enabled(
     nodes: &[String],
     enabled: bool,
 ) -> Result<Vec<String>, String> {
+    set_x_devices_enabled_unless(
+        connection,
+        nodes,
+        enabled,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+/// [`set_x_devices_enabled`], changing nothing more once `stop` is set.
+pub(crate) fn set_x_devices_enabled_unless(
+    connection: &RustConnection,
+    nodes: &[String],
+    enabled: bool,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<String>, String> {
     use x11rb::protocol::xinput::{
         ConnectionExt as _, DeviceType, XIChangePropertyAux, XIGetPropertyItems,
     };
@@ -908,6 +923,9 @@ fn set_x_devices_enabled(
             .into_owned();
         if !nodes.contains(&node) {
             continue;
+        }
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("stopped".to_owned());
         }
         connection
             .xinput_xi_change_property(

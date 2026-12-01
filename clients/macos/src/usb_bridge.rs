@@ -54,7 +54,7 @@ impl UsbHardResponder {
     /// Captures the ticked device that is not a tablet, by its ids and
     /// serial number, through the privileged helper. Lab builds forward the
     /// selected emulated device instead (`--usb-emulate
-    /// gamepad|resolve-panel`).
+    /// gamepad|resolve-panel|dualsense-ids`).
     pub async fn start_device(
         vendor_id: u16,
         product_id: u16,

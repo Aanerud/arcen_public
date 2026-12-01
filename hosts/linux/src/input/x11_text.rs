@@ -477,6 +477,55 @@ fn due_for_return(borrowed: &[Borrowed], now: Instant, all: bool) -> Vec<u16> {
         .collect()
 }
 
+/// Turns off, in the X server at `display` (authenticated from
+/// `xauthority`), the input devices whose `Device Node` is one of `nodes`,
+/// over a short-lived connection of its own that shares no lock with
+/// committed text; returns how many it turned off. Waits at most `budget`;
+/// a worker still running then changes nothing more, so it never touches a
+/// device that later takes a freed node.
+///
+/// # Errors
+///
+/// When the server cannot be reached, refuses, or does not answer within
+/// `budget`.
+pub fn turn_off_devices(
+    display: &str,
+    xauthority: Option<&std::path::Path>,
+    nodes: Vec<String>,
+    budget: std::time::Duration,
+) -> Result<usize, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let display = display.to_owned();
+    let xauthority = xauthority.map(std::path::Path::to_path_buf);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker_stop = std::sync::Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("arcen-x11-input-off".into())
+        .spawn(move || {
+            let off = |connection: &RustConnection| {
+                if worker_stop.load(Ordering::SeqCst) {
+                    return Err("stopped".to_owned());
+                }
+                crate::session::console::set_x_devices_enabled_unless(
+                    connection,
+                    &nodes,
+                    false,
+                    &worker_stop,
+                )
+            };
+            let result = Session::connect(&display, xauthority.as_deref())
+                .and_then(|session| off(&session.connection));
+            let _ = sender.send(result);
+        })
+        .map_err(|error| format!("X input teardown: {error}"))?;
+    let answer = receiver.recv_timeout(budget);
+    stop.store(true, Ordering::SeqCst);
+    answer
+        .map_err(|_| "the X server did not answer in time".to_owned())?
+        .map(|changed| changed.len())
+}
+
 /// The session's connection to its X server for committed text, with a
 /// watcher that gives borrowed keys back once they have been idle.
 pub struct X11Text {

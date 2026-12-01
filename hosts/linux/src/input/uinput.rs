@@ -118,6 +118,9 @@ pub struct InputController {
     /// Committed text, typed through this keyboard on the session's own X
     /// server; `None` until attached (or when it could not connect).
     x11_text: Option<Box<super::x11_text::X11Text>>,
+    /// The X display (and its authority file) committed text was attached
+    /// to, kept even when that failed: teardown turns the devices off there.
+    x_target: Option<(String, Option<std::path::PathBuf>)>,
     /// Refuses key presses while the kernel's console would read them.
     console: super::console_guard::ConsoleGuard,
     /// Text results for the Deck: the sender, and the receiver until the
@@ -281,6 +284,7 @@ impl InputController {
                 ),
                 stats: stats.clone(),
                 x11_text: None,
+                x_target: None,
                 console: super::console_guard::ConsoleGuard::default(),
                 text_notices: None,
             },
@@ -931,6 +935,10 @@ impl InputController {
         display: &str,
         xauthority: Option<&std::path::Path>,
     ) -> Result<(), String> {
+        self.x_target = Some((
+            display.to_owned(),
+            xauthority.map(std::path::Path::to_path_buf),
+        ));
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
         let text = super::x11_text::X11Text::connect(display, xauthority, sender.clone())?;
         self.x11_text = Some(Box::new(text));
@@ -1115,7 +1123,71 @@ impl Drop for InputController {
                 tracing::error!(error = %error, "failed to release held uinput state during teardown");
             }
         }
+        self.turn_off_in_x();
     }
+}
+
+/// How long a teardown waits for the session's X server to turn its
+/// devices off before they are destroyed anyway.
+const X_TURN_OFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl InputController {
+    /// Turns this session's devices off in its X server before they are
+    /// destroyed. Xorg's libinput driver (xf86-input-libinput) reads every
+    /// device through one file descriptor, registered to the device it
+    /// turned on first. Destroying that device while another is still on
+    /// moves the registration to the first libinput device in the server's
+    /// list; when that one is turned off (the desk's devices, which a
+    /// private login session keeps off), the descriptor stays registered to
+    /// the freed device and the next input event kills the X server
+    /// (SIGSEGV in `InputReady` → `xf86ReadInput`) and the whole session
+    /// with it. Turned off first, the last one off unregisters the
+    /// descriptor itself and destroying them moves nothing.
+    fn turn_off_in_x(&mut self) {
+        let Some((display, xauthority)) = x_turn_off_target(self.x_target.as_ref()) else {
+            return;
+        };
+        let mut nodes = Vec::new();
+        for gated in [
+            Some(&mut self.absolute_device),
+            Some(&mut self.relative_device),
+            self.tablet_device.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(found) = gated.device.enumerate_dev_nodes_blocking() {
+                nodes.extend(
+                    found
+                        .filter_map(Result::ok)
+                        .map(|node| node.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        match super::x11_text::turn_off_devices(display, xauthority, nodes, X_TURN_OFF_BUDGET) {
+            Ok(devices) => tracing::info!(
+                target: "input",
+                devices,
+                "the session's input devices are off in its X server before they are removed"
+            ),
+            Err(error) => tracing::warn!(
+                target: "input",
+                %error,
+                "the session's input devices could not be turned off in its X server before they are removed"
+            ),
+        }
+    }
+}
+
+/// The X server teardown turns the devices off in: the display (and its
+/// authority file) committed text was attached to, reached over a
+/// connection of its own whether or not committed text is still attached
+/// (sharing its lock could hang teardown on a hung server); none when this
+/// session never named an X display.
+fn x_turn_off_target(
+    target: Option<&(String, Option<std::path::PathBuf>)>,
+) -> Option<(&str, Option<&std::path::Path>)> {
+    target.map(|(display, xauthority)| (display.as_str(), xauthority.as_deref()))
 }
 
 /// Builds the separate virtual tablet-tool device: a distinct kernel device
@@ -1254,6 +1326,22 @@ fn relative_motion_events(dx: i32, dy: i32) -> [InputEvent; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teardown_reaches_the_display_committed_text_was_attached_to() {
+        let target = (
+            ":7".to_owned(),
+            Some(std::path::PathBuf::from("/run/arcen/sessions/7/Xauthority")),
+        );
+        assert_eq!(
+            x_turn_off_target(Some(&target)),
+            Some((
+                ":7",
+                Some(std::path::Path::new("/run/arcen/sessions/7/Xauthority"))
+            ))
+        );
+        assert_eq!(x_turn_off_target(None), None);
+    }
 
     #[test]
     fn only_ctrl_alt_function_keys_switch_terminals() {
