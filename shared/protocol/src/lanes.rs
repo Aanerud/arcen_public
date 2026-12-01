@@ -1310,6 +1310,16 @@ pub const BULK_AUX_MESSAGE_TYPES: &[&str] = &[
     crate::messages::USB_DEVICE_RESULT,
 ];
 
+/// Per-device USB records that travel in order with the USB bridge's URB
+/// frames: a Pier's `usb_device_result` names the generation its device's
+/// first URB carries, and the Deck routes that URB by it, so no URB may
+/// overtake it on the bulk lane.
+pub const USB_BRIDGE_MESSAGE_TYPES: &[&str] = &[
+    crate::messages::USB_DEVICE_ATTACH,
+    crate::messages::USB_DEVICE_DETACH,
+    crate::messages::USB_DEVICE_RESULT,
+];
+
 /// The lane that carries a session message of `msg_type`. Unknown types are
 /// control messages: the control lane is the only one whose contract admits
 /// every session message.
@@ -1329,6 +1339,19 @@ pub fn lane_for_message_type(msg_type: &str) -> LaneRole {
 /// message.
 #[must_use]
 pub fn lane_for_session_text(text: &str) -> LaneRole {
+    session_text_type(text).map_or(LaneRole::Control, |msg_type| {
+        lane_for_message_type(&msg_type)
+    })
+}
+
+/// Whether a session text message is one of [`USB_BRIDGE_MESSAGE_TYPES`].
+#[must_use]
+pub fn is_usb_bridge_session_text(text: &str) -> bool {
+    session_text_type(text)
+        .is_some_and(|msg_type| USB_BRIDGE_MESSAGE_TYPES.contains(&msg_type.as_ref()))
+}
+
+fn session_text_type(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     #[derive(Deserialize)]
     struct Typed<'a> {
         #[serde(rename = "type", borrow)]
@@ -1337,9 +1360,6 @@ pub fn lane_for_session_text(text: &str) -> LaneRole {
     serde_json::from_str::<Typed<'_>>(text)
         .ok()
         .and_then(|typed| typed.msg_type)
-        .map_or(LaneRole::Control, |msg_type| {
-            lane_for_message_type(&msg_type)
-        })
 }
 
 /// The lane that carries a binary message, by its leading [`FrameType`]
@@ -1969,5 +1989,17 @@ mod tests {
         );
         // 0x02 is reserved and names no frame type.
         assert_eq!(lane_for_binary_message(&[0x02]), None);
+    }
+
+    #[test]
+    fn usb_bridge_records_ride_the_bulk_lane_and_are_known_by_their_type() {
+        for msg_type in USB_BRIDGE_MESSAGE_TYPES {
+            assert_eq!(lane_for_message_type(msg_type), LaneRole::BulkAux);
+            assert!(is_usb_bridge_session_text(&format!(
+                r#"{{"type":"{msg_type}"}}"#
+            )));
+        }
+        assert!(!is_usb_bridge_session_text(r#"{"type":"clipboard_data"}"#));
+        assert!(!is_usb_bridge_session_text("not json"));
     }
 }

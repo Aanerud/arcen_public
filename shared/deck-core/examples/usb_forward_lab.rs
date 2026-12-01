@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Lab only: a headless Deck session, on any operating system, that ticks an
-//! emulated HID device that is not a tablet (`gamepad`, `resolve-panel`;
+//! emulated HID device that is not a tablet (`gamepad`, `resolve-panel`,
+//! `dualsense-ids`;
 //! `arcen_usb_bridge::EmulatedHidDevice`) and forwards it to a Pier through
 //! the shared session engine, exactly as a Deck's capture does:
 //! `DeckServices::start_usb_device_responder` → `UsbExporter::forwarded` (the
@@ -10,7 +11,7 @@
 //! (the host detaches it) and closes the session (the device is released).
 //!
 //! ```text
-//! usb_forward_lab <host> [port] --pin-sha256 FP [--usb-emulate gamepad|resolve-panel]
+//! usb_forward_lab <host> [port] --pin-sha256 FP [--usb-emulate gamepad|resolve-panel|dualsense-ids]
 //!                 [--sequences N] [--log-dir DIR]
 //! ```
 //!
@@ -621,8 +622,9 @@ async fn run(args: &[String]) -> Result<(), String> {
         .unwrap_or(18444);
     let pin = flag(args, "--pin-sha256").ok_or("--pin-sha256 is required")?;
     let kind_name = flag(args, "--usb-emulate").unwrap_or_else(|| "gamepad".to_owned());
-    let kind = EmulatedHidKind::parse(&kind_name)
-        .ok_or_else(|| format!("--usb-emulate {kind_name}: gamepad or resolve-panel"))?;
+    let kind = EmulatedHidKind::parse(&kind_name).ok_or_else(|| {
+        format!("--usb-emulate {kind_name}: gamepad, resolve-panel or dualsense-ids")
+    })?;
     let sequences = flag(args, "--sequences")
         .map(|value| {
             value

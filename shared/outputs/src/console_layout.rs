@@ -146,6 +146,102 @@ pub fn forced_heads(text: &str) -> Option<Vec<String>> {
         .then_some(heads)
 }
 
+/// The GPU's own heads, as the start-time NVIDIA discovery found them (or
+/// the administrator configured them): `None` unless every one is an NVIDIA
+/// `DFP-N` token and none is named twice. A board's usable heads need not
+/// be consecutive (`DFP-0`, `DFP-2`, `DFP-4`, `DFP-6` on a physical board,
+/// whose odd heads are TMDS outputs).
+#[must_use]
+pub fn gpu_heads(heads: &[String]) -> Option<&[String]> {
+    let distinct = heads
+        .iter()
+        .enumerate()
+        .all(|(index, head)| !heads[..index].contains(head));
+    (distinct
+        && heads
+            .iter()
+            .all(|head| crate::is_nvidia_dfp_head_token(head)))
+    .then_some(heads)
+}
+
+/// The head names a joined console's inventory of `monitors` outputs
+/// carries: the GPU's own heads in order when discovery found that many,
+/// so a plan built on it never names a head the board lacks; else `DFP-0`
+/// … ([`default_forced_heads`]), labels only (a joined console's outputs are
+/// laid out in `RandR` order, never by these names).
+#[must_use]
+pub fn console_inventory_heads(monitors: usize, discovered: &[String]) -> Vec<String> {
+    let monitors = monitors.min(MAX_VIRTUAL_OUTPUTS);
+    match gpu_heads(discovered) {
+        Some(heads) if heads.len() >= monitors => heads[..monitors].to_vec(),
+        _ => default_forced_heads(monitors),
+    }
+}
+
+/// The heads the X server of a login session Arcen starts (ADR 0025 §10)
+/// is created with, for the Deck whose sign-in starts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginSessionHeads {
+    /// The template's one head, at the Deck display's size with its EDID.
+    One(OneHeadReason),
+    /// One head per Deck monitor, in the plan's order: the first of the
+    /// GPU's discovered heads, in discovery order.
+    PerMonitor(Vec<String>),
+}
+
+/// Why a login session's X server keeps one head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OneHeadReason {
+    /// The Deck asked for one monitor (or the host offered one head).
+    OneMonitor,
+    /// More monitors than any X server here is created with.
+    TooManyMonitors,
+    /// Discovery found fewer heads than the Deck has monitors (none, when
+    /// the Pier started beside an X server and probed nothing this boot).
+    TooFewHeads,
+    /// A discovered head is not an NVIDIA `DFP-N` token, or is named twice.
+    InvalidHeads,
+}
+
+impl OneHeadReason {
+    /// Stable log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::OneMonitor => "one_monitor",
+            Self::TooManyMonitors => "too_many_monitors",
+            Self::TooFewHeads => "too_few_heads",
+            Self::InvalidHeads => "invalid_heads",
+        }
+    }
+}
+
+/// Which heads a new login session's X server takes for a Deck of
+/// `monitors` monitors on a GPU whose start-time discovery found
+/// `discovered` (in order). Several monitors get the first that many
+/// discovered heads, never the names a plan carries (a plan built while
+/// another X server answered numbers its heads `DFP-0` …), so the console
+/// has an output for every monitor when its layout is laid; one monitor
+/// keeps the single head sized to the Deck display. The installer's forced
+/// outputs ([`VIRTUAL_OUTPUTS_CONF_PATH`]) change nothing here: the
+/// session's own `ConnectedMonitor` names its heads.
+#[must_use]
+pub fn login_session_heads(monitors: usize, discovered: &[String]) -> LoginSessionHeads {
+    if monitors < 2 {
+        return LoginSessionHeads::One(OneHeadReason::OneMonitor);
+    }
+    if monitors > MAX_VIRTUAL_OUTPUTS {
+        return LoginSessionHeads::One(OneHeadReason::TooManyMonitors);
+    }
+    let Some(heads) = gpu_heads(discovered) else {
+        return LoginSessionHeads::One(OneHeadReason::InvalidHeads);
+    };
+    if heads.len() < monitors {
+        return LoginSessionHeads::One(OneHeadReason::TooFewHeads);
+    }
+    LoginSessionHeads::PerMonitor(heads[..monitors].to_vec())
+}
+
 /// One video mode an output lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputMode {
@@ -1071,6 +1167,66 @@ impl ConsoleLayoutPlan {
     pub fn fits_screen(&self, max_width: u32, max_height: u32) -> bool {
         let (width, height) = self.screen_size();
         width <= max_width && height <= max_height
+    }
+}
+
+#[cfg(test)]
+mod login_session_heads_tests {
+    use super::*;
+
+    fn heads(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_login_session_takes_the_first_discovered_heads_in_order() {
+        // The field board: usable heads on the even numbers.
+        let field = heads(&["DFP-0", "DFP-2", "DFP-4", "DFP-6"]);
+        assert_eq!(
+            login_session_heads(2, &field),
+            LoginSessionHeads::PerMonitor(heads(&["DFP-0", "DFP-2"]))
+        );
+        assert_eq!(
+            login_session_heads(4, &field),
+            LoginSessionHeads::PerMonitor(field.clone())
+        );
+    }
+
+    #[test]
+    fn one_monitor_too_few_or_bad_heads_keep_the_single_head() {
+        let field = heads(&["DFP-0", "DFP-2", "DFP-4", "DFP-6"]);
+        for (monitors, discovered, reason) in [
+            (0, field.clone(), OneHeadReason::OneMonitor),
+            (1, field.clone(), OneHeadReason::OneMonitor),
+            (5, field.clone(), OneHeadReason::TooManyMonitors),
+            (2, Vec::new(), OneHeadReason::TooFewHeads),
+            (3, heads(&["DFP-0", "DFP-2"]), OneHeadReason::TooFewHeads),
+            (2, heads(&["DFP-0", "DFP-0"]), OneHeadReason::InvalidHeads),
+            (2, heads(&["DFP-0", "HDMI-0"]), OneHeadReason::InvalidHeads),
+            (2, heads(&["DFP-0", "DFP-1\""]), OneHeadReason::InvalidHeads),
+        ] {
+            assert_eq!(
+                login_session_heads(monitors, &discovered),
+                LoginSessionHeads::One(reason),
+                "{monitors} {discovered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_console_inventory_carries_the_discovered_head_names() {
+        let field = heads(&["DFP-0", "DFP-2", "DFP-4", "DFP-6"]);
+        assert_eq!(
+            console_inventory_heads(2, &field),
+            heads(&["DFP-0", "DFP-2"])
+        );
+        // More outputs than discovery found, or nothing discovered: labels.
+        assert_eq!(
+            console_inventory_heads(3, &heads(&["DFP-0", "DFP-2"])),
+            heads(&["DFP-0", "DFP-1", "DFP-2"])
+        );
+        assert_eq!(console_inventory_heads(2, &[]), heads(&["DFP-0", "DFP-1"]));
+        assert_eq!(console_inventory_heads(9, &field), field);
     }
 }
 

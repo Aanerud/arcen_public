@@ -300,6 +300,48 @@ pub fn admit_virtual_request(
     Ok(Some((plan, lease)))
 }
 
+/// Serves a Match My Layout request on `main`, the session's own display,
+/// with no display of the Pier's own: a locked session's lock screen, where a
+/// display made now could not be removed until the unlock (shared
+/// `console_session::lock_screen_sign_in`). The Deck's primary monitor is
+/// applied on `main` at that display's own size; every other requested
+/// monitor is omitted, which the Deck reports as a partial layout.
+///
+/// # Errors
+///
+/// Returns [`MacOsMultiMonitorError`] when the request was sent without an
+/// offer, exceeds it, or cannot produce valid applied topology, media or
+/// region-input metadata.
+pub fn admit_on_existing_display(
+    offer: Option<&AuthMultiMonitorOfferMsg>,
+    request: Option<&AuthMultiMonitorRequestMsg>,
+    video: arcen_media::session_plan::ResolvedVideoPlan,
+    codec: crate::encode::EncoderCodec,
+    monitor_fps: &dyn Fn(&str) -> u32,
+    main: DisplaySnapshot,
+) -> Result<Option<MacOsMultiMonitorPlan>, MacOsMultiMonitorError> {
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    let Some(offer) = offer else {
+        return Err(MacOsMultiMonitorError::NotAdvertised);
+    };
+    let carrier = validate_request(offer, request)?;
+    let mut specs = planned_virtual_specs(request, monitor_fps, false, true)?;
+    // The primary comes first (`ordered_requested_monitors`).
+    specs.truncate(1);
+    let width = u32::try_from(main.pixel_width)
+        .map_err(|_| MacOsMultiMonitorError::CoordinateOverflow("display width"))?;
+    let height = u32::try_from(main.pixel_height)
+        .map_err(|_| MacOsMultiMonitorError::CoordinateOverflow("display height"))?;
+    for spec in &mut specs {
+        spec.requested_wire.width_px = width;
+        spec.requested_wire.height_px = height;
+        spec.layout_rect = arcen_media::LayoutRect::new(0, 0, width, height)?;
+    }
+    plan_from_virtual_displays(&specs, &[main], offer, carrier, video, codec).map(Some)
+}
+
 fn validate_request(
     offer: &AuthMultiMonitorOfferMsg,
     request: &AuthMultiMonitorRequestMsg,
@@ -1174,6 +1216,68 @@ pub(crate) mod tests {
             assert_ne!(monitor.session_monitor_id, 0);
             assert_eq!(monitor.media_plan.stream_epoch, plan.generation.get());
         }
+    }
+
+    #[test]
+    fn a_lock_screen_serves_the_primary_on_the_existing_display_and_omits_the_rest() {
+        let main = DisplaySnapshot {
+            display_id: 16,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            origin_x: 0.0,
+            origin_y: 0.0,
+        };
+        let request = two_request();
+        let plan = admit_on_existing_display(
+            Some(&offer(2)),
+            Some(&request),
+            arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+            crate::encode::EncoderCodec::Hevc,
+            &|_| 30,
+            main,
+        )
+        .expect("admitted")
+        .expect("a plan");
+        assert_eq!(plan.monitors.len(), 1);
+        let monitor = &plan.monitors[0];
+        assert_eq!(
+            monitor.display, main,
+            "the session's own display, not a new one"
+        );
+        assert!(monitor.is_primary);
+        assert_eq!(
+            monitor.client_display_id,
+            request.requested_topology().primary().client_display_id
+        );
+        assert_eq!((monitor.width_px, monitor.height_px), (1920, 1080));
+        let applied = plan.server_capability.applied_topology().expect("applied");
+        assert_eq!(applied.monitors().len(), 1);
+        assert_eq!(applied.primary().session_monitor_id, 1);
+        assert_eq!(plan.applied_regions.regions().len(), 1);
+        // No request, no plan; a request without an offer is refused.
+        assert!(
+            admit_on_existing_display(
+                Some(&offer(2)),
+                None,
+                arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+                crate::encode::EncoderCodec::Hevc,
+                &|_| 30,
+                main,
+            )
+            .expect("nothing asked")
+            .is_none()
+        );
+        assert!(
+            admit_on_existing_display(
+                None,
+                Some(&request),
+                arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+                crate::encode::EncoderCodec::Hevc,
+                &|_| 30,
+                main,
+            )
+            .is_err()
+        );
     }
 
     #[test]

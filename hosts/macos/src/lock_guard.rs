@@ -205,6 +205,14 @@ impl LockGuard {
         self.release_now();
     }
 
+    /// A successor attachment armed its own guard and wrote its own record
+    /// at the same path: this guard exits without acting and leaves that
+    /// record in place.
+    pub fn stand_down(mut self) {
+        self.record.take();
+        self.release_now();
+    }
+
     fn release_now(&mut self) {
         if let Some(mut pipe) = self.pipe.take() {
             let _ = pipe.write_all(GUARD_RELEASE).and_then(|()| pipe.flush());

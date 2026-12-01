@@ -115,7 +115,7 @@ of affected consumers before changing shared behavior.
 | The bridge engine | `exporter` (Deck: `UsbExporter::new` for a tablet; `UsbExporter::forwarded`/`verify_forwarded_device` for any other admitted device, shown through its HID view), `hid_host` (macOS and Windows Piers) | `arcen-usb-bridge` |
 | A TCP USB/IP client's URB phase, bridged to the Deck's URB frames (one answer per URB, cancels, Linux wire status) | `usbip_bridge::UsbipUrbBridge`, after `usbip_op::UsbipOpEndpoint` (`UsbipExportedDevice::from_claim`) | `arcen-usb-bridge` |
 | The Windows Pier's usbip-win2 route: qualified install, `usbip.exe` command lines, `usbip port`, the loopback peer rule, the proof that Windows made only allowed device nodes | `windows_usbip::{UsbipWin2Facts, attach_args, stop_reattach_args, parse_imported_ports, admit_peer, prove_nodes, expected_collections}` | `arcen-usb-bridge` |
-| Emulated devices that are not tablets, for lab runs (a HID game pad, the colour panel's composite device) and their scripted input | `EmulatedHidDevice`, `EmulatedHidKind` (through `SyntheticDevice`) | `arcen-usb-bridge` |
+| Emulated devices that are not tablets, for lab runs (a HID game pad, a game pad with DualSense ids, the colour panel's composite device) and their scripted input | `EmulatedHidDevice`, `EmulatedHidKind` (through `SyntheticDevice`) | `arcen-usb-bridge` |
 | The Deck's USB component status and its wording | `native_component::{NativeUsbComponentState, NativeComponentFacts}` | `arcen-usb-bridge` |
 | Framing between a Deck and its USB component (macOS helper, Windows service) | `component_ipc` | `arcen-usb-bridge` |
 | Serving one Deck connection from a component | `component_session::{serve_session, UrbCodec}` | `arcen-usb-bridge` |

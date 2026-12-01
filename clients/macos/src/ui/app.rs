@@ -1716,6 +1716,9 @@ pub struct ArcenApp {
     remembered_tls_pins: crate::ui::trusted_pins::TrustedPinStore,
     /// What Export or Import last did, under Home's list until dismissed.
     home_notice: Option<arcen_deck_core::screens::home::HomeNotice>,
+    /// Settings that held Mouse only, until Home has said it is gone
+    /// ([`arcen_deck_core::screens::home::show_pending_pen_notice`]).
+    pen_notice_pending: bool,
     /// The connection test shown on the Home screen (Test connection).
     connection_test: Option<crate::ui::connection_test::ConnectionTest>,
     /// The changed-identity screen's step (asking, or confirming the trust).
@@ -2227,18 +2230,13 @@ impl ArcenApp {
             .trusted_pins_file()
             .map(|path| crate::ui::trusted_pins::load(&path))
             .unwrap_or_default();
-        let (mut settings, settings_error) = match load_client_settings(&config_repository) {
+        let (settings, settings_error) = match load_client_settings(&config_repository) {
             Ok(settings) => (settings, None),
             Err(error) => {
                 tracing::error!(%error, "client settings failed closed");
                 (ClientSettings::default(), Some(error.to_string()))
             }
         };
-        // Settings that held Mouse only say once that it is gone.
-        let pen_notice = settings.take_pen_notice();
-        if pen_notice.is_some() {
-            let _ = save_client_settings(&config_repository, &settings);
-        }
         let (mut saved_store, mut connections_error) =
             match load_saved_connections(&config_repository) {
                 Ok(Some(store)) => (store, None),
@@ -2491,7 +2489,6 @@ impl ArcenApp {
                         .map(|error| format!("Settings unavailable; microphone disabled: {error}"))
                 })
                 .or_else(crate::installed_copies::startup_notice)
-                .or_else(|| pen_notice.map(str::to_owned))
                 .unwrap_or_else(|| "Ready".to_string()),
             connection_status_hint: None,
             native_menu_refreshed: false,
@@ -2504,6 +2501,7 @@ impl ArcenApp {
             accepted_tls_pins: Arc::new(Mutex::new(HashMap::new())),
             remembered_tls_pins,
             home_notice: None,
+            pen_notice_pending: settings.pen_notice_pending,
             connection_test: None,
             certificate_change_step: CertificateChangedStep::default(),
             pending_connection: None,
@@ -2974,6 +2972,16 @@ impl eframe::App for ArcenApp {
                         let system_shortcuts = self
                             .app_shortcut_capture()
                             .to_host(SystemShortcutRoute::MacEventTap);
+                        // Settings that held Mouse only say once, on Home,
+                        // that it is gone.
+                        if arcen_deck_core::screens::home::show_pending_pen_notice(
+                            &mut self.pen_notice_pending,
+                            &mut self.home_notice,
+                        ) {
+                            if let Err(error) = self.persist_settings() {
+                                tracing::warn!(%error, "settings were not saved after the pen notice");
+                            }
+                        }
                         let mut state = HomeViewState {
                             direct: &mut self.direct,
                             saved_connections: &self.saved_connections,
@@ -9300,7 +9308,7 @@ impl ArcenApp {
                 tablet_input_enabled: tablet_mode_allows_typed_pen(self.tablet_mode_requested),
                 tablet_mode_requested: self.tablet_mode_requested,
                 usb_forward: self.usb_forward.clone(),
-                pen_notice_pending: false,
+                pen_notice_pending: self.pen_notice_pending,
                 pen_buttons: self.pen_buttons,
                 exact_still_image: self.exact_still_image,
                 keep_desk_private: self.keep_desk_private,

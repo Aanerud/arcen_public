@@ -120,6 +120,58 @@ fn the_scripted_gamepad_reports_reach_the_host_in_order() {
 }
 
 #[test]
+fn the_pad_with_dualsense_ids_is_a_game_controller_macos_publishes_and_its_reports_arrive() {
+    let (device, handle) = SyntheticDevice::emulate(EmulatedHidDevice::dualsense_ids()).unwrap();
+    let exporter = UsbExporter::forwarded(Box::new(device)).expect("admitted");
+    assert_eq!(
+        exporter.forwarded_device().unwrap().classes(),
+        [AdmittedHidClass::GameController]
+    );
+    let facts = exporter.facts();
+    assert_eq!(
+        (facts.snapshot.id.vendor_id, facts.snapshot.id.product_id),
+        (EMULATED_DUALSENSE_VENDOR_ID, EMULATED_DUALSENSE_PRODUCT_ID)
+    );
+    // The macOS Pier publishes it: a Gamepad collection with the lab
+    // vendor page's data inside it, no Apple-assigned vendor collection.
+    assert_eq!(
+        crate::publishable(
+            crate::HidPublishPolicy::GameAndVendorOnly,
+            EMULATED_DUALSENSE_REPORT_DESCRIPTOR
+        ),
+        Ok(())
+    );
+    let script = dualsense_ids_scripted_sequence();
+    assert_eq!(script.len(), gamepad_scripted_sequence().len());
+    for (index, step) in script.iter().enumerate() {
+        assert_eq!(step.report.len(), EMULATED_DUALSENSE_REPORT_LEN);
+        assert_eq!(step.report[0], 1, "report id");
+        assert_eq!(
+            usize::from(u16::from_le_bytes([step.report[10], step.report[11]])),
+            index,
+            "sequence"
+        );
+        assert!(step.report[12..].iter().all(|byte| *byte == 0), "padding");
+        let urb = u32::try_from(index).unwrap() + 1;
+        exporter.submit(interrupt_in(urb, 0x81, 64), &[]).unwrap();
+        assert!(handle.deliver_when_polled(
+            EMULATED_DUALSENSE_IN,
+            step.report.clone(),
+            Duration::from_secs(1)
+        ));
+        assert_eq!(next(&exporter), (UrbStatus::Success, step.report.clone()));
+    }
+    // The game pad's own fields, where this descriptor puts them.
+    for (pad, lab) in gamepad_scripted_sequence().iter().zip(&script) {
+        assert_eq!(lab.report[1..3], pad.report[..2], "buttons");
+        assert_eq!(lab.report[3], pad.report[6], "hat");
+        assert_eq!(lab.report[4..6], pad.report[2..4], "x, y");
+        assert_eq!(lab.report[6..8], [0x80, 0x80], "rx, ry");
+        assert_eq!(lab.report[8..10], pad.report[4..6], "z, rz");
+    }
+}
+
+#[test]
 fn the_emulated_panel_shows_only_its_hid_interface() {
     let (device, handle) = SyntheticDevice::emulate(EmulatedHidDevice::resolve_panel()).unwrap();
     let exporter = UsbExporter::forwarded(Box::new(device)).expect("admitted");
@@ -244,6 +296,10 @@ fn the_names_and_identities_round_trip() {
     }
     assert_eq!(EmulatedHidKind::parse("wacom-intuos5"), None);
     assert_eq!(EmulatedHidKind::ResolvePanel.identity().vendor_id, 0x1EDB);
+    assert_eq!(
+        EmulatedHidKind::DualSenseIds.identity().product_id,
+        EMULATED_DUALSENSE_PRODUCT_ID
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Lab-only emulated Hard USB device
-//! (`--usb-emulate wacom-intuos5|generic-pen|gamepad|resolve-panel`).
+//! (`--usb-emulate wacom-intuos5|generic-pen|gamepad|resolve-panel|dualsense-ids`).
 //!
 //! Instead of asking the privileged helper to capture a physical tablet, the
 //! Deck feeds an emulated Wacom Intuos5 (`arcen_usb_bridge::WacomIntuos5`,
@@ -17,9 +17,10 @@
 //! (`arcen_usb_bridge::GenericPenTablet`, the pid.codes test PID): it needs
 //! no mode switch, and proves the "any tablet" path (Q-16) end to end.
 //!
-//! `gamepad` and `resolve-panel` are HID devices that are not tablets
-//! (`arcen_usb_bridge::EmulatedHidDevice`, ADR 0030): a generic HID game pad
-//! and the colour grading panel's composite device. They are admitted by
+//! `gamepad`, `resolve-panel` and `dualsense-ids` are HID devices that are
+//! not tablets (`arcen_usb_bridge::EmulatedHidDevice`, ADR 0030): a generic
+//! HID game pad, the colour grading panel's composite device, and a lab game
+//! pad with DualSense ids (its own report layout). They are admitted by
 //! `UsbExporter::forwarded` and shown through their HID view exactly as a
 //! captured device, offered to the Pier as a ticked device (not the pen's
 //! tablet), and play a scripted input sequence once the host polls them.
@@ -78,7 +79,7 @@ impl EmulatedDevice {
                 .ok_or_else(|| {
                     format!(
                         "invalid --usb-emulate '{other}'; accepted values: wacom-intuos5, \
-                         generic-pen, gamepad, resolve-panel"
+                         generic-pen, gamepad, resolve-panel, dualsense-ids"
                     )
                 }),
         }
@@ -954,8 +955,18 @@ mod tests {
             EmulatedDevice::parse("resolve-panel"),
             Ok(EmulatedDevice::Forwarded(EmulatedHidKind::ResolvePanel))
         );
+        assert_eq!(
+            EmulatedDevice::parse("dualsense-ids"),
+            Ok(EmulatedDevice::Forwarded(EmulatedHidKind::DualSenseIds))
+        );
         let refused = EmulatedDevice::parse("joystick").unwrap_err();
-        for name in ["wacom-intuos5", "generic-pen", "gamepad", "resolve-panel"] {
+        for name in [
+            "wacom-intuos5",
+            "generic-pen",
+            "gamepad",
+            "resolve-panel",
+            "dualsense-ids",
+        ] {
             assert!(refused.contains(name), "{refused}");
         }
     }

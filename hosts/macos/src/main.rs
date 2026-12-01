@@ -1832,6 +1832,8 @@ async fn relay_one(
                 keyframe_requests = stats.lanes.keyframe_requests,
                 bulk_dropped = stats.lanes.bulk_dropped,
                 clipboard_failed = stats.lanes.clipboard_failed,
+                usb_records = stats.lanes.usb_records,
+                usb_dropped = stats.lanes.usb_dropped,
                 "relay ended"
             ),
             Err(error) => tracing::info!(
@@ -2202,6 +2204,10 @@ async fn agent_slot(
                     arcen_pier_macos::net::PierStream::Relayed(stream),
                 )
                 .await;
+                // Awaited to its end, never dropped mid-await (no timeout,
+                // no select that drops it): a dropped `serve_one` would end
+                // a lock-screen hand-over's take-over without its abandon,
+                // leaving only the blocking lock of `HandoverTakeover::drop`.
                 let _ = Box::pin(serve_one(
                     &mut socket,
                     peer,
@@ -3203,9 +3209,14 @@ async fn serve_one(
                     return SessionOutcome::Refused;
                 }
             }
+            // A Deck of this account came back after a lock-screen
+            // hand-over: it takes the hand-over, whose guard and desk stay
+            // armed until this attachment is set up (`commit` below); every
+            // return before that locks the session (`abandon`).
+            let takeover = take_over_handover().await;
             // Before anything of the session is shown: if this agent dies
             // while the Deck is attached, the session is still locked
-            // (GAP-048).
+            // (GAP-048). Armed while a taken hand-over's guard still is.
             let lock_guard = arm_lock_guard(&session_policy, handshake.desk_privacy).await;
             // The desk goes private before anything of the session is shown
             // (ADR 0025 §5), as far as this Mac can make it; only a required
@@ -3223,6 +3234,7 @@ async fn serve_one(
                     let _ =
                         arcen_pier_macos::net::refuse_with_reason(socket, &refusal.deck_reason())
                             .await;
+                    takeover.abandon().await;
                     return SessionOutcome::Refused;
                 }
             };
@@ -3240,6 +3252,7 @@ async fn serve_one(
                         deck_reason_for_audio_refusal(&reason),
                     )
                     .await;
+                    takeover.abandon().await;
                     return SessionOutcome::Refused;
                 }
             };
@@ -3261,6 +3274,7 @@ async fn serve_one(
             };
             if let Err(error) = send_audio_result(socket, delivered).await {
                 eprintln!("ending session because the audio result was not delivered: {error}");
+                takeover.abandon().await;
                 return SessionOutcome::Failed;
             }
             // Audio never shares the session socket with video on the way
@@ -3330,6 +3344,7 @@ async fn serve_one(
                 eprintln!(
                     "ending session because the microphone result was not delivered: {error}"
                 );
+                takeover.abandon().await;
                 return SessionOutcome::Failed;
             }
 
@@ -3362,6 +3377,10 @@ async fn serve_one(
                 ),
             );
 
+            // Set up, its own guard and desk armed: the stream owns the
+            // session now, and every ending from here goes through
+            // `end_attachment`, which locks.
+            takeover.commit(desk_privacy.is_some());
             let privacy_lost = desk_privacy
                 .as_ref()
                 .map(arcen_pier_macos::desk_privacy::DeskPrivacy::lost);
@@ -3395,6 +3414,7 @@ async fn serve_one(
                     )
                 },
                 privacy_lost.as_deref(),
+                handshake.lock_screen.then(session_unlocked),
             )
             .await;
             if matches!(outcome, Watched::WatchEnded { .. }) {
@@ -3426,6 +3446,19 @@ async fn serve_one(
                         *frames_sent,
                     );
                     (None, end.reason_class, end.frames_sent)
+                }
+                Watched::SignedIn { frames_sent } => {
+                    tracing::info!(
+                        target: arcen_telemetry::names::target::SESSION,
+                        frames_sent,
+                        "the session was unlocked at its lock screen: the attachment ends \
+                         without a lock and the Deck follows it into the desktop"
+                    );
+                    (
+                        Some(StreamEnd::SignedIn),
+                        StreamEnd::SignedIn.reason_class(),
+                        *frames_sent,
+                    )
                 }
                 Watched::Stream(Ok(frames)) => (Some(StreamEnd::Completed), "completed", *frames),
                 Watched::Stream(Err(ended)) => {
@@ -3470,18 +3503,27 @@ async fn serve_one(
                 arcen_telemetry::names::target::SESSION,
                 "session end",
             );
-            let mut hand_back = MacAttachmentEnd {
-                socket,
-                serving_uid: session_policy.serving_uid,
-                desk_privacy: &mut desk_privacy,
-                handshake: &mut handshake,
-                audio: session_audio.lease.take(),
-                lock_guard,
-                audio_failed: false,
+            let handover = stream_end == Some(StreamEnd::SignedIn);
+            let (audio_failed, lock_guard) = {
+                let mut hand_back = MacAttachmentEnd {
+                    socket,
+                    serving_uid: session_policy.serving_uid,
+                    desk_privacy: &mut desk_privacy,
+                    handshake: &mut handshake,
+                    audio: session_audio.lease.take(),
+                    lock_guard,
+                    audio_failed: false,
+                    handover,
+                };
+                end_attachment(&mut hand_back, stream_end).await;
+                (hand_back.audio_failed, hand_back.lock_guard.take())
             };
-            end_attachment(&mut hand_back, stream_end).await;
-            if hand_back.audio_failed {
+            if audio_failed {
                 stream_failed = true;
+            }
+            // Only a signed-in user's agent serves a lock screen.
+            if handover && let Some(uid) = session_policy.serving_uid {
+                hold_handover(uid, desk_privacy.take(), handshake.desk_privacy, lock_guard);
             }
             if stream_failed {
                 SessionOutcome::Failed
@@ -3648,30 +3690,480 @@ enum Watched<T> {
     /// The desk watch ended the session and dropped the stream, and its
     /// statistics with it; `frames_sent` is the tally the stream kept.
     WatchEnded { frames_sent: u64 },
+    /// The session served at its lock screen was unlocked
+    /// (`lock_screen_sign_in`); the stream was dropped.
+    SignedIn { frames_sent: u64 },
 }
 
 /// Runs the stream `serve` builds around this session's frame tally until
-/// it ends, or until `privacy_lost` is set. The tally is made here and read
+/// it ends, until `privacy_lost` is set, or until `unlocked` resolves (a
+/// session served at its lock screen). The tally is made here and read
 /// here after the stream is dropped, so a watch-ended session reports what
 /// its own stream sent.
-async fn serve_watched<T, F>(
+async fn serve_watched<T, F, U>(
     serve: impl FnOnce(arcen_telemetry::SentFrames) -> F,
     privacy_lost: Option<&std::sync::atomic::AtomicBool>,
+    unlocked: Option<U>,
 ) -> Watched<T>
 where
     F: std::future::Future<Output = T>,
+    U: std::future::Future<Output = ()>,
 {
     let sent_frames = arcen_telemetry::SentFrames::default();
     let served = serve(sent_frames.clone());
-    match privacy_lost {
-        None => Watched::Stream(served.await),
-        Some(lost) => tokio::select! {
-            outcome = served => Watched::Stream(outcome),
-            () = privacy_lost_wait(lost) => Watched::WatchEnded {
-                frames_sent: sent_frames.count(),
-            },
+    let lost = async {
+        match privacy_lost {
+            Some(lost) => privacy_lost_wait(lost).await,
+            None => std::future::pending().await,
+        }
+    };
+    let unlocked = async {
+        match unlocked {
+            Some(unlocked) => unlocked.await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        outcome = served => Watched::Stream(outcome),
+        () = lost => Watched::WatchEnded {
+            frames_sent: sent_frames.count(),
+        },
+        () = unlocked => Watched::SignedIn {
+            frames_sent: sent_frames.count(),
         },
     }
+}
+
+/// Resolves once the session served at its lock screen reads unlocked on
+/// the console (shared `lock_screen_sign_in::UnlockWatch`): a reading that
+/// fails, or a session that is not on the console, is not an unlock.
+async fn session_unlocked() {
+    use arcen_session::console_session::lock_screen_sign_in::{UNLOCK_POLL, UnlockWatch};
+    let mut watch = UnlockWatch::new();
+    loop {
+        tokio::time::sleep(UNLOCK_POLL).await;
+        let reading = match (
+            arcen_pier_macos::screen_lock::screen_is_locked(),
+            arcen_pier_macos::screen_lock::session_on_console(),
+        ) {
+            (Some(false), Some(true)) => Some(false),
+            (Some(true), _) => Some(true),
+            _ => None,
+        };
+        if watch.reading(reading) {
+            return;
+        }
+    }
+}
+
+/// A lock-screen hand-over this agent holds (shared
+/// `lock_screen_sign_in::HandoverHold`): the session was unlocked at its
+/// lock screen and the attachment ended without a lock. The desk stays as
+/// private as the attachment had it and the lock guard stays armed until a
+/// Deck of the account attaches ([`take_over_handover`]) or the hold runs
+/// out ([`expire_handover`]), which locks the session.
+struct PendingHandover {
+    generation: u64,
+    hold: arcen_session::console_session::lock_screen_sign_in::HandoverHold,
+    uid: u32,
+    desk_privacy: Option<arcen_pier_macos::desk_privacy::DeskPrivacy>,
+    desk_plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+    lock_guard: Option<arcen_pier_macos::lock_guard::LockGuard>,
+    /// The hold ran out and [`expire_handover`] is locking the session; it
+    /// stays here until the desk is given back, so a Deck that attaches
+    /// meanwhile waits for that instead of arming over it.
+    expiring: bool,
+    /// A Deck stopped waiting for this expiry ([`HANDOVER_EXPIRY_WAIT`]) and
+    /// took its guard and desk ([`take_over_handover`]); the expiry keeps
+    /// only its lock, and later Decks do not wait for it.
+    superseded: bool,
+    /// The expiry is giving the desk and guard back ([`finish_expiry`]):
+    /// short, and a Deck waits for it whatever its own wait says.
+    giving_back: bool,
+}
+
+static PENDING_HANDOVER: std::sync::Mutex<Option<PendingHandover>> = std::sync::Mutex::new(None);
+static HANDOVER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long a re-attaching Deck waits for a hand-over's expiry to lock the
+/// session and give the desk back: the lock and its proof, with room.
+const HANDOVER_EXPIRY_WAIT: Duration = Duration::from_secs(30);
+
+fn pending_handover() -> std::sync::MutexGuard<'static, Option<PendingHandover>> {
+    PENDING_HANDOVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The hand-over's monotonic clock.
+fn handover_now() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+/// Holds the hand-over of a session unlocked at its lock screen and starts
+/// its timer.
+fn hold_handover(
+    uid: u32,
+    desk_privacy: Option<arcen_pier_macos::desk_privacy::DeskPrivacy>,
+    desk_plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+    lock_guard: Option<arcen_pier_macos::lock_guard::LockGuard>,
+) {
+    use arcen_session::console_session::lock_screen_sign_in::{HANDOVER_GUARD, HandoverHold};
+    let generation = HANDOVER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let private = desk_privacy.is_some();
+    let previous = pending_handover().replace(PendingHandover {
+        generation,
+        hold: HandoverHold::started(handover_now()),
+        uid,
+        desk_privacy,
+        desk_plan,
+        lock_guard,
+        expiring: false,
+        superseded: false,
+        giving_back: false,
+    });
+    // Not expected: an attachment that streamed committed any earlier
+    // hand-over. The new hold is its successor.
+    if let Some(previous) = previous {
+        stand_down_for_successor(previous, private);
+    }
+    tracing::info!(
+        target: arcen_telemetry::names::target::SESSION,
+        desk_private = private,
+        guard_secs = HANDOVER_GUARD.as_secs(),
+        "holding the lock-screen hand-over: the session is locked if no Deck of this account \
+         attaches in time"
+    );
+    tokio::spawn(expire_handover(generation));
+}
+
+/// A pending hand-over a re-attaching Deck took ([`take_over_handover`]),
+/// held until that attachment is set up. Committed
+/// ([`Self::commit`]) once its own guard and desk are armed and the stream
+/// owns the session, it hands over without lighting the desk. Any other end
+/// locks the session first: [`Self::abandon`] on an early return, and the
+/// drop (a panic, or a path that forgot) with a blocking lock.
+struct HandoverTakeover {
+    pending: Option<PendingHandover>,
+    lock_now: fn(u32),
+}
+
+impl HandoverTakeover {
+    const fn none() -> Self {
+        Self {
+            pending: None,
+            lock_now: lock_now_blocking,
+        }
+    }
+
+    /// Whether a hand-over was taken.
+    #[cfg(test)]
+    fn holds(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The new attachment owns the session (`successor_private`: it keeps
+    /// the desk private): the hand-over's guard stands down leaving the
+    /// record the new guard wrote, and its desk stands down without
+    /// lighting the displays when the new one keeps them dark.
+    fn commit(mut self, successor_private: bool) {
+        if let Some(pending) = self.pending.take() {
+            stand_down_for_successor(pending, successor_private);
+        }
+    }
+
+    /// The new attachment ended before it streamed: the session is locked,
+    /// then the hand-over's desk and guard are given back.
+    async fn abandon(self) {
+        self.abandon_with(|uid, private, plan| async move {
+            lock_after_handover(
+                uid,
+                private,
+                plan,
+                arcen_session::console_session::Departure::DeckLeft,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    async fn abandon_with<F, Fut>(mut self, lock: F)
+    where
+        F: FnOnce(
+            u32,
+            bool,
+            Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        tracing::warn!(
+            target: arcen_telemetry::names::target::SESSION,
+            "the Deck that came back after the lock-screen hand-over ended before it streamed; \
+             locking the session"
+        );
+        lock(
+            pending.uid,
+            pending.desk_privacy.is_some(),
+            pending.desk_plan,
+        )
+        .await;
+        give_back_handover(pending);
+    }
+}
+
+impl Drop for HandoverTakeover {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            tracing::error!(
+                target: arcen_telemetry::names::target::SESSION,
+                "a hand-over was neither committed nor abandoned; locking the session"
+            );
+            (self.lock_now)(pending.uid);
+            give_back_handover(pending);
+        }
+    }
+}
+
+/// Locks the session of `uid` from a drop, blocking: only when the console
+/// is still the account's, as every lock here.
+fn lock_now_blocking(uid: u32) {
+    if arcen_pier_macos::console::console_is_ours(uid)
+        && let Err(error) = arcen_pier_macos::screen_lock::lock_and_confirm(
+            arcen_pier_macos::screen_lock::LOCK_CONFIRM_TIMEOUT,
+        )
+    {
+        tracing::error!(
+            target: arcen_telemetry::names::target::SESSION,
+            %error,
+            "the session could not be locked after the hand-over ended"
+        );
+    }
+}
+
+/// A Deck of the account attached and proved its password: it takes a
+/// pending hand-over, if there is one, until it is set up
+/// ([`HandoverTakeover`]). A hand-over whose expiry is locking the session
+/// is waited for (at most [`HANDOVER_EXPIRY_WAIT`]) and not taken: the
+/// expiry gives its desk back before this attachment arms its own.
+async fn take_over_handover() -> HandoverTakeover {
+    take_over_handover_within(HANDOVER_EXPIRY_WAIT).await
+}
+
+async fn take_over_handover_within(expiry_wait: Duration) -> HandoverTakeover {
+    let waited = std::time::Instant::now();
+    loop {
+        {
+            let mut slot = pending_handover();
+            match slot.as_ref() {
+                None => return HandoverTakeover::none(),
+                Some(pending) if pending.superseded => return HandoverTakeover::none(),
+                Some(pending) if pending.expiring => {
+                    if waited.elapsed() >= expiry_wait && !pending.giving_back {
+                        tracing::error!(
+                            target: arcen_telemetry::names::target::SESSION,
+                            "the lock-screen hand-over's expiry did not finish in time; this \
+                             attachment takes its guard and desk, and the expiry keeps only its \
+                             lock"
+                        );
+                        // The guard and desk go with this attachment, as in
+                        // any take-over: committed with its own privacy
+                        // state once it streams, or locked and given back
+                        // if it ends first. The expiry gives nothing back.
+                        return HandoverTakeover {
+                            pending: slot.as_mut().map(|pending| {
+                                pending.superseded = true;
+                                PendingHandover {
+                                    generation: pending.generation,
+                                    hold: pending.hold,
+                                    uid: pending.uid,
+                                    desk_privacy: pending.desk_privacy.take(),
+                                    desk_plan: pending.desk_plan.take(),
+                                    lock_guard: pending.lock_guard.take(),
+                                    expiring: false,
+                                    superseded: false,
+                                    giving_back: false,
+                                }
+                            }),
+                            lock_now: lock_now_blocking,
+                        };
+                    }
+                }
+                Some(_) => {
+                    let mut pending = slot.take();
+                    if let Some(pending) = pending.as_mut()
+                        && pending.hold.reattached()
+                    {
+                        tracing::info!(
+                            target: arcen_telemetry::names::target::SESSION,
+                            "a Deck attached after the lock-screen hand-over; it takes the desk \
+                             over once it is set up"
+                        );
+                    }
+                    return HandoverTakeover {
+                        pending,
+                        lock_now: lock_now_blocking,
+                    };
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Hands a pending hand-over's desk and guard to a successor that armed its
+/// own.
+fn stand_down_for_successor(pending: PendingHandover, successor_private: bool) {
+    if let Some(privacy) = pending.desk_privacy {
+        if successor_private {
+            privacy.stand_down();
+        } else {
+            let _ = privacy.release_input();
+        }
+    }
+    if let Some(guard) = pending.lock_guard {
+        guard.stand_down();
+    }
+}
+
+/// Gives a hand-over's desk and guard back, once the session is locked.
+fn give_back_handover(pending: PendingHandover) {
+    if let Some(privacy) = pending.desk_privacy {
+        let _ = privacy.release_input();
+    }
+    if let Some(guard) = pending.lock_guard {
+        guard.release();
+    }
+}
+
+/// What an expiring hand-over locks.
+type ExpiryLock = (
+    u32,
+    bool,
+    Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+);
+
+/// Polls hand-over `generation` at `now`: `Err` with the time left while it
+/// waits, `Ok(Some)` when it ran out (it is marked expiring and stays in
+/// the slot), `Ok(None)` once it is over (a Deck took it, or a later
+/// hand-over replaced it).
+fn poll_handover_at(generation: u64, now: Duration) -> Result<Option<ExpiryLock>, Duration> {
+    use arcen_session::console_session::lock_screen_sign_in::HandoverVerdict;
+    let mut slot = pending_handover();
+    let Some(pending) = slot
+        .as_mut()
+        .filter(|pending| pending.generation == generation)
+    else {
+        return Ok(None);
+    };
+    match pending.hold.poll(now) {
+        HandoverVerdict::Lock => {
+            pending.expiring = true;
+            Ok(Some((
+                pending.uid,
+                pending.desk_privacy.is_some(),
+                pending.desk_plan,
+            )))
+        }
+        HandoverVerdict::Wait(left) => Err(left),
+        HandoverVerdict::Done => Ok(None),
+    }
+}
+
+fn poll_handover(generation: u64) -> Result<Option<ExpiryLock>, Duration> {
+    poll_handover_at(generation, handover_now())
+}
+
+/// The expiry of hand-over `generation` locked the session: its desk and
+/// guard, unless a Deck that stopped waiting took them (`superseded`), are
+/// given back. The entry stays in the slot, still expiring, until that is
+/// done, so a Deck that attaches meanwhile keeps waiting and never arms
+/// into the give-back (which relights the desk and removes the record).
+fn finish_expiry(generation: u64) {
+    finish_expiry_with(generation, give_back_handover);
+}
+
+fn finish_expiry_with(generation: u64, give_back: fn(PendingHandover)) {
+    let held = {
+        let mut slot = pending_handover();
+        slot.as_mut()
+            .filter(|pending| pending.generation == generation && pending.expiring)
+            .map(|pending| {
+                pending.giving_back = true;
+                PendingHandover {
+                    generation,
+                    hold: pending.hold,
+                    uid: pending.uid,
+                    desk_privacy: pending.desk_privacy.take(),
+                    desk_plan: pending.desk_plan,
+                    lock_guard: pending.lock_guard.take(),
+                    expiring: true,
+                    superseded: pending.superseded,
+                    giving_back: true,
+                }
+            })
+    };
+    let Some(held) = held else {
+        return;
+    };
+    give_back(held);
+    let mut slot = pending_handover();
+    if slot
+        .as_ref()
+        .is_some_and(|pending| pending.generation == generation && pending.expiring)
+    {
+        *slot = None;
+    }
+}
+
+/// Locks `uid`'s session for `departure` after a hand-over, with the usual
+/// wait for the lock screen.
+async fn lock_after_handover(
+    uid: u32,
+    private: bool,
+    plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+    departure: arcen_session::console_session::Departure,
+) {
+    let locked = lock_on_departure(Some(uid), departure, false).await;
+    if arcen_session::console_session::lock_wait::waits_for_lock(private, locked) {
+        let desk = arcen_session::console_session::lock_wait::WaitingDesk::new(private, plan);
+        let _ = await_lock_screen(
+            locked,
+            Some(uid),
+            departure,
+            desk,
+            |held| lock_on_departure(Some(uid), departure, held),
+            || false,
+            |_| {},
+        )
+        .await;
+    }
+}
+
+/// Locks the session of hand-over `generation` once its hold runs out with
+/// no Deck back, then gives the desk back. The hold stays in the slot,
+/// marked expiring, until then.
+async fn expire_handover(generation: u64) {
+    let expiry = loop {
+        match poll_handover(generation) {
+            Ok(expiry) => break expiry,
+            Err(left) => tokio::time::sleep(left.min(Duration::from_millis(500))).await,
+        }
+    };
+    let Some((uid, private, plan)) = expiry else {
+        return;
+    };
+    let departure = arcen_session::console_session::Departure::ReconnectWindowEnded;
+    tracing::warn!(
+        target: arcen_telemetry::names::target::SESSION,
+        departure = departure.token(),
+        "no Deck attached after the lock-screen hand-over; locking the session"
+    );
+    lock_after_handover(uid, private, plan, departure).await;
+    finish_expiry(generation);
 }
 
 /// Resolves once the desk's privacy is lost.
@@ -3848,6 +4340,10 @@ struct MacAttachmentEnd<'a> {
     lock_guard: Option<arcen_pier_macos::lock_guard::LockGuard>,
     /// The sound could not be given back.
     audio_failed: bool,
+    /// The session was unlocked at its lock screen
+    /// ([`StreamEnd::SignedIn`]): the desk stays private and the guard
+    /// armed for the hand-over ([`hold_handover`]).
+    handover: bool,
 }
 
 impl AttachmentEnd for MacAttachmentEnd<'_> {
@@ -3868,7 +4364,7 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
     ) {
         use arcen_session::console_session::lock_wait::{WaitingDesk, waits_for_lock};
         let private = self.desk_privacy.is_some();
-        if !waits_for_lock(private, locked) {
+        if self.handover || !waits_for_lock(private, locked) {
             return;
         }
         let desk = WaitingDesk::new(private, self.handshake.desk_privacy);
@@ -3902,7 +4398,9 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
     }
 
     fn restore_outputs(&mut self) {
-        if let Some(privacy) = self.desk_privacy.as_mut() {
+        if !self.handover
+            && let Some(privacy) = self.desk_privacy.as_mut()
+        {
             privacy.restore_outputs();
         }
         drop((
@@ -3918,6 +4416,9 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
     }
 
     fn release_input(&mut self) {
+        if self.handover {
+            return;
+        }
         if let Some(privacy) = self.desk_privacy.take() {
             let counts = privacy.release_input();
             tracing::info!(
@@ -3931,6 +4432,9 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
     }
 
     fn release_guard(&mut self) {
+        if self.handover {
+            return;
+        }
         if let Some(guard) = self.lock_guard.take() {
             guard.release();
         }
@@ -3962,6 +4466,14 @@ async fn lock_on_departure(
     let Some(uid) = serving_uid else {
         return LockOutcome::NotOurs;
     };
+    if left == Departure::SignedInAtLockScreen {
+        tracing::info!(
+            target: arcen_telemetry::names::target::SESSION,
+            departure = left.token(),
+            "the session is not locked behind the Deck: it was unlocked at its lock screen"
+        );
+        return LockOutcome::NotOurs;
+    }
     let departure = if arcen_pier_macos::console::console_is_ours(uid) {
         left
     } else {
@@ -4201,6 +4713,8 @@ async fn serve_loop(
         };
         let peer = session.peer();
         let outcome = {
+            // Polled to its end, never dropped mid-await: the select below
+            // only borrows it (see the agent's call site).
             let active = serve_one(
                 session.socket_mut(),
                 peer,
@@ -4964,6 +5478,7 @@ mod tests {
                 }
             },
             Some(&lost),
+            None::<std::future::Pending<()>>,
         )
         .await;
         assert!(
@@ -4972,8 +5487,252 @@ mod tests {
         );
 
         // Without a watch the stream's own result stands.
-        let outcome = serve_watched(|_| async { 7_u64 }, None).await;
+        let outcome =
+            serve_watched(|_| async { 7_u64 }, None, None::<std::future::Pending<()>>).await;
         assert!(matches!(outcome, Watched::Stream(7)), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_lock_screen_ends_its_stream_as_signed_in() {
+        use super::{Watched, serve_watched};
+        let unlocked = tokio::sync::Notify::new();
+        let outcome: Watched<u64> = serve_watched(
+            |sent_frames| {
+                let unlocked = &unlocked;
+                async move {
+                    for _ in 0..5 {
+                        sent_frames.add_one();
+                        tokio::task::yield_now().await;
+                    }
+                    unlocked.notify_one();
+                    std::future::pending::<u64>().await
+                }
+            },
+            None,
+            Some(unlocked.notified()),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Watched::SignedIn { frames_sent: 5 }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_lock_screen_is_handed_back_without_a_lock() {
+        use arcen_session::console_session::stream_end::StreamEnd;
+        let mut host = RecordedEnd {
+            lock: super::LockOutcome::NotOurs,
+            steps: Vec::new(),
+        };
+        let locked = super::end_attachment(&mut host, Some(StreamEnd::SignedIn)).await;
+        assert_eq!(locked, super::LockOutcome::NotOurs);
+        // No close reason: the Deck follows a plain close into the desktop.
+        assert_eq!(
+            host.steps.first().map(String::as_str),
+            Some("lock:signed_in_at_lock_screen")
+        );
+        assert_eq!(
+            super::lock_on_departure(
+                Some(u32::MAX - 7),
+                arcen_session::console_session::Departure::SignedInAtLockScreen,
+                false,
+            )
+            .await,
+            super::LockOutcome::NotOurs
+        );
+    }
+
+    /// The hand-over slot is one per process: its tests take turns.
+    static HANDOVER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// An account that holds no console: a lock the code under test asks for
+    /// is skipped as another account's, never this Mac's.
+    const NOBODY: u32 = u32::MAX - 7;
+
+    fn hold_for_test() -> u64 {
+        use std::sync::atomic::Ordering;
+        super::hold_handover(NOBODY, None, None, None);
+        super::HANDOVER_GENERATION.load(Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn a_deck_that_comes_back_and_streams_commits_the_hand_over_without_a_lock() {
+        static LOCKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let _turn = HANDOVER_TESTS.lock().await;
+        let generation = hold_for_test();
+        assert!(super::poll_handover(generation).is_err());
+        let takeover = super::take_over_handover().await;
+        assert!(takeover.holds());
+        // Taken: its timer finds nothing to lock.
+        assert!(matches!(super::poll_handover(generation), Ok(None)));
+        let mut takeover = takeover;
+        takeover.lock_now = |uid| LOCKED.store(uid, std::sync::atomic::Ordering::Release);
+        takeover.commit(true);
+        assert_eq!(LOCKED.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn a_re_attach_that_fails_before_streaming_locks_the_session() {
+        static DROPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let _turn = HANDOVER_TESTS.lock().await;
+        // An early return abandons the take-over: it locks, then gives back.
+        let generation = hold_for_test();
+        let takeover = super::take_over_handover().await;
+        assert!(takeover.holds());
+        let locked = std::sync::Mutex::new(None);
+        takeover
+            .abandon_with(|uid, _, _| {
+                *locked.lock().expect("lock") = Some(uid);
+                async {}
+            })
+            .await;
+        assert_eq!(*locked.lock().expect("lock"), Some(NOBODY));
+        assert!(matches!(super::poll_handover(generation), Ok(None)));
+
+        // A path that neither commits nor abandons (a panic) locks on drop.
+        let _ = hold_for_test();
+        let mut takeover = super::take_over_handover().await;
+        takeover.lock_now = |uid| DROPPED.store(uid, std::sync::atomic::Ordering::Release);
+        drop(takeover);
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::Acquire), NOBODY);
+
+        // `serve_one` takes the hand-over before it arms its own guard, and
+        // every return before the stream abandons it.
+        let source = include_str!("main.rs");
+        let body = &source[source.find("async fn serve_one(").expect("serve_one")..];
+        let body = &body[..body.find("\n}\n").expect("end of serve_one")];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in serve_one"))
+        };
+        let taken = at("take_over_handover().await");
+        let committed = at("takeover.commit(");
+        assert!(taken < at("arm_lock_guard("));
+        assert!(at("send_microphone_result(") < committed);
+        assert!(committed < at("serve_watched("));
+        let span = &body[taken..committed];
+        assert_eq!(
+            span.matches("return SessionOutcome::").count(),
+            span.matches("takeover.abandon().await;").count(),
+            "every return before the stream locks the session"
+        );
+        assert!(
+            !span.contains(")?") && !span.contains("await?"),
+            "no early exit by `?`"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deck_that_stops_waiting_for_an_expiry_takes_its_desk_and_guard() {
+        use arcen_session::console_session::desk_privacy::{
+            DeckDeskPrivacy, DeskExposure, DeskPrivacyPolicy,
+        };
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // 1: the expiry gave back a desk plan (so its desk and guard); 2: it
+        // gave back an entry with nothing left in it.
+        static EXPIRY_GAVE: AtomicU8 = AtomicU8::new(0);
+        static LOCKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let _turn = HANDOVER_TESTS.lock().await;
+        let plan = DeskPrivacyPolicy::default().plan(
+            DeskExposure::PhysicalDesk,
+            DeckDeskPrivacy::from_request(None),
+        );
+        super::hold_handover(NOBODY, None, Some(plan), None);
+        let generation = super::HANDOVER_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        assert!(matches!(
+            super::poll_handover_at(generation, Duration::from_secs(1_000_000)),
+            Ok(Some((NOBODY, false, Some(_))))
+        ));
+        // The expiry's lock is still being refused when the Deck stops
+        // waiting: it takes the hand-over's desk and guard with it, so its
+        // own end (here before it streams) locks and gives the desk back
+        // with the restore, whatever the expiry does later.
+        let mut takeover = super::take_over_handover_within(Duration::from_millis(200)).await;
+        assert!(takeover.holds());
+        assert!(
+            takeover
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.desk_plan == Some(plan))
+        );
+        // A later Deck does not wait for that expiry again.
+        let started = std::time::Instant::now();
+        assert!(!super::take_over_handover().await.holds());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        takeover.lock_now = |uid| LOCKED.store(uid, Ordering::Release);
+        let given_back = std::sync::Mutex::new(false);
+        takeover
+            .abandon_with(|_, _, plan| {
+                *given_back.lock().expect("lock") = plan.is_some();
+                async {}
+            })
+            .await;
+        assert!(
+            *given_back.lock().expect("lock"),
+            "the successor's end gives it back"
+        );
+        // The expiry ends with nothing of the desk left to give back.
+        super::finish_expiry_with(generation, |pending| {
+            EXPIRY_GAVE.store(
+                if pending.desk_plan.is_some() || pending.desk_privacy.is_some() {
+                    1
+                } else {
+                    2
+                },
+                Ordering::Release,
+            );
+        });
+        assert_eq!(EXPIRY_GAVE.load(Ordering::Acquire), 2);
+        assert!(matches!(super::poll_handover(generation), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_waiter_cannot_arm_before_the_expiry_has_given_the_desk_back() {
+        let _turn = HANDOVER_TESTS.lock().await;
+        let generation = hold_for_test();
+        let _ = super::poll_handover_at(generation, Duration::from_secs(1_000_000));
+        // The give-back takes its time (joining the watcher, releasing the
+        // guard): the entry stays in the slot until it is done.
+        let expiry = std::thread::spawn(move || {
+            super::finish_expiry_with(generation, |_| {
+                std::thread::sleep(Duration::from_millis(400));
+            });
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Even a Deck whose own wait has run out waits for the give-back.
+        let attach = tokio::spawn(super::take_over_handover_within(Duration::ZERO));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !attach.is_finished(),
+            "it waits for the give-back to finish"
+        );
+        expiry.join().expect("expiry");
+        let takeover = attach.await.expect("attach");
+        assert!(!takeover.holds());
+        assert!(matches!(super::poll_handover(generation), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_re_attach_during_an_expiry_waits_and_takes_nothing() {
+        let _turn = HANDOVER_TESTS.lock().await;
+        let generation = hold_for_test();
+        // The hold runs out: the expiry is locking the session.
+        assert!(matches!(
+            super::poll_handover_at(generation, Duration::from_secs(1_000_000)),
+            Ok(Some((NOBODY, false, None)))
+        ));
+        let attach = tokio::spawn(super::take_over_handover());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!attach.is_finished(), "it waits for the expiry");
+        // The expiry locked and gives the desk back; only then does the
+        // Deck go on, as an attachment to a locked session.
+        super::finish_expiry(generation);
+        let takeover = attach.await.expect("attach");
+        assert!(
+            !takeover.holds(),
+            "nothing of the expired hand-over is taken"
+        );
+        assert!(matches!(super::poll_handover(generation), Ok(None)));
     }
 
     #[tokio::test]

@@ -258,6 +258,21 @@ impl DeskPrivacy {
         }
     }
 
+    /// A successor's desk privacy, armed already, keeps the desk dark and
+    /// its input filtered: this one stops watching and filtering without
+    /// giving the displays their picture back, so they never light between
+    /// the two.
+    pub fn stand_down(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+        self.outputs_restored = true;
+        if let Some(filter) = self.filter.take() {
+            let _ = filter.stop();
+        }
+    }
+
     /// Gives the desk its input back (the last hand-back step), and returns
     /// what privacy did.
     pub fn release_input(mut self) -> PrivacyCounts {

@@ -118,6 +118,12 @@ pub struct LinuxMultiMonitorConfig {
     /// Whether monitors that explicitly permit 4:2:0 may use the software
     /// encoder when the NVENC ceiling is exhausted.
     pub allow_software_fallback: bool,
+    /// The GPU's own heads, set once at start from `heads` (configured, or
+    /// found by the start-time NVIDIA discovery): the only names an X server
+    /// Arcen creates for a joined console may use. A live console read
+    /// replaces `heads` for one connection's offer, never these.
+    #[serde(skip)]
+    pub gpu_heads: Vec<String>,
 }
 
 impl Default for LinuxMultiMonitorConfig {
@@ -127,6 +133,7 @@ impl Default for LinuxMultiMonitorConfig {
             heads: Vec::new(),
             nvenc_session_limit: None,
             allow_software_fallback: false,
+            gpu_heads: Vec::new(),
         }
     }
 }

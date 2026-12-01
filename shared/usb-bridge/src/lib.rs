@@ -78,10 +78,13 @@ pub use descriptor::{
     parse_configuration_descriptor,
 };
 pub use emulated_hid::{
+    EMULATED_DUALSENSE_IN, EMULATED_DUALSENSE_PRODUCT_ID, EMULATED_DUALSENSE_REPORT_DESCRIPTOR,
+    EMULATED_DUALSENSE_REPORT_LEN, EMULATED_DUALSENSE_SERIAL, EMULATED_DUALSENSE_VENDOR_ID,
     EMULATED_GAMEPAD_IN, EMULATED_GAMEPAD_PRODUCT_ID, EMULATED_GAMEPAD_REPORT_DESCRIPTOR,
-    EMULATED_GAMEPAD_SERIAL, EMULATED_PANEL_IN, EMULATED_PANEL_OUT, EMULATED_PANEL_SERIAL,
-    EmulatedHidDevice, EmulatedHidKind, EmulatedHidReport, GAMEPAD_HAT_NULL, GamepadState,
-    gamepad_scripted_sequence, panel_scripted_sequence,
+    EMULATED_GAMEPAD_SERIAL, EMULATED_LAB_VENDOR_PAGE, EMULATED_PANEL_IN, EMULATED_PANEL_OUT,
+    EMULATED_PANEL_SERIAL, EmulatedHidDevice, EmulatedHidKind, EmulatedHidReport, GAMEPAD_HAT_NULL,
+    GamepadState, dualsense_ids_scripted_sequence, gamepad_scripted_sequence,
+    panel_scripted_sequence,
 };
 pub use exporter::{
     CaptureRefusal, ControlDispatch, EndSignal, ExportedCompletion, ExporterError, ForwardedDevice,

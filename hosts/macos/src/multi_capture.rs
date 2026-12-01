@@ -102,7 +102,7 @@ impl MultiDisplayCapture {
 /// Why several displays could not be captured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultiCaptureError {
-    /// Fewer than two displays were offered, so this is the wrong path.
+    /// No display was offered.
     NotEnoughDisplays(usize),
     /// More displays were offered than this host will drive.
     TooManyDisplays(usize),
@@ -120,7 +120,7 @@ impl std::fmt::Display for MultiCaptureError {
         match self {
             Self::NotEnoughDisplays(count) => write!(
                 formatter,
-                "multi-display capture needs at least two displays, found {count}"
+                "multi-display capture needs at least one display, found {count}"
             ),
             Self::TooManyDisplays(count) => write!(
                 formatter,
@@ -170,7 +170,10 @@ impl MultiDisplayCapture {
     /// Returns [`MultiCaptureError`] when the capture count is outside what
     /// this host drives, or when any display's stream fails to start.
     pub fn start_configured(configs: Vec<CaptureConfig>) -> Result<Self, MultiCaptureError> {
-        if configs.len() < 2 {
+        // One is a Match My Layout session served at a locked session's lock
+        // screen: its primary monitor alone, on the session's own display
+        // (`multi_monitor::admit_on_existing_display`).
+        if configs.is_empty() {
             return Err(MultiCaptureError::NotEnoughDisplays(configs.len()));
         }
         if configs.len() > MAX_CAPTURED_DISPLAYS {
@@ -254,12 +257,11 @@ mod tests {
     }
 
     #[test]
-    fn one_display_is_refused_because_it_is_the_other_path() {
-        // Not an error the operator caused: it means the caller should be
-        // using the single-display capture, and saying so beats starting one
-        // stream through the expensive path.
-        let error = MultiDisplayCapture::start(&[display(1)], 60).expect_err("refused");
-        assert_eq!(error, MultiCaptureError::NotEnoughDisplays(1));
+    fn no_display_is_refused() {
+        // One display is served (a layout's primary monitor at the lock
+        // screen); none is a caller's mistake.
+        let error = MultiDisplayCapture::start(&[], 60).expect_err("refused");
+        assert_eq!(error, MultiCaptureError::NotEnoughDisplays(0));
     }
 
     #[test]

@@ -743,6 +743,7 @@ mod harness {
             pam_service: "login".into(),
             display: ":99".into(),
             gpu_head: "DFP-0".into(),
+            gpu_heads: Vec::new(),
             xorg_binary: "/nonexistent/Xorg".into(),
             xorg_config_template: "/nonexistent/xorg.conf".into(),
             runtime_root: "/nonexistent/runtime".into(),

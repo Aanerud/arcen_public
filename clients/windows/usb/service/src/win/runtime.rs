@@ -561,8 +561,8 @@ fn claim_requested(
 }
 
 /// Lab only: the emulated device a request names (`gamepad`,
-/// `resolve-panel`; `arcen_usb_bridge::EmulatedHidKind`), played on a
-/// loop, or for a tablet request the emulated Intuos5 (or, with
+/// `resolve-panel`, `dualsense-ids`; `arcen_usb_bridge::EmulatedHidKind`),
+/// played on a loop, or for a tablet request the emulated Intuos5 (or, with
 /// `ARCEN_USB_EMULATE_DEVICE=generic-pen`, a generic pen).
 #[cfg(feature = "lab-emulate")]
 fn emulated(request: Option<&CaptureRequest>) -> Result<Captured, String> {

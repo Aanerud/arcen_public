@@ -6,6 +6,55 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.22.2] — 2026-12-01
+
+A fix release. A Deck with several monitors that is the first to sign in to
+a Linux host without a display manager, as after the host restarts, now
+gets every monitor. Devices forwarded to a macOS Pier now stay attached,
+and a Windows Pier no longer loses one behind a large clipboard transfer.
+
+### Linux Pier
+
+- On a host without a display manager (no sign-in screen of its own at
+  the desk), a Deck with several monitors that signs in while nobody is
+  signed in, as after the host restarts, now gets every monitor, instead
+  of being offered Primary Display Only.
+- On such a host, a Deck with one display now sees the desktop at its own
+  size, instead of a larger picture scaled down.
+- A Deck that leaves within a moment of connecting no longer crashes the
+  host's X server, which could end the user's session. This was seen on a
+  host without a display manager.
+
+### macOS Pier
+
+- A Deck that connects to a locked Mac now sees the lock screen on one
+  display and leaves no virtual displays behind. After you sign in, the
+  Deck reconnects with all its displays. Before, a Deck that left a locked
+  Mac without unlocking it left its virtual displays until the Mac was next
+  unlocked or signed out.
+- A forwarded USB device no longer fails the moment it attaches. In 0.22.1
+  the host could send the device's first request ahead of its own answer
+  that the device was attached, and the Deck then gave the device back, so
+  no forwarded device stayed.
+- A device the Deck gives back, or that ends with the session, no longer
+  sends the Deck cancellations for requests the Deck has already ended, so
+  the Deck's and the host's USB forwarding logs agree.
+- The Pier's log counts, at the end of each connection, the USB forwarding
+  records it relayed and any it dropped.
+
+### Windows Pier
+
+- A forwarded USB device no longer fails as it attaches when a large
+  clipboard transfer is queued at the same moment.
+- The Pier's log counts, at the end of each connection, the USB forwarding
+  records it relayed and any it dropped.
+
+### macOS Deck and Windows Deck
+
+- A Deck whose settings held Mouse only now says once, under the
+  connection list on Home, that the pen works as a pen and Mouse only is
+  gone. In 0.22.0 the notice was cleared at start without being shown.
+
 ## [0.22.1] — 2026-11-30
 
 USB device forwarding now works end to end: tick a game controller, a colour
@@ -1735,7 +1784,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.1...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.2...HEAD
+[0.22.2]: https://github.com/Aanerud/arcen_public/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/Aanerud/arcen_public/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/Aanerud/arcen_public/compare/v0.21.6...v0.22.0
 [0.21.6]: https://github.com/Aanerud/arcen_public/compare/v0.21.5...v0.21.6

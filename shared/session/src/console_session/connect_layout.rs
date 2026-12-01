@@ -73,7 +73,9 @@ impl ConsoleLayoutAsk {
 ///
 /// A plan of several monitors is always asked for. One display is asked
 /// for where the console is laid out for one display at all: Arcen's
-/// forced heads (any one-display Deck, §6), and another product's desktop
+/// forced heads (any one-display Deck, §6), which Arcen's own login
+/// session (§10) always runs on (its X server forces the heads it was
+/// created with; nobody at the desk uses them), and another product's desktop
 /// for a Deck that matches its layout, whose previous client left that
 /// product's layout (or an earlier Deck's) behind (§8). A console at a
 /// desk otherwise keeps its own layout for a one-display Deck, as it has
@@ -90,10 +92,10 @@ pub const fn console_layout_ask(
         (DeckLayout::OneDisplay, ConsoleOrigin::OtherProduct) | (DeckLayout::Nothing, _) => {
             ConsoleLayoutAsk::Keep
         }
-        (
-            DeckLayout::MatchOneDisplay | DeckLayout::OneDisplay,
-            ConsoleOrigin::DisplayManager | ConsoleOrigin::Arcen,
-        ) => {
+        (DeckLayout::MatchOneDisplay | DeckLayout::OneDisplay, ConsoleOrigin::Arcen) => {
+            ConsoleLayoutAsk::OneDisplay
+        }
+        (DeckLayout::MatchOneDisplay | DeckLayout::OneDisplay, ConsoleOrigin::DisplayManager) => {
             if forced_outputs {
                 ConsoleLayoutAsk::OneDisplay
             } else {
@@ -106,8 +108,6 @@ pub const fn console_layout_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const DESK_OWNED: [ConsoleOrigin; 2] = [ConsoleOrigin::DisplayManager, ConsoleOrigin::Arcen];
 
     #[test]
     fn several_monitors_are_always_laid_out_on_every_console() {
@@ -145,17 +145,26 @@ mod tests {
 
     #[test]
     fn a_desk_console_keeps_its_own_layout_for_one_display_unless_its_heads_are_arcens() {
-        for origin in DESK_OWNED {
-            for deck in [DeckLayout::MatchOneDisplay, DeckLayout::OneDisplay] {
+        for deck in [DeckLayout::MatchOneDisplay, DeckLayout::OneDisplay] {
+            assert_eq!(
+                console_layout_ask(ConsoleOrigin::DisplayManager, deck, false),
+                ConsoleLayoutAsk::Keep
+            );
+            for forced in [false, true] {
                 assert_eq!(
-                    console_layout_ask(origin, deck, false),
-                    ConsoleLayoutAsk::Keep
+                    console_layout_ask(ConsoleOrigin::DisplayManager, deck, true),
+                    ConsoleLayoutAsk::OneDisplay
                 );
+                // Arcen's own login session runs on heads Arcen forced: a
+                // one-display Deck is laid out at its size, never handed
+                // the whole screen the session was created with.
                 assert_eq!(
-                    console_layout_ask(origin, deck, true),
+                    console_layout_ask(ConsoleOrigin::Arcen, deck, forced),
                     ConsoleLayoutAsk::OneDisplay
                 );
             }
+        }
+        for origin in [ConsoleOrigin::DisplayManager, ConsoleOrigin::Arcen] {
             assert_eq!(
                 console_layout_ask(origin, DeckLayout::Nothing, true),
                 ConsoleLayoutAsk::Keep

@@ -227,6 +227,16 @@ impl ForwardedHidSession {
         frames
     }
 
+    /// Ends a device the Deck no longer holds (it gave the device back, or
+    /// the session ended): what is outstanding ends here, as it already
+    /// ended on the Deck, with no cancellation on the wire or in the
+    /// forwarding log, and the end is reported at once. Call it once,
+    /// instead of [`Self::end`].
+    pub fn released(&mut self, reason: &str) {
+        let _ = self.adapter.shutdown();
+        self.notify_ended(reason, false);
+    }
+
     /// The forwarding log of a device [`Self::end`] ended while the Deck is
     /// still there: the end is reported now when nothing is outstanding,
     /// otherwise by the returned log once the Deck answered the last frames

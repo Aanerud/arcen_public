@@ -1840,6 +1840,7 @@ fn qualification_launcher_config(
         pam_service: config.pam_service.clone(),
         display: config.session_display.clone(),
         gpu_head: config.session_gpu_head.clone(),
+        gpu_heads: Vec::new(),
         xorg_binary: config.xorg_bin.clone(),
         xorg_config_template: config.xorg_config_template.clone(),
         runtime_root: config.session_runtime_root.clone(),

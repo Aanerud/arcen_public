@@ -14784,6 +14784,8 @@ impl Drop for LoggedLaneRelay {
             audio_dropped = stats.audio_dropped,
             bulk_dropped = stats.bulk_dropped,
             clipboard_failed = stats.clipboard_failed,
+            usb_records = stats.usb_records,
+            usb_dropped = stats.usb_dropped,
             input_records = stats.input_records,
             microphone_dropped = stats.microphone_dropped,
             refine_records = stats.refine_records,

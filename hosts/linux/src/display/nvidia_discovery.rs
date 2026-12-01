@@ -67,7 +67,18 @@ struct DiscoveryCache {
     log_path: String,
 }
 
+/// Settles the start-time heads (configured, probed, or this boot's cache)
+/// and records them as the GPU's own heads
+/// ([`crate::config::LinuxMultiMonitorConfig::gpu_heads`]).
 pub fn apply_startup_discovery(config: &mut Config) {
+    discover_startup_heads(config);
+    config.multi_monitor.gpu_heads =
+        arcen_outputs::console_layout::gpu_heads(&config.multi_monitor.heads)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default();
+}
+
+fn discover_startup_heads(config: &mut Config) {
     if !config.multi_monitor.advertise_enabled || !config.multi_monitor.heads.is_empty() {
         return;
     }
@@ -86,11 +97,20 @@ pub fn apply_startup_discovery(config: &mut Config) {
     // loading the driver and may disturb it: never start one then.
     if config.joins_console() {
         if let Some(pid) = running_x_server() {
+            // A restarted Pier keeps the heads an earlier probe found in
+            // this boot (the cache lives under /run): once that X server
+            // ends, a sign-in that starts a login session still has heads
+            // to offer and create.
+            let cached = load_cache(&discovery_dir(config));
             tracing::info!(
                 target: crate::logging::target::SESSION,
                 x_server_pid = pid,
+                cached_heads = ?cached,
                 "console mode: an X server holds the GPU; no NVIDIA head probe is started, outputs are read from the console's X server at each sign-in"
             );
+            if let Some(heads) = cached {
+                config.multi_monitor.heads = heads;
+            }
             return;
         }
     }
@@ -385,6 +405,25 @@ fn store_cache(discovery_dir: &Path, heads: &[String], log_path: &Path) {
     let _ = fs::write(discovery_dir.join(DISCOVERY_CACHE_FILE), bytes);
 }
 
+/// The heads an earlier probe of this boot found (`store_cache`), when the
+/// cache is Arcen's and every head is an NVIDIA `DFP-N` token.
+fn load_cache(discovery_dir: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(discovery_dir.join(DISCOVERY_CACHE_FILE)).ok()?;
+    cached_heads(&text)
+}
+
+fn cached_heads(text: &str) -> Option<Vec<String>> {
+    let cache: DiscoveryCache = serde_json::from_str(text).ok()?;
+    let mut heads = cache.heads;
+    heads.truncate(MAX_MULTI_MONITOR_COUNT);
+    (cache.version == DISCOVERY_CACHE_VERSION
+        && !heads.is_empty()
+        && heads
+            .iter()
+            .all(|head| arcen_outputs::is_nvidia_dfp_head_token(head)))
+    .then_some(heads)
+}
+
 /// A running X server (`Xorg`/`X`), by its process id.
 fn running_x_server() -> Option<u32> {
     fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
@@ -410,6 +449,30 @@ fn timestamp_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restarted_pier_reads_this_boots_discovered_heads() {
+        let cache = |version: u8, heads: &[&str]| {
+            serde_json::to_string(&DiscoveryCache {
+                version,
+                heads: heads.iter().map(|head| (*head).to_owned()).collect(),
+                log_path: "/run/arcen/sessions/discovery/probe.log".to_owned(),
+            })
+            .expect("json")
+        };
+        assert_eq!(
+            cached_heads(&cache(1, &["DFP-0", "DFP-2", "DFP-4", "DFP-6"])),
+            Some(
+                ["DFP-0", "DFP-2", "DFP-4", "DFP-6"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        assert_eq!(cached_heads(&cache(2, &["DFP-0"])), None);
+        assert_eq!(cached_heads(&cache(1, &[])), None);
+        assert_eq!(cached_heads(&cache(1, &["DFP-0", "DP-1"])), None);
+        assert_eq!(cached_heads("{"), None);
+    }
 
     #[test]
     fn the_probe_asks_for_every_head_instead_of_the_sessions_one() {

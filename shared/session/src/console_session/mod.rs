@@ -28,6 +28,7 @@ pub mod guest_layout;
 pub mod held_lock;
 pub mod holder;
 pub mod local_login_screen;
+pub mod lock_screen_sign_in;
 pub mod lock_wait;
 pub mod login_screen;
 pub mod login_session;
@@ -1333,15 +1334,27 @@ pub enum Departure {
     /// A person stopped the host's own capture (macOS's Stop Sharing), so
     /// the attachment ended ([`stream_end::StreamEnd::CaptureStopped`]).
     CaptureStopped,
+    /// The Deck was served the locked session's lock screen as a sign-in
+    /// surface and the session was unlocked: the attachment ends so the
+    /// Deck reconnects into the desktop, and the session is not locked
+    /// behind it ([`lock_screen_sign_in`]). The host keeps the desk private
+    /// and locks it if no Deck comes back within
+    /// [`lock_screen_sign_in::HANDOVER_GUARD`].
+    SignedInAtLockScreen,
 }
 
 impl Departure {
     /// Whether the session is locked when the Deck leaves this way: always,
-    /// except when its own account takes it over at once, or it is no
-    /// longer the session the Deck joined.
+    /// except when its own account takes it over at once, it is no longer
+    /// the session the Deck joined, or it was just unlocked at its lock
+    /// screen for the Deck to follow into (the hand-over's own guard locks
+    /// it if the Deck does not come back).
     #[must_use]
     pub const fn locks_session(self) -> bool {
-        !matches!(self, Self::HandedOver | Self::SessionChanged)
+        !matches!(
+            self,
+            Self::HandedOver | Self::SessionChanged | Self::SignedInAtLockScreen
+        )
     }
 
     /// Stable log token.
@@ -1355,6 +1368,7 @@ impl Departure {
             Self::HandedOver => "handed_over",
             Self::SessionChanged => "session_changed",
             Self::CaptureStopped => "capture_stopped",
+            Self::SignedInAtLockScreen => "signed_in_at_lock_screen",
         }
     }
 }
@@ -2593,6 +2607,7 @@ mod tests {
         }
         assert!(!Departure::HandedOver.locks_session());
         assert!(!Departure::SessionChanged.locks_session());
+        assert!(!Departure::SignedInAtLockScreen.locks_session());
     }
 
     #[test]

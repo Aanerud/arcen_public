@@ -310,6 +310,10 @@ pub(crate) struct LoginLaunch {
     pub(crate) xorg_config_template: PathBuf,
     pub(crate) runtime_root: PathBuf,
     pub(crate) gpu_head: String,
+    /// The GPU's own heads from start-time discovery, in order: a session
+    /// for several monitors takes the first that many, never the names the
+    /// plan carries.
+    pub(crate) gpu_heads: Vec<String>,
     /// The Pier's own desktop display (`platform.session.display`), never
     /// taken by a login session.
     pub(crate) reserved_display: String,
@@ -322,9 +326,62 @@ pub(crate) struct LoginLaunch {
     pub(crate) depth: Option<u8>,
     /// The Deck display the first sign-in serves (facts, never EDID
     /// bytes): the session's head is created at its size with its EDID,
-    /// as a dedicated desktop's is. `None` for a multi-head request, which
-    /// keeps the template's heads.
+    /// as a dedicated desktop's is. Unused when the session takes the
+    /// Deck's monitors ([`Self::multi_head`]).
     pub(crate) display: Option<super::launcher::SessionDisplayMsg>,
+    /// The Deck's admitted multi-monitor plan, when it asked for several
+    /// monitors: the session's X server is created with one head per
+    /// monitor, the first of [`Self::gpu_heads`] in order, as a dedicated
+    /// desktop's are (shared `console_layout::login_session_heads`).
+    pub(crate) multi_head: Option<super::launcher::MultiHeadPlanMsg>,
+}
+
+/// The X server heads a new login session takes (shared
+/// `console_layout::login_session_heads`): the first discovered heads, one
+/// per monitor, when the Deck asked for several.
+fn session_heads(launch: &LoginLaunch) -> arcen_outputs::console_layout::LoginSessionHeads {
+    arcen_outputs::console_layout::login_session_heads(
+        launch
+            .multi_head
+            .as_ref()
+            .map_or(0, |plan| plan.heads().len()),
+        &launch.gpu_heads,
+    )
+}
+
+/// The `login-session` arguments that size its X server: the depth, then
+/// the Deck's plan for one head per monitor, or the served display's facts
+/// for the template's one head.
+fn screen_arguments(
+    launch: &LoginLaunch,
+    heads: &arcen_outputs::console_layout::LoginSessionHeads,
+) -> Vec<String> {
+    let mut arguments = Vec::new();
+    if let Some(depth) = launch.depth {
+        arguments.extend(["--depth".to_owned(), depth.to_string()]);
+    }
+    let plan = match (heads, launch.multi_head.as_ref()) {
+        (arcen_outputs::console_layout::LoginSessionHeads::PerMonitor(heads), Some(plan)) => plan
+            .clone()
+            .on_heads(heads)
+            .and_then(|plan| serde_json::to_string(&plan).ok()),
+        _ => None,
+    };
+    if let Some(plan) = plan {
+        arguments.extend([
+            MULTI_HEAD_PLAN_FLAG.to_owned(),
+            plan,
+            super::launcher::GPU_HEADS_FLAG.to_owned(),
+            launch.gpu_heads.join(","),
+        ]);
+    } else if let Some(facts) = launch
+        .display
+        .as_ref()
+        .and_then(|display| serde_json::to_string(display).ok())
+    {
+        arguments.extend([DISPLAY_FACTS_FLAG.to_owned(), facts]);
+    }
+    arguments
 }
 
 fn stack_installed() -> bool {
@@ -478,15 +535,21 @@ pub(crate) async fn start(
     .arg("--xorg-config-template")
     .arg(&launch.xorg_config_template)
     .args(["--gpu-head", &launch.gpu_head]);
-    if let Some(depth) = launch.depth {
-        run.args(["--depth", &depth.to_string()]);
-    }
-    if let Some(facts) = launch
-        .display
-        .as_ref()
-        .and_then(|display| serde_json::to_string(display).ok())
-    {
-        run.args([DISPLAY_FACTS_FLAG, &facts]);
+    let heads = session_heads(launch);
+    run.args(screen_arguments(launch, &heads));
+    match &heads {
+        arcen_outputs::console_layout::LoginSessionHeads::PerMonitor(heads) => tracing::info!(
+            target: target::SESSION,
+            heads = ?heads,
+            "the login session's X server is created with one head per Deck monitor"
+        ),
+        arcen_outputs::console_layout::LoginSessionHeads::One(reason) => tracing::info!(
+            target: target::SESSION,
+            gpu_head = %launch.gpu_head,
+            reason = reason.token(),
+            planned_monitors = launch.multi_head.as_ref().map_or(0, |plan| plan.heads().len()),
+            "the login session's X server is created with the template's one head"
+        ),
     }
     match bounded(run).await {
         Some(output) if output.status.success() => {}
@@ -610,6 +673,41 @@ async fn unit_active(unit: &str) -> bool {
 const DISPLAY_FACTS_FLAG: &str = "--display-facts";
 /// Longest facts argument accepted.
 const MAX_DISPLAY_FACTS_BYTES: usize = 4096;
+
+/// The Deck's multi-monitor plan (JSON of
+/// [`super::launcher::MultiHeadPlanMsg`]): one head per monitor.
+const MULTI_HEAD_PLAN_FLAG: &str = "--multi-head-plan";
+/// Longest plan argument accepted (four monitors take about 2 KiB).
+const MAX_MULTI_HEAD_PLAN_BYTES: usize = 16 * 1024;
+
+/// The Deck's plan from `--multi-head-plan`, when given: valid, and on
+/// exactly the first discovered heads of `--gpu-heads`, one per monitor in
+/// order (shared `login_session_heads`), or refused: no head the start-time
+/// discovery did not find reaches the X server.
+fn multi_head_plan(
+    args: &[String],
+) -> Result<Option<crate::display::topology::LinuxTopologyPlan>, LauncherError> {
+    let Ok(text) = argument(args, MULTI_HEAD_PLAN_FLAG) else {
+        return Ok(None);
+    };
+    if text.len() > MAX_MULTI_HEAD_PLAN_BYTES {
+        return Err(LauncherError::Protocol);
+    }
+    let plan: super::launcher::MultiHeadPlanMsg =
+        serde_json::from_str(&text).map_err(|_| LauncherError::Protocol)?;
+    let gpu_heads = super::launcher::parse_gpu_heads(
+        argument(args, super::launcher::GPU_HEADS_FLAG)
+            .ok()
+            .as_deref(),
+    )?;
+    let planned: Vec<String> = plan.heads().iter().map(|head| (*head).to_owned()).collect();
+    if arcen_outputs::console_layout::login_session_heads(planned.len(), &gpu_heads)
+        != arcen_outputs::console_layout::LoginSessionHeads::PerMonitor(planned)
+    {
+        return Err(LauncherError::Protocol);
+    }
+    plan.into_plan().map(Some)
+}
 
 /// The served Deck display from `--display-facts`, when given and valid.
 fn display_facts(
@@ -750,6 +848,7 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
         Err(_) => None,
     };
     let served = display_facts(args)?;
+    let plan = multi_head_plan(args)?;
     let identity = UserIdentity::resolve(&username)?;
     if identity.uid != uid || identity.uid == 0 {
         return Err(LauncherError::Protocol);
@@ -803,7 +902,8 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
     tracing::info!(target: target::SESSION, session_id, username, vt, x_display = %x_display, "login session opened");
 
     // As a dedicated desktop's: a display the generator refuses keeps the
-    // template's EDID-less head.
+    // template's EDID-less head; several heads take the plan's modes.
+    let served = served.filter(|_| plan.is_none());
     let session_edid = served.as_ref().and_then(|display| match display.edid() {
         Ok(edid) => Some(edid),
         Err(error) => {
@@ -828,9 +928,19 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
         },
         XorgSeat::Console { vt },
     );
+    if let Some(plan) = plan.as_ref() {
+        tracing::info!(
+            target: target::SESSION,
+            session_id,
+            heads = ?plan.monitors.iter().map(|monitor| monitor.head.as_str()).collect::<Vec<_>>(),
+            width = plan.virtual_width,
+            height = plan.virtual_height,
+            "the login session's X server takes the Deck's monitors, one head each"
+        );
+    }
     let mut transaction = arcen_outputs::OutputTransaction::acquire(
         provider,
-        &None,
+        &plan,
         &arcen_outputs::OutputContext::new(
             arcen_telemetry::CorrelationId::new(format!("login-session-{session_id}"))
                 .map_err(|_| LauncherError::Protocol)?,
@@ -913,6 +1023,441 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcen_outputs::console_layout::{
+        ConsoleOutput, LoginSessionHeads, OneHeadReason, OutputMode,
+    };
+
+    const TEMPLATE: &str = include_str!("../../../../packaging/linux/arcen-xorg.conf");
+
+    /// The field shape: a two-monitor Deck admitted on a console whose GPU
+    /// heads were discovered as `DFP-0`, `DFP-2`, `DFP-4`, `DFP-6`.
+    fn field_plan() -> crate::display::topology::LinuxTopologyPlan {
+        use crate::display::topology::{plan_topology, HeadInventory, LinuxTopologyBackend};
+        use arcen_media::{
+            Monitor, MonitorIdentity, RequestedMonitor, RequestedMonitorTopology,
+            TopologyGeneration,
+        };
+        let monitor = |id: &str, x: i32, width_px: u32, height_px: u32, primary: bool| {
+            RequestedMonitor::new(
+                Monitor {
+                    identity: MonitorIdentity {
+                        id: id.to_owned(),
+                        name: format!("Display {id}"),
+                        ..MonitorIdentity::default()
+                    },
+                    x,
+                    y: 0,
+                    width_px,
+                    height_px,
+                    scale: 1.0,
+                    refresh_hz: 60,
+                    rotation: arcen_media::Rotation::Degrees0,
+                    primary,
+                    width_mm: 0.0,
+                    height_mm: 0.0,
+                    color: None,
+                },
+                width_px,
+                height_px,
+            )
+            .expect("requested monitor")
+        };
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("built-in", 0, 2560, 1600, true),
+            monitor("external", 2560, 1920, 1200, false),
+        ])
+        .expect("topology");
+        let inventory =
+            HeadInventory::uniform(["DFP-0", "DFP-2", "DFP-4", "DFP-6"]).expect("inventory");
+        let mut plan = plan_topology(
+            &requested,
+            TopologyGeneration::new(1).expect("generation"),
+            &inventory,
+        )
+        .expect("plan");
+        plan.backend = LinuxTopologyBackend::ConsoleOutputs;
+        plan
+    }
+
+    fn launch(multi_head: Option<&crate::display::topology::LinuxTopologyPlan>) -> LoginLaunch {
+        let monitor = arcen_protocol::messages::ClientMonitor {
+            width_px: 2560,
+            height_px: 1600,
+            refresh_hz: 60,
+            ..Default::default()
+        };
+        LoginLaunch {
+            xorg_binary: PathBuf::from("/usr/libexec/Xorg"),
+            xorg_config_template: PathBuf::from("/etc/arcen/xorg.conf"),
+            runtime_root: PathBuf::from("/run/arcen/sessions"),
+            gpu_head: "DFP-2".to_owned(),
+            gpu_heads: ["DFP-0", "DFP-2", "DFP-4", "DFP-6"]
+                .map(str::to_owned)
+                .to_vec(),
+            reserved_display: ":11".to_owned(),
+            desktop: "gnome".to_owned(),
+            default_desktop: None,
+            depth: Some(24),
+            display: Some(super::super::launcher::SessionDisplayMsg::served(
+                &monitor, 2560, 1600,
+            )),
+            multi_head: multi_head.map(super::super::launcher::MultiHeadPlanMsg::from_plan),
+        }
+    }
+
+    #[test]
+    fn a_several_monitor_sign_in_hands_its_plan_to_the_login_session() {
+        let plan = field_plan();
+        let launch = launch(Some(&plan));
+        let heads = session_heads(&launch);
+        assert_eq!(
+            heads,
+            LoginSessionHeads::PerMonitor(vec!["DFP-0".to_owned(), "DFP-2".to_owned()])
+        );
+        let mut args = vec!["login-session".to_owned()];
+        args.extend(screen_arguments(&launch, &heads));
+        assert!(args.contains(&MULTI_HEAD_PLAN_FLAG.to_owned()));
+        assert!(!args.contains(&DISPLAY_FACTS_FLAG.to_owned()));
+        assert_eq!(argument(&args, "--depth").ok().as_deref(), Some("24"));
+        // The child reads back exactly the plan the Pier admitted.
+        assert_eq!(multi_head_plan(&args).expect("valid"), Some(plan));
+    }
+
+    #[test]
+    fn one_monitor_keeps_the_template_head_sized_to_the_deck() {
+        let launch = launch(None);
+        let heads = session_heads(&launch);
+        assert_eq!(heads, LoginSessionHeads::One(OneHeadReason::OneMonitor));
+        let args = screen_arguments(&launch, &heads);
+        assert!(!args.contains(&MULTI_HEAD_PLAN_FLAG.to_owned()));
+        assert!(args.contains(&DISPLAY_FACTS_FLAG.to_owned()));
+        assert_eq!(multi_head_plan(&args).ok(), Some(None));
+    }
+
+    #[test]
+    fn the_login_session_refuses_a_plan_that_is_not_one_valid_head_per_monitor() {
+        let field = "DFP-0,DFP-2,DFP-4,DFP-6".to_owned();
+        let with = |plan: &crate::display::topology::LinuxTopologyPlan, heads: Option<&str>| {
+            let mut args = vec![
+                MULTI_HEAD_PLAN_FLAG.to_owned(),
+                serde_json::to_string(&super::super::launcher::MultiHeadPlanMsg::from_plan(plan))
+                    .expect("json"),
+            ];
+            if let Some(heads) = heads {
+                args.extend([
+                    super::super::launcher::GPU_HEADS_FLAG.to_owned(),
+                    heads.to_owned(),
+                ]);
+            }
+            multi_head_plan(&args)
+        };
+        assert!(with(&field_plan(), Some(&field)).is_ok());
+        let mut odd = field_plan();
+        odd.monitors[1].head = "DFP-1".to_owned();
+        let mut twice = field_plan();
+        twice.monitors[1].head = "DFP-0".to_owned();
+        let mut later = field_plan();
+        later.monitors[1].head = "DFP-4".to_owned();
+        let mut bad_head = field_plan();
+        bad_head.monitors[1].head = "DFP-2\" Option".to_owned();
+        // A head discovery did not find (the board's TMDS heads are odd), a
+        // head named twice, a discovered head out of order, a bad name.
+        for plan in [odd, twice, later, bad_head] {
+            assert!(with(&plan, Some(&field)).is_err());
+        }
+        // No discovered heads, or a bad discovered list: refused.
+        assert!(with(&field_plan(), None).is_err());
+        assert!(with(&field_plan(), Some("DFP-0,DFP-0")).is_err());
+        assert!(with(&field_plan(), Some("DFP-0,HDMI-2")).is_err());
+        for text in [
+            "{\"generation\":".to_owned(),
+            "x".repeat(MAX_MULTI_HEAD_PLAN_BYTES + 1),
+        ] {
+            assert!(multi_head_plan(&[MULTI_HEAD_PLAN_FLAG.to_owned(), text]).is_err());
+        }
+    }
+
+    /// The field board's discovery is `DFP-0, DFP-2, DFP-4, DFP-6`. A plan
+    /// built while a console X server answered numbers its heads `DFP-0`,
+    /// `DFP-1`; if that server is gone by the sign-in, the login session is
+    /// still created on the discovered heads.
+    #[test]
+    fn a_login_session_takes_the_discovered_heads_whatever_the_plan_names() {
+        use super::super::launcher::session_xorg_config;
+        let mut numbered = field_plan();
+        numbered.monitors[1].head = "DFP-1".to_owned();
+        let launch = launch(Some(&numbered));
+        let heads = session_heads(&launch);
+        assert_eq!(
+            heads,
+            LoginSessionHeads::PerMonitor(vec!["DFP-0".to_owned(), "DFP-2".to_owned()])
+        );
+        let mut args = vec!["login-session".to_owned()];
+        args.extend(screen_arguments(&launch, &heads));
+        let plan = multi_head_plan(&args).expect("valid").expect("plan");
+        assert_eq!(plan.monitors[0].head, "DFP-0");
+        assert_eq!(plan.monitors[1].head, "DFP-2");
+        let config = session_xorg_config(
+            TEMPLATE,
+            "DFP-2",
+            Some(&plan),
+            &[],
+            XorgSeat::Console { vt: 8 },
+            ":2",
+        )
+        .expect("config");
+        assert!(config.contains("Option         \"ConnectedMonitor\" \"DFP-0, DFP-2\""));
+        assert!(!config.contains("DFP-1"));
+    }
+
+    /// A Deck monitor: `(x, y, width, height)`, the first primary.
+    type DeckMonitor = (i32, i32, u32, u32);
+
+    /// The Deck shapes of the regression matrix: one display, two of one
+    /// size, and the field's two of different sizes (a 2560x1600 primary
+    /// with a 1920x1200 to its left and below).
+    const SHAPES: [(&str, &[DeckMonitor]); 3] = [
+        ("one", &[(0, 0, 2560, 1600)]),
+        ("two_equal", &[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]),
+        (
+            "two_different",
+            &[(0, 0, 2560, 1600), (-1920, 400, 1920, 1200)],
+        ),
+    ];
+
+    /// A Deck of `monitors` (the first primary) admitted on `backend`
+    /// against the field's discovered heads, or `None` for one display
+    /// (served without a multi-monitor plan).
+    fn deck_plan(
+        monitors: &[DeckMonitor],
+        backend: crate::display::topology::LinuxTopologyBackend,
+    ) -> Option<crate::display::topology::LinuxTopologyPlan> {
+        use crate::display::topology::{plan_topology, HeadInventory};
+        use arcen_media::{
+            Monitor, MonitorIdentity, RequestedMonitor, RequestedMonitorTopology,
+            TopologyGeneration,
+        };
+        if monitors.len() < 2 {
+            return None;
+        }
+        let requested = RequestedMonitorTopology::new(
+            monitors
+                .iter()
+                .enumerate()
+                .map(|(index, &(x, y, width_px, height_px))| {
+                    RequestedMonitor::new(
+                        Monitor {
+                            identity: MonitorIdentity {
+                                id: format!("m{index}"),
+                                name: format!("Display {index}"),
+                                ..MonitorIdentity::default()
+                            },
+                            x,
+                            y,
+                            width_px,
+                            height_px,
+                            scale: 1.0,
+                            refresh_hz: 60,
+                            rotation: arcen_media::Rotation::Degrees0,
+                            primary: index == 0,
+                            width_mm: 0.0,
+                            height_mm: 0.0,
+                            color: None,
+                        },
+                        width_px,
+                        height_px,
+                    )
+                    .expect("requested monitor")
+                })
+                .collect(),
+        )
+        .expect("topology");
+        let inventory =
+            HeadInventory::uniform(["DFP-0", "DFP-2", "DFP-4", "DFP-6"]).expect("inventory");
+        let mut plan = plan_topology(
+            &requested,
+            TopologyGeneration::new(1).expect("generation"),
+            &inventory,
+        )
+        .expect("plan");
+        plan.backend = backend;
+        Some(plan)
+    }
+
+    /// The outputs an X server created with `config` and these EDIDs
+    /// reports: each forced head connected, listing its EDID's one mode.
+    fn outputs_of(heads: &[(String, [u8; 128])], sizes: &[(u32, u32)]) -> Vec<ConsoleOutput> {
+        heads
+            .iter()
+            .zip(sizes)
+            .map(|((head, edid), &(width, height))| {
+                assert!(arcen_outputs::edid::validate(edid, width, height).is_ok());
+                ConsoleOutput {
+                    name: head.replace("DFP", "DVI-D"),
+                    connected: true,
+                    modes: vec![OutputMode {
+                        width,
+                        height,
+                        refresh_mhz: 60_000,
+                    }],
+                    mode_names: vec![format!("{width}x{height}")],
+                    preferred: Some(0),
+                }
+            })
+            .collect()
+    }
+
+    /// Regression matrix (ADR 0025 §6, §10): every Deck shape, first
+    /// sign-in after boot (nobody signed in: a login session is started)
+    /// and a reconnect (the same Deck signs in again, or resumes, into that
+    /// session), on a host without a display manager; and a dedicated
+    /// desktop's first sign-in. The login session used to take one head
+    /// whatever the Deck asked, so every two-monitor row failed.
+    #[test]
+    fn every_deck_shape_is_matched_at_first_sign_in_and_reconnect() {
+        use super::super::launcher::{
+            deck_console_layout, head_edid_file, plan_head_edids, session_xorg_config,
+        };
+        use crate::display::topology::LinuxTopologyBackend;
+        use arcen_outputs::console_layout::{console_monitor_capacity, plan_console_layout};
+        use arcen_session::console_session::ConsoleOrigin;
+        let session_dir = Path::new("/run/arcen/sessions/7");
+        for (shape, monitors) in SHAPES {
+            let sizes: Vec<(u32, u32)> = monitors.iter().map(|m| (m.2, m.3)).collect();
+            // First sign-in: the plan reaches `login-session`, which creates
+            // one head per monitor, each with its monitor's EDID.
+            let plan = deck_plan(monitors, LinuxTopologyBackend::ConsoleOutputs);
+            let launch = launch(plan.as_ref());
+            let heads = session_heads(&launch);
+            let mut args = vec!["login-session".to_owned()];
+            args.extend(screen_arguments(&launch, &heads));
+            let child_plan = multi_head_plan(&args).expect("valid");
+            assert_eq!(
+                child_plan, plan,
+                "{shape}: the child reads the admitted plan"
+            );
+            let head_edids = match child_plan.as_ref() {
+                Some(plan) => plan_head_edids(plan),
+                None => vec![(
+                    "DFP-2".to_owned(),
+                    launch
+                        .display
+                        .as_ref()
+                        .expect("served")
+                        .edid()
+                        .expect("edid"),
+                )],
+            };
+            assert_eq!(
+                head_edids.len(),
+                monitors.len(),
+                "{shape}: an EDID per head"
+            );
+            let files: Vec<(String, std::path::PathBuf)> = head_edids
+                .iter()
+                .map(|(head, _)| {
+                    let file = head_edid_file(child_plan.is_some(), head);
+                    (head.clone(), session_dir.join(file))
+                })
+                .collect();
+            let entries: Vec<(&str, &Path)> = files
+                .iter()
+                .map(|(head, path)| (head.as_str(), path.as_path()))
+                .collect();
+            let config = session_xorg_config(
+                TEMPLATE,
+                "DFP-2",
+                child_plan.as_ref(),
+                &entries,
+                XorgSeat::Console { vt: 8 },
+                ":2",
+            )
+            .expect("config");
+            let connected = if monitors.len() == 1 {
+                "DFP-2".to_owned()
+            } else {
+                ["DFP-0", "DFP-2"][..monitors.len()].join(", ")
+            };
+            assert!(
+                config.contains(&format!("\"ConnectedMonitor\" \"{connected}\"")),
+                "{shape}: {config}"
+            );
+            let custom_edid = entries
+                .iter()
+                .map(|(head, path)| format!("{head}:{}", path.display()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            assert!(config.contains(&format!("\"CustomEDID\" \"{custom_edid}\"")));
+            assert!(!config.contains("\"AutoAddDevices\" \"false\""));
+            assert!(config.contains("\"DontZap\" \"true\""));
+
+            // Reconnect: the session's X server offers what it has, and the
+            // same Deck's layout is laid on it; one display keeps the
+            // console's layout and is served the whole screen (§6).
+            let outputs = outputs_of(&head_edids, &sizes);
+            assert!(console_monitor_capacity(&outputs) >= monitors.len());
+            let requests = deck_console_layout(
+                launch.multi_head.as_ref(),
+                launch.display.as_ref(),
+                true,
+                ConsoleOrigin::Arcen,
+            );
+            match (monitors.len(), requests) {
+                // One display: Arcen's login session runs on heads Arcen
+                // forced, so the Deck's display is laid at its own size.
+                (1, Some(requests)) => {
+                    let laid = plan_console_layout(&requests, &outputs).expect("layout");
+                    assert_eq!(laid.heads.len(), 1, "{shape}");
+                }
+                (n, Some(requests)) if n >= 2 => {
+                    let laid = plan_console_layout(&requests, &outputs).expect("layout");
+                    assert_eq!(laid.heads.len(), n, "{shape}");
+                }
+                (_, other) => panic!("{shape}: unexpected console layout {other:?}"),
+            }
+
+            // A dedicated desktop's first sign-in takes the same heads.
+            if let Some(plan) = deck_plan(monitors, LinuxTopologyBackend::DedicatedXorg) {
+                let dedicated = plan_head_edids(&plan);
+                assert_eq!(dedicated.len(), monitors.len());
+                let config = session_xorg_config(
+                    TEMPLATE,
+                    "DFP-2",
+                    Some(&plan),
+                    &entries,
+                    XorgSeat::Dedicated,
+                    ":11",
+                )
+                .expect("config");
+                assert!(config.contains(&format!("\"ConnectedMonitor\" \"{connected}\"")));
+            }
+        }
+
+        // A one-display Deck joining the two-head session keeps its layout;
+        // a Deck with more monitors than the session has is refused by the
+        // offer and told to use Primary Display Only.
+        let two = deck_plan(SHAPES[2].1, LinuxTopologyBackend::ConsoleOutputs).expect("plan");
+        let two_heads = plan_head_edids(&two);
+        let outputs = outputs_of(&two_heads, &[(2560, 1600), (1920, 1200)]);
+        use arcen_session::console_session::connect_layout::{
+            console_layout_ask, ConsoleLayoutAsk, DeckLayout,
+        };
+        assert_eq!(
+            console_layout_ask(ConsoleOrigin::Arcen, DeckLayout::MatchOneDisplay, false),
+            ConsoleLayoutAsk::OneDisplay
+        );
+        let one = launch(None);
+        let requests = deck_console_layout(None, one.display.as_ref(), true, ConsoleOrigin::Arcen)
+            .expect("one display");
+        assert_eq!(
+            plan_console_layout(&requests, &outputs)
+                .expect("layout")
+                .heads
+                .len(),
+            1
+        );
+        assert_eq!(console_monitor_capacity(&outputs), 2);
+    }
 
     #[test]
     fn the_served_display_reaches_the_login_session_as_facts() {
