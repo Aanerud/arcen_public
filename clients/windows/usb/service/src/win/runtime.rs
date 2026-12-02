@@ -387,6 +387,7 @@ fn serve_leased(
             select: true,
             hold: true,
             serial,
+            version: None,
         }
     } else {
         ComponentInfo::legacy(backend)

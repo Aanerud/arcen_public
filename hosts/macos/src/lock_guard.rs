@@ -433,6 +433,12 @@ pub fn run(arguments: &[String]) -> ExitCode {
         eprintln!("lock-guard: --uid must name this process's own account");
         return ExitCode::FAILURE;
     };
+    // Before it reports armed, so before the agent darkens the desk: this
+    // process gives the desk back while it is locked, when only the tables
+    // kept now bring it back (`desk_privacy::give_back_displays`, #456).
+    if private {
+        crate::desk_privacy::keep_desk_tables();
+    }
     let mut stdout = std::io::stdout().lock();
     if stdout
         .write_all(GUARD_ARMED)

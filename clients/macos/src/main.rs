@@ -132,6 +132,26 @@ async fn main() {
         println!("usb-helper-status plist={plist_path}");
         println!("usb-helper-status plist_present={plist_exists}");
         println!("usb-helper-status guidance={}", state.guidance());
+        // What the running helper says it is (a version query, no capture).
+        let running = match arcen_deck::usb_helper_client::query(
+            arcen_deck::usb_helper_client::DEFAULT_SOCKET,
+        ) {
+            Ok(answer) => answer
+                .info
+                .and_then(|info| info.version)
+                .unwrap_or_else(|| "older (no version)".to_owned()),
+            Err(arcen_deck::usb_helper_client::QueryFailure::Denied) => {
+                "older (its socket refuses this user)".to_owned()
+            }
+            Err(arcen_deck::usb_helper_client::QueryFailure::Unreachable(error)) => {
+                format!("unreachable ({error})")
+            }
+        };
+        println!("usb-helper-status running_version={running}");
+        println!(
+            "usb-helper-status bundled_version={}",
+            arcen_deck::usb_helper_install::BUNDLED_HELPER_VERSION
+        );
         arcen_deck::logging::shutdown();
         return;
     }
@@ -435,6 +455,14 @@ async fn main() {
             eprintln!("{error}");
             shutdown_and_exit(2);
         }
+        // An app update leaves launchd running the earlier USB helper: check
+        // its version now, off the UI, and restart it when it differs.
+        #[cfg(feature = "native-tablet")]
+        let _ = std::thread::Builder::new()
+            .name("arcen-usb-helper-version".to_owned())
+            .spawn(|| {
+                let _ = arcen_deck::usb_helper_install::ensure_current_helper();
+            });
         if let Err(error) = run_native_app(initial_connect) {
             tracing::error!(
                 target: arcen_deck::logging::target::UI,
@@ -4247,15 +4275,15 @@ const fn audio_requirement_satisfied(
 
 /// The timeout report's note on audio. A host that advertised audio and sent
 /// video but never one audio packet usually has a silent source (a Windows
-/// Pier's loopback capture delivers nothing while nothing plays), not a
-/// stalled stream; say so instead of leaving the counters to be misread.
+/// Pier's loopback capture and a macOS Pier's process tap deliver nothing
+/// while nothing plays), not a stalled stream; say so instead of leaving the counters to be misread.
 fn pending_audio_note(audio_satisfied: bool, video_packets: u64) -> &'static str {
     if audio_satisfied || video_packets == 0 {
         ""
     } else {
         "; video arrived but no audio packet did: the host's audio source is probably silent \
-         (a Windows Pier sends no audio while nothing plays). Play sound on the host, or pass \
-         --video-only to validate video alone"
+         (a macOS or Windows Pier sends no audio while nothing plays). Play sound on the host, \
+         or pass --video-only to validate video alone"
     }
 }
 

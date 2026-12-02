@@ -349,7 +349,7 @@ on the Deck, and on an Intel Deck it is untested on hardware. A Linux Pier offer
 and refuses with "Native tablet is not enabled on this host…" otherwise. A
 macOS Pier offers it when signed with the virtual-HID entitlement: with
 pressure, tilt, eraser and barrel buttons for a model the Pier reads itself
-(the Wacom Intuos5 touch L), buttons and proximity only for
+(the Wacom Intuos5 touch L and Intuos Pro M), buttons and proximity only for
 models Arcen does not know yet
 ([ADR 0022 §14.1](../adr/0022-macos-pier-native-tablet-hid-adapter.md)).
 A Windows Pier offers it whenever the session's Windows Ink pen device exists,

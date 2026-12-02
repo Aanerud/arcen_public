@@ -29,9 +29,18 @@ pub struct ClientTelemetry {
     /// Frames the media worker replaced before a presenter took them,
     /// cumulative as the worker counts them.
     worker_superseded: AtomicU64,
+    /// Frames the presenters held without an outcome at the coming look
+    /// ([`Self::note_frames_in_flight`]); taken by that look.
+    frames_in_flight: AtomicU64,
     /// The frame counts as of the last time the Deck observed its
     /// presenters ([`PresentationPass`]).
     presentation_pass: Mutex<PresentationPass>,
+    /// Whether the video's window cannot be seen now
+    /// ([`Self::note_video_hidden`]).
+    video_hidden: AtomicBool,
+    /// Whether it could not be seen at some time since the last health
+    /// window ended; taken by the next one.
+    video_hidden_in_window: AtomicBool,
     frames_dropped: AtomicU64,
     decode_time_ms: AtomicU32,
     display_time_ms: AtomicU32,
@@ -61,7 +70,10 @@ impl Default for ClientTelemetry {
             presenter_superseded: AtomicU64::new(0),
             presenter_untimed: AtomicU64::new(0),
             worker_superseded: AtomicU64::new(0),
+            frames_in_flight: AtomicU64::new(0),
             presentation_pass: Mutex::new(PresentationPass::default()),
+            video_hidden: AtomicBool::new(false),
+            video_hidden_in_window: AtomicBool::new(false),
             frames_dropped: AtomicU64::new(0),
             decode_time_ms: AtomicU32::new(0),
             display_time_ms: AtomicU32::new(0),
@@ -125,6 +137,19 @@ pub struct TelemetryWindow {
     frames_dropped: u64,
     ever_streamed: bool,
     stalled_windows: u32,
+    /// Whether the last window's video could not be seen at some time
+    /// ([`ClientTelemetry::note_video_hidden`]).
+    video_hidden: bool,
+}
+
+impl TelemetryWindow {
+    /// Whether the window just judged had its video hidden at some time,
+    /// so its presentation was not judged
+    /// ([`ClientTelemetry::note_video_hidden`]).
+    #[must_use]
+    pub const fn video_hidden(&self) -> bool {
+        self.video_hidden
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,16 +266,74 @@ impl ClientTelemetry {
         }
     }
 
+    /// Frames the presenters hold, at the look about to be recorded, whose
+    /// outcome is not known yet: one waiting to be presented, and presents
+    /// still waiting for the frame statistics to say they were shown (up to
+    /// `present::confirmation::PRESENT_CONFIRMATION_DEADLINE`). Call it
+    /// just before [`Self::record_presenter_frames`]; that look counts them
+    /// out of its decoded frames, so each counts in the window that learns
+    /// its outcome ([`PresentationPass`]).
+    ///
+    /// Without it a window ending while more frames were in flight than at
+    /// its start read the difference as lost: a Windows Deck whose DXGI
+    /// statistics trailed its presents by a few frames more at one look
+    /// than at the last (motion starting, a composition change) reported
+    /// "unpresented" 0.6-3.8 % on a smooth 60 fps stream, 29 times in an
+    /// 8-hour session (#466), and the next window's surplus hid nothing.
+    /// A presenter that does not report it keeps the
+    /// [`arcen_telemetry::unpresented_basis_points`] allowance alone.
+    pub fn note_frames_in_flight(&self, frames: u64) {
+        self.frames_in_flight.store(frames, Ordering::Relaxed);
+    }
+
+    /// Whether the video's window can be seen: `true` while it is
+    /// minimised, hidden or fully occluded (as the platform tells), `false`
+    /// once it shows again. Call it when that changes, on both Decks.
+    ///
+    /// A health window in which the video was hidden at any time does not
+    /// judge presentation: the presenters skip what cannot be seen, so its
+    /// frames are neither presented nor lost, and nothing on glass is no
+    /// stall. Such a window reports frames presented, superseded and
+    /// submitted untimed, and its frame rate, as unavailable (`None`, as
+    /// [`arcen_telemetry::QosSample`] means absence), which is how the Pier
+    /// learns it: a hidden Deck read as about 100 % "unpresented" and an
+    /// fps stall, `HEALTH_DEGRADED` then `HEALTH_CRITICAL` on the Pier
+    /// (#478). Decoding, latency and the network are judged as ever.
+    pub fn note_video_hidden(&self, hidden: bool) {
+        let was = self.video_hidden.swap(hidden, Ordering::Relaxed);
+        // Shown again: it was hidden in this window, or at its start.
+        if hidden || was {
+            self.video_hidden_in_window.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the window ending now had its video hidden at some time;
+    /// the next starts with the video as it is now.
+    fn take_video_hidden(&self) -> bool {
+        let during = self.video_hidden_in_window.swap(false, Ordering::Relaxed);
+        during || self.video_hidden.load(Ordering::Relaxed)
+    }
+
     /// The Deck has observed its presenters now: frames decoded so far
-    /// have had their chance to be counted ([`PresentationPass`]).
+    /// have had their chance to be counted ([`PresentationPass`]), except
+    /// those still in flight ([`Self::note_frames_in_flight`]).
     fn note_presentation_pass(&self) {
+        let in_flight = self.frames_in_flight.swap(0, Ordering::Relaxed);
         let mut pass = self
             .presentation_pass
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counts = self.frame_counts();
+        // Not behind the last look because of frames in flight (a re-present
+        // in flight is no decoded frame), but never above the count itself:
+        // a resumed session's media worker counts again from zero, and a
+        // floor at the old total would read every later window as nothing
+        // decoded.
+        let floor = pass.frames_decoded.min(counts.frames_decoded);
         *pass = PresentationPass {
             passes: pass.passes.saturating_add(1),
-            ..self.frame_counts()
+            frames_decoded: counts.frames_decoded.saturating_sub(in_flight).max(floor),
+            ..counts
         };
     }
 
@@ -361,6 +444,7 @@ impl ClientTelemetry {
             frames_dropped: dropped,
             ever_streamed: decoded != 0 || presented != 0,
             stalled_windows: 0,
+            video_hidden: false,
         }
     }
 
@@ -398,14 +482,16 @@ impl ClientTelemetry {
         window.frames_dropped = dropped;
         window.ever_streamed |= raw_decoded != 0 || raw_presented != 0;
 
+        window.video_hidden = self.take_video_hidden();
         let experience_delta = if self.presentation_observed.load(Ordering::Acquire) {
             presented_delta
         } else {
             decoded_delta
         };
-        let fps_actual = window
-            .ever_streamed
-            .then(|| window_rate(experience_delta, elapsed_ms));
+        // Presentation is not judged while the video could not be seen
+        // ([`Self::note_video_hidden`]).
+        let presentation_judged = window.ever_streamed && !window.video_hidden;
+        let fps_actual = presentation_judged.then(|| window_rate(experience_delta, elapsed_ms));
         if fps_actual == Some(0) {
             window.stalled_windows = window.stalled_windows.saturating_add(1);
         } else {
@@ -431,9 +517,9 @@ impl ClientTelemetry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_some_and(|started| started.elapsed() < FPS_WARMUP),
             frames_decoded: window.ever_streamed.then_some(decoded_delta),
-            frames_presented: window.ever_streamed.then_some(presented_delta),
-            frames_superseded: window.ever_streamed.then_some(superseded_delta),
-            frames_submitted_untimed: window.ever_streamed.then_some(untimed_delta),
+            frames_presented: presentation_judged.then_some(presented_delta),
+            frames_superseded: presentation_judged.then_some(superseded_delta),
+            frames_submitted_untimed: presentation_judged.then_some(untimed_delta),
             decode_time_ms: observed_nonzero(&self.media_observed, &self.decode_time_ms),
             display_time_ms: observed_nonzero(&self.presentation_observed, &self.display_time_ms),
             rtt_ms: observed_nonzero(&self.rtt_observed, &self.rtt_ms),
@@ -824,6 +910,74 @@ mod tests {
         );
     }
 
+    /// #466: a smooth 60 fps stream whose presents wait a varying number
+    /// of frames for the DXGI statistics: two at one look, a dozen at the
+    /// next. Counted to the look, a window that ended with more frames in
+    /// flight than it started with read the difference as unpresented
+    /// (degraded at 50 basis points). Counting the frames in flight at each
+    /// look into the window that learns their outcome balances every window.
+    #[test]
+    fn frames_still_in_flight_at_a_look_count_in_the_next_window() {
+        let run = |report_in_flight: bool| {
+            let telemetry = warmed_telemetry();
+            telemetry.record_presenter_frames(1, 0, true);
+            let mut window = telemetry.window(0);
+            let (mut decoded, mut presented) = (0_u64, 0_u64);
+            let mut worst = 0;
+            for look in 1..=60_u64 {
+                decoded += 15;
+                telemetry.record_media(decoded, decoded, 0, 0, Duration::from_millis(2));
+                // Statistics trail by 2 frames, by 12 at every tenth look.
+                let in_flight = if look % 10 == 5 { 12 } else { 2 };
+                let shown = decoded - in_flight - presented;
+                presented += shown;
+                telemetry.record_presenter_superseded(0);
+                if report_in_flight {
+                    telemetry.note_frames_in_flight(in_flight);
+                }
+                telemetry.record_presenter_frames(shown, 0, true);
+                if look % 5 == 0 {
+                    // Every other window ends at a look with 12 in flight.
+                    let (_, _, sample) = telemetry.snapshot(&mut window, None, look * 250, 60, 0);
+                    worst =
+                        worst.max(arcen_telemetry::unpresented_basis_points(&sample).unwrap_or(0));
+                }
+            }
+            worst
+        };
+        assert!(run(false) >= 50, "the old count reads the lag as lost");
+        assert_eq!(run(true), 0);
+    }
+
+    /// A resumed session's media worker counts decoded frames again from
+    /// zero on the same telemetry. The look after the reset follows the new
+    /// count (only an in-flight dip is held at the last look), so later
+    /// windows still judge what was decoded, and a presenter that loses
+    /// frames still reads as losing them.
+    #[test]
+    fn a_resumed_session_counting_from_zero_is_judged_on_its_frames() {
+        let telemetry = warmed_telemetry();
+        telemetry.record_media(90_000, 90_000, 0, 0, Duration::from_millis(2));
+        telemetry.note_frames_in_flight(3);
+        telemetry.record_presenter_frames(89_997, 0, true);
+        let mut window = telemetry.window(0);
+
+        // Resume: the new worker's counts start again.
+        telemetry.record_media(300, 300, 0, 0, Duration::from_millis(2));
+        telemetry.note_frames_in_flight(2);
+        telemetry.record_presenter_frames(298, 0, true);
+        let _ = telemetry.snapshot(&mut window, None, 5_000, 60, 0);
+
+        telemetry.record_media(600, 600, 0, 0, Duration::from_millis(2));
+        telemetry.note_frames_in_flight(2);
+        // A presenter that showed 240 of the 300 frames decoded since.
+        telemetry.record_presenter_frames(240, 0, true);
+        let (_, _, sample) = telemetry.snapshot(&mut window, None, 10_000, 60, 0);
+        // 300 decoded since the last window, 2 of them still in flight.
+        assert_eq!(sample.frames_decoded, Some(298));
+        assert!(arcen_telemetry::unpresented_basis_points(&sample) >= Some(1_000));
+    }
+
     /// Frames decoded but never shown still read as lost, however the
     /// looks are batched: a presenter that shows nine in ten, and one that
     /// shows nothing while the UI keeps looking.
@@ -850,6 +1004,84 @@ mod tests {
                 .and_then(|(_, health, _)| health.client_experience.state),
             Some(HealthState::Critical)
         );
+    }
+
+    /// #478: a minimised or hidden window shows nothing, so its presenters
+    /// skip every frame. Judged, it read about 100 % "unpresented" and an
+    /// fps stall (critical after a few windows). Told the video is hidden,
+    /// the Deck judges no presentation for those windows and says so with
+    /// absent presentation facts, while a window it can be seen in again is
+    /// judged as ever.
+    #[test]
+    fn a_hidden_video_is_neither_unpresented_nor_a_stall() {
+        let mut deck = Simulated::new();
+        let shown = deck.run(2, 60, 233, 2, |frames| frames);
+        deck.telemetry.note_video_hidden(true);
+        let hidden = deck.run(4, 60, 233, 2, |_| 0);
+        assert!(deck.window.video_hidden());
+        for (sample, health, _) in &hidden {
+            assert_eq!(sample.frames_presented, None);
+            assert_eq!(sample.frames_superseded, None);
+            assert_eq!(sample.frames_submitted_untimed, None);
+            assert_eq!(sample.fps_actual, None);
+            assert!(sample.frames_decoded >= Some(290), "decoding still counts");
+            assert_eq!(arcen_telemetry::unpresented_basis_points(sample), None);
+            assert!(
+                health
+                    .client_experience
+                    .state
+                    .is_none_or(|state| state == HealthState::Ok),
+                "{health:?}"
+            );
+        }
+        // What the Pier receives carries no presentation to judge.
+        let (snapshot, _, _) = deck
+            .telemetry
+            .snapshot(&mut deck.window, None, 30_001, 60, 0);
+        let qos = snapshot.qos.expect("qos");
+        assert_eq!(qos.frames_presented, None);
+        assert_eq!(qos.client_health, None);
+
+        // Shown again: the window it shows in was hidden at its start and
+        // is not judged; the next one is, as before it was hidden.
+        deck.telemetry.note_video_hidden(false);
+        let again = deck.run(3, 60, 233, 2, |frames| frames);
+        assert_eq!(again[0].0.frames_presented, None);
+        assert!(!deck.window.video_hidden());
+        for (sample, health, _) in shown[1..].iter().chain(&again[1..]) {
+            assert!(sample.frames_presented >= Some(290), "{sample:?}");
+            assert_eq!(arcen_telemetry::unpresented_basis_points(sample), Some(0));
+            assert_eq!(health.client_experience.state, Some(HealthState::Ok));
+        }
+    }
+
+    /// Hidden only for a moment inside a window: that window is not judged,
+    /// and neither window around it is affected.
+    #[test]
+    fn a_window_hidden_for_a_moment_is_not_judged() {
+        let telemetry = warmed_telemetry();
+        let mut window = telemetry.window(0);
+        telemetry.record_media(300, 300, 0, 0, Duration::from_millis(2));
+        telemetry.record_presenter_frames(300, 0, true);
+        let (_, _, first) = telemetry.snapshot(&mut window, None, 5_000, 60, 0);
+        assert_eq!(first.frames_presented, Some(300));
+        assert!(!window.video_hidden());
+
+        telemetry.note_video_hidden(true);
+        telemetry.note_video_hidden(false);
+        telemetry.record_media(600, 600, 0, 0, Duration::from_millis(2));
+        telemetry.record_presenter_frames(150, 0, true);
+        let (_, health, second) = telemetry.snapshot(&mut window, None, 10_000, 60, 0);
+        assert!(window.video_hidden());
+        assert_eq!(second.frames_presented, None);
+        assert_eq!(second.fps_actual, None);
+        assert_eq!(health.client_experience.state, None);
+
+        telemetry.record_media(900, 900, 0, 0, Duration::from_millis(2));
+        telemetry.record_presenter_frames(300, 0, true);
+        let (_, _, third) = telemetry.snapshot(&mut window, None, 15_000, 60, 0);
+        assert!(!window.video_hidden());
+        assert_eq!(third.frames_presented, Some(300));
     }
 
     /// An idle desktop's keepalive a second, seen in batches: healthy.

@@ -205,6 +205,12 @@ pub struct StreamStats {
     pub unsupported_binary: u64,
     /// The most recent such capability, so the gap has a name.
     pub last_unsupported_binary: Option<UnsupportedBinary>,
+    /// Displays the stream served.
+    pub monitors_served: u32,
+    /// The worst health the session committed, with its cause, for the
+    /// session summary on `SESSION_END` (#467).
+    #[serde(skip)]
+    pub worst_health: Option<(arcen_telemetry::HealthState, Option<&'static str>)>,
 }
 
 /// Why a stream stopped.
@@ -1703,6 +1709,7 @@ fn finalize_timings(stats: &mut StreamStats, elapsed: Duration, timings: Timings
 /// healthy, while a host that falls behind a busy screen still is not: the
 /// frames it could not keep up with are counted in the content and never in
 /// the sent rate.
+#[cfg(test)]
 fn health_verdict(
     rates: arcen_telemetry::SnapshotRates,
     fps_content: Option<u32>,
@@ -1790,6 +1797,9 @@ struct HealthStatsReporter {
     idle: IdleEvidence,
     /// Each display's own line, for a multi-display session.
     displays: Option<DisplayRates>,
+    /// The last window's own assessment, for `HEALTH_SNAPSHOT`'s
+    /// `window_state` (as the Linux and Windows Piers report it).
+    last_window: Option<arcen_telemetry::HealthState>,
 }
 
 /// Each display's own rate in a multi-display session, and the one that fell
@@ -1904,6 +1914,7 @@ impl HealthStatsReporter {
             outputs_fps_target: 0,
             idle: IdleEvidence::default(),
             displays: None,
+            last_window: None,
         }
     }
 
@@ -1918,6 +1929,16 @@ impl HealthStatsReporter {
     fn with_outputs_fps_target(mut self, outputs_fps_target: u32) -> Self {
         self.outputs_fps_target = outputs_fps_target;
         self
+    }
+
+    /// The session's committed health, for `HEALTH_SNAPSHOT`.
+    fn committed(&self) -> CommittedHealth {
+        CommittedHealth {
+            state: self.health.committed(),
+            cause: self.health.committed_cause(),
+            window: self.last_window,
+            outputs: self.outputs,
+        }
     }
 
     /// Records the client telemetry a `health_ping` carried, on the same
@@ -1944,7 +1965,7 @@ impl HealthStatsReporter {
         // owes a frame a second even then, and the shared policy judges a
         // window that sent nothing at all — early or late tick alike —
         // against the full target.
-        let counters = arcen_observability::HostCounters {
+        let mut counters = arcen_observability::HostCounters {
             frames_sent: stats.frames_sent,
             frames_dropped: stats.frames_dropped,
             bytes_sent: stats.bytes_sent,
@@ -1957,7 +1978,19 @@ impl HealthStatsReporter {
             outputs_fps_target: self.outputs_fps_target,
             ..arcen_observability::HostCounters::default()
         };
+        // Each display's own line, observed first: a display that sent
+        // nothing while its content changed makes the window critical.
+        let mut monitors = Vec::new();
+        if let Some(displays) = self.displays.as_mut() {
+            let (lines, changes) = displays.observe(elapsed_ms, stats, &self.health.targets());
+            for change in &changes {
+                arcen_observability::log_monitor_rate_change(change);
+            }
+            monitors = lines;
+            counters.stalled_outputs = displays.rates.stalled_outputs();
+        }
         let observation = self.health.observe(elapsed_ms, self.fps_target, counters);
+        self.last_window = observation.assessment.overall;
         if let Some(error) = &observation.clock_error {
             tracing::warn!(
                 target: arcen_telemetry::names::target::HEALTH,
@@ -1976,11 +2009,7 @@ impl HealthStatsReporter {
         message.encode_time_ms = stats.mean_encode_ms;
         message.capture_time_ms = stats.mean_capture_wait_ms;
         message.path = connection.map(|connection| self.path.sample(elapsed, connection));
-        if let Some(displays) = self.displays.as_mut() {
-            let (monitors, changes) = displays.observe(elapsed_ms, stats, &self.health.targets());
-            for change in &changes {
-                arcen_observability::log_monitor_rate_change(change);
-            }
+        if self.displays.is_some() {
             message.monitors = monitors;
         }
         HealthReport {
@@ -2015,6 +2044,69 @@ fn emit_health_transition(
     );
 }
 
+/// What one `HEALTH_SNAPSHOT` reports: the snapshot window's rates and the
+/// session's committed health.
+struct SnapshotFacts {
+    rates: arcen_telemetry::SnapshotRates,
+    fps_content: Option<u32>,
+    /// The window's whole target: every display's own rate added up.
+    fps_target: u32,
+    committed: CommittedHealth,
+}
+
+/// The session's committed health (the state its last `HEALTH_*` event
+/// reported, and why) and the displays its counts add up.
+#[derive(Debug, Clone, Copy)]
+struct CommittedHealth {
+    state: Option<arcen_telemetry::HealthState>,
+    cause: Option<&'static str>,
+    /// The last health window's own assessment.
+    window: Option<arcen_telemetry::HealthState>,
+    outputs: u32,
+}
+
+/// The `HEALTH_SNAPSHOT` fields for one snapshot window, as every Pier
+/// reports them (`arcen_observability::session_health::snapshot_fields`):
+/// `overall_state` is the committed state, so a snapshot never says
+/// `critical` for a session no `HEALTH_CRITICAL` reported, with its cause
+/// while unhealthy; `window_state` is the last health window's own
+/// assessment by the session's health (each display judged, as on every
+/// Pier); frame rates are per display, `outputs` the displays.
+fn health_snapshot_fields(facts: &SnapshotFacts) -> Option<arcen_telemetry::StructuredFields> {
+    use arcen_telemetry::FieldValue;
+    let outputs = facts.committed.outputs.max(1);
+    let mut fields = arcen_telemetry::lifecycle_fields::health_snapshot(
+        arcen_observability::session_health::state_name(facts.committed.state),
+        Some(facts.rates.sent_fps / outputs),
+        Some(facts.fps_target.div_ceil(outputs)),
+        facts.fps_content.map(|content| content / outputs),
+    )?;
+    if let Some(window) = facts.committed.window {
+        fields
+            .insert(
+                "window_state",
+                FieldValue::String(window.as_str().to_owned()),
+            )
+            .ok()?;
+    }
+    if let Some(cause) = facts.committed.cause.filter(|_| {
+        facts
+            .committed
+            .state
+            .is_some_and(|state| state != arcen_telemetry::HealthState::Ok)
+    }) {
+        fields
+            .insert("dominant_cause", FieldValue::String(cause.to_owned()))
+            .ok()?;
+    }
+    if outputs > 1 {
+        fields
+            .insert("outputs", FieldValue::Integer(i64::from(outputs)))
+            .ok()?;
+    }
+    Some(fields)
+}
+
 /// Emits one `HEALTH_SNAPSHOT` for a live session.
 ///
 /// The schema declares which fields a health snapshot carries, and the encode
@@ -2026,22 +2118,13 @@ fn emit_health_transition(
 fn emit_health_snapshot(
     telemetry: &crate::observability::HostTelemetry,
     session_id: &arcen_telemetry::CorrelationId,
-    rates: arcen_telemetry::SnapshotRates,
-    fps_content: Option<u32>,
-    fps_target: u32,
+    facts: SnapshotFacts,
     stats: &StreamStats,
 ) {
     if !telemetry.is_enabled() {
         return;
     }
-    let fps_actual = rates.sent_fps;
-    let health = health_verdict(rates, fps_content, fps_target);
-    let Some(fields) = arcen_telemetry::lifecycle_fields::health_snapshot(
-        health,
-        Some(fps_actual),
-        Some(fps_target),
-        fps_content,
-    ) else {
+    let Some(fields) = health_snapshot_fields(&facts) else {
         return;
     };
     telemetry.emit(
@@ -2051,7 +2134,7 @@ fn emit_health_snapshot(
         arcen_telemetry::names::target::HEALTH,
         "health snapshot",
     );
-    emit_health_diagnostics(fps_actual, stats);
+    emit_health_diagnostics(facts.rates.sent_fps, stats);
 }
 
 fn emit_health_diagnostics(fps_actual: u32, stats: &StreamStats) {
@@ -2433,7 +2516,10 @@ pub async fn stream(
         capture.fps,
         1,
     );
-    let mut stats = StreamStats::default();
+    let mut stats = StreamStats {
+        monitors_served: 1,
+        ..StreamStats::default()
+    };
     let mut total_queue = Duration::ZERO;
     let mut total_send = Duration::ZERO;
     let mut total_capture_wait = Duration::ZERO;
@@ -2726,6 +2812,10 @@ pub async fn stream(
                         &stats,
                         path_signal_connection.as_ref(),
                     );
+                    stats.worst_health = health_stats.health.worst_committed();
+                    if let Some(session) = input.as_ref() {
+                        stats.input = session.stats();
+                    }
                     emit_health_transition(&telemetry, &session_id, report.transition);
                     if let Ok(text) = serde_json::to_string(&report.message) {
                         enqueue(&priority, Message::Text(text)).await?;
@@ -2776,9 +2866,12 @@ pub async fn stream(
                         emit_health_snapshot(
                             &telemetry,
                             &session_id,
-                            rates,
-                            fps_content,
-                            fps_target,
+                            SnapshotFacts {
+                                rates,
+                                fps_content,
+                                fps_target,
+                                committed: health_stats.committed(),
+                            },
                             &stats,
                         );
                     }
@@ -3224,6 +3317,7 @@ pub async fn stream_multi(
     .with_display_rates(display_rates.clone());
     let mut stats = StreamStats {
         sent_per_display: vec![0; display_rates.len()],
+        monitors_served: region_count,
         ..StreamStats::default()
     };
     let mut total_queue = Duration::ZERO;
@@ -3547,6 +3641,10 @@ pub async fn stream_multi(
                         &stats,
                         path_signal_connection.as_ref(),
                     );
+                    stats.worst_health = health_stats.health.worst_committed();
+                    if let Some(session) = input.as_ref() {
+                        stats.input = session.stats();
+                    }
                     emit_health_transition(&telemetry, &session_id, report.transition);
                     if let Ok(text) = serde_json::to_string(&report.message) {
                         enqueue(&priority, Message::Text(text)).await?;
@@ -3597,9 +3695,12 @@ pub async fn stream_multi(
                         emit_health_snapshot(
                             &telemetry,
                             &session_id,
-                            rates,
-                            fps_content,
-                            fps_target,
+                            SnapshotFacts {
+                                rates,
+                                fps_content,
+                                fps_target,
+                                committed: health_stats.committed(),
+                            },
                             &stats,
                         );
                     }
@@ -5885,6 +5986,58 @@ mod tests {
         }
     }
 
+    /// Review of #472: a still two-display Mac is judged per display by
+    /// the session's health, so its snapshot's `window_state` is `ok`; a
+    /// display that sends nothing while its screen changes is critical.
+    #[test]
+    fn a_still_two_display_window_is_ok_and_a_stalled_display_critical() {
+        let first = arcen_media::SessionMonitorId::new(1).expect("id");
+        let second = arcen_media::SessionMonitorId::new(2).expect("id");
+        let mut reporter = super::HealthStatsReporter::new(
+            super::EncoderCodec::Hevc,
+            arcen_media::ChromaSubsampling::Yuv420,
+            1920,
+            1080,
+            30,
+            2,
+        )
+        .with_display_rates(vec![(first, 30), (second, 30)]);
+        let mut stats = super::StreamStats::default();
+        // Each display sends its keepalive on a still screen (two a window,
+        // each offered and then found unchanged); judged past the warm-up.
+        for window in 1..=8_u64 {
+            stats.sent_per_display = vec![window * 2, window * 2];
+            stats.offered_per_display = stats.sent_per_display.clone();
+            stats.frames_sent = window * 4;
+            stats.frames_captured = stats.frames_sent;
+            stats.unchanged_per_display = vec![window * 20, window * 20];
+            reporter.report(std::time::Duration::from_secs(window * 2), &stats, None);
+            if window >= 7 {
+                assert_eq!(
+                    reporter.committed().window,
+                    Some(arcen_telemetry::HealthState::Ok),
+                    "window {window}"
+                );
+            }
+        }
+        // Display 2 stops sending while its screen changes (no still
+        // evidence); display 1 keeps its keepalive.
+        for window in 9..=10_u64 {
+            stats.sent_per_display[0] += 2;
+            stats.offered_per_display[0] += 2;
+            stats.offered_per_display[1] += 12;
+            stats.frames_sent += 2;
+            stats.frames_captured += 14;
+            stats.unchanged_per_display[0] += 20;
+            reporter.report(std::time::Duration::from_secs(window * 2), &stats, None);
+            assert_eq!(
+                reporter.committed().window,
+                Some(arcen_telemetry::HealthState::Critical),
+                "window {window}"
+            );
+        }
+    }
+
     #[test]
     fn a_single_display_session_sends_no_display_lines() {
         let mut reporter = super::HealthStatsReporter::new(
@@ -6837,6 +6990,56 @@ mod tests {
         assert_eq!(record.encode, Some(20.0));
         assert_eq!(record.send, Some(5.0));
         assert_eq!(record.max_frame, Some(35.0));
+    }
+
+    #[test]
+    fn a_health_snapshot_reports_the_committed_state_per_display() {
+        let field = |fields: &arcen_telemetry::StructuredFields, key: &str| {
+            fields.as_map().get(key).cloned()
+        };
+        let string = |text: &str| Some(arcen_telemetry::FieldValue::String(text.to_owned()));
+        let integer = |value: i64| Some(arcen_telemetry::FieldValue::Integer(value));
+        // Two displays at 30 fps that sent nothing this window: the window
+        // is critical, but no `HEALTH_CRITICAL` committed it (#463).
+        let stalled = SnapshotFacts {
+            rates: arcen_telemetry::SnapshotRates {
+                sent_frames: 0,
+                sent_fps: 0,
+                offered_fps: 0,
+            },
+            fps_content: None,
+            fps_target: 60,
+            committed: CommittedHealth {
+                state: Some(arcen_telemetry::HealthState::Ok),
+                cause: None,
+                window: Some(arcen_telemetry::HealthState::Critical),
+                outputs: 2,
+            },
+        };
+        let fields = health_snapshot_fields(&stalled).expect("declared fields");
+        assert_eq!(field(&fields, "overall_state"), string("ok"));
+        assert_eq!(field(&fields, "window_state"), string("critical"));
+        assert_eq!(field(&fields, "fps_target"), integer(30));
+        assert_eq!(field(&fields, "outputs"), integer(2));
+        assert_eq!(field(&fields, "dominant_cause"), None);
+        let committed = SnapshotFacts {
+            committed: CommittedHealth {
+                state: Some(arcen_telemetry::HealthState::Critical),
+                cause: Some("fps"),
+                window: Some(arcen_telemetry::HealthState::Critical),
+                outputs: 2,
+            },
+            ..stalled
+        };
+        let fields = health_snapshot_fields(&committed).expect("declared fields");
+        assert_eq!(field(&fields, "overall_state"), string("critical"));
+        assert_eq!(field(&fields, "dominant_cause"), string("fps"));
+        arcen_telemetry::ValidatedLifecycleEvent::new(
+            arcen_telemetry::LifecycleEventKind::HealthSnapshot,
+            arcen_telemetry::CorrelationId::new("0123456789abcdef").expect("correlation"),
+            fields,
+        )
+        .expect("the closed schema accepts the snapshot");
     }
 
     #[test]

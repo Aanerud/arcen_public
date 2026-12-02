@@ -12,7 +12,10 @@
 //!   composed them never reach the host);
 //! - a plain keystroke is text when the host told the client its layout
 //!   types something else at that position ([`TypingMode::Auto`]), or always
-//!   ([`TypingMode::Characters`]);
+//!   ([`TypingMode::Characters`]); with Caps Lock on and stated to the host,
+//!   "what the host types" is with its Caps Lock on, so a letter stays a key
+//!   (an application's single-letter shortcuts see the key, as from a desk
+//!   keyboard);
 //! - an Option keystroke is text or an Alt shortcut by the side of the
 //!   Option key ([`OptionKeyMode`]);
 //! - Command and Control chords are always positions.
@@ -298,6 +301,11 @@ pub struct KeyStroke {
     pub option: OptionSide,
     /// The Option key this keystroke is, if it is one.
     pub option_key: OptionSide,
+    /// Caps Lock is on, and the key event this keystroke becomes tells the
+    /// host so (`key_event.caps_lock_on`): the host's Caps Lock is on when
+    /// it types the key. `false` when it is off or the Deck does not state
+    /// it.
+    pub caps_lock: bool,
 }
 
 /// One input event of a frame, in order.
@@ -402,6 +410,39 @@ impl HostKeyPositions {
         Some(expected.as_deref() == Some(text))
     }
 
+    /// Whether a Windows or Linux host's layout types `text` at `position`
+    /// with `shift` and Caps Lock on. `None` when the position is not
+    /// described.
+    ///
+    /// Caps Lock changes only a key whose two levels are one letter's lower
+    /// and upper case (XKB gives such a key the `ALPHABETIC` type; Windows
+    /// layouts mark their letters `CAPLOK`): it types the upper case, and
+    /// with Shift the lower case again. Every other key types what it types
+    /// with Caps Lock off. (A Mac keeps the upper case with Shift; the
+    /// policy never asks this of a Mac host.)
+    #[must_use]
+    pub fn types_same_with_caps_lock(
+        &self,
+        position: u32,
+        shift: bool,
+        text: &str,
+    ) -> Option<bool> {
+        let (base, shifted) = self.positions.get(&position)?;
+        let expected = match (base.as_deref(), shifted.as_deref()) {
+            (Some(lower), Some(upper)) if is_letter_case_pair(lower, upper) => {
+                Some(if shift { lower } else { upper })
+            }
+            (base, shifted) => {
+                if shift {
+                    shifted
+                } else {
+                    base
+                }
+            }
+        };
+        Some(expected == Some(text))
+    }
+
     /// What a key at `position` types with Shift held or not.
     fn level(&self, position: u32, shift: bool) -> KeyLevel<'_> {
         match self.positions.get(&position) {
@@ -411,6 +452,15 @@ impl HostKeyPositions {
                 Some(text) => KeyLevel::Types(text),
             },
         }
+    }
+}
+
+/// Whether `lower` and `upper` are one letter's lower and upper case.
+fn is_letter_case_pair(lower: &str, upper: &str) -> bool {
+    let mut chars = lower.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), None) => letter.is_lowercase() && letter.to_uppercase().eq(upper.chars()),
+        _ => false,
     }
 }
 
@@ -744,10 +794,27 @@ impl TextInputPolicy {
             match self.mode {
                 TypingMode::Keys => false,
                 TypingMode::Characters => true,
+                // With Caps Lock stated to a Windows or Linux host, a letter
+                // the host's Caps Lock types the same goes as the key, as a
+                // desk keyboard's would: an application's single-letter
+                // shortcuts must see the key, not Shift and a character. A
+                // Mac host (Secure Event Input reads a posted key's string
+                // without Caps Lock) and an unknown one keep text.
                 TypingMode::Auto => self
                     .keymap
                     .as_ref()
-                    .and_then(|keymap| keymap.types_same(position, stroke.shift, text))
+                    .and_then(|keymap| {
+                        let caps_lock = stroke.caps_lock
+                            && matches!(
+                                self.platform,
+                                Some(HostPlatform::Windows | HostPlatform::Linux)
+                            );
+                        if caps_lock {
+                            keymap.types_same_with_caps_lock(position, stroke.shift, text)
+                        } else {
+                            keymap.types_same(position, stroke.shift, text)
+                        }
+                    })
                     .is_some_and(|same| !same),
             }
         } else {
@@ -789,6 +856,7 @@ mod tests {
             command: false,
             option: OptionSide::None,
             option_key: OptionSide::None,
+            caps_lock: false,
         }
     }
 
@@ -878,6 +946,104 @@ mod tests {
                 DeckTextAction::ForwardKey(1),
             ]
         );
+    }
+
+    #[test]
+    fn a_letter_typed_under_a_stated_caps_lock_goes_as_its_key() {
+        let typed = |platform: Option<HostPlatform>, caps_lock: bool, shift: bool, text: &str| {
+            let mut policy = active_policy(TypingMode::Auto);
+            if let Some(platform) = platform {
+                policy.set_host_platform(platform);
+            }
+            let key = KeyStroke {
+                shift,
+                caps_lock,
+                ..stroke(KEY_A, true)
+            };
+            let press = policy.plan_frame(&[
+                DeckTextEvent::Key(key),
+                DeckTextEvent::Text(text.to_owned()),
+            ]);
+            let release = policy.plan_frame(&[DeckTextEvent::Key(KeyStroke {
+                phase: KeyPhase::Release,
+                ..key
+            })]);
+            match press.as_slice() {
+                [DeckTextAction::ForwardKey(0)] => {
+                    assert_eq!(release, [DeckTextAction::ForwardKey(0)]);
+                    None
+                }
+                [
+                    DeckTextAction::SuppressKey(0, SuppressReason::SentAsText),
+                    DeckTextAction::SendText(sent),
+                ] => {
+                    assert_eq!(
+                        release,
+                        [DeckTextAction::SuppressKey(
+                            0,
+                            SuppressReason::TextKeystroke
+                        )]
+                    );
+                    Some(sent.clone())
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let linux = Some(HostPlatform::Linux);
+        // Caps Lock on, the host told so: the key, as a desk keyboard's
+        // (the host's Caps Lock types `A`). Before, it was Shift and `A` as
+        // text, which a single-letter shortcut never sees.
+        assert_eq!(typed(linux, true, false, "A"), None);
+        // A Deck that does not state its Caps Lock keeps sending text.
+        assert_eq!(typed(linux, false, false, "A"), Some("A".to_owned()));
+        // What the host's Caps Lock would not type is still text.
+        assert_eq!(typed(linux, true, false, "a"), Some("a".to_owned()));
+        // Shift cancels Caps Lock on Windows and Linux, not on a Mac.
+        assert_eq!(typed(linux, true, true, "a"), None);
+        assert_eq!(typed(Some(HostPlatform::Windows), true, false, "A"), None);
+        assert_eq!(typed(Some(HostPlatform::Windows), true, true, "a"), None);
+        // A Mac host and a host that does not say its platform keep text:
+        // under Secure Event Input a Mac reads a posted key's string, which
+        // is taken without Caps Lock.
+        for platform in [Some(HostPlatform::MacOs), Some(HostPlatform::Unknown), None] {
+            assert_eq!(typed(platform, true, false, "A"), Some("A".to_owned()));
+            assert_eq!(typed(platform, true, true, "a"), Some("a".to_owned()));
+        }
+    }
+
+    #[test]
+    fn caps_lock_changes_only_letters() {
+        let keymap = HostKeyPositions::from_message(&HostKeymapMsg {
+            generation: 1,
+            keys: vec![
+                HostKeyCharsMsg {
+                    qt_key: QUOTE,
+                    base: Some("'".to_owned()),
+                    shift: Some("\"".to_owned()),
+                },
+                HostKeyCharsMsg {
+                    // Turkish `i`: its upper case is not Unicode's.
+                    qt_key: 0x49,
+                    base: Some("i".to_owned()),
+                    shift: Some("İ".to_owned()),
+                },
+                HostKeyCharsMsg {
+                    qt_key: 0x5b,
+                    base: Some("ü".to_owned()),
+                    shift: Some("Ü".to_owned()),
+                },
+            ],
+            ..HostKeymapMsg::default()
+        });
+        let same = |position, shift, text| keymap.types_same_with_caps_lock(position, shift, text);
+        assert_eq!(same(QUOTE, false, "'"), Some(true));
+        assert_eq!(same(QUOTE, true, "\""), Some(true));
+        assert_eq!(same(0x5b, false, "Ü"), Some(true));
+        assert_eq!(same(0x5b, false, "ü"), Some(false));
+        // Not a pair this rule knows: Caps Lock is not assumed to change it.
+        assert_eq!(same(0x49, false, "i"), Some(true));
+        assert_eq!(same(0x49, false, "İ"), Some(false));
+        assert_eq!(same(KEY_A, false, "A"), None, "undescribed");
     }
 
     #[test]

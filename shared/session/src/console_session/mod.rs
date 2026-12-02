@@ -34,6 +34,7 @@ pub mod login_screen;
 pub mod login_session;
 pub mod logind_read;
 pub mod owner_death;
+pub mod secure_prompt;
 pub mod session_watch;
 pub mod stream_end;
 pub mod wayland_attach;

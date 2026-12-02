@@ -399,6 +399,17 @@ const SESSION_END_FIELDS: &[LifecycleFieldSpec] = &[
     optional("client_network_scope", LifecycleFieldType::String),
     optional("client_link_mbps", LifecycleFieldType::Integer),
     optional("client_mtu", LifecycleFieldType::Integer),
+    // The compact session summary (`session_summary::SessionSummary`):
+    // counts, flags and fixed tokens only, so a level-0 log still says who
+    // connected with what and how it went. Never names or typed text. Seven
+    // fields, so `SESSION_INTERRUPTED` stays within MAX_STRUCTURED_FIELDS.
+    optional("deck", LifecycleFieldType::String),
+    optional("monitors_requested", LifecycleFieldType::Integer),
+    optional("monitors_served", LifecycleFieldType::Integer),
+    optional("text_commits", LifecycleFieldType::Integer),
+    optional("caps_lock_used", LifecycleFieldType::Boolean),
+    optional("worst_health", LifecycleFieldType::String),
+    optional("worst_health_cause", LifecycleFieldType::String),
 ];
 /// Which capture backend served the session, and at what cost.
 ///
@@ -507,6 +518,17 @@ const SESSION_INTERRUPTED_FIELDS: &[LifecycleFieldSpec] = &[
     optional("client_network_scope", LifecycleFieldType::String),
     optional("client_link_mbps", LifecycleFieldType::Integer),
     optional("client_mtu", LifecycleFieldType::Integer),
+    // The compact session summary (`session_summary::SessionSummary`):
+    // counts, flags and fixed tokens only, so a level-0 log still says who
+    // connected with what and how it went. Never names or typed text. Seven
+    // fields, so `SESSION_INTERRUPTED` stays within MAX_STRUCTURED_FIELDS.
+    optional("deck", LifecycleFieldType::String),
+    optional("monitors_requested", LifecycleFieldType::Integer),
+    optional("monitors_served", LifecycleFieldType::Integer),
+    optional("text_commits", LifecycleFieldType::Integer),
+    optional("caps_lock_used", LifecycleFieldType::Boolean),
+    optional("worst_health", LifecycleFieldType::String),
+    optional("worst_health_cause", LifecycleFieldType::String),
 ];
 const DISPLAY_ARMED_FIELDS: &[LifecycleFieldSpec] = &[
     required("display_backend", LifecycleFieldType::String),
@@ -689,6 +711,9 @@ const HEALTH_SNAPSHOT_FIELDS: &[LifecycleFieldSpec] = &[
     optional("client_link_mbps", LifecycleFieldType::Integer),
     optional("client_mtu", LifecycleFieldType::Integer),
     optional("fps_content", LifecycleFieldType::Integer),
+    optional("window_state", LifecycleFieldType::String),
+    optional("dominant_cause", LifecycleFieldType::String),
+    optional("outputs", LifecycleFieldType::Integer),
 ];
 const PERMISSION_FIELDS: &[LifecycleFieldSpec] = &[
     required("permission", LifecycleFieldType::String),

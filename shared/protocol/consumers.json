@@ -355,7 +355,8 @@
           "entry_points": [
             "hosts/linux/src/input/mod.rs",
             "hosts/linux/src/input/uinput.rs",
-            "hosts/linux/src/input/region_adapter.rs"
+            "hosts/linux/src/input/region_adapter.rs",
+            "hosts/linux/src/session/handshake.rs"
           ],
           "build_profiles": ["linux-pier"],
           "validation": ["linux-pier-test", "linux-av-input-lab"],
@@ -571,7 +572,7 @@
         },
         {
           "id": "windows-input",
-          "entry_points": ["hosts/windows/src/input.rs", "hosts/windows/src/multi_monitor_input.rs"],
+          "entry_points": ["hosts/windows/src/input.rs", "hosts/windows/src/multi_monitor_input.rs", "hosts/windows/src/session.rs"],
           "build_profiles": ["windows-pier"],
           "validation": ["windows-pier-test", "windows-av-input-lab"],
           "owner": "Windows Host"

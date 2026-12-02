@@ -19,17 +19,21 @@ use std::time::Duration;
 use arcen_usb_bridge::NativeComponentFacts;
 use arcen_usb_bridge::winusb_package::{TabletModel, TabletPreparation};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::ApplicationInstallationAndServicing::{
+    MsiEnumRelatedProductsW, MsiGetProductInfoW,
+};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::PCWSTR;
 
 use crate::NativeComponentAction;
 
-/// The component installer's file name (`packaging/windows-deck`).
-const INSTALLER_NAME: &str = "Arcen USB Component.msi";
 /// The prepare tool, installed beside the service.
 const PREPARE_TOOL: &str = "arcen-usb-prepare.exe";
 /// How long an elevated prepare may take, the approval prompt included.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long adding USB support may take, the approval prompt included.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -132,20 +136,84 @@ pub(crate) fn run_action(action: NativeComponentAction) -> Result<(), String> {
     }
 }
 
-/// The installer shipped beside the Deck (a release folder), or the release
-/// page. Windows Installer asks for the administrator approval itself.
+/// Adds the Deck MSI's USB support feature to the installed Deck: Windows
+/// Installer, elevated with one administrator approval, from the installer
+/// the Deck was set up with. A Deck that no MSI installed (a developer
+/// build) opens the release page instead.
 fn install() -> Result<(), String> {
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(INSTALLER_NAME)))
-        .filter(|path| path.is_file());
-    match beside {
-        Some(installer) => elevate::open(&installer.to_string_lossy()),
-        None => elevate::open(&format!(
+    let Some(product) = installed_deck() else {
+        return elevate::open(&format!(
             "{}/releases/latest",
             arcen_deck_core::about::SOURCE_URL
-        )),
+        ));
+    };
+    let parameters = crate::add_usb_support_parameters(&product)?;
+    // Windows Installer would ask for the package only after the approval,
+    // then fail with 1603; say it before asking for an administrator.
+    if let Some(package) = last_used_package(&product)
+        && !package.is_file()
+    {
+        return Err(crate::INSTALLER_GONE.to_owned());
     }
+    let code = elevate::run_elevated(
+        &system_directory()?.join("msiexec.exe"),
+        &parameters,
+        INSTALL_TIMEOUT,
+    )?;
+    crate::add_usb_support_outcome(code)
+}
+
+/// The product code of the installed Arcen Deck, found by its `UpgradeCode`.
+fn installed_deck() -> Option<String> {
+    let upgrade_code = wide(crate::DECK_UPGRADE_CODE);
+    let mut product = [0_u16; 39];
+    // SAFETY: a NUL-terminated upgrade code and a 39-character buffer, the
+    // size the API requires for a product code.
+    let status = unsafe {
+        MsiEnumRelatedProductsW(
+            PCWSTR(upgrade_code.as_ptr()),
+            0,
+            0,
+            windows::core::PWSTR(product.as_mut_ptr()),
+        )
+    };
+    (status == 0).then(|| from_wide(&product))
+}
+
+/// The installer file Windows Installer would use first to add a feature:
+/// the product's last used source folder and its package name. `None` when
+/// that source is not a folder (or cannot be read): Windows then decides.
+fn last_used_package(product: &str) -> Option<PathBuf> {
+    let folder = crate::last_used_source_folder(&product_info(product, "LastUsedSource")?)?;
+    Some(folder.join(product_info(product, "PackageName")?))
+}
+
+fn product_info(product: &str, property: &str) -> Option<String> {
+    let product = wide(product);
+    let property = wide(property);
+    let mut buffer = vec![0_u16; 1024];
+    let mut length = u32::try_from(buffer.len()).unwrap_or(0);
+    // SAFETY: NUL-terminated strings and a buffer of `length` characters.
+    let status = unsafe {
+        MsiGetProductInfoW(
+            PCWSTR(product.as_ptr()),
+            PCWSTR(property.as_ptr()),
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            Some(&raw mut length),
+        )
+    };
+    (status == 0).then(|| from_wide(&buffer))
+}
+
+/// `%SystemRoot%\System32`, from the system rather than the environment.
+fn system_directory() -> Result<PathBuf, String> {
+    let mut buffer = [0_u16; 260];
+    // SAFETY: fills at most the buffer's length.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return Err("the Windows system folder could not be found".to_owned());
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
 }
 
 /// Runs the installed prepare tool for the attached tablet, elevated.

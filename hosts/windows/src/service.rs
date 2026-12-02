@@ -2,13 +2,14 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Windows Service Control Manager host and transactional log handles.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{self, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Notify;
 use tracing_subscriber::fmt::MakeWriter;
@@ -216,11 +217,20 @@ pub(crate) async fn host_shutdown() {
     }
 }
 
+/// How often a managed log's writes are flushed to disk with
+/// `FlushFileBuffers`. NTFS updates a file's directory entry (the size and
+/// last-write time that `dir`, Explorer and `Get-ChildItem` show) only when a
+/// handle closes or the file is flushed. The broker keeps its one handle for
+/// its whole life, so without this its log was listed at 0 bytes and its
+/// creation time for as long as the Pier ran, while it was being written
+/// (#460).
+const LOG_SYNC_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Lock-backed file used by tracing and the Windows standard handles.
 #[derive(Clone)]
 pub(crate) struct WindowsLogFile {
     path: Arc<PathBuf>,
-    file: Arc<Mutex<File>>,
+    file: Arc<Mutex<LogHandle>>,
     create_on_reopen: bool,
 }
 
@@ -230,19 +240,23 @@ impl WindowsLogFile {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create {}: {error}", parent.display()))?;
         }
-        Self::open_inner(path, true)
+        Self::open_inner(path, true, &SystemStdHandles)
     }
 
     pub(crate) fn open_existing(path: PathBuf) -> Result<Self, String> {
-        Self::open_inner(path, false)
+        Self::open_inner(path, false, &SystemStdHandles)
     }
 
-    fn open_inner(path: PathBuf, create_on_reopen: bool) -> Result<Self, String> {
+    fn open_inner(
+        path: PathBuf,
+        create_on_reopen: bool,
+        std_handles: &impl StdHandleAdapter,
+    ) -> Result<Self, String> {
         let file = open_shared_append_mode(&path, create_on_reopen)?;
-        bind_standard_handles(&SystemStdHandles, file.as_raw_handle() as isize)?;
+        bind_standard_handles(std_handles, file.as_raw_handle() as isize)?;
         Ok(Self {
             path: Arc::new(path),
-            file: Arc::new(Mutex::new(file)),
+            file: Arc::new(Mutex::new(LogHandle::new(file))),
             create_on_reopen,
         })
     }
@@ -258,25 +272,67 @@ impl WindowsLogFile {
     }
 
     pub(crate) fn reopen(&self) -> Result<(), String> {
+        self.reopen_with(&SystemStdHandles)
+    }
+
+    fn reopen_with(&self, std_handles: &impl StdHandleAdapter) -> Result<(), String> {
         let replacement = open_shared_append_mode(self.path(), self.create_on_reopen)?;
         let replacement_handle = replacement.as_raw_handle() as isize;
         let mut file = lock_file(&self.file)?;
-        bind_standard_handles(&SystemStdHandles, replacement_handle)?;
-        *file = replacement;
+        bind_standard_handles(std_handles, replacement_handle)?;
+        *file = LogHandle::new(replacement);
         Ok(())
     }
 
+    /// Flushes the file to disk, which also brings its directory entry up
+    /// to date.
     pub(crate) fn flush(&self) -> Result<(), String> {
         lock_file(&self.file)?
-            .flush()
+            .sync()
             .map_err(|error| format!("flush {}: {error}", self.path.display()))
+    }
+}
+
+/// The managed log's handle, and when it was last flushed to disk.
+struct LogHandle {
+    file: File,
+    synced: Instant,
+}
+
+impl LogHandle {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            synced: Instant::now(),
+        }
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.synced = Instant::now();
+        self.file.sync_data()
+    }
+}
+
+impl Write for LogHandle {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buffer)?;
+        if self.synced.elapsed() >= LOG_SYNC_INTERVAL {
+            // Best effort: the record is written whether or not the flush
+            // succeeds; the next interval tries again.
+            let _ = self.sync();
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
 /// `MakeWriter` adapter serialized with log reopening.
 #[derive(Clone)]
 pub(crate) struct WindowsLogWriter {
-    file: Arc<Mutex<File>>,
+    file: Arc<Mutex<LogHandle>>,
 }
 
 impl<'writer> MakeWriter<'writer> for WindowsLogWriter {
@@ -308,7 +364,7 @@ impl Write for WindowsLogWriter {
 }
 
 pub(crate) struct WindowsLogGuard<'writer> {
-    guard: MutexGuard<'writer, File>,
+    guard: MutexGuard<'writer, LogHandle>,
 }
 
 impl Write for WindowsLogGuard<'_> {
@@ -326,15 +382,24 @@ pub(crate) fn open_shared_append(path: &Path) -> Result<File, String> {
 }
 
 fn open_shared_append_mode(path: &Path, create: bool) -> Result<File, String> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .create(create)
         .append(true)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
         .open(path)
-        .map_err(|error| format!("open {}: {error}", path.display()))
+        .map_err(|error| format!("open {}: {error}", path.display()))?;
+    if create && file.metadata().is_ok_and(|metadata| metadata.len() == 0) {
+        // A log created under the name of one just archived inherits the
+        // archived file's creation time (NTFS file-name tunnelling, within
+        // 15 s of the rename). Log maintenance ages the active log by its
+        // creation time, so every Pier start found its fresh log a day old
+        // and archived it again. A new log is as old as now.
+        let _ = file.set_times(FileTimes::new().set_created(SystemTime::now()));
+    }
+    Ok(file)
 }
 
-fn lock_file(file: &Mutex<File>) -> Result<MutexGuard<'_, File>, String> {
+fn lock_file(file: &Mutex<LogHandle>) -> Result<MutexGuard<'_, LogHandle>, String> {
     file.lock()
         .map_err(|_| "managed log writer lock is poisoned".to_string())
 }
@@ -839,6 +904,72 @@ mod tests {
             *adapter.calls.lock().expect("calls"),
             [("stdout", 30), ("stderr", 30), ("stdout", 10)]
         );
+    }
+
+    /// The broker's rotation at start, as `log_maintenance::rotate_broker`
+    /// does it (#460): the reopened log is as old as now, not the archived
+    /// file's age, and a directory listing shows what was written to it.
+    #[test]
+    fn a_reopened_log_starts_young_and_is_listed_at_its_written_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "arcen-log-reopen-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let active = dir.join("arcen-pier.log");
+        let archive = dir.join("arcen-pier-1.log");
+        let three_days_ago = SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+        {
+            let mut old = File::create(&active).expect("old log");
+            old.write_all(b"earlier\n").expect("old record");
+            old.set_times(FileTimes::new().set_created(three_days_ago))
+                .expect("age the old log");
+        }
+        let std_handles = FakeStdHandles {
+            stdout: 0,
+            stderr: 0,
+            fail_stderr: false,
+            calls: Mutex::new(Vec::new()),
+        };
+        let log = WindowsLogFile::open_inner(active.clone(), true, &std_handles).expect("open");
+        let mut writer = log.writer();
+        writer.write_all(b"before\n").expect("write before");
+
+        std::fs::rename(&active, &archive).expect("archive");
+        log.reopen_with(&std_handles).expect("reopen");
+        let created = std::fs::metadata(&active)
+            .and_then(|metadata| metadata.created())
+            .expect("created");
+        assert!(
+            created > three_days_ago + Duration::from_secs(24 * 60 * 60),
+            "the reopened log took the archived log's creation time"
+        );
+
+        lock_file(&log.file).expect("lock").synced = Instant::now()
+            .checked_sub(LOG_SYNC_INTERVAL)
+            .unwrap_or_else(Instant::now);
+        writer.write_all(b"after\n").expect("write after");
+        let listed = std::fs::read_dir(&dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry"))
+            .find(|entry| entry.file_name() == "arcen-pier.log")
+            .expect("listed")
+            .metadata()
+            .expect("listed metadata")
+            .len();
+        assert_eq!(listed, b"after\n".len() as u64);
+        assert_eq!(
+            std::fs::read(&archive).expect("archive"),
+            b"earlier\nbefore\n"
+        );
+
+        drop(writer);
+        drop(log);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[test]

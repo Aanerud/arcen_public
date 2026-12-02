@@ -164,6 +164,83 @@ fn a_host_that_publishes_nothing_reads_only_the_pen_and_switches_the_intuos_itse
     assert_eq!(bridge.pen_counts().2, 0, "nothing dropped");
 }
 
+/// The emulated Intuos as the medium size of its series: the same
+/// interfaces and packets under the Intuos Pro M's product id (#461).
+struct IntuosProM(WacomIntuos5);
+
+impl EmulatedUsbFunction for IntuosProM {
+    fn captured_facts(&self) -> Result<crate::CapturedDeviceFacts, crate::DescriptorError> {
+        let mut facts = self.0.captured_facts()?;
+        facts.snapshot.id.product_id = crate::INTUOS_PRO_M_PRODUCT_ID;
+        Ok(facts)
+    }
+
+    fn control(&mut self, setup: crate::SetupPacket, data: &[u8]) -> ControlResponse {
+        let mut response = self.0.control(setup, data);
+        // GET_DESCRIPTOR(DEVICE): idProduct is bytes 10 and 11.
+        if setup.request == 6
+            && setup.value == 0x0100
+            && let ControlResponse::Data(descriptor) = &mut response
+            && descriptor.len() >= 12
+        {
+            descriptor[10..12].copy_from_slice(&crate::INTUOS_PRO_M_PRODUCT_ID.to_le_bytes());
+        }
+        response
+    }
+
+    fn primary_interrupt_in(&self) -> EndpointAddress {
+        self.0.primary_interrupt_in()
+    }
+
+    fn has_interrupt_in(&self, endpoint: EndpointAddress) -> bool {
+        self.0.has_interrupt_in(endpoint)
+    }
+
+    fn has_alternate(
+        &self,
+        interface: crate::InterfaceNumber,
+        alternate: crate::AlternateSetting,
+    ) -> bool {
+        self.0.has_alternate(interface, alternate)
+    }
+}
+
+/// #461: an Intuos Pro M (`056a:0315`) is read with the dedicated reader
+/// and its own range instead of being refused.
+#[test]
+fn an_intuos_pro_m_is_read_by_the_dedicated_reader_in_its_own_range() {
+    let mut deck = Deck::new(IntuosProM(WacomIntuos5::new()));
+    let facts = deck.function.captured_facts().unwrap();
+    let route = host_pen_route(facts.snapshot.id, &facts.report_descriptors).unwrap();
+    let HostPenRoute::Dedicated(model) = route else {
+        panic!("the Intuos Pro M has a dedicated reader: {route:?}");
+    };
+    assert_eq!((model.max_x, model.max_y), (44_704, 27_940));
+    let mut bridge = deck.bridge(HidPublishPolicy::Nothing).unwrap();
+    let start = bridge.start(Instant::now()).unwrap();
+    assert!(deck.run(&mut bridge, start).is_empty());
+    assert_eq!(bridge.reader_kind(), "dedicated");
+    assert!(
+        deck.function.0.wacom_mode(),
+        "the M is switched as the L is"
+    );
+    let mut samples = Vec::new();
+    for step in intuos5_scripted_stroke() {
+        assert!(
+            deck.report(&mut bridge, INTUOS5_PEN_IN, &step.report.encode())
+                .is_empty()
+        );
+        samples.extend(bridge.take_samples());
+    }
+    assert!(samples.len() > 20);
+    assert!(samples.iter().any(|sample| sample.touching));
+    assert!(samples.iter().all(|sample| sample.device_max_x == 44_704
+        && sample.device_max_y == 27_940
+        && sample.device_x <= 44_704
+        && sample.device_y <= 27_940));
+    assert!(!samples.last().unwrap().in_proximity);
+}
+
 #[test]
 fn a_generic_pen_is_read_in_its_power_on_mode() {
     let mut deck = Deck::new(GenericPenTablet::default());

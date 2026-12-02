@@ -28,6 +28,14 @@ const HOOK_CANARY_TIMEOUT: Duration = Duration::from_millis(250);
 static INJECTION_MARKERS: OnceLock<InjectionMarkers> = OnceLock::new();
 static KEYBOARD_CANARY_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 static MOUSE_CANARY_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+/// Whether this agent's hooks hold the desk's keyboard and mouse.
+static DESK_INPUT_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this agent holds the desk's keyboard and mouse: the
+/// secure-desktop bridge then holds them on a secure prompt too.
+pub(crate) fn desk_input_hooked() -> bool {
+    DESK_INPUT_HOOKED.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Copy)]
 struct InjectionMarkers {
@@ -1492,6 +1500,7 @@ impl InputHookGuard {
                 ));
             }
         };
+        DESK_INPUT_HOOKED.store(true, Ordering::Release);
         Ok(Self {
             active,
             require_mouse: true,
@@ -1628,6 +1637,7 @@ impl InputHookGuard {
 
     /// Releases hooks and joins their native message thread.
     pub fn shutdown(&mut self) -> Result<(), String> {
+        DESK_INPUT_HOOKED.store(false, Ordering::Release);
         let mut shutdown_error = None;
         #[cfg(windows)]
         if self.thread_id != 0 {

@@ -161,6 +161,7 @@
         "captured_facts",
         "component_ipc",
         "component_lease",
+        "component_root",
         "component_session",
         "crate",
         "exporter",
@@ -174,7 +175,10 @@
           "entry_points": [
             "clients/windows/usb/service/src/win/runtime.rs",
             "clients/windows/usb/service/src/win/claim.rs",
-            "clients/windows/usb/service/src/win/winusb.rs"
+            "clients/windows/usb/service/src/win/winusb.rs",
+            "clients/windows/usb/service/src/win/common.rs",
+            "clients/windows/usb/service/src/win/scm.rs",
+            "clients/windows/usb/service/src/win/repair.rs"
           ],
           "build_profiles": ["windows-usb-component"],
           "validation": [
@@ -366,6 +370,7 @@
       "package": "arcen-usb-client",
       "dependency_kind": "normal",
       "contracts": [
+        "component_root",
         "forward_trace",
         "hid_digitizer",
         "native_component",

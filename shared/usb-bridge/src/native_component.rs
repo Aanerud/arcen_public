@@ -25,7 +25,8 @@ use std::fmt::{Display, Formatter};
 pub enum DeckPlatform {
     /// The macOS Deck: a launchd daemon registered with `SMAppService`.
     MacOs,
-    /// The Windows Deck: a separately installed service and tablet packages.
+    /// The Windows Deck: a service its own installer adds as the optional
+    /// feature "USB support", and tablet packages.
     Windows,
 }
 
@@ -114,6 +115,20 @@ pub enum NativeUsbComponentState {
     Ready,
     /// The component answered and refused, with its own reason.
     Refused(ComponentReason),
+    /// The system still runs the component from before the Deck was
+    /// updated, and the Deck could not restart it
+    /// ([`crate::component_ipc::ComponentVersion`]). It still serves what
+    /// it can; a restart of the computer finishes the update.
+    Outdated {
+        /// The version it reported, if any.
+        running: Option<String>,
+    },
+    /// The system has the component approved and turned on, but does not
+    /// start it, even after the Deck registered it again
+    /// ([`crate::component_ipc::ComponentVersion::Absent`]). On macOS this
+    /// is what a damaged Background Task Management record looks like:
+    /// `SMAppService` reports it enabled while launchd refuses the job.
+    NotStarting,
     /// A status this build does not recognise.
     Unknown,
 }
@@ -153,6 +168,8 @@ impl NativeUsbComponentState {
             | Self::UnsupportedOs
             | Self::Ready
             | Self::Refused(_)
+            | Self::Outdated { .. }
+            | Self::NotStarting
             | Self::Unknown => NativeComponentAction::Recheck,
         }
     }
@@ -171,7 +188,10 @@ impl NativeUsbComponentState {
     #[must_use]
     pub const fn action_label(&self, platform: DeckPlatform) -> &'static str {
         match self {
-            Self::NotInstalled => "Install component…",
+            Self::NotInstalled => match platform {
+                DeckPlatform::MacOs => "Install component…",
+                DeckPlatform::Windows => "Install USB support…",
+            },
             Self::AwaitingApproval => match platform {
                 DeckPlatform::MacOs => "Open Login Items…",
                 DeckPlatform::Windows => "Check again",
@@ -184,7 +204,9 @@ impl NativeUsbComponentState {
                 DeckPlatform::Windows => "Requires Windows 11 x64",
             },
             Self::Ready => "Component ready",
-            Self::Refused(_) | Self::Unknown => "Check again",
+            Self::Refused(_) | Self::Outdated { .. } | Self::NotStarting | Self::Unknown => {
+                "Check again"
+            }
         }
     }
 
@@ -193,9 +215,14 @@ impl NativeUsbComponentState {
     #[must_use]
     pub fn guidance(&self, platform: DeckPlatform) -> String {
         match self {
-            Self::NotInstalled => "Forwarding needs the Arcen USB component. Installing it \
-                                   asks for an administrator once."
-                .to_owned(),
+            Self::NotInstalled => match platform {
+                DeckPlatform::MacOs => "Forwarding needs the Arcen USB component. Installing it \
+                                        asks for an administrator once."
+                    .to_owned(),
+                DeckPlatform::Windows => "Forwarding needs Arcen Deck's USB support. Installing \
+                                          it asks for an administrator once."
+                    .to_owned(),
+            },
             Self::AwaitingApproval => match platform {
                 DeckPlatform::MacOs => {
                     "Turn on Arcen in System Settings › General › Login Items.".to_owned()
@@ -221,6 +248,29 @@ impl NativeUsbComponentState {
             ),
             Self::Ready => "Installed and running.".to_owned(),
             Self::Refused(reason) => format!("The Arcen USB component refused: {reason}"),
+            Self::Outdated { running } => format!(
+                "The Arcen USB component still runs {} from before the update; restart the \
+                 computer once to finish updating it.",
+                running
+                    .as_deref()
+                    .map_or_else(|| "an older version".to_owned(), |v| format!("version {v}")),
+            ),
+            Self::NotStarting => match platform {
+                DeckPlatform::MacOs => "macOS has Arcen turned on in Login Items but does not \
+                                        start the Arcen USB component. Restart the Mac. If this \
+                                        line is still here afterwards, macOS's record of \
+                                        background items is damaged: an administrator can run \
+                                        `sudo sfltool resetbtm` in Terminal and restart again \
+                                        (this resets the Login Items approvals of every app), \
+                                        then turn Arcen on under System Settings › General › \
+                                        Login Items."
+                    .to_owned(),
+                DeckPlatform::Windows => "Windows has Arcen Deck's USB support installed but \
+                                          does not start it. Restart the PC; if this line is \
+                                          still here afterwards, repair Arcen Deck from \
+                                          Settings › Apps › Installed apps."
+                    .to_owned(),
+            },
             Self::Unknown => {
                 "The Arcen USB component is in a state this Deck doesn't know.".to_owned()
             }
@@ -231,7 +281,10 @@ impl NativeUsbComponentState {
     /// (a device that still needs preparing says so on its own row).
     #[must_use]
     pub const fn is_running(&self) -> bool {
-        matches!(self, Self::Ready | Self::DeviceNotPrepared)
+        matches!(
+            self,
+            Self::Ready | Self::DeviceNotPrepared | Self::Outdated { .. }
+        )
     }
 }
 
@@ -245,7 +298,7 @@ impl NativeComponentAction {
                 "Enter an administrator's name and password when macOS asks."
             }
             (Self::Install, DeckPlatform::Windows) => {
-                "Follow the Arcen USB Component installer. Windows asks for an administrator once."
+                "Windows asks for an administrator once, then adds USB support to Arcen Deck."
             }
             (Self::Prepare, _) => "Windows asks for an administrator once.",
             (Self::Approve | Self::Start | Self::Recheck, _) => "Checking the component…",
@@ -343,6 +396,10 @@ mod tests {
             NativeUsbComponentState::UnsupportedOs,
             NativeUsbComponentState::Ready,
             NativeUsbComponentState::Refused(ComponentReason::new("tablet busy")),
+            NativeUsbComponentState::Outdated {
+                running: Some("0.22.2".to_owned()),
+            },
+            NativeUsbComponentState::NotStarting,
             NativeUsbComponentState::Unknown,
         ]
     }
@@ -381,9 +438,15 @@ mod tests {
         assert_eq!(
             differ,
             [
+                // macOS registers the helper the app carries; Windows adds
+                // the Deck installer's USB support feature.
+                NativeUsbComponentState::NotInstalled,
                 NativeUsbComponentState::AwaitingApproval,
                 NativeUsbComponentState::BlockedByPolicy,
                 NativeUsbComponentState::UnsupportedOs,
+                // A launchd daemon's record and a Windows service's
+                // installation are repaired differently.
+                NativeUsbComponentState::NotStarting,
             ]
         );
     }
@@ -397,6 +460,13 @@ mod tests {
             .collect();
         assert_eq!(without, [S::BlockedByPolicy, S::UnsupportedOs, S::Ready]);
         assert!(S::DeviceNotPrepared.is_running() && S::Ready.is_running());
+        // An outdated component still serves what it can.
+        assert!(S::Outdated { running: None }.is_running());
+        assert!(
+            S::Outdated { running: None }
+                .guidance(DeckPlatform::MacOs)
+                .contains("an older version")
+        );
         assert!(!S::ServiceStopped.is_running());
         assert_eq!(
             NativeComponentAction::Install.failure_line("the administrator declined"),

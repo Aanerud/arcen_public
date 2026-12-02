@@ -246,6 +246,10 @@ pub fn build_server_hello(
             pc_keys: arcen_input::keyboard::host_keys::advertised_pc_keys(
                 arcen_protocol::messages::HostPlatform::Linux,
             ),
+            // Set from the injector by the attachment: an Xorg session whose
+            // Caps Lock key types Caps_Lock (input/mod.rs
+            // `lock_states_capability`).
+            lock_states: InputCapabilityAvailability::Unavailable,
         },
         tablet_mode_capabilities: TabletModeCapabilitiesMsg {
             local_termination: input_availability(pen.pen),

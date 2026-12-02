@@ -165,10 +165,55 @@ connection and request, is the gate. `--allow-uid` keeps one fixed uid and its
 
 `/private/var/db/arcen` survives a restart and is not removed when the Deck is
 deleted; it holds only this empty `run` directory (and the IOUSBHost marker
-directory, ADR 0019). After a Deck update, a helper that launchd started from
-the previous version keeps listening on the old path until launchd restarts it
-(restart the Mac, or turn the helper off and on in System Settings > General >
-Login Items).
+directory, ADR 0019). After a Deck update, launchd keeps running the helper it
+started from the previous version. The Deck therefore asks the running helper
+its version at start and before it asks for a device (`TAG_QUERY`, answered
+with `version=` in the info frame and no capture; an older helper cannot
+answer, which counts as outdated; the comparison is the shared
+`component_ipc::ComponentVersion`, by semantic-version precedence). When it is
+older than the bundled version (a newer helper, registered by a newer Deck
+copy, is left alone), the Deck records the attempt in `settings.json`
+(`usb_component_restarted_for`), unregisters and registers the daemon through
+`SMAppService`, so launchd starts the new binary, waits without connecting
+until the helper's socket is bound again (a helper from before device
+requests captures a tablet on any connection), and asks the new one once.
+The attempt is made once per bundled version (`ComponentRestart`). If macOS
+then wants the daemon approved again, Settings › USB forwarding says so with
+Open Login Items…; if the helper is still older, it says to restart the Mac
+once (`NativeUsbComponentState::Outdated`).
+
+Only a Deck whose user holds the console checks the version and restarts
+the daemon (`checks_version`). The helper serves the console's user, so a
+user who does not hold it (fast user switching, an SSH or `launchctl asuser`
+session while someone else or the login window holds the console) would get
+no answer, read the helper as outdated, and restart the shared daemon under
+the console user's forwarded device. The helper also answers a version query
+from any local non-root user before its client check, and serves nothing
+else to them (`answer_version_only`, at most four at once).
+
+Registering right after unregistering is retried for up to 30 seconds
+(`register_again`). Measured on macOS 26.5 with a healthy record: for a
+moment after `unregister`, Background Task Management still reports the item
+disabled, and `register` fails with "Job is not allowed to bootstrap"
+(status: not registered); a later `register` enabled it without asking for
+approval, and launchd started the bundled helper.
+
+`SMAppService` can also report the daemon enabled while launchd never starts
+it. Measured on a Mac whose Background Task Management record for the helper
+was damaged by an earlier app replacement: `backgroundtaskmanagementd`
+logged "effectiveDisposition: FATAL ERROR - fullPath is nil", a registration
+reported enabled, and launchd's spawn failed with `EX_CONFIG` (78), so no
+helper ran while Settings said "Installed and running". An unprivileged process cannot
+read launchd's job state for the system domain, so the Deck judges by what
+answers: an approved helper whose socket stays silent (or refuses the user)
+is `ComponentVersion::Absent`, registered again once per bundled version
+like an older one, and still absent after that is
+`NativeUsbComponentState::NotStarting`. Settings › USB forwarding then says
+macOS does not start the component and gives the repair: restart the Mac,
+and if the line stays, an administrator runs `sudo sfltool resetbtm` (which
+resets every app's Login Items approvals), restarts, and turns Arcen on
+again in Login Items. The Deck never runs that repair itself; the
+registration error and the outcome are logged on the USB target.
 
 ## Consequences
 

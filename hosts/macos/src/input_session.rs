@@ -212,6 +212,11 @@ pub struct InputStats {
     pub text_chars: u64,
     /// Committed-text characters refused (invalid text, or no way to type).
     pub text_refused: u64,
+    /// Committed-text messages received (the session summary's count; never
+    /// their text).
+    pub text_commits: u64,
+    /// Whether any key event reported Caps Lock on.
+    pub caps_lock_used: bool,
 }
 
 /// Applies client input to the local desktop.
@@ -480,6 +485,7 @@ impl InputSession {
             self.stats.malformed += 1;
             return;
         };
+        self.stats.text_commits += 1;
         // Control characters would act as keys (a Unicode CR is Return to
         // many applications): keys go as key events.
         let refusal = if message.validate().is_err() {
@@ -580,6 +586,7 @@ impl InputSession {
         if !self.accepts(message.sequence) {
             return Ok(());
         }
+        self.stats.caps_lock_used |= message.caps_lock_on == Some(true);
         let before_unmapped = self.controller.stats().unmapped_keys;
         let event = KeyboardEvent {
             key_id: message.scan_code,

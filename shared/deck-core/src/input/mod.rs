@@ -41,7 +41,8 @@ pub fn host_input_facts(
     hello: &arcen_protocol::messages::ServerHelloMsg,
 ) -> arcen_input::deck_events::HostInputFacts {
     use arcen_protocol::messages::{
-        InputCapabilityAvailability, supports_extended_keys_v1, supports_text_commit_v1,
+        InputCapabilityAvailability, supports_extended_keys_v1, supports_lock_states_v1,
+        supports_text_commit_v1,
     };
     let capabilities = hello.input_capabilities;
     arcen_input::deck_events::HostInputFacts {
@@ -50,5 +51,6 @@ pub fn host_input_facts(
         precise_scroll: hello.precise_scroll_v1,
         text_commit: supports_text_commit_v1(capabilities),
         unicode_text: capabilities.text_commit_unicode == InputCapabilityAvailability::Available,
+        lock_states: supports_lock_states_v1(capabilities),
     }
 }

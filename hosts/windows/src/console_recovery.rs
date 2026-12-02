@@ -184,6 +184,9 @@ pub(crate) async fn restore_behind_lock(journal: PathBuf) -> BehindLock {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::start_local_system_in_session;
+
+#[cfg(windows)]
 mod platform {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
@@ -230,6 +233,44 @@ mod platform {
         if session == NO_CONSOLE_SESSION {
             return Err("Windows has no active console session".to_string());
         }
+        let journal = crate::recovery::default_path();
+        let journal = journal
+            .to_str()
+            .ok_or_else(|| "the display journal path is not valid UTF-8".to_string())?;
+        let (child, process_id) = start_local_system_in_session(
+            session,
+            &["restore-display", "--console", "--journal", journal],
+        )
+        .map_err(|error| format!("console display recovery: {error}"))?;
+        tracing::info!(
+            target: crate::logging::DISPLAY,
+            windows_session_id = session,
+            pid = process_id,
+            "console display recovery started"
+        );
+        // SAFETY: the process handle is live.
+        if unsafe { WaitForSingleObject(raw(&child), RECOVERY_TIMEOUT_MS) } != WAIT_OBJECT_0 {
+            // SAFETY: the handle is live; a recovery that hangs must not linger.
+            unsafe {
+                let _ = TerminateProcess(raw(&child), 1);
+            }
+            return Err("console display recovery timed out".to_string());
+        }
+        let mut code = 0u32;
+        // SAFETY: the handle is live and the out-parameter is valid.
+        unsafe { GetExitCodeProcess(raw(&child), &mut code) }
+            .map_err(|error| format!("GetExitCodeProcess: {error}"))?;
+        Ok(code)
+    }
+
+    /// Starts this executable with `arguments` as `LocalSystem` in the
+    /// WTS session `session`, on that session's `winsta0\default`. The
+    /// service holds `SeTcbPrivilege`, which moving its own token into
+    /// another session requires. Returns the process handle and id.
+    pub(crate) fn start_local_system_in_session(
+        session: u32,
+        arguments: &[&str],
+    ) -> Result<(OwnedHandle, u32), String> {
         let mut own_token = HANDLE::default();
         // SAFETY: the pseudo-handle names this process; the out-parameter is valid.
         unsafe {
@@ -276,15 +317,11 @@ mod platform {
         let executable = executable
             .to_str()
             .ok_or_else(|| "the Pier executable path is not valid UTF-8".to_string())?;
-        let journal = crate::recovery::default_path();
-        let journal = journal
-            .to_str()
-            .ok_or_else(|| "the display journal path is not valid UTF-8".to_string())?;
-        let command = format!(
-            "{} restore-display --console --journal {}",
-            quote(executable),
-            quote(journal)
-        );
+        let command = std::iter::once(executable)
+            .chain(arguments.iter().copied())
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" ");
         let executable_wide: Vec<u16> = executable.encode_utf16().chain([0]).collect();
         let mut command_wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
         let mut desktop: Vec<u16> = r"winsta0\default".encode_utf16().chain([0]).collect();
@@ -311,28 +348,9 @@ mod platform {
                 &mut process,
             )
         }
-        .map_err(|error| format!("CreateProcessAsUserW(console display recovery): {error}"))?;
-        let child = own(process.hProcess);
+        .map_err(|error| format!("CreateProcessAsUserW: {error}"))?;
         drop(own(process.hThread));
-        tracing::info!(
-            target: crate::logging::DISPLAY,
-            windows_session_id = session,
-            pid = process.dwProcessId,
-            "console display recovery started"
-        );
-        // SAFETY: the process handle is live.
-        if unsafe { WaitForSingleObject(raw(&child), RECOVERY_TIMEOUT_MS) } != WAIT_OBJECT_0 {
-            // SAFETY: the handle is live; a recovery that hangs must not linger.
-            unsafe {
-                let _ = TerminateProcess(raw(&child), 1);
-            }
-            return Err("console display recovery timed out".to_string());
-        }
-        let mut code = 0u32;
-        // SAFETY: the handle is live and the out-parameter is valid.
-        unsafe { GetExitCodeProcess(raw(&child), &mut code) }
-            .map_err(|error| format!("GetExitCodeProcess: {error}"))?;
-        Ok(code)
+        Ok((own(process.hProcess), process.dwProcessId))
     }
 
     pub(super) fn attach_input_desktop() -> Result<String, String> {

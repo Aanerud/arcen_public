@@ -31,6 +31,14 @@
 //! says `hold=1`; the Deck then asks with [`TAG_HOLD`], and the component
 //! answers [`TAG_HELD`] once every transfer in flight has ended.
 //!
+//! **Which version (version 3).** A Deck may instead open with
+//! [`TAG_QUERY`]: a current component answers one [`TAG_INFO`] carrying its
+//! `version=`, captures nothing, and closes ([`read_opening`],
+//! [`read_query_answer`]). An older component answers anything else (an
+//! error, or a tablet's hello), which reads as no version; the Deck decides
+//! with [`ComponentVersion::check`] whether the component it runs is the
+//! one it ships with.
+//!
 //! Every byte that arrives here comes from the other side of a privilege
 //! boundary: the component reads what a Deck sends, and a Deck reads what
 //! something claiming to be the component sends. Nothing is trusted beyond
@@ -62,6 +70,13 @@ pub const TAG_SELECT: u8 = 0x07;
 pub const TAG_HOLD: u8 = 0x08;
 /// Component → Deck: the device waits, with nothing in flight.
 pub const TAG_HELD: u8 = 0x09;
+/// Deck → component, version 3, as its first frame: report [`TAG_INFO`]
+/// with the component's version, capture nothing, and close.
+pub const TAG_QUERY: u8 = 0x0A;
+/// How long a Deck waits for the answer to a [`TAG_QUERY`].
+pub const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Longest version a [`ComponentInfo`] carries.
+pub const MAX_VERSION_CHARS: usize = 32;
 /// Upper bound for a [`TAG_INFO`] payload.
 pub const MAX_INFO_BYTES: usize = 768;
 /// How long a component waits for a Deck's [`TAG_SELECT`] before it serves
@@ -558,6 +573,9 @@ pub struct ComponentInfo {
     pub hold: bool,
     /// The captured device's serial number, when it has one.
     pub serial: Option<String>,
+    /// The component's own version (`CARGO_PKG_VERSION`), when it reports
+    /// one ([`TAG_QUERY`]).
+    pub version: Option<String>,
 }
 
 impl ComponentInfo {
@@ -569,6 +587,7 @@ impl ComponentInfo {
             select: false,
             hold: false,
             serial: None,
+            version: None,
         }
     }
 
@@ -585,6 +604,10 @@ impl ComponentInfo {
         if let Some(serial) = self.serial.as_deref().filter(|serial| valid_serial(serial)) {
             info.push_str("\nserial=");
             info.push_str(serial);
+        }
+        if let Some(version) = self.version.as_deref().filter(|v| valid_version(v)) {
+            info.push_str("\nversion=");
+            info.push_str(version);
         }
         let mut info = info.into_bytes();
         info.truncate(MAX_INFO_BYTES);
@@ -607,6 +630,202 @@ impl ComponentInfo {
             serial: value("serial")
                 .filter(|serial| valid_serial(serial))
                 .map(str::to_owned),
+            version: value("version")
+                .filter(|version| valid_version(version))
+                .map(str::to_owned),
+        }
+    }
+}
+
+/// A version a component may report: 1–[`MAX_VERSION_CHARS`] ASCII
+/// letters, digits, `.`, `-` or `+`.
+#[must_use]
+pub fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= MAX_VERSION_CHARS
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+}
+
+/// A Deck's first frame, as a component reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComponentOpening {
+    /// Capture the device this names ([`TAG_SELECT`]).
+    Select(CaptureRequest),
+    /// Report the component's info and capture nothing ([`TAG_QUERY`]).
+    Query,
+}
+
+/// Reads a current Deck's first frame: a device request or a version
+/// query. Called where [`read_select`] would be.
+///
+/// # Errors
+///
+/// As [`read_select`].
+pub fn read_opening(reader: &mut impl Read) -> Result<ComponentOpening, String> {
+    match read_frame(reader) {
+        Ok((TAG_QUERY, _)) => Ok(ComponentOpening::Query),
+        Ok((TAG_SELECT, payload)) => decode_select(&payload)
+            .map(ComponentOpening::Select)
+            .ok_or_else(|| "the device request is malformed".to_owned()),
+        Ok((tag, _)) => Err(format!(
+            "expected a device request, not frame tag {tag:#04x}"
+        )),
+        Err(error) => Err(format!("read the device request: {error}")),
+    }
+}
+
+/// Reads a component's answer to [`TAG_QUERY`]: its info, or `None` when
+/// it answered anything else (an older component refuses the query, or
+/// sends a tablet's hello) or nothing readable.
+pub fn read_query_answer(reader: &mut impl Read) -> Option<ComponentInfo> {
+    match read_frame(reader) {
+        Ok((TAG_INFO, payload)) => Some(ComponentInfo::decode(&payload)),
+        _ => None,
+    }
+}
+
+/// How the component that runs compares with the one this Deck ships.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComponentVersion {
+    /// It reports the bundled version.
+    Current,
+    /// It is newer than the bundled one (another, newer Deck registered
+    /// it): left alone, never downgraded.
+    Newer {
+        /// The version it reported.
+        running: String,
+    },
+    /// It is older, or too old to say (`running` is `None`, or a version
+    /// that does not read as one): the system still runs the component
+    /// from before an update.
+    Outdated {
+        /// The version it reported, if any.
+        running: Option<String>,
+    },
+    /// No component this Deck can use answers (nothing listens, or what
+    /// is left refuses this user), although the system reports it approved
+    /// and turned on. Registered again once, like an older one; still
+    /// absent after that, the system does not start it
+    /// ([`crate::NativeUsbComponentState::NotStarting`]).
+    Absent,
+}
+
+/// What a Deck does about the component it found
+/// ([`ComponentVersion::restart`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentRestart {
+    /// Nothing: it is current or newer.
+    Nothing,
+    /// Restart it, once for this bundled version: record the attempt first.
+    Restart,
+    /// It was restarted for this bundled version already and is still
+    /// older or absent: say so, and leave it until the computer restarts.
+    AlreadyTried,
+}
+
+impl ComponentVersion {
+    /// Compares a [`TAG_QUERY`] answer with the bundled component's
+    /// version by semantic-version precedence; a missing or unreadable
+    /// version counts as older.
+    #[must_use]
+    pub fn check(answer: Option<&ComponentInfo>, bundled: &str) -> Self {
+        let running = answer.and_then(|info| info.version.as_deref());
+        match running.and_then(|running| compare_versions(running, bundled)) {
+            Some(std::cmp::Ordering::Equal) => Self::Current,
+            Some(std::cmp::Ordering::Greater) => Self::Newer {
+                running: running.unwrap_or_default().to_owned(),
+            },
+            Some(std::cmp::Ordering::Less) | None => Self::Outdated {
+                running: running.map(str::to_owned),
+            },
+        }
+    }
+
+    /// Whether to restart the component, given the bundled version a
+    /// restart was last attempted for (persisted by the Deck, so an
+    /// attempt that did not take is not repeated on every start).
+    #[must_use]
+    pub fn restart(&self, attempted_for: Option<&str>, bundled: &str) -> ComponentRestart {
+        match self {
+            Self::Current | Self::Newer { .. } => ComponentRestart::Nothing,
+            Self::Outdated { .. } | Self::Absent if attempted_for == Some(bundled) => {
+                ComponentRestart::AlreadyTried
+            }
+            Self::Outdated { .. } | Self::Absent => ComponentRestart::Restart,
+        }
+    }
+
+    /// The state Settings › USB forwarding shows for a component the Deck
+    /// could not bring up to date: an older or absent one, never a newer
+    /// one.
+    #[must_use]
+    pub fn stuck_state(&self) -> Option<crate::NativeUsbComponentState> {
+        match self {
+            Self::Outdated { running } => Some(crate::NativeUsbComponentState::Outdated {
+                running: running.clone(),
+            }),
+            Self::Absent => Some(crate::NativeUsbComponentState::NotStarting),
+            Self::Current | Self::Newer { .. } => None,
+        }
+    }
+}
+
+/// Semantic-version precedence of `a` against `b` (`MAJOR.MINOR.PATCH`,
+/// an optional `-pre-release`, build metadata after `+` ignored); `None`
+/// when either does not read as one.
+#[must_use]
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (a_core, a_pre) = version_parts(a)?;
+    let (b_core, b_pre) = version_parts(b)?;
+    Some(a_core.cmp(&b_core).then_with(|| match (a_pre, b_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        // A pre-release precedes its release.
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(a), Some(b)) => compare_pre_release(a, b),
+    }))
+}
+
+fn version_parts(version: &str) -> Option<([u64; 3], Option<&str>)> {
+    let version = version
+        .split_once('+')
+        .map_or(version, |(version, _)| version);
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
+        Some(_) => return None,
+        None => (version, None),
+    };
+    let mut numbers = core.split('.').map(|part| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+    });
+    let core = [numbers.next()??, numbers.next()??, numbers.next()??];
+    numbers.next().is_none().then_some((core, pre))
+}
+
+fn compare_pre_release(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a = a.split('.');
+    let mut b = b.split('.');
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    // Numeric identifiers precede alphanumeric ones.
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if order.is_ne() {
+                    return order;
+                }
+            }
         }
     }
 }
@@ -892,6 +1111,7 @@ mod tests {
             select: true,
             hold: true,
             serial: Some("ARCEN-1".to_owned()),
+            version: Some("0.22.3".to_owned()),
         };
         let encoded = info.encode();
         assert_eq!(ComponentInfo::decode(&encoded), info);
@@ -900,6 +1120,158 @@ mod tests {
         let legacy = ComponentInfo::decode(&encode_info("winusb"));
         assert_eq!(legacy, ComponentInfo::legacy("winusb"));
         assert!(!ComponentInfo::decode(b"backend=x\nselect=yes").select);
+    }
+
+    #[test]
+    fn a_query_is_answered_with_the_version_and_an_older_answer_is_outdated() {
+        // The component reads the query as its own opening, beside a select.
+        let query = encode_frame(TAG_QUERY, &[]).expect("frame");
+        assert_eq!(read_opening(&mut &query[..]), Ok(ComponentOpening::Query));
+        let request = CaptureRequest::device(1, 2, None);
+        let select = encode_frame(TAG_SELECT, &encode_select(&request)).expect("frame");
+        assert_eq!(
+            read_opening(&mut &select[..]),
+            Ok(ComponentOpening::Select(request))
+        );
+        // An older component reads the query as a malformed request.
+        assert!(read_select(&mut &query[..]).is_err());
+
+        let answer = |info: &ComponentInfo| {
+            let frame = encode_frame(TAG_INFO, &info.encode()).expect("frame");
+            read_query_answer(&mut &frame[..])
+        };
+        let current = ComponentInfo {
+            version: Some("0.22.3".to_owned()),
+            ..ComponentInfo::legacy("iousbhost")
+        };
+        assert_eq!(
+            ComponentVersion::check(answer(&current).as_ref(), "0.22.3"),
+            ComponentVersion::Current
+        );
+        let older = ComponentInfo {
+            version: Some("0.22.2".to_owned()),
+            ..current.clone()
+        };
+        let outdated = ComponentVersion::check(answer(&older).as_ref(), "0.22.3");
+        assert_eq!(
+            outdated,
+            ComponentVersion::Outdated {
+                running: Some("0.22.2".to_owned())
+            }
+        );
+        // A component from before the query refuses it, or captures a
+        // tablet and says hello: no version, so outdated.
+        for older in [
+            encode_frame(TAG_ERROR, &encode_error("expected a device request")).expect("frame"),
+            encode_frame(TAG_HELLO, &[0; 4]).expect("frame"),
+            Vec::new(),
+        ] {
+            let answer = read_query_answer(&mut &older[..]);
+            assert_eq!(answer, None);
+            assert_eq!(
+                ComponentVersion::check(answer.as_ref(), "0.22.3"),
+                ComponentVersion::Outdated { running: None }
+            );
+        }
+        // A version that breaks the rules is not carried.
+        assert!(!valid_version("0.22.3\nselect=1"));
+        assert!(!valid_version(&"1".repeat(MAX_VERSION_CHARS + 1)));
+        assert_eq!(
+            ComponentInfo::decode(b"backend=x\nversion=0 22").version,
+            None
+        );
+    }
+
+    #[test]
+    fn versions_compare_by_semantic_version_precedence() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        for (a, b, order) in [
+            ("0.22.2", "0.22.3", Less),
+            ("0.22.10", "0.22.9", Greater),
+            ("0.23.0", "0.22.99", Greater),
+            ("1.0.0", "0.99.99", Greater),
+            ("0.22.3", "0.22.3", Equal),
+            ("0.22.3+build7", "0.22.3", Equal),
+            ("0.22.3-rc.1", "0.22.3", Less),
+            ("0.22.3-rc.2", "0.22.3-rc.10", Less),
+            ("0.22.3-rc.1", "0.22.3-rc", Greater),
+            ("0.22.3-1", "0.22.3-alpha", Less),
+        ] {
+            assert_eq!(compare_versions(a, b), Some(order), "{a} vs {b}");
+            assert_eq!(compare_versions(b, a), Some(order.reverse()), "{b} vs {a}");
+        }
+        for unreadable in [
+            "", "0.22", "0.22.3.1", "v0.22.3", "0.22.x", "0.22.3-", "0..3",
+        ] {
+            assert_eq!(compare_versions(unreadable, "0.22.3"), None, "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn only_an_older_or_unknown_component_is_restarted_and_once_per_bundled_version() {
+        let info = |version: Option<&str>| ComponentInfo {
+            version: version.map(str::to_owned),
+            ..ComponentInfo::legacy("iousbhost")
+        };
+        let check = |version: Option<&str>| ComponentVersion::check(Some(&info(version)), "0.22.3");
+        // A newer component (another Deck's) is never downgraded.
+        let newer = check(Some("0.22.4"));
+        assert_eq!(
+            newer,
+            ComponentVersion::Newer {
+                running: "0.22.4".to_owned()
+            }
+        );
+        assert_eq!(newer.restart(None, "0.22.3"), ComponentRestart::Nothing);
+        assert_eq!(newer.stuck_state(), None, "no restart line for a newer one");
+        assert_eq!(
+            check(Some("0.22.3")).restart(None, "0.22.3"),
+            ComponentRestart::Nothing
+        );
+        // An older, unreadable or silent one is restarted once per
+        // bundled version.
+        for older in [
+            check(Some("0.22.2")),
+            check(Some("0.22.3-rc.1")),
+            check(Some("garbage")),
+            check(None),
+            ComponentVersion::check(None, "0.22.3"),
+        ] {
+            assert!(
+                matches!(older, ComponentVersion::Outdated { .. }),
+                "{older:?}"
+            );
+            assert_eq!(older.restart(None, "0.22.3"), ComponentRestart::Restart);
+            assert_eq!(
+                older.restart(Some("0.22.2"), "0.22.3"),
+                ComponentRestart::Restart,
+                "an attempt for an earlier update does not count"
+            );
+            assert_eq!(
+                older.restart(Some("0.22.3"), "0.22.3"),
+                ComponentRestart::AlreadyTried
+            );
+            assert!(older.stuck_state().is_some());
+        }
+    }
+
+    #[test]
+    fn an_absent_component_is_registered_again_once_then_reported_not_starting() {
+        let absent = ComponentVersion::Absent;
+        assert_eq!(absent.restart(None, "0.22.3"), ComponentRestart::Restart);
+        assert_eq!(
+            absent.restart(Some("0.22.2"), "0.22.3"),
+            ComponentRestart::Restart
+        );
+        assert_eq!(
+            absent.restart(Some("0.22.3"), "0.22.3"),
+            ComponentRestart::AlreadyTried
+        );
+        let state = absent.stuck_state().expect("an absent component is stuck");
+        assert_eq!(state, crate::NativeUsbComponentState::NotStarting);
+        assert!(!state.is_running());
+        let line = state.guidance(crate::DeckPlatform::MacOs);
+        assert!(line.contains("sfltool resetbtm") && line.contains("Login Items"));
     }
 
     #[test]

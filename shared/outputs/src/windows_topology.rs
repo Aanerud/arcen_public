@@ -167,7 +167,53 @@ impl OutputModeCapability {
         matches!(self, Self::CustomTimingCapable { .. })
     }
 
-    fn supports(&self, mode: OutputMode) -> bool {
+    /// The mode this output is driven at for a request of `wanted`: `wanted`
+    /// itself when the output offers it, else, on a fixed list, the same
+    /// size one hertz lower.
+    ///
+    /// Windows enumerates refresh rates as whole hertz rounded down
+    /// (`DEVMODEW::dmDisplayFrequency`): a 2560x1440 panel whose native
+    /// timing runs at 59.951 Hz is offered as 2560x1440@59, while a Deck
+    /// names its 60 Hz display (or a 59.94 Hz one) as 60. Refusing that as
+    /// "no supported mode" showed Match My Layout as never exact on such a
+    /// panel (#465), although the same size was applied.
+    fn matching_mode(&self, wanted: OutputMode) -> Option<OutputMode> {
+        match self {
+            Self::FixedModes(modes) => {
+                modes
+                    .iter()
+                    .copied()
+                    .find(|mode| *mode == wanted)
+                    .or_else(|| {
+                        modes.iter().copied().find(|mode| {
+                            mode.width == wanted.width
+                                && mode.height == wanted.height
+                                && mode.refresh_hz.checked_add(1) == Some(wanted.refresh_hz)
+                        })
+                    })
+            }
+            Self::CustomTimingCapable { .. } => self.supports_custom(wanted).then_some(wanted),
+        }
+    }
+
+    /// The refresh rates this output offers at `width`x`height`, for a
+    /// refusal to name; empty for a custom-timing output or a size it does
+    /// not offer.
+    fn refreshes_at(&self, width: u32, height: u32) -> Vec<u32> {
+        let Self::FixedModes(modes) = self else {
+            return Vec::new();
+        };
+        let mut refreshes: Vec<u32> = modes
+            .iter()
+            .filter(|mode| mode.width == width && mode.height == height)
+            .map(|mode| mode.refresh_hz)
+            .collect();
+        refreshes.sort_unstable();
+        refreshes.dedup();
+        refreshes
+    }
+
+    fn supports_custom(&self, mode: OutputMode) -> bool {
         match self {
             Self::CustomTimingCapable {
                 min_width,
@@ -184,7 +230,7 @@ impl OutputModeCapability {
                     && mode.refresh_hz >= *min_refresh_hz
                     && mode.refresh_hz <= *max_refresh_hz
             }
-            Self::FixedModes(modes) => modes.contains(&mode),
+            Self::FixedModes(_) => false,
         }
     }
 
@@ -274,6 +320,9 @@ pub enum WindowsTopologyError {
         width: u32,
         height: u32,
         refresh_hz: u32,
+        /// The refresh rates the output offers at this size (empty: none,
+        /// or a custom-timing output), so a refusal says why.
+        offered_refresh_hz: Vec<u32>,
     },
     /// A monitor's requested rotation exceeds its assigned output's
     /// capability.
@@ -353,10 +402,23 @@ impl std::fmt::Display for WindowsTopologyError {
                 width,
                 height,
                 refresh_hz,
-            } => write!(
-                formatter,
-                "monitor {client_display_id:?} requests {width}x{height}@{refresh_hz}hz, which matches no supported mode on its assigned output"
-            ),
+                offered_refresh_hz,
+            } => {
+                write!(
+                    formatter,
+                    "monitor {client_display_id:?} requests {width}x{height}@{refresh_hz}hz, which matches no supported mode on its assigned output"
+                )?;
+                if offered_refresh_hz.is_empty() {
+                    write!(formatter, " (it offers no {width}x{height} mode)")
+                } else {
+                    let offered = offered_refresh_hz
+                        .iter()
+                        .map(|hz| format!("{hz}hz"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(formatter, " (it offers {width}x{height} at {offered})")
+                }
+            }
             Self::UnsupportedRotation {
                 client_display_id,
                 rotation,
@@ -918,6 +980,9 @@ pub fn plan_shown_topology(
                 width: monitor.width_px,
                 height: monitor.height_px,
                 refresh_hz: monitor.refresh_hz,
+                offered_refresh_hz: output
+                    .mode_capability
+                    .refreshes_at(monitor.width_px, monitor.height_px),
             })?;
         let (width, height) = match monitor.rotation {
             Rotation::Degrees90 | Rotation::Degrees270 => (mode.height, mode.width),
@@ -1011,8 +1076,8 @@ pub fn fitted_mode(output: &AvailableOutput, monitor: &arcen_media::Monitor) -> 
         height: monitor.height_px,
         refresh_hz: monitor.refresh_hz,
     };
-    if output.mode_capability.supports(wanted) {
-        return Some(wanted);
+    if let Some(mode) = output.mode_capability.matching_mode(wanted) {
+        return Some(mode);
     }
     let modes: Vec<OutputMode> = match &output.mode_capability {
         OutputModeCapability::FixedModes(modes) => modes.clone(),
@@ -1366,21 +1431,25 @@ pub fn plan_topology(
             rotation,
             output.ccd_output_kind,
         );
-        let refresh_hz = applied_monitor.monitor().refresh_hz;
+        let requested_refresh_hz = applied_monitor.monitor().refresh_hz;
         let scale = region_scale(&client_display_id, applied_monitor.monitor().scale)?;
         let requested_mode = OutputMode {
             width: ccd_mode.target_width,
             height: ccd_mode.target_height,
-            refresh_hz,
+            refresh_hz: requested_refresh_hz,
         };
-        if !output.mode_capability.supports(requested_mode) {
+        let Some(driven) = output.mode_capability.matching_mode(requested_mode) else {
             return Err(WindowsTopologyError::NoMatchingMode {
                 client_display_id,
                 width: ccd_mode.target_width,
                 height: ccd_mode.target_height,
-                refresh_hz,
+                refresh_hz: requested_refresh_hz,
+                offered_refresh_hz: output
+                    .mode_capability
+                    .refreshes_at(ccd_mode.target_width, ccd_mode.target_height),
             });
-        }
+        };
+        let refresh_hz = driven.refresh_hz;
         let rect = footprint_rects[monitor_index];
         requires_custom_timing |= output.mode_capability.requires_custom_timing();
         plans[monitor_index] = Some(WindowsMonitorPlan {
@@ -3157,6 +3226,89 @@ mod tests {
         .expect("requested topology");
         let error = plan_topology(&requested, generation(), &inventory).expect_err("rejected");
         assert!(matches!(error, WindowsTopologyError::NoMatchingMode { .. }));
+    }
+
+    fn mode(width: u32, height: u32, refresh_hz: u32) -> OutputMode {
+        OutputMode {
+            width,
+            height,
+            refresh_hz,
+        }
+    }
+
+    /// #465: a 2560x1440 panel whose native timing runs at 59.951 Hz is
+    /// enumerated by Windows as 2560x1440@59 (whole hertz rounded down),
+    /// and a Deck asking 2560x1440@60 was refused as "no supported mode" in
+    /// every session, although the shown fallback applied that same size.
+    #[test]
+    fn a_60_hz_request_takes_the_same_size_windows_lists_one_hertz_lower() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            fixed_mode_output(
+                luid(1),
+                0,
+                vec![
+                    mode(2_560, 1_439, 59),
+                    mode(2_560, 1_440, 59),
+                    mode(1_920, 1_080, 60),
+                ],
+            ),
+            fixed_mode_output(luid(1), 1, vec![mode(1_920, 1_080, 60)]),
+        ])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("1", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor("2", (-1_920, 0), (1_920, 1_080), false, Rotation::Degrees0),
+        ])
+        .expect("requested topology");
+
+        let plan = plan_topology(&requested, generation(), &inventory).expect("exact plan");
+        let first = &plan.monitors[0];
+        assert_eq!((first.width, first.height), (2_560, 1_440));
+        assert_eq!(first.refresh_hz, 59, "the mode the output offers");
+        let second = &plan.monitors[1];
+        assert_eq!(
+            (second.x, second.width, second.height),
+            (-1_920, 1_920, 1_080)
+        );
+        assert_eq!(second.refresh_hz, 60, "an exact mode stays exact");
+    }
+
+    #[test]
+    fn a_refusal_names_the_rates_the_output_offers_at_that_size() {
+        let inventory = PhysicalOutputInventory::new(vec![fixed_mode_output(
+            luid(1),
+            0,
+            vec![mode(2_560, 1_440, 30), mode(2_560, 1_440, 58)],
+        )])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![monitor(
+            "1",
+            (0, 0),
+            (2_560, 1_440),
+            true,
+            Rotation::Degrees0,
+        )])
+        .expect("requested topology");
+
+        let error = plan_topology(&requested, generation(), &inventory)
+            .expect_err("two hertz lower is another mode");
+        assert_eq!(
+            error.to_string(),
+            "monitor \"1\" requests 2560x1440@60hz, which matches no supported mode on its \
+             assigned output (it offers 2560x1440 at 30hz, 58hz)"
+        );
+
+        let elsewhere = PhysicalOutputInventory::new(vec![fixed_mode_output(
+            luid(1),
+            0,
+            vec![mode(1_920, 1_080, 60)],
+        )])
+        .expect("inventory");
+        let error = plan_topology(&requested, generation(), &elsewhere).expect_err("no such size");
+        assert!(
+            error.to_string().ends_with("(it offers no 2560x1440 mode)"),
+            "{error}"
+        );
     }
 
     #[test]

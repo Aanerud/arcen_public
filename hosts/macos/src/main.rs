@@ -902,6 +902,31 @@ fn parse_serve_options(arguments: &[String]) -> Result<ServeOptions, String> {
 ///
 /// # Errors
 ///
+/// The session summary on `SESSION_END` (#467): the Deck's build identity
+/// from its `client_hello`, the monitors asked for and served, and what the
+/// stream counted (committed-text messages, Caps Lock, worst health).
+fn session_summary(
+    handshake: &arcen_pier_macos::session::Handshake,
+    stats: Option<&arcen_pier_macos::stream::StreamStats>,
+) -> arcen_telemetry::SessionSummary {
+    let deck =
+        serde_json::from_str::<arcen_protocol::messages::ClientHelloMsg>(&handshake.client_hello)
+            .ok()
+            .and_then(|hello| hello.build_identity().ok().flatten());
+    arcen_telemetry::SessionSummary {
+        monitors_requested: Some(handshake.monitors_requested),
+        monitors_served: stats.map(|stats| stats.monitors_served),
+        text_commits: stats.map(|stats| stats.input.text_commits),
+        caps_lock_used: stats.map(|stats| stats.input.caps_lock_used),
+        worst_health: stats.and_then(|stats| stats.worst_health),
+        ..arcen_telemetry::SessionSummary::default()
+    }
+    .with_deck(
+        deck.as_ref().map(|identity| identity.product.as_str()),
+        deck.as_ref().map(|identity| identity.version.as_str()),
+    )
+}
+
 /// Returns the reason streaming stopped, when it stopped for a reason worth
 /// reporting rather than the client simply disconnecting.
 async fn serve_desktop(
@@ -919,7 +944,7 @@ async fn serve_desktop(
     audio_channel: Option<tokio::net::UnixStream>,
     desk_privacy: Option<arcen_pier_macos::desk_privacy::DeskPrivacyUpdates>,
     sent_frames: arcen_telemetry::SentFrames,
-) -> Result<u64, Box<arcen_pier_macos::stream::StreamEnded>> {
+) -> Result<arcen_pier_macos::stream::StreamStats, Box<arcen_pier_macos::stream::StreamEnded>> {
     if let Some(multi_monitor) = handshake.multi_monitor.as_ref() {
         return serve_multi_desktop(
             socket,
@@ -1035,19 +1060,29 @@ async fn serve_desktop(
         Ok(stats) => stats,
         Err(ended) => &ended.stats,
     };
+    print_stream_summary(stats);
+    streamed
+}
+
+/// The agent log's line for a single-display stream that ended. Its counts
+/// are the stream's own `StreamStats`, which the `SESSION_END` summary
+/// (`session_summary`) reads too. The audio packet count stays here, not in
+/// that summary: `SESSION_INTERRUPTED` already carries the 16 fields an
+/// event may have (`MAX_STRUCTURED_FIELDS`).
+fn print_stream_summary(stats: &arcen_pier_macos::stream::StreamStats) {
     println!(
         "streamed {} frames ({} keyframes, {:.1} fps, {:.2} ms mean, {:.2} ms worst, \
-         {} bytes); input applied {}, out of order {}",
+         {} bytes); audio packets {}; input applied {}, out of order {}",
         stats.frames_sent,
         stats.keyframes,
         stats.sent_fps,
         stats.mean_frame_ms,
         stats.max_frame_ms,
         stats.bytes_sent,
+        stats.audio_packets_sent,
         stats.input.applied,
         stats.input.out_of_order
     );
-    streamed.map(|stats| stats.frames_sent)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1061,7 +1096,7 @@ async fn serve_multi_desktop(
     audio: Option<&mut arcen_pier_macos::audio::AudioCaptureSession>,
     desk_privacy: Option<arcen_pier_macos::desk_privacy::DeskPrivacyUpdates>,
     sent_frames: arcen_telemetry::SentFrames,
-) -> Result<u64, Box<arcen_pier_macos::stream::StreamEnded>> {
+) -> Result<arcen_pier_macos::stream::StreamStats, Box<arcen_pier_macos::stream::StreamEnded>> {
     let epoch =
         arcen_media::MediaStreamEpoch::new(multi_monitor.generation.get()).map_err(|error| {
             Box::new(arcen_pier_macos::stream::StreamEnded {
@@ -1131,13 +1166,14 @@ async fn serve_multi_desktop(
         Err(ended) => &ended.stats,
     };
     println!(
-        "streamed {} region frames across {} monitors ({:.1} fps, {} bytes)",
+        "streamed {} region frames across {} monitors ({:.1} fps, {} bytes); audio packets {}",
         stats.frames_sent,
         multi_monitor.monitors.len(),
         stats.sent_fps,
-        stats.bytes_sent
+        stats.bytes_sent,
+        stats.audio_packets_sent
     );
-    streamed.map(|stats| stats.frames_sent)
+    streamed
 }
 
 fn multi_capture_config(
@@ -2896,6 +2932,26 @@ async fn confirm_audio_delivers(session: &arcen_pier_macos::audio::AudioCaptureS
     false
 }
 
+/// The agent log's line on this session's sound, whatever the logging
+/// profile: a session that streams and sends no audio packet is otherwise
+/// indistinguishable, in the log, from one whose capture never started.
+/// A process tap delivers nothing while nothing plays
+/// ([`arcen_pier_macos::audio::output_is_running`]), so a quiet Mac sends
+/// no audio until something plays; this says which it is.
+fn session_audio_line(negotiated: bool, delivers: bool, playing: bool) -> &'static str {
+    match (negotiated, delivers, playing) {
+        (false, _, _) => "host audio: off for this session (the Deck did not ask for it)",
+        (true, false, _) => {
+            "host audio: unavailable for this session; the Deck is told CaptureUnavailable"
+        }
+        (true, true, true) => "host audio: on",
+        (true, true, false) => {
+            "host audio: on; nothing is playing on this Mac, so no audio is sent until something \
+             plays"
+        }
+    }
+}
+
 /// How long a session waits for the first audio callback before giving up.
 ///
 /// A working tap on a busy device calls back within one packet interval. This
@@ -3264,6 +3320,14 @@ async fn serve_one(
             // giving up with "timed out waiting for media". The Linux Pier has
             // always sent this result when capture cannot start, and macOS
             // sent nothing at all.
+            println!(
+                "{}",
+                session_audio_line(
+                    handshake.audio.is_enabled(),
+                    session_audio.delivers,
+                    session_audio.delivers && arcen_pier_macos::audio::output_is_running(),
+                )
+            );
             let delivered = if session_audio.delivers {
                 handshake.audio
             } else {
@@ -3460,7 +3524,9 @@ async fn serve_one(
                         *frames_sent,
                     )
                 }
-                Watched::Stream(Ok(frames)) => (Some(StreamEnd::Completed), "completed", *frames),
+                Watched::Stream(Ok(stats)) => {
+                    (Some(StreamEnd::Completed), "completed", stats.frames_sent)
+                }
                 Watched::Stream(Err(ended)) => {
                     eprintln!("stream ended: {ended}");
                     // The real count, not zero. A client that vanishes after
@@ -3487,6 +3553,12 @@ async fn serve_one(
             // Frames sent is the field that separates "a client connected"
             // from "a desktop arrived"; without it a session that produced
             // nothing reads exactly like one that worked.
+            let stream_stats = match &outcome {
+                Watched::Stream(Ok(stats)) => Some(stats),
+                Watched::Stream(Err(ended)) => Some(&ended.stats),
+                Watched::WatchEnded { .. } | Watched::SignedIn { .. } => None,
+            };
+            let summary = session_summary(&handshake, stream_stats);
             emit_session_event(
                 telemetry,
                 arcen_telemetry::LifecycleEventKind::SessionEnd,
@@ -3499,7 +3571,11 @@ async fn serve_one(
                         .try_into()
                         .unwrap_or(u64::MAX),
                     frames_sent,
-                ),
+                )
+                .map(|mut fields| {
+                    summary.insert_into(&mut fields);
+                    fields
+                }),
                 arcen_telemetry::names::target::SESSION,
                 "session end",
             );
@@ -5742,6 +5818,15 @@ mod tests {
             .expect("loopback resolves");
         assert_eq!(address.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
         assert_eq!(address.port(), 18444);
+    }
+
+    #[test]
+    fn the_session_audio_line_tells_a_quiet_mac_from_a_capture_that_failed() {
+        use super::session_audio_line;
+        assert_eq!(session_audio_line(true, true, true), "host audio: on");
+        assert!(session_audio_line(true, true, false).contains("nothing is playing"));
+        assert!(session_audio_line(true, false, false).contains("CaptureUnavailable"));
+        assert!(session_audio_line(false, false, false).contains("did not ask"));
     }
 
     #[tokio::test]

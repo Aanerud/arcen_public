@@ -211,6 +211,8 @@ pub(super) struct Launcher {
     decode_report: Arc<std::sync::OnceLock<arcen_deck_core::decode_report::DecodeReport>>,
     surface: VideoSurface,
     connection: Option<Connection>,
+    /// Whether the window's video can be seen, for every connection.
+    video_visibility: VideoVisibility,
     generation: u64,
     /// Credentials typed for this attempt, kept for the host's auth
     /// request. Cleared whenever the attempt ends, so they never reach
@@ -259,6 +261,8 @@ pub(super) struct Launcher {
     preedit: Option<String>,
     /// The latest typing notice and when it was given.
     notice: Option<(std::time::Instant, String)>,
+    /// The host's notice last shown (`Connection::host_note`).
+    host_note: Option<&'static str>,
     /// The keyboard switch's notice after a flip, while it shows.
     keyboard_toast: Option<KeyboardToast>,
     /// Who had the keyboard at the last pass (`None` outside a session), so
@@ -436,6 +440,7 @@ impl Launcher {
             session_keyboard_mode: None,
             preedit: None,
             notice: None,
+            host_note: None,
             keyboard_toast: None,
             shown_keyboard_owner: None,
             quit_hold: None,
@@ -447,6 +452,7 @@ impl Launcher {
             reconnect_clock: SystemClock::default(),
             reconnect_jitter: SystemJitter,
             held: None,
+            video_visibility: VideoVisibility::default(),
             submitted_auth: None,
             login_window_handover: None,
             pending_displays_override: None,
@@ -554,6 +560,23 @@ impl Launcher {
         let typing = self.typing_mode();
         if let Some(connection) = &self.connection {
             connection.set_typing(typing);
+        }
+    }
+
+    /// Shows the host's notice (a secure prompt at the host) when it starts
+    /// or changes, where other notices are shown.
+    fn follow_host_note(&mut self) {
+        let note = self
+            .connection
+            .as_ref()
+            .and_then(super::session::Connection::host_note);
+        if note == self.host_note {
+            return;
+        }
+        self.host_note = note;
+        if let Some(note) = note {
+            tracing::info!(target: "arcen::session", note, "host notice");
+            self.notify(note.to_owned());
         }
     }
 
@@ -767,6 +790,7 @@ impl Launcher {
         }
         self.watch_keyboard_switch(&ui.ctx().clone());
         self.drive_quit_hold(&ui.ctx().clone());
+        self.follow_host_note();
         let available = ui.available_size();
         let in_session = matches!(self.screen, Screen::InSession) || self.recovering();
         egui::Frame::new()
@@ -1243,6 +1267,7 @@ impl Launcher {
                 // session lets items through only once negotiated.
                 self.clipboard
                     .attach(self.generation, connection.media().clipboard().clone());
+                self.video_visibility.attach(&connection);
                 self.connection = Some(connection);
                 self.stream_stats_text.clear();
                 self.screen = Screen::Connecting(draft);
@@ -1910,6 +1935,9 @@ impl Launcher {
                     Ok(connection) => {
                         self.clipboard
                             .attach(self.generation, connection.media().clipboard().clone());
+                        // The window may have been minimised or restored
+                        // while there was no connection.
+                        self.video_visibility.attach(&connection);
                         self.connection = Some(connection);
                         self.stream_stats_text.clear();
                     }
@@ -2155,7 +2183,7 @@ impl Launcher {
             .as_ref()
             .is_some_and(|connection| connection.submit(submission));
         if sent {
-            self.status = format!("Authenticating and launching {}...", draft.display_name());
+            self.status = arcen_deck_core::sign_in::signing_in_status(&draft);
             if !matches!(self.screen, Screen::SigningIn) {
                 self.screen = Screen::Connecting(draft);
             }
@@ -2791,11 +2819,10 @@ impl Launcher {
             || matches!(self.screen, Screen::Reconnecting(..) | Screen::SigningIn)
     }
 
-    /// The window was minimised or restored.
-    pub(super) fn set_visible(&self, visible: bool) {
-        if let Some(connection) = &self.connection {
-            connection.set_visible(visible);
-        }
+    /// The window was minimised, hidden or restored: now, and for every
+    /// connection that starts or resumes later.
+    pub(super) fn set_visible(&mut self, visible: bool) {
+        self.video_visibility.set(visible, self.connection.as_ref());
     }
 
     /// Applies Export's or Import's outcome as a Home outcome.
@@ -2971,8 +2998,115 @@ fn probe_decode_report(
 
 /// The window's background on every launcher screen and Settings (a
 /// session leaves it clear for the video).
+/// What takes the window's video visibility: a connection's presenters and
+/// its session health (`MediaSession::set_visible`).
+trait ShowsVideo {
+    fn show_video(&self, visible: bool);
+}
+
+impl ShowsVideo for Connection {
+    fn show_video(&self, visible: bool) {
+        self.set_visible(visible);
+    }
+}
+
+/// Whether the session window's video can be seen, kept across
+/// connections. The window can be minimised or restored while there is no
+/// connection ("Reconnecting…", the lost one held only for its picture),
+/// and a resumed session reuses the lost one's health telemetry: without
+/// this it kept "hidden" after a restore and judged no presentation for
+/// the rest of the session (#478 review).
+#[derive(Debug, Clone, Copy)]
+struct VideoVisibility {
+    visible: bool,
+}
+
+impl Default for VideoVisibility {
+    fn default() -> Self {
+        Self { visible: true }
+    }
+}
+
+impl VideoVisibility {
+    /// The window's video became `visible` (or not); tells `connection`.
+    fn set(&mut self, visible: bool, connection: Option<&impl ShowsVideo>) {
+        self.visible = visible;
+        if let Some(connection) = connection {
+            connection.show_video(visible);
+        }
+    }
+
+    /// A connection that starts or resumes takes the current visibility.
+    fn attach(self, connection: &impl ShowsVideo) {
+        connection.show_video(self.visible);
+    }
+}
+
 pub(super) fn launcher_root_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(arcen_deck_core::screens::theme::colours(ui).bg)
         .inner_margin(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A connection as health sees it: the telemetry a resumed session
+    /// shares with the lost one.
+    struct HealthOnly(Arc<ClientTelemetry>);
+
+    impl ShowsVideo for HealthOnly {
+        fn show_video(&self, visible: bool) {
+            self.0.note_video_hidden(!visible);
+        }
+    }
+
+    /// Frames presented in two five-second windows of a steady stream,
+    /// all presented.
+    fn presented_in_two_windows(telemetry: &ClientTelemetry) -> [Option<u64>; 2] {
+        let mut window = telemetry.window(0);
+        [1_u64, 2].map(|n| {
+            telemetry.record_media(300 * n, 300 * n, 0, 0, Duration::from_millis(2));
+            telemetry.record_presenter_frames(300, 0, true);
+            let (_, _, sample) = telemetry.snapshot(&mut window, None, 5_000 * n, 60, 0);
+            sample.frames_presented
+        })
+    }
+
+    /// Minimised, the connection drops, the window is restored during
+    /// "Reconnecting…" (no connection to tell), then the session resumes
+    /// on the same telemetry: health judges presentation again.
+    #[test]
+    fn a_session_resumed_after_a_restore_judges_presentation_again() {
+        let run = |attach_on_resume: bool| {
+            let telemetry = Arc::new(ClientTelemetry::default());
+            let mut visibility = VideoVisibility::default();
+            let lost = HealthOnly(Arc::clone(&telemetry));
+            visibility.attach(&lost);
+            visibility.set(false, Some(&lost));
+            drop(lost);
+            visibility.set(true, None::<&HealthOnly>);
+            let resumed = HealthOnly(Arc::clone(&telemetry));
+            if attach_on_resume {
+                visibility.attach(&resumed);
+            }
+            presented_in_two_windows(&telemetry)
+        };
+        // The window the video shows again in is not judged; the next is.
+        assert_eq!(run(true), [None, Some(300)]);
+        assert_eq!(run(false), [None, None], "the old state stays hidden");
+    }
+
+    /// A fresh connection started while the window is minimised starts
+    /// hidden.
+    #[test]
+    fn a_connection_started_while_minimised_starts_hidden() {
+        let telemetry = Arc::new(ClientTelemetry::default());
+        let mut visibility = VideoVisibility::default();
+        visibility.set(false, None::<&HealthOnly>);
+        visibility.attach(&HealthOnly(Arc::clone(&telemetry)));
+        assert_eq!(presented_in_two_windows(&telemetry), [None, None]);
+    }
 }

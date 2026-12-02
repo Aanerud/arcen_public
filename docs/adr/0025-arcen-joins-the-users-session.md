@@ -1821,6 +1821,65 @@ window (shared `console_session::lock_screen_sign_in`):
    lock screen also ends that attachment, and the session is locked again
    if no Deck comes back.
 
+### 16. A secure prompt in a joined session
+
+*Added 2026-12-01 (issue #449).*
+
+The Deck behaves like the desk when the operating system asks the user
+something on a desktop of its own. On Windows a User Account Control prompt
+(consent, or an administrator's credentials) is drawn on the secure
+desktop, `winsta0\Winlogon`, while the session stays signed in and
+unlocked. Only `LocalSystem` may open that desktop: the session agent runs
+as the user, so its capture froze on the last picture, its input went
+nowhere, and the prompt could only be answered at the desk (PD-047).
+
+1. **A bridge in the session.** For every agent the broker starts
+   `arcen-pier secure-desktop --agent-pid N` as `LocalSystem` in the
+   agent's session; it exits with the agent. It reads which desktop has
+   the input and whether the session is locked, and publishes both in a
+   read-only feed.
+2. **The prompt is shown.** While an unlocked session shows a secure
+   desktop (shared `console_session::secure_prompt::prompt_phase`), the
+   bridge copies it into the feed with GDI, and the capture engine encodes
+   that picture instead of its own capture (`capture_source`); the
+   desktop's own capture resumes when the prompt closes. Without a picture
+   the stream keeps its last frame and stays up.
+3. **The prompt is answered.** Input Windows does not take on the user's
+   desktop goes to the bridge (`input_route`), which replays it on the
+   secure desktop after validating every record (`BridgeRecord`).
+4. **The desk stays private.** When desk privacy holds the desk's
+   keyboard and mouse, the bridge holds them on the secure desktop too,
+   and the agent proves that hold instead of its own canary while the
+   prompt is up (`desk_input_check`). The desk's monitors stay as dark as
+   the attachment had them: the secure desktop uses the session's display
+   topology.
+5. **Nothing more than the desk.** The bridge replays only the input of the
+   agent it was started for, only while the session is unlocked and a
+   secure desktop has the input. The prompt still asks for consent or for
+   an administrator's password, as it does at the desk, and the Deck user
+   is the session owner, signed in with the account's password. The feed
+   and the pipe are created by `LocalSystem` with explicit descriptors and
+   High integrity labels, and are used only after their owner is checked
+   to be `LocalSystem`. A locked session is not served through the bridge:
+   it ends or holds the attachment as §4 says.
+6. **A bridge that ends is not trusted.** The bridge moves a heartbeat in
+   the feed ten times a second; a reader whose heartbeat stood still for a
+   second (`FEED_STALE_MS`, `HeartbeatWatch`) treats the phase as unknown:
+   capture goes back to its own desktop and the agent proves the desk with
+   its own canary again. It lets go of the feed and the pipe, and the
+   broker starts the bridge again (a few times) while the agent lives. The
+   feed's header is written under a sequence lock (`seqlock_begin`,
+   `seqlock_end`, `seqlock_read`): an odd sequence first, the body, the even
+   sequence last, so no reader acts on a half-written header.
+7. **The Deck is told, the log stays readable, the desktop returns clean.**
+   While a secure desktop has the input the agent names it in
+   `health_stats.host_notice` (`secure_prompt`, or
+   `secure_prompt_unserved` when nothing serves it; shared `HostNotice`),
+   which both Decks show as a notice and a Stream Statistics line. Input
+   the user's desktop refuses then is counted once per episode
+   (`RefusedInputTally`), not warned per event. The capture engine asks for
+   a keyframe when the stream returns to the desktop.
+
 ## Consequences
 
 - A Linux workstation behaves like the other Piers: the Deck shows the

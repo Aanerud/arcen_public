@@ -57,6 +57,10 @@ mod nvenc_policy;
 /// not only where NVENC happens to compile.
 mod qp_map;
 #[cfg(all(any(feature = "nvenc", feature = "software-h264"), windows))]
+mod secure_feed;
+#[cfg(all(any(feature = "nvenc", feature = "software-h264"), windows))]
+pub use secure_feed::{owned_by_local_system, secure_desktop_showing, FeedPoll, LiveFeed};
+#[cfg(all(any(feature = "nvenc", feature = "software-h264"), windows))]
 mod wgc;
 #[cfg(windows)]
 mod win;
@@ -346,11 +350,12 @@ impl ControlState {
     /// used.
     #[cfg(any(test, windows, all(target_os = "linux", feature = "nvenc")))]
     pub(crate) fn idr_pending(&self) -> bool {
-        self.want_idr.load(Ordering::Acquire)
+        self.want_idr.load(Ordering::Acquire) || desktop_return_idr_pending()
     }
 
     pub(crate) fn take_idr(&self) -> bool {
-        self.want_idr.swap(false, Ordering::AcqRel)
+        let asked = self.want_idr.swap(false, Ordering::AcqRel);
+        take_desktop_return_idr() || asked
     }
 
     /// Consumes a pending input/focus wake for this region.
@@ -379,6 +384,39 @@ impl ControlState {
     pub(crate) fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
+}
+
+/// A keyframe owed because the stream returns to the desktop after a
+/// secure prompt (#449): the first picture of the desktop again starts
+/// clean, whatever the Deck decoded while the prompt was up.
+#[cfg(windows)]
+static DESKTOP_RETURN_IDR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the encode loop for a keyframe: the stream returns to the desktop.
+#[cfg(windows)]
+pub(crate) fn request_desktop_return_idr() {
+    DESKTOP_RETURN_IDR.store(true, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn desktop_return_idr_pending() -> bool {
+    DESKTOP_RETURN_IDR.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn take_desktop_return_idr() -> bool {
+    DESKTOP_RETURN_IDR.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(not(windows))]
+const fn desktop_return_idr_pending() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+const fn take_desktop_return_idr() -> bool {
+    false
 }
 
 #[cfg(any(
@@ -605,6 +643,16 @@ pub fn log(msg: &str) {
         "{}",
         format_log_line(msg, session_log_id)
     );
+}
+
+/// How a [`notice`] line starts, for a supervising Pier to record it at
+/// info rather than as a diagnostic.
+pub const NOTICE_PREFIX: &str = "[capenc] notice: ";
+
+/// Logs a decision worth one line in an ordinary (info) log: a working
+/// route the helper chose over another, not a failure.
+pub fn notice(msg: &str) {
+    log(&format!("notice: {msg}"));
 }
 
 #[cfg(windows)]

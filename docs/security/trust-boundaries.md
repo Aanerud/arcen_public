@@ -320,6 +320,14 @@ local `Remote=no` seat0 console session and its UID/DISPLAY/Xauthority while the
 dedicated streaming PAM session remains `Remote=yes`. These checks classify
 expected bare-metal evidence; they do not resist a hostile hypervisor.
 
+Desk privacy (`privacy.desk`, on by default) has the same limit. On a virtual
+machine the hypervisor's or VDI platform's console can always show the
+guest's screen, and no guest software can prevent it, so Arcen never claims
+that console is private: desk privacy covers the monitors and input at a
+physical desk only, and pinned deskside refuses virtual evidence. That console
+is protected by the platform's console access permissions, or by a virtual GPU
+profile with no console display.
+
 Windows performs privileged display recovery through its existing
 SYSTEM/Administrators-only versioned journal/watchdog and process-owned hooks in
 the authenticated session agent. Arcen `SendInput` carries a process-random

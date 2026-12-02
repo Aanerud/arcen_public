@@ -256,6 +256,9 @@ impl DeckTextInput {
                             egui::Key::AltRight => OptionSide::Right,
                             _ => OptionSide::None,
                         },
+                        // egui does not report Caps Lock, so this Deck
+                        // states none (GAP-062).
+                        caps_lock: false,
                     }
                 })),
                 egui::Event::Text(text) => Some(DeckTextEvent::Text(text.clone())),

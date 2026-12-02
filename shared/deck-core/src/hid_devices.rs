@@ -940,6 +940,15 @@ impl ForwardSession {
             },
             (ForwardPhase::Active { .. } | ForwardPhase::Ended, false) => ForwardPhase::Ended,
             (ForwardPhase::HostCannot, false) => ForwardPhase::HostCannot,
+            // The Deck kept a tablet this host refused before and asked for
+            // Tablet support (`on_refused_before`).
+            (ForwardPhase::Refused { reason }, false)
+                if result.requested != TabletModeMsg::UsbTabletBridge =>
+            {
+                ForwardPhase::Refused {
+                    reason: reason.clone(),
+                }
+            }
             // The Deck asked for Tablet support instead: its component
             // could not take the tablet.
             (_, false) if result.requested != TabletModeMsg::UsbTabletBridge => {
@@ -990,6 +999,17 @@ impl ForwardSession {
             .find(|device| device.tick == *tick && matches!(device.phase, ForwardPhase::Connecting))
         {
             device.phase = ForwardPhase::NotCaptured;
+        }
+    }
+
+    /// This Deck kept the ticked tablet `tick` because the host refused it
+    /// before, for `reason` ([`crate::tablet_refusals`]): it is refused, and
+    /// the Tablet support answer that follows keeps it so.
+    pub fn on_refused_before(&mut self, tick: &ForwardTick, reason: &str) {
+        if tick.is_tablet() && self.asked.is_tablet() {
+            self.phase = ForwardPhase::Refused {
+                reason: reason.to_owned(),
+            };
         }
     }
 

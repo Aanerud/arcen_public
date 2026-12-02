@@ -127,6 +127,12 @@ pub struct HostCounters {
     /// Outputs (monitors) whose frames the counts above include; `0` reads
     /// as one.
     pub outputs: u32,
+    /// Outputs that sent no frame in this window while their content
+    /// changed ([`crate::MonitorRates::stalled_outputs`]), for
+    /// [`QosSample::fps_stalled_streams`]: one stalled monitor beside a
+    /// still one is critical, whatever the totals. `0` where the Pier has no
+    /// per-output counts.
+    pub stalled_outputs: u32,
     /// The window's whole frame-rate target when the outputs run at their
     /// own rates: the sum of each output's
     /// ([`arcen_telemetry::OutputsContent::fps_target`]). `0` reads as the
@@ -163,6 +169,12 @@ pub struct HealthObservation {
     /// service snapshot reads ([`crate::ServiceHealth`]), never
     /// [`HealthAssessment::overall`], which is one tick's.
     pub committed: Option<HealthState>,
+    /// What the committed state's transition named as its cause
+    /// (`fps`, `unpresented`…), while that state is degraded or critical.
+    pub committed_cause: Option<&'static str>,
+    /// Outputs (monitors) the window's counts add up ([`HostCounters::outputs`],
+    /// at least one).
+    pub outputs: u32,
     /// Whether a `HEALTH_SNAPSHOT` is due on this tick.
     pub snapshot_due: bool,
     /// Media bytes sent over the window, in megabits per second.
@@ -189,6 +201,10 @@ pub struct SessionHealth {
     host_tracker: HealthTracker,
     client_tracker: HealthTracker,
     committed: Option<HealthState>,
+    /// The worst state the session committed, with the cause its
+    /// transition named (the session summary's `worst_health`).
+    worst_committed: Option<(HealthState, &'static str)>,
+    committed_cause: Option<&'static str>,
     /// Each side's window when its tracker last committed: what a
     /// transition the side holds reports (cause, value, threshold).
     host_evidence: Option<(HealthSide, QosSample)>,
@@ -216,6 +232,8 @@ impl SessionHealth {
             host_tracker: HealthTracker::default(),
             client_tracker: HealthTracker::default(),
             committed: None,
+            worst_committed: None,
+            committed_cause: None,
             host_evidence: None,
             client_evidence: None,
             client_generation: 0,
@@ -253,6 +271,29 @@ impl SessionHealth {
     #[must_use]
     pub const fn targets(&self) -> QosTargets {
         self.targets
+    }
+
+    /// The worst state this session committed (a `HEALTH_*` event reported
+    /// it) and the cause that event named; `None` until it first settles.
+    /// A cause is named only for a degraded or critical state.
+    #[must_use]
+    pub fn worst_committed(&self) -> Option<(HealthState, Option<&'static str>)> {
+        self.worst_committed
+            .map(|(state, cause)| (state, (state != HealthState::Ok).then_some(cause)))
+    }
+
+    /// The session's committed state, the one its last `HEALTH_*`
+    /// transition reported; `None` until it first settles.
+    #[must_use]
+    pub const fn committed(&self) -> Option<HealthState> {
+        self.committed
+    }
+
+    /// The cause the committed state's transition named, while that state
+    /// is degraded or critical.
+    #[must_use]
+    pub const fn committed_cause(&self) -> Option<&'static str> {
+        self.committed_cause
     }
 
     /// Records a `health_ping`'s `client_telemetry` at the caller's
@@ -325,6 +366,7 @@ impl SessionHealth {
             ContentEvidence::Offered { total, .. } => Some(total),
         };
         let fps_target = counters.window_fps_target(fps_target);
+        let streams = Some(counters.output_count()).filter(|outputs| *outputs > 1);
         let window = self.window.observe(
             timestamp_ms,
             fps_target,
@@ -341,6 +383,8 @@ impl SessionHealth {
         let fps_warmup = self.fps_warmup_enabled && window.sample.fps_warmup;
         let mut sample = window.sample;
         sample.fps_warmup = fps_warmup;
+        sample.fps_streams = streams;
+        sample.fps_stalled_streams = Some(counters.stalled_outputs).filter(|stalled| *stalled > 0);
         sample.fps_content = match counters.content {
             ContentEvidence::Rate(rate) => rate,
             ContentEvidence::Offered { proven, .. } => sample.fps_content.filter(|_| proven),
@@ -348,6 +392,7 @@ impl SessionHealth {
         let mut client_sample = QosSample {
             timestamp_ms,
             fps_target: Some(fps_target),
+            fps_streams: streams,
             fps_warmup,
             ..QosSample::default()
         };
@@ -368,6 +413,7 @@ impl SessionHealth {
         let mut clock_error = None;
         let transition = match self.commit(timestamp_ms, assessment, sample, client_sample) {
             Ok(transition) => transition.map(|committed| {
+                note_worst(&mut self.worst_committed, &committed);
                 let kind = match committed.current {
                     HealthState::Ok => LifecycleEventKind::HealthOk,
                     HealthState::Degraded => LifecycleEventKind::HealthDegraded,
@@ -406,6 +452,8 @@ impl SessionHealth {
             assessment,
             transition,
             committed: self.committed,
+            committed_cause: self.committed_cause,
+            outputs: counters.output_count(),
             snapshot_due,
             bandwidth_mbps: window.bandwidth_mbps,
             clock_error,
@@ -485,6 +533,9 @@ impl SessionHealth {
                     .unwrap_or((assessment.host_delivery, sample)),
             )
         };
+        self.committed_cause = (current != HealthState::Ok).then(|| {
+            health_cause_name(side.dominant_cause.unwrap_or(HealthCause::Heartbeat), kind)
+        });
         Ok(Some(CommittedChange {
             previous,
             current,
@@ -602,29 +653,59 @@ pub const fn health_state_message(state: HealthState) -> HealthStateMsg {
 
 /// Builds `HEALTH_SNAPSHOT` fields (event 1806) for one observation.
 ///
+/// `overall_state` is the session's committed state, the one the last
+/// `HEALTH_OK`/`HEALTH_DEGRADED`/`HEALTH_CRITICAL` reported, so a snapshot
+/// never says `critical` for a session no event called critical; while it is
+/// degraded or critical, `dominant_cause` says why. `window_state`,
+/// `host_state` and `client_state` are this one window's assessment, which
+/// the two-window hysteresis may not have committed.
+///
+/// Frame rates are per stream, as the Deck sees them in `health_stats`:
+/// `fps_target` is the rate each output is served at (the mean, where
+/// outputs run at their own rates), and `fps_actual` and `fps_content` are
+/// the window's shared over `outputs`.
+///
 /// `client_network` is the latest retained client network snapshot. Only
 /// normalized, non-identity facts are carried (`interface_kind`, `scope`,
 /// `link_mbps`, `mtu`), never the client's SSID or signal strength.
 #[must_use]
 pub fn snapshot_fields(
-    sample: &QosSample,
-    assessment: &HealthAssessment,
+    observation: &HealthObservation,
     client_network: Option<&ClientNetworkSnapshotMsg>,
 ) -> StructuredFields {
+    let sample = &observation.sample;
+    let assessment = &observation.assessment;
+    let outputs = observation.outputs.max(1);
+    let per_stream = |rate: Option<u32>| rate.map(|rate| rate / outputs);
     let mut fields = StructuredFields::default();
     let _ = fields.insert(
         "overall_state",
-        FieldValue::String(state_name(assessment.overall).to_owned()),
+        FieldValue::String(state_name(observation.committed).to_owned()),
     );
+    if let Some(cause) = observation.committed_cause.filter(|_| {
+        observation
+            .committed
+            .is_some_and(|state| state != HealthState::Ok)
+    }) {
+        let _ = fields.insert("dominant_cause", FieldValue::String(cause.to_owned()));
+    }
+    insert_state(&mut fields, "window_state", assessment.overall);
     insert_state(&mut fields, "host_state", assessment.host_delivery.state);
     insert_state(
         &mut fields,
         "client_state",
         assessment.client_experience.state,
     );
-    insert_u32(&mut fields, "fps_actual", sample.fps_actual);
-    insert_u32(&mut fields, "fps_target", sample.fps_target);
-    insert_u32(&mut fields, "fps_content", sample.fps_content);
+    insert_u32(&mut fields, "fps_actual", per_stream(sample.fps_actual));
+    insert_u32(
+        &mut fields,
+        "fps_target",
+        sample.fps_target.map(|target| target.div_ceil(outputs)),
+    );
+    insert_u32(&mut fields, "fps_content", per_stream(sample.fps_content));
+    if outputs > 1 {
+        let _ = fields.insert("outputs", FieldValue::Integer(i64::from(outputs)));
+    }
     insert_u32(&mut fields, "rtt_ms", sample.rtt_ms);
     insert_u32(&mut fields, "heartbeat_misses", sample.heartbeat_misses);
     if let (Some(sent), Some(dropped)) = (sample.frames_sent, sample.frames_dropped) {
@@ -638,8 +719,8 @@ pub fn snapshot_fields(
     }
     // No `unpresented_basis_points` here: `HEALTH_SNAPSHOT` has a closed field
     // schema and an undeclared key would drop the whole snapshot. Client
-    // supersession stays visible through the transition event's
-    // `dominant_cause=unpresented` and the Deck's own telemetry.
+    // supersession stays visible through `dominant_cause=unpresented` and
+    // the Deck's own telemetry.
     insert_client_network_fields(&mut fields, client_network);
     fields
 }
@@ -765,6 +846,21 @@ fn transition_fields(
         let _ = fields.insert("threshold", FieldValue::Integer(i64::from(threshold)));
     }
     fields
+}
+
+/// Keeps the worse of `worst` and a newly committed state, with the cause
+/// its transition names.
+fn note_worst(worst: &mut Option<(HealthState, &'static str)>, committed: &CommittedChange) {
+    if worst.is_none_or(|(state, _)| committed.current > state) {
+        let cause = health_cause_name(
+            committed
+                .side
+                .dominant_cause
+                .unwrap_or(HealthCause::Heartbeat),
+            committed.kind,
+        );
+        *worst = Some((committed.current, cause));
+    }
 }
 
 /// Which side of the session the reported cause was selected from.

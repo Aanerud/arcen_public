@@ -177,16 +177,37 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn machine_folders_ignore_the_environment() {
+        /// Puts the process environment back, even when an assertion fails:
+        /// every child process another test starts inherits it, and
+        /// PowerShell does not start under a false `SystemRoot`.
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
         let before = (program_files(), program_data(), system32(), windows_dir());
         let planted = std::env::temp_dir().join("arcen-planted");
-        for name in [
+        let names = [
             "ProgramFiles",
             "ProgramW6432",
             "ProgramData",
             "SystemRoot",
             "windir",
             "SystemDrive",
-        ] {
+        ];
+        let _restore = Restore(
+            names
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect(),
+        );
+        for name in names {
             std::env::set_var(name, &planted);
         }
         let after = (program_files(), program_data(), system32(), windows_dir());

@@ -2,7 +2,9 @@
 
 **Status:** Accepted 2026-11-16. Proposed 2026-11-14; revised 2026-11-14
 (first-beta scope, decoder reasoning, Native tablet without an Arcen kernel
-driver, gamepads); shipped in 0.20.0 (status note below).
+driver, gamepads); shipped in 0.20.0 (status note below). Amended
+2026-11-30: the USB component ships inside the Deck installer as an
+optional feature ([amendment](#amendment-2026-11-30-usb-support-inside-the-deck-installer)).
 Starts step 3 of [ADR 0004](0004-platform-scope.md) for Windows. Builds on
 [ADR 0001](0001-workspace-boundaries.md),
 [ADR 0014](0014-quic-lanes-and-capture-contracts.md),
@@ -149,7 +151,8 @@ drifted apart in features.
    - **Native tablet, as an optional component.** A separately installed
      "Arcen USB component" — a minimal service, separate from the Deck as
      the macOS USB helper is ([ADR 0011](0011-macos-privileged-usb-helper.md))
-     — binds the in-box WinUSB driver to the chosen tablet for the length
+     — (since the 2026-11-30 amendment, an optional feature of the Deck's
+     own installer instead of a second installer) binds the in-box WinUSB driver to the chosen tablet for the length
      of a session and restores the tablet's own driver afterwards. Its
      driver package is signed with a certificate generated on that machine
      for that purpose (code signing only, private key destroyed after
@@ -235,6 +238,57 @@ drifted apart in features.
 - A Linux Deck becomes a decoder, a presenter and adapters over the same
   core.
 
+## Amendment 2026-11-30: USB support inside the Deck installer
+
+**Decision.** The Windows Deck ships as one MSI. The Arcen USB component
+(the LocalSystem service `ArcenUsbComponent` and `arcen-usb-prepare.exe`) is
+its feature `UsbComponent`, shown to people as "USB support":
+
+- **on** for a fresh install, and wherever USB support is already installed
+  (the separate component, or an earlier Deck with the feature);
+- **off** when a Deck that has no USB support is updated, so an update never
+  adds a privileged service the person did not choose. Settings › USB
+  forwarding then offers **Install USB support…**, which runs Windows
+  Installer, elevated with one administrator approval, to add the feature to
+  the installed Deck (`msiexec /i {ProductCode} ADDLOCAL=UsbComponent`);
+- the separate "Arcen USB component" MSI is retired. The Deck's upgrade
+  removes it (its own uninstall keeps the prepared tablets because it runs
+  as part of an upgrade), and while USB support is installed the Deck is
+  registered under the component's UpgradeCode, so an old component MSI run
+  afterwards refuses with its own message ("A newer Arcen USB component is
+  already installed");
+- an install or upgrade that would leave USB support out while it is
+  installed is refused, because the old product's cleanup does not run
+  inside an upgrade; removing the feature, or the Deck, runs the component's
+  own cleanup as SYSTEM with the rules of 0.22.2 (through held handles of a
+  trusted `ProgramData\Arcen` only).
+
+**Why.** The people who use Native tablet are artists, not administrators.
+Two installers, one of them for a part whose name says nothing to them,
+made the most valued feature of the Windows Deck its hardest to reach, and
+the field installs of 0.22.0 and 0.22.1 failed on exactly that second
+installer. The owner's requirement is that USB forwarding "must be simple
+for VFX artists". One installer with the part included by default is the
+simplest form that keeps the original reason for separation: an ordinary
+*update* of a Deck installed without USB support still carries no
+privileged process, and turning it on remains one explicit, approved step.
+The macOS Deck already ships its helper inside the app and registers it only
+when the person asks ([ADR 0011](0011-macos-privileged-usb-helper.md)); a
+fresh Windows install differs in that the service is registered at install,
+because Windows Installer, not the Deck, owns a LocalSystem service's
+lifetime, and the Deck never runs elevated to register one itself.
+
+**Consequences.** One Windows Deck release asset instead of two. Release
+evidence for an upgrade covers four paths: a fresh install, the separate
+component with an earlier Deck, an earlier Deck alone, and uninstall.
+Windows keeps the installed MSI without its files, so adding the feature
+later needs the installer the PC was set up with (Windows' source list);
+when it is gone, Settings says so. Registering the Deck under the retired
+component's UpgradeCode writes one value into Windows Installer's own
+registry (`HKLM\SOFTWARE\Classes\Installer\UpgradeCodes`), removed with the
+feature; it is the only way to make the already published component MSIs
+refuse, and it needs Release/Security review.
+
 ## Alternatives considered
 
 - **A Windows Deck written from scratch** in a Windows UI framework: fastest
@@ -251,6 +305,12 @@ drifted apart in features.
 - **UsbDk, libusbK or an own filter driver** for capture: each is a kernel
   driver with its own signing question; WinUSB is already in the box.
 - **Media Foundation only:** cannot decode HEVC 4:4:4, so no Grading or HDR.
+- **A setup program that chains the Deck and component MSIs** (2026-11-30
+  amendment): still two products to keep consistent, and a WiX Burn bundle
+  ships WiX's own engine in the release, against the no-extension rule.
+- **The feature on for every update, too** (2026-11-30): simplest for the
+  person updating, but it would add a LocalSystem service to every PC that
+  had chosen a Deck without one, silently, on the next update.
 - **Video through egui's own surface:** eight-bit only and no colour-space
   control; acceptable for an early Auto build, not for the fidelity
   contracts.

@@ -42,6 +42,10 @@ pub enum NotSent {
     /// The host takes devices only when connecting (a Pier without the
     /// per-device records).
     HostNeedsUpdate,
+    /// A tablet this host's Pier refused before, with the Pier's reason
+    /// ([`crate::tablet_refusals`]): it stays here and the pen uses Tablet
+    /// support, without asking again.
+    RefusedBefore(String),
     /// Anything else, with the reason for the log.
     Failed(String),
 }
@@ -598,6 +602,26 @@ impl SessionDevices {
         match news {
             UsbDeviceNews::Asked { tick, handle } => connection.on_asked(tick, *handle),
             UsbDeviceNews::HostResult(result) => connection.on_device_result(result),
+            UsbDeviceNews::NotSent {
+                tick,
+                why: NotSent::RefusedBefore(reason),
+            } => {
+                connection.on_refused_before(tick, reason);
+                self.ticks = self.ticks.clone().without_tick(tick);
+                self.set_local(tick, None);
+                self.told.retain(|(told, _)| told != tick);
+                self.told.push((tick.clone(), ToldPhase::Refused));
+                // Said briefly: the host said why before, and nothing waits
+                // on it now.
+                let name = self.name_of(tick);
+                self.notices.push(DeviceNotice::moved_with(
+                    format!("{name} stays on {}.", self.this_computer()),
+                    format!(
+                        "{} can't read it as a Native tablet, so your pen works as a pen there.",
+                        self.host
+                    ),
+                ));
+            }
             UsbDeviceNews::NotSent { tick, why } => {
                 connection.on_not_captured(tick);
                 connection.on_give_back(tick);
@@ -626,7 +650,7 @@ impl SessionDevices {
                             format!("Update Arcen on {} to move {name} now.", self.host),
                         ),
                     ),
-                    NotSent::Failed(_) => (
+                    NotSent::Failed(_) | NotSent::RefusedBefore(_) => (
                         Local::CantSend,
                         DeviceNotice::attention(
                             format!("{name} couldn't be sent to {}.", self.host),
@@ -1391,6 +1415,54 @@ mod tests {
             assert!(!row(&menu, "Game pad").enabled);
             assert_eq!(session.take_notices()[0].text, notice);
         }
+    }
+
+    /// #461: a tablet this host refused before stays here without asking
+    /// again; the Deck says so briefly once, the menu shows it unticked,
+    /// and the Tablet support answer that follows keeps it refused.
+    #[test]
+    fn a_tablet_refused_before_stays_here_and_is_said_once() {
+        let devices = devices();
+        let tablet = ForwardTick::of(&devices[3]);
+        let mut session = SessionDevices::new(
+            DeckPlatform::Windows,
+            HOST,
+            ForwardChoice::of(&devices[3]),
+            true,
+        );
+        assert!(session.on_devices(&devices, None).is_empty());
+        let mut connection = ForwardSession::start(session.connection_choice());
+        connection.on_hello(facts(UsbHidForward::On));
+        session.on_connection_news(&connection);
+        let reason = "this tablet (056a:0315) sends its pen in a vendor format";
+        session.on_news(
+            &UsbDeviceNews::NotSent {
+                tick: tablet.clone(),
+                why: NotSent::RefusedBefore(reason.to_owned()),
+            },
+            &mut connection,
+        );
+        let notices = session.take_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].text, "Tablet stays on this PC.");
+        assert!((notices[0].seconds - MOVE_NOTICE_SECONDS).abs() < f64::EPSILON);
+        assert_eq!(
+            connection.phase,
+            ForwardPhase::Refused {
+                reason: reason.to_owned()
+            }
+        );
+        // The Pier answers the hello's Tablet support.
+        connection.on_tablet_result(&arcen_protocol::messages::TabletModeResultMsg {
+            requested: arcen_protocol::messages::TabletModeMsg::LocalTermination,
+            active: arcen_protocol::messages::TabletModeMsg::LocalTermination,
+            accepted: true,
+            ..arcen_protocol::messages::TabletModeResultMsg::default()
+        });
+        session.on_connection_news(&connection);
+        assert!(session.take_notices().is_empty());
+        assert!(matches!(connection.phase, ForwardPhase::Refused { .. }));
+        assert!(!row(&session.menu(Some(&connection)), "Tablet").ticked);
     }
 
     #[test]

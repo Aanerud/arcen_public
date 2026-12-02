@@ -3,10 +3,12 @@
 
 <#
 .SYNOPSIS
-Builds "Arcen Deck.msi" and "Arcen USB Component.msi" on Windows x64 (MSVC).
+Builds "Arcen Deck.msi" on Windows x64 (MSVC): the Deck, with its USB
+support as the feature UsbComponent (ADR 0024, amended 2026-11-30; the
+separate "Arcen USB Component.msi" is retired).
 
 .DESCRIPTION
-One source identity, two MSIs:
+One source identity, one MSI:
 
 1. Builds arcen-deck.exe, arcen-usb-service.exe and arcen-usb-prepare.exe in
    release with the pinned toolchain (rust-toolchain.toml, MSVC host), a
@@ -25,9 +27,11 @@ One source identity, two MSIs:
 4. Optionally Authenticode-signs the executables (before packaging) and the
    MSIs, when ARCEN_SIGN_CERT_THUMBPRINT names a code-signing certificate.
    Without it the step is skipped with a clear line; Beta 1 may ship unsigned.
-5. Stages each payload with the five legal files, builds the MSIs with WiX
-   v5.0.2 (no extensions), validates them (ICE + verify-msi.ps1), and writes
-   SHA256SUMS.txt and build-manifest.json beside them.
+5. Stages the payload with the five legal files, builds the MSI with WiX
+   v5.0.2 (no extensions) and a ProductCode of its own (the Deck registers
+   it, packed, under the retired component's UpgradeCode), validates it (ICE
+   + verify-msi.ps1), and writes SHA256SUMS.txt and build-manifest.json
+   beside it.
 
 WiX v5.0.2 is the pinned build tool: MS-RL source, binaries without the
 Open Source Maintenance Fee EULA that WiX v6 and later attach. When no
@@ -486,24 +490,35 @@ if ($Signing) {
 $Stage = Join-Path $CargoTargetDirectory "arcen-stage"
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 $DeckStage = Join-Path $Stage "deck"
-$UsbStage = Join-Path $Stage "usb"
-New-Item -ItemType Directory -Force $DeckStage, $UsbStage | Out-Null
-Copy-Item (Join-Path $Release "arcen-deck.exe") $DeckStage
-Copy-Item (Join-Path $Release "arcen-usb-service.exe") $UsbStage
-Copy-Item (Join-Path $Release "arcen-usb-prepare.exe") $UsbStage
+New-Item -ItemType Directory -Force $DeckStage | Out-Null
+foreach ($bin in @("arcen-deck", "arcen-usb-service", "arcen-usb-prepare")) {
+    Copy-Item (Join-Path $Release "$bin.exe") $DeckStage
+}
 foreach ($legal in $LegalFiles) {
     Copy-Item (Join-Path $Repo $legal.Path) (Join-Path $DeckStage $legal.Name)
-    Copy-Item (Join-Path $Repo $legal.Path) (Join-Path $UsbStage $legal.Name)
 }
 Invoke-Sign (Join-Path $DeckStage "arcen-deck.exe") "Arcen Deck"
-Invoke-Sign (Join-Path $UsbStage "arcen-usb-service.exe") "Arcen USB component"
-Invoke-Sign (Join-Path $UsbStage "arcen-usb-prepare.exe") "Arcen USB component"
+Invoke-Sign (Join-Path $DeckStage "arcen-usb-service.exe") "Arcen USB component"
+Invoke-Sign (Join-Path $DeckStage "arcen-usb-prepare.exe") "Arcen USB component"
 
-# --- MSIs ---------------------------------------------------------------------
+# --- MSI ----------------------------------------------------------------------
 Get-ChildItem $OutputDirectory -File | Remove-Item -Force
+# Windows Installer's packed GUID: each of the first three groups reversed,
+# then the two hex digits of every remaining byte swapped.
+function Get-PackedGuid([string]$Guid) {
+    $hex = $Guid.Trim("{}").Replace("-", "").ToUpperInvariant()
+    $out = (-join ($hex.Substring(0, 8).ToCharArray()[7..0])) +
+        (-join ($hex.Substring(8, 4).ToCharArray()[3..0])) +
+        (-join ($hex.Substring(12, 4).ToCharArray()[3..0]))
+    for ($at = 16; $at -lt 32; $at += 2) { $out += "$($hex[$at + 1])$($hex[$at])" }
+    return $out
+}
+if ((Get-PackedGuid "652B4B54-163A-4D12-8DCC-53B868E76B4F") -ne "45B4B256A36121D4D8CC358B867EB6F4") {
+    throw "Get-PackedGuid does not pack GUIDs as Windows Installer does"
+}
+$ProductCode = [guid]::NewGuid().ToString("B").ToUpperInvariant()
 $Packages = @(
-    @{ Kind = "Deck"; Source = "ArcenDeck.wxs"; Output = "Arcen Deck.msi"; Stage = $DeckStage; Title = "Arcen Deck" },
-    @{ Kind = "Usb"; Source = "ArcenUsbComponent.wxs"; Output = "Arcen USB Component.msi"; Stage = $UsbStage; Title = "Arcen USB component" }
+    @{ Kind = "Deck"; Source = "ArcenDeck.wxs"; Output = "Arcen Deck.msi"; Stage = $DeckStage; Title = "Arcen Deck" }
 )
 foreach ($package in $Packages) {
     $msi = Join-Path $OutputDirectory $package.Output
@@ -512,6 +527,7 @@ foreach ($package in $Packages) {
         "-d", "ArcenVersion=$Version", "-d", "ArcenMsiVersion=$MsiVersion", "-d", "ArcenBuildId=$BuildId",
         "-d", "ArcenSourceRevision=$SourceRevision", "-d", "ArcenSourceUrl=$SourceUrl",
         "-d", "StageDir=$($package.Stage)", "-d", "IconFile=$IconFile",
+        "-d", "ArcenProductCode=$ProductCode", "-d", "ArcenProductCodePacked=$(Get-PackedGuid $ProductCode)",
         "-d", "ArcenReleaseCandidate=$(if ($ReleaseCandidate) { '1' } else { '0' })",
         "-o", $msi, (Join-Path $PSScriptRoot "wix\$($package.Source)"))
     Step "ICE validation of $($package.Output)"
@@ -545,20 +561,21 @@ foreach ($package in $Packages) {
         signature = (Get-SignatureState $msi) }
 }
 $executables = @()
-foreach ($file in @((Join-Path $DeckStage "arcen-deck.exe"), (Join-Path $UsbStage "arcen-usb-service.exe"),
-        (Join-Path $UsbStage "arcen-usb-prepare.exe"))) {
+foreach ($file in @((Join-Path $DeckStage "arcen-deck.exe"), (Join-Path $DeckStage "arcen-usb-service.exe"),
+        (Join-Path $DeckStage "arcen-usb-prepare.exe"))) {
     $executables += [ordered]@{ name = [IO.Path]::GetFileName($file); sha256 = (Get-Sha256 $file);
         product_version = (Get-Item $file).VersionInfo.ProductVersion; signature = (Get-SignatureState $file) }
 }
 $inputs = [ordered]@{ "Cargo.lock" = (Get-Sha256 (Join-Path $Repo "Cargo.lock")) }
 foreach ($legal in $LegalFiles) { $inputs[$legal.Path.Replace('\', '/')] = (Get-Sha256 (Join-Path $Repo $legal.Path)) }
-foreach ($source in @("wix\ArcenDeck.wxs", "wix\ArcenUsbComponent.wxs", "build.ps1", "verify-msi.ps1")) {
+foreach ($source in @("wix\ArcenDeck.wxs", "build.ps1", "verify-msi.ps1")) {
     $inputs["packaging/windows-deck/$($source.Replace('\', '/'))"] = (Get-Sha256 (Join-Path $PSScriptRoot $source))
 }
 $manifest = [ordered]@{
     product = "arcen-deck-windows"
     version = $Version
     msi_version = $MsiVersion
+    product_code = $ProductCode
     build_id = $BuildId
     source_revision = $SourceRevision
     source_tree_state = $SourceTreeState
@@ -577,7 +594,7 @@ $manifestPath = Join-Path $OutputDirectory "build-manifest.json"
 [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5) + "`n", (New-Object Text.UTF8Encoding($false)))
 
 $sums = @()
-foreach ($name in @("Arcen Deck.msi", "Arcen USB Component.msi", "build-manifest.json")) {
+foreach ($name in @("Arcen Deck.msi", "build-manifest.json")) {
     $sums += "$(Get-Sha256 (Join-Path $OutputDirectory $name))  $name"
 }
 # LF line endings so `sha256sum -c` reads it anywhere.

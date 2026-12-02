@@ -1048,6 +1048,8 @@ impl Connection {
         let desk_note = state.server_hello.as_ref().and_then(|hello| {
             arcen_deck_core::session_truth::desk_privacy_note_now(hello, state.desk_privacy_update)
         });
+        let host_note =
+            arcen_deck_core::session_truth::host_notice_note(state.host_health.as_ref());
         drop(state);
         if let Some(text) = self.monitor_fps_text() {
             lines.push(format!("Displays fps: {text}"));
@@ -1056,6 +1058,7 @@ impl Connection {
         lines.extend(displays_note.map(str::to_owned));
         lines.extend(display_note);
         lines.extend(desk_note.map(str::to_owned));
+        lines.extend(host_note.map(str::to_owned));
         lines.extend(host_displays);
         lines
     }
@@ -1095,6 +1098,17 @@ impl Connection {
         state.server_hello.as_ref().and_then(|hello| {
             arcen_deck_core::session_truth::desk_privacy_note_now(hello, state.desk_privacy_update)
         })
+    }
+
+    /// What the host names now, such as a secure prompt at the host
+    /// (shared `arcen_deck_core::session_truth::host_notice_note`).
+    pub(super) fn host_note(&self) -> Option<&'static str> {
+        let state = self
+            .media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        arcen_deck_core::session_truth::host_notice_note(state.host_health.as_ref())
     }
 
     /// Minimised or occluded: no presents.
@@ -1519,6 +1533,7 @@ mod local_ui_tests {
             precise_scroll: true,
             text_commit: true,
             unicode_text: true,
+            lock_states: false,
         };
         input.set_session(Some((facts, PcKeyboardSettings::default())));
         input.set_image_rect(Some(ImageRect {

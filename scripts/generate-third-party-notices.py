@@ -81,7 +81,7 @@ ARTEFACTS: dict[str, list[str]] = {
         "arcen-pier-windows",
         "arcen-credential-provider",
         "arcen-pier-windows-installer",
-        # The Windows Deck MSI and the optional USB component MSI
+        # The Windows Deck MSI, with its USB support feature
         # (packaging/windows-deck/build.ps1).
         "arcen-deck-windows",
         "arcen-usb-service",

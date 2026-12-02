@@ -323,6 +323,9 @@ pub struct ConsoleAudioControl {
     stdin: ChildStdin,
     answers: crate::bounded_io::BoundedLineReader<BufReader<ChildStdout>>,
     lost: bool,
+    /// The agent closed its end: it has exited (a service stop ends it
+    /// before the launcher asks; so does a crash).
+    ended: bool,
     release_timeout: Duration,
     hold_timeout: Duration,
 }
@@ -333,23 +336,29 @@ impl ConsoleAudioControl {
             return None;
         }
         let line = format!("{command}\n");
+        // `Err(true)`: the agent closed its end (it has exited).
         let answer = tokio::time::timeout(timeout, async {
-            self.stdin.write_all(line.as_bytes()).await.ok()?;
-            self.stdin.flush().await.ok()?;
-            self.answers
-                .next_bounded_line()
-                .await
-                .ok()
-                .flatten()
-                .map(|line| line.text)
+            if self.stdin.write_all(line.as_bytes()).await.is_err()
+                || self.stdin.flush().await.is_err()
+            {
+                return Err(true);
+            }
+            match self.answers.next_bounded_line().await {
+                Ok(Some(line)) => Ok(line.text),
+                Ok(None) => Err(true),
+                Err(_) => Err(false),
+            }
         })
         .await
-        .ok()
-        .flatten();
-        if answer.is_none() {
-            self.lost = true;
+        .unwrap_or(Err(false));
+        match answer {
+            Ok(answer) => Some(answer),
+            Err(ended) => {
+                self.lost = true;
+                self.ended |= ended;
+                None
+            }
         }
-        answer
     }
 
     /// Ends the lease: the desk's default sink and mutes are what they were
@@ -359,6 +368,13 @@ impl ConsoleAudioControl {
         self.ask(CONSOLE_AUDIO_RELEASE, self.release_timeout)
             .await
             .is_some_and(|answer| answer.trim() == CONSOLE_AUDIO_RELEASED)
+    }
+
+    /// Whether the agent has exited (it closed its end of the link). An
+    /// agent stopped in order releases its lease as it exits; one that
+    /// crashed does not, so the caller decides which it was.
+    pub fn agent_ended(&self) -> bool {
+        self.ended
     }
 
     /// Takes the lease again for a returning Deck. Whether the agent holds
@@ -394,6 +410,7 @@ impl ConsoleAudioControl {
                 child.stdout.take().expect("piped stdout"),
             )),
             lost: false,
+            ended: false,
             release_timeout: Duration::from_millis(500),
             hold_timeout: Duration::from_millis(500),
         };
@@ -710,6 +727,7 @@ impl SessionAgent {
             stdin,
             answers: crate::bounded_io::BoundedLineReader::new(stdout),
             lost: false,
+            ended: false,
             release_timeout: CONSOLE_AUDIO_RELEASE_TIMEOUT,
             hold_timeout: CONSOLE_AUDIO_HOLD_TIMEOUT,
         });
@@ -2040,6 +2058,20 @@ mod tests {
         assert!(!control.release().await, "no answer in time");
         // Its late answer must not be taken for the next command's.
         assert!(!control.hold().await);
+    }
+
+    /// #464: a service stop ends the agent before the launcher asks for the
+    /// sound back. An agent that has exited is told apart from a silent one:
+    /// its lease ended with it, so that is not an error.
+    #[tokio::test]
+    async fn an_agent_that_has_exited_is_told_apart_from_a_silent_one() {
+        let (mut agent, mut control) = ConsoleAudioControl::stand_in("released");
+        agent.kill().await.expect("stand-in ends");
+        assert!(!control.release().await);
+        assert!(control.agent_ended());
+        let (_agent, mut control) = ConsoleAudioControl::stand_in("silent");
+        assert!(!control.release().await);
+        assert!(!control.agent_ended());
     }
 
     /// A shell that writes to stdout (as GLib does for a user's

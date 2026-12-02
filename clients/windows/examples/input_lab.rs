@@ -681,6 +681,7 @@ mod lab {
             precise_scroll: true,
             text_commit: true,
             unicode_text: true,
+            lock_states: false,
         };
         input.set_session(Some((facts, PcKeyboardSettings::default())));
         input.set_typing(

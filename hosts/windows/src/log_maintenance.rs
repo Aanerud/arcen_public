@@ -206,7 +206,7 @@ fn discover_bounded(
             kind: LogFileKind::Active,
             active: Some(ActiveLog::Broker),
             size_bytes: metadata.len(),
-            timestamp: log_timestamp(&metadata, now),
+            timestamp: log_timestamp(&metadata, true, now),
         });
     }
 
@@ -412,7 +412,7 @@ fn collect_recognized(
         let active = active_agent
             .filter(|active| *active == path)
             .map(|_| ActiveLog::Agent);
-        let timestamp = log_timestamp(&metadata, now);
+        let timestamp = log_timestamp(&metadata, active.is_some(), now);
         let log = DiscoveredLog {
             path,
             kind: if active.is_some() {
@@ -489,11 +489,20 @@ fn regular_non_reparse_metadata(path: &Path) -> Result<Option<Metadata>, String>
     }
 }
 
-fn log_timestamp(metadata: &Metadata, now: SystemTime) -> SystemTime {
-    metadata
-        .created()
-        .or_else(|_| metadata.modified())
-        .unwrap_or(now)
+/// An active log is as old as its first record (its creation), and is
+/// archived a day later; an archive or a finished session's log is as old
+/// as its last record, and is deleted after the retention period. A renamed
+/// file keeps its creation time, so ageing an archive by creation deleted
+/// it as soon as the log it came from had been created that long ago (#460:
+/// through 0.22.2 every start archived the log, and the next start deleted
+/// that archive on a Pier installed more than the retention period ago).
+fn log_timestamp(metadata: &Metadata, active: bool, now: SystemTime) -> SystemTime {
+    let (first, second) = if active {
+        (metadata.created(), metadata.modified())
+    } else {
+        (metadata.modified(), metadata.created())
+    };
+    first.or(second).unwrap_or(now)
 }
 
 fn rotate_broker(entry: &DiscoveredLog, roots: &LogRoots) -> Result<(), String> {
@@ -764,6 +773,61 @@ mod tests {
             discover_bounded(Some(&active), &roots, future).expect("recovered maintenance pass");
         assert_eq!(recovered.recognized, 1);
         assert_eq!(recovered.logs.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_archive_is_aged_by_its_last_record_and_the_active_log_by_its_first() {
+        use std::fs::{File, FileTimes};
+        use std::io::Write;
+        use std::os::windows::fs::FileTimesExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "arcen-log-age-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let roots = LogRoots {
+            broker: root.join("arcen-pier.log"),
+            broker_archive: root.join("archive"),
+            sessions: root.join("sessions"),
+            archived_sessions: root.join("archive/sessions"),
+        };
+        std::fs::create_dir_all(&roots.broker_archive).expect("archive directory");
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let aged = |path: &Path, created: SystemTime, modified: SystemTime| {
+            let mut file = File::create(path).expect("log fixture");
+            file.write_all(b"records").expect("records");
+            file.set_times(FileTimes::new().set_created(created).set_modified(modified))
+                .expect("log times");
+        };
+        // The log a Pier installed 40 days ago archived at this start: its
+        // creation is the original log's, its last record is today's.
+        let archive = roots.broker_archive.join("arcen-pier-1720000000.log");
+        aged(&archive, now - day * 40, now);
+        aged(&roots.broker, now - day * 2, now);
+
+        let discovery = discover_bounded(None, &roots, now).expect("maintenance pass");
+        let plan = plan_log_maintenance(
+            &RetentionPolicy::default(),
+            &records_for(&discovery.logs, now),
+        )
+        .expect("plan");
+        let planned = |ids: &[LogFileId]| {
+            ids.iter()
+                .map(|id| discovery.logs[id.value() as usize].path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(planned(&plan.archive), std::slice::from_ref(&roots.broker));
+        assert!(
+            planned(&plan.delete).is_empty(),
+            "{:?}",
+            planned(&plan.delete)
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

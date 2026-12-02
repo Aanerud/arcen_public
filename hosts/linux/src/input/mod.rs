@@ -10,7 +10,7 @@ pub mod pressure_curve;
 pub mod region_adapter;
 pub mod wayland;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -25,6 +25,8 @@ pub struct InputStats {
     unmapped_keys: AtomicU64,
     unavailable_drops: AtomicU64,
     console_refused: AtomicU64,
+    text_commits: AtomicU64,
+    caps_lock_on: AtomicBool,
 }
 
 impl InputStats {
@@ -57,6 +59,25 @@ impl InputStats {
     /// (`console_guard`).
     pub fn console_refused(&self) -> u64 {
         self.console_refused.load(Ordering::Relaxed)
+    }
+    /// Committed-text messages the Deck sent (the session summary's count;
+    /// never their text).
+    pub fn text_commits(&self) -> u64 {
+        self.text_commits.load(Ordering::Relaxed)
+    }
+    /// Whether any key event reported Caps Lock on.
+    pub fn caps_lock_used(&self) -> bool {
+        self.caps_lock_on.load(Ordering::Relaxed)
+    }
+    /// Notes a key event's reported Caps Lock state for the summary.
+    pub(crate) fn note_caps_lock(&self, caps_lock_on: Option<bool>) {
+        if caps_lock_on == Some(true) {
+            self.caps_lock_on.store(true, Ordering::Relaxed);
+        }
+    }
+    /// Counts one committed-text message for the summary.
+    pub(crate) fn note_text_commit(&self) {
+        self.text_commits.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -313,6 +334,19 @@ impl PierInput {
         match self {
             Self::Uinput(controller) => controller.text_available().then_some(true),
             Self::Wayland(injector) => injector.text_capability(),
+        }
+    }
+
+    /// Whether this session sets its locks from key events
+    /// (`input_capabilities.lock_states`): an Xorg session whose Caps Lock
+    /// key types `Caps_Lock` ([`uinput::InputController::lock_states_available`]).
+    /// Not yet a Wayland session: the hello is sent before the compositor's
+    /// keymap is known, and a GNOME option may move Caps Lock (GAP-063).
+    #[must_use]
+    pub fn lock_states_capability(&self) -> bool {
+        match self {
+            Self::Uinput(controller) => controller.lock_states_available(),
+            Self::Wayland(_) => false,
         }
     }
 

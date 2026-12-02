@@ -23,6 +23,12 @@ use crate::keyboard::{DeckShortcut, HostKeyEdge};
 pub enum DeckInputEvent {
     /// Host key edges (`key_event`).
     Keys(Vec<HostKeyEdge>),
+    /// The Deck's Caps Lock as its keyboard has it for the key edges that
+    /// follow (`None`: unknown). Every later `key_event` states it
+    /// (`caps_lock_on`), so the host's Caps Lock is the Deck's when it types
+    /// the key, as the text policy assumed
+    /// ([`crate::text::KeyStroke::caps_lock`]).
+    CapsLock(Option<bool>),
     /// Release everything and reset the host's modifiers
     /// (`key_reset_modifiers`), after the releases already sent.
     Reset {
@@ -103,6 +109,11 @@ pub struct HostInputFacts {
     pub text_commit: bool,
     /// The host types characters beyond its layout.
     pub unicode_text: bool,
+    /// The host sets its locks to the states key events give
+    /// (`input_capabilities.lock_states`): only then does a Deck state its
+    /// Caps Lock ([`DeckInputEvent::CapsLock`]) and send a letter typed
+    /// under it as its key.
+    pub lock_states: bool,
 }
 
 /// Where the session's input goes. Called on the window's thread, from its

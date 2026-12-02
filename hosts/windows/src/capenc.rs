@@ -779,6 +779,12 @@ impl Capenc {
         command
             .args(&args)
             .env("ARCEN_SESSION_LOG_ID", cfg.session_log_id.as_str())
+            // Whose secure-desktop bridge feed the engine shows while a
+            // consent prompt has the input (#449).
+            .env(
+                arcen_session::console_session::secure_prompt::AGENT_PID_ENV,
+                std::process::id().to_string(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2028,7 +2034,14 @@ fn forward_capenc_line_with_telemetry(line: &str, telemetry: Option<&PipelineTel
             kilobits_per_second = stats.kilobits_per_second,
             "capture and encode loop detail"
         );
-    } else if line.contains("ERROR") || line.contains("failed") {
+    } else if helper_line_is_notice(line) {
+        tracing::info!(
+            target: CAPENC,
+            reason_class = "helper_notice",
+            line = %helper_line(line),
+            "capture and encode helper notice"
+        );
+    } else if helper_line_reports_failure(line) {
         // Carry the line. Recording only that a failure happened, without what
         // the helper said about it, made Windows capenc failures diagnosable
         // solely from a truncated blob attached to the final error.
@@ -2046,6 +2059,17 @@ fn forward_capenc_line_with_telemetry(line: &str, telemetry: Option<&PipelineTel
             "capture and encode helper diagnostic"
         );
     }
+}
+
+/// A route the helper chose over another: recorded at info. Checked before
+/// [`helper_line_reports_failure`], since a notice may quote the refusal it
+/// worked around.
+fn helper_line_is_notice(line: &str) -> bool {
+    line.starts_with(arcen_capenc::NOTICE_PREFIX)
+}
+
+fn helper_line_reports_failure(line: &str) -> bool {
+    !helper_line_is_notice(line) && (line.contains("ERROR") || line.contains("failed"))
 }
 
 /// Bound a helper stderr line for structured logging.
@@ -2241,6 +2265,28 @@ mod tests {
         format_ready_v1, format_unavailable_v1, BackendUnavailableNotice, BackendUnavailableReason,
         EncoderBackend,
     };
+
+    /// #468: NVENC refusing the planar YUV444_10BIT D3D11 slot on every
+    /// Grading start was a warning ("registration failed"), 40 a day on an
+    /// RTX 5090 that streamed correctly through ABGR10. The helper now says
+    /// it as a notice, which the agent records at info, even though it
+    /// quotes the refusal; a real failure stays a failure.
+    #[test]
+    fn a_helper_notice_is_not_a_failure_even_when_it_quotes_one() {
+        let notice = "[capenc] notice: wide FP16 D3D11 input: ABGR10 (NVENC does not register \
+            a planar YUV444_10BIT D3D11 texture on this GPU and driver: slot 0: RegisterResource \
+            -> NVENC status NV_ENC_ERR_UNSUPPORTED_PARAM; ERROR failed)";
+        assert!(helper_line_is_notice(notice));
+        assert!(!helper_line_reports_failure(notice));
+        assert!(helper_line(notice).starts_with("notice: wide FP16 D3D11 input: ABGR10"));
+
+        let failure = "[capenc] wide FP16 D3D11 slot 0: RegisterResource failed";
+        assert!(!helper_line_is_notice(failure));
+        assert!(helper_line_reports_failure(failure));
+        assert!(!helper_line_reports_failure(
+            "[capenc] NVENC ready: 2560x1440"
+        ));
+    }
 
     #[tokio::test]
     async fn desktop_gate_waits_once_per_session_then_returns_at_once() {
@@ -3196,11 +3242,59 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// How long a fixture may take to start. PowerShell on a loaded test
+    /// runner, or just after a reboot, can take several seconds; this bounds
+    /// a hung start without racing a slow one.
+    const FIXTURE_START_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// The graceful-shutdown deadline once the fixture is listening. It
+    /// times only the shutdown: `STOP` sent, read, and the process reaped.
+    const FIXTURE_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
+
     async fn spawn_shutdown_fixture(script: &str) -> (Child, mpsc::Sender<StdinCommand>) {
-        let mut child = Command::new("powershell.exe")
+        spawn_shutdown_fixture_with(script, Stdio::null()).await
+    }
+
+    /// A fixture that writes `READY` once PowerShell is running its script,
+    /// returned only after that line has been read.
+    async fn spawn_ready_shutdown_fixture(script: &str) -> (Child, mpsc::Sender<StdinCommand>) {
+        let script = format!("[Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); {script}");
+        let (mut child, control) = spawn_shutdown_fixture_with(&script, Stdio::piped()).await;
+        let stdout = child.stdout.take().expect("fixture stdout");
+        let ready = tokio::time::timeout(
+            FIXTURE_START_DEADLINE,
+            BufReader::new(stdout).lines().next_line(),
+        )
+        .await
+        .expect("the fixture starts within the deadline")
+        .expect("fixture stdout");
+        assert_eq!(ready.as_deref(), Some("READY"));
+        (child, control)
+    }
+
+    /// PowerShell running `script`, with the machine's own Windows folder in
+    /// its environment. `system_paths::machine_folders_ignore_the_environment`
+    /// plants false folders in this test process's environment, and
+    /// PowerShell cannot start under a false `SystemRoot` ("Loading managed
+    /// Windows PowerShell failed with error 8009001d"): a fixture that never
+    /// ran would still have exited, and passed as a graceful shutdown.
+    fn fixture_powershell(script: &str) -> Command {
+        let windows = crate::system_paths::windows_dir();
+        let mut command = Command::new("powershell.exe");
+        command
             .args(["-NoProfile", "-Command", script])
+            .env("SystemRoot", &windows)
+            .env("windir", &windows);
+        command
+    }
+
+    async fn spawn_shutdown_fixture_with(
+        script: &str,
+        stdout: Stdio,
+    ) -> (Child, mpsc::Sender<StdinCommand>) {
+        let mut child = fixture_powershell(script)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn shutdown fixture");
@@ -3222,23 +3316,32 @@ mod tests {
     #[tokio::test]
     async fn normal_and_resize_shutdown_reap_gracefully() {
         for _ in 0..2 {
-            let (mut child, control) = spawn_shutdown_fixture(
+            let (mut child, control) = spawn_ready_shutdown_fixture(
                 "$line = [Console]::In.ReadLine(); if ($line -eq 'STOP') { exit 0 } else { exit 7 }",
             )
             .await;
             assert_eq!(
-                shutdown_child(&mut child, &control, Duration::from_secs(2)).await,
+                shutdown_child(&mut child, &control, FIXTURE_SHUTDOWN_DEADLINE).await,
                 ChildShutdown::Graceful
             );
+            let status = child
+                .try_wait()
+                .expect("reaped child status")
+                .expect("the child has exited");
+            assert_eq!(status.code(), Some(0), "the child read STOP");
         }
     }
 
     #[tokio::test]
     async fn shutdown_tolerates_a_broken_control_pipe() {
         let (mut child, control) = spawn_shutdown_fixture("exit 0").await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = tokio::time::timeout(FIXTURE_START_DEADLINE, child.wait())
+            .await
+            .expect("the fixture exits within the deadline")
+            .expect("fixture status");
+        assert_eq!(status.code(), Some(0), "the fixture ran its script");
         assert_eq!(
-            shutdown_child(&mut child, &control, Duration::from_secs(2)).await,
+            shutdown_child(&mut child, &control, FIXTURE_SHUTDOWN_DEADLINE).await,
             ChildShutdown::Graceful
         );
     }
@@ -3254,8 +3357,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_timeout_includes_a_blocked_control_send() {
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+        let mut child = fixture_powershell("Start-Sleep -Seconds 30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

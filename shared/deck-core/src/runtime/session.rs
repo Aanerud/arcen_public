@@ -1836,8 +1836,9 @@ async fn connect_smoke_correlated(
             )
             .await?;
             options.password.zeroize();
-            let auth_result: AuthResult =
-                serde_json::from_value(recv_json(&mut ws, options.timeout).await?)?;
+            let auth_result: AuthResult = serde_json::from_value(
+                recv_auth_answer(&mut ws, &SessionAuth::Legacy, options.timeout).await?,
+            )?;
             if !auth_result.success {
                 return Err(auth_refusal(&auth_result));
             }
@@ -2244,7 +2245,7 @@ async fn run_session_correlated(
                 }
             }
             let mut answer = cancellable_setup(
-                recv_json(&mut ws, options.timeout),
+                recv_auth_answer(&mut ws, &auth, options.timeout),
                 &cancellation,
                 &mut close_receiver,
             )
@@ -2328,6 +2329,10 @@ async fn run_session_correlated(
     // (ADR 0030); the queue holds the devices to attach after the hello.
     let mut usb_devices = crate::runtime::usb::UsbDevices::default();
     let mut usb_attach_queue = crate::runtime::usb::UsbCaptures::default();
+    // The Native tablet the hello offered, with the Pier's version, until
+    // the Pier's first answer: a refusal naming it is remembered (#461).
+    #[cfg(feature = "native-tablet")]
+    let mut offered_tablet: Option<(String, arcen_protocol::messages::UsbHardDeviceMsg)> = None;
     // A session that ends after the shell gave its devices back holds none.
     let usb_hold_epoch = crate::runtime::usb::hold_epoch();
     let mut usb_capture: Option<PendingUsbCapture> = None;
@@ -2361,7 +2366,32 @@ async fn run_session_correlated(
                 let choice = forwarded_choice(&options);
                 let plan = crate::hid_devices::forward_plan(&choice, &server_hello);
                 usb_devices = crate::runtime::usb::UsbDevices::new(plan.per_device);
-                if plan.tablet {
+                // A tablet this Pier refused before stays here, and the
+                // hello asks for Tablet support at once (#461).
+                let refused_before = if plan.tablet {
+                    remembered_tablet_refusal(
+                        options.services.directories().config.as_deref(),
+                        &tablet_refusal_host(&options),
+                        &server_hello.version,
+                        &choice,
+                    )
+                } else {
+                    None
+                };
+                if let Some((tick, reason)) = refused_before {
+                    tracing::info!(
+                        target: crate::log_target::USB,
+                        pier_version = %server_hello.version,
+                        %reason,
+                        "Native tablet: this Pier refused this tablet before; it stays on this computer and the pen uses Tablet support",
+                    );
+                    let _ = tx.send(SessionEvent::UsbDevice(
+                        crate::session_devices::UsbDeviceNews::NotSent {
+                            tick,
+                            why: crate::session_devices::NotSent::RefusedBefore(reason),
+                        },
+                    ));
+                } else if plan.tablet {
                     match crate::runtime::usb::held_or_captured_tablet(
                         options.services.as_ref(),
                         &choice,
@@ -2451,6 +2481,12 @@ async fn run_session_correlated(
             let _ = fsm.send(ClientEvent::HelloReceived);
             let usb_hard_device = usb_devices.hello_device();
             let tablet_mode = asked_tablet_mode(&options, usb_hard_device.as_ref());
+            #[cfg(feature = "native-tablet")]
+            if tablet_mode == TabletModeMsg::UsbTabletBridge {
+                offered_tablet = usb_hard_device
+                    .clone()
+                    .map(|device| (server_hello.version.clone(), device));
+            }
             send_client_ready(
                 &mut ws,
                 &options,
@@ -2775,6 +2811,9 @@ async fn run_session_correlated(
                     frames_presented = sample.frames_presented,
                     frames_superseded = sample.frames_superseded,
                     unpresented_basis_points = arcen_telemetry::unpresented_basis_points(&sample),
+                    // Presentation is not judged for a window whose video
+                    // could not be seen (minimised, hidden, occluded).
+                    video_hidden = telemetry_window.video_hidden(),
                     "five-second client QoS snapshot",
                 );
                 if let Some(feedback) = ws.quic_feedback() {
@@ -3023,6 +3062,15 @@ async fn run_session_correlated(
                                 arcen_protocol::messages::TabletModeResultMsg,
                             >(value.clone())
                             {
+                                if let Some((pier_version, device)) = offered_tablet.take() {
+                                    remember_tablet_refusal(
+                                        options.services.directories().config.as_deref(),
+                                        &tablet_refusal_host(&options),
+                                        &pier_version,
+                                        &device,
+                                        &result,
+                                    );
+                                }
                                 if !(result.accepted
                                     && result.active == TabletModeMsg::UsbTabletBridge)
                                 {
@@ -4834,6 +4882,81 @@ fn asked_tablet_mode(
     }
 }
 
+/// The host as this Deck remembers its Native tablet refusals.
+#[cfg(feature = "native-tablet")]
+fn tablet_refusal_host(options: &ConnectOptions) -> String {
+    format!("{}:{}", options.host, options.port)
+}
+
+/// The ticked tablet and the reason this Pier gave when it refused it
+/// before, while that refusal holds ([`crate::tablet_refusals`]). A tablet
+/// ticked as "the first tablet" is not known before it is captured, so it is
+/// always offered.
+#[cfg(feature = "native-tablet")]
+fn remembered_tablet_refusal(
+    config: Option<&std::path::Path>,
+    host: &str,
+    pier_version: &str,
+    choice: &crate::hid_devices::ForwardChoice,
+) -> Option<(crate::hid_devices::ForwardTick, String)> {
+    let tick = choice.tablet()?;
+    let crate::hid_devices::ForwardTick::Device {
+        vendor_id,
+        product_id,
+        ..
+    } = tick
+    else {
+        return None;
+    };
+    crate::tablet_refusals::TabletRefusals::load(config)
+        .find(
+            host,
+            pier_version,
+            *vendor_id,
+            *product_id,
+            std::time::SystemTime::now(),
+        )
+        .map(|refusal| (tick.clone(), refusal.reason.clone()))
+}
+
+/// Remembers the Pier's first answer to the tablet the hello offered when
+/// it is a refusal of that tablet ([`crate::tablet_refusals`]).
+#[cfg(feature = "native-tablet")]
+fn remember_tablet_refusal(
+    config: Option<&std::path::Path>,
+    host: &str,
+    pier_version: &str,
+    device: &arcen_protocol::messages::UsbHardDeviceMsg,
+    result: &arcen_protocol::messages::TabletModeResultMsg,
+) {
+    let Some(refusal) = crate::tablet_refusals::TabletRefusal::from_result(
+        result,
+        host,
+        pier_version,
+        device.vendor_id,
+        device.product_id,
+        std::time::SystemTime::now(),
+    ) else {
+        return;
+    };
+    let mut refusals = crate::tablet_refusals::TabletRefusals::load(config);
+    refusals.remember(refusal);
+    match refusals.save(config) {
+        Ok(()) => tracing::info!(
+            target: crate::log_target::USB,
+            vendor_id = device.vendor_id,
+            product_id = device.product_id,
+            pier_version,
+            "Native tablet refused; this Deck keeps the tablet and uses Tablet support with this Pier until it is updated",
+        ),
+        Err(error) => tracing::warn!(
+            target: crate::log_target::USB,
+            %error,
+            "Native tablet refusal could not be remembered; the next connection asks again",
+        ),
+    }
+}
+
 /// The device a connection forwards: the ticked one, or the first tablet
 /// for a connection that asks for the bridge without a device list (the
 /// command-line tools).
@@ -5109,6 +5232,8 @@ fn macos_input_capabilities(
         // A host capability.
         meta_pointer_mask: InputCapabilityAvailability::Unknown,
         pc_keys: arcen_protocol::messages::PcKeysMsg::default(),
+        // A host capability.
+        lock_states: InputCapabilityAvailability::Unknown,
     }
 }
 
@@ -6495,6 +6620,49 @@ fn rust_viewer_quality_settings(profile: &StreamProfile) -> QualitySettings {
     }
 }
 
+/// How long this connection waits for the host's answer to the credentials
+/// (or resume) it sent. A sign-in waits for the host's own login
+/// ([`crate::sign_in::sign_in_answer_wait`]); a resume is answered from a
+/// session the host already holds and keeps the connection's deadline, so a
+/// reconnect schedule is never held past its own window.
+fn auth_answer_wait(auth: &SessionAuth, connection_timeout: Duration) -> Duration {
+    match auth {
+        SessionAuth::Resume(_) => connection_timeout,
+        SessionAuth::Legacy | SessionAuth::InitialOptIn { .. } => {
+            crate::sign_in::sign_in_answer_wait(connection_timeout)
+        }
+    }
+}
+
+/// Reads the host's answer to the credentials (or resume) this connection
+/// sent, within [`auth_answer_wait`].
+async fn recv_auth_answer<S>(
+    ws: &mut S,
+    auth: &SessionAuth,
+    connection_timeout: Duration,
+) -> Result<Value, ConnectSmokeError>
+where
+    S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let wait = auth_answer_wait(auth, connection_timeout);
+    let started = tokio::time::Instant::now();
+    tracing::info!(
+        target: crate::log_target::TRANSPORT,
+        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        "waiting for the host to sign in",
+    );
+    let answer = recv_json(ws, wait).await;
+    let elapsed = started.elapsed();
+    if answer.is_ok() && elapsed > connection_timeout {
+        tracing::info!(
+            target: crate::log_target::TRANSPORT,
+            elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            "the host took longer than a network step to sign in",
+        );
+    }
+    answer
+}
+
 pub async fn recv_json<S>(ws: &mut S, wait: Duration) -> Result<Value, ConnectSmokeError>
 where
     S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -7360,6 +7528,74 @@ mod tests {
         );
     }
 
+    /// #461: the Pier's first answer refusing the offered tablet by name is
+    /// remembered, and the next connection to that Pier version keeps the
+    /// ticked tablet here; an update of the Pier, an answer that does not
+    /// name it, or "the first tablet" asks again.
+    #[cfg(feature = "native-tablet")]
+    #[test]
+    fn a_tablet_the_pier_refused_by_name_is_not_offered_to_it_again() {
+        use crate::hid_devices::ForwardChoice;
+        let folder = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("arcen-refused-tablet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let config = Some(folder.as_path());
+        let host = "203.0.113.10:18444";
+        let tablet = arcen_protocol::messages::UsbHardDeviceMsg {
+            vendor_id: 0x056a,
+            product_id: 0x0315,
+            bcd_device: 0x0100,
+            device_class: 0,
+            speed: arcen_usb_bridge::UsbSpeed::Full,
+            hid_report_descriptors: Vec::new(),
+            serial_number: None,
+        };
+        let ticked = ForwardChoice::device(0x056a, 0x0315, None, true);
+        let refused = |reason: &str| arcen_protocol::messages::TabletModeResultMsg {
+            requested: TabletModeMsg::UsbTabletBridge,
+            active: TabletModeMsg::DisabledMouseCompat,
+            accepted: false,
+            reason: arcen_protocol::messages::TabletModeReason::try_from(reason.to_owned())
+                .unwrap(),
+            reconnect_required: true,
+            ..arcen_protocol::messages::TabletModeResultMsg::default()
+        };
+        let no_reader = "Native tablet (USB bridged) refused: this tablet (056a:0315) sends \
+                         its pen in a vendor format this Pier has no reader for yet";
+
+        assert_eq!(
+            remembered_tablet_refusal(config, host, "0.22.2", &ticked),
+            None
+        );
+        remember_tablet_refusal(
+            config,
+            host,
+            "0.22.2",
+            &tablet,
+            &refused("Native tablet (USB bridged) unavailable: no Windows Ink pen device"),
+        );
+        assert_eq!(
+            remembered_tablet_refusal(config, host, "0.22.2", &ticked),
+            None
+        );
+        remember_tablet_refusal(config, host, "0.22.2", &tablet, &refused(no_reader));
+        let (tick, reason) = remembered_tablet_refusal(config, host, "0.22.2", &ticked).unwrap();
+        assert_eq!(Some(&tick), ticked.tablet());
+        assert_eq!(reason, no_reader);
+        assert_eq!(
+            remembered_tablet_refusal(config, host, "0.22.3", &ticked),
+            None
+        );
+        assert_eq!(
+            remembered_tablet_refusal(config, host, "0.22.2", &ForwardChoice::first_tablet()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn a_forwarded_tablet_that_was_not_captured_asks_for_tablet_support() {
         let sid = CorrelationId::from_uuid_v4_bytes([7; 16]);
@@ -7884,6 +8120,77 @@ mod tests {
         server.await.unwrap();
         server_endpoint.close(0_u32.into(), b"test complete");
         server_endpoint.wait_idle().await;
+    }
+
+    /// A Pier that answers once, `after` the Deck's credentials, then stays
+    /// connected and silent.
+    fn answering_pier(
+        after: Duration,
+        answer: Value,
+    ) -> Pin<Box<dyn Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Send>>
+    {
+        Box::pin(
+            futures_util::stream::once(async move {
+                tokio::time::sleep(after).await;
+                Ok(Message::Text(answer.to_string()))
+            })
+            .chain(futures_util::stream::pending()),
+        )
+    }
+
+    fn signed_in() -> Value {
+        serde_json::json!({"type": AUTH_RESULT, "success": true, "message": "OK"})
+    }
+
+    /// A host signing in slower than the connection's network deadline is
+    /// still signing in (#445: a Windows first sign-in after a restart took
+    /// 33 s against a 30 s deadline). Scaled down: the answer comes after
+    /// four connection deadlines.
+    #[tokio::test]
+    async fn a_sign_in_answer_slower_than_the_connection_deadline_is_accepted() {
+        let connection_timeout = Duration::from_millis(50);
+        for auth in [
+            SessionAuth::Legacy,
+            SessionAuth::InitialOptIn {
+                holder_nonce: "test-holder-nonce".to_string(),
+            },
+        ] {
+            let mut pier = answering_pier(connection_timeout * 4, signed_in());
+            let answer = recv_auth_answer(&mut pier, &auth, connection_timeout)
+                .await
+                .expect("the host's late sign-in answer");
+            assert_eq!(answer, signed_in());
+        }
+    }
+
+    /// A resume is answered from a session the host already holds: it keeps
+    /// the connection's deadline, so a reconnect schedule is never held.
+    #[tokio::test]
+    async fn a_resume_answer_keeps_the_connection_deadline() {
+        let connection_timeout = Duration::from_millis(50);
+        let mut pier = answering_pier(connection_timeout * 4, signed_in());
+        let auth = SessionAuth::Resume(resume_test_attempt());
+        let error = recv_auth_answer(&mut pier, &auth, connection_timeout)
+            .await
+            .expect_err("a slow resume answer");
+        assert!(matches!(error, ConnectSmokeError::Timeout), "{error:?}");
+    }
+
+    /// The sign-in wait is longer than the network deadline and still
+    /// bounded; a longer configured deadline is never shortened.
+    #[test]
+    fn the_sign_in_wait_is_bounded() {
+        let network = Duration::from_secs(30);
+        assert_eq!(
+            auth_answer_wait(&SessionAuth::Legacy, network),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            auth_answer_wait(&SessionAuth::Resume(resume_test_attempt()), network),
+            network
+        );
+        let long = Duration::from_secs(180);
+        assert_eq!(auth_answer_wait(&SessionAuth::Legacy, long), long);
     }
 
     #[tokio::test]

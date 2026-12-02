@@ -1574,6 +1574,12 @@ impl AuthMultiMonitorRequestMsg {
         &self.requested_topology
     }
 
+    /// Monitors this request asks to be streamed.
+    #[must_use]
+    pub fn monitor_count(&self) -> u32 {
+        u32::try_from(self.requested_topology.monitors().len()).unwrap_or(u32::MAX)
+    }
+
     #[must_use]
     pub fn carriers(&self) -> &[MultiMonitorCarrierMsg] {
         &self.carriers

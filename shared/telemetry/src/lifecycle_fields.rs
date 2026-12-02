@@ -154,8 +154,13 @@ pub struct StreamStart<'a> {
     pub height: u32,
     /// Frames per second, when a target exists.
     pub fps: Option<u32>,
-    /// The Deck display refresh an Auto or Speed rate followed, when the
-    /// Deck named one.
+    /// The refresh of the Deck's own display that shows the stream (the
+    /// fastest one with Match my layout), when the Deck named one; never
+    /// the host's display. Recorded whatever decided `fps`: an Auto or
+    /// Speed rate follows it (`fps_basis` `display`), a Grading or HDR rate
+    /// is the contract's (`contract`) and only names it. A Deck asks the
+    /// host for display modes of at most 60 Hz, so a 75 Hz Deck display
+    /// reads 75 here beside a 60 Hz host mode (#465).
     pub display_refresh_hz: Option<u32>,
     /// What decided `fps` (an `arcen_media::video::FrameRateBasis` token).
     pub fps_basis: Option<&'a str>,
@@ -190,9 +195,9 @@ pub struct ColorIdentity<'a> {
 }
 
 /// Adds why a stream runs at its rate to `SESSION_STREAM_START` fields: the
-/// Deck display refresh an Auto or Speed rate followed (when the Deck named
-/// one) and what decided the rate (an `arcen_media::video::FrameRateBasis`
-/// token).
+/// refresh of the Deck display that shows it (when the Deck named one;
+/// [`StreamStart::display_refresh_hz`]) and what decided the rate (an
+/// `arcen_media::video::FrameRateBasis` token).
 ///
 /// # Errors
 ///

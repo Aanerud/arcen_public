@@ -217,7 +217,7 @@ Emitted by the client for attach/forward and by the host for inject failures
 | 1803 | `HEARTBEAT_LOST` | 0 | missed_intervals | — |
 | 1804 | `TELEMETRY_DROPPED` | 0 | sink, dropped_count | — |
 | 1805 | `EFFECTIVE_PROFILE` | 0 | profile_level, profile_name, profile_source | — |
-| 1806 | `HEALTH_SNAPSHOT` | 0 | overall_state | host_state, client_state, QoS summary fields (fps_actual, fps_target, fps_content, rtt_ms, drop_basis_points, heartbeat_misses), client network (client_network_kind, client_network_scope, client_link_mbps, client_mtu) |
+| 1806 | `HEALTH_SNAPSHOT` | 0 | overall_state (the committed state the last 1800–1802 reported) | dominant_cause (while degraded or critical), window_state, host_state, client_state (this window's assessment), QoS summary fields (fps_actual, fps_target, fps_content per stream; outputs; rtt_ms, drop_basis_points, heartbeat_misses), client network (client_network_kind, client_network_scope, client_link_mbps, client_mtu) |
 
 For `fps`, `threshold` is the lowest whole frame rate that passes
 (`arcen_telemetry::fps_threshold` rounds up), so a failing `value` is always
@@ -319,8 +319,16 @@ source, not the pipeline, set the pace — a still desktop is not a frame-rate
 fault. Frames the pipeline failed to keep up with (superseded, shed) count as
 content, so a backlog still trips the state. A window that sent nothing is
 judged against the target (every Pier sends a keepalive at least once a
-second), and a shortfall of one frame a second is window quantisation, not a
-fault. A client's window is silent only when nothing reached its compositor
+second), and a shortfall of one frame a second per stream is window
+quantisation, not a fault. A window that still delivers is critical only
+when it also falls `FPS_CRITICAL_MIN_SHORTFALL` (five) frames a second or
+more per stream short; a smaller low-motion shortfall is at most degraded.
+A session whose rates add up several monitors (`QosSample::fps_streams`)
+gets the quantisation slack, the idle floor and the critical floor once per
+monitor, and each monitor is judged on its own as well: one that sent no
+frame while its content changed (`QosSample::fps_stalled_streams`, counted
+by `MonitorRates` before the session's window is judged) makes the window
+critical, as a silent single monitor is. A client's window is silent only when nothing reached its compositor
 (presented or returned without a timestamp, `frames_submitted_untimed`;
 frames replaced before that are no proof of life; for a client that
 predates the field, nothing decoded or presented). A window whose content is idle (at most
@@ -336,7 +344,11 @@ handled only up to `NEWEST_WINS_EXCUSED_BASIS_POINTS` (3 %) of the window,
 what bunched arrivals explain, and count as lost beyond it. Whether the
 glass kept up with the content is the frame-rate rule's. It allows two decoded frames in flight at the window
 boundary and is judged only on windows of at least ten decoded frames whose
-content is not idle. Each Pier and the Deck feed `fps_content` from
+content is not idle. A Deck window whose video could not be seen at any
+time (minimised, hidden, occluded: `ClientTelemetry::note_video_hidden`) is
+not judged for presentation: the Deck reports its frames presented,
+superseded and submitted untimed, and its frame rate, as unavailable, so
+neither side reads it as `unpresented` or as a stall. Each Pier and the Deck feed `fps_content` from
 counters they already keep; a Pier that captures several monitors combines
 them with `outputs_content` (each monitor owes what its own capture
 proved, up to its own served rate) and is judged against the sum of the

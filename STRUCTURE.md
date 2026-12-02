@@ -120,7 +120,7 @@ in [`docs/architecture/platform-differences.md`](docs/architecture/platform-diff
 | `linux/` | Single-file Linux installer crate, systemd unit, default `pier.json`, logrotate, Xorg config, SELinux policy, certificate and deploy scripts, and `tools/gnome-prefix/` (lab-only GNOME build recipes). | Linux Host, Release/Security |
 | `macos/` | Deck and Pier app/package build scripts, entitlements, Info.plist, PAM file, icon, release-input validation and tests. | macOS Client, Release/Security |
 | `windows/` | Windows installer crate, default `pier.json`, event-log source, package and driver-source checks, MSVC wrapper; `client/` is a dormant legacy scaffold; the Windows Deck is packaged by `windows-deck/`. | Windows Host, Release/Security |
-| `windows-deck/` | Windows Deck packaging: `build.ps1` builds the Deck MSI and the optional USB component MSI (WiX 5.0.2, unsigned), `verify-msi.ps1`, icon and tests. | Windows Client, Release/Security |
+| `windows-deck/` | Windows Deck packaging: `build.ps1` builds the Deck MSI, with USB support as an optional feature (WiX 5.0.2, unsigned), `verify-msi.ps1`, icon and tests. | Windows Client, Release/Security |
 | `quic_config_migration.rs` | Shared installer code that migrates older Pier configuration to the QUIC product port, included by the Linux installer. | Release/Security |
 
 ### `docs/` — documentation (Shared/Architecture and Release/Security)

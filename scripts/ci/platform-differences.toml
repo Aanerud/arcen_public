@@ -339,10 +339,11 @@ code = [{ path = "clients/windows/src/audio/output.rs", symbol = "renderer(confi
 id = "PD-023"
 area = "Deck USB"
 products = ["clients/macos", "clients/windows"]
-difference = "USB capture route for the Native tablet."
-earned_by = "macOS: IOUSBHost behind a privileged launchd helper. Windows: WinUSB behind a service."
+difference = "USB capture route for the Native tablet, and how the component follows a Deck update: the macOS Deck asks its helper's version (shared component_ipc::ComponentVersion) and registers the daemon again when it differs; the Windows installer restarts its service."
+earned_by = "macOS: IOUSBHost behind a privileged launchd helper, which launchd keeps running from the old binary after an app update until SMAppService unregisters and registers it (or the Mac restarts). Windows: WinUSB behind a service, which Windows Installer stops and starts on an upgrade."
 code = [
   { path = "clients/macos/usb-iousbhost/src/platform.rs", symbol = "IOUSBHostDevice" },
+  { path = "clients/macos/src/usb_helper_install.rs", symbol = "ensure_current_helper" },
   { path = "clients/windows/usb/service/src/win/winusb.rs", symbol = "WinUsb_ControlTransfer" },
 ]
 decision = "docs/adr/0019-iousbhost-usb-backend.md"
@@ -409,7 +410,7 @@ id = "PD-027"
 area = "deskside privacy"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
 difference = "How each Pier makes the desk private (desk privacy, on by default: privacy.desk), and which local devices the pinned deskside variants blank and grab, and how they are named."
-earned_by = "Darkening: Linux sets every CRTC's RandR gamma ramp to zero (journalled, restored byte for byte) and grabs the seat's evdev devices (EVIOCGRAB); macOS gives each display an all-zero transfer table and runs an event tap; Windows cannot (GDI's SetDeviceGammaRamp silently refuses an all-black ramp, per its documentation), so it serves the session on a virtual display or a head with nothing connected, detaches every other monitor from the desktop with SetDisplayConfig under the display lease's recovery journal, proves no lit output has a monitor physically connected behind it (NVAPI display flags, software-enumerated indirect adapters), keeps proving it off the media path while the Deck is attached (the probe stalls capture on NVIDIA drivers, so the shared DeskWatch reads the CCD topology and NVAPI's cached connection state every second and runs the whole proof at once on a change, otherwise every 5 s) and blocks keyboard and mouse with low-level hooks. Naming: Linux pins evdev input devices and DRM outputs (with the firmware they run); Windows pins its monitors. macOS names neither: its window server shows an event filter who posted each event (kCGEventSourceUnixProcessID), never which device made it, so the macOS Pier drops every event its own process did not post, with nothing to pin; a virtual HID keyboard cannot be told from the desk's, so input_backend virtual_hid keeps a private desk's displays dark and reports its input live (and fails the configuration when privacy.desk is required). The policy is shared (arcen_session::deskside, arcen_session::console_session::desk_privacy)."
+earned_by = "Darkening: Linux sets every CRTC's RandR gamma ramp to zero (journalled, restored byte for byte) and grabs the seat's evdev devices (EVIOCGRAB); macOS gives each display an all-zero transfer table, keeping the table it had, and runs an event tap (CGDisplayRestoreColorSyncSettings does not lift a table set while the session is locked, so a display it leaves dark gets its kept table back, shared tables_to_give_back); Windows cannot (GDI's SetDeviceGammaRamp silently refuses an all-black ramp, per its documentation), so it serves the session on a virtual display or a head with nothing connected, detaches every other monitor from the desktop with SetDisplayConfig under the display lease's recovery journal, proves no lit output has a monitor physically connected behind it (NVAPI display flags, software-enumerated indirect adapters), keeps proving it off the media path while the Deck is attached (the probe stalls capture on NVIDIA drivers, so the shared DeskWatch reads the CCD topology and NVAPI's cached connection state every second and runs the whole proof at once on a change, otherwise every 5 s) and blocks keyboard and mouse with low-level hooks. Naming: Linux pins evdev input devices and DRM outputs (with the firmware they run); Windows pins its monitors. macOS names neither: its window server shows an event filter who posted each event (kCGEventSourceUnixProcessID), never which device made it, so the macOS Pier drops every event its own process did not post, with nothing to pin; a virtual HID keyboard cannot be told from the desk's, so input_backend virtual_hid keeps a private desk's displays dark and reports its input live (and fails the configuration when privacy.desk is required). The policy is shared (arcen_session::deskside, arcen_session::console_session::desk_privacy)."
 code = [
   { path = "hosts/linux/src/deskside.rs", symbol = "deskside" },
   { path = "hosts/windows/src/deskside.rs" },
@@ -636,6 +637,31 @@ code = [
   { path = "shared/session/src/console_session/lock_screen_sign_in.rs", symbol = "pub const fn serves_lock_screen" },
   { path = "hosts/macos/src/session.rs", symbol = "fn serves_lock_screen" },
   { path = "hosts/macos/src/main.rs", symbol = "fn hold_handover" },
+]
+decision = "docs/adr/0025-arcen-joins-the-users-session.md"
+
+[[difference]]
+id = "PD-046"
+area = "Deck USB"
+products = ["clients/macos", "clients/windows"]
+difference = "How a Deck gets its USB component. The macOS Deck carries its helper inside the app and registers it when the person asks (Install component…, then Login Items). The Windows Deck's installer installs it as its feature UsbComponent, \"USB support\": on for a fresh install and where it is already installed, off when a Deck without it is updated; Install USB support… adds the feature to the installed Deck with Windows Installer (ADDLOCAL=UsbComponent). The states and words are shared (arcen_usb_bridge::NativeUsbComponentState); only the NotInstalled label and sentence name each system's step."
+earned_by = "macOS registers a privileged launchd helper only through SMAppService from the app that carries it. On Windows a LocalSystem service is created and removed by Windows Installer (ServiceInstall/ServiceControl), and the unprivileged Deck can only ask msiexec, elevated, to add the feature."
+code = [
+  { path = "shared/usb-bridge/src/native_component.rs", symbol = "DeckPlatform::Windows => \"Install USB support…\"" },
+  { path = "clients/windows/usb/client/src/win/mod.rs", symbol = "MsiEnumRelatedProductsW" },
+]
+decision = "docs/adr/0024-windows-deck.md"
+
+[[difference]]
+id = "PD-047"
+area = "session model"
+products = ["hosts/windows"]
+difference = "A consent or credential prompt that an unlocked session shows on its secure desktop reaches the Deck through a LocalSystem bridge on the Windows Pier: `arcen-pier secure-desktop`, started by the broker in the agent's session for the agent's life, copies the secure desktop into a read-only feed the capture engine encodes, replays there the input the agent could not inject, and holds the desk's input there while desk privacy holds it (shared `console_session::secure_prompt`). The Linux and macOS Piers need no bridge: polkit's authentication agent and the macOS authorization dialog are drawn in the user's own session and reach the Deck with it."
+earned_by = "Windows User Account Control draws its prompt on the secure desktop (winsta0\\Winlogon) while PromptOnSecureDesktop is on, which is the default; only LocalSystem may open that desktop. DXGI DuplicateOutput answers E_ACCESSDENIED unless the caller runs as LOCAL_SYSTEM, Windows.Graphics.Capture delivers nothing, and SendInput from the user's desktop reaches nothing while it has the input."
+code = [
+  { path = "shared/session/src/console_session/secure_prompt.rs", symbol = "pub const fn prompt_phase" },
+  { path = "hosts/windows/src/secure_desktop.rs", symbol = "fn run_bridge" },
+  { path = "hosts/capenc/src/secure_feed.rs", symbol = "fn serve" },
 ]
 decision = "docs/adr/0025-arcen-joins-the-users-session.md"
 
@@ -944,6 +970,44 @@ code = [
   { path = "shared/usb-bridge/src/hid_admission.rs", symbol = "pub fn classify_captured_device" },
   { path = "shared/usb-bridge/src/hid_view.rs", symbol = "pub struct HidView" },
   { path = "shared/deck-core/src/hid_devices.rs", symbol = "pub fn device_list" },
+]
+
+[[gap]]
+id = "GAP-062"
+area = "keyboard"
+products = ["clients/macos"]
+difference = "To a Windows or Linux host that reconciles lock states (`input_capabilities.lock_states`), the Windows Deck states its Caps Lock with every key event (`key_event.caps_lock_on`, shared `DeckInputEvent::CapsLock`), so the host's Caps Lock is set before the key and a letter typed under Caps Lock goes as its key (shared `HostKeyPositions::types_same_with_caps_lock`): an application's single-letter shortcuts see the key, as from a desk keyboard. The macOS Deck states no lock state, so in Automatic typing a letter typed under Caps Lock still goes as committed text (Shift and the upper-case character on the host)."
+why_open = "Not implemented yet: egui does not report Caps Lock; the macOS Deck would read it from the key event's modifier flags (`NSEventModifierFlagCapsLock`), set `KeyStroke::caps_lock` and send `caps_lock_on` on its key events, as the Windows Deck does."
+owner = "macOS Client"
+code = [
+  { path = "shared/input/src/text/policy.rs", symbol = "pub fn types_same_with_caps_lock" },
+  { path = "clients/windows/src/input/keyboard.rs", symbol = "fn caps_lock_on" },
+]
+
+[[gap]]
+id = "GAP-063"
+area = "keyboard"
+products = ["hosts/macos", "hosts/linux"]
+difference = "The Windows Pier and a Linux Xorg session whose Caps Lock key types Caps_Lock advertise `input_capabilities.lock_states` (they set their locks to a key event's `caps_lock_on` before the key), so a Windows Deck sends a letter typed under Caps Lock as its key. The macOS Pier and a Linux Wayland session advertise it `unavailable`: such a letter still reaches them as committed text."
+why_open = "Not implemented yet. The macOS Pier's virtual HID route (the login window, `platform.input_backend = virtual_hid`) ignores `caps_lock_on`, and under Secure Event Input `secure_key_text` gives no string while Caps Lock is on, so the field reads the key code alone, which types the lower case; it would set the virtual keyboard's Caps Lock from `caps_lock_on` and give a posted key under Caps Lock its upper-case string. A Wayland session's agent learns the compositor's keymap only after the hello, and a GNOME xkb option may move Caps Lock; it would advertise once the keymap proves the Caps Lock key types Caps_Lock (a hello field cannot change mid-session, so this needs the keymap before the hello or a later notice)."
+owner = "macOS Host"
+code = [
+  { path = "hosts/macos/src/session.rs", symbol = "lock_states: InputCapabilityAvailability::Unavailable" },
+  { path = "hosts/macos/src/input/mod.rs", symbol = "fn secure_key_text" },
+  { path = "hosts/linux/src/input/mod.rs", symbol = "pub fn lock_states_capability" },
+]
+
+[[gap]]
+id = "GAP-064"
+area = "displays"
+products = ["hosts/linux"]
+difference = "The Windows Pier, and the Linux Pier on a GNOME Wayland desktop, apply the Deck's Remote UI scale to each display (the Linux Pier sets each Mutter virtual output to the scale the shared `arcen_outputs::choose_output_scale` picks from the Deck display's size); the Linux Pier on an Xorg desktop does not: the Deck display's millimetres reach only the generated EDID, and GNOME on Xorg chooses 100% or 200% for itself."
+why_open = "Not implemented yet: an Xorg session would need its window scale (1 or 2) and text scaling factor chosen in shared `arcen_outputs::ui_scale` from the Deck's size and set for the session (GNOME's interface settings or `GDK_SCALE`/`GDK_DPI_SCALE`) before the desktop starts. Reporting the applied scale back to the Deck, as the Windows Pier does, would need a hello field. Meanwhile HiDPI streaming off makes the remote interface roughly twice as large."
+owner = "Linux Host"
+code = [
+  { path = "hosts/linux/src/session/launcher.rs", symbol = "pub(crate) struct SessionDisplayMsg" },
+  { path = "hosts/linux/src/session/wayland/remote.rs", symbol = "fn output_scale" },
+  { path = "shared/outputs/src/ui_scale.rs", symbol = "pub fn choose_output_scale" },
 ]
 
 # --- Capability matrix ----------------------------------------------------------

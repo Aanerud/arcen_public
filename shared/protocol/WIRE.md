@@ -517,6 +517,27 @@ letters, digits or `_`; anything else is shown as no reason).
   omits it, and the Deck shows no per-display host line. Every Pier (Linux,
   Windows, macOS) fills it for a multi-monitor session.
 
+### Host notice (`HealthStatsMsg.host_notice`, optional)
+
+`HealthStatsMsg.host_notice: Option<String>` (absent when there is nothing to
+name) carries a condition at the host that the Deck names while it lasts, as a
+stable token:
+
+- `secure_prompt`: Windows shows a secure prompt (User Account Control on the
+  secure desktop) in the joined session, and the Pier's secure-desktop bridge
+  serves it. The Deck shows the prompt and can answer it.
+- `secure_prompt_unserved`: a secure prompt has the input and nothing serves it
+  (no bridge, or one that ended). The Deck keeps its last picture, its input
+  reaches nothing, and the prompt is answered only at the host; the picture
+  returns when it closes.
+
+Absent means no notice: a Deck clears what it showed. Receivers map the tokens
+they know (`arcen_session::console_session::secure_prompt::HostNotice::from_token`)
+to their own words and ignore a token they do not know.
+
+- Compatibility: no version bump. An old Deck ignores the field; an old Pier,
+  and every Linux and macOS Pier, omits it.
+
 ### Modeled in Rust today (Tier A)
 `quality_settings`, `auth_request`, `auth_response` (+ `monitors[]` of
 `ClientMonitor`, `displays_mode`, optional `session_log_id`), `auth_result`,
@@ -688,7 +709,13 @@ replaced at the host edge. These optional fields are additive, so
 - `caps_lock_on`, `num_lock_on`, and `scroll_lock_on` are optional. An omitted
   field means the client cannot observe that lock state; `false` specifically
   means known-off. Hosts must not treat omission as false. Older boolean
-  payloads continue to deserialize as known values.
+  payloads continue to deserialize as known values. A host sets its locks
+  to the stated values before it types the key. A lock key's own event
+  states that lock as it is after the key's own toggle, so a host does not
+  set that lock before the key (it would toggle twice); the next key event
+  sets it if the two still differ. A client states lock values only to a
+  host whose hello says `input_capabilities.lock_states = "available"`
+  (below).
 
 These fields are additive/optional JSON changes, so `PROTOCOL_VERSION` remains 3.
 
@@ -772,6 +799,26 @@ a lone Windows-key tap still opens Start. A client then sends nothing extra;
 for a host without it (`unknown`, older Windows Piers) the Deck taps Control
 before the release instead. The Windows Pier advertises `available`; the
 Linux and macOS Piers `unavailable`; clients leave it `unknown`.
+
+### Lock states a host reconciles (additive)
+
+`InputCapabilitiesMsg.lock_states` (`supports_lock_states_v1`), omitted while
+`unknown`. A host that says `available` sets its Caps, Num and Scroll Lock to
+the values a `key_event` states, from the locks its desktop really has, before
+it types the key, and never sets a lock before that lock's own key. Only then
+does a client state its locks: a host that predates the field toggled a lock
+key's own lock twice (a Linux Xorg Pier up to 0.22.2), which inverted the case
+of what followed. With it, the Windows Deck states its Caps Lock on every key
+and sends a letter typed under Caps Lock as its key, as a desk keyboard
+would, instead of as committed text. A host says `available` only where
+pressing its Caps Lock key provably sets Caps Lock: on a layout or option
+that remaps that key (`caps:escape`, `ctrl:nocaps`, Colemak) setting it would
+type Escape, Control or Backspace instead. The Windows Pier and a Linux Xorg
+session whose Caps Lock key types `Caps_Lock` advertise `available`; a Linux
+Wayland session (its compositor's keymap arrives after the hello) and the
+macOS Pier (its virtual HID route ignores lock states, and Secure Event Input
+reads a posted key's string without Caps Lock) `unavailable`; clients leave
+it `unknown`.
 
 ### Host platform (additive)
 
@@ -1385,6 +1432,10 @@ legacy `common/session_fsm.py` contract.
 
 ## Changelog
 
+- **2026-12-01 — lock states a host reconciles (additive)** — Add
+  `InputCapabilitiesMsg.lock_states` (omitted while unknown) and
+  `supports_lock_states_v1`. A client states `caps_lock_on` only to a host
+  that says `available`. No version bump.
 - **2026-11-26 — confirmed change of account (additive, capability-gated)**
   — Add `AuthResponse.account_switch_v1` (default `false`, omitted when
   false) and the control messages `account_switch_offer`,
