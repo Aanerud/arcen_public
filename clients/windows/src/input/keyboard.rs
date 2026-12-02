@@ -25,7 +25,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmReleaseContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ToUnicodeEx,
+    GetKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ToUnicodeEx, VK_CAPITAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageTime, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, TranslateMessage, WM_CHAR,
@@ -543,7 +543,18 @@ impl Keyboard {
             pressed,
             repeat,
         };
-        let mut frame = vec![DeckTextEvent::Key(self.input.text_stroke(event))];
+        // One reading for the key event and the text policy, stated with
+        // every key (the session's windows share one session): a host that
+        // sets its locks from key events has Caps Lock as here before it
+        // types the key, so a letter typed under Caps Lock goes as the key,
+        // as from a desk keyboard. Any other host gets no lock state.
+        let mut stroke = self.input.text_stroke(event);
+        if self.facts.is_some_and(|facts| facts.lock_states) {
+            let caps_lock = caps_lock_on();
+            events.push(InputEvent::CapsLock(Some(caps_lock)));
+            stroke.caps_lock = caps_lock;
+        }
+        let mut frame = vec![DeckTextEvent::Key(stroke)];
         if let Some(text) = text {
             frame.push(DeckTextEvent::Text(text));
         }
@@ -607,6 +618,14 @@ impl Keyboard {
             self.text.composing(),
         ));
     }
+}
+
+/// Whether Caps Lock is on, as this thread's key state has it for the key
+/// message being handled (a Caps Lock press included: its toggle is in).
+fn caps_lock_on() -> bool {
+    // SAFETY: a plain read of this thread's key state.
+    let state = unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) };
+    state & 1 != 0
 }
 
 /// Removes and returns the characters `TranslateMessage` queued for the key
@@ -756,6 +775,7 @@ mod tests {
             precise_scroll: true,
             text_commit: true,
             unicode_text: true,
+            lock_states: false,
         };
         let truth = HostTextTruth {
             text_commit: true,

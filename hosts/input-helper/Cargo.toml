@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-input-helper"
-version = "0.22.2"
+version = "0.22.3"
 edition = "2021"
 description = "Arcen Linux input helper."
 publish.workspace = true

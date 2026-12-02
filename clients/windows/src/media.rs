@@ -74,6 +74,14 @@ impl WindowSink {
             closed: false,
         }
     }
+
+    fn frames_in_flight(&self) -> u64 {
+        if self.closed {
+            0
+        } else {
+            self.inner.frames_in_flight()
+        }
+    }
 }
 
 impl std::fmt::Debug for WindowSink {
@@ -421,6 +429,17 @@ impl MediaSession {
                 .saturating_add(delta.dropped_stale);
         }
         self.telemetry.record_presenter_superseded(superseded);
+        // Frames still waiting for their outcome count in the window that
+        // learns it, not as unpresented in this one.
+        let in_flight = [&self.eight_bit, &self.ten_bit]
+            .iter()
+            .map(|sink| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .frames_in_flight()
+            })
+            .sum();
+        self.telemetry.note_frames_in_flight(in_flight);
         // As the macOS Deck does after its presenters' pass, while the
         // statistics are live.
         let statistics_live = self.statistics_live.observe(confirmed, unconfirmed);
@@ -480,13 +499,16 @@ impl MediaSession {
         (self.frames_submitted, self.frames_confirmed)
     }
 
-    /// The window was minimised, hidden or restored.
+    /// The window was minimised, hidden or restored. Session health does
+    /// not judge presentation while the video cannot be seen (shared
+    /// `ClientTelemetry::note_video_hidden`, as on the Mac).
     pub fn set_visible(&self, visible: bool) {
         for sink in [&self.eight_bit, &self.ten_bit] {
             sink.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .set_surface_visible(visible);
         }
+        self.telemetry.note_video_hidden(!visible);
     }
 
     /// The worker has stopped (the session ended or failed); the reason is

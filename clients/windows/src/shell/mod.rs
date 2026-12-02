@@ -242,6 +242,9 @@ struct DeckWindow {
     refresh_period: Option<Duration>,
     /// The display the window was last noted on (`\\.\DISPLAYn`'s `n`).
     display: Option<u32>,
+    /// Whether nothing of the window could be seen when last asked
+    /// ([`window_hidden`]).
+    video_hidden: bool,
     window: Arc<Window>,
 }
 
@@ -278,6 +281,31 @@ fn build_event_loop(
     let event_loop = builder.build()?;
     event_loop.listen_device_events(DeviceEvents::Never);
     Ok(event_loop)
+}
+
+/// Whether nothing of `window` can be seen: minimised, hidden, or cloaked
+/// by DWM (on another virtual desktop). winit reports none of these as
+/// `Occluded` on Windows, and a flip-model swapchain never returns
+/// `DXGI_STATUS_OCCLUDED`, so the Deck asks the window itself.
+fn window_hidden(window: &Window) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let Ok(hwnd) = hwnd_of(window) else {
+        return false;
+    };
+    let mut cloaked = 0_u32;
+    unsafe {
+        IsIconic(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || (DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                std::ptr::addr_of_mut!(cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0)
+    }
 }
 
 fn hwnd_of(window: &Window) -> Result<windows::Win32::Foundation::HWND, String> {
@@ -374,6 +402,7 @@ impl Shell {
             pacer: PassPacer::default(),
             refresh_period: refresh_period_of(&window),
             display: None,
+            video_hidden: false,
             window,
         })
     }
@@ -387,6 +416,16 @@ struct ShownPass {
 }
 
 impl DeckWindow {
+    /// Tells the session whether its video can be seen, when that
+    /// changed. The launcher keeps it for a connection that starts or
+    /// resumes later.
+    fn note_video_hidden(&mut self, hidden: bool) {
+        if hidden != self.video_hidden {
+            self.launcher.set_visible(!hidden);
+        }
+        self.video_hidden = hidden;
+    }
+
     /// A UI pass, unless one ran less than a refresh ago: egui asks for two
     /// more passes after every input pass, so a pass asked for sooner is
     /// held until then and carries what arrived meanwhile.
@@ -607,13 +646,12 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             WindowEvent::Resized(size) => {
                 // Minimised: no presents until the window shows again.
-                window
-                    .launcher
-                    .set_visible(size.width > 0 && size.height > 0);
+                let hidden = size.width == 0 || size.height == 0 || window_hidden(&window.window);
+                window.note_video_hidden(hidden);
                 window.pacer.release();
                 window.resized(size);
             }
-            WindowEvent::Occluded(occluded) => window.launcher.set_visible(!occluded),
+            WindowEvent::Occluded(occluded) => window.note_video_hidden(occluded),
             WindowEvent::Moved(_) => {
                 window.refresh_period = refresh_period_of(&window.window);
                 note_display(&self.platform, window);
@@ -666,6 +704,10 @@ impl ApplicationHandler<UserEvent> for Shell {
         let Some(window) = self.window.as_mut() else {
             return;
         };
+        // Minimised, hidden or on another virtual desktop: Windows sends no
+        // event for most of these, so ask after every batch of events.
+        let hidden = window_hidden(&window.window);
+        window.note_video_hidden(hidden);
         let mut commands = menu_bar::drain();
         commands.extend(window.launcher.take_bar_commands());
         for command in commands {

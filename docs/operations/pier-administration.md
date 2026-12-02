@@ -1428,6 +1428,16 @@ On Windows a resumed session keeps the choice its sign-in made, and a
 changed Deck setting applies from the next sign-in; on Linux each returning
 Deck's own choice applies, also to a session held for its resume.
 
+On a virtual machine, desk privacy cannot cover the hypervisor's or VDI
+platform's console: it can always show the guest's screen, and nothing inside
+the guest can stop it. Arcen does not claim that console is private: desk
+privacy covers the monitors and input at a physical desk only, and the pinned
+deskside policy refuses on a virtual machine (see
+[Deskside privacy boundary](../security/trust-boundaries.md#deskside-privacy-boundary)).
+Protect that console on the platform,
+with its console access permissions, or with a virtual GPU profile that has no
+console display.
+
 ### Automatic Deck policy and administrator overrides
 
 Production Deck users choose one complete streaming preset: **Auto**, **Speed**,
@@ -1915,7 +1925,7 @@ Key lifecycle event IDs:
 | 1100 | `SESSION_AUTH_OK` | OS authentication and identity binding succeeded. |
 | 1101 | `SESSION_AUTH_FAIL` | Authentication failed. |
 | 1102 | `SESSION_STREAM_START` | Media/input streaming active. |
-| 1103 | `SESSION_END` | Clean session end; on a Windows Pier `reason_class` `signed_out` or `host_shutdown` when Windows ended the session under a live Deck. |
+| 1103 | `SESSION_END` | Clean session end; on a Windows Pier `reason_class` `signed_out` or `host_shutdown` when Windows ended the session under a live Deck; on a Linux Pier `host_shutdown` when the service stops (`systemctl stop`, a reinstall) under a live Deck. |
 | 1104 | `SESSION_INTERRUPTED` | Transport or component failure. |
 | 1108 | `RESUME_HOLD_ENDED` | A desktop held for its Deck's resume was let go without a resume; `reason_class` says why (`resume_window_expired`, `resume_refused`, `native_session_ended`, `same_user_reattached`, `fresh_sign_in`, `pier_stopping`, `owner_failed`, `other_product_client`, `other_product_started`, `desk_took_over`), `held_ms` for how long. |
 | 1109 | `SESSION_HANDOVER` | What became of a sign-in to a desktop that another connection or account held, and of a confirmed change of account; `reason_class` says which (`reused_desktop`, `remote_busy`, `state_unknown`, `switch_unsupported`, `switch_offered`, `switch_in_progress`, `switch_cancelled`, `switch_stale`, `switch_expired`, `switch_rejected`, `logout_requested`, `logout_vetoed`, `logout_timed_out`, `logout_failed`, `logout_completed`, `new_login_failed`), `attachment` how the Deck came (`connect`, `transport_resume`, `account_switch`, `login_handover`) and `remote_client` which client a refusal names (`arcen`, `foreign`, or `owning_product` for the client of the product that holds the desktop). A logout request is never logged as a completed logout. |

@@ -137,10 +137,23 @@ every monitor's frames together, against the sum of every monitor's own
 served rate (a 30 Hz and a 120 Hz Deck display owe 150 a second, not twice
 the primary's rate), each monitor owing what its own capture proved (two
 still monitors owe nothing but their keepalives; a busy monitor that proved
-nothing owes its whole target). `health_stats.fps_target` and `fps_actual`
-stay per stream, the rate a Deck paces each monitor by; the Pier's `HEALTH_*`
-events and `HEALTH_SNAPSHOT` report the session's totals, which is what was
-judged. `health_stats.monitors` gives each monitor's own served and sent
+nothing owes its whole target). Each monitor brings its own one-frame
+window slack and idle floor, so two still monitors are judged like two still
+desktops. A window that still sends frames is `critical` only when it falls
+five frames a second or more short on each monitor (`FPS_CRITICAL_MIN_SHORTFALL`);
+a smaller, low-motion shortfall (3 of 5 changed frames) is at most
+`degraded`. Each monitor is also judged on its own: one that sends nothing
+in a window while its screen changes (more than two changed frames a
+second, or unproven) makes the window `critical`, whatever the others send. `health_stats.fps_target` and `fps_actual`
+stay per stream, the rate a Deck paces each monitor by, and so do
+`HEALTH_SNAPSHOT`'s `fps_target` (the rate each monitor is served at: 30 for
+two monitors at a 30 fps contract), `fps_actual` and `fps_content`, with
+`outputs` the number of monitors. The `HEALTH_DEGRADED`/`HEALTH_CRITICAL`
+`value` and `threshold` are the session's totals, which is what was judged.
+`HEALTH_SNAPSHOT`'s `overall_state` is the session's committed state, the
+one the last `HEALTH_*` event reported, with its `dominant_cause` while it
+is degraded or critical; `window_state` is the last window's own assessment,
+which two windows in a row must confirm before it is committed. `health_stats.monitors` gives each monitor's own served and sent
 rate; a monitor that sent below what its content owed for two windows
 running carries `limited_by: host_shortfall`, the Pier logs it at WARN
 (`a monitor delivers below what its content owed`, with `owed_fps` and
@@ -340,6 +353,19 @@ against Level-0 log output, you will never see it fire.
 | 1902 | `PERMISSION_REVOKED` | permission | failed | warning | 1 | investigate (gated, §3.2) |
 | 1903 | `PERMISSION_PENDING` | permission | started | information | 2 | audit-only |
 
+**The session summary on `SESSION_END` and `SESSION_INTERRUPTED`.** Both
+events carry, at every logging level including 0, a compact summary of the
+session so a level-0 log still says who connected with what and how it went:
+`deck` (the Deck's platform, `macos`, `windows`, `linux` or `other`, from
+the build identity it advertised, and its release when that is a version
+string: `windows/0.22.3`), `monitors_requested` (what the Deck's sign-in asked
+for) and `monitors_served`, `text_commits` (committed-text messages
+received, a count only: their text is never logged), `caps_lock_used`
+(whether any key event reported Caps Lock on), and `worst_health` with
+`worst_health_cause` (the worst state a `HEALTH_*` event committed, and the
+cause it named). A field the Pier cannot tell is left out, never reported as
+zero; a Deck that advertises no build identity has no `deck` field.
+
 ## 4. Where the records live
 
 ### 4.1 Linux (Pier)
@@ -380,7 +406,19 @@ against Level-0 log output, you will never see it fire.
   land under `logs\archive` (broker) and `logs\archive\sessions`
   (per-session), named `arcen-pier-<unix-epoch>[-<n>].log` and
   `arcen-session-agent-<sid>-<unix-epoch>[-<n>].log` respectively (the
-  `-<n>` numeric suffix only appears on a same-second collision).
+  `-<n>` numeric suffix only appears on a same-second collision). The
+  active log's age is its creation time, which a new log after an archive
+  sets to now (before 0.22.3 NTFS file-name tunnelling gave it the
+  archived file's, and every Pier start archived the log again). An
+  archive's age, for retention, is the time since its last record.
+- Size in a listing: the broker and each agent hold their log open, and
+  NTFS shows a file's size and last-write time in a directory listing
+  (`dir`, Explorer, `Get-ChildItem`) only as of the last flush or close.
+  Since 0.22.3 the Pier flushes its logs to disk at most every 10 s while
+  it writes, so a listing lags by about that much; before, an active log was
+  listed at 0 bytes and its start time for as long as the Pier ran, though
+  it was being written. `Get-Item`, `Get-Content` and the support bundle
+  always read the real size.
 - Reload: `sc.exe control ArcenPier 201` (reload configured profile/QoS) or
   `sc.exe control ArcenPier 200` (temporary Level 3 debug) — see §1.2.
 - Native mirror — Windows Event Log: provider `ArcenPier`, channel

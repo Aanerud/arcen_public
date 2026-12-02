@@ -75,6 +75,8 @@ struct State {
     gestures: bool,
     sequence: u64,
     last_keyboard_ns: u64,
+    /// The Deck's Caps Lock, stated on every key event (`None`: unknown).
+    caps_lock: Option<bool>,
     /// The last legacy pointer position sent: normalized and host pixels.
     last_pointer: Option<(f64, f64, i32, i32)>,
     relative: bool,
@@ -203,6 +205,7 @@ impl SessionInput {
     pub fn input(&self, monitor: Option<SessionMonitorId>, event: DeckInputEvent) {
         match event {
             DeckInputEvent::Keys(edges) => self.keys(&edges),
+            DeckInputEvent::CapsLock(on) => self.lock().caps_lock = on,
             DeckInputEvent::Reset { reason } => {
                 let reset = KeyResetModifiersMsg {
                     reason: reason.to_owned(),
@@ -263,7 +266,7 @@ impl SessionInput {
                     scan_code: edge.qt_key,
                     pressed: edge.pressed,
                     modifiers: edge.modifiers,
-                    caps_lock_on: None,
+                    caps_lock_on: state.caps_lock,
                     num_lock_on: None,
                     scroll_lock_on: None,
                     server_x,
@@ -824,6 +827,32 @@ mod tests {
         );
         assert!(values[1]["timestamp_ns"].as_u64() < values[2]["timestamp_ns"].as_u64());
         assert!(local.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_events_state_the_decks_caps_lock_once_it_is_known() {
+        let (input, mut receiver, _local) = session();
+        input.set_legacy_frame(1920, 1080).unwrap();
+        let sink = input.sink(None);
+        sink.input(DeckInputEvent::Keys(vec![edge(0x41, true)]));
+        sink.input(DeckInputEvent::CapsLock(Some(true)));
+        sink.input(DeckInputEvent::Keys(vec![
+            edge(0x41, false),
+            edge(0x42, true),
+        ]));
+        sink.input(DeckInputEvent::CapsLock(Some(false)));
+        sink.input(DeckInputEvent::Keys(vec![edge(0x42, false)]));
+        let values = sent(&mut receiver);
+        let caps: Vec<Option<bool>> = values
+            .iter()
+            .map(|value| {
+                value
+                    .get("caps_lock_on")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .collect();
+        // Unknown is omitted, never sent as off.
+        assert_eq!(caps, [None, Some(true), Some(true), Some(false)]);
     }
 
     #[test]

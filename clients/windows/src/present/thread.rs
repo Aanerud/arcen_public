@@ -56,6 +56,10 @@ pub struct PresenterCounters {
     pub represented: AtomicU64,
     pub failed: AtomicU64,
     pub skipped_hidden: AtomicU64,
+    /// Presents waiting for their outcome (the GPU's work or the frame
+    /// statistics), as the presenter last counted them: a level, not a
+    /// running total.
+    pub in_flight: AtomicU64,
     /// Sum and count of arrival → present latencies, in microseconds.
     pub latency_us_total: AtomicU64,
     pub latency_samples: AtomicU64,
@@ -385,6 +389,15 @@ impl PresenterHandle {
         self.shared.presented_any.load(Ordering::Relaxed)
     }
 
+    /// Frames this presenter holds without an outcome yet: one waiting in
+    /// the slot, and presents waiting for the GPU or the frame statistics
+    /// (`arcen_deck_core::client_telemetry::ClientTelemetry::note_frames_in_flight`).
+    #[must_use]
+    pub fn frames_in_flight(&self) -> u64 {
+        u64::from(lock(&self.shared.slot).frame.is_some())
+            + self.shared.counters.in_flight.load(Ordering::Relaxed)
+    }
+
     /// The mode last applied to the swapchain.
     #[must_use]
     pub fn mode(&self) -> Option<PresentMode> {
@@ -474,6 +487,14 @@ fn poll(owned: &mut Owned, shared: &Shared) {
         .counters
         .unconfirmed
         .fetch_add(unconfirmed, Ordering::Relaxed);
+    note_in_flight(owned, shared);
+}
+
+fn note_in_flight(owned: &Owned, shared: &Shared) {
+    shared
+        .counters
+        .in_flight
+        .store(owned.composer.in_flight() as u64, Ordering::Relaxed);
 }
 
 /// Teardown: queued frames are discarded, never shown late, and
@@ -481,6 +502,7 @@ fn poll(owned: &mut Owned, shared: &Shared) {
 fn stop(owned: &mut Owned, shared: &Shared) {
     lock(&shared.slot).frame = None;
     owned.composer.discard();
+    note_in_flight(owned, shared);
     owned.composer.finish_reads();
     if let Some((tree, owner)) = &owned.tree {
         let _ = lock(tree).hide_swapchain(*owner);
@@ -589,6 +611,7 @@ fn run(mut owned: Owned, shared: &Shared) {
         };
         match result {
             Ok(_) => {
+                note_in_flight(&owned, shared);
                 shared.presented_any.store(true, Ordering::Relaxed);
                 owned.path.after_present(&owned.swapchain, shared.timing());
                 shared.counters.note_present(represent, arrival);

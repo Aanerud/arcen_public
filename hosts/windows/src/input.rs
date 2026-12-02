@@ -941,14 +941,30 @@ mod windows_impl {
             // SAFETY: `inputs` is a valid slice of correctly-initialized INPUTs;
             // cbsize matches the element size.
             let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-            if sent as usize != inputs.len() {
-                tracing::warn!(
-                    target: INPUT,
-                    requested = inputs.len(),
-                    sent,
-                    "SendInput dropped events"
-                );
+            let refused = inputs.len().saturating_sub(sent as usize);
+            if refused == 0 {
+                crate::secure_desktop::note_delivered();
+                return;
             }
+            // On a secure prompt (UAC on the secure desktop) the user's
+            // desktop refuses input; the secure-desktop bridge replays what
+            // Windows did not take there (issue #449).
+            if crate::secure_desktop::forward(&inputs[sent as usize..]) {
+                // The bridge took it: input reaches the prompt again.
+                crate::secure_desktop::note_delivered();
+                return;
+            }
+            // A secure desktop nothing serves: counted once per episode,
+            // not warned per event.
+            if crate::secure_desktop::note_refused(refused) {
+                return;
+            }
+            tracing::warn!(
+                target: INPUT,
+                requested = inputs.len(),
+                sent,
+                "SendInput dropped events"
+            );
         }
 
         fn pointer_abs(&self, x: f64, y: f64) -> (i32, i32) {

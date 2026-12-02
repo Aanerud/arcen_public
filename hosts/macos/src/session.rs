@@ -387,6 +387,9 @@ pub struct Handshake {
     /// `privacy.desk` and the Deck's choice (ADR 0025 §5); `None` at the
     /// login window and in `serve`, where nobody's desktop is shown.
     pub desk_privacy: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+    /// Monitors the Deck's sign-in asked for (its multi-monitor request's,
+    /// or one), for the session summary on `SESSION_END` (#467).
+    pub monitors_requested: u32,
 }
 
 /// The desktop size the Deck asked to be sent.
@@ -1189,6 +1192,10 @@ pub fn server_hello_json_for_multi(
             pc_keys: arcen_input::keyboard::host_keys::advertised_pc_keys(
                 arcen_protocol::messages::HostPlatform::MacOs,
             ),
+            // Not yet: the virtual HID route ignores `caps_lock_on`, and a
+            // posted key's string under Secure Event Input is taken without
+            // Caps Lock (input/mod.rs `secure_key_text`).
+            lock_states: InputCapabilityAvailability::Unavailable,
         },
         tablet_mode_capabilities: TabletModeCapabilitiesMsg {
             local_termination: available,
@@ -1582,6 +1589,10 @@ async fn perform_application_handshake(
         );
     }
     let single_monitor_session = requested_multi_monitor.is_none();
+    let monitors_requested = requested_multi_monitor.as_ref().map_or(
+        1,
+        arcen_protocol::messages::AuthMultiMonitorRequestMsg::monitor_count,
+    );
     let arranged = if single_monitor_session && !lock_screen {
         requested_desktop.arrange(
             advertised.display_id,
@@ -1795,6 +1806,7 @@ async fn perform_application_handshake(
     };
 
     Ok(Handshake {
+        monitors_requested,
         fps,
         frame_rate: stream_rate,
         motion_priority,

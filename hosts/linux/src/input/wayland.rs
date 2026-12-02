@@ -1516,6 +1516,7 @@ impl WaylandInjector {
     ///
     /// When the connection is down or its queue collapsed.
     pub fn text_commit(&mut self, message: &TextCommitMsg) -> Result<(), InputError> {
+        self.stats.note_text_commit();
         let refuse = |injector: &Self, reason| {
             send_notice(&injector.notices, &text_refusal_notice(message, reason));
         };
@@ -1748,6 +1749,7 @@ impl WaylandInjector {
     }
 
     pub fn key_event(&mut self, message: &KeyEventMsg) -> Result<(), InputError> {
+        self.stats.note_caps_lock(message.caps_lock_on);
         let unmapped = self.submit(|planner| {
             let plan = planner.key_event(message);
             Ok((plan.commands, plan.unmapped))

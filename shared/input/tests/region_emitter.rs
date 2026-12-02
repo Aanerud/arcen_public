@@ -359,6 +359,142 @@ fn release_all_clears_client_state_but_keeps_the_sequence_monotonic() {
     assert_eq!(shape(&resumed), vec![(REGION_POINTER_ENTER, 4, false)]);
 }
 
+/// #462: a Deck that let go of everything (`release_all`, on a window focus
+/// change) enters again where the pointer is now, while the host still
+/// holds its focus at the old position. The host takes the re-enter, so the
+/// click that follows is pressed and released there instead of being
+/// refused as "not the latest pointer position" and then "not held".
+#[test]
+fn a_click_after_the_deck_let_go_reaches_a_host_that_kept_its_focus() {
+    let regions = regions();
+    let mut emitter = RegionInputEmitter::new();
+    let mut host = RegionInputPipeline::new(regions.clone(), IdentityMapper);
+    let send = |messages: Vec<RegionInputWireMessage>,
+                host: &mut RegionInputPipeline<IdentityMapper>| {
+        for message in &messages {
+            host.apply(message.as_ref()).unwrap();
+        }
+    };
+
+    send(
+        emitter
+            .pointer_motion(&regions, position(1, 60, 60), 9_000)
+            .unwrap(),
+        &mut host,
+    );
+    send(
+        vec![
+            emitter
+                .pen(&regions, pen_sample(position(1, 60, 60)), 9_001, false)
+                .unwrap(),
+        ],
+        &mut host,
+    );
+    let _ = emitter.release_all();
+
+    let click = [
+        emitter
+            .pointer_button(&regions, position(1, 61, 62), 1, true, 9_002)
+            .unwrap(),
+        emitter
+            .pointer_button(&regions, position(1, 61, 62), 1, false, 9_003)
+            .unwrap(),
+    ]
+    .concat();
+    assert_eq!(
+        shape(&click),
+        vec![
+            (REGION_POINTER_ENTER, 3, false),
+            (REGION_POINTER_BUTTON, 4, false),
+            (REGION_POINTER_BUTTON, 5, false),
+        ]
+    );
+    send(click, &mut host);
+    assert_eq!(host.state().held_buttons().count(), 0);
+    assert_eq!(
+        host.state().latest_pointer_position(),
+        Some(position(1, 61, 62))
+    );
+    assert_eq!(host.state().last_sequence(), 5);
+
+    // Into the other region: still a re-enter, and the host follows.
+    let crossed = emitter.release_all();
+    assert!(crossed.had_focus);
+    send(
+        emitter
+            .pointer_button(&regions, position(2, 240, 240), 1, true, 9_004)
+            .unwrap(),
+        &mut host,
+    );
+    assert_eq!(
+        host.state().active_pointer_region(),
+        Some(RegionId::new(2).unwrap())
+    );
+    assert_eq!(host.state().held_buttons().collect::<Vec<_>>(), vec![1]);
+}
+
+/// #462 follow-up: a client that lets go of its state leaves first, at the
+/// latest position, so a host that refuses an enter while focused (Piers
+/// from before the re-enter rule) takes the next enter and its click.
+#[test]
+fn a_leave_at_the_latest_position_ends_the_hosts_focus_before_letting_go() {
+    let regions = regions();
+    let mut emitter = RegionInputEmitter::new();
+    assert_eq!(
+        emitter.pointer_leave_at_latest(&regions, 9_000).unwrap(),
+        None,
+        "nothing to leave before the pointer entered"
+    );
+    let mut host = RegionInputPipeline::new(regions.clone(), IdentityMapper);
+    let mut sent = emitter
+        .pointer_button(&regions, position(1, 60, 60), 1, true, 9_001)
+        .unwrap();
+    sent.extend(
+        emitter
+            .pointer_button_at_latest(&regions, 1, false, 9_002)
+            .unwrap(),
+    );
+    let leave = emitter
+        .pointer_leave_at_latest(&regions, 9_003)
+        .unwrap()
+        .expect("a focused pointer leaves");
+    assert_eq!(
+        shape(&[leave.clone()]),
+        vec![(REGION_POINTER_LEAVE, 4, false)]
+    );
+    assert_eq!(
+        leave.decode().unwrap().position(),
+        position(1, 60, 60),
+        "the leave is where the host's pointer is"
+    );
+    sent.push(leave);
+    assert!(!emitter.state().is_focused());
+    let _ = emitter.release_all();
+    assert_eq!(
+        emitter.pointer_leave_at_latest(&regions, 9_004).unwrap(),
+        None
+    );
+    sent.extend(
+        emitter
+            .pointer_button(&regions, position(2, 240, 240), 1, true, 9_005)
+            .unwrap(),
+    );
+    assert_eq!(
+        shape(&sent[sent.len() - 2..]),
+        vec![
+            (REGION_POINTER_ENTER, 5, false),
+            (REGION_POINTER_BUTTON, 6, false)
+        ]
+    );
+    for message in &sent {
+        if matches!(message, RegionInputWireMessage::PointerEnter(_)) {
+            assert!(!host.state().is_focused(), "an enter while focused");
+        }
+        host.apply(message.as_ref()).unwrap();
+    }
+    assert_eq!(host.state(), emitter.state());
+}
+
 #[test]
 fn an_emitter_continues_an_existing_session_sequence() {
     let regions = regions();

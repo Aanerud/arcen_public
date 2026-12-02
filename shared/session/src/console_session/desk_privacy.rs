@@ -97,6 +97,21 @@ pub fn transfer_table_is_dark(entries: &[f32]) -> bool {
             .all(|entry| entry.is_finite() && *entry <= DARK_TABLE_LIMIT)
 }
 
+/// A display's red, green and blue transfer tables.
+pub type TransferTables = [Vec<f32>; 3];
+
+/// The tables a display is given back when the system's own restore left
+/// it dark: the ones it had before it was darkened, kept while they were
+/// lit. `None` when none were kept, or what was kept is dark itself: the
+/// display is then left to the system's restore rather than given a guess,
+/// which would lose its calibration and Night Shift. macOS measured:
+/// `CGDisplayRestoreColorSyncSettings` does not lift a table set while the
+/// session is locked, and the table outlives the process that set it (#456).
+#[must_use]
+pub fn tables_to_give_back(kept: Option<TransferTables>) -> Option<TransferTables> {
+    kept.filter(|tables| !tables.iter().any(|table| transfer_table_is_dark(table)))
+}
+
 /// How the Deck's input reaches the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeckInputRoute {
@@ -2060,6 +2075,19 @@ mod tests {
         assert!(!transfer_table_is_dark(&[0.0, f32::NAN]));
         let identity: Vec<f32> = (0..256_u16).map(|i| f32::from(i) / 255.0).collect();
         assert!(!transfer_table_is_dark(&identity));
+    }
+
+    #[test]
+    fn a_display_gets_its_kept_tables_back_and_never_a_guess() {
+        let kept: TransferTables = [
+            vec![0.0, 0.5, 0.9],
+            vec![0.0, 0.4, 1.0],
+            vec![0.0, 0.6, 0.8],
+        ];
+        assert_eq!(tables_to_give_back(Some(kept.clone())), Some(kept));
+        assert_eq!(tables_to_give_back(None), None);
+        let dark: TransferTables = [vec![0.0; 4], vec![0.0; 4], vec![0.0; 4]];
+        assert_eq!(tables_to_give_back(Some(dark)), None);
     }
 
     #[test]

@@ -138,7 +138,15 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   the console if it will not lock), then the speakers. Whether to lock is the
   shared `Departure::locks_session`: never on a same-account takeover
   (`OwnerCommand::TakenOver`, displaced incumbent) or a changed session.
-  Keep every relay exit setting its `Departure`.
+  Keep every relay exit setting its `Departure`. A display journal the
+  agent and its watchdog could not replay (the Deck left while the secure
+  desktop held the input, #459: Windows refuses the session's processes
+  `SetDisplayConfig`) is replayed before the lock by
+  `restore_displays_as_system` (`console_recovery::restore_behind_lock`,
+  LocalSystem). A same-account sign-in that waited for the hand-back and
+  finds its session locked unlocks it through the Credential Provider with
+  its own credential (`settle_taken_over_session`), as a sign-in to a
+  locked session does; it is refused only when the session changed hands.
 - Lock first when the desk must not see the session (shared
   `console_session::hand_back_order`): under `privacy.desk = "required"`, or
   for a session already locked, `lock_before_agent_exit` detaches the agent
@@ -186,6 +194,27 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   loads user32 gets no console logoff event) writes `SESSION_END`
   (`signed_out` or `host_shutdown`) on `WM_ENDSESSION`. The shared
   `SessionTally` keeps it to one end record per session.
+- A secure prompt (UAC on `winsta0\Winlogon`) in an unlocked session
+  reaches the Deck through `secure_desktop.rs` (ADR 0025 §16, PD-047): the
+  broker starts `arcen-pier secure-desktop --agent-pid N` as LocalSystem in
+  the agent's session for the agent's life. It publishes the input desktop
+  and lock state in a read-only feed (`Local\ArcenSecureDesktop-<agent
+  pid>`), copies the secure desktop into it with GDI while a prompt is up
+  (capenc's `secure_feed.rs` encodes it for DDA and WGC sources), replays
+  the input `Injector::send` could not inject (pipe
+  `arcen-secure-desktop-<agent pid>`, only from that agent's process id,
+  only records the shared `BridgeRecord` accepts), and holds the desk's
+  input there when the agent's desk hooks do. Every decision is the shared
+  `console_session::secure_prompt`. Readers (capenc's and the agent's
+  `arcen_capenc::LiveFeed`) trust a feed only while its heartbeat moves and
+  let it go after `FEED_STALE_MS`; the broker restarts a bridge that ends
+  while its agent lives. Never read the feed or write the pipe without the
+  `LocalSystem` owner check, never write the header outside its sequence
+  lock, never replay on a locked (or unreadable) session, and never let
+  capenc give up its stream on `ACCESS_LOST` to the secure desktop. The
+  agent names the prompt to the Deck (`health_stats.host_notice`), counts
+  refused input once per episode instead of warning per event, and capenc
+  keys the return to the desktop.
 - `audio.local_playback` is the broker's endpoint-mute lease
   (`local_playback.rs`, shared `local_playback::endpoint_*`): every active
   render endpoint muted (loopback still carries the mix), journalled in

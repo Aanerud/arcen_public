@@ -466,6 +466,22 @@ impl LifecycleEmitter {
         }
     }
 
+    /// Reports every sink's loss since the previous call (queue full or
+    /// closed, a failed write or flush) as one `TELEMETRY_DROPPED` record per
+    /// sink and class, routed to every sink but the one that lost it, as the
+    /// Linux Pier does. A log file that stops taking records then says so in
+    /// the Event Log instead of falling silent (#460).
+    pub(crate) fn emit_loss_notices(&self) {
+        let Some(observability) = self.observability.as_ref() else {
+            return;
+        };
+        for delta in observability.drain_loss_deltas() {
+            if let Ok(timestamp) = crate::logging::canonical_timestamp() {
+                let _ = observability.emit_loss_notice(&delta, timestamp);
+            }
+        }
+    }
+
     /// Best-effort emission. Never affects the caller's own outcome.
     pub(crate) fn emit(&self, event: &ValidatedLifecycleEvent) {
         self.emit_context(
@@ -875,6 +891,76 @@ mod tests {
     };
 
     use super::*;
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the log file is gone"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Recorded(Arc<Mutex<Vec<serde_json::Value>>>);
+
+    impl arcen_observability::Sink<arcen_telemetry::CanonicalRecord> for Recorded {
+        fn deliver(
+            &mut self,
+            record: arcen_telemetry::CanonicalRecord,
+        ) -> Result<(), arcen_observability::SinkError> {
+            self.0
+                .lock()
+                .expect("recorded")
+                .push(serde_json::to_value(&record).expect("record"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_log_file_that_stops_taking_records_is_reported_to_the_other_sinks() {
+        let recorded = Recorded::default();
+        let runtime = arcen_observability::ObservabilityBuilder::new(
+            TelemetryRole::Host,
+            TelemetryComponent::new(crate::logging::COMPONENT_BROKER).expect("component"),
+            TelemetryPlatform::Windows,
+            OperationalProfile::Info,
+        )
+        .canonical_writer("canonical_file", FailingWriter)
+        .register_sink("windows_event_log", recorded.clone())
+        .build()
+        .expect("runtime");
+        let handle = runtime.handle();
+        let emitter = LifecycleEmitter::init_process_local(handle.clone());
+        runtime.with_default(|| {
+            tracing::info!(target: crate::logging::NET, "a record the file loses");
+        });
+        handle.flush(Duration::from_secs(5)).expect("flush");
+
+        emitter.emit_loss_notices();
+        handle.flush(Duration::from_secs(5)).expect("flush");
+
+        let notices: Vec<_> = recorded
+            .0
+            .lock()
+            .expect("recorded")
+            .iter()
+            .filter(|record| record["event_name"] == "TELEMETRY_DROPPED")
+            .cloned()
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            notices[0]["fields"]["sink"],
+            "canonical_file:delivery_failure"
+        );
+        runtime
+            .guard()
+            .shutdown(Duration::from_secs(1))
+            .expect("shutdown");
+    }
 
     fn correlation_id() -> CorrelationId {
         CorrelationId::parse_uuid("01234567-89ab-4def-8123-456789abcdef")

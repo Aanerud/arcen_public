@@ -1513,6 +1513,16 @@ impl Drop for AuthResponse {
 impl zeroize::ZeroizeOnDrop for AuthResponse {}
 
 impl AuthResponse {
+    /// Monitors this sign-in asked to be streamed: its multi-monitor
+    /// request's displays, or one without a request (primary only). For
+    /// the Pier's session summary.
+    #[must_use]
+    pub fn requested_monitor_count(&self) -> u32 {
+        self.multi_monitor_v1
+            .as_ref()
+            .map_or(1, AuthMultiMonitorRequestMsg::monitor_count)
+    }
+
     /// Wipes the password, resume holder nonce and resume grant now and
     /// leaves them empty. Dropping the response does the same.
     pub fn wipe_secrets(&mut self) {
@@ -2006,6 +2016,14 @@ pub enum InputCapabilityAvailability {
     Unknown,
 }
 
+impl InputCapabilityAvailability {
+    /// Whether nothing is known (a peer that predates the field).
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
 /// Typed input capability truth carried in client and server hellos.
 ///
 /// The `pen*` fields were added in input v3 and mirror
@@ -2096,6 +2114,18 @@ pub struct InputCapabilitiesMsg {
     /// that predates it and from clients, which leave it unknown.
     #[serde(default, skip_serializing_if = "PcKeysMsg::is_unknown")]
     pub pc_keys: PcKeysMsg,
+    /// From a host: it sets its Caps, Num and Scroll Lock to the states a
+    /// `key_event` gives ([`KeyEventMsg::caps_lock_on`] …) before it types
+    /// the key, from the locks its desktop really has, and never sets a lock
+    /// before that lock's own key. A client states its locks only to a host
+    /// that says `Available`: a host that predates the field (`Unknown`, not
+    /// serialized) may toggle a lock key's own lock twice. Clients leave it
+    /// `Unknown`.
+    #[serde(
+        default,
+        skip_serializing_if = "InputCapabilityAvailability::is_unknown"
+    )]
+    pub lock_states: InputCapabilityAvailability,
 }
 
 /// The PC keys a host injects beyond the main block and F1–F12
@@ -2149,6 +2179,16 @@ pub const fn supports_meta_pointer_mask_v1(capabilities: InputCapabilitiesMsg) -
 pub const fn supports_extended_keys_v1(capabilities: InputCapabilitiesMsg) -> bool {
     matches!(
         capabilities.extended_keys,
+        InputCapabilityAvailability::Available
+    )
+}
+
+/// Whether a host reconciles the lock states a client gives with its key
+/// events ([`InputCapabilitiesMsg::lock_states`]).
+#[must_use]
+pub const fn supports_lock_states_v1(capabilities: InputCapabilitiesMsg) -> bool {
+    matches!(
+        capabilities.lock_states,
         InputCapabilityAvailability::Available
     )
 }
@@ -4371,6 +4411,14 @@ pub struct HealthStatsMsg {
     /// hosts that predate it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitors: Vec<MonitorRateMsg>,
+    /// A condition at the host the Deck should name while it lasts, as a
+    /// stable token (`secure_prompt`: the host shows a secure prompt the
+    /// Deck sees and can answer; `secure_prompt_unserved`: one the Deck
+    /// cannot see, answered only at the host). The Deck maps a token it
+    /// knows to its own words and ignores one it does not. Absent: nothing
+    /// to name (and every older host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_notice: Option<String>,
 }
 
 /// Longest `limited_by` token a [`MonitorRateMsg`] may carry.
@@ -4540,6 +4588,7 @@ impl Default for HealthStatsMsg {
             sample_window_secs: None,
             path: None,
             monitors: Vec::new(),
+            host_notice: None,
         }
     }
 }
@@ -7281,6 +7330,23 @@ mod tests {
         assert!(supports_extended_keys_v1(hello.input_capabilities));
         assert!(!supports_meta_pointer_mask_v1(hello.input_capabilities));
         assert_eq!(serde_json::to_value(&hello).unwrap()["platform"], "windows");
+    }
+
+    #[test]
+    fn lock_states_are_absent_until_a_host_states_them() {
+        let legacy: ServerHelloMsg = serde_json::from_str(r#"{"type":"server_hello"}"#).unwrap();
+        assert!(!supports_lock_states_v1(legacy.input_capabilities));
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value["input_capabilities"].get("lock_states").is_none());
+        let hello: ServerHelloMsg = serde_json::from_str(
+            r#"{"type":"server_hello","input_capabilities":{"lock_states":"available"}}"#,
+        )
+        .unwrap();
+        assert!(supports_lock_states_v1(hello.input_capabilities));
+        assert_eq!(
+            serde_json::to_value(&hello).unwrap()["input_capabilities"]["lock_states"],
+            "available"
+        );
     }
 
     #[test]

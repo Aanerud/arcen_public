@@ -111,6 +111,27 @@ pub(crate) fn token_string_sid(
     sid_string(token_user_sid(&storage))
 }
 
+/// The string SID of the account `process` runs as.
+#[cfg(windows)]
+pub(crate) fn process_user_sid(
+    process: windows::Win32::Foundation::HANDLE,
+) -> Result<String, String> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    let mut token = HANDLE::default();
+    // SAFETY: `process` is live; the out-parameter is valid.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }
+        .map_err(|error| format!("OpenProcessToken: {error}"))?;
+    // SAFETY: a newly opened token, owned here and closed on drop.
+    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    token_string_sid(HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(
+        &token,
+    )))
+}
+
 #[cfg(windows)]
 fn sid_string(sid: windows::Win32::Security::PSID) -> Result<String, String> {
     use windows::core::PWSTR;

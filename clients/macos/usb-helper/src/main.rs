@@ -24,7 +24,9 @@ mod iousbhost;
 mod registry;
 
 use arcen_secure_dir::{DirPolicy, TrustedDir};
-use arcen_usb_bridge::component_ipc::{read_select, CaptureRequest, ComponentInfo, SELECT_WAIT};
+use arcen_usb_bridge::component_ipc::{
+    read_opening, CaptureRequest, ComponentInfo, ComponentOpening, SELECT_WAIT, TAG_INFO,
+};
 use arcen_usb_bridge::component_session::{
     serve_session, SessionEnd, SessionRevocation, SessionStop, UrbCodec,
 };
@@ -54,6 +56,14 @@ const SOCKET_DIRECTORY_MODE: u32 = 0o755;
 /// Sessions served at once: one device each, every one with its own marker
 /// slot for crash recovery.
 const MAX_SESSIONS: usize = 17;
+
+/// Version answers served at once to local users who are not this helper's
+/// client now (another user holds the console): each reads one frame for at
+/// most [`VERSION_ONLY_WAIT`].
+const MAX_VERSION_ONLY: usize = 4;
+/// How long such a connection may take to send its query.
+const VERSION_ONLY_WAIT: Duration = Duration::from_secs(2);
+static VERSION_ONLY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How long one socket write may block before the session is abandoned.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -344,6 +354,31 @@ fn serve(socket_path: &Path, policy: ClientPolicy, backend: Backend) -> Result<(
             };
             let uid = match peer_uid(&stream) {
                 Ok(uid) if policy.permits(uid, console_owner_uid) => uid,
+                // Not this helper's client now (another user holds the
+                // console, or the login window does): a Deck of that user
+                // may still ask which version runs, so that it does not
+                // take a refusal for an outdated helper and restart the
+                // daemon under the console's user. The version is answered;
+                // nothing is captured.
+                Ok(uid) if uid != 0 => {
+                    match VersionOnlyTurn::take() {
+                        Some(turn) => {
+                            scope.spawn(move || {
+                                let _turn = turn;
+                                match answer_version_only(&stream, backend.name()) {
+                                    Ok(true) => eprintln!(
+                                        "arcen-usb-helper: version asked by uid {uid}, not the client now; answered, nothing captured"
+                                    ),
+                                    Ok(false) | Err(_) => eprintln!(
+                                        "arcen-usb-helper: rejected connection from uid {uid}"
+                                    ),
+                                }
+                            });
+                        }
+                        None => eprintln!("arcen-usb-helper: rejected connection from uid {uid}"),
+                    }
+                    continue;
+                }
                 Ok(uid) => {
                     eprintln!("arcen-usb-helper: rejected connection from uid {uid}");
                     continue;
@@ -506,15 +541,15 @@ fn peek_byte(stream: &UnixStream) -> std::io::Result<bool> {
     }
 }
 
-/// The device the Deck asks for: a current Deck writes its request the
-/// moment it connects; an older one sends nothing until the hello and gets
-/// the first attached tablet, as before.
-fn read_request(stream: &UnixStream) -> Result<Option<CaptureRequest>, String> {
+/// What the Deck asks for: a current Deck writes its request (a device,
+/// or this helper's version) the moment it connects; an older one sends
+/// nothing until the hello and gets the first attached tablet, as before.
+fn read_request(stream: &UnixStream) -> Result<Option<ComponentOpening>, String> {
     stream
         .set_read_timeout(Some(SELECT_WAIT))
         .map_err(|error| format!("set socket read timeout: {error}"))?;
     let request = match peek_byte(stream) {
-        Ok(true) => Some(read_select(&mut &*stream)?),
+        Ok(true) => Some(read_opening(&mut &*stream)?),
         Ok(false) => return Err("the Deck closed the connection".to_owned()),
         Err(error)
             if matches!(
@@ -532,6 +567,53 @@ fn read_request(stream: &UnixStream) -> Result<Option<CaptureRequest>, String> {
     Ok(request)
 }
 
+/// One of [`MAX_VERSION_ONLY`] version answers to a local user who is not
+/// the client now, given back when dropped.
+struct VersionOnlyTurn;
+
+impl VersionOnlyTurn {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        VERSION_ONLY
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < MAX_VERSION_ONLY).then_some(running + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for VersionOnlyTurn {
+    fn drop(&mut self) {
+        VERSION_ONLY.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Answers a version query ([`ComponentOpening::Query`]) with this helper's
+/// version and its capture backend.
+fn answer_version(stream: &UnixStream, backend: &str) -> Result<(), String> {
+    let info = ComponentInfo {
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        ..ComponentInfo::legacy(backend)
+    };
+    write_frame(&mut &*stream, TAG_INFO, &info.encode())
+        .map_err(|error| format!("answer the version: {error}"))
+}
+
+/// A connection from a local user who is not the client now: a version
+/// query is answered and nothing else is (a device request gets no answer
+/// and the connection closes). Returns whether it was a query.
+fn answer_version_only(stream: &UnixStream, backend: &str) -> Result<bool, String> {
+    stream
+        .set_read_timeout(Some(VERSION_ONLY_WAIT))
+        .and_then(|()| stream.set_write_timeout(Some(VERSION_ONLY_WAIT)))
+        .map_err(|error| format!("set socket timeouts: {error}"))?;
+    match read_opening(&mut &*stream) {
+        Ok(ComponentOpening::Query) => answer_version(stream, backend).map(|()| true),
+        Ok(ComponentOpening::Select(_)) | Err(_) => Ok(false),
+    }
+}
+
 /// Serves one Deck connection through the shared component session
 /// (`arcen_usb_bridge::component_session`): the device it asked for is
 /// captured, served, and released on every exit path.
@@ -544,7 +626,16 @@ fn handle_client(
     let revocation = Arc::new(SessionRevocation::new());
     // Before the device is captured, so a session is never without it.
     let _revoke = revoke_when_not_permitted(stream, permitted.clone(), Arc::clone(&revocation))?;
-    let request = read_request(stream)?;
+    let request = match read_request(stream)? {
+        // A Deck checking that the helper launchd runs is the one it ships
+        // with: the version, and no capture.
+        Some(ComponentOpening::Query) => {
+            eprintln!("arcen-usb-helper: version asked (slot {slot})");
+            return answer_version(stream, backend.name());
+        }
+        Some(ComponentOpening::Select(request)) => Some(request),
+        None => None,
+    };
     let asked = request
         .clone()
         .unwrap_or_else(|| CaptureRequest::tablet(None, None));
@@ -583,6 +674,7 @@ fn handle_client(
             select: true,
             hold: true,
             serial,
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     } else {
         ComponentInfo::legacy(backend.name())
@@ -642,6 +734,32 @@ fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_who_is_not_the_client_gets_the_version_and_nothing_else() {
+        use arcen_usb_bridge::component_ipc::{read_query_answer, TAG_QUERY, TAG_SELECT};
+        let (mut deck, helper) = UnixStream::pair().expect("socket pair");
+        write_frame(&mut deck, TAG_QUERY, &[]).expect("query");
+        assert_eq!(answer_version_only(&helper, "iousbhost"), Ok(true));
+        let info = read_query_answer(&mut deck).expect("the version is answered");
+        assert_eq!(info.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+
+        // A device request from such a user is not served: no answer at all.
+        let (mut deck, helper) = UnixStream::pair().expect("socket pair");
+        write_frame(&mut deck, TAG_SELECT, &[0; 4]).expect("request");
+        assert_eq!(answer_version_only(&helper, "iousbhost"), Ok(false));
+        drop(helper);
+        assert!(read_query_answer(&mut deck).is_none());
+    }
+
+    #[test]
+    fn version_only_answers_are_bounded() {
+        let turns: Vec<_> = std::iter::from_fn(VersionOnlyTurn::take).take(10).collect();
+        assert_eq!(turns.len(), MAX_VERSION_ONLY);
+        assert!(VersionOnlyTurn::take().is_none());
+        drop(turns);
+        assert!(VersionOnlyTurn::take().is_some());
+    }
 
     #[test]
     fn the_default_socket_lives_in_a_directory_only_root_can_change() {

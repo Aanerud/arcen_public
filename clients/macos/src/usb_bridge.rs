@@ -147,6 +147,22 @@ impl UsbHardResponder {
         // for an administrator once, and launchd starts the helper as root for
         // every session after that.
         ensure_helper_installed(&socket)?;
+        // An app update leaves launchd running the earlier helper until it
+        // is registered again (or the Mac restarts).
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "awaited to completion; the check waits at most RESTART_WAIT plus one query"
+        )]
+        let current = tokio::task::spawn_blocking(crate::usb_helper_install::ensure_current_helper)
+            .await
+            .map_err(|error| format!("check the privileged USB helper's version: {error}"))?;
+        // An outdated helper still serves what it can; one macOS does not
+        // start (or that needs the user) cannot.
+        if let Err(line) = current {
+            if !crate::usb_helper_install::component_state().is_running() {
+                return Err(line);
+            }
+        }
 
         let client = crate::usb_helper_client::connect(&socket, request).await?;
         tracing::info!(

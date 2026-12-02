@@ -735,6 +735,20 @@ impl DeckRegionRuntime {
             .adapt(&self.applied, message, motion_mode)
     }
 
+    /// Leaves the focused region at the latest pointer position
+    /// ([`RegionInputEmitter::pointer_leave_at_latest`]); `None` when the
+    /// pointer is not focused. Send it, after the button releases, before
+    /// [`Self::release_all`], so the host's focus ends too.
+    pub fn pointer_leave_at_latest(
+        &mut self,
+        sequence: &mut u64,
+        timestamp_ns: u64,
+    ) -> Result<Option<RegionInputWireMessage>, DeckRegionRuntimeError> {
+        self.emit(sequence, |emitter, regions| {
+            emitter.pointer_leave_at_latest(regions, timestamp_ns)
+        })
+    }
+
     pub fn release_all(&mut self) {
         let _ = self.emitter.release_all();
     }

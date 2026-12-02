@@ -703,7 +703,9 @@ impl PcKeyboardInput {
     }
 
     /// The keystroke the text policy sees for `event`, with the modifiers
-    /// as held after it.
+    /// as held after it. Caps Lock is off here: a Deck that states its Caps
+    /// Lock to the host ([`crate::deck_events::DeckInputEvent::CapsLock`])
+    /// sets [`KeyStroke::caps_lock`] from the same reading.
     #[must_use]
     pub fn text_stroke(&self, event: PcKeyEvent) -> KeyStroke {
         let mut held = self.modifiers();
@@ -735,6 +737,7 @@ impl PcKeyboardInput {
                 PcKey::Modifier(PcModifier::RightAlt) => OptionSide::Right,
                 _ => OptionSide::None,
             },
+            caps_lock: false,
         }
     }
 

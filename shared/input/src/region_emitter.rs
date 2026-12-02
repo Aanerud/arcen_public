@@ -292,6 +292,42 @@ impl RegionInputEmitter {
         Ok(message)
     }
 
+    /// Leaves the focused region at the latest pointer position, so the
+    /// host's focus ends with this endpoint's. A client that lets go of its
+    /// state ([`Self::release_all`]) sends this first, after its button
+    /// releases: its next pointer event is then an enter every host takes,
+    /// including hosts from before the re-enter rule (#462). `None` when the
+    /// pointer is not focused.
+    ///
+    /// # Errors
+    ///
+    /// The leave is rejected by the ordered state or its wire encoding.
+    pub fn pointer_leave_at_latest(
+        &mut self,
+        regions: &AppliedRegionSet,
+        timestamp_ns: u64,
+    ) -> Result<Option<RegionInputWireMessage>, RegionInputEmitError> {
+        if !self.state.is_focused() {
+            return Ok(None);
+        }
+        let position = self
+            .state
+            .latest_pointer_position()
+            .ok_or(RegionInputEmitError::MissingPointerPosition)?;
+        let sequence = self.next_sequence();
+        self.emit(
+            regions,
+            RegionInputEvent::PointerLeave {
+                generation: regions.generation(),
+                position,
+                sequence,
+            },
+            timestamp_ns,
+            false,
+        )
+        .map(Some)
+    }
+
     /// Clears held focus, button, and pen state and returns the releases the
     /// client must mirror locally. The accepted sequence stays monotonic.
     #[must_use]

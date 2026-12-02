@@ -22,6 +22,7 @@ mod bridged_device_guard;
 pub mod captured_facts;
 pub mod component_ipc;
 pub mod component_lease;
+pub mod component_root;
 pub mod component_session;
 mod descriptor;
 pub mod descriptor_fixtures;
@@ -202,9 +203,10 @@ pub use usbip_op::{
 };
 
 pub use wacom_intuos_pen::{
-    HOST_DECODED_INTUOS_MODELS, HostPenSample, INTUOS_MODE_SWITCH, INTUOS_TOUCH_THRESHOLD,
-    IntuosPenModel, IntuosPenPacket, IntuosPenReader, decode_intuos_pen_report,
-    host_decoded_intuos_model, intuos_tool_is_eraser,
+    HOST_DECODED_INTUOS_MODELS, HostPenSample, INTUOS_MODE_SWITCH, INTUOS_PRO_M_MAX_X,
+    INTUOS_PRO_M_MAX_Y, INTUOS_PRO_M_PRODUCT_ID, INTUOS_TOUCH_THRESHOLD, IntuosPenModel,
+    IntuosPenPacket, IntuosPenReader, decode_intuos_pen_report, host_decoded_intuos_model,
+    intuos_tool_is_eraser,
 };
 pub use wacom_intuos5::{
     HidReportKind, INTUOS_PRO_GRIP_PEN_TOOL_ID, INTUOS5_CONFIGURATION_DESCRIPTOR,

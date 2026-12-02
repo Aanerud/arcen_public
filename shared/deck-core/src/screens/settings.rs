@@ -316,6 +316,8 @@ impl NativeTabletControl {
             State::AwaitingApproval
             | State::BlockedByPolicy
             | State::UnsupportedOs
+            | State::Outdated { .. }
+            | State::NotStarting
             | State::Unknown => ComponentTint::Attention,
             State::Refused(_) => ComponentTint::Failed,
             State::NotInstalled | State::ServiceStopped => ComponentTint::Action,
@@ -330,10 +332,13 @@ impl NativeTabletControl {
             State::NotInstalled | State::UnsupportedOs | State::BlockedByPolicy => {
                 ComponentStage::NotInstalled
             }
-            State::Ready | State::DeviceNotPrepared => ComponentStage::Running,
+            State::Ready | State::DeviceNotPrepared | State::Outdated { .. } => {
+                ComponentStage::Running
+            }
             State::AwaitingApproval
             | State::ServiceStopped
             | State::Refused(_)
+            | State::NotStarting
             | State::Unknown => ComponentStage::NotRunning,
         };
         Self {
@@ -1115,9 +1120,10 @@ pub fn render_settings(
                                 &format!(
                                     "How large the remote desktop's own interface is, on hosts \
                                  that take their scaling from the display Arcen advertises \
-                                 — that is Windows. Automatic reports this panel's real \
-                                 size, so Windows picks the scaling matching its physical \
-                                 density, which on a {} is large; a lower \
+                                 — that is Windows, and Linux with GNOME on Wayland. \
+                                 Automatic reports this panel's real size, so the host \
+                                 picks the scaling matching its physical density, which \
+                                 on a {} is large; a lower \
                                  percentage trades apparent size for desktop space. This \
                                  changes the remote desktop's layout, never the stream's \
                                  1:1 pixel mapping. Takes effect at the next connection.",
@@ -1127,9 +1133,9 @@ pub fn render_settings(
                             );
                             help_line(
                                 ui,
-                                "Linux hosts ignore this. A GNOME session on Xorg offers \
-                                 only 100% and 200%, and chooses for itself. To change \
-                                 apparent size on a Linux host, use HiDPI streaming below: \
+                                "Linux with GNOME on Xorg does not apply this yet: it \
+                                 offers only 100% and 200%, and chooses for itself. To \
+                                 change apparent size there, use HiDPI streaming below: \
                                  with it off the remote interface is roughly twice the \
                                  size it is with it on.",
                                 Ink::Note,

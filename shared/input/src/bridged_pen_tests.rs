@@ -150,6 +150,25 @@ fn any_tablet_is_read_and_a_known_model_by_its_dedicated_reader() {
     assert_eq!(composite.host_pen.generic_interface(), Some(0));
 }
 
+/// #461: the Intuos Pro M (`056a:0315`) a customer's Deck brought is no
+/// longer refused: it is read by the dedicated reader, in its own range.
+#[test]
+fn an_intuos_pro_m_is_authorized_for_the_dedicated_reader() {
+    let pro_m = UsbHardDeviceMsg {
+        product_id: 0x0315,
+        ..intuos5()
+    };
+    let tablet = authorize(Some(&pro_m), HidPublishPolicy::Nothing, false).unwrap();
+    let HostPenRoute::Dedicated(model) = tablet.host_pen else {
+        panic!("dedicated reader expected: {:?}", tablet.host_pen);
+    };
+    assert_eq!((model.max_x, model.max_y), (44_704, 27_940));
+    assert_eq!(tablet.pen_interface, 0);
+    let result = tablet_result(requested_native(true), &Ok(()), Some(&Ok(tablet)), NOTICES);
+    assert!(result.accepted && !result.reconnect_required);
+    assert_eq!(String::from(result.reason), NOTICES.dedicated);
+}
+
 #[test]
 fn only_a_pen_in_a_vendor_format_no_reader_knows_is_refused_and_says_so() {
     let unknown = UsbHardDeviceMsg {

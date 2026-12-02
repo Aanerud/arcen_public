@@ -559,11 +559,11 @@ fn explicit_leave_then_enter_moves_focus_between_regions() {
         Some(RegionId::new(2).unwrap())
     );
 
+    // An enter while focused re-enters at its position.
+    pipeline.pointer_enter(&enter(1, 60, 60, 4)).unwrap();
     assert_eq!(
-        pipeline.pointer_enter(&enter(1, 60, 60, 4)),
-        Err(RegionInputPipelineError::State(
-            RegionInputStateError::PointerAlreadyFocused
-        ))
+        pipeline.state().latest_pointer_position(),
+        Some(position(1, 60, 60))
     );
 }
 

@@ -33,6 +33,25 @@ pub struct QosSample {
     /// to deliver (captured, superseded, skipped), never from the frames
     /// actually sent, or a backlog would excuse itself.
     pub fps_content: Option<u32>,
+    /// Streams (monitors) the frame rates above add up, when more than one:
+    /// a two-monitor session's rates are the sum of two streams, each with
+    /// its own window boundary. `None` reads as one.
+    ///
+    /// Frame-rate slack and floors are per stream ([`FPS_QUANTISATION_SLACK`],
+    /// [`IDLE_CONTENT_FPS`], [`FPS_CRITICAL_MIN_SHORTFALL`]), so a still
+    /// two-monitor desktop is judged like two still desktops, not like one
+    /// that fell behind.
+    pub fps_streams: Option<u32>,
+    /// Streams that sent no frame at all in this window while their content
+    /// changed (more than [`IDLE_CONTENT_FPS`], or unproven): judged one by
+    /// one, a stalled monitor beside one sending keepalives.
+    ///
+    /// The totals cannot show it: a monitor stuck at 0 fps with 4 to 10
+    /// changed frames a second, beside a still one sending its keepalive,
+    /// reads as a small low-motion shortfall of the pair. Any such stream
+    /// makes the window critical, as a silent single monitor is. `None` (or
+    /// zero) where the Pier has no per-stream counts.
+    pub fps_stalled_streams: Option<u32>,
     /// FPS is inside a stream start/resume/recovery grace window.
     pub fps_warmup: bool,
     /// Estimated path bandwidth.
@@ -494,11 +513,18 @@ fn silent_window(sample: &QosSample) -> bool {
 /// A presenter that stops is caught the moment the content moves.
 pub const IDLE_CONTENT_FPS: u32 = 2;
 
-/// Whether the window's content was idle ([`IDLE_CONTENT_FPS`]).
+/// Whether the window's content was idle ([`IDLE_CONTENT_FPS`] for each
+/// stream).
 fn idle_content(sample: &QosSample) -> bool {
     sample
         .fps_content
-        .is_some_and(|content| content <= IDLE_CONTENT_FPS)
+        .is_some_and(|content| content <= per_streams(sample, IDLE_CONTENT_FPS))
+}
+
+/// `per_stream` for each stream the sample's rates add up
+/// ([`QosSample::fps_streams`]).
+fn per_streams(sample: &QosSample, per_stream: u32) -> u32 {
+    per_stream.saturating_mul(sample.fps_streams.unwrap_or(1).max(1))
 }
 
 /// The lowest whole frame rate this sample could have and not be judged
@@ -508,10 +534,12 @@ fn idle_content(sample: &QosSample) -> bool {
 /// A rate fails when it is below a percentage of [`fps_expected`], so the
 /// threshold rounds up: at 8 fps expected and 70 %, 5 fps fails and the
 /// threshold is 6, never 5. A failing rate is always strictly below it,
-/// including where the one-frame quantisation slack lets a rate pass sooner.
+/// including where the quantisation slack ([`FPS_QUANTISATION_SLACK`]) or the
+/// critical floor ([`FPS_CRITICAL_MIN_SHORTFALL`]) lets a rate pass sooner.
 #[must_use]
 pub fn fps_threshold(sample: &QosSample, targets: &QosTargets, state: HealthState) -> Option<u32> {
-    let percent = if state == HealthState::Critical {
+    let critical = state == HealthState::Critical;
+    let percent = if critical {
         targets.fps_critical_percent
     } else {
         targets.fps_degraded_percent
@@ -520,21 +548,57 @@ pub fn fps_threshold(sample: &QosSample, targets: &QosTargets, state: HealthStat
         let by_percent = u64::from(expected)
             .saturating_mul(u64::from(percent))
             .div_ceil(100);
-        u32::try_from(by_percent)
+        let threshold = u32::try_from(by_percent)
             .unwrap_or(u32::MAX)
-            .min(expected.saturating_sub(FPS_QUANTISATION_SLACK))
+            .min(expected.saturating_sub(per_streams(sample, FPS_QUANTISATION_SLACK)));
+        if stalled_stream(sample) {
+            // Whatever the totals, a stalled stream fails the window.
+            threshold.max(sample.fps_actual.unwrap_or(0).saturating_add(1))
+        } else if critical && !silent_window(sample) {
+            // Critical needs a shortfall of the floor or more: a rate of
+            // `expected - floor` fails, one frame more does not.
+            threshold.min(
+                expected
+                    .saturating_sub(per_streams(sample, FPS_CRITICAL_MIN_SHORTFALL))
+                    .saturating_add(1),
+            )
+        } else {
+            threshold
+        }
     })
 }
 
-/// Whole frames per second a window may fall short of [`fps_expected`] by
-/// before it counts at all.
+/// Whole frames per second, per stream, a window may fall short of
+/// [`fps_expected`] by before it counts at all.
 ///
 /// Rates are integer frames per window, and content and sent frames are not
 /// counted at the same instant: at two changed frames a second, a frame
 /// captured just before a window boundary and sent just after it reads as one
 /// sent against two offered. One frame a second is that quantisation, not a
-/// shortfall.
-const FPS_QUANTISATION_SLACK: u32 = 1;
+/// shortfall. Each stream has its own boundary, so a two-monitor session
+/// has two frames of it.
+pub const FPS_QUANTISATION_SLACK: u32 = 1;
+
+/// Fewest whole frames per second, per stream, a window that still
+/// delivers must fall short of [`fps_expected`] by to be judged critical; a
+/// smaller shortfall is at most degraded.
+///
+/// Critical means the session is not working acceptably. A low-motion
+/// window (a caret, a scrolling list, a still image being retouched) that
+/// shows 3 of 5 changed frames, or 13 of 20 on two monitors, is uneven, not
+/// broken; seen live, such windows raised `HEALTH_CRITICAL` dozens of times a
+/// day on a mostly still Grading desktop. Moving content that loses five
+/// frames a second or more on a stream, and a window that delivers nothing at
+/// all, are still critical.
+pub const FPS_CRITICAL_MIN_SHORTFALL: u32 = 5;
+
+/// Whether a stream sent nothing while its content changed
+/// ([`QosSample::fps_stalled_streams`]).
+fn stalled_stream(sample: &QosSample) -> bool {
+    sample
+        .fps_stalled_streams
+        .is_some_and(|stalled| stalled > 0)
+}
 
 fn assess_fps(sample: &QosSample, targets: &QosTargets, side: &mut SideAccumulator) {
     if sample.fps_warmup {
@@ -546,14 +610,21 @@ fn assess_fps(sample: &QosSample, targets: &QosTargets, side: &mut SideAccumulat
     let Some(expected) = fps_expected(sample) else {
         return;
     };
-    if actual.saturating_add(FPS_QUANTISATION_SLACK) >= expected
-        || (!silent_window(sample) && idle_content(sample))
+    let silent = silent_window(sample);
+    if stalled_stream(sample) {
+        side.observe(HealthState::Critical, HealthCause::Fps);
+        return;
+    }
+    if actual.saturating_add(per_streams(sample, FPS_QUANTISATION_SLACK)) >= expected
+        || (!silent && idle_content(sample))
     {
         side.observe(HealthState::Ok, HealthCause::Fps);
         return;
     }
     let percent = u64::from(actual).saturating_mul(100) / u64::from(expected);
-    let state = if percent < u64::from(targets.fps_critical_percent) {
+    let shortfall_counts =
+        silent || expected - actual >= per_streams(sample, FPS_CRITICAL_MIN_SHORTFALL);
+    let state = if percent < u64::from(targets.fps_critical_percent) && shortfall_counts {
         HealthState::Critical
     } else if percent < u64::from(targets.fps_degraded_percent) {
         HealthState::Degraded
@@ -1332,6 +1403,116 @@ mod tests {
     }
 
     #[test]
+    fn a_small_low_motion_shortfall_is_degraded_never_critical() {
+        let targets = QosTargets::default();
+        // Seen live (#463): 3 sent of 5 changed frames, critical at a
+        // threshold of 4. Two frames short is uneven, not broken.
+        let three_of_five = host_sample(3, 30, Some(5));
+        assert_eq!(
+            host_state(&three_of_five),
+            (Some(HealthState::Degraded), Some(HealthCause::Fps))
+        );
+        assert_eq!(
+            fps_threshold(&three_of_five, &targets, HealthState::Critical),
+            Some(1)
+        );
+        // Moving content that loses five frames a second or more still is.
+        assert_eq!(
+            host_state(&host_sample(15, 30, Some(30))).0,
+            Some(HealthState::Critical)
+        );
+        let threshold = fps_threshold(
+            &host_sample(15, 30, Some(30)),
+            &targets,
+            HealthState::Critical,
+        );
+        assert_eq!(threshold, Some(21));
+        // A window that sends nothing is a stall whatever the content.
+        assert_eq!(
+            host_state(&host_sample(0, 30, Some(4))).0,
+            Some(HealthState::Critical)
+        );
+        assert_eq!(
+            fps_threshold(
+                &host_sample(0, 30, Some(4)),
+                &targets,
+                HealthState::Critical
+            ),
+            Some(21)
+        );
+    }
+
+    #[test]
+    fn a_stalled_monitor_beside_one_sending_keepalives_is_critical() {
+        let targets = QosTargets::default();
+        // Review of #472: one monitor at 0 of 4 to 10 changed frames, the
+        // other on its keepalive. The totals read ok or degraded; the
+        // stalled monitor makes the window critical, as a silent single
+        // monitor is.
+        for content in 4..=10 {
+            let pair = QosSample {
+                fps_streams: Some(2),
+                fps_stalled_streams: Some(1),
+                ..host_sample(1, 60, Some(content))
+            };
+            assert_eq!(
+                host_state(&pair),
+                (Some(HealthState::Critical), Some(HealthCause::Fps)),
+                "0 of {content} beside a keepalive"
+            );
+            let threshold = fps_threshold(&pair, &targets, HealthState::Critical).expect("judged");
+            assert!(1 < threshold, "the reported threshold fails the rate");
+            let unstalled = QosSample {
+                fps_stalled_streams: Some(0),
+                ..pair
+            };
+            assert_ne!(host_state(&unstalled).0, Some(HealthState::Critical));
+        }
+        // During the warm-up a stall is not judged either.
+        let warming = QosSample {
+            fps_streams: Some(2),
+            fps_stalled_streams: Some(1),
+            fps_warmup: true,
+            ..host_sample(1, 60, Some(6))
+        };
+        assert_ne!(host_state(&warming).0, Some(HealthState::Critical));
+    }
+
+    #[test]
+    fn a_two_monitor_session_is_judged_per_stream() {
+        let streams = |actual, content| QosSample {
+            fps_streams: Some(2),
+            ..host_sample(actual, 60, Some(content))
+        };
+        // Seen live (#463) on two 30 fps monitors: 3 of 5 and 13 of 20
+        // changed frames raised `HEALTH_CRITICAL` on a mostly still desktop.
+        assert_eq!(host_state(&streams(3, 5)).0, Some(HealthState::Ok));
+        assert_eq!(host_state(&streams(13, 20)).0, Some(HealthState::Degraded));
+        // Two still monitors each send their keepalive and a caret.
+        assert_eq!(host_state(&streams(2, 4)).0, Some(HealthState::Ok));
+        // Half the moving content lost on both monitors is still critical.
+        assert_eq!(host_state(&streams(11, 22)).0, Some(HealthState::Critical));
+        assert_eq!(host_state(&streams(24, 40)).0, Some(HealthState::Critical));
+        // The thresholds reported are the ones applied.
+        let targets = QosTargets::default();
+        for actual in 0..40 {
+            for content in [5, 20, 22, 40, 60] {
+                let sample = streams(actual, content);
+                let state = host_state(&sample).0;
+                for judged in [HealthState::Degraded, HealthState::Critical] {
+                    let threshold =
+                        fps_threshold(&sample, &targets, judged).expect("frame rate is judged");
+                    assert_eq!(
+                        state.is_some_and(|state| state >= judged),
+                        actual < threshold,
+                        "{actual} of {content} judged {judged:?} against {threshold}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn one_changed_frame_a_second_is_healthy_across_window_edges() {
         assert_eq!(
             host_state(&host_sample(1, 60, Some(1))).0,
@@ -1388,15 +1569,15 @@ mod tests {
     #[test]
     fn a_failing_frame_rate_is_reported_below_its_threshold() {
         let targets = QosTargets::default();
-        let critical = host_sample(5, 30, Some(8));
-        assert_eq!(fps_expected(&critical), Some(8));
+        let critical = host_sample(11, 30, Some(18));
+        assert_eq!(fps_expected(&critical), Some(18));
         assert_eq!(
             host_state(&critical),
             (Some(HealthState::Critical), Some(HealthCause::Fps))
         );
         assert_eq!(
             fps_threshold(&critical, &targets, HealthState::Critical),
-            Some(6)
+            Some(13)
         );
         let degraded = host_sample(13, 30, Some(15));
         assert_eq!(

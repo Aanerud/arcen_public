@@ -385,6 +385,13 @@ pub(crate) struct Capture {
     /// Presents Desktop Duplication accumulated beyond the one each new
     /// acquisition returned: frames the loop never saw because it was away.
     frames_behind: u64,
+    /// The secure-desktop bridge's picture of a consent prompt (#449).
+    #[cfg(feature = "nvenc")]
+    secure: Option<crate::secure_feed::SecureFeed>,
+    /// Duplication was lost to the secure desktop: it is re-created when
+    /// the user's desktop has the input again, not given up on.
+    #[cfg(feature = "nvenc")]
+    lost_to_secure_desktop: Option<Instant>,
 }
 
 impl Capture {
@@ -411,6 +418,14 @@ impl Capture {
             found.adapter_index,
             found.adapter_name
         ));
+        #[cfg(feature = "nvenc")]
+        let secure = crate::secure_feed::SecureFeed::from_env(
+            found
+                .output1
+                .GetDesc()
+                .ok()
+                .map(|desc| crate::secure_feed::output_rect(desc.DesktopCoordinates)),
+        );
         Ok(Self {
             _device: found.device,
             _context: found.context,
@@ -423,6 +438,10 @@ impl Capture {
             damage_first_frame: true,
             pointer_updates: 0,
             frames_behind: 0,
+            #[cfg(feature = "nvenc")]
+            secure,
+            #[cfg(feature = "nvenc")]
+            lost_to_secure_desktop: None,
         })
     }
 
@@ -714,6 +733,46 @@ impl Capture {
         mut damage: Option<&mut arcen_keel::ExternalDamage>,
         mut on_new: impl FnMut(&ID3D11Texture2D),
     ) -> windows::core::Result<bool> {
+        // A consent prompt on the secure desktop: encode the bridge's
+        // picture of it, and duplicate again once it has closed (#449).
+        if let Some(secure) = self.secure.as_mut() {
+            let size = (self.width, self.height);
+            let served = secure.serve(
+                &self._device,
+                &self._context,
+                size,
+                false,
+                damage.as_deref_mut(),
+                &mut on_new,
+            );
+            if let crate::secure_feed::Served::Prompt(new_image) = served {
+                if new_image {
+                    dbg.0 += 1;
+                }
+                return Ok(new_image);
+            }
+        }
+        if let Some(since) = self.lost_to_secure_desktop {
+            match Self::duplicate(&self.output1, &self._device) {
+                Ok((dupl, w, h)) => {
+                    self.dupl = dupl;
+                    self.width = w;
+                    self.height = h;
+                    self.damage_first_frame = true;
+                    self.lost_to_secure_desktop = None;
+                    log(&format!(
+                        "duplication re-established ({w}x{h}) after the secure desktop, {} ms",
+                        since.elapsed().as_millis()
+                    ));
+                    crate::request_desktop_return_idr();
+                }
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    dbg.1 += 1;
+                    return Ok(false);
+                }
+            }
+        }
         let mut info: DXGI_OUTDUPL_FRAME_INFO = Default::default();
         let mut resource: Option<IDXGIResource> = None;
         match self
@@ -746,6 +805,19 @@ impl Capture {
                 Ok(false)
             }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                // The secure desktop (a consent prompt) took the input: this
+                // process may not duplicate it, and waiting out the retries
+                // below would end the stream. Keep the stream up instead.
+                if crate::secure_feed::secure_desktop_showing()
+                    || self
+                        .secure
+                        .as_mut()
+                        .is_some_and(crate::secure_feed::SecureFeed::prompt_showing)
+                {
+                    log("AccessLost to the secure desktop — holding the stream until it closes");
+                    self.lost_to_secure_desktop = Some(Instant::now());
+                    return Ok(false);
+                }
                 log("AccessLost — recreating duplication (settle + retry)");
                 self.reduplicate()?;
                 Ok(false)

@@ -550,6 +550,32 @@ enum GpuSlotFormat {
     Abgr10,
 }
 
+/// NVENC refused to register a planar `YUV444_10BIT` D3D11 texture in this
+/// process, so later encoders go straight to ABGR10.
+///
+/// `NvEncGetInputFormats` cannot answer this in advance: it lists
+/// `YUV444_10BIT` on GPUs whose D3D11 registration of it fails (the V100D
+/// vGPU and the RTX 5090 both list it and both return
+/// `NV_ENC_ERR_UNSUPPORTED_PARAM`), because the list does not say which
+/// resource types take a format, and DXGI has no planar 4:4:4 format for
+/// NVENC to map one to. The first encoder of a process tries the planar
+/// slot once, so a GPU and driver that accept it keep it; a capenc process
+/// captures one output on one adapter, so its refusal holds for the rest of
+/// the process.
+static PLANAR_YUV444_10BIT_D3D11_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The one line that names the ten-bit 4:4:4 D3D11 input this encoder
+/// uses after NVENC refused the planar texture: a notice, not a failure,
+/// since ABGR10 carries the same 4:4:4 10-bit stream.
+fn planar_yuv444_10bit_refusal_notice(error: &str) -> String {
+    format!(
+        "wide FP16 D3D11 input: ABGR10 (NVENC does not register a planar YUV444_10BIT \
+         D3D11 texture on this GPU and driver: {error}; the stream stays HEVC 4:4:4 10-bit, \
+         and later encoders of this process use ABGR10 at once)"
+    )
+}
+
 /// The wide shader's constant buffer, byte for byte.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2454,21 +2480,27 @@ impl Encoder {
             drain_policy.max_inflight(),
             drain_policy.slot_count(),
         ));
+        // The planar slot unless NVENC already refused it in this process.
+        let wide_slot =
+            if PLANAR_YUV444_10BIT_D3D11_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                GpuSlotFormat::Abgr10
+            } else {
+                GpuSlotFormat::Yuv444P16
+            };
         let mut wide_gpu = if format == PixelFormat::Yuv444_10 {
             match wide_transform {
                 Some(transform)
                     if std::env::var_os("ARCEN_CONVERSION_BACKEND").as_deref()
                         != Some(std::ffi::OsStr::new("cpu")) =>
                 {
-                    match WideGpuConverter::new(
-                        device,
-                        width,
-                        height,
-                        transform,
-                        GpuSlotFormat::Yuv444P16,
-                    ) {
+                    match WideGpuConverter::new(device, width, height, transform, wide_slot) {
                         Ok(converter) => {
-                            crate::log("wide FP16 conversion backend: gpu shader");
+                            crate::log(if wide_slot == GpuSlotFormat::Abgr10 {
+                                "wide FP16 conversion backend: gpu shader -> ABGR10 \
+                                 (planar YUV444_10BIT refused earlier in this process)"
+                            } else {
+                                "wide FP16 conversion backend: gpu shader"
+                            });
                             Some(converter)
                         }
                         Err(error) => {
@@ -2490,7 +2522,7 @@ impl Encoder {
         };
         let mut gpu_slot = match format {
             PixelFormat::Bgra8 => Some(GpuSlotFormat::Bgra8),
-            PixelFormat::Yuv444_10 if wide_gpu.is_some() => Some(GpuSlotFormat::Yuv444P16),
+            PixelFormat::Yuv444_10 if wide_gpu.is_some() => Some(wide_slot),
             PixelFormat::Nv12
             | PixelFormat::P010
             | PixelFormat::Yuv444_8
@@ -2516,9 +2548,8 @@ impl Encoder {
             }
         }
         if let Some(error) = gpu_slot_error {
-            crate::log(&format!(
-                "wide FP16 D3D11 YUV444_10BIT registration failed: {error}; trying ABGR10"
-            ));
+            PLANAR_YUV444_10BIT_D3D11_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::notice(&planar_yuv444_10bit_refusal_notice(&error));
             cleanup_slots(resources.fl, resources.enc, &mut resources.slots);
             match wide_transform
                 .map(|transform| {
@@ -2905,6 +2936,16 @@ impl Encoder {
     #[allow(dead_code)]
     pub(crate) const fn pixel_format(&self) -> PixelFormat {
         self.format
+    }
+
+    /// The NVENC buffer format of the registered D3D11 input slots; `None`
+    /// for NVENC-owned host buffers.
+    #[cfg(test)]
+    fn registered_input_format(&self) -> Option<NV_ENC_BUFFER_FORMAT> {
+        self.slots.first().and_then(|slot| match &slot.input {
+            SlotInput::D3D11Texture { buffer_format, .. } => Some(*buffer_format),
+            SlotInput::CpuBuffer(_) => None,
+        })
     }
 
     pub(crate) fn conversion_backend(&self) -> ConversionBackend {
@@ -6005,6 +6046,77 @@ mod reconfigure_lifecycle_tests {
 #[cfg(test)]
 mod live_wide_shader_tests {
     use super::*;
+
+    /// #468: a Grading encoder registers ABGR10 where NVENC refuses the
+    /// planar YUV444_10BIT D3D11 texture (the RTX 5090 and the V100D vGPU
+    /// list YUV444_10BIT among their input formats and still refuse it),
+    /// and once refused the process never tries the planar slot again. A
+    /// GPU that accepts the planar slot keeps it.
+    #[test]
+    fn a_grading_encoder_uses_abgr10_where_the_planar_slot_is_refused_and_tries_once() {
+        let Ok((device, context)) = (unsafe { crate::win::create_headless_selftest_device() })
+        else {
+            eprintln!("skipped: no NVIDIA adapter on this machine");
+            return;
+        };
+        let color = crate::ColorSpec {
+            chroma: ChromaSubsampling::Yuv444,
+            bit_depth: BitDepth::Ten,
+            range: ColorRange::Full,
+            matrix: ColorMatrix::Bt709,
+            primaries: ColorPrimaries::Bt709,
+            transfer: TransferCharacteristics::Srgb,
+        };
+        let grading = || {
+            unsafe {
+                Encoder::new(
+                    &device,
+                    &context,
+                    256,
+                    64,
+                    "h265",
+                    color,
+                    EncodeIntent::default(),
+                    MotionPriority::Detail,
+                    crate::qp_map::QpMapPolicy::Off,
+                    30,
+                    None,
+                    arcen_media::video::KeyframePolicy::ON_DEMAND_ONLY,
+                    EncoderSource::Scrgb {
+                        sdr_white_nits: None,
+                    },
+                )
+            }
+            .expect("Grading NVENC encoder")
+        };
+        let first = grading();
+        assert_eq!(first.conversion_backend(), ConversionBackend::Gpu);
+        let refused = PLANAR_YUV444_10BIT_D3D11_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        let expected = if refused {
+            NV_ENC_BUFFER_FORMAT_ABGR10
+        } else {
+            NV_ENC_BUFFER_FORMAT_YUV444_10BIT
+        };
+        eprintln!(
+            "planar YUV444_10BIT D3D11 slot refused on this GPU: {refused}; registered {}",
+            nvenc_buffer_format_name(expected)
+        );
+        assert_eq!(first.registered_input_format(), Some(expected));
+        drop(first);
+
+        let second = grading();
+        assert_eq!(second.registered_input_format(), Some(expected));
+        assert_eq!(
+            PLANAR_YUV444_10BIT_D3D11_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+            refused
+        );
+        let line = crate::format_log_line(
+            &format!("notice: {}", planar_yuv444_10bit_refusal_notice("x")),
+            None,
+        );
+        assert!(line.starts_with(crate::NOTICE_PREFIX));
+        assert!(!line.contains("failed") && !line.contains("ERROR"));
+    }
 
     /// Windows HDR once built the GPU shader with a white gain of 1, before
     /// it read the SDR white, and moved only the CPU copy of the conversion

@@ -9,7 +9,8 @@
 //!   attached tablet's model is prepared, resolved by the shared
 //!   [`arcen_usb_bridge::NativeComponentFacts::resolve`] so both Decks rank
 //!   problems and word them the same way;
-//! - **runs the control's action** ([`run_action`]): open the installer,
+//! - **runs the control's action** ([`run_action`]): add USB support to the
+//!   installed Deck (its MSI feature `UsbComponent`),
 //!   start the service, or run `arcen-usb-prepare.exe` with one
 //!   administrator approval;
 //! - **opens the verified pipe** ([`start_responder`]): the pipe must be
@@ -28,6 +29,7 @@ mod win;
 
 use arcen_deck_core::runtime::usb::UsbTabletResponder;
 use arcen_usb_bridge::NativeComponentFacts;
+use arcen_usb_bridge::component_root::RootRefusal;
 use arcen_usb_bridge::winusb_package::{TabletPreparation, is_device_instance_id};
 
 pub use arcen_usb_bridge::component_ipc::CaptureRequest;
@@ -59,6 +61,9 @@ pub struct ServiceFacts {
     pub disabled: bool,
     /// Its last Win32 exit code (0 when none).
     pub exit_code: u32,
+    /// The refusal a running service recorded because it does not trust its
+    /// folder (`arcen_usb_bridge::component_root::REFUSAL_KEY`); 0 when none.
+    pub refusal_code: u32,
 }
 
 /// The shared facts, from what the Windows adapter observed.
@@ -76,7 +81,8 @@ pub fn facts_from(
         installed: service.installed,
         awaiting_approval: false,
         running: service.running,
-        refusal: None,
+        refusal: (service.running && service.refusal_code != 0)
+            .then(|| RootRefusal::reason_for_code(service.refusal_code)),
         device_prepared: tablet.device_prepared(),
     }
 }
@@ -102,6 +108,82 @@ pub fn prepare_parameters(instance_id: &str) -> Result<String, String> {
         ));
     }
     Ok(format!("--instance \"{instance_id}\""))
+}
+
+/// The Deck MSI's `UpgradeCode` (`packaging/windows-deck/wix/ArcenDeck.wxs`):
+/// the installed Deck product is found through it.
+pub const DECK_UPGRADE_CODE: &str = "{2DDC0F1A-DB47-42C2-AE74-EEFF30428FC4}";
+
+/// The Deck MSI's feature that carries USB support.
+pub const USB_FEATURE: &str = "UsbComponent";
+
+/// The `msiexec.exe` command line that adds USB support to the installed
+/// Deck `product` (a `{GUID}` product code), with progress and no restart.
+///
+/// # Errors
+///
+/// The product code is not a braced GUID, so it cannot be passed on.
+pub fn add_usb_support_parameters(product: &str) -> Result<String, String> {
+    let inner = product
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or_default();
+    let groups: Vec<&str> = inner.split('-').collect();
+    let shaped = groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|group| group.chars().all(|c| c.is_ascii_hexdigit()));
+    if !shaped {
+        return Err(format!(
+            "the installed Deck's product code {product:?} is not a GUID"
+        ));
+    }
+    Ok(format!(
+        "/i {product} ADDLOCAL={USB_FEATURE} /qb /norestart"
+    ))
+}
+
+/// The folder in Windows Installer's `LastUsedSource` value of a product
+/// (`<type>;<index>;<folder>`, the type `n` for a folder, `u` for a URL,
+/// `m` for media): only a folder can be checked from here.
+#[must_use]
+pub fn last_used_source_folder(value: &str) -> Option<std::path::PathBuf> {
+    let mut parts = value.splitn(3, ';');
+    let kind = parts.next()?;
+    let _index = parts.next()?;
+    let folder = parts.next()?.trim();
+    (kind.eq_ignore_ascii_case("n") && !folder.is_empty()).then(|| std::path::PathBuf::from(folder))
+}
+
+/// The line the Deck shows when the installer the Deck was set up from is
+/// gone, so Windows Installer cannot add a feature (it keeps the installed
+/// package without its files).
+pub const INSTALLER_GONE: &str = "Windows needs the Arcen Deck installer this PC was set up with, \
+                                  and it is no longer where it was. Open that same installer \
+                                  once, then try again";
+
+/// What `msiexec.exe`'s exit code means for "Install USB support".
+///
+/// # Errors
+///
+/// Why USB support was not installed, in words the Deck shows.
+pub fn add_usb_support_outcome(code: u32) -> Result<(), String> {
+    match code {
+        // ERROR_SUCCESS, ERROR_SUCCESS_REBOOT_REQUIRED.
+        0 | 3010 => Ok(()),
+        // ERROR_INSTALL_USEREXIT.
+        1602 => Err("the installation was cancelled".to_owned()),
+        // ERROR_INSTALL_ALREADY_RUNNING.
+        1618 => Err("another installation is running; try again when it has finished".to_owned()),
+        // ERROR_INSTALL_SOURCE_ABSENT, ERROR_INSTALL_PACKAGE_OPEN_FAILED:
+        // Windows keeps the installer without its files and needs the one
+        // this PC was set up from.
+        1612 | 1619 => Err(INSTALLER_GONE.to_owned()),
+        other => Err(format!(
+            "Windows Installer stopped with error {other}; the Application event log (source \
+             MsiInstaller) says why"
+        )),
+    }
 }
 
 /// Whether the process serving the component pipe may be trusted: it must
@@ -360,6 +442,43 @@ mod tests {
     }
 
     #[test]
+    fn a_running_service_that_refuses_its_folder_says_why_and_how_to_fix_it() {
+        let refused = ServiceFacts {
+            refusal_code: RootRefusal::Untrusted.code(),
+            ..running()
+        };
+        let prepared = TabletPreparation::Prepared {
+            instance_id: INSTANCE.to_owned(),
+        };
+        let state = facts_from(true, refused, &prepared).resolve();
+        assert_eq!(
+            state,
+            NativeUsbComponentState::Refused(RootRefusal::Untrusted.reason())
+        );
+        assert!(!state.is_ready());
+        let shown = state.guidance(PLATFORM);
+        assert!(shown.contains(r"ProgramData\Arcen") && shown.contains("installer again"));
+        // A code this Deck does not know still points at the event log.
+        let unknown = ServiceFacts {
+            refusal_code: 9,
+            ..refused
+        };
+        assert!(matches!(
+            facts_from(true, unknown, &prepared).resolve(),
+            NativeUsbComponentState::Refused(reason) if reason.as_str().contains("event log")
+        ));
+        // What a service that has stopped recorded is history, not a refusal.
+        let stopped = ServiceFacts {
+            running: false,
+            ..refused
+        };
+        assert_eq!(
+            facts_from(true, stopped, &prepared).resolve(),
+            NativeUsbComponentState::ServiceStopped
+        );
+    }
+
+    #[test]
     fn every_windows_state_offers_a_windows_action() {
         for (state, action) in [
             (
@@ -438,5 +557,46 @@ mod tests {
         assert_eq!(nothing_to_do(NativeComponentAction::Approve), Ok(()));
         assert_eq!(nothing_to_do(NativeComponentAction::Recheck), Ok(()));
         assert!(nothing_to_do(NativeComponentAction::Install).is_err());
+    }
+
+    #[test]
+    fn usb_support_is_added_to_the_installed_deck_only_by_its_product_code() {
+        assert_eq!(
+            add_usb_support_parameters("{F9025BA7-DC56-45B4-8649-2B334FCB6B1F}").as_deref(),
+            Ok("/i {F9025BA7-DC56-45B4-8649-2B334FCB6B1F} ADDLOCAL=UsbComponent /qb /norestart")
+        );
+        for bad in [
+            "",
+            "F9025BA7-DC56-45B4-8649-2B334FCB6B1F",
+            "{F9025BA7-DC56-45B4-8649-2B334FCB6B1}",
+            "{F9025BA7-DC56-45B4-8649-2B334FCB6B1F} REMOVE=ALL",
+            "{F9025BA7-DC56-45B4-8649 2B334FCB6B1F}",
+        ] {
+            assert!(add_usb_support_parameters(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_installer_outcome_says_what_to_do() {
+        assert_eq!(add_usb_support_outcome(0), Ok(()));
+        assert_eq!(add_usb_support_outcome(3010), Ok(()));
+        assert!(add_usb_support_outcome(1602).is_err_and(|why| why.contains("cancelled")));
+        assert!(add_usb_support_outcome(1612).is_err_and(|why| why.contains("same installer")));
+        assert!(add_usb_support_outcome(1603).is_err_and(|why| why.contains("1603")));
+    }
+
+    #[test]
+    fn only_a_folder_source_is_checked() {
+        assert_eq!(
+            last_used_source_folder(r"n;1;C:\Users\artist\Downloads\"),
+            Some(std::path::PathBuf::from(r"C:\Users\artist\Downloads\"))
+        );
+        assert_eq!(
+            last_used_source_folder("u;1;https://example.internal/"),
+            None
+        );
+        assert_eq!(last_used_source_folder("m;1;"), None);
+        assert_eq!(last_used_source_folder("n;1"), None);
+        assert_eq!(last_used_source_folder(""), None);
     }
 }

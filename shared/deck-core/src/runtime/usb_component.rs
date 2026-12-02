@@ -768,6 +768,7 @@ mod tests {
             select: true,
             hold,
             serial: serial.map(str::to_owned),
+            version: None,
         }
         .encode()
     }

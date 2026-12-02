@@ -273,7 +273,7 @@ impl DeckServices for MacDeckServices {
 
     #[cfg(feature = "native-tablet")]
     fn native_usb_component_state(&self) -> Option<arcen_usb_bridge::NativeUsbComponentState> {
-        Some(crate::usb_helper_install::install_state().component_state())
+        Some(crate::usb_helper_install::component_state())
     }
 
     #[cfg(feature = "native-tablet")]
@@ -300,7 +300,12 @@ impl DeckServices for MacDeckServices {
                 }
             }
             HelperAction::Approve => helper::open_login_items_settings(),
-            HelperAction::Recheck => {}
+            // Check again also asks the running helper its version, and
+            // restarts an outdated one.
+            HelperAction::Recheck => {
+                helper::forget_version_check();
+                helper::ensure_current_helper()?;
+            }
         }
         Ok(())
     }

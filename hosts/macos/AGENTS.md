@@ -102,9 +102,17 @@ audio_packets=6 audio_nonzero_samples=8903 audio_peak=1610
 ```
 
 That is sound that was playing on the host arriving at the client, not a
-channel that merely opened. A silent host still
-completes in about four seconds, because a Core Audio tap delivers silence
-buffers continuously rather than going quiet.
+channel that merely opened. A silent host sends **no** audio packets: a Core
+Audio process tap delivers nothing while nothing plays to the output
+(`audio::output_is_running`), so `media-smoke` waits for audio and times out
+with "the host's audio source is probably silent", cold boot or not
+(measured on the lab Mac, #455). Play something in the served account's
+session while the smoke runs, for example `launchctl asuser <uid> sudo -u
+<user> say …` from an administrator's shell. A multi-monitor smoke does not
+wait for audio, so its `audio_packets=0` on a quiet Mac proves nothing. The
+agent log says which it is for every session: `host audio: on`, `host
+audio: on; nothing is playing on this Mac…`, or why it is unavailable, and
+the `streamed …` line counts the audio packets sent.
 
 Two permissions gate this, and they are **different lists**:
 

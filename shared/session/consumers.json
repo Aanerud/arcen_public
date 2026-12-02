@@ -729,6 +729,12 @@
           "gate": 4,
           "symbol": "ConsoleNotice",
           "reason": "A refused bind tells the Deck the shared typed console refusal, naming another remote-desktop service as Windows reports it."
+        },
+        {
+          "id": "windows-secure-prompt-bridge",
+          "gate": 4,
+          "symbol": "BridgeRecord",
+          "reason": "The secure-desktop bridge replays only the input records the shared validation accepts, and the agent routes input and proves the desk's hold by the shared prompt phase, so a consent prompt reaches the Deck without widening what it may do (issue #449)."
         }
       ],
       "paths": [
@@ -852,6 +858,42 @@
           ],
           "validation": [
             "windows-pier-test"
+          ],
+          "owner": "Windows Host"
+        }
+      ]
+    },
+    {
+      "package": "arcen-capenc",
+      "dependency_kind": "normal",
+      "contracts": [
+        "console_session"
+      ],
+      "targets": [
+        "cfg(windows)"
+      ],
+      "production_uses": [
+        {
+          "id": "secure-desktop-feed",
+          "gate": 1,
+          "symbol": "capture_source",
+          "reason": "capenc encodes the secure-desktop bridge's picture of a consent prompt exactly when the shared phase rule says so, and reads the bridge's feed with the shared layout, sequence lock and crop (issue #449)."
+        }
+      ],
+      "paths": [
+        {
+          "id": "windows-secure-prompt",
+          "entry_points": [
+            "hosts/capenc/src/secure_feed.rs",
+            "hosts/capenc/src/win.rs",
+            "hosts/capenc/src/wgc.rs"
+          ],
+          "build_profiles": [
+            "windows-capenc"
+          ],
+          "validation": [
+            "windows-capenc-test",
+            "windows-session-lab"
           ],
           "owner": "Windows Host"
         }

@@ -33,6 +33,10 @@
 //! reloads its layout, and before each press. It gives the keys their own
 //! symbols back when the session ends.
 //!
+//! The watcher also samples the X server's Caps Lock and whether the Caps
+//! Lock key types `Caps_Lock` ([`CapsSample`]), so key events read them
+//! without a round trip to the X server.
+//!
 //! The same connection tells the Deck what the session's active layout
 //! types at each printable key position (`host_keymap`, source
 //! [`X11_KEYMAP_SOURCE`]), at attach and whenever the layout changes, so a
@@ -56,6 +60,8 @@ const KEYSYM_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 const LOCK_MASK: u16 = 0x02;
 /// `Caps_Lock`.
 const KEYSYM_CAPS_LOCK: u32 = 0xffe5;
+/// The Caps Lock key's evdev code.
+const KEY_CAPSLOCK: u16 = 58;
 /// The Linux evdev codes a character may borrow: the Japanese, Korean and
 /// Yen keys (`KEY_ZENKAKUHANKAKU`, `KEY_RO`, `KEY_KATAKANA` …
 /// `KEY_KPJPCOMMA`, `KEY_HANGEUL`, `KEY_HANJA`, `KEY_YEN`), and keys the
@@ -242,6 +248,16 @@ impl CoreKeymap {
                 })
             })
             .collect()
+    }
+
+    /// Whether the Caps Lock key (`KEY_CAPSLOCK`) types `Caps_Lock`: not on
+    /// a layout or option that moves or replaces it (Colemak, `caps:escape`,
+    /// `caps:swapescape`, `ctrl:nocaps`, `caps:backspace`).
+    #[must_use]
+    pub fn caps_key_is_caps_lock(&self) -> bool {
+        self.syms_of_evdev(KEY_CAPSLOCK)
+            .and_then(|syms| syms.first())
+            == Some(&KEYSYM_CAPS_LOCK)
     }
 
     /// The keysyms of the key with this evdev code.
@@ -530,8 +546,20 @@ pub fn turn_off_devices(
 /// watcher that gives borrowed keys back once they have been idle.
 pub struct X11Text {
     session: std::sync::Arc<std::sync::Mutex<Session>>,
+    caps: std::sync::Arc<std::sync::Mutex<Option<CapsSample>>>,
     stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The X server's Caps Lock as the watcher last read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapsSample {
+    /// The core Lock modifier was on.
+    pub lock_on: bool,
+    /// The Caps Lock key typed `Caps_Lock` ([`CoreKeymap::caps_key_is_caps_lock`]).
+    pub caps_key: bool,
+    /// When the X server answered.
+    pub at: Instant,
 }
 
 impl std::fmt::Debug for X11Text {
@@ -559,15 +587,24 @@ impl X11Text {
             sender: notices,
             notices: arcen_input::text::host_layout::HostKeymapNotices::default(),
         };
+        let caps = Arc::new(Mutex::new(None));
         if let Ok(mut session) = session.lock() {
             session.offer_layout(&mut layout);
             session.pin_function_keys();
+            let caps_key = session.caps_key_is_caps_lock();
+            session.sample_caps(&caps, caps_key);
         }
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let watcher = {
             let session = Arc::clone(&session);
+            let caps = Arc::clone(&caps);
             let stop = Arc::clone(&stop);
             let mut ticks = 0_u32;
+            let mut caps_key = caps
+                .lock()
+                .ok()
+                .and_then(|sample| *sample)
+                .is_some_and(|sample: CapsSample| sample.caps_key);
             std::thread::Builder::new()
                 .name("arcen-x11-text-return".into())
                 .spawn(move || loop {
@@ -589,16 +626,26 @@ impl X11Text {
                         if ticks % LAYOUT_TICKS == 0 {
                             session.offer_layout(&mut layout);
                             session.pin_function_keys();
+                            caps_key = session.caps_key_is_caps_lock();
                         }
+                        session.sample_caps(&caps, caps_key);
                     }
                 })
                 .map_err(|error| format!("committed-text watcher: {error}"))?
         };
         Ok(Self {
             session,
+            caps,
             stop,
             watcher: Some(watcher),
         })
+    }
+
+    /// The X server's Caps Lock as the watcher last read it (at connect,
+    /// then every [`RETURN_TICK`]); never waits for the X server.
+    #[must_use]
+    pub fn caps_sample(&self) -> Option<CapsSample> {
+        self.caps.lock().ok().and_then(|sample| *sample)
     }
 
     /// Makes the function key above F12 with evdev code `evdev` type its
@@ -610,6 +657,11 @@ impl X11Text {
     ///
     /// When the X server stops answering.
     pub fn pin_function_key(&mut self, evdev: u16) -> Result<(), String> {
+        // Every other key goes on without the session's lock, which the
+        // watcher holds while it waits for the X server.
+        if function_keysym(evdev).is_none() {
+            return Ok(());
+        }
         self.session
             .lock()
             .map_err(|_| "committed-text session poisoned".to_owned())?
@@ -799,6 +851,28 @@ impl Session {
         let mask = u16::from(reply.mask);
         let group = u8::try_from((mask >> 13) & 0x3).unwrap_or(0);
         Ok((group, mask & LOCK_MASK != 0))
+    }
+
+    /// Whether the session's keymap types `Caps_Lock` on the Caps Lock key;
+    /// `false` when the X server does not answer.
+    fn caps_key_is_caps_lock(&self) -> bool {
+        self.keymap()
+            .is_ok_and(|keymap| keymap.caps_key_is_caps_lock())
+    }
+
+    /// Reads the Lock modifier into `caps` (unchanged when the X server does
+    /// not answer). The cache's lock is held only to store the sample.
+    fn sample_caps(&self, caps: &std::sync::Mutex<Option<CapsSample>>, caps_key: bool) {
+        if let Ok((_, lock_on)) = self.state() {
+            let sample = CapsSample {
+                lock_on,
+                caps_key,
+                at: Instant::now(),
+            };
+            if let Ok(mut cached) = caps.lock() {
+                *cached = Some(sample);
+            }
+        }
     }
 
     fn sync(&self) -> Result<(), String> {
@@ -1121,6 +1195,26 @@ mod tests {
 
     /// A keymap that puts a typed character or a modifier on the SysRq key
     /// (X keycode 107) never makes the text path press `KEY_SYSRQ`.
+    #[test]
+    fn the_caps_lock_key_counts_only_while_it_types_caps_lock() {
+        assert!(keymap(false).caps_key_is_caps_lock());
+        // `caps:escape`, `ctrl:nocaps`, Colemak (BackSpace) on keycode 66.
+        for replaced in [0xff1b, 0xffe3, 0xff08] {
+            let mut map = keymap(false);
+            let per = usize::from(PER);
+            map.keysyms[(66 - 8) * per..(66 - 8) * per + per]
+                .copy_from_slice(&[replaced, NO_SYMBOL, replaced, NO_SYMBOL]);
+            assert!(!map.caps_key_is_caps_lock(), "{replaced:#x}");
+        }
+        // `caps:swapescape`: Caps_Lock moved to the Escape key.
+        let mut map = keymap(false);
+        let per = usize::from(PER);
+        map.keysyms[(66 - 8) * per] = 0xff1b;
+        map.keysyms[per] = KEYSYM_CAPS_LOCK; // keycode 9, Escape
+        assert!(!map.caps_key_is_caps_lock());
+        assert_eq!(map.modifier_key(KEYSYM_CAPS_LOCK), Some(1));
+    }
+
     #[test]
     fn the_text_path_never_types_or_holds_the_sysrq_key() {
         let mut keysyms = vec![NO_SYMBOL; 248 * usize::from(PER)];

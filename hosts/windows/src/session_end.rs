@@ -13,11 +13,14 @@
 //! Windows ends the process. Whichever of that and the ordinary end comes
 //! first writes the record (the shared `SessionTally`).
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use arcen_session::host_shutdown::{SessionEndedBy, SessionTally, SessionTotals};
-use arcen_telemetry::{CorrelationId, FieldValue, LifecycleEventKind, StructuredFields};
+use arcen_telemetry::{
+    CorrelationId, FieldValue, HealthState, LifecycleEventKind, SessionSummary, StructuredFields,
+};
 
 use crate::logging::{LogController, SESSION};
 use crate::LifecycleEmitter;
@@ -33,6 +36,78 @@ struct LiveSession {
 }
 
 static LIVE: OnceLock<LiveSession> = OnceLock::new();
+
+/// The agent's session summary (#467), which every end record carries:
+/// the Deck, the monitors, and the worst health, noted as they become
+/// known; committed-text and Caps Lock noted on the input path without a
+/// lock.
+static SUMMARY: Mutex<Option<SessionSummary>> = Mutex::new(None);
+static TEXT_COMMITS: AtomicU64 = AtomicU64::new(0);
+static CAPS_LOCK_USED: AtomicBool = AtomicBool::new(false);
+
+fn update_summary(update: impl FnOnce(&mut SessionSummary)) {
+    update(
+        SUMMARY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(SessionSummary::default),
+    );
+}
+
+/// The Deck's build identity (product and release) from its `client_hello`.
+pub(crate) fn note_deck(product: Option<&str>, version: Option<&str>) {
+    update_summary(|summary| {
+        *summary = std::mem::take(summary).with_deck(product, version);
+    });
+}
+
+/// Monitors the Deck's sign-in asked for.
+pub(crate) fn note_monitors_requested(requested: u32) {
+    update_summary(|summary| summary.monitors_requested = Some(requested));
+}
+
+/// Monitors the session streams.
+pub(crate) fn note_monitors_served(served: u32) {
+    update_summary(|summary| summary.monitors_served = Some(served));
+}
+
+/// The worst health the session committed so far.
+pub(crate) fn note_worst_health(worst: Option<(HealthState, Option<&'static str>)>) {
+    if worst.is_some() {
+        update_summary(|summary| {
+            if summary
+                .worst_health
+                .is_none_or(|(current, _)| worst.is_some_and(|(state, _)| state > current))
+            {
+                summary.worst_health = worst;
+            }
+        });
+    }
+}
+
+/// One committed-text message arrived (counted; its text never kept).
+pub(crate) fn note_text_commit() {
+    TEXT_COMMITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A key event's reported Caps Lock state.
+pub(crate) fn note_caps_lock(caps_lock_on: Option<bool>) {
+    if caps_lock_on == Some(true) {
+        CAPS_LOCK_USED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The session summary as it stands, for an end record.
+pub(crate) fn summary() -> SessionSummary {
+    let mut summary = SUMMARY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_default();
+    summary.text_commits = Some(TEXT_COMMITS.load(Ordering::Relaxed));
+    summary.caps_lock_used = Some(CAPS_LOCK_USED.load(Ordering::Relaxed));
+    summary
+}
 
 /// The agent's session began streaming: from now on its end is recorded
 /// even if Windows ends the session.
@@ -146,6 +221,7 @@ fn session_end_fields(
         "frames_dropped",
         FieldValue::Integer(i64::try_from(totals.frames_dropped).unwrap_or(i64::MAX)),
     );
+    summary().insert_into(&mut fields);
     fields
 }
 
@@ -302,6 +378,42 @@ mod tests {
                 frames_sent: 36,
                 frames_dropped: 1,
             },
+        );
+        assert!(arcen_telemetry::ValidatedLifecycleEvent::new(
+            LifecycleEventKind::SessionEnd,
+            CorrelationId::from_uuid_v4_bytes([7; 16]),
+            fields,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn the_end_record_carries_the_session_summary() {
+        note_deck(Some("arcen-deck-macos"), Some("0.22.3"));
+        note_monitors_requested(2);
+        note_monitors_served(2);
+        note_text_commit();
+        note_caps_lock(Some(true));
+        note_worst_health(Some((HealthState::Degraded, Some("fps"))));
+        note_worst_health(Some((HealthState::Ok, None)));
+        let fields = session_end_fields(
+            SessionEndedBy::HostShutdown,
+            1_200,
+            SessionTotals {
+                frames_sent: 36,
+                frames_dropped: 1,
+            },
+        );
+        let map = fields.as_map();
+        assert_eq!(
+            map.get("deck"),
+            Some(&FieldValue::String("macos/0.22.3".to_owned()))
+        );
+        assert_eq!(map.get("monitors_requested"), Some(&FieldValue::Integer(2)));
+        assert_eq!(map.get("caps_lock_used"), Some(&FieldValue::Boolean(true)));
+        assert_eq!(
+            map.get("worst_health_cause"),
+            Some(&FieldValue::String("fps".to_owned()))
         );
         assert!(arcen_telemetry::ValidatedLifecycleEvent::new(
             LifecycleEventKind::SessionEnd,

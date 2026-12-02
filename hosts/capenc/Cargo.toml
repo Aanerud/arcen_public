@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-capenc"
-version = "0.22.2"
+version = "0.22.3"
 edition = "2021"
 description = "Arcen capture+encode engine — NvFBC/DXGI/WGC -> NVENC (zero-copy). Emits Annex-B to stdout. Spawned by both Arcen Piers."
 publish.workspace = true
@@ -33,9 +33,15 @@ arcen-telemetry.workspace = true
 # declarations; dlopen itself comes from glibc.
 
 [target.'cfg(windows)'.dependencies]
+# The secure-desktop feed (issue #449): shared `console_session::secure_prompt`.
+arcen-session.workspace = true
 # windows-rs: DXGI + D3D11. Feature-gated to keep the build lean.
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Security",                       # the secure-desktop feed's owner check
+    "Win32_Security_Authorization",         # GetSecurityInfo
+    "Win32_Storage_FileSystem",             # READ_CONTROL
+    "Win32_System_Memory",                  # the feed section, read-only
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Direct3D",

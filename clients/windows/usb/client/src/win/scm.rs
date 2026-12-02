@@ -8,11 +8,13 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use arcen_usb_bridge::component_root::{REFUSAL_KEY, REFUSAL_VALUE};
 use arcen_usb_bridge::winusb_package::SERVICE_NAME;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED,
     ERROR_SERVICE_DOES_NOT_EXIST,
 };
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW,
     QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_DISABLED,
@@ -107,7 +109,30 @@ pub(crate) fn service_facts() -> ServiceFacts {
         running: status.is_some_and(|status| status.dwCurrentState == SERVICE_RUNNING),
         disabled: config(&service).is_some_and(|(disabled, _)| disabled),
         exit_code: status.map_or(0, |status| status.dwWin32ExitCode),
+        refusal_code: refusal_code(),
     }
+}
+
+/// The refusal the running service recorded (0 when none): a value only
+/// SYSTEM and administrators can write.
+fn refusal_code() -> u32 {
+    let key = wide(REFUSAL_KEY);
+    let value = wide(REFUSAL_VALUE);
+    let mut code = 0_u32;
+    let mut size = u32::try_from(size_of::<u32>()).unwrap_or(4);
+    // SAFETY: reads one REG_DWORD into `code`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut code).cast()),
+            Some(&raw mut size),
+        )
+    };
+    if status.is_ok() { code } else { 0 }
 }
 
 /// The process ID of the running service, as the service control manager

@@ -1205,6 +1205,7 @@ mod modal_tests {
             precise_scroll: true,
             text_commit: true,
             unicode_text: true,
+            lock_states: false,
         };
         input.set_session(Some((facts, PcKeyboardSettings::default())));
         input.set_image_rect(Some(ImageRect {
@@ -1651,6 +1652,55 @@ mod modal_tests {
                 .iter()
                 .all(|edge| edge.qt_key != KEY_ALT && edge.modifiers & MOD_ALT == 0),
             "{edges:?}"
+        );
+        input.set_session(None);
+    }
+
+    #[test]
+    fn caps_lock_is_stated_with_every_key_only_to_a_host_that_sets_its_locks() {
+        let (_window, mut input, sent) = session_input();
+        let a_key = |input: &mut WindowInput| {
+            for (msg, lparam) in [
+                (WM_KEYDOWN, LPARAM(0x001E_0001)),
+                (WM_KEYUP, LPARAM(0xC01E_0001_u32 as isize)),
+            ] {
+                let _ = input.handle(msg, WPARAM(0x41), lparam);
+            }
+        };
+        let stated = |events: &[InputEvent]| {
+            events
+                .iter()
+                .filter(|event| matches!(event, InputEvent::CapsLock(Some(_))))
+                .count()
+        };
+        // A host that predates `lock_states`: no lock state, ever.
+        a_key(&mut input);
+        let events = sent.take();
+        assert_eq!(stated(&events), 0, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, InputEvent::Keys(_)))
+        );
+        // One that sets its locks: before each edge, every time (a
+        // session's windows share one session).
+        let facts = HostInputFacts {
+            platform: HostPlatform::Linux,
+            extended_keys: true,
+            precise_scroll: true,
+            text_commit: true,
+            unicode_text: true,
+            lock_states: true,
+        };
+        input.set_session(Some((facts, PcKeyboardSettings::default())));
+        let _ = sent.take();
+        a_key(&mut input);
+        a_key(&mut input);
+        let events = sent.take();
+        assert_eq!(stated(&events), 4, "{events:?}");
+        assert!(
+            matches!(events.first(), Some(InputEvent::CapsLock(Some(_)))),
+            "{events:?}"
         );
         input.set_session(None);
     }

@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arcen_protocol::messages::MonitorRateMsg;
-use arcen_telemetry::{HOST_FPS_WARMUP_MS, QosTargets};
+use arcen_telemetry::{HOST_FPS_WARMUP_MS, IDLE_CONTENT_FPS, QosTargets};
 
 use super::HOST_SAMPLE_WINDOW_SECS;
 
@@ -63,6 +63,7 @@ pub struct MonitorRates {
     first_ms: Option<u64>,
     short_windows: BTreeMap<u16, u8>,
     limited: BTreeSet<u16>,
+    stalled: u32,
 }
 
 impl MonitorRates {
@@ -88,6 +89,7 @@ impl MonitorRates {
         let mut lines = Vec::with_capacity(monitors.len());
         let mut changes = Vec::new();
         let mut seen = BTreeSet::new();
+        self.stalled = 0;
         for monitor in monitors {
             let id = monitor.session_monitor_id;
             seen.insert(id);
@@ -99,6 +101,13 @@ impl MonitorRates {
             )]
             let fps_actual = sent as f64 * 1_000.0 / elapsed_ms as f64;
             let target = monitor.fps_target.max(1);
+            if sent == 0
+                && monitor
+                    .content_fps
+                    .is_none_or(|content| content > IDLE_CONTENT_FPS)
+            {
+                self.stalled = self.stalled.saturating_add(1);
+            }
             // Silence is a stall, never idleness: every Pier sends a
             // keepalive on a still monitor.
             let owed = if sent == 0 {
@@ -142,6 +151,16 @@ impl MonitorRates {
         self.short_windows.retain(|id, _| seen.contains(id));
         self.limited.retain(|id| seen.contains(id));
         (lines, changes)
+    }
+
+    /// Monitors that sent no frame in the last window while their content
+    /// changed (more than [`IDLE_CONTENT_FPS`], or unproven: every Pier
+    /// sends a still monitor its keepalive), for
+    /// [`super::HostCounters::stalled_outputs`]. Observe the monitors before
+    /// the session's health, so the window is judged with them.
+    #[must_use]
+    pub const fn stalled_outputs(&self) -> u32 {
+        self.stalled
     }
 }
 
@@ -255,6 +274,35 @@ mod tests {
             limited = lines[0].limited_by.is_some();
         }
         assert!(limited, "sending nothing at all is a stall");
+    }
+
+    #[test]
+    fn a_monitor_that_sends_nothing_while_its_content_changes_is_stalled() {
+        let mut rates = MonitorRates::default();
+        let targets = QosTargets::default();
+        let (mut at, mut keepalives) = (2_000, 2);
+        rates.observe(
+            at,
+            &[monitor(1, 30, 2, None), monitor(2, 30, 2, None)],
+            &targets,
+        );
+        assert_eq!(rates.stalled_outputs(), 0);
+        // Monitor 1 keeps its keepalive; monitor 2 sends nothing at 4 or 10
+        // changed frames a second, or with its content unproven, and is
+        // counted; at an idle content rate it is not.
+        for (content, stalled) in [(Some(4), 1), (Some(10), 1), (None, 1), (Some(2), 0)] {
+            at += 2_000;
+            keepalives += 2;
+            rates.observe(
+                at,
+                &[
+                    monitor(1, 30, keepalives, Some(0)),
+                    monitor(2, 30, 2, content),
+                ],
+                &targets,
+            );
+            assert_eq!(rates.stalled_outputs(), stalled, "{content:?}");
+        }
     }
 
     #[test]

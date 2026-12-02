@@ -10,7 +10,9 @@
 //! `docs/adr/0011-macos-privileged-usb-helper.md`.
 
 use arcen_deck_core::runtime::usb_component::{open_component, ComponentClient};
-use arcen_usb_bridge::component_ipc::CaptureRequest;
+use arcen_usb_bridge::component_ipc::{
+    encode_frame, read_query_answer, CaptureRequest, ComponentInfo, QUERY_WAIT, TAG_QUERY,
+};
 use tokio::net::UnixStream;
 
 /// One connected privileged-helper session.
@@ -69,6 +71,95 @@ fn check_helper_peer(uid: std::io::Result<u32>, path: &str) -> Result<(), String
 /// malformed.
 pub async fn connect(path: &str, request: &CaptureRequest) -> Result<HelperClient, String> {
     open_component(|| verified(path), PEER, request).await
+}
+
+/// The process id of the other end of a Unix socket (`LOCAL_PEERPID`),
+/// only to tell one helper process from the next.
+fn peer_pid(fd: std::os::fd::BorrowedFd<'_>) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>()).ok()?;
+    // SAFETY: `pid` and `len` are initialized locals sized for the option,
+    // and the descriptor is borrowed for the duration of the call.
+    let result = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+        )
+    };
+    (result == 0).then_some(pid)
+}
+
+/// What a helper said to a version query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryAnswer {
+    /// Its info; `None` is a helper too old to say.
+    pub info: Option<ComponentInfo>,
+    /// The helper process that answered, when the system says.
+    pub pid: Option<i32>,
+}
+
+/// The socket file's identity (device, inode), read without connecting: a
+/// helper launchd starts again binds a new socket.
+#[must_use]
+pub fn socket_identity(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Why a version query got no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryFailure {
+    /// The socket refuses this user. The bundled helper's socket admits
+    /// any user (it checks the console owner itself), so this is a helper
+    /// from before that (0.19 handed its socket to whoever owned the
+    /// console when it started, the login window at boot): an older one.
+    Denied,
+    /// No helper answers, or the peer is not root.
+    Unreachable(String),
+}
+
+/// Asks the helper at `path` which version it is, capturing nothing
+/// (`TAG_QUERY`). A helper from before device requests captures its first
+/// tablet on any connection, so ask once, not in a loop.
+///
+/// # Errors
+///
+/// The socket refuses this user, no helper answers at `path`, or the peer
+/// is not root.
+pub fn query(path: &str) -> Result<QueryAnswer, QueryFailure> {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    let mut stream = std::os::unix::net::UnixStream::connect(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            QueryFailure::Denied
+        } else {
+            QueryFailure::Unreachable(format!("connect privileged USB helper at {path}: {error}"))
+        }
+    })?;
+    check_helper_peer(peer_uid(stream.as_fd()), path).map_err(QueryFailure::Unreachable)?;
+    let pid = peer_pid(stream.as_fd());
+    stream
+        .set_read_timeout(Some(QUERY_WAIT))
+        .and_then(|()| stream.set_write_timeout(Some(QUERY_WAIT)))
+        .map_err(|error| {
+            QueryFailure::Unreachable(format!("set the helper socket's timeouts: {error}"))
+        })?;
+    let frame = encode_frame(TAG_QUERY, &[])
+        .map_err(|error| QueryFailure::Unreachable(error.to_string()))?;
+    stream.write_all(&frame).map_err(|error| {
+        QueryFailure::Unreachable(format!(
+            "ask the privileged USB helper its version: {error}"
+        ))
+    })?;
+    Ok(QueryAnswer {
+        info: read_query_answer(&mut stream),
+        pid,
+    })
 }
 
 /// Connects and proves the peer is root.

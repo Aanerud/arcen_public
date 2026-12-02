@@ -105,11 +105,11 @@ pub struct InputController {
     /// (another product's, never changed): its pointer and pen land there
     /// on the whole screen (`width × height`).
     picture: Option<arcen_outputs::console_layout::ShownOutput>,
-    held_keys: HashSet<u16>,
+    /// The keys the keyboard holds and the locks it sets.
+    keyboard: KeyboardState,
     held_buttons: HashSet<u16>,
     vertical_scroll_remainder: i64,
     horizontal_scroll_remainder: i64,
-    lock_state: [bool; 3],
     pen_state: PenToolState,
     pen_proximity_timeout: arcen_input::virtual_device::ProximityTimeoutDisarm,
     /// Level 3 pen button edges.
@@ -271,11 +271,10 @@ impl InputController {
                 height,
                 region_input,
                 picture: None,
-                held_keys: HashSet::new(),
+                keyboard: KeyboardState::default(),
                 held_buttons: HashSet::new(),
                 vertical_scroll_remainder: 0,
                 horizontal_scroll_remainder: 0,
-                lock_state: [false; 3],
                 pen_state: PenToolState::default(),
                 pen_proximity_timeout: Default::default(),
                 pen_buttons: arcen_observability::usb_forward::PenButtonLog::new(
@@ -295,10 +294,11 @@ impl InputController {
     /// Whether the Deck holds either Control key.
     #[must_use]
     pub fn control_held(&self) -> bool {
-        super::edges::control_held(&self.held_keys)
+        super::edges::control_held(&self.keyboard.held)
     }
 
     pub fn key_event(&mut self, message: &KeyEventMsg) -> Result<(), InputError> {
+        self.stats.note_caps_lock(message.caps_lock_on);
         // A joined console's keyboard that is not proved confined takes
         // nothing, and its held keys stay as the device has them.
         self.absolute_device.admit()?;
@@ -307,8 +307,9 @@ impl InputController {
         if !self.admit_keys()? {
             return Ok(());
         }
-        self.sync_lock_states(message)?;
-        let Some(code) = qt_key_to_evdev(message.scan_code, message.modifiers) else {
+        let code = qt_key_to_evdev(message.scan_code, message.modifiers);
+        self.sync_lock_states(message, code)?;
+        let Some(code) = code else {
             self.stats.unmapped_keys.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
@@ -323,7 +324,7 @@ impl InputController {
         }
         // Held keys change only once the device has the edges, so a later
         // release covers exactly what it holds.
-        let mut held = self.held_keys.clone();
+        let mut held = self.keyboard.held.clone();
         let edges = plan_key_edges(&mut held, code, message.pressed, message.modifiers);
         if message.pressed && self.absolute_device.confined() && switches_terminal(&held, code) {
             tracing::warn!(
@@ -333,6 +334,12 @@ impl InputController {
             );
             return Ok(());
         }
+        // A lock key's press toggles its lock on the X server (Caps Lock
+        // off takes effect only on the release).
+        let toggled = edges
+            .contains(&(code, true))
+            .then(|| LOCK_CODES.iter().position(|lock| *lock == code))
+            .flatten();
         if !edges.is_empty() {
             let events: Vec<InputEvent> = edges
                 .into_iter()
@@ -343,7 +350,16 @@ impl InputController {
                 .collect();
             self.absolute_device.emit(&events)?;
         }
-        self.held_keys = held;
+        let now = std::time::Instant::now();
+        if let Some(index) = toggled {
+            self.keyboard.locks[index] = !self.keyboard.locks[index];
+            if index == 0 {
+                self.keyboard.caps.wrote(now, self.keyboard.locks[0]);
+            }
+        }
+        let caps_was_held = self.keyboard.caps_held();
+        self.keyboard.held = held;
+        self.keyboard.after_release(caps_was_held, now);
         self.stats.key_events.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -360,7 +376,7 @@ impl InputController {
         self.stats.console_refused.fetch_add(1, Ordering::Relaxed);
         // Once when refusing starts, and again while keys a refused release
         // left held remain.
-        if !was_refusing || !self.held_keys.is_empty() {
+        if !was_refusing || !self.keyboard.held.is_empty() {
             self.reset_keyboard_held()?;
         }
         Ok(false)
@@ -372,30 +388,25 @@ impl InputController {
     /// mouse buttons, pen state, or region pointer focus while the pointer is
     /// crossing native Deck windows.
     pub fn reset_keyboard_held(&mut self) -> Result<(), InputError> {
-        let codes = plan_keyboard_reset_releases(&self.held_keys);
-        if !codes.is_empty() {
-            let events: Vec<InputEvent> = codes
-                .into_iter()
-                .map(|code| InputEvent::new(EventType::KEY.0, code, 0))
-                .collect();
-            self.absolute_device.emit(&events)?;
-        }
-        self.held_keys.clear();
+        let device = &mut self.absolute_device;
+        self.keyboard.release_all(
+            plan_keyboard_reset_releases,
+            |events| device.emit(events),
+            std::time::Instant::now(),
+        )?;
         self.stats.resets.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// Releases all keyboard, pointer, and pen state during full teardown.
     pub fn reset_held(&mut self) -> Result<(), InputError> {
-        let codes = plan_reset_releases(&self.held_keys, &self.held_buttons);
-        if !codes.is_empty() {
-            let events: Vec<InputEvent> = codes
-                .into_iter()
-                .map(|code| InputEvent::new(EventType::KEY.0, code, 0))
-                .collect();
-            self.absolute_device.emit(&events)?;
-        }
-        self.held_keys.clear();
+        let device = &mut self.absolute_device;
+        let buttons = &self.held_buttons;
+        self.keyboard.release_all(
+            |held| plan_reset_releases(held, buttons),
+            |events| device.emit(events),
+            std::time::Instant::now(),
+        )?;
         self.held_buttons.clear();
         if let Some(region_input) = self.region_input.as_mut() {
             let _ = region_input.release_all();
@@ -941,6 +952,11 @@ impl InputController {
         ));
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
         let text = super::x11_text::X11Text::connect(display, xauthority, sender.clone())?;
+        // The X server's Caps Lock outlives a connection (a reattached
+        // desktop, a joined console's desk): start from it, not from off.
+        if let Some(sample) = text.caps_sample() {
+            self.keyboard.locks[0] = sample.lock_on;
+        }
         self.x11_text = Some(Box::new(text));
         self.text_notices = Some((sender, Some(receiver)));
         Ok(())
@@ -971,6 +987,7 @@ impl InputController {
         message: &arcen_protocol::messages::TextCommitMsg,
     ) -> Result<(), InputError> {
         use arcen_protocol::messages::{TextCommitResultMsg, TextRefusalReason};
+        self.stats.note_text_commit();
         if self.x11_text.is_none() || message.validate().is_err() {
             return Err(InputError::TextUnavailable);
         }
@@ -983,7 +1000,7 @@ impl InputController {
         let Some(text) = self.x11_text.as_mut() else {
             return Err(InputError::TextUnavailable);
         };
-        let keys_held = !self.held_keys.is_empty();
+        let keys_held = !self.keyboard.held.is_empty();
         let device = &mut self.absolute_device;
         // Keys this commit pressed and has not let go yet, and whether the
         // gate refused an edge: a joined console's terminal can leave the
@@ -1009,15 +1026,21 @@ impl InputController {
             }
         };
         let typed = text.type_text(&message.text, keys_held, &mut emit);
-        if typed.is_err() && refused {
+        let interrupted = typed.is_err() && refused;
+        // A Caps Lock the commit turned off and could not turn on again is
+        // known as off, so the next key event's lock states set it.
+        let keyboard = &mut self.keyboard;
+        keyboard.locks[0] = caps_after_commit(keyboard.locks[0], caps_presses, interrupted);
+        if caps_presses > 0 {
+            keyboard
+                .caps
+                .wrote(std::time::Instant::now(), keyboard.locks[0]);
+        }
+        if interrupted {
             // Not an X server that went away: committed text stays, and the
-            // keys left down are released with the rest once input resumes.
-            // A Caps Lock the commit turned off and could not turn on again
-            // is known as off, so the next key event's lock states set it.
-            self.held_keys.extend(down);
-            if caps_presses % 2 == 1 {
-                self.lock_state[0] = !self.lock_state[0];
-            }
+            // keys left down are released with the rest once input resumes
+            // (a Caps Lock among them restarts the settle window then).
+            keyboard.held.extend(down);
             return Err(InputError::NotConfined);
         }
         let report = match typed {
@@ -1054,34 +1077,43 @@ impl InputController {
         Ok(())
     }
 
-    fn sync_lock_states(&mut self, message: &KeyEventMsg) -> Result<(), InputError> {
-        for (index, requested) in [
-            message.caps_lock_on,
-            message.num_lock_on,
-            message.scroll_lock_on,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let Some(requested) = requested else {
-                continue;
-            };
-            if requested != self.lock_state[index] {
-                self.emit_key(LOCK_CODES[index], true)?;
-                self.emit_key(LOCK_CODES[index], false)?;
-                self.lock_state[index] = requested;
-            }
-        }
-        Ok(())
+    /// Sets the X server's locks to the states the Deck gives with a key
+    /// event before the key (`code`) is typed. A lock key's own event does
+    /// not set its lock first: the key toggles it, and the Deck states the
+    /// state after its own toggle, so setting it first would toggle it
+    /// twice. The next key event sets it if the two still differ.
+    fn sync_lock_states(
+        &mut self,
+        message: &KeyEventMsg,
+        code: Option<u16>,
+    ) -> Result<(), InputError> {
+        let cache = self.x11_text.as_ref().map(|text| text.caps_sample());
+        let device = &mut self.absolute_device;
+        self.keyboard.sync_locks(
+            cache,
+            [
+                message.caps_lock_on,
+                message.num_lock_on,
+                message.scroll_lock_on,
+            ],
+            code,
+            |events| device.emit(events),
+            std::time::Instant::now(),
+        )
     }
 
-    fn emit_key(&mut self, code: u16, pressed: bool) -> Result<(), InputError> {
-        self.absolute_device.emit(&[InputEvent::new(
-            EventType::KEY.0,
-            code,
-            i32::from(pressed),
-        )])?;
-        Ok(())
+    /// Whether this connection sets the X server's Caps Lock from key events
+    /// (`input_capabilities.lock_states`): only with the committed-text
+    /// connection, whose watcher reads the Lock, while the session's Caps
+    /// Lock key types `Caps_Lock`.
+    #[must_use]
+    pub fn lock_states_available(&self) -> bool {
+        self.keyboard.caps.on()
+            && self
+                .x11_text
+                .as_ref()
+                .and_then(|text| text.caps_sample())
+                .is_some_and(|sample| sample.caps_key)
     }
 
     /// Shows a single-display Deck only `output` of the whole screen (see
@@ -1107,6 +1139,197 @@ impl InputController {
             ),
         ]
     }
+}
+
+/// The uinput keyboard's state apart from its device: the keys it holds,
+/// the locks it believes the X server has, and its Caps Lock sync. Every
+/// edge goes out through the caller's `emit`.
+#[derive(Debug, Default)]
+struct KeyboardState {
+    held: HashSet<u16>,
+    locks: [bool; 3],
+    caps: CapsSync,
+}
+
+impl KeyboardState {
+    /// Whether the Caps Lock key is held.
+    fn caps_held(&self) -> bool {
+        self.held.contains(&LOCK_CODES[0])
+    }
+
+    /// After keys were let go: a Caps Lock that was held (`caps_was_held`)
+    /// and no longer is restarts the settle window, since X turns Caps Lock
+    /// off only on its release. Every path that releases keys calls this.
+    fn after_release(&mut self, caps_was_held: bool, now: std::time::Instant) {
+        if caps_was_held && !self.caps_held() {
+            self.caps.wrote(now, self.locks[0]);
+        }
+    }
+
+    /// Lets go of what `plan` says of the held keys (a keyboard reset, a
+    /// full teardown) and forgets them all.
+    fn release_all(
+        &mut self,
+        plan: impl FnOnce(&HashSet<u16>) -> Vec<u16>,
+        emit: impl FnOnce(&[InputEvent]) -> Result<(), InputError>,
+        now: std::time::Instant,
+    ) -> Result<(), InputError> {
+        let caps_was_held = self.caps_held();
+        let codes = plan(&self.held);
+        if !codes.is_empty() {
+            let events: Vec<InputEvent> = codes
+                .into_iter()
+                .map(|code| InputEvent::new(EventType::KEY.0, code, 0))
+                .collect();
+            emit(&events)?;
+        }
+        self.held.clear();
+        self.after_release(caps_was_held, now);
+        Ok(())
+    }
+
+    /// Sets the locks to the `requested` states before the key `code` is
+    /// typed. With the committed-text watcher (`cache`), Caps Lock follows
+    /// the X server's last reading, never waiting for the X server here
+    /// (the desk may have pressed it), and is set only while the session's
+    /// Caps Lock key provably sets it.
+    fn sync_locks(
+        &mut self,
+        cache: Option<Option<super::x11_text::CapsSample>>,
+        mut requested: [Option<bool>; 3],
+        code: Option<u16>,
+        mut emit: impl FnMut(&[InputEvent]) -> Result<(), InputError>,
+        now: std::time::Instant,
+    ) -> Result<(), InputError> {
+        if let Some(sample) = cache {
+            let held = self.caps_held();
+            if let Some(on) = self.caps.observe(sample, held) {
+                self.locks[0] = on;
+            }
+            if !self.caps.on() {
+                requested[0] = None;
+            }
+        }
+        for index in lock_toggles(self.locks, requested, code) {
+            emit(&[InputEvent::new(EventType::KEY.0, LOCK_CODES[index], 1)])?;
+            emit(&[InputEvent::new(EventType::KEY.0, LOCK_CODES[index], 0)])?;
+            self.locks[index] = !self.locks[index];
+            if index == 0 {
+                self.caps.wrote(now, self.locks[0]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How long after this connection pressed Caps Lock its tracked state is
+/// trusted over a reading of the X server's (which reads uinput events on
+/// its own time).
+const CAPS_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// One connection's Caps Lock on Xorg: when to believe the watcher's
+/// reading of the X server over this connection's own presses, and whether
+/// Caps Lock may still be set at all.
+#[derive(Debug, Default)]
+struct CapsSync {
+    /// This connection's last Caps Lock press or release and the Lock it
+    /// should give.
+    written: Option<(std::time::Instant, bool)>,
+    /// Settled readings in a row that contradicted this connection's
+    /// presses.
+    mismatches: u8,
+    /// Why setting Caps Lock stopped for this connection.
+    off: Option<&'static str>,
+}
+
+impl CapsSync {
+    /// The X server's Lock to track from `sample`, when it was read at
+    /// least [`CAPS_SETTLE`] after this connection's last Caps Lock press or
+    /// release and the key is not held (`caps_held`: Caps Lock turns off
+    /// only on its release). Setting Caps Lock stops for good when the
+    /// Caps Lock key no longer types `Caps_Lock` (a remapped layout, also
+    /// mid-session), or when two settled readings in a row contradict this
+    /// connection's presses: the key then only types whatever it types
+    /// instead. One contradiction (the desk pressed Caps Lock meanwhile) is
+    /// taken as the X server's state, and the next press tries again.
+    fn observe(
+        &mut self,
+        sample: Option<super::x11_text::CapsSample>,
+        caps_held: bool,
+    ) -> Option<bool> {
+        let sample = sample?;
+        if !sample.caps_key {
+            self.stop("the session's Caps Lock key does not type Caps_Lock");
+            return None;
+        }
+        if !self.on() || caps_held {
+            return None;
+        }
+        match self.written {
+            Some((at, _)) if sample.at < at + CAPS_SETTLE => None,
+            Some((_, expected)) => {
+                self.written = None;
+                if sample.lock_on == expected {
+                    self.mismatches = 0;
+                } else {
+                    self.mismatches += 1;
+                    if self.mismatches >= 2 {
+                        self.stop("Caps Lock presses did not change the X server's Lock");
+                        return None;
+                    }
+                }
+                Some(sample.lock_on)
+            }
+            None => Some(sample.lock_on),
+        }
+    }
+
+    /// This connection pressed or released Caps Lock at `at`; the Lock
+    /// should now be `expected`.
+    fn wrote(&mut self, at: std::time::Instant, expected: bool) {
+        self.written = Some((at, expected));
+    }
+
+    /// Whether Caps Lock may still be set.
+    const fn on(&self) -> bool {
+        self.off.is_none()
+    }
+
+    fn stop(&mut self, reason: &'static str) {
+        if self.off.is_none() {
+            self.off = Some(reason);
+            tracing::warn!(
+                target: "input",
+                reason,
+                "Caps Lock is no longer set from the Deck for this connection"
+            );
+        }
+    }
+}
+
+/// The Lock after a commit that found it `lock` and pressed Caps Lock
+/// `caps_presses` times: as it was, unless the commit was cut short after
+/// an odd number of presses.
+const fn caps_after_commit(lock: bool, caps_presses: u32, interrupted: bool) -> bool {
+    if interrupted && caps_presses % 2 == 1 {
+        !lock
+    } else {
+        lock
+    }
+}
+
+/// The locks (indices into [`LOCK_CODES`]) to toggle so the X server's
+/// lock states, as tracked in `tracked`, become the `requested` ones;
+/// never the lock of the key itself (`code`).
+fn lock_toggles(tracked: [bool; 3], requested: [Option<bool>; 3], code: Option<u16>) -> Vec<usize> {
+    requested
+        .into_iter()
+        .enumerate()
+        .filter(|&(index, requested)| {
+            code != Some(LOCK_CODES[index]) && requested.is_some_and(|on| on != tracked[index])
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 impl Drop for InputController {
@@ -1359,6 +1582,194 @@ mod tests {
         assert!(!switches_terminal(&held(&[56]), 59), "Alt+F1");
         assert!(!switches_terminal(&held(&[29, 56]), 30), "Ctrl+Alt+A");
         assert!(!switches_terminal(&held(&[29, 56]), 69), "Ctrl+Alt+NumLock");
+    }
+
+    #[test]
+    fn caps_lock_follows_the_x_server_and_stops_where_its_key_does_not_set_it() {
+        use super::super::x11_text::CapsSample;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let sample = |lock_on, caps_key, ms| {
+            Some(CapsSample {
+                lock_on,
+                caps_key,
+                at: at(ms),
+            })
+        };
+        // A reading is taken (the desk may have pressed Caps Lock) ...
+        let mut sync = CapsSync::default();
+        assert_eq!(sync.observe(sample(true, true, 0), false), Some(true));
+        // ... except one older than CAPS_SETTLE after a press of ours.
+        sync.wrote(at(1000), false);
+        assert_eq!(sync.observe(sample(true, true, 1100), false), None);
+        assert_eq!(sync.observe(sample(false, true, 1400), false), Some(false));
+        assert!(sync.on());
+        // One settled contradiction (the desk pressed Caps Lock meanwhile)
+        // is the X server's state; a second in a row stops: the key types
+        // something else, which X does not report as such.
+        sync.wrote(at(2000), true);
+        assert_eq!(sync.observe(sample(false, true, 2500), false), Some(false));
+        assert!(sync.on());
+        sync.wrote(at(3000), true);
+        assert_eq!(sync.observe(sample(false, true, 3500), false), None);
+        assert!(!sync.on());
+        assert_eq!(sync.observe(sample(true, true, 4000), false), None);
+        // A match between two contradictions starts the count again.
+        let mut sync = CapsSync::default();
+        for (ms, lock_on) in [(0, false), (1000, true), (2000, false)] {
+            sync.wrote(at(ms), true);
+            let _ = sync.observe(sample(lock_on, true, ms + 500), false);
+        }
+        assert!(sync.on());
+        // A keymap whose Caps Lock key types something else (`caps:escape`),
+        // also once a session reloads it.
+        let mut sync = CapsSync::default();
+        assert_eq!(sync.observe(sample(false, true, 0), false), Some(false));
+        assert_eq!(sync.observe(sample(false, false, 500), false), None);
+        assert!(!sync.on());
+        assert_eq!(sync.observe(None, false), None);
+    }
+
+    #[test]
+    fn a_held_caps_lock_turning_off_does_not_stop_setting_it() {
+        use super::super::x11_text::CapsSample;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let sample = |lock_on, ms| {
+            Some(CapsSample {
+                lock_on,
+                caps_key: true,
+                at: at(ms),
+            })
+        };
+        let mut sync = CapsSync::default();
+        let _ = sync.observe(sample(true, 0), false);
+        // Caps Lock pressed to turn it off and held 600 ms: X keeps the Lock
+        // until the release, and readings meanwhile prove nothing.
+        sync.wrote(at(1000), false);
+        assert_eq!(sync.observe(sample(true, 1400), true), None);
+        assert_eq!(sync.observe(sample(true, 1550), true), None);
+        // The release starts the window again; a reading after it agrees.
+        sync.wrote(at(1600), false);
+        assert_eq!(sync.observe(sample(true, 1700), false), None);
+        assert_eq!(sync.observe(sample(false, 2000), false), Some(false));
+        assert!(sync.on());
+    }
+
+    #[test]
+    fn a_reset_letting_go_of_a_held_caps_lock_does_not_toggle_it_or_stop_setting_it() {
+        use super::super::x11_text::CapsSample;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let sample = |lock_on, ms| {
+            Some(Some(CapsSample {
+                lock_on,
+                caps_key: true,
+                at: at(ms),
+            }))
+        };
+        let sent = std::cell::RefCell::new(Vec::<(u16, i32)>::new());
+        let mut record = |events: &[InputEvent]| -> Result<(), InputError> {
+            sent.borrow_mut()
+                .extend(events.iter().map(|event| (event.code(), event.value())));
+            Ok(())
+        };
+        // Caps Lock on; the Deck presses it to turn it off and holds it.
+        let mut keyboard = KeyboardState::default();
+        keyboard.locks[0] = true;
+        let _ = keyboard.caps.observe(sample(true, 0).flatten(), false);
+        keyboard.held.insert(LOCK_CODES[0]);
+        keyboard.locks[0] = false;
+        keyboard.caps.wrote(at(1000), false);
+        // The watcher reads the Lock still on while it is held ...
+        let held_reading = sample(true, 1400);
+        // ... and the console takes the keyboard: the reset lets Caps Lock go.
+        keyboard
+            .release_all(plan_keyboard_reset_releases, record, at(1450))
+            .unwrap();
+        // The next key states Caps Lock off; the reading taken while the key
+        // was held is not settled against the reset's release.
+        keyboard
+            .sync_locks(
+                held_reading,
+                [Some(false), None, None],
+                Some(30),
+                &mut record,
+                at(1500),
+            )
+            .unwrap();
+        assert!(keyboard.caps.on());
+        assert!(!keyboard.locks[0]);
+        let caps_edges = |sent: &[(u16, i32)]| {
+            sent.iter()
+                .filter(|(code, _)| *code == LOCK_CODES[0])
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            caps_edges(&sent.borrow()),
+            [(LOCK_CODES[0], 0)],
+            "only the reset's release"
+        );
+        // A reading after the release settles it.
+        keyboard
+            .sync_locks(
+                sample(false, 1800),
+                [Some(false), None, None],
+                Some(30),
+                &mut record,
+                at(1850),
+            )
+            .unwrap();
+        assert!(keyboard.caps.on());
+        assert_eq!(caps_edges(&sent.borrow()), [(LOCK_CODES[0], 0)]);
+        assert_eq!(keyboard.caps.mismatches, 0);
+    }
+
+    #[test]
+    fn a_commit_cut_short_expects_the_lock_it_left() {
+        use super::super::x11_text::CapsSample;
+        use std::time::{Duration, Instant};
+        // Caps Lock on; the commit turned it off and was refused before it
+        // could turn it on again: the Lock is off, and that is expected.
+        let lock = caps_after_commit(true, 1, true);
+        assert!(!lock);
+        assert!(caps_after_commit(true, 2, false));
+        assert!(caps_after_commit(true, 1, false));
+        let start = Instant::now();
+        let mut sync = CapsSync::default();
+        sync.wrote(start, lock);
+        let sample = CapsSample {
+            lock_on: false,
+            caps_key: true,
+            at: start + Duration::from_millis(500),
+        };
+        assert_eq!(sync.observe(Some(sample), false), Some(false));
+        assert!(sync.on());
+        assert_eq!(sync.mismatches, 0);
+    }
+
+    #[test]
+    fn a_lock_key_is_not_reconciled_before_it_toggles_its_own_lock() {
+        let key = |caps_lock_on, num_lock_on| [caps_lock_on, num_lock_on, None];
+        // A letter with Caps Lock on: the tracked-off lock is toggled first.
+        assert_eq!(
+            lock_toggles([false; 3], key(Some(true), None), Some(30)),
+            [0]
+        );
+        assert!(lock_toggles([true, false, false], key(Some(true), None), Some(30)).is_empty());
+        // Unknown is never off.
+        assert!(lock_toggles([true; 3], key(None, None), Some(30)).is_empty());
+        // Caps Lock's own press states the state after its toggle: the key
+        // toggles it, nothing else does; another lock is still reconciled.
+        assert_eq!(
+            lock_toggles([false; 3], key(Some(true), Some(true)), Some(LOCK_CODES[0])),
+            [1]
+        );
+        assert!(lock_toggles([true; 3], key(Some(false), None), Some(LOCK_CODES[0])).is_empty());
     }
 
     #[test]

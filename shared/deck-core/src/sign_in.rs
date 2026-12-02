@@ -837,6 +837,36 @@ impl SignInFailure {
     }
 }
 
+/// How long a Deck waits for the host's answer once it has sent the
+/// credentials.
+///
+/// That answer comes after the host has signed the user in through its own
+/// login, which is slower than any network step: a Windows Pier waits up to
+/// 20 s for its Credential Provider, 15 s for the new desktop to settle and
+/// 30 s for its session agent, before Windows' own sign-in time; a first
+/// sign-in right after a restart took 33 s on a lab host (#445). A dead or
+/// unreachable host is still noticed by the transport (QUIC's 30 s idle
+/// timeout); this bounds a live host that is still signing in.
+pub const SIGN_IN_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The wait for the host's answer to submitted credentials: the sign-in
+/// deadline, or the connection's own deadline when that is longer.
+#[must_use]
+pub fn sign_in_answer_wait(connection_timeout: std::time::Duration) -> std::time::Duration {
+    connection_timeout.max(SIGN_IN_ANSWER_DEADLINE)
+}
+
+/// What the Connecting screen says once the credentials are sent and the
+/// host is signing the user in, both Decks alike: it can take a while, and
+/// the user should know it has not stalled.
+#[must_use]
+pub fn signing_in_status(draft: &ConnectionDraft) -> String {
+    format!(
+        "Signing in to {}…\nRight after the host restarts, this can take a minute or two.",
+        draft.display_name()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

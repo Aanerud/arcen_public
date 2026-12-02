@@ -1637,6 +1637,10 @@ pub struct ArcenApp {
     /// (`arcen_deck_core::session_truth::desk_privacy_note`): a notice when
     /// the session starts, and a Stream Statistics line for the session.
     desk_note: Option<&'static str>,
+    /// What the host names now, such as a secure prompt at the host
+    /// (`arcen_deck_core::session_truth::host_notice_note`): a notice when
+    /// it starts or changes, and a Stream Statistics line while it lasts.
+    host_note: Option<&'static str>,
     /// Lossless-tile debug view: tints refined (amber) and verified (green)
     /// 16x16 blocks over the video. Off by default.
     show_lossless_tiles: bool,
@@ -2431,6 +2435,7 @@ impl ArcenApp {
             last_decode_ms: 0.0,
             last_upload_ms: 0.0,
             host_health: None,
+            host_note: None,
             host_build_identity: None,
             last_health_pong: None,
             last_telemetry_log_at: now,
@@ -3370,6 +3375,15 @@ impl ArcenApp {
             self.last_wire_clock_age_ms = state.last_wire_clock_age_ms;
             self.last_wire_delay_ms = state.last_wire_delay_ms;
             self.host_health = state.host_health.clone();
+            let host_note =
+                arcen_deck_core::session_truth::host_notice_note(self.host_health.as_ref());
+            if host_note != self.host_note {
+                self.host_note = host_note;
+                if let Some(note) = host_note {
+                    tracing::info!(target: "arcen::session", note, "host notice");
+                    self.text_input.notify(note.to_owned());
+                }
+            }
             self.last_health_pong = state.last_health_pong.clone();
             self.decoder_backend_name = state.decoder_backend_name;
             self.decoder_hardware_accelerated = state.decoder_hardware_accelerated;
@@ -7522,6 +7536,22 @@ impl ArcenApp {
                         "held region pointer button release requested",
                     );
                 }
+                // The host's focus ends with the Deck's (`release_all`
+                // below): the next pointer event is an enter every Pier
+                // takes, including those that refuse a bare re-enter (#462).
+                let mut sequence = self.input_sequence.get();
+                let result = runtime.pointer_leave_at_latest(&mut sequence, timestamp_ns);
+                self.input_sequence.set(sequence);
+                match result {
+                    Ok(Some(message)) => releases.push(message),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(
+                        target: crate::logging::target::INPUT,
+                        %error,
+                        reason,
+                        "region pointer leave could not be constructed",
+                    ),
+                }
             }
             self.send_region_messages(releases, motion_mode);
         } else {
@@ -8252,15 +8282,7 @@ impl ArcenApp {
         let mut active = draft.clone();
         active.password.zeroize();
         self.active_connection = Some(active);
-        self.status = format!(
-            "Authenticating {} and launching {}...",
-            if draft.username.is_empty() {
-                "user"
-            } else {
-                draft.username.as_str()
-            },
-            display_name_for_draft(&draft)
-        );
+        self.status = arcen_deck_core::sign_in::signing_in_status(&draft);
         if self.session_commands.as_ref().is_none_or(|commands| {
             commands
                 .send(SessionCommand::SubmitAuth(submission))
@@ -10385,6 +10407,7 @@ impl ArcenApp {
                 .canvas_status_line()
         }));
         lines.extend(self.desk_note.map(str::to_owned));
+        lines.extend(self.host_note.map(str::to_owned));
         lines
     }
 
@@ -10825,6 +10848,12 @@ impl ArcenApp {
     fn publish_root_viewport_visibility(&mut self, ctx: &egui::Context) {
         self.refresh_dedicated_presenter_picture_state();
         let visible = ctx.input(|input| root_viewport_visible_for_presenter(input.viewport()));
+        // Session health does not judge presentation while the video cannot
+        // be seen (shared `ClientTelemetry::note_video_hidden`, as on
+        // Windows).
+        if let Some(telemetry) = &self.session_telemetry {
+            telemetry.note_video_hidden(!visible);
+        }
         self.dedicated_video_presenter
             .lock()
             .expect("10-bit presenter poisoned")
@@ -15068,12 +15097,12 @@ pub fn trusted_pins_path() -> Option<std::path::PathBuf> {
 /// folder (shared resolution, `arcen_deck_core::directories`). Tests never
 /// touch the real folder.
 #[cfg(not(test))]
-fn config_repository_for_process() -> ClientConfigRepository {
+pub(crate) fn config_repository_for_process() -> ClientConfigRepository {
     ClientConfigRepository::new(production_config_dir())
 }
 
 #[cfg(test)]
-fn config_repository_for_process() -> ClientConfigRepository {
+pub(crate) fn config_repository_for_process() -> ClientConfigRepository {
     ClientConfigRepository::default()
 }
 
@@ -20328,6 +20357,91 @@ mod tests {
         assert_eq!(release_msg["type"], "region_pointer_button");
         let scroll_msg = receive_region_json(&mut receiver, "region_pointer_scroll");
         assert_eq!(scroll_msg["type"], "region_pointer_scroll");
+    }
+
+    /// #462 follow-up: letting go of the pointer (here a focus loss) sends
+    /// the held button's release and then a leave at the latest position,
+    /// so the next enter finds the host unfocused. A Pier from before the
+    /// re-enter rule (0.22.2 and older) refuses an enter while focused; with
+    /// the leave it takes the enter and the click that follows.
+    #[test]
+    fn letting_go_of_the_pointer_leaves_the_region_so_any_pier_takes_the_next_click() {
+        let (mut app, mut receiver) = app_with_command_channel();
+        let validated = two_monitor_validated_topology();
+        let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
+        app.dispatch_secondary_pointer_and_scroll_for_frame(
+            &validated,
+            monitor_id,
+            Some((0.5, 0.5)),
+            [(1, true), (2, false), (3, false)],
+            egui::Vec2::ZERO,
+        );
+        app.release_pointer_lock("focus_out");
+        app.dispatch_secondary_pointer_and_scroll_for_frame(
+            &validated,
+            monitor_id,
+            Some((0.6, 0.6)),
+            [(1, true), (2, false), (3, false)],
+            egui::Vec2::ZERO,
+        );
+        app.dispatch_secondary_pointer_and_scroll_for_frame(
+            &validated,
+            monitor_id,
+            Some((0.6, 0.6)),
+            [(1, false), (2, false), (3, false)],
+            egui::Vec2::ZERO,
+        );
+        let mut sent = Vec::new();
+        while let Ok(command) = receiver.try_recv() {
+            if let SessionCommand::Json(value) = command {
+                if value["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("region_pointer_"))
+                {
+                    sent.push(value);
+                }
+            }
+        }
+        let kinds: Vec<&str> = sent
+            .iter()
+            .map(|value| value["type"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "region_pointer_enter",
+                "region_pointer_button",
+                "region_pointer_button",
+                "region_pointer_leave",
+                "region_pointer_enter",
+                "region_pointer_button",
+                "region_pointer_button",
+            ],
+            "{sent:?}"
+        );
+        assert_eq!(sent[2]["pressed"], false);
+
+        // The host's side, as a Pier from before the re-enter rule checks it.
+        let regions = app
+            .region_runtime
+            .borrow()
+            .as_ref()
+            .expect("region runtime")
+            .applied_regions()
+            .clone();
+        let mut host = arcen_input::RegionInputState::new();
+        for value in &sent {
+            let event = arcen_input::RegionInputWireMessage::from_json_value(value)
+                .expect("region message")
+                .decode()
+                .expect("decodes");
+            if matches!(event, arcen_input::RegionInputEvent::PointerEnter { .. }) {
+                assert!(!host.is_focused(), "an enter while focused: {value}");
+            }
+            host.apply(&regions, event)
+                .unwrap_or_else(|error| panic!("{error}: {value}"));
+        }
+        assert_eq!(host.held_buttons().count(), 0);
     }
 
     #[test]

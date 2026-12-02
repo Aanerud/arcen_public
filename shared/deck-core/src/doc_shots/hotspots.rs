@@ -257,10 +257,11 @@ const SETTINGS_INPUT: &[Hotspot] = &[
 ];
 
 const SETTINGS_USB_FORWARDING: &[Hotspot] = &[
-    both(
+    on(
         1,
         "Arcen USB component",
         control("Install component\u{2026}"),
+        control("Install USB support\u{2026}"),
     ),
     on(
         2,

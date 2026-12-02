@@ -183,6 +183,7 @@ mod paths {
 }
 mod recovery;
 mod resume;
+mod secure_desktop;
 #[cfg(windows)]
 mod service;
 /// Non-Windows stub: provides the same surface as `service.rs` that `run_host` references
@@ -873,6 +874,10 @@ enum MaintenanceCommand {
     /// Started by the broker for each attachment: lock the session if the
     /// broker dies before handing it back.
     SessionGuard(owner_guard::GuardArguments),
+    /// Started by the broker for each agent: `LocalSystem` in the agent's
+    /// session, it shows the Deck a consent prompt on the secure desktop
+    /// and replays its input there (issue #449).
+    SecureDesktop(secure_desktop::BridgeArguments),
     RestoreDisplay {
         journal: Option<std::path::PathBuf>,
         console: bool,
@@ -988,6 +993,9 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
         }
         owner_guard::SUBCOMMAND => Ok(Some(MaintenanceCommand::SessionGuard(
             owner_guard::parse_arguments(&mut arguments)?,
+        ))),
+        secure_desktop::SUBCOMMAND => Ok(Some(MaintenanceCommand::SecureDesktop(
+            secure_desktop::parse_arguments(&mut arguments)?,
         ))),
         "restore-display" => {
             let mut journal = None;
@@ -2751,6 +2759,32 @@ fn main() {
                 }
             });
         }
+        Ok(Some(MaintenanceCommand::SecureDesktop(arguments))) => {
+            #[cfg(windows)]
+            let log_file =
+                service::WindowsLogFile::open(paths::logs_dir().join("arcen-secure-desktop.log"))
+                    .ok();
+            #[cfg(not(windows))]
+            let log_file = None;
+            let log_controller = logging::init(
+                arcen_telemetry::OperationalProfile::Info,
+                logging::COMPONENT_DIAGNOSTIC,
+                log_file,
+                false,
+            )
+            .ok();
+            let exit_code = match secure_desktop::run(arguments) {
+                Ok(()) => 0,
+                Err(error) => {
+                    tracing::error!(target: logging::SESSION, %error, "secure-desktop bridge failed");
+                    1
+                }
+            };
+            if let Some(controller) = log_controller {
+                let _ = controller.flush_log();
+            }
+            std::process::exit(exit_code);
+        }
         Ok(Some(MaintenanceCommand::SignOutSession)) => {
             std::process::exit(match windows_session::sign_out_own_session() {
                 Ok(()) => 0,
@@ -2802,6 +2836,9 @@ fn main() {
                     }
                 };
                 windows_session::guard_agent_threads();
+                // The broker starts this agent's secure-desktop bridge; the
+                // link reads its feed and hands it refused input (#449).
+                secure_desktop::start_agent_link();
                 windows_session::seal_inherited_handles(
                     &[read_handle, write_handle]
                         .into_iter()
@@ -3212,6 +3249,7 @@ fn main() {
                 MaintenanceCommand::SupportBundle(_) => unreachable!("handled above"),
                 MaintenanceCommand::Capenc
                 | MaintenanceCommand::LockSession
+                | MaintenanceCommand::SecureDesktop(_)
                 | MaintenanceCommand::SignOutSession => {
                     unreachable!("handled above")
                 }
@@ -3618,6 +3656,7 @@ where
                 continue;
             }
             _ = tls_health_interval.tick() => {
+                emitter.emit_loss_notices();
                 tls_lifecycle.check_and_emit_status(&emitter);
                 emit_service_health_snapshot(&emitter, agent_lease.service_health());
                 continue;

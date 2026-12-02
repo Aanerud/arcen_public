@@ -1,16 +1,19 @@
 # Windows Deck packaging
 
-Two MSIs for Windows 11 x64, built from one source identity by
-[`build.ps1`](build.ps1):
+One MSI for Windows 11 x64, built by [`build.ps1`](build.ps1), with two
+features (ADR 0024, amended 2026-11-30):
 
-| Artefact | Installs | Privilege |
+| Feature | Installs | Privilege |
 | --- | --- | --- |
-| `Arcen Deck.msi` | `C:\Program Files\Arcen\Deck\arcen-deck.exe`, the five legal files, an all-users Start-menu shortcut "Arcen Deck", and WER LocalDumps for `arcen-deck.exe` | Per-machine install (one UAC prompt). The Deck itself never runs elevated; the package does not launch it. |
-| `Arcen USB Component.msi` (optional) | `C:\Program Files\Arcen\USB\{arcen-usb-service.exe, arcen-usb-prepare.exe}`, the five legal files, and the LocalSystem service `ArcenUsbComponent` | The only privileged part of the Windows Deck, installed separately so an ordinary Deck install carries no privileged process (ADR 0024). |
+| `Deck` (always) | `C:\Program Files\Arcen\Deck\arcen-deck.exe`, the five legal files, an all-users Start-menu shortcut "Arcen Deck", and WER LocalDumps for `arcen-deck.exe` | Per-machine install (one UAC prompt). The Deck itself never runs elevated; the package does not launch it. |
+| `UsbComponent`, "USB support" | `C:\Program Files\Arcen\USB\{arcen-usb-service.exe, arcen-usb-prepare.exe}`, the LocalSystem service `ArcenUsbComponent` and its event-log source | The only privileged part of the Windows Deck. On for a fresh install and wherever USB support is already installed; **off when a Deck without it is updated**, so an update never adds a SYSTEM service. |
 
 The five legal files are `LICENSE`, `LICENSE-EXCEPTION.md`, `NOTICE`,
-`TRADEMARKS.md` and `THIRD_PARTY_NOTICES.md`, beside the executables in each
-package, as in every Arcen artefact.
+`TRADEMARKS.md` and `THIRD_PARTY_NOTICES.md`, beside the Deck, as in every
+Arcen artefact.
+
+The separate `Arcen USB Component.msi` (0.20.0 to 0.22.1) is retired; its
+source, `wix/ArcenUsbComponent.wxs`, stays in the git history.
 
 ## Build
 
@@ -55,14 +58,16 @@ It then, in order:
    imports a dynamic C runtime, neither USB executable is a placeholder, and the
    prepare tool's manifest requires elevation;
 5. signs the executables when a certificate is configured (below);
-6. builds both MSIs with WiX, runs ICE validation and
-   [`verify-msi.ps1`](verify-msi.ps1), signs the MSIs when configured;
+6. builds the MSI with WiX and a new ProductCode (recorded in
+   `build-manifest.json`; the package registers it, packed, under the
+   retired component's UpgradeCode), runs ICE validation and
+   [`verify-msi.ps1`](verify-msi.ps1), signs the MSI when configured;
 7. writes `SHA256SUMS.txt` (LF, `sha256sum -c` format) and
-   `build-manifest.json` (below) beside them.
+   `build-manifest.json` (below) beside it.
 
 ## Release candidate or lab preview
 
-Every build states which it is, in the MSIs (`ARCENRELEASECANDIDATE`, and an
+Every build states which it is, in the MSI (`ARCENRELEASECANDIDATE`, and an
 Apps & features comment beginning "Lab preview, not a release candidate.")
 and in `build-manifest.json` (`release_candidate`, `not_a_candidate_because`).
 A **release candidate** needs all of:
@@ -93,7 +98,7 @@ and each executable's and MSI's hash, product version and Authenticode state.
 `deny.toml` governs Rust crates; WiX is not one, and none of it ships. That
 holds only if no WiX code ends up **inside** an MSI. WiX extensions do exactly
 that: `WixToolset.UI.wixext` adds dialogs and bitmaps, `WixToolset.Util.wixext`
-adds a custom-action DLL. Both packages therefore use only native Windows
+adds a custom-action DLL. The package therefore uses only native Windows
 Installer tables, and `verify-msi.ps1` fails a package with any Binary-table
 row or any DLL, script or embedded-EXE custom action. The cost is basic UI: a
 progress bar and UAC, with no licence or folder dialog.
@@ -114,10 +119,46 @@ UpgradeCodes are fixed:
 | Package | UpgradeCode |
 | --- | --- |
 | Arcen Deck | `2DDC0F1A-DB47-42C2-AE74-EEFF30428FC4` |
-| Arcen USB component | `652B4B54-163A-4D12-8DCC-53B868E76B4F` |
+| Arcen USB component (retired) | `652B4B54-163A-4D12-8DCC-53B868E76B4F` |
 
 Never change them: a new UpgradeCode makes the next release install beside
-the old one instead of replacing it.
+the old one instead of replacing it. Feature states are never migrated
+(`MigrateFeatures="no"`); USB support's level condition decides:
+
+| On this PC before | USB support after the Deck install |
+| --- | --- |
+| Nothing | On |
+| The separate USB component (with or without a Deck) | On; the separate product is removed by the same upgrade, keeping its prepared tablets |
+| A Deck with USB support | On |
+| A Deck without USB support | **Off**; Settings › USB forwarding offers **Install USB support…** |
+
+"Installed" means the service `ArcenUsbComponent` exists, or a product is
+registered under the retired component's UpgradeCode. An install or upgrade
+that would leave USB support out while it is installed (`ADDLOCAL` without
+`UsbComponent`, or `REMOVE=UsbComponent`, on an upgrade) is refused by the
+error action `ArcenUsbKeepGuard`: the old product's uninstall skips its
+cleanup inside an upgrade, and this package would not install the
+executable that runs it. Remove USB support from an installed Deck instead
+(`msiexec /i {ProductCode} REMOVE=UsbComponent`), which cleans up.
+
+**Install USB support…** runs `msiexec.exe /i {ProductCode}
+ADDLOCAL=UsbComponent /qb /norestart` elevated (one UAC prompt), the product
+code found by the Deck's UpgradeCode (`MsiEnumRelatedProducts`). Windows
+keeps the installed MSI without its files, so that needs the installer the
+PC was last set up with, where it was (Windows' source list); when it is
+gone, the Deck says so (exit code 1612) and opening that installer once
+again lets the next try find it.
+
+**Retired component MSIs.** While USB support is installed, the Deck's
+ProductCode is also written, packed as Windows Installer stores it, under
+`HKLM\SOFTWARE\Classes\Installer\UpgradeCodes\45B4B256A36121D4D8CC358B867EB6F4`
+(the component's UpgradeCode). A 0.20.0 to 0.22.1 component MSI run
+afterwards finds a newer "Arcen USB component" there and refuses with its
+own message, "A newer Arcen USB component is already installed. Uninstall it
+first to install this older build.", changing nothing. The value goes with
+the feature. This is one value in Windows Installer's own registry, the
+only way to make the published packages refuse; Release/Security reviews
+it.
 
 **Deck uninstall** removes the files, the shortcut and the WER key, and the
 `Arcen` folder only when nothing else (a Pier) is in it. Per-user data stays,
@@ -131,36 +172,90 @@ typing and zeroizing), `DumpCount` 5, `DumpFolder`
 user whose Deck crashed). The Deck writes the same values per user (HKCU)
 itself, so a Deck run without the MSI keeps dumps too.
 
-**USB component.** The service `ArcenUsbComponent` runs as LocalSystem, own
+**USB support (the USB component).** The service `ArcenUsbComponent` runs as LocalSystem, own
 process, **automatic** start: the Deck reports a stopped component and greys
 Native tablet out, and the service's start-up recovery gives a tablet its own
 driver back after a crash. Failure actions: restart after 5 s, again after
 30 s, then stay stopped (reset after a day), set by the in-box `sc.exe` as
-SYSTEM before the service first starts (not on repair), because Windows Installer's
+SYSTEM whenever the feature is installed (fresh, upgrade, `ADDLOCAL`, repair), before the service starts, because Windows Installer's
 `MsiServiceConfigFailureActions` fails with error 1939 and WiX's
 `util:ServiceConfig` would embed a WiX DLL. Nothing is put in the driver store
 and no certificate is trusted at install time; the service creates
-`%ProgramData%\Arcen\USB` with its own protected ACL and stages a prepared
-package only for the length of a session.
+`%ProgramData%\Arcen`, `Arcen\USB` and `Arcen\USB\packages` itself with its
+own protected ACL (owner Administrators; SYSTEM and Administrators full,
+Users read), checks each one after creating it, and stages a prepared
+package only for the length of a session. The package lists no folder in
+`%ProgramData%`: one Windows Installer creates there inherits
+`%ProgramData%`'s grant that lets every user add files and folders, which the
+service refuses. 0.22.0 and 0.22.1 listed `%ProgramData%\Arcen`, so on a PC
+without a Pier their install failed with error 1920 and rolled back.
+
+**USB support start.** Windows Installer does not start the service (its
+`ServiceControl` start waits for "running" and turns anything else into
+error 1920, which aborts the install). Before the start,
+`arcen-usb-service.exe repair-root` runs as SYSTEM: an existing
+`%ProgramData%\Arcen` owned by, or changeable by, an account other than
+SYSTEM or Administrators is opened once, as itself (never through a link),
+and checked on that handle. It is never adopted: a handle its maker opened
+earlier keeps the rights it was opened with (`WRITE_DAC` included), whatever
+owner and DACL the folder gets later. Instead it is moved aside, as it is and
+with everything in it, into a new `%ProgramData%\Arcen-quarantine-<time>-<n>`
+folder that only SYSTEM and Administrators can open (such handles follow it
+there), and a new `Arcen` is created in its place with the component's
+security (`FILE_CREATE`: if anything made `Arcen` again in between, the
+repair refuses). The repair refuses too while a program holds the old
+`Arcen` open in a way that forbids moving it. A `USB` or `packages` folder
+someone else made inside a trusted `Arcen` goes to a `quarantine-<time>-<n>`
+subfolder the same way, and the component's folders are made anew relative
+to the held handle. The repair never sets a permission on, or walks into,
+anything it did not make, so nothing outside (through a link or a hard
+link) is touched. The quarantine stays, for an administrator to look at and
+delete. An `Arcen` that is a link or not a folder, and the
+`Arcen` of an installed Arcen Pier (whose installer protects it), are
+refused unchanged and logged. Then the
+in-box `sc.exe start` runs as SYSTEM; it returns once the service process has
+reached the service control manager (at most its 30-second limit). Neither
+step's exit code fails the install; both outcomes are in the install log.
+The service reports running at once. When its folder still cannot be trusted
+it stays running but refused: it serves nothing, writes the reason to the
+Application event log (source `ArcenUsbComponent`, registered with the in-box
+`EventCreate.exe` message table), records the reason as the `Refusal` value
+of the volatile key `HKLM\SYSTEM\CurrentControlSet\Services\ArcenUsbComponent\State`
+(SYSTEM and Administrators write, Users read; the service control manager
+keeps no exit code for a running service), which Settings › USB forwarding
+shows in words, and looks at the folder again every 5 seconds. The service itself never repairs or adopts a folder.
+While it serves, it holds `Arcen` and `Arcen\USB` open without delete
+sharing, each checked on its own handle, so neither can be renamed, moved
+or replaced by a link under it: every file it writes by path (`service.log`,
+`journal.json`) is inside the folders it checked, which only SYSTEM and
+Administrators can add to.
 
 Both install folders have private property Ids, so `msiexec` cannot be told
 to install the LocalSystem service (or the Deck) somewhere a user could write.
 
-**USB component uninstall** stops the service, then runs
+**Removing USB support** (`REMOVE=UsbComponent`, or uninstalling the Deck) stops the service, then runs
 `arcen-usb-service.exe uninstall` as SYSTEM (deferred, not impersonated)
 before the service is deleted and the files removed. That command restores
 any claimed tablet from the journal, removes every `arcen_usb_*` driver-store
 package, removes every "Arcen USB component" certificate from
 `LocalMachine\Root` and `TrustedPublisher`, deletes `%ProgramData%\Arcen\USB`,
-checks again and exits non-zero on any leftover. A non-zero exit rolls the
+checks again and exits non-zero on any leftover. It opens
+`%ProgramData%\Arcen` once, as itself, and holds it without delete sharing;
+only when that handle shows a trusted, plain folder and `USB`, opened
+relative to it, is trusted too does it delete `USB`, relative to the held
+handle and never following a link. Otherwise the component never used that
+folder, so nothing below it is opened or deleted (the event log says so); a
+standard user cannot turn the SYSTEM deletion against another folder with a
+junction, mount point or object-manager link. A non-zero exit rolls the
 uninstall back, so trust can never be left behind silently; the `LEFTOVER`
-lines are then in `%ProgramData%\Arcen\usb-component-uninstall.txt` (or
-`%SystemRoot%\Temp\arcen-usb-component-uninstall.txt`), and running
+lines are then in the Application event log, in
+`%ProgramData%\Arcen\usb-component-uninstall.txt` when that folder is trusted
+(never anywhere a user can write), and running
 `arcen-usb-service.exe uninstall` from an elevated prompt shows them too. The
 step runs whenever the service executable is removed, except by a major
-upgrade, so prepared tablets survive an update. Windows Installer then
-removes `%ProgramData%\Arcen` if it is empty, which it is unless a Pier is
-installed.
+upgrade, so prepared tablets survive an update. The same command then
+deletes a trusted `%ProgramData%\Arcen` through its held handle if it is
+empty, which it is unless a Pier is installed.
 
 ## Signing
 
@@ -197,7 +292,7 @@ repository or the build directory.
   ([Smart App Control](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/overview)).
   Such a PC can install Arcen only with Smart App Control turned off; say so
   plainly to testers.
-- **The USB component** additionally installs a LocalSystem service. Its trust
+- **USB support** additionally installs a LocalSystem service. Its trust
   is transient: no driver or certificate at install, a per-install
   self-signed catalog per prepared tablet model (key destroyed after signing),
   everything removed on uninstall, which rolls back rather than leave trust
@@ -212,7 +307,6 @@ installs with `msiexec /i "Arcen Deck.msi"` without the SmartScreen dialog.
 | --- | --- |
 | `build.ps1` | The build: executables, resources, checks, signing, MSIs, checksums |
 | `verify-msi.ps1` | Reads a built MSI and enforces the package contract above |
-| `wix/ArcenDeck.wxs` | The Deck package |
-| `wix/ArcenUsbComponent.wxs` | The optional USB component package |
+| `wix/ArcenDeck.wxs` | The package: the Deck and its USB support feature |
 | `icon/` | Icon images (from `packaging/macos/AppIcon.svg`; regenerate with `icon/build-icon.sh`) |
 | `tests/` | Portable checks of the WiX sources (`python3 -m unittest discover packaging/windows-deck/tests`) |

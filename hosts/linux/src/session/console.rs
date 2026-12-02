@@ -1565,6 +1565,11 @@ pub(crate) struct ConsolePrivacy {
     audio: Option<super::agent::ConsoleAudioControl>,
     /// The agent holds the lease now.
     audio_held: bool,
+    /// The agent's end is an orderly one: this launcher is being stopped
+    /// (a service stop stops the agent with it, and the agent releases its
+    /// lease on that stop), or the agent exited successfully. Only then is
+    /// an agent that cannot answer known to have given the sound back.
+    agent_end_orderly: bool,
     /// The administrator turned desk privacy off (`privacy.desk = "off"`):
     /// the joined session's desk has its monitors and input while the Deck
     /// is attached ([`Self::show_desk`]). Anything that makes the desk
@@ -1973,27 +1978,43 @@ impl ConsolePrivacy {
         self.audio = control;
     }
 
+    /// The agent's end is orderly ([`Self::agent_end_orderly`]): the
+    /// launcher is being stopped, or the agent exited successfully.
+    pub(crate) fn expect_agent_end(&mut self) {
+        self.agent_end_orderly = true;
+    }
+
     /// Gives the desk its sound back: the agent ends its lease, so the
-    /// default sink and mutes are the desk's own again.
-    pub(crate) async fn restore_audio(&mut self) {
+    /// default sink and mutes are the desk's own again. `None` when no
+    /// lease was held.
+    pub(crate) async fn restore_audio(&mut self) -> Option<AudioRelease> {
         if !self.audio_held {
-            return;
+            return None;
         }
-        let Some(control) = self.audio.as_mut() else {
-            return;
-        };
+        let control = self.audio.as_mut()?;
         self.audio_held = false;
-        if control.release().await {
-            tracing::info!(
+        let outcome = audio_release(
+            control.release().await,
+            control.agent_ended(),
+            self.agent_end_orderly,
+        );
+        match outcome {
+            AudioRelease::Confirmed => tracing::info!(
                 target: target::AUDIO,
                 "the desk's sound is given back: Arcen's audio lease ended"
-            );
-        } else {
-            tracing::error!(
+            ),
+            // A service stop ends the agent before the launcher asks, and the
+            // agent releases its lease on that stop (#464).
+            AudioRelease::EndedWithAgent => tracing::info!(
+                target: target::AUDIO,
+                "the session agent has ended in order, and gave the desk its sound back as it did"
+            ),
+            AudioRelease::Unconfirmed => tracing::error!(
                 target: target::AUDIO,
                 "the session agent did not confirm giving the desk its sound back; it is restored when the agent ends"
-            );
+            ),
         }
+        Some(outcome)
     }
 
     /// Silences the desk again for a returning Deck. Whether the agent
@@ -2519,6 +2540,37 @@ async fn secure_keeping_private(privacy: &mut ConsolePrivacy, session_id: &str) 
 /// lives on. Nothing is shown or given back before the session is secure
 /// ([`secure_session`]): if it is not, the desk stays private and `false`
 /// is returned so the caller tries again.
+/// What came of giving the desk its sound back ([`ConsolePrivacy::restore_audio`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioRelease {
+    /// The agent said it ended its lease.
+    Confirmed,
+    /// The agent has exited in an orderly end (a stop, or a successful
+    /// exit), releasing its lease as it did.
+    EndedWithAgent,
+    /// The agent did not answer, or ended otherwise (a crash): the desk
+    /// may still be silent.
+    Unconfirmed,
+}
+
+/// [`AudioRelease`] from the agent's answer, whether it has exited, and
+/// whether its end was orderly. An agent that crashed is never taken to
+/// have given the sound back: nothing restores the desk's sink when it
+/// dies.
+pub(crate) const fn audio_release(
+    confirmed: bool,
+    agent_ended: bool,
+    orderly: bool,
+) -> AudioRelease {
+    if confirmed {
+        AudioRelease::Confirmed
+    } else if agent_ended && orderly {
+        AudioRelease::EndedWithAgent
+    } else {
+        AudioRelease::Unconfirmed
+    }
+}
+
 pub(crate) async fn hand_back(privacy: &mut ConsolePrivacy, session_id: &str) -> bool {
     // A desk shown while attached (privacy.desk = "off") is made private
     // while the session locks, as any other: a session that will not lock
@@ -2555,7 +2607,9 @@ pub(crate) async fn hand_back(privacy: &mut ConsolePrivacy, session_id: &str) ->
                 privacy.restore_layout().await;
                 privacy.restore_outputs();
             }
-            model::DetachStep::RestoreAudio => privacy.restore_audio().await,
+            model::DetachStep::RestoreAudio => {
+                privacy.restore_audio().await;
+            }
             model::DetachStep::ReleaseInput => privacy.release_input(),
         }
     }
@@ -4012,6 +4066,36 @@ mod tests {
         privacy.restore_audio().await;
         assert!(privacy.retake_audio().await);
         assert!(privacy.retake_audio().await);
+    }
+
+    /// Review of #477: an agent that has exited is taken to have given the
+    /// sound back only when its end was orderly (a stop, or a successful
+    /// exit); a crashed agent stays an error, as the desk may be silent.
+    #[tokio::test]
+    async fn only_an_orderly_agent_end_is_taken_to_give_the_sound_back() {
+        assert_eq!(audio_release(true, false, false), AudioRelease::Confirmed);
+        assert_eq!(
+            audio_release(false, true, true),
+            AudioRelease::EndedWithAgent
+        );
+        assert_eq!(audio_release(false, true, false), AudioRelease::Unconfirmed);
+        assert_eq!(audio_release(false, false, true), AudioRelease::Unconfirmed);
+        for orderly in [false, true] {
+            let (mut agent, control) =
+                super::super::agent::ConsoleAudioControl::stand_in("released");
+            agent.kill().await.expect("stand-in ends");
+            let mut privacy = ConsolePrivacy::default();
+            privacy.hold_audio_with(Some(control));
+            if orderly {
+                privacy.expect_agent_end();
+            }
+            let expected = if orderly {
+                AudioRelease::EndedWithAgent
+            } else {
+                AudioRelease::Unconfirmed
+            };
+            assert_eq!(privacy.restore_audio().await, Some(expected));
+        }
     }
 
     #[tokio::test]

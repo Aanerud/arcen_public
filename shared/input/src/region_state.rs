@@ -198,7 +198,8 @@ impl RegionInputState {
     ///
     /// Rejects stale generations, unknown regions, out-of-region positions,
     /// non-increasing sequences, inconsistent pointer focus/positions, invalid
-    /// button edges, and invalid pen ranges without changing state.
+    /// button edges, and invalid pen ranges without changing state. An enter
+    /// while focused is accepted as a re-enter at its position.
     pub fn apply(
         &mut self,
         regions: &AppliedRegionSet,
@@ -208,9 +209,12 @@ impl RegionInputState {
 
         match event {
             RegionInputEvent::PointerEnter { position, .. } => {
-                if self.focused {
-                    return Err(RegionInputStateError::PointerAlreadyFocused);
-                }
+                // An enter while focused is a re-enter: the sender forgot
+                // its focus without saying so (a Deck's `release_all` on a
+                // window focus change). It moves the focus to `position` as
+                // a leave and an enter would; held buttons and the pen stay.
+                // Refusing it left the two ends at different latest
+                // positions, and the click that followed was lost (#462).
                 self.active_pointer_region = Some(position.region_id);
                 self.latest_pointer_position = Some(position);
                 self.focused = true;
@@ -375,7 +379,6 @@ pub enum RegionInputStateError {
         last: u64,
         received: u64,
     },
-    PointerAlreadyFocused,
     PointerNotFocused(RegionId),
     ButtonPositionMismatch {
         expected: Option<RegionLogicalPosition>,
@@ -406,7 +409,6 @@ impl Display for RegionInputStateError {
                     "input sequence {received} does not follow {last}"
                 )
             }
-            Self::PointerAlreadyFocused => formatter.write_str("pointer is already focused"),
             Self::PointerNotFocused(id) => {
                 write!(formatter, "pointer is not focused in region {}", id.get())
             }

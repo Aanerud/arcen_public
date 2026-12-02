@@ -61,9 +61,10 @@ fn parse_model(text: &str) -> Result<TabletModel, String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let packages = common::secure_component_root()
-        .map_err(|error| format!("{error} (run as administrator)"))?
-        .join("packages");
+    // Held (Arcen and USB open, not deletable) until the tool ends.
+    let root = common::secure_component_root()
+        .map_err(|error| format!("{error} (run as administrator)"))?;
+    let packages = root.path().join("packages");
     match args {
         [flag, instance] if flag == "--instance" => prepare(
             &packages,

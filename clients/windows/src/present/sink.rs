@@ -65,6 +65,15 @@ const fn failure(stage: PresenterFailureStage, detail: &'static str) -> Presente
 }
 
 impl D3d11VideoSink {
+    /// Frames this sink's presenter holds without an outcome yet
+    /// ([`super::thread::PresenterHandle::frames_in_flight`]).
+    #[must_use]
+    pub fn frames_in_flight(&self) -> u64 {
+        self.thread
+            .as_ref()
+            .map_or(0, |thread| thread.handle().frames_in_flight())
+    }
+
     /// A sink for `pipeline` on `gpu` (the window's device, on the adapter
     /// that owns the root window's monitor), drawing into `tree`'s video
     /// visual.

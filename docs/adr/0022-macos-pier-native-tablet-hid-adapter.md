@@ -572,7 +572,7 @@ Native tablet itself (no separate build feature):
 
 | Rule | How |
 | --- | --- |
-| Only known models are read | `arcen_usb_bridge::host_decoded_intuos_model`: the vendor and product id must be in `HOST_DECODED_INTUOS_MODELS` (today `056a:0317`, Intuos5 touch L, whose ranges are Arcen's own emulation's); the pen interface is found by its declared input report (id 2, 10 bytes), not by number |
+| Only known models are read | `arcen_usb_bridge::host_decoded_intuos_model`: the vendor and product id must be in `HOST_DECODED_INTUOS_MODELS` (today `056a:0317`, Intuos5 touch L, whose ranges are Arcen's own emulation's, and since #461 `056a:0315`, Intuos Pro M, the same series and packets, its range from Wacom's published active area at 5080 lpi, the rule that reproduces the L's exactly); the pen interface is found by its declared input report (id 2, 10 bytes), not by number |
 | Unknown models are refused | since §14.2; until then they were published as HID devices with the no-pressure notices of §7 |
 | The mode switch | sent only to a known model, only inside an authorized attachment, after its devices are published: `GET_REPORT(Feature 2)` reads the mode, then `SET_REPORT(Feature 2) = [2, 2]`. The host's own requests use tokens the child can never use (a child request with one is refused) |
 | Mode restore | when the attachment ends while the Deck is still connected (a fault, the console leaving the account, the device owner exiting) the host sets back the mode it read, before cancelling the rest, and leaves that request running; when the Deck disconnects no request can reach the device, and the Deck's hand-back (a held or plain USB reset, ADR 0019) returns the tablet to its power-on mode |

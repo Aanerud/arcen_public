@@ -389,7 +389,26 @@ active group:
   never borrowed.
 
 Caps Lock is turned off around a commit with cased characters and back on
-after. The text is never logged, only counts. A Wayland session types
+after. A key event's lock states (`caps_lock_on`, `num_lock_on`,
+`scroll_lock_on`) are set before its key by pressing the lock key; the Pier
+tracks the X server's Caps Lock from the committed-text watcher, which reads
+the Lock and whether the Caps Lock key types `Caps_Lock` every half second
+(off the input path: a key event never waits for the X server, except a press
+of F13–F24, which first makes sure the key types its own keysym); a reading
+taken within 300 ms of a Caps Lock press or release of its own, or while
+its Caps Lock key is held (Caps Lock turns off on the release), is not
+trusted over that press. One settled reading that contradicts its press is
+taken as the X server's state (the desk may have pressed Caps Lock); two in a
+row stop it setting Caps Lock for that connection. It never sets a lock before that lock's own key (the Deck states the
+state after that key's toggle). The hello advertises
+`input_capabilities.lock_states` only while the session's Caps Lock key types
+`Caps_Lock`, so a Windows Deck states Caps Lock and a letter typed under Caps
+Lock arrives as its key with the Lock modifier, as from a desk keyboard, not
+as committed text. Where a layout remaps that key (`caps:escape`,
+`ctrl:nocaps`, Colemak) the Deck keeps committed text, and should the key stop
+setting the Lock mid-connection (a reloaded layout, presses that left the
+Lock unchanged) the Pier stops setting Caps Lock for that connection and logs it
+once, so it never presses a key that types Escape, Control or Backspace. The text is never logged, only counts. A Wayland session types
 committed text through its own route ("Committed text in a Wayland session",
 below).
 

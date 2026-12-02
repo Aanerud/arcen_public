@@ -16,6 +16,7 @@
 //! arcen-usb-service console [--allow-client EXE]... [--emulate] [--lab-any-session]
 //! arcen-usb-service recover              undo a crashed claim, then exit
 //! arcen-usb-service uninstall            remove every trace (installer; service stopped)
+//! arcen-usb-service repair-root          take over a ProgramData\Arcen a user made (installer)
 //! arcen-usb-service status               prepared models, attached tablets, journal
 //! arcen-usb-service claim-probe ID       claim one instance, read it, release it
 //! ```
@@ -46,9 +47,18 @@ mod windows_main {
     use arcen_usb_bridge::winusb_package::TabletModel;
     use arcen_usb_bridge::{CapturedUsbDevice, UsbExporter};
 
+    use arcen_usb_bridge::component_root::{FolderFacts, RootFolder};
+
+    use crate::win::UNINSTALL_REPORT;
+    use crate::win::at::{FILE_LIST_DIRECTORY, open_at, remove_tree_at};
     use crate::win::claim::{self, Package};
+    use crate::win::common::{
+        DELETE, SHARE_NO_DELETE, component_root, delete_if_empty, folder_facts, folder_path,
+        handle_facts, hold_trusted_folder,
+    };
+    use crate::win::eventlog::{self, Event};
     use crate::win::runtime::{self, Config};
-    use crate::win::{devices, scm, secure_component_root, winusb};
+    use crate::win::{devices, repair, scm, secure_component_root, winusb};
 
     pub(crate) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -59,13 +69,23 @@ mod windows_main {
             eprintln!("arcen-usb-service: not started by the service control manager; see --help");
             return ExitCode::FAILURE;
         }
-        let root = match secure_component_root() {
-            Ok(root) => root,
+        // Run by the installer as SYSTEM: neither may depend on a folder a
+        // user could have made, or an untrusted folder would strand the
+        // install or the uninstall.
+        match args[0].as_str() {
+            "repair-root" => return repair_root(),
+            "uninstall" => return finish(uninstall()),
+            _ => {}
+        }
+        // Held (Arcen and USB open, not deletable) until this command ends.
+        let held = match secure_component_root() {
+            Ok(held) => held,
             Err(error) => {
                 eprintln!("arcen-usb-service: {error} (run elevated)");
                 return ExitCode::FAILURE;
             }
         };
+        let root = held.path().to_path_buf();
         let outcome = match args[0].as_str() {
             "console" => console(root, &args[1..]),
             "recover" => {
@@ -74,48 +94,158 @@ mod windows_main {
                 }
                 Ok(())
             }
-            "uninstall" => {
-                let config = Config::installed(root.clone());
-                let (log, leftovers) = claim::uninstall(&config.journal(), &root);
-                for line in log {
-                    println!("{line}");
-                }
-                for leftover in &leftovers {
-                    println!("LEFTOVER {leftover}");
-                }
-                // The installer discards stdout: on failure, leave the list
-                // where a supporter finds it after a rolled-back uninstall.
-                let report = crate::win::uninstall_report_path();
-                if leftovers.is_empty() {
-                    let _ = std::fs::remove_file(&report);
-                    println!("clean: no package, certificate or state of the component is left");
-                    Ok(())
-                } else {
-                    let text: String = leftovers
-                        .iter()
-                        .flat_map(|leftover| ["LEFTOVER ", leftover.as_str(), "\r\n"])
-                        .collect();
-                    let _ = std::fs::write(&report, text);
-                    println!("leftovers written to {}", report.display());
-                    Err(format!("{} leftover(s)", leftovers.len()))
-                }
-            }
             "status" => status(&Config::installed(root)),
             "claim-probe" => match args.get(1) {
                 Some(instance) => claim_probe(&Config::installed(root), instance),
                 None => Err("claim-probe needs a device instance ID".to_owned()),
             },
             _ => Err(format!(
-                "unknown command {:?}; commands: console, recover, uninstall, status, claim-probe",
+                "unknown command {:?}; commands: console, recover, uninstall, repair-root, status, \
+                 claim-probe",
                 args[0]
             )),
         };
+        finish(outcome)
+    }
+
+    fn finish(outcome: Result<(), String>) -> ExitCode {
         match outcome {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("arcen-usb-service: {error}");
                 ExitCode::FAILURE
             }
+        }
+    }
+
+    /// The installer's repair of a `ProgramData\Arcen` it did not make. Its
+    /// outcome is in the event log; the installer goes on either way, and a
+    /// folder it could not repair leaves the service running refused.
+    fn repair_root() -> ExitCode {
+        match repair::repair_root() {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("arcen-usb-service: repair refused: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// Removes every trace of the component. A folder that cannot be
+    /// trusted is still removed (without following any link), but its
+    /// claim journal is not acted on: the service never served from it.
+    fn uninstall() -> Result<(), String> {
+        let root = component_root();
+        let arcen = folder_path(RootFolder::Arcen);
+        // Arcen is opened once, as itself (never through a link), and held
+        // without delete sharing for the whole step. Only when that handle
+        // shows a trusted, plain folder, and USB opened relative to it is
+        // trusted too, is anything below it read or deleted, and only
+        // relative to the held handles. An untrusted Arcen was never used
+        // by the component: nothing below it is opened, and the event log
+        // records it.
+        let held = hold_trusted_folder(&arcen, DELETE | FILE_LIST_DIRECTORY);
+        let usb = held.as_ref().ok().map(|folder| {
+            match open_at(folder, "USB", FILE_LIST_DIRECTORY, SHARE_NO_DELETE, None) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (FolderFacts::Missing, None)
+                }
+                Err(error) => (
+                    FolderFacts::Unreadable,
+                    Some(format!("{}: {error}", root.display())),
+                ),
+                Ok(usb) => handle_facts(&usb, &root, true),
+            }
+        });
+        let ours = usb
+            .as_ref()
+            .is_some_and(|(facts, _)| *facts == FolderFacts::Trusted);
+        // The installed configuration (allowed-clients.txt, the journal) is
+        // read only from a folder the component used.
+        let journal = ours.then(|| Config::installed(root.clone()).journal());
+        let (mut log, mut leftovers) = claim::uninstall(journal.as_ref());
+        match (&held, &usb) {
+            (Ok(folder), _) if ours => match remove_tree_at(folder, "USB") {
+                Ok(()) => log.push(format!("removed {}", root.display())),
+                Err(error) => {
+                    log.push(format!("remove {}: {error}", root.display()));
+                    leftovers.push(format!("directory {}", root.display()));
+                }
+            },
+            (Ok(_), Some((facts, reason))) if *facts != FolderFacts::Missing => log.push(format!(
+                "left {} in place, untouched: {} (the component never used it)",
+                root.display(),
+                reason.clone().unwrap_or_default()
+            )),
+            (Err(reason), _) if folder_facts(&arcen).0 != FolderFacts::Missing => log.push(format!(
+                "{reason}: nothing below {} was opened or removed (the component never used it)",
+                arcen.display()
+            )),
+            _ => {}
+        }
+        let held = held.ok();
+        for line in &log {
+            println!("{line}");
+        }
+        for leftover in &leftovers {
+            println!("LEFTOVER {leftover}");
+        }
+        // The installer discards stdout: on failure, leave the list where a
+        // supporter finds it after a rolled-back uninstall, in the trusted
+        // Arcen only, and in the event log.
+        let report = held.as_ref().map(|_| arcen.join(UNINSTALL_REPORT));
+        if leftovers.is_empty() {
+            if let Some(report) = &report {
+                let _ = std::fs::remove_file(report);
+            }
+            // The installer lists no ProgramData\Arcen, so the last one out
+            // removes it, through the held handle: only when it is empty (a
+            // Pier's files keep it).
+            if let Some(folder) = &held
+                && delete_if_empty(folder).is_ok()
+            {
+                println!("removed the empty {}", arcen.display());
+            }
+            eventlog::write(
+                Event::Uninstalled,
+                &format!(
+                    "The Arcen USB component was removed{}: {}",
+                    if ours {
+                        ""
+                    } else {
+                        " (its folder was not trusted; nothing in it was read or removed)"
+                    },
+                    log.join("; ")
+                ),
+            );
+            println!("clean: no package, certificate or state of the component is left");
+            Ok(())
+        } else {
+            if let Some(report) = &report {
+                let text: String = leftovers
+                    .iter()
+                    .flat_map(|leftover| ["LEFTOVER ", leftover.as_str(), "\r\n"])
+                    .collect();
+                let _ = std::fs::write(report, text);
+                println!("leftovers written to {}", report.display());
+            }
+            eventlog::write(
+                Event::UninstallLeftovers,
+                &format!(
+                    "Removing the Arcen USB component left: {}{}",
+                    leftovers.join("; "),
+                    report
+                        .as_ref()
+                        .map(|report| format!(" (list in {})", report.display()))
+                        .unwrap_or_default()
+                ),
+            );
+            Err(format!("{} leftover(s)", leftovers.len()))
         }
     }
 

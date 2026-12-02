@@ -2,7 +2,9 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception -->
 <!-- Copyright (C) 2026 TUTTIFRUTTI AS -->
 <!--
-  Arcen Deck.msi: the Windows Deck, per machine, in Program Files\Arcen\Deck.
+  Arcen Deck.msi: the Windows Deck, per machine, in Program Files\Arcen\Deck,
+  with its USB support as the feature UsbComponent (ADR 0024, amended
+  2026-11-30: one installer, so USB forwarding is one click for an artist).
 
   Built by packaging/windows-deck/build.ps1 with WiX v5.0.2 and NO WiX
   extension: every table here is a native Windows Installer table, so the MSI
@@ -12,12 +14,54 @@
   Upgrade: MajorUpgrade removes the previous build completely before the new
   one is installed (afterInstallValidate), so equal file versions between two
   builds of one release cannot leave an old exe behind. Same-version builds
-  upgrade each other; a newer installed Deck refuses the downgrade.
+  upgrade each other; a newer installed Deck refuses the downgrade. The same
+  step removes the retired, separate "Arcen USB component" product (0.20.0 to
+  0.22.1, UpgradeCode 652B4B54-...), whose own uninstall then keeps its
+  prepared tablets because it runs as part of an upgrade.
 
-  Uninstall removes exactly what this package installed: the files, the
-  Start-menu shortcut and the WER LocalDumps key. Per-user data is never
-  touched, as on the Mac: settings, saved connections and trusted pins in
-  %APPDATA%\Arcen\Deck, logs and crash dumps in %LOCALAPPDATA%\Arcen\Deck.
+  Feature UsbComponent (the LocalSystem service ArcenUsbComponent, the
+  prepare tool, the event-log source):
+  - on for a fresh install, and wherever USB support is already installed
+    (the separate component, or a Deck with the feature on: the service
+    ArcenUsbComponent exists, or a product registered under the separate
+    component's UpgradeCode is installed);
+  - off when an older Deck without USB support is upgraded, so an update
+    never adds a SYSTEM service silently. Settings > USB forwarding then
+    offers "Install USB support...", which runs
+    msiexec /i {ProductCode} ADDLOCAL=UsbComponent with one administrator
+    approval;
+  - never dropped by an install or upgrade while USB support is installed
+    (ArcenUsbKeepGuard refuses it): the separate product's, or an older
+    Deck's, uninstall skips its cleanup inside an upgrade, and this package
+    could not run it after. Removing the feature (REMOVE=UsbComponent) or
+    the Deck runs "arcen-usb-service.exe uninstall" as SYSTEM, which cleans
+    ProgramData\Arcen\USB through held handles only.
+
+  While the feature is installed, the Deck's ProductCode is also registered
+  under the separate component's UpgradeCode, so a retired component MSI run
+  afterwards finds a newer "Arcen USB component" and refuses with its own
+  message ("A newer Arcen USB component is already installed").
+
+  The USB parts as before (0.22.2): the package creates nothing in
+  %ProgramData%; the service creates Arcen, Arcen\USB and
+  Arcen\USB\packages itself, protected, and checks them after creating
+  them. Install never waits on the service: before it starts,
+  "arcen-usb-service.exe repair-root" runs as SYSTEM and replaces a
+  ProgramData\Arcen the service could not trust (through a held handle it
+  moves the folder aside, unchanged and never adopted, into a protected
+  ProgramData\Arcen-quarantine-... folder and creates Arcen anew; refused
+  for a link and for the Arcen of an installed Pier); the start is
+  the in-box sc.exe, which never fails the install. Removing the service
+  stops it, then runs "arcen-usb-service.exe uninstall" as SYSTEM before any
+  file is removed: it restores any claimed tablet, deletes every
+  arcen_usb_* driver-store package and every Arcen USB component
+  certificate, deletes ProgramData\Arcen\USB (and an empty
+  ProgramData\Arcen) relative to a held handle of a trusted, plain folder
+  only, checks again and fails on any leftover, which rolls the removal back.
+
+  Uninstall removes exactly what this package installed. Per-user data is
+  never touched, as on the Mac: settings, saved connections and trusted pins
+  in %APPDATA%\Arcen\Deck, logs and crash dumps in %LOCALAPPDATA%\Arcen\Deck.
 
   The Deck never runs elevated: the package does not launch it.
 -->
@@ -26,6 +70,7 @@
       Name="Arcen Deck"
       Manufacturer="TUTTIFRUTTI AS"
       Version="$(var.ArcenMsiVersion)"
+      ProductCode="$(var.ArcenProductCode)"
       UpgradeCode="2DDC0F1A-DB47-42C2-AE74-EEFF30428FC4"
       Scope="perMachine"
       Language="1033"
@@ -37,8 +82,28 @@
 
     <MajorUpgrade
         AllowSameVersionUpgrades="yes"
+        MigrateFeatures="no"
         Schedule="afterInstallValidate"
         DowngradeErrorMessage="A newer Arcen Deck is already installed. Uninstall it first to install this older build." />
+    <!-- The retired, separate Arcen USB component (any version): removed by
+         RemoveExistingProducts with this Deck's own predecessor. -->
+    <Upgrade Id="652B4B54-163A-4D12-8DCC-53B868E76B4F">
+      <UpgradeVersion
+          Property="ARCENUSBCOMPONENTFOUND"
+          Minimum="0.0.0"
+          IncludeMinimum="yes"
+          MigrateFeatures="no" />
+    </Upgrade>
+    <!-- Whether USB support is installed on this PC, whoever installed it. -->
+    <Property Id="ARCENUSBSERVICE">
+      <RegistrySearch
+          Id="ArcenUsbServiceSearch"
+          Root="HKLM"
+          Key="SYSTEM\CurrentControlSet\Services\ArcenUsbComponent"
+          Name="ImagePath"
+          Type="raw"
+          Bitness="always64" />
+    </Property>
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- Windows 11 x64 only (ADR 0024). The installer engine reports
@@ -72,9 +137,16 @@
     <Property Id="ARCENSOURCEREVISION" Value="$(var.ArcenSourceRevision)" />
     <SetProperty Id="ARPINSTALLLOCATION" Value="[DeckInstallFolder]" After="CostFinalize" Sequence="execute" />
 
+    <StandardDirectory Id="System64Folder" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="ArcenVendorFolder" Name="Arcen">
         <Directory Id="DeckInstallFolder" Name="Deck" />
+        <!-- A private Id (lower-case letters): it cannot be set on the
+             msiexec command line, so the LocalSystem service can never be
+             installed into a folder that inherits user write access. The
+             path is the separate component's, so the service's image path
+             stays the same across the move. -->
+        <Directory Id="UsbInstallFolder" Name="USB" />
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -83,6 +155,15 @@
       <ComponentGroupRef Id="DeckProgram" />
       <ComponentGroupRef Id="DeckLegal" />
       <ComponentRef Id="DeckCrashDumps" />
+    </Feature>
+
+    <!-- On (Level 1) unless an older Deck without USB support is upgraded;
+         Level 200 is above the default INSTALLLEVEL (100): off by default,
+         and ADDLOCAL=UsbComponent still installs it. -->
+    <Feature Id="UsbComponent" Title="USB support" Level="1">
+      <Level Value="200" Condition="WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND" />
+      <ComponentGroupRef Id="UsbProgram" />
+      <ComponentGroupRef Id="UsbRegistration" />
     </Feature>
 
     <ComponentGroup Id="DeckProgram" Directory="DeckInstallFolder">
@@ -97,6 +178,64 @@
               Icon="ArcenDeck.ico"
               Advertise="no" />
         </File>
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="UsbProgram" Directory="UsbInstallFolder">
+      <Component Id="UsbServiceExe">
+        <File Id="ArcenUsbServiceExe" Source="$(var.StageDir)\arcen-usb-service.exe" KeyPath="yes" />
+        <ServiceInstall
+            Id="ArcenUsbComponentService"
+            Name="ArcenUsbComponent"
+            DisplayName="Arcen USB component"
+            Description="Lends a prepared pen tablet to Arcen Deck for a Native tablet session and gives it back afterwards."
+            Type="ownProcess"
+            Start="auto"
+            ErrorControl="normal"
+            Account="LocalSystem"
+            Vital="yes" />
+        <!-- No Start here: Windows Installer turns any start that does not
+             reach "running" within 30 s into error 1920 (Retry/Cancel), and
+             a vital service then aborts the whole install. The service is
+             started by ArcenUsbServiceStart below instead. -->
+        <ServiceControl
+            Id="ArcenUsbComponentControl"
+            Name="ArcenUsbComponent"
+            Stop="both"
+            Remove="uninstall"
+            Wait="yes" />
+      </Component>
+      <!-- The component's event-log source (Application log), so its
+           refusals read as written: the in-box EventCreate.exe message
+           table prints event IDs 1-1000 as the text given. -->
+      <Component Id="UsbEventSource" Bitness="always64">
+        <RegistryKey
+            Root="HKLM"
+            Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\ArcenUsbComponent"
+            ForceDeleteOnUninstall="yes">
+          <RegistryValue Name="EventMessageFile" Type="expandable" Value="%SystemRoot%\System32\EventCreate.exe" KeyPath="yes" />
+          <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
+        </RegistryKey>
+      </Component>
+      <Component Id="UsbPrepareExe">
+        <File Id="ArcenUsbPrepareExe" Source="$(var.StageDir)\arcen-usb-prepare.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="UsbRegistration" Directory="UsbInstallFolder">
+      <!-- While USB support is installed, the Deck is also registered under
+           the retired separate component's UpgradeCode (packed GUID form,
+           as Windows Installer stores it), so that component's old MSIs find
+           a newer "Arcen USB component" and refuse to install over it with
+           their own downgrade message. Removed with the feature. -->
+      <Component Id="UsbRetiredComponentGuard" Bitness="always64">
+        <RegistryValue
+            Root="HKLM"
+            Key="SOFTWARE\Classes\Installer\UpgradeCodes\45B4B256A36121D4D8CC358B867EB6F4"
+            Name="$(var.ArcenProductCodePacked)"
+            Type="string"
+            Value="Arcen Deck"
+            KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
@@ -133,5 +272,93 @@
         <RegistryValue Name="DumpFolder" Type="expandable" Value="%LOCALAPPDATA%\Arcen\Deck\CrashDumps" />
       </RegistryKey>
     </Component>
+    <!-- Refuses an install or upgrade that would leave USB support out
+         while it is installed (ADDLOCAL without UsbComponent, or
+         REMOVE=UsbComponent, on an upgrade): the separate component's or
+         older Deck's uninstall skips its cleanup inside an upgrade, and the
+         new package would not install the executable that runs it, so
+         tablets' driver packages, certificates and ProgramData\Arcen\USB
+         would stay behind. Removing the feature from an installed Deck does
+         clean up. -->
+    <CustomAction
+        Id="ArcenUsbKeepGuard"
+        Error="USB support (the Arcen USB component) is installed on this PC, and this installation would leave it out without removing it cleanly. Install Arcen Deck with USB support, then remove USB support on its own: msiexec /x the Deck, or msiexec /i the Deck with REMOVE=UsbComponent." />
+
+    <!-- Failure actions: restart twice, then stay stopped. A restart is safe:
+         start-up recovery puts any half-claimed tablet back. Windows
+         Installer's own MsiServiceConfigFailureActions table fails here with
+         error 5 and error 1939 (seen on Windows 11 26200; the Installer SDK
+         documents that it does not work as expected), and WiX's
+         util:ServiceConfig would embed a WiX custom-action DLL, so the in-box
+         sc.exe sets them, as SYSTEM, after the service is created and before
+         it starts, whenever the service executable is being installed:
+         a fresh install, an upgrade, ADDLOCAL=UsbComponent, or a repair. -->
+    <CustomAction
+        Id="ArcenUsbServiceFailureActions"
+        Directory="System64Folder"
+        ExeCommand="&quot;[System64Folder]sc.exe&quot; failure ArcenUsbComponent reset= 86400 actions= restart/5000/restart/30000//0"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+
+    <!-- Deferred, as SYSTEM (no impersonation), after StopServices and before
+         DeleteServices/RemoveFiles, whenever the service executable is being
+         removed (an uninstall in any form) except by a major upgrade. -->
+    <CustomAction
+        Id="ArcenUsbUninstallCleanup"
+        FileRef="ArcenUsbServiceExe"
+        ExeCommand="uninstall"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+    <!-- Deferred, as SYSTEM, after the files and the service are in place
+         and before the service starts, whenever the service executable is
+         installed or stays installed (install, upgrade, repair, a re-run of
+         the same package): replaces a ProgramData\Arcen the service could
+         not trust by moving it aside. Its outcome goes to the event log; the install goes on
+         either way, and a folder it refused leaves the service running
+         refused, with the reason in the Deck. -->
+    <CustomAction
+        Id="ArcenUsbRepairRoot"
+        FileRef="ArcenUsbServiceExe"
+        ExeCommand="repair-root"
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+
+    <!-- Starts the service with the in-box sc.exe, as SYSTEM. sc.exe returns
+         once the service process reaches the service control manager (at
+         most its 30-second start limit); its exit code is in the install
+         log and never fails the install. The service starts at every boot
+         anyway, and the Deck shows whether it runs, with a Start button. -->
+    <CustomAction
+        Id="ArcenUsbServiceStart"
+        Directory="System64Folder"
+        ExeCommand="&quot;[System64Folder]sc.exe&quot; start ArcenUsbComponent"
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom
+          Action="ArcenUsbKeepGuard"
+          After="CostFinalize"
+          Condition="NOT Installed AND (ARCENUSBSERVICE OR ARCENUSBCOMPONENTFOUND) AND NOT (&amp;UsbComponent=3)" />
+      <Custom
+          Action="ArcenUsbServiceFailureActions"
+          After="InstallServices"
+          Condition="$UsbServiceExe=3" />
+      <Custom
+          Action="ArcenUsbRepairRoot"
+          Before="StartServices"
+          Condition="($UsbServiceExe=3) OR (?UsbServiceExe=3 AND NOT ($UsbServiceExe=2))" />
+      <Custom
+          Action="ArcenUsbServiceStart"
+          After="StartServices"
+          Condition="($UsbServiceExe=3) OR (?UsbServiceExe=3 AND NOT ($UsbServiceExe=2))" />
+      <Custom
+          Action="ArcenUsbUninstallCleanup"
+          After="StopServices"
+          Condition="($UsbServiceExe=2) AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
   </Package>
 </Wix>

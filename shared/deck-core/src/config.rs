@@ -1164,6 +1164,57 @@ pub fn save_client_settings(
     atomic_write_json(&path, &bytes)
 }
 
+/// `settings.json`'s record of the bundled USB component version this Deck
+/// last restarted the component for (`arcen_usb_bridge::component_ipc::
+/// ComponentRestart`). Not part of [`ClientSettings`]: a save keeps it, as
+/// every key it does not write.
+pub const USB_COMPONENT_RESTART_KEY: &str = "usb_component_restarted_for";
+
+/// The bundled USB component version a restart was last attempted for.
+#[must_use]
+pub fn usb_component_restarted_for(repository: &ClientConfigRepository) -> Option<String> {
+    let bytes = std::fs::read(repository.settings_file()?).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()?
+        .get(USB_COMPONENT_RESTART_KEY)?
+        .as_str()
+        .filter(|version| arcen_usb_bridge::component_ipc::valid_version(version))
+        .map(str::to_owned)
+}
+
+/// Records that the USB component was restarted for the bundled `version`,
+/// before the restart, so it is not attempted again for that version.
+///
+/// # Errors
+///
+/// The settings cannot be read or written.
+pub fn record_usb_component_restart(
+    repository: &ClientConfigRepository,
+    version: &str,
+) -> Result<(), ClientConfigError> {
+    let path = repository
+        .settings_file()
+        .ok_or(ClientConfigError::ConfigUnavailable)?;
+    let mut value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)?
+            .as_object()
+            .cloned()
+            .ok_or(ClientConfigError::Invalid(
+                "client settings top-level value must be an object",
+            ))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A new file is a whole settings file, so its version is right.
+            let mut value = serde_json::Map::new();
+            write_client_settings_into(&ClientSettings::default(), &mut value);
+            value
+        }
+        Err(error) => return Err(error.into()),
+    };
+    value.insert(USB_COMPONENT_RESTART_KEY.to_string(), version.into());
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(value))?;
+    atomic_write_json(&path, &bytes)
+}
+
 /// Writes `settings` into a `settings.json` object, as version
 /// [`CLIENT_SETTINGS_VERSION`] or the object's own when that is newer (a
 /// newer Deck's file keeps its version, so its migrations never run
@@ -1447,6 +1498,46 @@ mod tests {
     use crate::overrides::{ConnectionOverrides, Override};
     use arcen_input::keyboard::KeyboardCapturePolicy;
     use arcen_input::text::{OptionKeyMode, OptionKeyPreference, TypingMode};
+
+    #[test]
+    fn the_usb_component_restart_is_recorded_and_survives_a_settings_save() {
+        let directory = std::env::temp_dir().join(format!(
+            "arcen-usb-restart-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&directory).expect("create");
+        let repository = ClientConfigRepository::at(directory.clone());
+        assert_eq!(usb_component_restarted_for(&repository), None);
+        // No settings file yet: the record makes a whole one.
+        record_usb_component_restart(&repository, "0.22.3").expect("record");
+        assert_eq!(
+            usb_component_restarted_for(&repository).as_deref(),
+            Some("0.22.3")
+        );
+        let loaded = load_client_settings(&repository).expect("load");
+        assert_eq!(
+            format!("{loaded:?}"),
+            format!("{:?}", ClientSettings::default()),
+            "a whole default settings file"
+        );
+        // A later settings save keeps the record.
+        save_client_settings(&repository, &loaded).expect("save");
+        assert_eq!(
+            usb_component_restarted_for(&repository).as_deref(),
+            Some("0.22.3")
+        );
+        record_usb_component_restart(&repository, "0.22.4").expect("record");
+        assert_eq!(
+            usb_component_restarted_for(&repository).as_deref(),
+            Some("0.22.4")
+        );
+        assert_eq!(
+            usb_component_restarted_for(&ClientConfigRepository::new(None)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 
     fn settings(json: serde_json::Value) -> ClientSettings {
         parse_client_settings(&json).expect("settings parse")

@@ -1694,11 +1694,14 @@ async fn run_correlated_broker(
     // Existing active-session attach is unchanged. Only when no SID-matching
     // session exists (or a matching one is locked) do we hand the credential to
     // the Credential Provider for a remote first-login / unlock.
-    let (identity, selected, identity_binding) =
+    let mut takeover_credential = None;
+    let (mut identity, mut selected, mut identity_binding) =
         match classify_bind_with_console_takeover(&account, peer) {
             Ok(crate::windows_session::BindStatus::Bound(identity, selected)) => {
-                // The credential is not needed for an existing session; scrub it now.
-                drop(credential);
+                // An unlocked session needs no credential, unless a departing
+                // Deck's hand-back locks it while this sign-in waits to take
+                // it over (below); it is scrubbed once that is settled.
+                takeover_credential = Some(credential);
                 (identity, selected, "existing_session")
             }
             Ok(crate::windows_session::BindStatus::NoSession(session_id)) => {
@@ -1918,8 +1921,26 @@ async fn run_correlated_broker(
                     }
                 };
                 drop(successor);
-                if !taken_over_session_is_usable(&identity, &native_user_sid, &mut ws).await? {
-                    return Ok(());
+                match settle_taken_over_session(
+                    &identity,
+                    &native_user_sid,
+                    &account,
+                    takeover_credential.take(),
+                    &cp_coordinator,
+                    emitter,
+                    &session_log_id,
+                    &response.username,
+                    peer,
+                    &mut ws,
+                )
+                .await?
+                {
+                    TakenOver::Usable => {}
+                    TakenOver::Unlocked(unlocked) => {
+                        (identity, selected) = *unlocked;
+                        identity_binding = "cp_exact_console_unlock";
+                    }
+                    TakenOver::Refused => return Ok(()),
                 }
                 permit
             }
@@ -1971,12 +1992,31 @@ async fn run_correlated_broker(
                 }
             };
             drop(successor);
-            if !taken_over_session_is_usable(&identity, &native_user_sid, &mut ws).await? {
-                return Ok(());
+            match settle_taken_over_session(
+                &identity,
+                &native_user_sid,
+                &account,
+                takeover_credential.take(),
+                &cp_coordinator,
+                emitter,
+                &session_log_id,
+                &response.username,
+                peer,
+                &mut ws,
+            )
+            .await?
+            {
+                TakenOver::Usable => {}
+                TakenOver::Unlocked(unlocked) => {
+                    (identity, selected) = *unlocked;
+                    identity_binding = "cp_exact_console_unlock";
+                }
+                TakenOver::Refused => return Ok(()),
             }
             permit
         }
     };
+    drop(takeover_credential);
     // From here a refusal leaves the desk locked when this sign-in unlocked
     // or signed the session in, or took it over from a Deck whose broker left
     // it unlocked for this one (ADR 0025); `hand_back_session` takes over once
@@ -2153,6 +2193,10 @@ async fn run_correlated_broker(
             return Err(message);
         }
     };
+    // A consent prompt on the secure desktop reaches the Deck through a
+    // `LocalSystem` bridge in the session that lives as long as the agent
+    // (issue #449).
+    crate::secure_desktop::start_bridge(identity.session_id, launched.process_id);
     let hand_back_session_id = identity.session_id;
     let hand_back_sid = native_user_sid.clone();
     // The plan the agent applies to the desk (`privacy.desk`, ADR 0025 §5):
@@ -2907,8 +2951,11 @@ async fn hand_back_session(
             DetachStep::RestoreOutputs => {
                 let awaits_restore = crate::service::stop_cause()
                     .is_none_or(arcen_session::host_shutdown::StopCause::awaits_display_restore);
-                if departure.locks_session() && awaits_restore {
-                    await_display_restore().await;
+                if departure.locks_session()
+                    && awaits_restore
+                    && await_display_restore().await == JournalAfterWait::Left
+                {
+                    restore_displays_as_system(windows_session_id).await;
                 }
             }
             DetachStep::ReleaseInput => {}
@@ -3044,46 +3091,142 @@ impl Drop for EarlyLock {
 /// How long the session's lock waits for a display journal to be replayed.
 pub(crate) const DISPLAY_RESTORE_WAIT: Duration = Duration::from_secs(15);
 
+/// What [`await_display_restore`] saw of the display journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JournalAfterWait {
+    /// Replayed by the agent or its watchdog.
+    Replayed,
+    /// Still there after the wait: neither could restore.
+    Left,
+    /// Windows is shutting down; the next start replays it.
+    HostShutdown,
+}
+
 /// Waits, bounded, until no display recovery journal is left: a session
 /// agent that exits restores its displays itself, while a failed or
 /// terminated one leaves the replay to its watchdog, which Windows refuses
-/// once the session is locked. A journal still there afterwards is replayed
-/// by the console recovery at the next unlock.
-async fn await_display_restore() {
+/// once the session is locked.
+async fn await_display_restore() -> JournalAfterWait {
     let journal = crate::recovery::default_path();
     let deadline = tokio::time::Instant::now() + DISPLAY_RESTORE_WAIT;
     let wait = async {
         while journal.exists() {
             if tokio::time::Instant::now() >= deadline {
-                tracing::warn!(
-                    target: SESSION,
-                    journal = %journal.display(),
-                    "the display journal is still there; the session is locked and its displays are restored at the next unlock"
-                );
-                return;
+                return JournalAfterWait::Left;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        JournalAfterWait::Replayed
     };
     tokio::select! {
-        () = wait => {}
-        () = crate::service::host_shutdown() => tracing::info!(
+        outcome = wait => outcome,
+        () = crate::service::host_shutdown() => {
+            tracing::info!(
+                target: SESSION,
+                journal = %journal.display(),
+                "Windows is shutting down; the display journal is replayed when the Pier next starts"
+            );
+            JournalAfterWait::HostShutdown
+        }
+    }
+}
+
+/// The outputs-first hand-back's fallback (#459): the agent and its
+/// watchdog both failed to restore the desk's displays. That happens when
+/// the Deck leaves while the secure desktop holds the input (a UAC prompt):
+/// Windows refuses `SetDisplayConfig` (ACCESS_DENIED) to the session's own
+/// processes until the prompt closes, and the agent has gone by then. The
+/// console recovery replays the journal now as LocalSystem on the console's
+/// input desktop, the secure desktop included, as the lock-first hand-back
+/// does; one that still fails leaves it for the next console change.
+async fn restore_displays_as_system(windows_session_id: u32) {
+    use crate::console_recovery::BehindLock;
+    let journal = crate::recovery::default_path();
+    tracing::warn!(
+        target: SESSION,
+        windows_session_id,
+        journal = %journal.display(),
+        "the session agent left the display journal; restoring the desk's displays as LocalSystem"
+    );
+    match crate::console_recovery::restore_behind_lock(journal).await {
+        BehindLock::NothingLeft => tracing::info!(
             target: SESSION,
-            journal = %journal.display(),
-            "Windows is shutting down; the display journal is replayed when the Pier next starts"
+            windows_session_id,
+            "the desk has its displays back"
+        ),
+        BehindLock::Restored => tracing::info!(
+            target: SESSION,
+            windows_session_id,
+            "the desk's displays were restored by the console recovery"
+        ),
+        BehindLock::NotRestored(code) => tracing::warn!(
+            target: SESSION,
+            windows_session_id,
+            exit_code = code,
+            "the desk's displays could not be restored; they are restored at the next unlock"
+        ),
+        BehindLock::Failed(error) => tracing::warn!(
+            target: SESSION,
+            windows_session_id,
+            %error,
+            "the desk's displays could not be restored; they are restored at the next unlock"
         ),
     }
 }
 
+/// What a sign-in that waited for its own session to be handed over found.
+enum TakenOver {
+    /// Still the account's and unlocked: it is joined as it is.
+    Usable,
+    /// The departing Deck's hand-back locked it (ADR 0025, disconnect
+    /// locks), and this sign-in unlocked it at the lock screen, as any
+    /// sign-in to a locked session does.
+    Unlocked(
+        Box<(
+            WindowsSessionIdentity,
+            crate::windows_session::SelectedSession,
+        )>,
+    ),
+    /// The Deck has been told why.
+    Refused,
+}
+
+/// Whether a session the departing Deck's hand-back locked is entered at the
+/// lock screen: only the exact session this sign-in was bound to, still the
+/// account's (`classify_bind` matched its SID) and now locked.
+fn unlocks_taken_over_session(
+    status: Option<&crate::windows_session::BindStatus>,
+    bound_session_id: u32,
+) -> bool {
+    matches!(
+        status,
+        Some(crate::windows_session::BindStatus::Locked(session_id))
+            if *session_id == bound_session_id
+    )
+}
+
 /// A sign-in that waited for its own session to be handed over checks that
-/// the departing broker did not lock it meanwhile: a locked session cannot
-/// be joined without unlocking it, so the Deck is told to sign in again
-/// (which unlocks it). `Ok(false)` once the Deck has been told.
-async fn taken_over_session_is_usable(
+/// the departing broker did not lock it meanwhile. The hand-back locks it
+/// on every departure (ADR 0025), and does so later than usual when the
+/// Deck left while the secure desktop held the input (a UAC prompt, #459):
+/// the agent could not restore the displays and the broker waited for the
+/// journal first. A session that is now locked is unlocked through the
+/// Credential Provider with the credential this sign-in authenticated with,
+/// exactly as a sign-in that finds it locked does; anything else (signed
+/// out, another account, no credential) is refused as before.
+#[allow(clippy::too_many_arguments)]
+async fn settle_taken_over_session(
     identity: &WindowsSessionIdentity,
     user_sid: &str,
+    account: &crate::auth::AuthenticatedAccount,
+    credential: Option<zeroize::Zeroizing<String>>,
+    cp_coordinator: &crate::cp_pipe::CpCoordinator,
+    emitter: &LifecycleEmitter,
+    session_log_id: &CorrelationId,
+    username: &str,
+    peer: &str,
     ws: &mut crate::resume::DirectSessionSocket,
-) -> Result<bool, String> {
+) -> Result<TakenOver, String> {
     let observed_identity = identity.clone();
     let sid = user_sid.to_string();
     let observed = tokio::task::spawn_blocking(move || {
@@ -3091,20 +3234,91 @@ async fn taken_over_session_is_usable(
     })
     .await
     .map_err(|_| "Windows session observation task failed".to_string())?;
-    match observed {
-        Ok(()) => Ok(true),
+    let Err(error) = observed else {
+        return Ok(TakenOver::Usable);
+    };
+    let refusal = ConsoleRefusal::SessionChanged;
+    let status = crate::windows_session::classify_bind(account).ok();
+    let Some(credential) =
+        credential.filter(|_| unlocks_taken_over_session(status.as_ref(), identity.session_id))
+    else {
+        tracing::warn!(
+            target: SESSION,
+            reason_class = refusal.token(),
+            %error,
+            "the session taken over was locked or changed while it was handed over"
+        );
+        send_session_setup_failure(ws, refusal.deck_reason()).await?;
+        return Ok(TakenOver::Refused);
+    };
+    tracing::info!(
+        target: SESSION,
+        %peer,
+        windows_session_id = identity.session_id,
+        %error,
+        "the session taken over was locked as the last Deck left; unlocking it at the lock screen"
+    );
+    let correlation_id = crate::first_login::new_correlation_id();
+    let (unlocked, selected) = match cp_coordinator
+        .first_login(
+            account,
+            credential,
+            crate::cp_pipe::UsageScenario::UnlockWorkstation,
+            identity.session_id,
+            &correlation_id,
+        )
+        .await
+    {
+        Ok(unlocked) => unlocked,
         Err(error) => {
-            let refusal = ConsoleRefusal::SessionChanged;
             tracing::warn!(
                 target: SESSION,
-                reason_class = refusal.token(),
+                %peer,
+                correlation_id,
+                windows_session_id = identity.session_id,
                 %error,
-                "the session taken over was locked or changed while it was handed over"
+                "remote exact-console unlock of the session taken over failed"
             );
-            send_session_setup_failure(ws, refusal.deck_reason()).await?;
-            Ok(false)
+            emit_cp_logon_fail(
+                emitter,
+                session_log_id.clone(),
+                Some(username),
+                peer,
+                &error,
+            );
+            send_session_setup_failure(ws, error.client_message()).await?;
+            return Ok(TakenOver::Refused);
         }
+    };
+    if unlocked.session_id != identity.session_id
+        || crate::windows_session::selected_user_sid(&selected) != user_sid
+    {
+        // The Credential Provider unlocks the exact session it was armed
+        // for; another one means the console changed underneath. Leave
+        // nothing this sign-in opened unlocked.
+        drop(EarlyLock {
+            windows_session_id: unlocked.session_id,
+            user_sid: user_sid.to_string(),
+            armed: true,
+        });
+        tracing::warn!(
+            target: SESSION,
+            reason_class = refusal.token(),
+            bound_session = identity.session_id,
+            unlocked_session = unlocked.session_id,
+            "the lock screen opened a different session than the one taken over"
+        );
+        send_session_setup_failure(ws, refusal.deck_reason()).await?;
+        return Ok(TakenOver::Refused);
     }
+    emit_cp_logon_ok(
+        emitter,
+        session_log_id.clone(),
+        &unlocked.user,
+        peer,
+        unlocked.session_id,
+    );
+    Ok(TakenOver::Unlocked(Box::new((unlocked, selected))))
 }
 
 async fn finish_agent_then_timezone<FinishAgent, AgentFuture, FinishTimezone>(
@@ -4108,6 +4322,7 @@ where
         arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
             response.desk_privacy_request.as_deref(),
         );
+    crate::session_end::note_monitors_requested(response.requested_monitor_count());
     let authoritative_timezone = response.timezone.clone();
     let authoritative_cursor = response.cursor_preference;
     let authoritative_cursor_images = response.cursor_image_v1;
@@ -5770,6 +5985,9 @@ where
     send_json(ws, &hello, "server_hello").await?;
     let client_hello: ClientHelloMsg =
         recv_typed(ws, CLIENT_HELLO, HANDSHAKE_MESSAGE_TIMEOUT).await?;
+    if let Some(identity) = client_hello.build_identity().ok().flatten() {
+        crate::session_end::note_deck(Some(&identity.product), Some(&identity.version));
+    }
     if !multi_monitor_region_input_negotiated(
         multi_monitor_capability.is_some(),
         region_input_available,
@@ -7867,6 +8085,9 @@ fn build_server_hello_with_aggregate(
             pc_keys: arcen_input::keyboard::host_keys::advertised_pc_keys(
                 arcen_protocol::messages::HostPlatform::Windows,
             ),
+            // Each lock is set from GetKeyState before the key, a lock key's
+            // own lock only after its release (input.rs `key_event`).
+            lock_states: InputCapabilityAvailability::Available,
         },
         tablet_mode_capabilities: TabletModeCapabilitiesMsg {
             local_termination: pen_capability,
@@ -9570,10 +9791,33 @@ async fn verify_deskside_supervision(
     // A best-effort desk whose input already fell short is not probed again
     // (each failed probe waits out the canary's deadline).
     if let Some(proof) = hook_proof.filter(|_| !crate::deskside::desk_input_fell_short()) {
-        let proof = proof.clone();
-        let live = tokio::task::spawn_blocking(move || proof.probe())
-            .await
-            .map_err(|error| format!("deskside hook liveness task failed: {error}"))?;
+        // A secure prompt (UAC) has the input: the agent's hooks and canary
+        // live on the user's desktop, which receives nothing now, and the
+        // bridge holds the desk's input on the secure desktop (#449).
+        let (check, bridge_holds) = crate::secure_desktop::desk_input_check();
+        let live = match crate::secure_desktop::desk_hook_verdict(check, bridge_holds) {
+            crate::secure_desktop::DeskHookVerdict::Held => Ok(()),
+            crate::secure_desktop::DeskHookVerdict::Unheld => Err(
+                "a secure prompt has the input and the desk's input is not held on it".to_string(),
+            ),
+            crate::secure_desktop::DeskHookVerdict::Probe => {
+                let proof = proof.clone();
+                let probed = tokio::task::spawn_blocking(move || proof.probe())
+                    .await
+                    .map_err(|error| format!("deskside hook liveness task failed: {error}"))?;
+                // A prompt that appeared between the bridge's reads: the
+                // canary failed on the secure desktop, not on the hooks.
+                // Excused once in a row only.
+                if probed.is_ok() {
+                    crate::secure_desktop::renew_canary_grace();
+                    probed
+                } else if crate::secure_desktop::excuse_failed_canary() {
+                    Ok(())
+                } else {
+                    probed
+                }
+            }
+        };
         if let Err(error) = live {
             // Pinned deskside and required desk privacy end the session; best
             // effort records it and the Deck is told.
@@ -11260,7 +11504,7 @@ where
                 }
                 let target_fps = governed_fps.load(Ordering::Relaxed).max(1);
                 let (content, monitor_content) = video_pipelines.take_content(target_fps);
-                let counters = arcen_observability::HostCounters {
+                let mut counters = arcen_observability::HostCounters {
                     frames_sent: sent_frames,
                     frames_dropped: dropped_frames,
                     bytes_sent,
@@ -11271,8 +11515,41 @@ where
                     outputs: u32::try_from(video_pipelines.pipelines().len()).unwrap_or(1),
                     // Each monitor at its own rate.
                     outputs_fps_target: content.fps_target,
+                    stalled_outputs: 0,
                 };
+                // Each monitor's own rate, and the one that fell behind its
+                // content named with why (ADR 0026: degrade visibly).
+                // Observed first: a monitor that sent nothing while its
+                // content changed makes the session's window critical.
+                let mut monitor_lines = Vec::new();
+                if !monitor_content.is_empty() {
+                    let sent = video_stats.monitor_snapshot();
+                    let monitor_counters: Vec<arcen_observability::MonitorCounters> =
+                        monitor_content
+                            .iter()
+                            .map(|(monitor, target, content)| {
+                                arcen_observability::MonitorCounters {
+                                    session_monitor_id: *monitor,
+                                    fps_target: *target,
+                                    frames_sent: sent.get(monitor).map_or(0, |(frames, _)| *frames),
+                                    content_fps: *content,
+                                }
+                            })
+                            .collect();
+                    let (monitors, changes) = monitor_rates.observe(
+                        timestamp_ms,
+                        &monitor_counters,
+                        &session_health.targets(),
+                    );
+                    for change in &changes {
+                        arcen_observability::log_monitor_rate_change(change);
+                    }
+                    monitor_lines = monitors;
+                    counters.stalled_outputs = monitor_rates.stalled_outputs();
+                }
                 let observation = session_health.observe(timestamp_ms, target_fps, counters);
+                crate::session_end::note_monitors_served(counters.outputs.max(1));
+                crate::session_end::note_worst_health(session_health.worst_committed());
                 if let Some(error) = &observation.clock_error {
                     tracing::warn!(
                         target: crate::logging::HEALTH,
@@ -11291,32 +11568,14 @@ where
                 );
                 stats.capture_time_ms = pipeline.average_stage_ms;
                 stats.encode_time_ms = pipeline.average_encode_ms;
+                // A secure prompt has the input (#449): the Deck names it,
+                // served or not.
+                stats.host_notice = crate::secure_desktop::host_notice()
+                    .map(|notice| notice.token().to_owned());
                 stats.path = path_signal_connection.as_ref().map(|connection| {
                     path_quality.sample(path_quality_started.elapsed(), connection)
                 });
-                // Each monitor's own rate, and the one that fell behind its
-                // content named with why (ADR 0026: degrade visibly).
-                if !monitor_content.is_empty() {
-                    let sent = video_stats.monitor_snapshot();
-                    let counters: Vec<arcen_observability::MonitorCounters> = monitor_content
-                        .iter()
-                        .map(|(monitor, target, content)| arcen_observability::MonitorCounters {
-                            session_monitor_id: *monitor,
-                            fps_target: *target,
-                            frames_sent: sent.get(monitor).map_or(0, |(frames, _)| *frames),
-                            content_fps: *content,
-                        })
-                        .collect();
-                    let (monitors, changes) = monitor_rates.observe(
-                        timestamp_ms,
-                        &counters,
-                        &session_health.targets(),
-                    );
-                    for change in &changes {
-                        arcen_observability::log_monitor_rate_change(change);
-                    }
-                    stats.monitors = monitors;
-                }
+                stats.monitors = monitor_lines;
                 if let Some((kind, fields)) = observation.transition.as_ref() {
                     crate::emit_lifecycle_event_with_context(
                         emitter,
@@ -11326,13 +11585,12 @@ where
                         Some(user.to_owned()),
                         local_hostname(),
                         Some(peer.to_owned()),
-                        observation.assessment.overall,
+                        observation.committed,
                     );
                 }
                 if observation.snapshot_due {
                     let snapshot_fields = arcen_observability::session_health::snapshot_fields(
-                        &observation.sample,
-                        &observation.assessment,
+                        &observation,
                         session_health
                             .client()
                             .and_then(|telemetry| telemetry.network.as_ref()),
@@ -11345,7 +11603,7 @@ where
                         Some(user.to_owned()),
                         local_hostname(),
                         Some(peer.to_owned()),
-                        observation.assessment.overall,
+                        observation.committed,
                     );
                     // Pipeline metrics ride a Level 3 event rather than the
                     // canonical snapshot. `HEALTH_SNAPSHOT` carries a closed
@@ -11393,7 +11651,7 @@ where
                         user: Some(user.to_owned()),
                         host: local_hostname(),
                         peer_addr: Some(peer.to_owned()),
-                        health_state: observation.assessment.overall,
+                        health_state: observation.committed,
                     });
                 }
                 if let Ok(text) = serde_json::to_string(&pong) {
@@ -11865,6 +12123,7 @@ fn emit_session_end_or_interrupted(
             let _ = fields.insert("duration_ms", FieldValue::Integer(duration_ms));
             let _ = fields.insert("frames_sent", FieldValue::Integer(frames_sent));
             let _ = fields.insert("frames_dropped", FieldValue::Integer(frames_dropped));
+            crate::session_end::summary().insert_into(&mut fields);
             crate::emit_lifecycle_event_with_context(
                 emitter,
                 LifecycleEventKind::SessionEnd,
@@ -11886,6 +12145,7 @@ fn emit_session_end_or_interrupted(
             let _ = fields.insert("duration_ms", FieldValue::Integer(duration_ms));
             let _ = fields.insert("frames_sent", FieldValue::Integer(frames_sent));
             let _ = fields.insert("frames_dropped", FieldValue::Integer(frames_dropped));
+            crate::session_end::summary().insert_into(&mut fields);
             crate::emit_lifecycle_event_with_context(
                 emitter,
                 LifecycleEventKind::SessionInterrupted,
@@ -13092,6 +13352,7 @@ async fn handle_inbound(
         }
         "key_event" => {
             if let Some(message) = parse_input::<KeyEventMsg>(text, sequence_tracker) {
+                crate::session_end::note_caps_lock(message.caps_lock_on);
                 injector.key_event(&message);
                 action.input_type = Some("key_event");
             }
@@ -13238,6 +13499,7 @@ async fn handle_inbound(
         }
         TEXT_COMMIT => {
             if let Ok(message) = serde_json::from_str::<TextCommitMsg>(text) {
+                crate::session_end::note_text_commit();
                 // Control characters would act as keys (a Unicode CR is
                 // Enter to many applications): keys go as key events.
                 if let Err(error) = message.validate() {
@@ -19399,6 +19661,22 @@ mod tests {
             arcen_telemetry::QosTargets::default(),
         );
         assert!(restarted_broker.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn a_takeover_locked_by_the_departing_deck_unlocks_only_its_own_session() {
+        use crate::windows_session::BindStatus;
+        assert!(unlocks_taken_over_session(Some(&BindStatus::Locked(1)), 1));
+        assert!(!unlocks_taken_over_session(Some(&BindStatus::Locked(2)), 1));
+        assert!(!unlocks_taken_over_session(
+            Some(&BindStatus::NoSession(1)),
+            1
+        ));
+        assert!(!unlocks_taken_over_session(
+            Some(&BindStatus::Rejected("another account", None)),
+            1
+        ));
+        assert!(!unlocks_taken_over_session(None, 1));
     }
 
     #[test]

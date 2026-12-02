@@ -83,6 +83,42 @@ fn only_known_models_are_read_by_the_host() {
     assert_eq!(INTUOS_MODE_SWITCH, (2, [2, 2]));
 }
 
+/// #461: the Intuos Pro M (`056a:0315`) is read with its own range, never
+/// the large size's.
+#[test]
+fn the_intuos_pro_m_is_read_with_its_own_range() {
+    let model =
+        host_decoded_intuos_model(WACOM_VENDOR_ID, INTUOS_PRO_M_PRODUCT_ID).expect("Intuos Pro M");
+    assert_eq!(
+        (model.max_x, model.max_y, model.max_pressure),
+        (44_704, 27_940, INTUOS5_MAX_PRESSURE)
+    );
+    // The rule that gives the M its range gives the emulated L exactly.
+    let lines = |tenths_of_an_inch: u32| tenths_of_an_inch * 5_080 / 10;
+    assert_eq!((lines(88), lines(55)), (model.max_x, model.max_y));
+    assert_eq!((lines(128), lines(80)), (INTUOS5_MAX_X, INTUOS5_MAX_Y));
+
+    let mut reader = IntuosPenReader::new(model);
+    let corner = |x, y| {
+        Intuos5PenReport::Pen(Intuos5PenState {
+            x,
+            y,
+            pressure: INTUOS5_MAX_PRESSURE,
+            ..Intuos5PenState::default()
+        })
+        .encode()
+    };
+    let far = reader.read(&corner(model.max_x, model.max_y)).unwrap();
+    assert_eq!((far.device_max_x, far.device_max_y), (44_704, 27_940));
+    assert!(far.x > 0.9999 && far.x < 1.0 && far.y > 0.9999 && far.y < 1.0);
+    assert!(far.touching && (far.pressure - 1.0).abs() < f32::EPSILON);
+    // A position past the M's area (an L's corner) is held to its edge.
+    let past = reader.read(&corner(INTUOS5_MAX_X, INTUOS5_MAX_Y)).unwrap();
+    assert_eq!((past.device_x, past.device_y), (44_704, 27_940));
+    let middle = reader.read(&corner(22_352, 13_970)).unwrap();
+    assert!((middle.x - 0.5).abs() < 1e-4 && (middle.y - 0.5).abs() < 1e-4);
+}
+
 #[test]
 fn the_scripted_stroke_becomes_hover_pressure_and_a_clean_exit() {
     let mut reader = IntuosPenReader::new(intuos5());

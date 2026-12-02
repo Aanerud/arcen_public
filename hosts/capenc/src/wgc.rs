@@ -62,6 +62,9 @@ pub struct WgcCapture {
     monitor: HMONITOR,
     raw_frames_superseded: u64,
     dirty_regions_enabled: bool,
+    /// The secure-desktop bridge's picture of a consent prompt, which WGC
+    /// does not capture (#449).
+    secure: Option<crate::secure_feed::SecureFeed>,
 }
 
 /// Readable name for a pool format, for logs that have to be diffable.
@@ -186,6 +189,9 @@ impl WgcCapture {
             monitor,
             raw_frames_superseded: 0,
             dirty_regions_enabled,
+            secure: crate::secure_feed::SecureFeed::from_env(
+                crate::secure_feed::output_rect_of_monitor(monitor),
+            ),
         })
     }
 
@@ -261,6 +267,31 @@ impl WgcCapture {
         mut damage: Option<&mut arcen_keel::ExternalDamage>,
         on_new: &mut dyn FnMut(&ID3D11Texture2D),
     ) -> windows::core::Result<bool> {
+        // A consent prompt on the secure desktop: WGC delivers nothing of
+        // it, so the bridge's picture is encoded instead (#449).
+        if let Some(secure) = self.secure.as_mut() {
+            let wide = self.format == DirectXPixelFormat::R16G16B16A16Float;
+            let served = secure.serve(
+                &self.device,
+                &self.context,
+                (self.width, self.height),
+                wide,
+                damage.as_deref_mut(),
+                on_new,
+            );
+            if let crate::secure_feed::Served::Prompt(new_image) = served {
+                // Whatever WGC queued meanwhile is stale.
+                while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
+                    let _ = frame.Close();
+                }
+                if new_image {
+                    dbg.0 += 1;
+                } else {
+                    dbg.1 += 1;
+                }
+                return Ok(new_image);
+            }
+        }
         let raw_policy =
             arcen_media::video::pipeline_contract(arcen_media::video::PipelineId::Auto)
                 .queue

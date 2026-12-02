@@ -35,15 +35,39 @@ pub struct IntuosPenModel {
     pub max_pressure: u16,
 }
 
-/// Every model a host reads itself. Only ranges established for Arcen's own
-/// emulation of a tablet the project has in hand are listed; a model whose
-/// range is not known stays with the published HID device.
-pub const HOST_DECODED_INTUOS_MODELS: &[IntuosPenModel] = &[IntuosPenModel {
-    product_id: INTUOS5_TOUCH_L_PRODUCT_ID,
-    max_x: INTUOS5_MAX_X,
-    max_y: INTUOS5_MAX_Y,
-    max_pressure: INTUOS5_MAX_PRESSURE,
-}];
+/// Wacom Intuos Pro M, PTH-651 (`056a:0315`, the USB ID database's
+/// "PTH-651 [Intuos pro (M)]"): the medium size of the series whose large
+/// size, `056a:0317`, this module reads from Arcen's own emulation. The two
+/// share the pen, its packets and its pressure range, and differ only in
+/// active area.
+pub const INTUOS_PRO_M_PRODUCT_ID: u16 = 0x0315;
+/// Largest X of the Intuos Pro M: its published 8.8 in active width at the
+/// series' 5080 lines per inch. The same rule gives the large size's 12.8 in
+/// × 8.0 in exactly [`INTUOS5_MAX_X`] × [`INTUOS5_MAX_Y`].
+pub const INTUOS_PRO_M_MAX_X: u32 = 44_704;
+/// Largest Y of the Intuos Pro M: its published 5.5 in active height at
+/// 5080 lines per inch.
+pub const INTUOS_PRO_M_MAX_Y: u32 = 27_940;
+
+/// Every model a host reads itself. A model is listed only when its packets
+/// are the ones Arcen's emulation produces and its range is established: by
+/// that emulation, or from the model's published active area at the
+/// series' resolution where that rule reproduces an emulated sibling
+/// exactly. Any other model stays with the published HID device.
+pub const HOST_DECODED_INTUOS_MODELS: &[IntuosPenModel] = &[
+    IntuosPenModel {
+        product_id: INTUOS5_TOUCH_L_PRODUCT_ID,
+        max_x: INTUOS5_MAX_X,
+        max_y: INTUOS5_MAX_Y,
+        max_pressure: INTUOS5_MAX_PRESSURE,
+    },
+    IntuosPenModel {
+        product_id: INTUOS_PRO_M_PRODUCT_ID,
+        max_x: INTUOS_PRO_M_MAX_X,
+        max_y: INTUOS_PRO_M_MAX_Y,
+        max_pressure: INTUOS5_MAX_PRESSURE,
+    },
+];
 
 /// The model `vendor_id:product_id` is, when a host may read its pen.
 #[must_use]

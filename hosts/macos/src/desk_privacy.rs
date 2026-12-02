@@ -11,7 +11,13 @@
 //!   with `CGGetDisplayTransferByTable`, re-asserted every 100 ms (a display
 //!   reconfiguration, wake, a colour daemon or Night Shift gives a display its
 //!   own table back, so the desk may glimpse up to 100 ms) and given back
-//!   with `CGDisplayRestoreColorSyncSettings`. A display that stays lit for
+//!   with `CGDisplayRestoreColorSyncSettings`, then, for a display that
+//!   still reads dark, the table it had before it was darkened (kept when
+//!   it was lit; the lock guard keeps them when it starts, before the agent
+//!   darkens; never a guess when none was kept): the ColorSync restore does
+//!   not lift a table set while the session is locked, as on a lock-screen
+//!   attachment, and such a table outlives the process that set it (#456).
+//!   A display that stays lit for
 //!   two seconds, or a display list that cannot be read, ends the Deck's
 //!   session (locked first) when the administrator requires desk privacy;
 //!   otherwise the session goes on and the Deck is told
@@ -234,28 +240,12 @@ impl DeskPrivacy {
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
-        native::restore_all_displays();
         let blanked = self
             .blanked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let still_dark: Vec<u32> = blanked
-            .into_iter()
-            .filter(|display| native::display_is_dark(*display) == Some(true))
-            .collect();
-        if still_dark.is_empty() {
-            tracing::info!(
-                target: arcen_telemetry::names::target::SESSION,
-                "the desk's displays have their picture back"
-            );
-        } else {
-            tracing::error!(
-                target: arcen_telemetry::names::target::SESSION,
-                displays = ?still_dark,
-                "a desk display stayed dark after its colour settings were restored"
-            );
-        }
+        give_back_displays(&blanked).log();
     }
 
     /// A successor's desk privacy, armed already, keeps the desk dark and
@@ -349,7 +339,11 @@ fn watch(
                 if let Some(handle) = filter {
                     handle.suspend();
                 }
-                native::restore_all_displays();
+                let darkened = blanked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                give_back_displays(&darkened).log();
                 console_left.store(true, Ordering::Release);
                 lost.store(true, Ordering::Release);
                 tracing::warn!(
@@ -495,8 +489,84 @@ impl DarkDesk {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !blanked.is_empty() {
+            give_back_displays(blanked).log();
             blanked.clear();
-            native::restore_all_displays();
+        }
+    }
+}
+
+/// What giving the darkened displays back did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GivenBack {
+    /// Displays the system's restore left dark, given their kept tables.
+    written_back: Vec<u32>,
+    /// Displays still dark after that.
+    still_dark: Vec<u32>,
+}
+
+impl GivenBack {
+    fn log(&self) {
+        if !self.written_back.is_empty() {
+            tracing::info!(
+                target: arcen_telemetry::names::target::SESSION,
+                displays = ?self.written_back,
+                "macOS left desk displays dark after restoring their colour settings (it does not while the session is locked); they have the transfer tables they had before they were darkened"
+            );
+        }
+        if self.still_dark.is_empty() {
+            tracing::info!(
+                target: arcen_telemetry::names::target::SESSION,
+                "the desk's displays have their picture back"
+            );
+        } else {
+            tracing::error!(
+                target: arcen_telemetry::names::target::SESSION,
+                displays = ?self.still_dark,
+                "a desk display stayed dark after its colour settings were restored"
+            );
+        }
+    }
+}
+
+/// Gives `darkened` their own picture back: the system's `ColorSync`
+/// restore, then, for each display it left dark, the transfer tables the
+/// display had before it was darkened, when this process kept them (shared
+/// [`desk_privacy::tables_to_give_back`]; never a guess), proved by reading
+/// them back.
+/// The second step is what a session given back while locked needs:
+/// `CGDisplayRestoreColorSyncSettings` does not lift a table set while the
+/// session is locked (measured on the lab Mac, #456), and that table
+/// outlives the process that set it.
+fn give_back_displays(darkened: &BTreeSet<u32>) -> GivenBack {
+    native::restore_all_displays();
+    let mut given = GivenBack::default();
+    for display in darkened.iter().copied() {
+        let kept = native::take_kept(display);
+        if native::display_is_dark(display) != Some(true) {
+            continue;
+        }
+        let wrote = desk_privacy::tables_to_give_back(kept)
+            .map(|tables| native::write_tables(display, &tables))
+            .is_some();
+        if native::display_is_dark(display) == Some(true) {
+            given.still_dark.push(display);
+        } else if wrote {
+            given.written_back.push(display);
+        }
+    }
+    given
+}
+
+/// Keeps the transfer tables of every online desk display that is lit now,
+/// for a give-back in this process. The lock guard calls it when it starts,
+/// before the agent darkens the desk: it is a separate process, and when it
+/// gives the desk back the displays have long been dark.
+pub fn keep_desk_tables() {
+    for display in native::online_displays().unwrap_or_default() {
+        if desk_privacy::blanks_while_attached(DeskDisplayFact {
+            pier_virtual: is_pier_virtual_display(display.vendor, display.product),
+        }) {
+            native::keep_if_lit(display.id);
         }
     }
 }
@@ -587,13 +657,13 @@ pub fn probe(listen: Duration, blank: Option<Duration>, capture: bool) -> Privac
             report.capture_mean_dark = native::capture_main_display_mean();
         }
         std::thread::sleep(blank);
-        native::restore_all_displays();
-        let restored = blanked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .all(|display| native::display_is_dark(*display) != Some(true));
-        report.darkened_and_restored = Some(darkened && restored);
+        let given = give_back_displays(
+            &blanked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        given.log();
+        report.darkened_and_restored = Some(darkened && given.still_dark.is_empty());
     }
     report
 }
@@ -609,6 +679,7 @@ mod native {
     use std::time::Duration;
 
     use super::OnlineDisplay;
+    use arcen_session::console_session::desk_privacy::{self, TransferTables};
 
     type CGEventRef = *mut c_void;
     type CFMachPortRef = *mut c_void;
@@ -736,9 +807,35 @@ mod native {
         Some(displays)
     }
 
+    /// The tables each display had when this process last darkened it lit,
+    /// to give back when the system's restore does not
+    /// (`super::give_back_displays`).
+    static KEPT: std::sync::Mutex<std::collections::BTreeMap<u32, TransferTables>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    fn kept() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, TransferTables>> {
+        KEPT.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The tables kept for `display` when it was darkened, forgotten here.
+    pub(super) fn take_kept(display: u32) -> Option<TransferTables> {
+        kept().remove(&display)
+    }
+
     /// Whether the display's transfer table reads back dark; `None` when it
     /// cannot be read.
     pub(super) fn display_is_dark(display: u32) -> Option<bool> {
+        read_tables(display).map(|tables| {
+            tables
+                .iter()
+                .all(|table| desk_privacy::transfer_table_is_dark(table))
+        })
+    }
+
+    /// The display's red, green and blue transfer tables; `None` when they
+    /// cannot be read.
+    fn read_tables(display: u32) -> Option<TransferTables> {
         // SAFETY: a plain read of a display id.
         let capacity = unsafe { CGDisplayGammaTableCapacity(display) }.clamp(2, 4096);
         let size = usize::try_from(capacity).ok()?;
@@ -760,12 +857,44 @@ mod native {
             return None;
         }
         let samples = usize::try_from(samples).ok()?.min(size);
-        Some([&red, &green, &blue].iter().all(|table| {
-            arcen_session::console_session::desk_privacy::transfer_table_is_dark(&table[..samples])
-        }))
+        red.truncate(samples);
+        green.truncate(samples);
+        blue.truncate(samples);
+        Some([red, green, blue])
     }
 
+    /// Writes the display's transfer tables (all three the same length).
+    pub(super) fn write_tables(display: u32, tables: &TransferTables) {
+        let [red, green, blue] = tables;
+        let len = red.len().min(green.len()).min(blue.len());
+        let Ok(size) = u32::try_from(len) else {
+            return;
+        };
+        if size == 0 {
+            return;
+        }
+        // SAFETY: three tables of at least `size` entries, read during the
+        // call.
+        let _ = unsafe {
+            CGSetDisplayTransferByTable(display, size, red.as_ptr(), green.as_ptr(), blue.as_ptr())
+        };
+    }
+
+    /// Keeps the display's tables when they are lit.
+    pub(super) fn keep_if_lit(display: u32) {
+        if let Some(tables) = read_tables(display) {
+            if !tables
+                .iter()
+                .all(|table| desk_privacy::transfer_table_is_dark(table))
+            {
+                kept().insert(display, tables);
+            }
+        }
+    }
+
+    /// Darkens the display, keeping its tables first when they are lit.
     pub(super) fn darken(display: u32) {
+        keep_if_lit(display);
         let zeros = [0.0_f32; 256];
         // SAFETY: three tables of 256 entries, read during the call.
         let _ = unsafe {
@@ -1106,6 +1235,20 @@ mod native {
 
     pub(super) fn display_is_dark(_display: u32) -> Option<bool> {
         None
+    }
+
+    pub(super) fn take_kept(
+        _display: u32,
+    ) -> Option<arcen_session::console_session::desk_privacy::TransferTables> {
+        None
+    }
+
+    pub(super) fn keep_if_lit(_display: u32) {}
+
+    pub(super) fn write_tables(
+        _display: u32,
+        _tables: &arcen_session::console_session::desk_privacy::TransferTables,
+    ) {
     }
 
     pub(super) fn darken(_display: u32) {}

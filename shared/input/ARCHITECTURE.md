@@ -85,6 +85,10 @@ handles, capture APIs, or injection APIs and forbids unsafe code.
   one nonzero sequence. It owns pointer focus/active region/latest position,
   held buttons, current pen state, and deterministic `release_all()` output.
   Button and scroll edges must repeat the latest authoritative pointer position.
+  An enter while focused is a re-enter: it moves focus and the latest position
+  as a leave and an enter would, and held buttons and the pen stay. A client
+  that called `release_all()` sends one without a leave, and refusing it lost
+  the click that followed (#462).
 - `RegionInputWireMessage`/`RegionInputWireRef` are the one paired encoder and
   decoder for the input-v4 `Region*` family. `encode()` turns an accepted
   `RegionInputEvent` plus transport metadata into the exact protocol DTO, and

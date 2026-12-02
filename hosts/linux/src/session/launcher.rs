@@ -4161,9 +4161,17 @@ async fn run_console(
                     _ => break,
                 }
             }
-            () = stop.recv() => break,
-            _ = agent.wait_for_exit() => {
-                tracing::warn!(target: target::SESSION, "the console session agent exited");
+            () = stop.recv() => {
+                // The service stop stops the agent too; it releases its
+                // audio lease on that stop.
+                privacy.expect_agent_end();
+                break;
+            }
+            status = agent.wait_for_exit() => {
+                tracing::warn!(target: target::SESSION, ?status, "the console session agent exited");
+                if status.is_ok_and(|status| status.success()) {
+                    privacy.expect_agent_end();
+                }
                 break;
             }
             _ = tick.tick() => {
@@ -4478,9 +4486,15 @@ async fn run_wayland_join(
                     Some(_) => {}
                 }
             }
-            () = stop.recv() => break,
-            _ = agent.wait_for_exit() => {
+            () = stop.recv() => {
+                privacy.expect_agent_end();
+                break;
+            }
+            status = agent.wait_for_exit() => {
                 tracing::info!(target: target::SESSION, session_id = %session_id, "the joined Wayland session's sharing ended (locked or its compositor gone); the attachment ends");
+                if status.is_ok_and(|status| status.success()) {
+                    privacy.expect_agent_end();
+                }
                 break;
             }
             _ = tick.tick() => {

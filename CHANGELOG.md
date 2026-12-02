@@ -6,6 +6,191 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.22.3] — 2026-12-02
+
+A fix release. A User Account Control prompt on a Windows Pier now shows on
+the Deck and takes your answer from it. Closing a Deck during such a prompt
+no longer leaves the desk's monitors changed, and connecting again works.
+With Caps Lock on, single-letter shortcuts work on Windows hosts and Linux
+Xorg desktops. The first sign-in after a Windows host restarts no longer
+times out. The Windows Deck has one installer, with USB support as its
+feature. Native tablet takes the Wacom Intuos Pro M, and a Deck no longer
+offers a refused tablet again on every connect. A click right after the Deck
+lets go of the pointer is no longer lost in a multi-monitor session. A macOS
+Pier no longer leaves the desk's displays dark after a Deck signed in at the
+lock screen and left. Updating the macOS Deck no longer needs a restart of
+the Mac for USB forwarding.
+
+### Windows Pier
+
+- A program that asks for administrator approval now shows its User Account
+  Control prompt on the Deck, and you can answer it from the Deck with the
+  keyboard and mouse. Before, the Deck kept the last picture and its input
+  went nowhere until the session was ended and connected again.
+- While Windows shows such a prompt, the Deck says so. If the prompt
+  cannot be shown on the Deck, the Deck says it must be answered at the
+  host, and the picture comes back when it closes.
+
+- Closing the Deck while Windows asked for permission (a UAC prompt) no
+  longer leaves the desk's monitors as the Deck had them, and connecting
+  again no longer fails. During the prompt Windows refuses display changes
+  to the session's own processes, so the Pier's restore failed with "access
+  denied". The Pier now restores the monitors as LocalSystem, as it does
+  behind the lock screen. The session is still locked when the Deck leaves,
+  as always; a Deck that connects while that happens now opens it at the
+  lock screen with the password it signed in with, instead of being refused
+  with "the session changed".
+- The Pier's log `C:\ProgramData\Arcen\logs\arcen-pier.log` is listed at its
+  real size. It was always written, but Windows lists a file that a program
+  keeps open at the size it had when last flushed, and the Pier never
+  flushed it, so `dir`, Explorer and `Get-ChildItem` showed 0 bytes and the
+  Pier's start time all day. The Pier now flushes its logs to disk every
+  10 seconds while it writes.
+- The Pier no longer archives its log at every start. A log created right
+  after an archive took the archived file's creation date (a Windows file
+  system feature), so each start found it a day old and archived it again.
+- Archived Pier logs are kept for the retention period (30 days by default)
+  after their last record. An archive was aged by the date its log was
+  first created, so on a Pier installed more than 30 days ago each start
+  deleted the archive the previous start had made.
+
+### Linux Pier
+
+- A Deck's Caps Lock is now kept in step with the desktop's, also after a
+  reconnect to a desktop left with Caps Lock on or a Caps Lock pressed at
+  the desk.
+
+- **A service stop with a Deck attached is recorded as one** (#464):
+  `SESSION_END` with `reason_class` `host_shutdown`, as on the Windows
+  Pier, instead of `SESSION_INTERRUPTED` `transport_error`. The Pier tells
+  every attachment of the stop before it closes the connections, and an
+  attachment whose transport, writer or capture ends during a stop is the
+  stop. The desktop is not held for a resume that cannot come, so the
+  error-level "detached resume slot transition failed closed" is gone, and
+  the launcher no longer logs an error when the session agent, stopped in
+  order by the same stop, cannot confirm giving the desk its sound back
+  (it released it as it stopped). An agent that crashed still logs the
+  error: the desk may still be silent.
+
+### macOS Pier
+
+- The agent log now says for every session whether host sound is on, on
+  while nothing plays (a Mac sends no audio until something plays), or
+  unavailable and why, and counts the audio packets each session sent.
+  A host that was silent after a restart had looked like a host whose
+  sound failed to start.
+
+- A Deck that signed in at the lock screen and left no longer leaves the
+  desk's displays dark. macOS does not give a display its colour settings
+  back while the session is locked, so the Pier now gives each display the
+  settings it had before it was darkened, and checks that it is lit again.
+  The log line "a desk display stayed dark after its colour settings were
+  restored" was true, and now appears only if that fails too.
+
+### Windows Pier and macOS Pier
+
+- Native tablet takes the Wacom Intuos Pro M (PTH-651, `056a:0315`) with
+  pressure, tilt, eraser and barrel buttons. The Pier refused it before ("sends
+  its pen in a vendor format this Pier has no reader for yet"), although its
+  pen speaks the same packets as the Intuos Pro L Arcen already reads; it now
+  has the same reader with the M's own active area. (#461)
+
+### Every Pier
+
+- **A level-0 log now says how each session went** (#467). `SESSION_END`
+  and `SESSION_INTERRUPTED` carry a compact session summary at every
+  logging level: the Deck's platform and release, the monitors asked for
+  and served, how many committed-text messages arrived (a count; their text
+  is never logged), whether Caps Lock was ever on, and the worst health the
+  session committed with its cause.
+- A click right after the Deck lets go of the pointer (for example when a
+  pen tap moves focus to another session window) is no longer lost when a
+  session has several monitors. The Deck then enters the monitor again
+  without leaving it first; the Pier refused that ("pointer is already focused") and then also
+  refused the click at its new position ("button or scroll position is not
+  the latest pointer position", "pointer button 1 is not held"). The Pier
+  now takes the enter as a move. (#462) The macOS Deck now also leaves the
+  monitor before it lets go of the pointer, so Piers from 0.22.2 and older
+  take the next click too.
+- **Health no longer cries wolf on a still desktop** (#463). A window that
+  still delivers frames is `critical` only when it falls five frames a
+  second or more short on a monitor; a smaller low-motion shortfall (3 of 5
+  changed frames) is at most `degraded`. A two-monitor session gets each
+  monitor's one-frame window slack and idle floor, so two still monitors
+  are judged like two still desktops. A stall and moving content that
+  falls behind are still critical, and so is a monitor that sends nothing
+  while its screen changes, whatever the other monitors send.
+- `HEALTH_SNAPSHOT` now agrees with the `HEALTH_*` events: `overall_state`
+  is the committed state the last event reported, with its
+  `dominant_cause` while degraded or critical, and the new `window_state`
+  is the last window's own assessment. Its `fps_target`, `fps_actual` and
+  `fps_content` are per monitor (30, not 60, for two monitors at a 30 fps
+  contract), with the new `outputs` field the number of monitors.
+
+### Windows Deck
+
+- **One installer.** USB support (the Arcen USB component behind Native
+  tablet and USB forwarding) is now part of the Arcen Deck installer, as its
+  feature "USB support". A new install includes it, and so does an update on
+  a PC that already has the component. A Deck updated from a version without
+  it keeps it off, so an update never adds a system service you did not
+  choose: Settings › USB forwarding then shows **Install USB support…**,
+  which adds it with one administrator approval.
+- The separate `Arcen-USB-Component-<version>-windows-x64.msi` is retired and
+  no longer published. Updating the Deck removes an installed separate
+  component and keeps your prepared tablets. An old component installer run
+  afterwards refuses: "A newer Arcen USB component is already installed".
+- The Arcen USB component installs on a PC without a Windows Pier. The 0.22.0
+  and 0.22.1 installers created `C:\ProgramData\Arcen` with permissions that
+  let every user add to it; the component rightly refused that folder and
+  stopped, so the install failed with error 1920 ("failed to start") and
+  rolled back. The component now creates its folders itself, protected, and
+  checks them after creating them.
+- The installer no longer waits for the component to start, so a slow or
+  failed start cannot hold or abort the install. It repairs a
+  `C:\ProgramData\Arcen` the component cannot trust by moving it aside,
+  unchanged, into a protected `C:\ProgramData\Arcen-quarantine-…` folder and
+  creating it anew (never a link, never the folder of an installed Pier),
+  then starts the component. A folder someone else made is never adopted:
+  a program that opened it earlier could still change it.
+- While it serves, the component holds its folders open so they cannot be
+  renamed or replaced.
+- When the component cannot trust its folder it keeps running without
+  serving, writes why to the Windows Application event log (source
+  `ArcenUsbComponent`), and Settings › USB forwarding says so in plain words
+  with the fix.
+- With Caps Lock on, a letter now reaches a Windows host or a Linux Xorg
+  desktop as that letter's key with the host's Caps Lock on, as from a
+  keyboard at the host, so an application's single-letter shortcuts work.
+  It used to arrive as Shift and an upper-case character, which those
+  shortcuts ignore. This needs a Pier from this release, on a host whose
+  Caps Lock key is Caps Lock; otherwise letters arrive as before.
+
+### macOS Deck
+
+- Updating the app now restarts the running Arcen USB component, so
+  forwarding a device other than a tablet no longer needs a restart of the
+  Mac after an update. If macOS wants the component approved again,
+  Settings › USB forwarding says so. If macOS has the component turned on
+  but does not start it (a damaged Login Items record), Settings says so
+  and how to repair it, instead of "Installed and running".
+
+### macOS Deck and Windows Deck
+
+- A Deck whose tablet a host refused for Native tablet no longer offers it
+  again on every connect. It remembers the refusal for that host and its
+  Arcen version, keeps the tablet, and asks for Tablet support at once, so
+  the host reports the pen path in use. It asks again when the host's Arcen
+  or the Deck itself is updated, or after a week. (#461)
+- Signing in to a host that has just restarted no longer times out while
+  the host is still signing you in: the Deck now waits up to two minutes
+  for the sign-in, and says it is signing in. Before, a first sign-in to a
+  Windows host that took longer than 30 seconds failed, and connecting
+  again worked.
+- Settings › Displays now says correctly where Remote UI scale applies:
+  on Windows hosts and on Linux hosts with GNOME on Wayland, not yet on
+  Linux hosts with GNOME on Xorg.
+
 ## [0.22.2] — 2026-12-01
 
 A fix release. A Deck with several monitors that is the first to sign in to
@@ -1784,7 +1969,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.2...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.3...HEAD
+[0.22.3]: https://github.com/Aanerud/arcen_public/compare/v0.22.2...v0.22.3
 [0.22.2]: https://github.com/Aanerud/arcen_public/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/Aanerud/arcen_public/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/Aanerud/arcen_public/compare/v0.21.6...v0.22.0

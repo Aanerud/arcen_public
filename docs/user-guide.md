@@ -598,8 +598,11 @@ Where it is offered:
   the tablet; the Deck then shows a small round mark where the pen is.
 - **Mac hosts**: any tablet that reports a standard pen, with pressure,
   tilt, buttons and eraser as far as the tablet reports them; models with a
-  dedicated reader (the Wacom Intuos5 touch L today) get more. A tablet
-  whose pen speaks only its maker's own format is refused with a reason.
+  dedicated reader (the Wacom Intuos5 touch L and Intuos Pro M today) get
+  more. A tablet whose pen speaks only its maker's own format is refused
+  with a reason. Your Deck remembers that refusal for that host: it keeps
+  the tablet and uses Tablet support from the next connection on, and asks
+  again after the host's Arcen or your Deck is updated, or after a week.
 - **Windows hosts**: the same as Mac hosts, with nothing installed on the
   host: the Pier reads the pen itself and gives it to Windows as a Windows
   Ink pen, so set drawing applications to Windows Ink (pressure in Windows
@@ -617,9 +620,11 @@ If you do use it, it needs macOS 13 or later and the Arcen USB component, a
 small helper (on Intel Macs it has not been tried with a real tablet yet).
 **Settings › USB forwarding** installs it (**Install component…**), and you
 turn it on once in System Settings › General › Login Items (**Open Login
-Items…**). The component's line always says where it stands. On a PC,
-**Prepare this device…** on the tablet's row prepares each tablet model
-once, with an administrator. Tick as many devices as you like (one tablet
+Items…**). On a PC, the Arcen Deck installer includes it as USB support; a
+Deck updated from a version without it shows **Install USB support…**, which
+adds it with one administrator approval. The component's line always says
+where it stands. On a PC, **Prepare this device…** on the tablet's row
+prepares each tablet model once, with an administrator. Tick as many devices as you like (one tablet
 among them): the ticks are this Deck's default for every host, and apply
 when you connect. Settings can't be opened during a session; the session's
 **Devices** menu changes them for that session only (see
@@ -1161,8 +1166,11 @@ question:
   Automatic reports your panel's real size and lets Windows choose. Windows
   has only fixed steps, so a display may show the nearest one (125% on a
   1.5× Retina display shows at 175%); the Deck says so.
-- A **Linux** host ignores Remote UI scale. Turning HiDPI streaming off
-  makes its interface roughly twice as large.
+- On a **Linux** host with GNOME on Wayland, **Remote UI scale** sets it
+  too, at the nearest scale GNOME offers for each display.
+- A **Linux** host with GNOME on Xorg does not apply Remote UI scale yet.
+  There, turning HiDPI streaming off makes its interface roughly twice as
+  large.
 
 ## 10. How the connection is doing
 

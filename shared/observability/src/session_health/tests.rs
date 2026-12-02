@@ -69,7 +69,7 @@ fn snapshot_fields_include_normalized_client_network_facts_never_ssid_or_rssi() 
     let client_network = health
         .client()
         .and_then(|telemetry| telemetry.network.as_ref());
-    let fields = snapshot_fields(&observation.sample, &observation.assessment, client_network);
+    let fields = snapshot_fields(&observation, client_network);
     let map = fields.as_map();
     assert_eq!(
         map.get("client_network_kind"),
@@ -183,7 +183,7 @@ fn transitions_require_two_windows() {
 fn snapshot_fields_never_show_a_healthy_zero_for_an_absent_client() {
     let mut health = SessionHealth::new(QosTargets::default());
     let observation = health.observe(2_000, 30, sent(60));
-    let fields = snapshot_fields(&observation.sample, &observation.assessment, None);
+    let fields = snapshot_fields(&observation, None);
     assert_eq!(field_string(&fields, "host_state").as_deref(), Some("ok"));
     assert!(
         !fields.as_map().contains_key("client_state"),
@@ -555,7 +555,13 @@ fn fps_transitions_report_a_threshold_above_the_failing_rate() {
             &targets,
         )
     };
-    assert_eq!(reported(HealthState::Critical, &sample(5, 8)), (5, Some(6)));
+    assert_eq!(
+        reported(HealthState::Critical, &sample(12, 20)),
+        (12, Some(14))
+    );
+    // Three frames short of eight is never critical (#463): the threshold
+    // reported is the rate that would be.
+    assert_eq!(reported(HealthState::Critical, &sample(5, 8)), (5, Some(4)));
     assert_eq!(
         reported(HealthState::Degraded, &sample(13, 15)),
         (13, Some(14))
@@ -668,7 +674,18 @@ fn snapshots_keep_host_loss_visible_without_undeclared_fields() {
         frames_presented: Some(861),
         ..QosSample::default()
     };
-    let fields = snapshot_fields(&sample, &HealthAssessment::default(), None);
+    let observation = HealthObservation {
+        sample,
+        assessment: HealthAssessment::default(),
+        transition: None,
+        committed: None,
+        committed_cause: None,
+        outputs: 1,
+        snapshot_due: true,
+        bandwidth_mbps: 0.0,
+        clock_error: None,
+    };
+    let fields = snapshot_fields(&observation, None);
     assert_eq!(field_integer(&fields, "drop_basis_points"), Some(0));
     assert_eq!(field_integer(&fields, "unpresented_basis_points"), None);
     assert_eq!(
@@ -715,7 +732,7 @@ fn every_generated_health_field_set_is_accepted_by_the_closed_schema() {
     for frames in steps {
         total += frames;
         let observation = health.observe(timestamp, TARGET_FPS, sent(total));
-        if let Some((kind, fields)) = observation.transition {
+        if let Some((kind, fields)) = observation.transition.clone() {
             ValidatedLifecycleEvent::new(kind, correlation.clone(), fields).unwrap_or_else(
                 |error| panic!("{kind:?} produced fields the closed schema rejects: {error:?}"),
             );
@@ -726,8 +743,7 @@ fn every_generated_health_field_set_is_accepted_by_the_closed_schema() {
             .and_then(|telemetry| telemetry.network.as_ref());
         assert!(network.is_some());
         for client_network in [None, network] {
-            let snapshot =
-                snapshot_fields(&observation.sample, &observation.assessment, client_network);
+            let snapshot = snapshot_fields(&observation, client_network);
             ValidatedLifecycleEvent::new(
                 LifecycleEventKind::HealthSnapshot,
                 correlation.clone(),
@@ -1023,4 +1039,155 @@ fn a_transition_reports_the_window_that_committed_its_state() {
     );
     // 300 decoded, 290 shown, two in flight: 8 of 300.
     assert_eq!(field_integer(&fields, "value"), Some(266));
+}
+
+/// #467: the session summary's worst health is the worst state a `HEALTH_*`
+/// event committed, with the cause it named, and it survives the recovery.
+#[test]
+fn the_worst_committed_state_outlives_the_recovery() {
+    let mut health = SessionHealth::new(QosTargets::default());
+    assert_eq!(health.worst_committed(), None);
+    let mut total = 0;
+    let mut timestamp = 0;
+    let mut tick = |health: &mut SessionHealth, frames| {
+        total += frames;
+        timestamp += 2_000;
+        health.observe(timestamp, 30, sent(total))
+    };
+    for _ in 0..2 {
+        tick(&mut health, 60);
+    }
+    assert_eq!(health.worst_committed(), Some((HealthState::Ok, None)));
+    // Nothing sent: a stall, committed after two windows.
+    for _ in 0..2 {
+        tick(&mut health, 0);
+    }
+    assert_eq!(
+        health.worst_committed(),
+        Some((HealthState::Critical, Some("fps")))
+    );
+    for _ in 0..2 {
+        tick(&mut health, 60);
+    }
+    assert_eq!(
+        health.worst_committed(),
+        Some((HealthState::Critical, Some("fps")))
+    );
+}
+
+/// #463: a snapshot reports the state the `HEALTH_*` events committed, never
+/// one window's that the hysteresis did not confirm, names the cause while
+/// it is unhealthy, and gives frame rates per stream against the rate each
+/// monitor is served at, not the two monitors' sum.
+#[test]
+fn snapshots_report_the_committed_state_and_per_stream_rates() {
+    let correlation = CorrelationId::new("0123456789abcdef").expect("valid correlation identifier");
+    let two = |frames_sent| HostCounters {
+        frames_sent,
+        outputs: 2,
+        ..HostCounters::default()
+    };
+    let mut health = SessionHealth::new(QosTargets::default());
+    // Two monitors at 30 fps, moving content, every frame sent.
+    let healthy = health.observe(2_000, 30, two(120));
+    let healthy = health
+        .observe(4_000, 30, two(240))
+        .committed
+        .or(healthy.committed);
+    assert_eq!(healthy, Some(HealthState::Ok));
+    // One window delivering nothing: critical, not yet committed.
+    let stalled = health.observe(6_000, 30, two(240));
+    assert_eq!(stalled.assessment.overall, Some(HealthState::Critical));
+    assert_eq!(stalled.committed, Some(HealthState::Ok));
+    let fields = snapshot_fields(&stalled, None);
+    assert_eq!(
+        field_string(&fields, "overall_state").as_deref(),
+        Some("ok")
+    );
+    assert_eq!(
+        field_string(&fields, "window_state").as_deref(),
+        Some("critical")
+    );
+    assert_eq!(field_string(&fields, "dominant_cause"), None);
+    assert_eq!(field_integer(&fields, "fps_target"), Some(30));
+    assert_eq!(field_integer(&fields, "fps_actual"), Some(0));
+    assert_eq!(field_integer(&fields, "outputs"), Some(2));
+    // The second window commits it, and the snapshot says so with the cause
+    // the event named.
+    let committed = health.observe(8_000, 30, two(240));
+    assert!(matches!(
+        committed.transition,
+        Some((LifecycleEventKind::HealthCritical, _))
+    ));
+    let fields = snapshot_fields(&committed, None);
+    assert_eq!(
+        field_string(&fields, "overall_state").as_deref(),
+        Some("critical")
+    );
+    assert_eq!(
+        field_string(&fields, "dominant_cause").as_deref(),
+        Some("fps")
+    );
+    ValidatedLifecycleEvent::new(LifecycleEventKind::HealthSnapshot, correlation, fields)
+        .expect("the closed schema accepts the snapshot");
+    // Moving again: 60 frames a second on two monitors is 30 each.
+    let recovering = health.observe(10_000, 30, two(360));
+    let fields = snapshot_fields(&recovering, None);
+    assert_eq!(field_integer(&fields, "fps_actual"), Some(30));
+    assert_eq!(field_integer(&fields, "fps_target"), Some(30));
+}
+
+/// #463: on two still monitors, a few changed frames a window short of what
+/// changed is not even degraded; each monitor has its own window slack.
+#[test]
+fn two_still_monitors_are_judged_per_stream() {
+    let mut health = SessionHealth::new(QosTargets::default());
+    let mut total = 0;
+    for tick in 1..=4_u64 {
+        // 3 frames a second sent, 5 changed: the Asus windows of #463.
+        total += 6;
+        let observation = health.observe(
+            tick * 2_000,
+            30,
+            HostCounters {
+                frames_sent: total,
+                content: rate(Some(5)),
+                outputs: 2,
+                ..HostCounters::default()
+            },
+        );
+        assert_eq!(observation.assessment.overall, Some(HealthState::Ok));
+        assert_eq!(observation.sample.fps_streams, Some(2));
+    }
+}
+
+/// Review of #472: one monitor stalled at 0 fps while its content changes,
+/// beside one sending keepalives, commits `HEALTH_CRITICAL` although the
+/// pair's totals read as a small low-motion shortfall.
+#[test]
+fn a_stalled_monitor_beside_a_still_one_commits_critical() {
+    let mut health = SessionHealth::new(QosTargets::default());
+    let mut total = 0;
+    let mut last = None;
+    for tick in 1..=2_u64 {
+        // The keepalive monitor's two frames; the other sends none of its 6.
+        total += 2;
+        last = Some(health.observe(
+            tick * 2_000,
+            30,
+            HostCounters {
+                frames_sent: total,
+                content: rate(Some(6)),
+                outputs: 2,
+                stalled_outputs: 1,
+                ..HostCounters::default()
+            },
+        ));
+    }
+    let observation = last.expect("observed");
+    assert_eq!(observation.assessment.overall, Some(HealthState::Critical));
+    assert!(matches!(
+        observation.transition,
+        Some((LifecycleEventKind::HealthCritical, _))
+    ));
 }

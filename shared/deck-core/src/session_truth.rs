@@ -486,6 +486,20 @@ pub fn desk_privacy_status_now(
     })
 }
 
+/// What the host names now (`health_stats.host_notice`, such as a secure
+/// prompt at a Windows host), in a Deck's words: `None` for nothing named
+/// or a notice this build does not know.
+#[must_use]
+pub fn host_notice_note(
+    stats: Option<&arcen_protocol::messages::HealthStatsMsg>,
+) -> Option<&'static str> {
+    use arcen_session::console_session::secure_prompt::HostNotice;
+    stats
+        .and_then(|stats| stats.host_notice.as_deref())
+        .and_then(HostNotice::from_token)
+        .map(HostNotice::deck_note)
+}
+
 /// [`desk_privacy_note`] for the desk's state now (an update supersedes the
 /// hello).
 #[must_use]
@@ -504,6 +518,22 @@ mod tests {
         BitDepth, ChromaSubsampling, ColorMatrix, ColorPrimaries, ColorRange,
         TransferCharacteristics, VideoCodec,
     };
+
+    #[test]
+    fn the_host_notice_is_named_while_it_lasts_and_unknown_ones_are_ignored() {
+        let mut stats = arcen_protocol::messages::HealthStatsMsg::default();
+        assert_eq!(host_notice_note(None), None);
+        assert_eq!(host_notice_note(Some(&stats)), None);
+        stats.host_notice = Some("secure_prompt_unserved".to_owned());
+        assert!(
+            host_notice_note(Some(&stats))
+                .is_some_and(|note| note.contains("only be answered at the host"))
+        );
+        stats.host_notice = Some("secure_prompt".to_owned());
+        assert!(host_notice_note(Some(&stats)).is_some_and(|note| note.contains("answer it here")));
+        stats.host_notice = Some("from_a_newer_host".to_owned());
+        assert_eq!(host_notice_note(Some(&stats)), None);
+    }
 
     #[test]
     fn the_desk_privacy_note_follows_the_host_and_ignores_what_it_does_not_know() {

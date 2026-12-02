@@ -98,6 +98,7 @@ pub mod settings;
 pub mod sign_in;
 pub mod smoke_contract;
 pub mod support_bundle;
+pub mod tablet_refusals;
 pub mod trusted_pins;
 pub mod ui_pacing;
 pub mod video_stall;

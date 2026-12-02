@@ -390,10 +390,13 @@ pub(crate) fn recover_held(held: &mut Exclusive, journal: &Journal) -> Vec<Strin
 /// installer's uninstall step, after the service has stopped: the journal's
 /// recovery, every staged Arcen package (`/uninstall`, so instances get their
 /// own driver back), every Arcen certificate in `Root` and
-/// `TrustedPublisher`, and the component directory. Returns the log and the
-/// leftovers found by re-checking each kind afterwards (empty = clean).
-pub(crate) fn uninstall(journal: &Journal, root: &Path) -> (Vec<String>, Vec<String>) {
-    let mut log = recover(journal);
+/// `TrustedPublisher` (the caller removes the component directory through
+/// its held parent). Returns the log and the leftovers found by re-checking
+/// each kind afterwards (empty = clean).
+pub(crate) fn uninstall(journal: Option<&Journal>) -> (Vec<String>, Vec<String>) {
+    // A folder the component never used (no journal: it, or the Arcen above
+    // it, is not trusted) is not gone through at all.
+    let mut log = journal.map(recover).unwrap_or_default();
     for published in
         devices::published_with_prefix(arcen_usb_bridge::winusb_package::PACKAGE_PREFIX)
     {
@@ -407,12 +410,6 @@ pub(crate) fn uninstall(journal: &Journal, root: &Path) -> (Vec<String>, Vec<Str
             log.push(error);
         }
     }
-    if root.exists() {
-        log.push(match std::fs::remove_dir_all(root) {
-            Ok(()) => format!("removed {}", root.display()),
-            Err(error) => format!("remove {}: {error}", root.display()),
-        });
-    }
     let mut leftovers: Vec<String> =
         devices::published_with_prefix(arcen_usb_bridge::winusb_package::PACKAGE_PREFIX)
             .into_iter()
@@ -423,9 +420,6 @@ pub(crate) fn uninstall(journal: &Journal, root: &Path) -> (Vec<String>, Vec<Str
             .into_iter()
             .map(|thumbprint| format!("trusted certificate {thumbprint}")),
     );
-    if root.exists() {
-        leftovers.push(format!("directory {}", root.display()));
-    }
     (log, leftovers)
 }
 

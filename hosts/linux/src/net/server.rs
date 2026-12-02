@@ -2887,8 +2887,11 @@ impl AttachmentEnd {
 }
 
 impl SessionEndReason {
+    /// An orderly end, recorded as `SESSION_END`: the Deck closed, or the
+    /// Pier ended it (a service stop, as the Windows Pier records it, or its
+    /// resume owner). Everything else is `SESSION_INTERRUPTED`.
     const fn is_clean(self) -> bool {
-        matches!(self, Self::ClientClosed)
+        matches!(self, Self::ClientClosed | Self::HostShutdown)
     }
 
     const fn stage(self) -> &'static str {
@@ -3318,6 +3321,26 @@ fn emit_color_plan_resolved(
     );
 }
 
+/// Why an attachment ended once the service is stopping: the stop closes
+/// the QUIC endpoint and systemd stops the capture and session processes in
+/// the same moment, so the transport, writer or media may end first. Any of
+/// those during a stop is the stop (`host_shutdown`, as on the Windows
+/// Pier), never a transport loss to hold the desktop for (#464). A Deck
+/// that closed, or a session-policy end, keeps its own reason.
+fn during_service_stop(reason: SessionEndReason, stopping: bool) -> SessionEndReason {
+    match reason {
+        SessionEndReason::TransportError
+        | SessionEndReason::ReadLivenessTimeout
+        | SessionEndReason::WriterEnded
+        | SessionEndReason::MediaEnded
+            if stopping =>
+        {
+            SessionEndReason::HostShutdown
+        }
+        other => other,
+    }
+}
+
 /// Emits `SESSION_END` (1103) for a clean client close or `SESSION_INTERRUPTED`
 /// (1104) for every other termination reason, once cleanup has already
 /// gathered the final frame counters.
@@ -3332,6 +3355,7 @@ fn emit_session_end_or_interrupted(
     user: Option<&str>,
     peer_addr: Option<&str>,
     client_network: Option<&arcen_protocol::messages::ClientNetworkSnapshotMsg>,
+    summary: &arcen_telemetry::SessionSummary,
 ) {
     super::setup_watch::settled();
     let duration_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
@@ -3356,6 +3380,7 @@ fn emit_session_end_or_interrupted(
             &mut fields,
             client_network,
         );
+        summary.insert_into(&mut fields);
         crate::emit_lifecycle_event_with_context(
             emitter,
             LifecycleEventKind::SessionEnd,
@@ -3376,6 +3401,7 @@ fn emit_session_end_or_interrupted(
             &mut fields,
             client_network,
         );
+        summary.insert_into(&mut fields);
         crate::emit_lifecycle_event_with_context(
             emitter,
             LifecycleEventKind::SessionInterrupted,
@@ -3852,10 +3878,13 @@ pub async fn serve(
             }
         }
     }
-    quic_endpoint.close(0u32.into(), b"host shutdown");
-    quic_endpoint.wait_idle().await;
+    // Every attachment hears of the stop before its connection closes, so
+    // the session it ends is reported as `host_shutdown`, never as the
+    // transport error the endpoint's close would otherwise read as (#464).
     let _ = connection_shutdown_tx.send(true);
     state.session_registry.request_shutdown();
+    quic_endpoint.close(0u32.into(), b"host shutdown");
+    quic_endpoint.wait_idle().await;
     drain_connections_and_display(&mut connections, state.session_slot.clone()).await;
     match crate::microphone_input::wait_for_cleanup(SHUTDOWN_DISPLAY_DRAIN_TIMEOUT).await {
         crate::microphone_input::MicrophoneCleanupDrain::Drained => {}
@@ -4564,6 +4593,10 @@ async fn run_ws(
         .map(|authenticated| authenticated.display_plan);
     let negotiated_display_mode =
         negotiated_display_plan.map_or(auth::SessionDisplayMode::Windowed, |plan| plan.mode);
+    // For the session summary on SESSION_END (#467).
+    let monitors_requested = authenticated
+        .as_ref()
+        .map(|authenticated| authenticated.response.requested_monitor_count());
     if let Some(authenticated) = &authenticated {
         let response = &authenticated.response;
         let display_plan = authenticated.display_plan;
@@ -5424,6 +5457,7 @@ async fn run_ws(
             session_log_id,
             cursor_preference,
             negotiated_display_mode,
+            monitors_requested,
             shutdown,
             &remote_host,
             remote_scope_id,
@@ -5449,6 +5483,7 @@ async fn run_ws(
             None,
             cursor_preference,
             negotiated_display_mode,
+            monitors_requested,
             display_resources.as_mut(),
             &mut shutdown,
             &remote_host,
@@ -5837,6 +5872,7 @@ async fn run_resumable_session(
     mut session_log_id: CorrelationId,
     cursor_preference: CursorMode,
     display_mode: auth::SessionDisplayMode,
+    monitors_requested: Option<u32>,
     mut shutdown: watch::Receiver<bool>,
     remote_host: &str,
     remote_scope_id: Option<u32>,
@@ -5878,6 +5914,7 @@ async fn run_resumable_session(
             }),
             cursor_preference,
             display_mode,
+            monitors_requested,
             display_resources.as_mut(),
             &mut shutdown,
             remote_host,
@@ -5978,11 +6015,20 @@ async fn run_resumable_session(
             None
         };
         if let Err(error) = session_registry.resume().mark_detached(&active_session_id) {
-            tracing::error!(
-                target: SESSION,
-                ?error,
-                "detached resume slot transition failed closed"
-            );
+            if *shutdown.borrow() {
+                // The stop closed the resume registry: nothing to hold for.
+                tracing::info!(
+                    target: SESSION,
+                    ?error,
+                    "the service is stopping; the desktop is not held for a resume"
+                );
+            } else {
+                tracing::error!(
+                    target: SESSION,
+                    ?error,
+                    "detached resume slot transition failed closed"
+                );
+            }
             break;
         }
         // A created desktop is locked too, before any resume is read (one
@@ -6505,6 +6551,7 @@ async fn run_attachment(
     resumable: Option<ResumableAttachment<'_>>,
     cursor_preference: CursorMode,
     display_mode: auth::SessionDisplayMode,
+    monitors_requested: Option<u32>,
     mut display: Option<&mut HeldDisplayResources>,
     shutdown: &mut watch::Receiver<bool>,
     remote_host: &str,
@@ -7402,6 +7449,15 @@ async fn run_attachment(
             InputCapabilityAvailability::Unavailable
         };
     }
+    // Lock states: only where the session's Caps Lock key provably sets the
+    // X server's Lock, so a Deck's stated Caps Lock never presses a
+    // remapped key (Escape, Control, Backspace).
+    if input_controller
+        .as_ref()
+        .is_some_and(PierInput::lock_states_capability)
+    {
+        hello.input_capabilities.lock_states = InputCapabilityAvailability::Available;
+    }
     if let Some(capability) = applied_multi_monitor_capability.as_ref() {
         hello = match hello.with_multi_monitor_v1(capability) {
             Ok(hello) => hello,
@@ -7520,6 +7576,13 @@ async fn run_attachment(
             return handshake_receive_attachment_end(&error, refresh.as_ref());
         }
     };
+    // The Deck's product and release, for the session summary (#467).
+    let (deck_product, deck_version) = client_hello
+        .build_identity()
+        .ok()
+        .flatten()
+        .map(|identity| (identity.product, identity.version))
+        .unzip();
     if let Some(initial) = cfg.auth_video_request.as_ref() {
         let echoed =
             arcen_protocol::messages::ClientVideoCapabilitiesMsg::from_client_hello(&client_hello);
@@ -10406,6 +10469,7 @@ async fn run_attachment(
     let health_content_stats = Arc::clone(&content_stats);
     // Every monitor's queue: a multi-monitor session's health covers each
     // output it streams, not only the primary.
+    let monitors_served = u32::try_from(rate_queues.len()).ok();
     let health_queues = rate_queues.clone();
     let health_monitor_queues = monitor_queues;
     let health_input_stats = input_stats.clone();
@@ -10483,7 +10547,7 @@ async fn run_attachment(
                 // Deck sees the lowered rate and health judges against it.
                 let target_fps = health_governed_fps.load(Ordering::Relaxed).max(1);
                 let (content, monitor_content) = current_content(&health_content_stats, target_fps);
-                let counters = arcen_observability::session_health::HostCounters {
+                let mut counters = arcen_observability::session_health::HostCounters {
                     frames_sent: health_queues.iter().map(|queue| queue.frames_sent()).sum(),
                     frames_dropped: health_queues
                         .iter()
@@ -10499,6 +10563,7 @@ async fn run_attachment(
                     outputs: u32::try_from(health_queues.len()).unwrap_or(u32::MAX),
                     // Each monitor at its own rate.
                     outputs_fps_target: content.fps_target,
+                    stalled_outputs: 0,
                 };
                 // SIGHUP may have replaced the validated thresholds since the
                 // last tick; apply the shared cell's current value before
@@ -10518,6 +10583,35 @@ async fn run_attachment(
                 // timestamp (`eventlog::canonical_now`), set independently.
                 let monotonic_now_ms =
                     u64::try_from(health_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                // Each monitor's own rate, and the one that fell behind its
+                // content named with why (ADR 0026: degrade visibly).
+                // Observed first: a monitor that sent nothing while its
+                // content changed makes the session's window critical.
+                let mut monitor_lines = Vec::new();
+                if !health_monitor_queues.is_empty() {
+                    let monitor_counters: Vec<arcen_observability::MonitorCounters> =
+                        health_monitor_queues
+                            .iter()
+                            .map(|(id, queue)| {
+                                let evidence =
+                                    monitor_content.iter().find(|(monitor, _, _)| monitor == id);
+                                arcen_observability::MonitorCounters {
+                                    session_monitor_id: id.get(),
+                                    fps_target: evidence.map_or(target_fps, |(_, fps, _)| *fps),
+                                    frames_sent: queue.frames_sent(),
+                                    content_fps: evidence.and_then(|(_, _, content)| *content),
+                                }
+                            })
+                            .collect();
+                    let targets = lock_recover(&health_session_health).targets();
+                    let (monitors, changes) =
+                        monitor_rates.observe(monotonic_now_ms, &monitor_counters, &targets);
+                    for change in &changes {
+                        arcen_observability::log_monitor_rate_change(change);
+                    }
+                    monitor_lines = monitors;
+                    counters.stalled_outputs = monitor_rates.stalled_outputs();
+                }
                 let observation = lock_recover(&health_session_health).observe(
                     monotonic_now_ms,
                     target_fps,
@@ -10543,30 +10637,7 @@ async fn run_attachment(
                 stats.path = health_path_connection
                     .as_ref()
                     .map(|connection| path_quality.sample(health_started_at.elapsed(), connection));
-                // Each monitor's own rate, and the one that fell behind its
-                // content named with why (ADR 0026: degrade visibly).
-                if !health_monitor_queues.is_empty() {
-                    let counters: Vec<arcen_observability::MonitorCounters> = health_monitor_queues
-                        .iter()
-                        .map(|(id, queue)| {
-                            let evidence =
-                                monitor_content.iter().find(|(monitor, _, _)| monitor == id);
-                            arcen_observability::MonitorCounters {
-                                session_monitor_id: id.get(),
-                                fps_target: evidence.map_or(target_fps, |(_, fps, _)| *fps),
-                                frames_sent: queue.frames_sent(),
-                                content_fps: evidence.and_then(|(_, _, content)| *content),
-                            }
-                        })
-                        .collect();
-                    let targets = lock_recover(&health_session_health).targets();
-                    let (monitors, changes) =
-                        monitor_rates.observe(monotonic_now_ms, &counters, &targets);
-                    for change in &changes {
-                        arcen_observability::log_monitor_rate_change(change);
-                    }
-                    stats.monitors = monitors;
-                }
+                stats.monitors = monitor_lines;
                 if let Some(path) = &stats.path {
                     debug!(
                         target: HEALTH,
@@ -10597,9 +10668,9 @@ async fn run_attachment(
                     health_session_log_id.clone(),
                     health_user.clone(),
                     Some(health_remote_host.clone()),
-                    observation.assessment.overall,
+                    observation.committed,
                 );
-                if let Some((kind, fields)) = observation.transition {
+                if let Some((kind, fields)) = observation.transition.clone() {
                     crate::emit_lifecycle_event_with_context(
                         &health_emitter,
                         kind,
@@ -10617,8 +10688,7 @@ async fn run_attachment(
                         LifecycleEventKind::HealthSnapshot,
                         context,
                         arcen_observability::session_health::snapshot_fields(
-                            &observation.sample,
-                            &observation.assessment,
+                            &observation,
                             client_network.as_ref(),
                         ),
                     );
@@ -10665,7 +10735,7 @@ async fn run_attachment(
                         health_session_log_id.clone(),
                         health_user.clone(),
                         Some(health_remote_host.clone()),
-                        observation.assessment.overall,
+                        observation.committed,
                     );
                     health_emitter.emit_summary(
                         summary_context,
@@ -10694,7 +10764,7 @@ async fn run_attachment(
                         health_session_log_id.clone(),
                         health_user.clone(),
                         Some(health_remote_host.clone()),
-                        observation.assessment.overall,
+                        observation.committed,
                     );
                     let probed =
                         crate::netinfo::snapshot(&health_remote_host, health_remote_scope_id);
@@ -11818,6 +11888,7 @@ async fn run_attachment(
             }
         }
     };
+    let end_reason = during_service_stop(end_reason, *shutdown.borrow());
     let transport_loss_observed_at = if resumable_transport_loss(end_reason) {
         loss_clock
             .as_ref()
@@ -11888,6 +11959,15 @@ async fn run_attachment(
         .client()
         .and_then(|telemetry| telemetry.network.as_ref())
         .cloned();
+    let session_summary = arcen_telemetry::SessionSummary {
+        monitors_requested,
+        monitors_served,
+        text_commits: input_stats.as_ref().map(|stats| stats.text_commits()),
+        caps_lock_used: input_stats.as_ref().map(|stats| stats.caps_lock_used()),
+        worst_health: lock_recover(&session_health).worst_committed(),
+        ..arcen_telemetry::SessionSummary::default()
+    }
+    .with_deck(deck_product.as_deref(), deck_version.as_deref());
     emit_session_end_or_interrupted(
         emitter,
         session_log_id,
@@ -11898,6 +11978,7 @@ async fn run_attachment(
         session_user.as_deref(),
         Some(remote_host),
         session_end_client_network.as_ref(),
+        &session_summary,
     );
     let audio_stats = audio_stats
         .read()
@@ -15309,6 +15390,27 @@ mod tests {
         assert!(!resumable_transport_loss(SessionEndReason::ClientClosed));
         assert!(!resumable_transport_loss(SessionEndReason::MediaEnded));
         assert!(!resumable_transport_loss(SessionEndReason::HostShutdown));
+        // #464: a transport that ends while the service stops is the stop.
+        assert_eq!(
+            during_service_stop(SessionEndReason::TransportError, true),
+            SessionEndReason::HostShutdown
+        );
+        assert_eq!(
+            during_service_stop(SessionEndReason::MediaEnded, true),
+            SessionEndReason::HostShutdown
+        );
+        assert_eq!(
+            during_service_stop(SessionEndReason::ClientClosed, true),
+            SessionEndReason::ClientClosed
+        );
+        assert_eq!(
+            during_service_stop(SessionEndReason::TransportError, false),
+            SessionEndReason::TransportError
+        );
+        assert!(!resumable_transport_loss(during_service_stop(
+            SessionEndReason::TransportError,
+            true
+        )));
     }
 
     #[test]
@@ -18391,14 +18493,56 @@ mod tests {
             Some("alice"),
             Some("198.51.100.7"),
             None,
+            &arcen_telemetry::SessionSummary {
+                monitors_requested: Some(2),
+                monitors_served: Some(2),
+                text_commits: Some(3),
+                caps_lock_used: Some(false),
+                ..arcen_telemetry::SessionSummary::default()
+            }
+            .with_deck(Some("arcen-deck-windows"), Some("0.22.3")),
         );
 
         let recorded = crate::eventlog::test_support::recorded_events(&recorded);
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].kind(), LifecycleEventKind::SessionEnd);
+        let fields = recorded[0].fields().as_map();
+        assert_eq!(
+            fields.get("reason_class"),
+            Some(&FieldValue::String("client_closed".to_string()))
+        );
+        // The level-0 session summary (#467).
+        assert_eq!(
+            fields.get("deck"),
+            Some(&FieldValue::String("windows/0.22.3".to_string()))
+        );
+        assert_eq!(fields.get("monitors_served"), Some(&FieldValue::Integer(2)));
+        assert_eq!(fields.get("text_commits"), Some(&FieldValue::Integer(3)));
+    }
+
+    /// #464: a service stop with a Deck attached is an orderly end,
+    /// `SESSION_END` with `host_shutdown`, as on the Windows Pier.
+    #[test]
+    fn a_service_stop_emits_session_end_with_host_shutdown() {
+        let (emitter, recorded) = LifecycleEmitter::recording();
+        emit_session_end_or_interrupted(
+            &emitter,
+            test_session_log_id(),
+            during_service_stop(SessionEndReason::TransportError, true),
+            Duration::from_millis(1200),
+            10,
+            0,
+            Some("alice"),
+            Some("198.51.100.7"),
+            None,
+            &arcen_telemetry::SessionSummary::default(),
+        );
+        let recorded = crate::eventlog::test_support::recorded_events(&recorded);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind(), LifecycleEventKind::SessionEnd);
         assert_eq!(
             recorded[0].fields().as_map().get("reason_class"),
-            Some(&FieldValue::String("client_closed".to_string()))
+            Some(&FieldValue::String("host_shutdown".to_string()))
         );
     }
 
@@ -18422,6 +18566,7 @@ mod tests {
                 Some("alice"),
                 Some("198.51.100.7"),
                 None,
+                &arcen_telemetry::SessionSummary::default(),
             );
         }
 
@@ -18472,6 +18617,7 @@ mod tests {
             Some("alice"),
             Some("198.51.100.7"),
             None,
+            &arcen_telemetry::SessionSummary::default(),
         );
         // No panics, no blocking, and nothing above returned early: the
         // caller-visible control flow is entirely unaffected by sink failure.

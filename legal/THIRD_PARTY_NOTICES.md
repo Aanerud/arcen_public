@@ -947,8 +947,8 @@ That's all there is to it!
 
 ## Windows Deck release inventory additions
 
-`Arcen Deck.msi` (`arcen-deck-windows`) and the optional `Arcen USB Component.msi`
-(`arcen-usb-service`, `arcen-usb-prepare`) are artefact roots of the generated
+`Arcen Deck.msi` (`arcen-deck-windows`, and `arcen-usb-service` and
+`arcen-usb-prepare` in its USB support feature) are artefact roots of the generated
 inventory below on `x86_64-pc-windows-msvc`, so every crate they link is listed
 there with its licence text, and `--check` fails when one is missing. The
 components below are the ones with a Windows-specific obligation or note. Each
