@@ -11,7 +11,7 @@ Arcen has two active operator surfaces today:
 | Surface | Active product | What it does |
 | --- | --- | --- |
 | Host | Arcen Pier on Linux and Windows (macOS as a preview) | Listens on direct QUIC UDP 18444, authenticates a user, mutates or owns a desktop, launches a user-session agent, captures and encodes the display, forwards audio and clipboard policy, and injects input. |
-| Client | Arcen Deck on macOS and Windows 11 | Connects directly to one Pier over QUIC, authenticates, decodes media, renders the desktop, and forwards input. |
+| Client | Arcen Deck on macOS, Windows 11 and Windows 10 22H2 | Connects directly to one Pier over QUIC, authenticates, decodes media, renders the desktop, and forwards input. |
 
 Installing Pier changes the blast radius of the workstation. Linux Pier runs as root, uses PAM, creates a dedicated Xorg session or a GNOME Wayland session per sign-in, starts user-context helpers, and can inject input through uinput. Windows Pier runs as LocalSystem, uses `LogonUserW`, can drive an additive Credential Provider at LogonUI for first login, mutates display topology under a recovery journal, launches a user-session agent on `winsta0\default`, and injects input with `SendInput`.
 
@@ -1225,20 +1225,32 @@ configurations are preserved on upgrade; the listener/TLS schema migration
 described above does not replace `platform.multi_monitor` or any other unrelated
 operator policy.
 
-Multi-monitor advertisement still fails closed at runtime when the host cannot
-prove it can serve the requested topology:
+The switch, the monitor ceiling, the encoder session ceiling and software
+fallback are common keys (`multi_monitor.enabled`, `max_monitors`,
+`encoder_session_limit`, `allow_software_fallback`; see the
+[configuration reference](config-reference.md)). Each Pier still reads its
+earlier `platform.multi_monitor` names for them; a key set under both names
+with different values stops the Pier from starting, so an operator's `false`
+is never overridden. At start each Pier records every value and where it came
+from in its `EFFECTIVE_PROFILE` record (fields `multi_monitor` and
+`log_policy`, at every logging level), logs the same as `effective operator
+settings`, and warns about earlier keys still in use (both at level 2 and
+above). `validate-config` prints the same lines on every Pier.
 
-- Linux starts with `platform.multi_monitor.advertise_enabled: true` and an
+`multi_monitor.enabled` permits the feature; advertisement still fails closed at
+runtime when the host cannot prove it can serve the requested topology:
+
+- Linux starts with `multi_monitor.enabled: true` and an
   empty `heads` list. Empty means Pier runs a short Xorg probe at service start,
   discovers NVIDIA `DFP-N` heads, and advertises only if usable heads are found.
   A non-empty `heads` list is an administrator override.
-- Windows starts with `platform.multi_monitor.advertise_enabled: true` and an
+- Windows starts with `multi_monitor.enabled: true` and an
   empty `allowed_adapters` list. Empty means any live NVIDIA/NVENC adapter that
   remains after `excluded_adapters`; startup resolves one eligible streaming
   adapter before the host advertises. `nvidia_headless_enabled: null` lets that
   startup selection enable native NVIDIA headless mode for a GRID/Quadro-class
   adapter.
-- macOS Pier packages set `platform.multi_monitor.advertise_enabled: true`.
+- macOS Pier packages set `multi_monitor.enabled: true` (off when absent).
   The development host creates one session-owned virtual display per Deck
   display when its native capture, input routing and virtual-display checks
   pass.
@@ -1551,7 +1563,10 @@ The template's `Virtual 3840 2160` is the screen's headroom: a single-head
 desktop keeps it and only raises it, per axis, for a served display larger than
 that, so later resizes and reattachments from a larger display still fit. While
 a Deck is attached the X screen is the served size. A multi-head desktop's
-screen is sized to its layout.
+screen is sized to its layout. Arcen's own login session with one head per
+Deck monitor is started without the template's `Virtual`: NVIDIA clamps every
+MetaMode to a configured `Virtual`, and this screen follows each later Deck's
+layout instead (#531).
 
 Packaged Piers leave `video.codec` and `video.chroma` absent so this automatic
 policy is active. Advanced administrators may set:
@@ -1658,10 +1673,11 @@ NVIDIA/NVENC streaming adapter after applying the exclude list. Empty
 `allowed_adapters` means any eligible non-excluded adapter:
 
 ```json
-"multi_monitor": {
-  "advertise_enabled": true,
-  "excluded_adapters": ["NVIDIA GRID RTX6000-8Q"],
-  "nvidia_headless_enabled": null
+"platform": {
+  "multi_monitor": {
+    "excluded_adapters": ["NVIDIA GRID RTX6000-8Q"],
+    "nvidia_headless_enabled": null
+  }
 }
 ```
 
@@ -1679,10 +1695,11 @@ for startup auto-selection, set it to `false` as an off switch, or set it to
 `true` to force the provider.
 
 An administrator is not expected to know an older GPU's NVENC session count.
-Leave `nvenc_session_limit` unset for automatic measured admission: Pier opens
-the complete planned encoder set and accepts it only when every region meets
-the QoS thresholds. Set the field only when policy/licensing requires a lower
-hard ceiling. With `allow_software_fallback: true`, eligible non-4:4:4 monitors
+Leave `multi_monitor.encoder_session_limit` unset for automatic measured
+admission: Pier opens the complete planned encoder set and accepts it only when
+every region meets the QoS thresholds. Set the field only when policy/licensing
+requires a lower hard ceiling. With `multi_monitor.allow_software_fallback`
+(on by default on Windows), eligible non-4:4:4 monitors
 can then move to OpenH264 after same-GPU hardware candidates are exhausted.
 
 At startup the `resolved Windows Pier settings` record reports
@@ -1929,6 +1946,7 @@ Key lifecycle event IDs:
 | 1104 | `SESSION_INTERRUPTED` | Transport or component failure. |
 | 1108 | `RESUME_HOLD_ENDED` | A desktop held for its Deck's resume was let go without a resume; `reason_class` says why (`resume_window_expired`, `resume_refused`, `native_session_ended`, `same_user_reattached`, `fresh_sign_in`, `pier_stopping`, `owner_failed`, `other_product_client`, `other_product_started`, `desk_took_over`), `held_ms` for how long. |
 | 1109 | `SESSION_HANDOVER` | What became of a sign-in to a desktop that another connection or account held, and of a confirmed change of account; `reason_class` says which (`reused_desktop`, `remote_busy`, `state_unknown`, `switch_unsupported`, `switch_offered`, `switch_in_progress`, `switch_cancelled`, `switch_stale`, `switch_expired`, `switch_rejected`, `logout_requested`, `logout_vetoed`, `logout_timed_out`, `logout_failed`, `logout_completed`, `new_login_failed`), `attachment` how the Deck came (`connect`, `transport_resume`, `account_switch`, `login_handover`) and `remote_client` which client a refusal names (`arcen`, `foreign`, or `owning_product` for the client of the product that holds the desktop). A logout request is never logged as a completed logout. |
+| 1110 | `SESSION_PREAUTH_END` | A connection ended before its client sent a sign-in; not a failed sign-in. `reason_class` `connection_test` (a Deck's connection test), `client_closed` or `connection_lost`. Linux Pier. |
 | 1200-1204 | Display events | Display arm, restore, degraded restore, failed restore, watchdog restore. |
 | 1300-1301 | CP events | Windows Credential Provider logon outcome. |
 | 1400-1404 | TLS events | Active, expiring, reloaded, reload failed, expired. |
@@ -1962,11 +1980,12 @@ Deck, **Test connection** in a connection's **⋮** menu or the connection form,
 18444 with a real QUIC handshake, the certificate against the identity the
 Deck remembers, the Pier's greeting before sign-in, the path MTU and the round
 trip. It sends no user name or password, so it never counts towards sign-in
-throttling or an account lockout. The Pier still records it, like any client
-that leaves before signing in: the Linux Pier logs `SESSION_AUTH_FAIL` (1101)
-with `stage` `await_auth_response` and `reason_class` `transport_error`. A
-burst of those from an unknown address is someone probing the port; one at the
-time a user ran the test is the test.
+throttling or an account lockout, and it is not a failed sign-in: the Linux
+Pier logs `SESSION_PREAUTH_END` (1110) with `stage` `await_auth_response` and
+`reason_class` `connection_test` (older Decks are recognised too). Any
+other client that leaves before signing in is `client_closed` or
+`connection_lost`. A burst of those from an unknown address is someone probing
+the port.
 
 ## 8. Upgrade and rollback
 
@@ -2217,7 +2236,7 @@ or fails with an actionable reason; it never silently falls back to one display.
 
 | Deck mode | What Deck asks for | Linux + NVIDIA display guard | Windows + NVAPI-capable NVIDIA | Windows without the NVAPI retarget path |
 | --- | --- | --- | --- | --- |
-| Match my layout | Every active Mac display, up to four, with fixed topology for the attachment. | Available when `platform.multi_monitor.advertise_enabled` is true, an NVENC-capable path is selected, and startup discovery or an explicit `platform.multi_monitor.heads` override supplies usable NVIDIA heads. The host provisions the first N heads headlessly. | Available from already-active Windows paths after startup selects an eligible NVIDIA/NVENC adapter, or from unused native NVIDIA display IDs when `nvidia_headless_enabled` resolves true. NVIDIA provisioning is journalled before the first EDID write, re-probed before planning, and committed or rolled back with the physical output transaction. Fixed-mode non-NVIDIA outputs may use OpenH264 at h264/yuv420; full-color 4:4:4 still requires NVENC. | Older or disabled hosts fail the complete Match My Layout request; display changes require reconnect. |
+| Match my layout | Every active Mac display, up to four, with fixed topology for the attachment. | Available when `multi_monitor.enabled` is true, an NVENC-capable path is selected, and startup discovery or an explicit `platform.multi_monitor.heads` override supplies usable NVIDIA heads. The host provisions the first N heads headlessly. | Available from already-active Windows paths after startup selects an eligible NVIDIA/NVENC adapter, or from unused native NVIDIA display IDs when `nvidia_headless_enabled` resolves true. NVIDIA provisioning is journalled before the first EDID write, re-probed before planning, and committed or rolled back with the physical output transaction. Fixed-mode non-NVIDIA outputs may use OpenH264 at h264/yuv420; full-color 4:4:4 still requires NVENC. A fixed-mode output (a GeForce, a dummy plug) whose own mode is one row or column short of the Deck's display at the same refresh (2560×1439 for 2560×1440) is applied exactly: the desktop runs at that mode, unscaled, and its stream adds one black row or column (the media plan says `stream_padded_to_even`). | Older or disabled hosts fail the complete Match My Layout request; display changes require reconnect. |
 | Primary display only | The primary client display at its fullscreen presentation size. | Works. The stream does not follow the Deck window. | Works. The stream does not follow the Deck window. | Works. The stream does not follow the Deck window. |
 | Windowed | One stream that follows the Deck app window. | Works only when the session holds a display guard and ServerHello reports `supports_display_update:true`. | Works when ServerHello reports `supports_display_update:true` and `device_capabilities.display_resolution.resize.available:true`. | Does not resize the remote desktop. The session starts at the initial primary-display size, then Deck cannot retarget it as the window changes. |
 
@@ -2341,7 +2360,7 @@ the paths supplied by the underlying device/hypervisor. Likewise, RDP's
 Microsoft Remote Display Adapter belongs to the RDP session and is not a
 general display provider that Arcen can reuse for its console/direct session.
 
-Set `platform.multi_monitor.max_monitors` only when policy or attached-output
+Set `multi_monitor.max_monitors` only when policy or attached-output
 truth requires a lower ceiling. A one-output software host may advertise one
 monitor and work in Primary Display Only mode, but it must not claim two-monitor
 Match My Layout. Windows native NVIDIA headless mode is clamped to the
@@ -2373,7 +2392,14 @@ Pier therefore treats `platform.multi_monitor.heads` as an administrator
 override over that capacity. Empty means discover automatically: Pier starts a
 short Xorg probe, ranks clocked outputs first by maximum pixel clock, then
 connected outputs without a clock in index order, and caches the result at
-`/run/arcen/sessions/discovery/nvidia-heads.json`. A non-empty list skips
+`/run/arcen/sessions/discovery/nvidia-heads.json`. The cache records the boot
+and a key of the Pier build, the Xorg binary and the probe configuration; a
+Pier restarted in the same boot with the same key reuses it and starts no
+probe. The probe runs on the first free virtual terminal (an Xorg server on
+`seat0` always activates its terminal), is stopped with `SIGTERM` so it hands
+that terminal back in text mode, and the Pier then brings back the terminal
+that was in front before it, unless another terminal than the probe's is in
+front by then. A non-empty list skips
 startup discovery and becomes the ordered ceiling, for example
 `["DFP-0","DFP-1","DFP-2","DFP-3"]`. Pier provisions the first N heads for
 an N-monitor request. Deck always sends a complete 1..=4 active layout; the
@@ -2381,9 +2407,14 @@ host does not need the heads to exist beforehand. Narrow the list only to
 reserve heads for another workload on the same GPU.
 
 Each provisioned head becomes its own RandR output. NVIDIA names RandR outputs
-after the connector (`DVI-D-0`..`DVI-D-3`), not after the `DFP-N` token used in
-`ConnectedMonitor`/`MetaModes`; the same index identifies the same head, and
-`session::randr_verify` matches them by that index. Verified on a
+after the connector, not after the `DFP-N` token used in
+`ConnectedMonitor`/`MetaModes`: `DVI-D-N` on a GRID vGPU, `DP-N` or `HDMI-N`
+on a physical board, where a DisplayPort++ connector also carries a TMDS
+`DFP`, so the indices need not line up. `session::randr_verify` therefore
+matches an output to a head only by the names the driver itself gives each
+display device, read over NV-CONTROL from the session's X server (the
+`DFP-N` and RandR names `nvidia-settings --query dpys` lists); an output or
+head the driver did not name refuses the session. Verified on a
 `GRID V100D-16Q` vGPU (driver `570.172.08`) for one, two, three, and four
 simultaneous heads, including a real three-display Mac layout:
 
@@ -2503,13 +2534,15 @@ diagnostic name does not.
     "deskside": { "enabled": false, "monitors": [] }
   },
   "multi_monitor": {
-    "advertise_enabled": true,
     "excluded_adapters": ["NVIDIA GRID RTX6000-8Q"],
-    "max_monitors": 2,
-    "nvenc_session_limit": 4,
-    "allow_software_fallback": true,
     "nvidia_headless_enabled": null
   }
+},
+"multi_monitor": {
+  "enabled": true,
+  "max_monitors": 2,
+  "encoder_session_limit": 4,
+  "allow_software_fallback": true
 }
 ```
 

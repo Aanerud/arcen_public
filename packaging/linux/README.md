@@ -38,7 +38,8 @@ Multi-monitor is enabled in the packaged template. On startup the Pier runs a
 short NVIDIA Xorg probe with the packaged template, ranks the driver's `DFP-N`
 outputs by maximum pixel clock, caches the selected heads under the Arcen
 runtime tree, and advertises only when that discovery succeeds. Set
-`platform.multi_monitor.advertise_enabled` to `false` to turn the feature off,
+`multi_monitor.enabled` to `false` to turn the feature off (the earlier
+`platform.multi_monitor.advertise_enabled` is still read),
 or set `platform.multi_monitor.heads` to an ordered `DFP-N` list to override
 automatic selection for a particular host.
 
@@ -48,8 +49,9 @@ The `logging` section's canonical field is `logging.level` (an
 `logging.verbosity` is accepted for one release as a migration path and is
 mutually exclusive with `logging.level`. To diagnose one Pier, set
 `logging.level` in that Pier's own `pier.json` (for example `2`, `Info`); the
-packaged template keeps `0`. The logrotate policy owns the fixed 32
-MiB/daily rotation trigger; there is no ignored runtime size field.
+packaged template keeps `0`. The Pier rotates the managed log itself at
+`logging.rotate_mb` (32 MiB by default); the logrotate policy adds the daily
+rotation and compresses the files it rotates.
 
 `ARCEN_LOG` remains the highest-priority fine-grained filter. Standalone runs
 without `--managed-log` preserve the rolling file plus stderr behavior and

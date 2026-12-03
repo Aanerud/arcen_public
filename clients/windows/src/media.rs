@@ -21,6 +21,7 @@
 //! [`MediaSession`]: a fresh worker, decoder and inbox that waits for a
 //! fresh keyframe (the macOS Deck's rule).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arcen_deck_core::client_telemetry::ClientTelemetry;
@@ -233,6 +234,9 @@ pub struct MediaSession {
     own_decode_device: bool,
     /// Stream Statistics' line about the decoder's device.
     decode_device_line: String,
+    /// Frames the further windows' presenters held unsubmitted at their
+    /// last drain ([`Self::note_secondary_unsubmitted`]).
+    secondary_unsubmitted: AtomicU64,
 }
 
 impl std::fmt::Debug for MediaSession {
@@ -354,6 +358,7 @@ impl MediaSession {
             ),
             own_decode_device,
             decode_device_line,
+            secondary_unsubmitted: AtomicU64::new(0),
         })
     }
 
@@ -378,6 +383,24 @@ impl MediaSession {
     pub fn record_secondary_presented(&self, frames: u64, superseded: u64) {
         self.telemetry.record_presenter_superseded(superseded);
         self.telemetry.record_frames_presented(frames);
+    }
+
+    /// Frames that reached a further window while Windows did not show it
+    /// (minimised, hidden, cloaked): neither presented nor lost (shared
+    /// `ClientTelemetry::record_hidden_window_frames`, as on the Mac);
+    /// `worker_superseded` of them the media worker replaced and already
+    /// counts as superseded.
+    pub fn record_secondary_hidden(&self, frames: u64, worker_superseded: u64) {
+        self.telemetry
+            .record_hidden_window_frames(frames, worker_superseded);
+    }
+
+    /// Frames the further windows' presenters held, handed over but not
+    /// yet submitted, at their drain this pass. The root window's next
+    /// look counts them in flight with its own: a further window's frame
+    /// counts as presented only when its presenter submits it.
+    pub fn note_secondary_unsubmitted(&self, frames: u64) {
+        self.secondary_unsubmitted.store(frames, Ordering::Relaxed);
     }
 
     /// What the worker publishes (read under the lock, briefly).
@@ -431,7 +454,7 @@ impl MediaSession {
         self.telemetry.record_presenter_superseded(superseded);
         // Frames still waiting for their outcome count in the window that
         // learns it, not as unpresented in this one.
-        let in_flight = [&self.eight_bit, &self.ten_bit]
+        let root_in_flight: u64 = [&self.eight_bit, &self.ten_bit]
             .iter()
             .map(|sink| {
                 sink.lock()
@@ -439,6 +462,19 @@ impl MediaSession {
                     .frames_in_flight()
             })
             .sum();
+        // A multi-window session's frames still on their way to a
+        // presenter too: held by the timeline, waiting for the UI thread,
+        // or in a further window's presenter (#497). Left out, a window
+        // that ended with more of them than it began with read them as
+        // unpresented.
+        let awaiting = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frames_awaiting_presenter();
+        let in_flight = root_in_flight
+            .saturating_add(awaiting)
+            .saturating_add(self.secondary_unsubmitted.load(Ordering::Relaxed));
         self.telemetry.note_frames_in_flight(in_flight);
         // As the macOS Deck does after its presenters' pass, while the
         // statistics are live.

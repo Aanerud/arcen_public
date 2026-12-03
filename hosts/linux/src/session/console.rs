@@ -1120,6 +1120,8 @@ struct InputCreator {
     exe: Option<String>,
     /// Which interfaces it holds.
     holds: model::HeldInterfaces,
+    /// Its real user ID (`/proc/<pid>/status`); `None` when unreadable.
+    uid: Option<u32>,
     /// What was read about it when its executable names a driver at the
     /// desk (shared `local_input_driver_name`); `None` otherwise.
     driver: Option<model::LocalDriverFacts>,
@@ -1256,6 +1258,37 @@ fn root_user_ids(status: &str) -> bool {
         })
 }
 
+/// The kernel's `O_PATH` open flag (`asm-generic/fcntl.h`, octal).
+const O_PATH: u32 = 0o10_000_000;
+
+/// Whether a `/proc/<pid>/fdinfo/<fd>` text says the descriptor was opened
+/// with `O_PATH` (its `flags:` line, octal). Unparsable text is not proof.
+fn fdinfo_path_only(fdinfo: &str) -> bool {
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+        .is_some_and(|flags| flags & O_PATH != 0)
+}
+
+/// Whether descriptor `fd` (`/proc/<pid>/fd/<n>`) of the process at `base`
+/// was opened with `O_PATH`; an fdinfo that cannot be read is not proof.
+fn path_only_descriptor(base: &Path, fd: &Path) -> bool {
+    fd.file_name()
+        .and_then(|name| std::fs::read_to_string(base.join("fdinfo").join(name)).ok())
+        .is_some_and(|fdinfo| fdinfo_path_only(&fdinfo))
+}
+
+/// The real user ID a `/proc/<pid>/status` names (its `Uid:` line's first
+/// field).
+fn real_user_id(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().next())
+        .and_then(|id| id.parse().ok())
+}
+
 /// Every process under `proc_root` holding `/dev/uinput` or `/dev/uhid`
 /// open; `None` when a process's descriptors could not be read (a process
 /// or descriptor that ended meanwhile is skipped). `driver` reads what
@@ -1289,14 +1322,22 @@ fn user_space_input_holders(
                 Err(error) if gone(&error) => continue,
                 Err(_) => return None,
             };
-            match std::fs::read_link(&fd)
+            let held = match std::fs::read_link(&fd)
                 .and_then(|target| held_user_space_input(&fd, &target, rdev))
             {
-                Ok(Some(model::UserSpaceInputInterface::Uinput)) => holds.uinput = true,
-                Ok(Some(model::UserSpaceInputInterface::Uhid)) => holds.uhid = true,
-                Ok(None) => {}
-                Err(error) if gone(&error) => {}
+                Ok(held) => held,
+                Err(error) if gone(&error) => None,
                 Err(_) => return None,
+            };
+            // A descriptor opened with O_PATH names the node but can neither
+            // make a device nor write events through it.
+            if held.is_some() && path_only_descriptor(&base, &fd) {
+                continue;
+            }
+            match held {
+                Some(model::UserSpaceInputInterface::Uinput) => holds.uinput = true,
+                Some(model::UserSpaceInputInterface::Uhid) => holds.uhid = true,
+                None => {}
             }
             if holds.uinput && holds.uhid {
                 break;
@@ -1315,11 +1356,15 @@ fn user_space_input_holders(
             .as_deref()
             .filter(|exe| model::local_input_driver_name(exe))
             .map(|_| driver(&base));
+        let uid = std::fs::read_to_string(base.join("status"))
+            .ok()
+            .and_then(|status| real_user_id(&status));
         holders.push(InputCreator {
             pid,
             comm,
             exe,
             holds,
+            uid,
             driver,
         });
     }
@@ -1340,6 +1385,25 @@ fn outside_creators(
     let Some(holders) = holders else {
         return "user-space input creators unreadable".to_owned();
     };
+    let through = match interface {
+        Some(model::UserSpaceInputInterface::Uinput) => "uinput",
+        Some(model::UserSpaceInputInterface::Uhid) => "uhid",
+        None => "uinput/uhid",
+    };
+    format!(
+        "created through {through} by {}",
+        outside_holder_names(holders, own_exe, interface)
+    )
+}
+
+/// The holders among `holders` that could have made a device made
+/// through `interface` and are neither Arcen's nor a driver at the desk
+/// (`comm[pid]`, comma-separated).
+fn outside_holder_names(
+    holders: &[InputCreator],
+    own_exe: Option<&str>,
+    interface: Option<model::UserSpaceInputInterface>,
+) -> String {
     let names: Vec<String> = holders
         .iter()
         .filter(|holder| holder.holds.could_make(interface))
@@ -1353,12 +1417,64 @@ fn outside_creators(
             format!("{}[{}]{note}", holder.comm, holder.pid)
         })
         .collect();
-    let through = match interface {
-        Some(model::UserSpaceInputInterface::Uinput) => "uinput",
-        Some(model::UserSpaceInputInterface::Uhid) => "uhid",
-        None => "uinput/uhid",
+    names.join(", ")
+}
+
+/// The holders among `holders` that are neither Arcen's nor a driver at
+/// the desk, for a log every profile records: each one's executable's file
+/// name (never its directory, which may be someone's home), its user ID
+/// and what it holds, comma-separated.
+fn outside_holder_accounts(holders: &[InputCreator], own_exe: Option<&str>) -> String {
+    let accounts: Vec<String> = holders
+        .iter()
+        .filter(|holder| holder.holds.could_make(None))
+        .filter(|holder| !not_a_remote_product(holder, own_exe))
+        .map(|holder| {
+            let name = holder.exe.as_deref().map_or("unreadable", |exe| {
+                let path = executable_path(exe);
+                path.rsplit('/').next().unwrap_or(path)
+            });
+            let uid = holder
+                .uid
+                .map_or_else(|| "unreadable".to_owned(), |uid| uid.to_string());
+            let held = match (holder.holds.uinput, holder.holds.uhid) {
+                (true, true) => "uinput, uhid",
+                (true, false) => "uinput",
+                _ => "uhid",
+            };
+            format!("{name} (uid {uid}; {held})")
+        })
+        .collect();
+    accounts.join(", ")
+}
+
+/// Who holds `/dev/uinput` or `/dev/uhid` now, asked when no keyboard or
+/// pointer of another product's client exists (shared
+/// `ForeignClient::from_input`): anyone outside Arcen and the desk's
+/// drivers means the product has not let go of the desktop yet. With the
+/// holders named for the log when that is so.
+fn user_space_input_holders_now() -> (model::UserSpaceInputCreators, Option<String>) {
+    let holders = user_space_input_holders(
+        Path::new("/proc"),
+        &|fd| std::fs::metadata(fd).map(|metadata| metadata.rdev()),
+        &driver_facts,
+    );
+    let own_exe = std::fs::read_link("/proc/self/exe")
+        .ok()
+        .map(|link| link.to_string_lossy().into_owned());
+    let who = creators_from(holders.as_deref(), own_exe.as_deref(), None);
+    let detail = match (who, holders.as_deref()) {
+        (model::UserSpaceInputCreators::ArcenOnly, _) => None,
+        (_, None) => Some(
+            "no keyboard or pointer of its client; who holds uinput/uhid could not be read"
+                .to_owned(),
+        ),
+        (_, Some(holders)) => Some(format!(
+            "no keyboard or pointer of its client; still held open by {}",
+            outside_holder_accounts(holders, own_exe.as_deref())
+        )),
     };
-    format!("created through {through} by {}", names.join(", "))
+    (who, detail)
 }
 
 /// Which user-space input interface could have made `event`'s device
@@ -1430,19 +1546,27 @@ pub(crate) fn another_products_client_read() -> std::io::Result<Option<String>> 
 /// [`another_products_client_now`] off the async runtime (it reads sysfs,
 /// udev and, once a device could be another product's, every process's
 /// descriptors). A check that could not run counts as a client: one remote
-/// product at a time is kept when in doubt.
+/// product at a time is kept when in doubt. A product that is still
+/// leaving (shared `ForeignClient::Leaving`) is not a client here: only
+/// [`foreign_client`], for the layout, asks about it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "plain file reads that finish; nothing is left running when the caller stops waiting"
+)]
 pub(crate) async fn another_products_client() -> Option<String> {
-    match foreign_client().await {
-        (model::guest_layout::ForeignClient::Absent, _) => None,
-        (_, detail) => Some(detail.unwrap_or_default()),
+    match tokio::task::spawn_blocking(another_products_client_now).await {
+        Ok(device) => device,
+        Err(error) => Some(format!("the check could not run: {error}")),
     }
 }
 
 /// Whether another product's client is attached now, typed for the shared
-/// guest layout decision (`console_session::guest_layout`), with the device
-/// or the reason the check did not complete. Unreadable holders of
-/// `/dev/uinput` or `/dev/uhid` already count as attached
-/// ([`another_products_client_now`]); a check that could not run is
+/// guest layout decision (`console_session::guest_layout`), with the device,
+/// the processes that still hold the user-space input interfaces, or the
+/// reason the check did not complete. Unreadable holders of `/dev/uinput`
+/// or `/dev/uhid` count as attached beside a device that could be the
+/// client's ([`another_products_client_now`]) and as still leaving without
+/// one (shared `ForeignClient::from_input`); a check that could not run is
 /// unknown.
 #[allow(
     clippy::disallowed_methods,
@@ -1450,9 +1574,15 @@ pub(crate) async fn another_products_client() -> Option<String> {
 )]
 pub(crate) async fn foreign_client() -> (model::guest_layout::ForeignClient, Option<String>) {
     use model::guest_layout::ForeignClient;
-    match tokio::task::spawn_blocking(another_products_client_now).await {
-        Ok(Some(device)) => (ForeignClient::Attached, Some(device)),
-        Ok(None) => (ForeignClient::Absent, None),
+    let now = || match another_products_client_now() {
+        Some(device) => (ForeignClient::Attached, Some(device)),
+        None => {
+            let (holders, detail) = user_space_input_holders_now();
+            (ForeignClient::from_input(false, holders), detail)
+        }
+    };
+    match tokio::task::spawn_blocking(now).await {
+        Ok(answer) => answer,
         Err(error) => (
             ForeignClient::Unknown,
             Some(format!("the check could not run: {error}")),
@@ -1558,6 +1688,10 @@ pub(crate) struct ConsolePrivacy {
     /// `guest_layout::layout_departure`): another product's desktop keeps
     /// it ([`Self::leave_layout_on_departure`]).
     layout_departure: model::guest_layout::LayoutDeparture,
+    /// The console's X screen is resized to the Deck's layout (Arcen's own
+    /// login session, shared `connect_layout::resizes_screen`;
+    /// [`Self::size_screen_to_layout`]).
+    screen_follows_layout: bool,
     /// The session agent's audio lease (the desk's speakers silent while a
     /// Deck is attached), given back with the desk ([`DetachStep::RestoreAudio`]).
     ///
@@ -1856,10 +1990,16 @@ impl ConsolePrivacy {
             }
         }
         let departure = self.layout_departure;
+        let sizing = if self.screen_follows_layout {
+            arcen_outputs::console_layout::ScreenSizing::FollowLayout
+        } else {
+            arcen_outputs::console_layout::ScreenSizing::Keep
+        };
         let work = async {
             super::console_layout::wait_for_desktop_settled(uid).await;
             let mut applied =
-                super::console_layout::apply(display, session_id, requests, departure).await?;
+                super::console_layout::apply(display, session_id, requests, departure, sizing)
+                    .await?;
             let settled = applied.settle().await;
             if settled.is_ok() {
                 applied.note_settled_windows();
@@ -1948,6 +2088,13 @@ impl ConsolePrivacy {
     /// product's desktop, ADR 0025 §8). Set before the layout is laid.
     pub(crate) fn leave_layout_on_departure(&mut self) {
         self.layout_departure = model::guest_layout::LayoutDeparture::LeaveDecks;
+    }
+
+    /// The console's X screen follows the Deck's layout (Arcen's own login
+    /// session, ADR 0025 §10): a later Deck's larger or rotated layout gets
+    /// a screen that holds it. Set before the layout is laid.
+    pub(crate) fn size_screen_to_layout(&mut self) {
+        self.screen_follows_layout = true;
     }
 
     /// Puts the console's own layout back (journalled; a failure leaves the
@@ -4534,10 +4681,65 @@ mod tests {
                 uinput: true,
                 uhid: true,
             },
+            uid: Some(0),
             driver: exe
                 .filter(|exe| model::local_input_driver_name(exe))
                 .map(|_| ROOT_SERVICE),
         }
+    }
+
+    #[test]
+    fn a_descriptor_opened_with_o_path_is_not_an_input_creator() {
+        // O_PATH | O_CLOEXEC on /dev/uinput: names the node, writes nothing.
+        assert!(fdinfo_path_only(
+            "pos:\t0\nflags:\t012000000\nmnt_id:\t24\nino:\t1066\n"
+        ));
+        // O_RDWR | O_CLOEXEC (the field server's /dev/uhid), O_WRONLY | O_NONBLOCK.
+        assert!(!fdinfo_path_only(
+            "pos:\t0\nflags:\t02000002\nmnt_id:\t24\nino:\t1066\n"
+        ));
+        assert!(!fdinfo_path_only("pos:\t0\nflags:\t04001\n"));
+        // No flags line, or one that is not octal, proves nothing.
+        assert!(!fdinfo_path_only("pos:\t0\n"));
+        assert!(!fdinfo_path_only("flags:\tsomething\n"));
+    }
+
+    #[test]
+    fn a_leaving_products_holders_are_named_by_file_name_and_user_id_only() {
+        const OURS: &str = "/opt/arcen/bin/arcen-pier";
+        let holders = [
+            creator(10, Some(OURS)),
+            InputCreator {
+                holds: model::HeldInterfaces {
+                    uinput: false,
+                    uhid: true,
+                },
+                uid: Some(1001),
+                ..creator(20, Some("/usr/lib/remote-product/server"))
+            },
+            InputCreator {
+                holds: model::HeldInterfaces {
+                    uinput: true,
+                    uhid: false,
+                },
+                uid: None,
+                ..creator(30, Some("/home/artist/bin/typer (deleted)"))
+            },
+            InputCreator {
+                uid: Some(1000),
+                ..creator(40, None)
+            },
+        ];
+        assert_eq!(
+            outside_holder_accounts(&holders, Some(OURS)),
+            "server (uid 1001; uhid), typer (uid unreadable; uinput), \
+             unreadable (uid 1000; uinput, uhid)"
+        );
+        assert_eq!(
+            real_user_id("Name:\tx\nUid:\t1000\t0\t0\t0\nGid:\t0\n"),
+            Some(1000)
+        );
+        assert_eq!(real_user_id("Name:\tx\n"), None);
     }
 
     #[test]

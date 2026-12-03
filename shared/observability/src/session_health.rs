@@ -34,14 +34,16 @@ use arcen_telemetry::{
 
 /// Logs a change of the rate a Pier holds a session at (the shared
 /// `arcen_media::video::HostRateGovernor`): `reason` is its token
-/// (`host_shortfall` with the encoded and delivered counts that showed it,
-/// or `probe`). A rate below the session's is never silent.
+/// (`host_shortfall` with the encoded and delivered counts that showed it
+/// and the encode loop's working time in that second, `busy_ms`, where it
+/// reports it; or `probe`). A rate below the session's is never silent.
 pub fn log_governed_frame_rate(
     fps: u32,
     previous_fps: u32,
     session_fps: u32,
     reason: &str,
     counts: Option<(u32, u32)>,
+    busy_ms: Option<u32>,
 ) {
     let (encoded_fps, source_fps) = counts.unzip();
     if counts.is_some() {
@@ -52,9 +54,10 @@ pub fn log_governed_frame_rate(
             session_fps,
             encoded_fps,
             source_fps,
+            busy_ms,
             fps_basis = reason,
-            "the host encoded below the session's frame rate while its capture delivered it; \
-             lowering the rate until it holds"
+            "the host's encoder was busy and encoded below the session's frame rate while its \
+             capture delivered it; lowering the rate until it holds"
         );
     } else {
         tracing::info!(
@@ -133,6 +136,10 @@ pub struct HostCounters {
     /// still one is critical, whatever the totals. `0` where the Pier has no
     /// per-output counts.
     pub stalled_outputs: u32,
+    /// The first of [`Self::stalled_outputs`], named
+    /// ([`crate::MonitorRates::stalled_stream`]), so the `HEALTH_CRITICAL` it
+    /// raises says which monitor stalled.
+    pub stalled_stream: Option<arcen_telemetry::StalledStream>,
     /// The window's whole frame-rate target when the outputs run at their
     /// own rates: the sum of each output's
     /// ([`arcen_telemetry::OutputsContent::fps_target`]). `0` reads as the
@@ -385,6 +392,8 @@ impl SessionHealth {
         sample.fps_warmup = fps_warmup;
         sample.fps_streams = streams;
         sample.fps_stalled_streams = Some(counters.stalled_outputs).filter(|stalled| *stalled > 0);
+        // Read only under the stalled-stream rule (`fps_stalled_streams`).
+        sample.stalled_stream = counters.stalled_stream;
         sample.fps_content = match counters.content {
             ContentEvidence::Rate(rate) => rate,
             ContentEvidence::Offered { proven, .. } => sample.fps_content.filter(|_| proven),
@@ -845,7 +854,67 @@ fn transition_fields(
     if let Some(threshold) = threshold {
         let _ = fields.insert("threshold", FieldValue::Integer(i64::from(threshold)));
     }
+    insert_health_value_context(&mut fields, cause, sample);
+    if cause == HealthCause::Loss && selected == HealthSideKind::ClientExperience {
+        insert_unpresented_counts(&mut fields, sample);
+    }
     fields
+}
+
+/// The optional fields that say how to read a health event's `value`: its
+/// unit (`unpresented` and `loss` are basis points), and for frame rate the
+/// rule that judged it and, under the stalled-stream rule, the monitor that
+/// stalled and the content rate that proved it was changing. Shared by the
+/// Pier's events and the Deck's.
+pub fn insert_health_value_context(
+    fields: &mut StructuredFields,
+    cause: HealthCause,
+    sample: &QosSample,
+) {
+    let _ = fields.insert(
+        "value_unit",
+        FieldValue::String(cause.value_unit().to_owned()),
+    );
+    if cause != HealthCause::Fps {
+        return;
+    }
+    let Some(rule) = arcen_telemetry::fps_rule(sample) else {
+        return;
+    };
+    let _ = fields.insert("fps_rule", FieldValue::String(rule.token().to_owned()));
+    if rule == arcen_telemetry::FpsRule::StalledStream {
+        if let Some(stream) = sample.stalled_stream {
+            let _ = fields.insert(
+                "session_monitor_id",
+                FieldValue::Integer(i64::from(stream.session_monitor_id)),
+            );
+            if let Some(content) = stream.fps_content {
+                let _ = fields.insert("fps_content", FieldValue::Integer(i64::from(content)));
+            }
+        }
+    }
+}
+
+/// The client's frame counts an `unpresented` value was judged on
+/// (`frames_decoded`, `frames_presented`, `frames_superseded`,
+/// `frames_submitted_untimed`), so a level-0 log says whether the frames
+/// were superseded, returned untimed or lost (#497). Only for the client
+/// side's `unpresented` (cause [`HealthCause::Loss`]); counts the sample
+/// does not carry are left out.
+pub fn insert_unpresented_counts(fields: &mut StructuredFields, sample: &QosSample) {
+    for (key, value) in [
+        ("frames_decoded", sample.frames_decoded),
+        ("frames_presented", sample.frames_presented),
+        ("frames_superseded", sample.frames_superseded),
+        ("frames_submitted_untimed", sample.frames_submitted_untimed),
+    ] {
+        if let Some(value) = value {
+            let _ = fields.insert(
+                key,
+                FieldValue::Integer(i64::try_from(value).unwrap_or(i64::MAX)),
+            );
+        }
+    }
 }
 
 /// Keeps the worse of `worst` and a newly committed state, with the cause
@@ -907,7 +976,7 @@ fn cause_value_threshold(
     let critical = state == HealthState::Critical;
     match cause {
         HealthCause::Fps => (
-            sample.fps_actual.unwrap_or(0),
+            arcen_telemetry::fps_value(sample),
             arcen_telemetry::fps_threshold(sample, targets, state),
         ),
         HealthCause::Rtt => (

@@ -26,7 +26,9 @@ impl<'a> RegionCoordinateTransformer<'a> {
     ///
     /// Logical membership is exclusive at the right and bottom extents. The
     /// first and last representable logical coordinates map to pixel indices
-    /// zero and `extent - 1`.
+    /// zero and `extent - 1`. A stream padded past its desktop
+    /// ([`arcen_media::AppliedRegionDescriptor::padded_to_even`]) maps its
+    /// padding onto the desktop's last column or row.
     ///
     /// # Errors
     ///
@@ -47,6 +49,12 @@ impl<'a> RegionCoordinateTransformer<'a> {
         let max_x = i64::from(physical.width() - 1);
         let max_y = i64::from(physical.height() - 1);
         let (x, y) = transform_forward(region.descriptor().transform(), x, y, max_x, max_y);
+        // A stream that pads its desktop to even (`StreamPadding`) is one
+        // column or row wider than the desktop: its padding maps onto the
+        // desktop's last column or row, every other pixel onto itself.
+        let footprint = region.applied_rect().size();
+        let x = x.min(i64::from(footprint.width()) - 1);
+        let y = y.min(i64::from(footprint.height()) - 1);
         let origin = region.applied_rect().origin();
         Ok(AppliedPoint::new(
             checked_add(origin.x, x)?,

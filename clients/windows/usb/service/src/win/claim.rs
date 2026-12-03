@@ -198,6 +198,9 @@ pub(crate) fn claim(
     package: &Package,
     instance: &str,
 ) -> Result<String, String> {
+    if let Some(reason) = super::common::system_refusal() {
+        return Err(reason);
+    }
     let prior = devices::driver_inf(instance)?;
     let prior_is_arcen = prior
         .as_deref()

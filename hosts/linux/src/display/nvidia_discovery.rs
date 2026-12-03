@@ -4,6 +4,17 @@
 //!
 //! The pure parser/ranker lives in `arcen_outputs`; this module only starts a
 //! short-lived Xorg probe and reads its log.
+//!
+//! An Xorg server on `seat0` always activates the virtual terminal it runs
+//! on, and the probe's `-novtswitch` keeps it from switching back when it
+//! ends (Xorg 1.20 `lnx_init.c`: `switch_to` in `xf86OpenConsole`, the
+//! `autoVTSwitch` test in `xf86CloseConsole`). So the probe is given the
+//! free terminal it would have taken itself (`vtN`), stopped with `SIGTERM`
+//! so it hands that terminal back in text mode, and the terminal that was
+//! in front before is brought back when the shared
+//! [`arcen_session::foreground_vt::after_probe`] says the probe left its own
+//! in front (#519). A restarted Pier reuses this boot's result instead of
+//! probing again while the probe would be the same.
 
 use std::fs;
 use std::io;
@@ -13,12 +24,19 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arcen_media::MAX_MULTI_MONITOR_COUNT;
+use arcen_session::foreground_vt::{self, ProbeVtAfter};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::cli::Config;
 
 const PROBE_DISPLAY: &str = ":97";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the probe may take to close after `SIGTERM` (restoring its
+/// terminal's text mode and keyboard) before it is killed.
+const PROBE_STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long the switch back to the terminal that was in front may take.
+const VT_RESTORE_WAIT: Duration = Duration::from_secs(2);
 const DISCOVERY_CACHE_FILE: &str = "nvidia-heads.json";
 const DISCOVERY_CACHE_VERSION: u8 = 1;
 
@@ -32,6 +50,9 @@ pub struct NvidiaHeadDiscovery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverySource {
     Probe,
+    /// An earlier probe of this boot, with the same Pier build, Xorg and
+    /// probe configuration.
+    BootCache,
 }
 
 #[derive(Debug, Error)]
@@ -65,6 +86,12 @@ struct DiscoveryCache {
     version: u8,
     heads: Vec<String>,
     log_path: String,
+    /// The boot the probe ran in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
+    /// [`probe_key`] of the probe that found the heads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe_key: Option<String>,
 }
 
 /// Settles the start-time heads (configured, probed, or this boot's cache)
@@ -101,7 +128,7 @@ fn discover_startup_heads(config: &mut Config) {
             // this boot (the cache lives under /run): once that X server
             // ends, a sign-in that starts a login session still has heads
             // to offer and create.
-            let cached = load_cache(&discovery_dir(config));
+            let cached = load_cache(&discovery_dir(config), boot_id().as_deref());
             tracing::info!(
                 target: crate::logging::target::SESSION,
                 x_server_pid = pid,
@@ -184,14 +211,36 @@ fn run_xorg_probe(
 ) -> Result<NvidiaHeadDiscovery, DiscoveryError> {
     let template = read_trusted_template(&config.xorg_config_template)?;
     let (template, _gpu) = resolve_xorg_template_gpu(&config.xorg_config_template, &template);
+    let probe_config = probe_template(&template);
+    let boot = boot_id();
+    let key = probe_key(
+        &crate::build_identity().build_id,
+        &config.xorg_bin,
+        &probe_config,
+    );
+    if let Some(boot) = boot.as_deref() {
+        if let Some((heads, log_path)) = load_boot_cache(discovery_dir, boot, &key) {
+            return Ok(NvidiaHeadDiscovery {
+                heads,
+                source: DiscoverySource::BootCache,
+                log_path,
+            });
+        }
+    }
     let probe_config_path = discovery_dir.join("nvidia-head-probe-xorg.conf");
-    fs::write(&probe_config_path, probe_template(&template))
+    fs::write(&probe_config_path, probe_config)
         .map_err(|error| DiscoveryError::WriteTemplate(probe_config_path.clone(), error))?;
     let _ = fs::set_permissions(&probe_config_path, fs::Permissions::from_mode(0o600));
 
     let log_path = discovery_dir.join(format!("nvidia-head-probe-{}.log", timestamp_secs()));
-    let mut child = Command::new(&config.xorg_bin)
-        .arg(PROBE_DISPLAY)
+    let vt_before = super::console_vt::foreground();
+    let probe_vt = super::console_vt::free();
+    let mut probe = Command::new(&config.xorg_bin);
+    probe.arg(PROBE_DISPLAY);
+    if let Some(vt) = probe_vt {
+        probe.arg(format!("vt{vt}"));
+    }
+    let mut child = probe
         .arg("-config")
         .arg(&probe_config_path)
         .arg("-logfile")
@@ -212,14 +261,12 @@ fn run_xorg_probe(
             break;
         }
         if start.elapsed() >= PROBE_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    stop_probe(&mut child);
+    restore_foreground_vt(vt_before, probe_vt);
 
     let log = fs::read_to_string(&log_path)
         .map_err(|error| DiscoveryError::ReadLog(log_path.clone(), error))?;
@@ -227,12 +274,71 @@ fn run_xorg_probe(
     if heads.is_empty() {
         return Err(DiscoveryError::NoHeads);
     }
-    store_cache(discovery_dir, &heads, &log_path);
+    store_cache(discovery_dir, &heads, &log_path, boot.as_deref(), &key);
     Ok(NvidiaHeadDiscovery {
         heads,
         source: DiscoverySource::Probe,
         log_path,
     })
+}
+
+/// Ends the probe: `SIGTERM` first, so Xorg closes its terminal (text mode,
+/// the keyboard mode it found, `VT_AUTO`), then `SIGKILL` after
+/// [`PROBE_STOP_GRACE`].
+fn stop_probe(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+        }
+        let deadline = Instant::now() + PROBE_STOP_GRACE;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Brings back the terminal that was in front before the probe, when the
+/// shared decision says the probe left its own in front.
+fn restore_foreground_vt(before: Option<u32>, probe_vt: Option<u32>) {
+    let now = super::console_vt::foreground();
+    let decision = foreground_vt::after_probe(before, probe_vt, now);
+    match decision {
+        ProbeVtAfter::Restore { to, from } => {
+            let restored = super::console_vt::activate(to, VT_RESTORE_WAIT);
+            if restored {
+                tracing::info!(
+                    target: crate::logging::target::SESSION,
+                    restored_vt = to,
+                    probe_vt = from,
+                    "NVIDIA head probe: the virtual terminal that was in front before it is in front again"
+                );
+            } else {
+                tracing::warn!(
+                    target: crate::logging::target::SESSION,
+                    vt = to,
+                    probe_vt = from,
+                    foreground_vt = ?super::console_vt::foreground(),
+                    "NVIDIA head probe: the virtual terminal that was in front before it could not be brought back"
+                );
+            }
+        }
+        ProbeVtAfter::Unchanged => {}
+        ProbeVtAfter::MovedByOther { .. }
+        | ProbeVtAfter::Unattributed { .. }
+        | ProbeVtAfter::Unknown => tracing::info!(
+            target: crate::logging::target::SESSION,
+            outcome = decision.label(),
+            vt_before = ?before,
+            probe_vt = ?probe_vt,
+            foreground_vt = ?now,
+            "NVIDIA head probe: the virtual terminal in front is left as it is"
+        ),
+    }
 }
 
 /// Reads the template the probe's root Xorg will load, under the launcher's
@@ -393,11 +499,19 @@ fn probe_template(template: &str) -> String {
     )
 }
 
-fn store_cache(discovery_dir: &Path, heads: &[String], log_path: &Path) {
+fn store_cache(
+    discovery_dir: &Path,
+    heads: &[String],
+    log_path: &Path,
+    boot_id: Option<&str>,
+    probe_key: &str,
+) {
     let cache = DiscoveryCache {
         version: DISCOVERY_CACHE_VERSION,
         heads: heads.to_vec(),
         log_path: log_path.display().to_string(),
+        boot_id: boot_id.map(str::to_owned),
+        probe_key: Some(probe_key.to_owned()),
     };
     let Ok(bytes) = serde_json::to_vec_pretty(&cache) else {
         return;
@@ -406,22 +520,72 @@ fn store_cache(discovery_dir: &Path, heads: &[String], log_path: &Path) {
 }
 
 /// The heads an earlier probe of this boot found (`store_cache`), when the
-/// cache is Arcen's and every head is an NVIDIA `DFP-N` token.
-fn load_cache(discovery_dir: &Path) -> Option<Vec<String>> {
+/// cache is Arcen's, every head is an NVIDIA `DFP-N` token, and it does not
+/// name another boot.
+fn load_cache(discovery_dir: &Path, boot_id: Option<&str>) -> Option<Vec<String>> {
     let text = fs::read_to_string(discovery_dir.join(DISCOVERY_CACHE_FILE)).ok()?;
-    cached_heads(&text)
+    cached_heads(&text, boot_id)
 }
 
-fn cached_heads(text: &str) -> Option<Vec<String>> {
-    let cache: DiscoveryCache = serde_json::from_str(text).ok()?;
-    let mut heads = cache.heads;
-    heads.truncate(MAX_MULTI_MONITOR_COUNT);
+fn cached_heads(text: &str, boot_id: Option<&str>) -> Option<Vec<String>> {
+    parse_cache(text)
+        .filter(|cache| match (cache.boot_id.as_deref(), boot_id) {
+            (Some(cached), Some(boot)) => cached == boot,
+            _ => true,
+        })
+        .map(|cache| cache.heads)
+}
+
+/// The heads a probe of boot `boot_id` with the same [`probe_key`] found:
+/// probing again would ask the same driver the same question.
+fn load_boot_cache(
+    discovery_dir: &Path,
+    boot_id: &str,
+    probe_key: &str,
+) -> Option<(Vec<String>, PathBuf)> {
+    let text = fs::read_to_string(discovery_dir.join(DISCOVERY_CACHE_FILE)).ok()?;
+    boot_cached_heads(&text, boot_id, probe_key)
+}
+
+fn boot_cached_heads(text: &str, boot_id: &str, probe_key: &str) -> Option<(Vec<String>, PathBuf)> {
+    parse_cache(text)
+        .filter(|cache| {
+            cache.boot_id.as_deref() == Some(boot_id)
+                && cache.probe_key.as_deref() == Some(probe_key)
+        })
+        .map(|cache| (cache.heads, PathBuf::from(cache.log_path)))
+}
+
+fn parse_cache(text: &str) -> Option<DiscoveryCache> {
+    let mut cache: DiscoveryCache = serde_json::from_str(text).ok()?;
+    cache.heads.truncate(MAX_MULTI_MONITOR_COUNT);
     (cache.version == DISCOVERY_CACHE_VERSION
-        && !heads.is_empty()
-        && heads
+        && !cache.heads.is_empty()
+        && cache
+            .heads
             .iter()
             .all(|head| arcen_outputs::is_nvidia_dfp_head_token(head)))
-    .then_some(heads)
+    .then_some(cache)
+}
+
+/// What decides a probe's answer: the Pier build (its parser), the Xorg
+/// binary and the configuration the probe loads.
+fn probe_key(build_id: &str, xorg_bin: &Path, probe_config: &str) -> String {
+    let mut digest = Sha256::new();
+    for part in [
+        build_id.as_bytes(),
+        xorg_bin.as_os_str().as_encoded_bytes(),
+        probe_config.as_bytes(),
+    ] {
+        digest.update((part.len() as u64).to_le_bytes());
+        digest.update(part);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`).
+fn boot_id() -> Option<String> {
+    crate::session::wayland::boot_id()
 }
 
 /// A running X server (`Xorg`/`X`), by its process id.
@@ -450,28 +614,75 @@ fn timestamp_secs() -> u64 {
 mod tests {
     use super::*;
 
+    fn cache(version: u8, heads: &[&str], boot_id: Option<&str>, key: Option<&str>) -> String {
+        serde_json::to_string(&DiscoveryCache {
+            version,
+            heads: heads.iter().map(|head| (*head).to_owned()).collect(),
+            log_path: "/run/arcen/sessions/discovery/probe.log".to_owned(),
+            boot_id: boot_id.map(str::to_owned),
+            probe_key: key.map(str::to_owned),
+        })
+        .expect("json")
+    }
+
+    fn heads(heads: &[&str]) -> Vec<String> {
+        heads.iter().map(|head| (*head).to_owned()).collect()
+    }
+
     #[test]
     fn a_restarted_pier_reads_this_boots_discovered_heads() {
-        let cache = |version: u8, heads: &[&str]| {
-            serde_json::to_string(&DiscoveryCache {
-                version,
-                heads: heads.iter().map(|head| (*head).to_owned()).collect(),
-                log_path: "/run/arcen/sessions/discovery/probe.log".to_owned(),
-            })
-            .expect("json")
-        };
+        let field = ["DFP-0", "DFP-2", "DFP-4", "DFP-6"];
         assert_eq!(
-            cached_heads(&cache(1, &["DFP-0", "DFP-2", "DFP-4", "DFP-6"])),
-            Some(
-                ["DFP-0", "DFP-2", "DFP-4", "DFP-6"]
-                    .map(str::to_owned)
-                    .to_vec()
-            )
+            cached_heads(&cache(1, &field, None, None), Some("boot-a")),
+            Some(heads(&field))
         );
-        assert_eq!(cached_heads(&cache(2, &["DFP-0"])), None);
-        assert_eq!(cached_heads(&cache(1, &[])), None);
-        assert_eq!(cached_heads(&cache(1, &["DFP-0", "DP-1"])), None);
-        assert_eq!(cached_heads("{"), None);
+        assert_eq!(
+            cached_heads(&cache(1, &field, Some("boot-a"), None), Some("boot-a")),
+            Some(heads(&field))
+        );
+        assert_eq!(
+            cached_heads(&cache(1, &field, Some("boot-a"), None), Some("boot-b")),
+            None
+        );
+        assert_eq!(cached_heads(&cache(2, &["DFP-0"], None, None), None), None);
+        assert_eq!(cached_heads(&cache(1, &[], None, None), None), None);
+        assert_eq!(
+            cached_heads(&cache(1, &["DFP-0", "DP-1"], None, None), None),
+            None
+        );
+        assert_eq!(cached_heads("{", None), None);
+        // A cache written before boot ids were recorded still parses.
+        let legacy = r#"{"version":1,"heads":["DFP-0"],"log_path":"/run/x.log"}"#;
+        assert_eq!(
+            cached_heads(legacy, Some("boot-a")),
+            Some(heads(&["DFP-0"]))
+        );
+    }
+
+    #[test]
+    fn a_restart_reuses_the_probe_of_this_boot_instead_of_probing_again() {
+        let key = probe_key("build-1", Path::new("/usr/libexec/Xorg"), "conf");
+        let stored = cache(1, &["DFP-0", "DFP-1"], Some("boot-a"), Some(&key));
+        assert_eq!(
+            boot_cached_heads(&stored, "boot-a", &key),
+            Some((
+                heads(&["DFP-0", "DFP-1"]),
+                PathBuf::from("/run/arcen/sessions/discovery/probe.log")
+            ))
+        );
+        // Another boot, or a probe that would differ, probes again.
+        assert_eq!(boot_cached_heads(&stored, "boot-b", &key), None);
+        for other in [
+            probe_key("build-2", Path::new("/usr/libexec/Xorg"), "conf"),
+            probe_key("build-1", Path::new("/usr/bin/Xorg"), "conf"),
+            probe_key("build-1", Path::new("/usr/libexec/Xorg"), "conf2"),
+        ] {
+            assert_ne!(other, key);
+            assert_eq!(boot_cached_heads(&stored, "boot-a", &other), None);
+        }
+        // A cache that does not record its boot or probe is never reused.
+        let legacy = cache(1, &["DFP-0"], None, None);
+        assert_eq!(boot_cached_heads(&legacy, "boot-a", &key), None);
     }
 
     #[test]

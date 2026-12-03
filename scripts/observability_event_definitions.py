@@ -251,6 +251,17 @@ EVENT_DEFINITIONS = {
         (("reason_class", STRING),),
         (("attachment", STRING), ("remote_client", STRING)),
     ),
+    # Level 0. A connection ended before its client sent a sign-in (a Deck's
+    # connection test, a closed sign-in, a lost connection): not a failed
+    # authentication (#503).
+    1110: _event(
+        "SESSION_PREAUTH_END",
+        0,
+        "info",
+        "machine_authentication",
+        "succeeded",
+        (("stage", STRING), ("reason_class", STRING)),
+    ),
     1200: _event(
         "DISPLAY_ARMED",
         2,
@@ -593,7 +604,17 @@ EVENT_DEFINITIONS = {
         "health",
         "started",
         (("dominant_cause", STRING), ("value", INTEGER)),
-        (("threshold", INTEGER),),
+        (
+            ("threshold", INTEGER),
+            ("value_unit", STRING),
+            ("fps_rule", STRING),
+            ("session_monitor_id", INTEGER),
+            ("fps_content", INTEGER),
+            ("frames_decoded", INTEGER),
+            ("frames_presented", INTEGER),
+            ("frames_superseded", INTEGER),
+            ("frames_submitted_untimed", INTEGER),
+        ),
     ),
     1802: _event(
         "HEALTH_CRITICAL",
@@ -602,7 +623,17 @@ EVENT_DEFINITIONS = {
         "health",
         "failed",
         (("dominant_cause", STRING), ("value", INTEGER)),
-        (("threshold", INTEGER),),
+        (
+            ("threshold", INTEGER),
+            ("value_unit", STRING),
+            ("fps_rule", STRING),
+            ("session_monitor_id", INTEGER),
+            ("fps_content", INTEGER),
+            ("frames_decoded", INTEGER),
+            ("frames_presented", INTEGER),
+            ("frames_superseded", INTEGER),
+            ("frames_submitted_untimed", INTEGER),
+        ),
     ),
     1803: _event(
         "HEARTBEAT_LOST",
@@ -631,6 +662,7 @@ EVENT_DEFINITIONS = {
             ("profile_name", STRING),
             ("profile_source", STRING),
         ),
+        (("multi_monitor", STRING), ("log_policy", STRING)),
     ),
     1806: _event(
         "HEALTH_SNAPSHOT",

@@ -414,12 +414,21 @@ below).
 
 ## Clipboard redirection
 
-No-auth/shared-display sessions advertise Disabled. Only an authenticated
-dedicated-Xorg `SessionLease` can negotiate exact clipboard v1. After
-ClientHello, Pier launches `arcen-pier session-agent --clipboard-agent`
-through the lease's validated identity/environment with stdin/stdout pipes,
+No-auth/shared-display sessions, and a console another remote-desktop product
+owns (ADR 0025 §8), advertise Disabled. An authenticated X11 `SessionLease`
+on the dedicated Xorg display, or on the account's own joined console session
+(ADR 0025: a GDM session or Arcen's login session, on the display and
+authority file its own processes name), can negotiate exact clipboard v1.
+After ClientHello, Pier launches `arcen-pier session-agent --clipboard-agent`
+as the session's user (never root) through the lease's validated
+identity/environment with stdin/stdout pipes,
 stderr-only logs, parent-death/process-group teardown, and bounded raw WebSocket
-framing. READY binds pid/uid/username/DISPLAY and XFixes 5+.
+framing. READY binds pid/uid/username/DISPLAY and XFixes 5+. A child that
+cannot start, or whose bridge is lost mid-attachment, ends the attachment on
+a dedicated display; on a joined console (the desktop the user already had)
+it turns the clipboard off for that attachment (`clipboard_bridge_unavailable`
+at start, `clipboard_bridge_lost` later, the child stopped and reaped at the
+end), as on Wayland.
 
 Root Pier owns policy, Deck framing, and validation. The user child owns one
 hidden X11 window, CLIPBOARD/TARGETS/TIMESTAMP/text/image/INCR atoms, XFixes
@@ -435,7 +444,10 @@ leases may remain. A resumed attachment re-negotiates and starts fresh bounded
 clipboard state without altering display/timezone/media ownership.
 
 Rules shared with every Linux bridge:
-- Eligibility comes from the shared `ClipboardHostFacts`.
+- Eligibility comes from the shared `ClipboardHostFacts` (`ClipboardDesktop`:
+  dedicated, the account's joined console, another product's console, or
+  unproven). An ineligible session logs `clipboard_not_eligible` with the
+  shared reason at attach.
 - Negotiation uses the shared `ClipboardNegotiation`. Bridges receive the
   negotiated directions in the policy message.
 - Target choice, latin-1 conversion and validation come from
@@ -630,8 +642,9 @@ mutually exclusive with `logging.level` — configuring both is rejected. A
 deployment may raise this (for example to `Level2`, `Info`) for live
 verification; that override is **not** baked into the
 packaged default and must be set explicitly per-deployment. Retention days is
-unchanged and still normalized to 7–100 days; the packaged logrotate policy
-still owns the 32 MiB/daily rotation trigger. The canonical file is JSON
+unchanged and still normalized to 7–100 days; the Pier rotates the managed
+log at `logging.rotate_mb` (32 MiB by default) and the packaged logrotate
+policy adds the daily rotation. The canonical file is JSON
 Lines (one `ValidatedLifecycleEvent`-or-log-record JSON object per line).
 `ARCEN_LOG` remains the highest-priority fine-grained filter.
 
@@ -1038,7 +1051,9 @@ Multi-monitor (up to 4 NVIDIA heads) is wired end-to-end. By default the
 Pier discovers the driver's `DFP-N` roster from a short startup Xorg probe,
 ranks heads by maximum pixel clock, and advertises only when discovery
 succeeds. `platform.multi_monitor.heads` remains an ordered override;
-`platform.multi_monitor.advertise_enabled: false` is the off switch.
+`multi_monitor.enabled: false` (or the earlier
+`platform.multi_monitor.advertise_enabled: false`) is the off switch, and
+`multi_monitor.max_monitors` caps the offer.
 
 ## Deferred / roadmap
 

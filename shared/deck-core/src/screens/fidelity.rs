@@ -3,7 +3,8 @@
 //! Why a streaming preset or codec is unavailable, in words a user can act
 //! on (PARITY Q-13): the GPU, the exact profile it lacks,
 //! what still works, and what to do about it. One table for both Decks;
-//! only the machine's name and the Windows "Use HDR" hint differ. The
+//! only the machine's name, the Windows "Use HDR" hint and, on Windows 10,
+//! the system as the likely cause ([`crate::client_os`]) differ. The
 //! sentences about the decoder come from
 //! [`crate::decode_report::DecodeReport`], which also decides what a
 //! connection may ask for, so what Settings greys out is what is never
@@ -11,6 +12,7 @@
 
 use super::settings::no_hdr_screen;
 use super::wording::DeckPlatform;
+use crate::client_os::FIDELITY_DECODE_DOCUMENTED_RELEASE;
 use crate::decode_report::{DecodeReport, FIDELITY_PROFILE, adaptive_codecs, profile_name};
 use crate::settings::{StreamingPreset, color_fidelity_codec_label};
 
@@ -72,13 +74,27 @@ fn decoder_reason(
     preset: StreamingPreset,
 ) -> Option<String> {
     let refusal = report.preset_refusal(preset)?;
-    Some(format!(
-        "{refusal} Auto and Speed still work. To use {title}, connect from a {machine} whose \
-         GPU decodes {profile}.",
-        title = preset.title(),
-        machine = platform.machine(),
-        profile = profile_name(FIDELITY_PROFILE),
-    ))
+    let title = preset.title();
+    let machine = platform.machine();
+    let profile = profile_name(FIDELITY_PROFILE);
+    // The system is the likely cause only when HEVC decodes and 4:4:4 does
+    // not; the probe still decides.
+    let caps = &report.capabilities;
+    let os_hint = report
+        .os
+        .fidelity_decode_hint()
+        .filter(|_| caps.h265 && !caps.yuv444);
+    Some(match os_hint {
+        Some(hint) => format!(
+            "{refusal} {hint} Auto and Speed still work. To use {title}, connect from a \
+             {machine} with {FIDELITY_DECODE_DOCUMENTED_RELEASE} or later whose GPU decodes \
+             {profile}."
+        ),
+        None => format!(
+            "{refusal} Auto and Speed still work. To use {title}, connect from a {machine} whose \
+             GPU decodes {profile}."
+        ),
+    })
 }
 
 /// "On this PC, Auto and Speed stream HEVC or H.264. AV1 is not available:
@@ -116,6 +132,7 @@ fn hdr_display_hint(platform: DeckPlatform) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_os::ClientOs;
     use crate::decode::DecodeCapabilities;
     use crate::decode_report::{AV1_PROFILE, DecodeRefusal};
 
@@ -136,6 +153,7 @@ mod tests {
                 DecodeRefusal::not_offered(FIDELITY_PROFILE, "NVIDIA GRID V100D-16Q"),
                 DecodeRefusal::not_offered(AV1_PROFILE, "NVIDIA GRID V100D-16Q"),
             ],
+            os: ClientOs::Unknown,
         }
     }
 
@@ -165,6 +183,51 @@ mod tests {
                  GRID V100D-16Q has no AV1 decoder."
             )
         );
+    }
+
+    #[test]
+    fn on_windows_10_a_missing_4_4_4_decoder_names_the_system_as_the_likely_cause() {
+        let report = DecodeReport {
+            os: ClientOs::Windows { build: 19_045 },
+            ..grid(false)
+        };
+        let reasons = fidelity_availability(DeckPlatform::Pc, true, Some(&report));
+        assert_eq!(
+            reasons.grading.as_deref(),
+            Some(
+                "Grading needs HEVC Main 4:4:4 10-bit decoding. NVIDIA GRID V100D-16Q decodes \
+                 HEVC Main and Main 10, but not 4:4:4. Windows 10 is the likely cause: \
+                 Microsoft documents HEVC 4:4:4 hardware decoding from Windows 11 version \
+                 24H2. Auto and Speed still work. To use Grading, connect from a PC with \
+                 Windows 11 version 24H2 or later whose GPU decodes HEVC Main 4:4:4 10-bit."
+            )
+        );
+        assert!(
+            reasons
+                .hdr
+                .unwrap()
+                .contains("Windows 10 is the likely cause")
+        );
+        // Windows 11, or a GPU with no HEVC at all: the GPU is the reason.
+        let windows_11 = DecodeReport {
+            os: ClientOs::Windows { build: 26_100 },
+            ..grid(false)
+        };
+        assert_eq!(
+            fidelity_availability(DeckPlatform::Pc, true, Some(&windows_11)),
+            fidelity_availability(DeckPlatform::Pc, true, Some(&grid(false)))
+        );
+        let mut no_hevc = report.clone();
+        no_hevc.capabilities.h265 = false;
+        let reasons = fidelity_availability(DeckPlatform::Pc, true, Some(&no_hevc));
+        assert!(!reasons.grading.unwrap().contains("Windows 10"));
+        // A decoder that passed the probe on Windows 10 offers both.
+        let passed = DecodeReport {
+            os: ClientOs::Windows { build: 19_045 },
+            ..grid(true)
+        };
+        let reasons = fidelity_availability(DeckPlatform::Pc, true, Some(&passed));
+        assert_eq!((reasons.grading, reasons.hdr), (None, None));
     }
 
     #[test]

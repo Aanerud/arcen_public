@@ -67,10 +67,10 @@
   "privacy": {
     "desk": "on"
   },
+  "multi_monitor": {
+    "enabled": true
+  },
   "platform": {
-    "input_backend": "auto",
-    "multi_monitor": {
-      "advertise_enabled": true
-    }
+    "input_backend": "auto"
   }
 }

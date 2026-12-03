@@ -82,6 +82,10 @@ jobs:
           python3 -m unittest scripts/test_publication_allowlist.py
           python3 scripts/check_shared_contracts.py --verbose
           bash scripts/ci/check-workspace-boundaries.sh
+      - name: macOS packaging script tests
+        # The Pier's install scripts run against stubbed launchd, so these run
+        # here; tests that need macOS tools skip themselves off macOS.
+        run: python3 -m unittest discover -s packaging/macos/tests
       - name: Verify governed vendored sources
         run: |
           bash scripts/verify-vendored-source.sh opusic-sys-0.7.3-arcen1
@@ -93,10 +97,20 @@ jobs:
           sudo apt-get install -y llvm nasm
           c++ --version
           nasm -v
+      # No `toolchain` input, on purpose: without one the action installs what
+      # rust-toolchain.toml names (the pinned channel, clippy and rustfmt) and
+      # sets no override. Naming `stable` here would override the pin and test
+      # with a compiler no release host uses.
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      - name: Prove the toolchain is the pinned one
+        run: |
+          pinned="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          active="$(rustc --version | cut -d' ' -f2)"
+          echo "rust-toolchain.toml: ${pinned:-<none>}, rustc: $active"
+          if [ -z "$pinned" ] || [ "$pinned" != "$active" ]; then
+            echo "CI must build with the toolchain pinned in rust-toolchain.toml" >&2
+            exit 1
+          fi
       - name: Format check (whole workspace)
         run: cargo fmt --all --check
       - name: Test the pure/shared crates

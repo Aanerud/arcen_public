@@ -32,10 +32,12 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use arcen_protocol::lanes::{
-    LaneAttachment, LaneAttachmentBinding, LaneAttachmentMsg, LaneContractError, LaneEndpoint,
-    LaneRole, LaneRoleSet, PeerTransportMismatch, SESSION_CLOSED_CLOSE_CODE,
-    SESSION_CLOSED_CLOSE_REASON, SessionRecord, SessionRecordError,
+    CONNECTION_TEST_CLOSE_CODE, CONNECTION_TEST_CLOSE_REASON, LaneAttachment,
+    LaneAttachmentBinding, LaneAttachmentMsg, LaneContractError, LaneEndpoint, LaneRole,
+    LaneRoleSet, PeerTransportMismatch, SESSION_CLOSED_CLOSE_CODE, SESSION_CLOSED_CLOSE_REASON,
+    SessionRecord, SessionRecordError,
 };
+use arcen_telemetry::lifecycle_fields::PreauthEnd;
 use bytes::Bytes;
 use quinn::{Connection, ConnectionError, VarInt};
 use tokio::sync::watch;
@@ -943,6 +945,44 @@ pub fn closed_in_order(connection: &Connection) -> bool {
     )
 }
 
+/// Why a connection ended before its peer sent a sign-in, from its QUIC
+/// close reason.
+///
+/// Call it only for a departure: the connection was lost
+/// ([`LaneExit::ConnectionLost`]), or its control lane ended cleanly (the
+/// peer finished it or sent a close record), when `close` may still be
+/// `None` because the connection is open. A lane that failed while the
+/// connection stayed up (a reset, a partial, oversized or malformed frame)
+/// has no close reason either, and is no departure: the caller must not
+/// ask.
+///
+/// A Deck's connection test reads the greeting and closes with
+/// [`CONNECTION_TEST_CLOSE_CODE`] (Decks up to 0.22: code 0 and
+/// [`CONNECTION_TEST_CLOSE_REASON`]); any other application close, or a
+/// transport close without an error, is the client leaving; the rest is a
+/// lost connection. None of them is a failed authentication (#503).
+#[must_use]
+pub fn preauth_end(close: Option<&ConnectionError>) -> PreauthEnd {
+    match close {
+        None => PreauthEnd::ClientClosed,
+        Some(ConnectionError::ApplicationClosed(close)) => {
+            let legacy_test = close.error_code == VarInt::from_u32(0)
+                && close.reason.as_ref() == CONNECTION_TEST_CLOSE_REASON;
+            if close.error_code == VarInt::from_u32(CONNECTION_TEST_CLOSE_CODE) || legacy_test {
+                PreauthEnd::ConnectionTest
+            } else {
+                PreauthEnd::ClientClosed
+            }
+        }
+        Some(ConnectionError::ConnectionClosed(close))
+            if close.error_code == quinn::TransportErrorCode::NO_ERROR =>
+        {
+            PreauthEnd::ClientClosed
+        }
+        Some(_) => PreauthEnd::ConnectionLost,
+    }
+}
+
 /// The control lane of one connection as a `Stream` of received
 /// [`SessionRecord`]s and a `Sink` of records to send, so a product's
 /// existing session code (authentication, hello, attachment dispatch) runs
@@ -1172,5 +1212,39 @@ impl futures_sink::Sink<SessionRecord> for SessionLaneSocket {
         let _ = std::task::ready!(self.as_mut().poll_flush(context));
         self.sender.finish();
         std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn application_close(code: u32, reason: &'static [u8]) -> ConnectionError {
+        ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: VarInt::from_u32(code),
+            reason: Bytes::from_static(reason),
+        })
+    }
+
+    #[test]
+    fn a_connection_test_is_told_from_a_deck_leaving_and_from_a_lost_connection() {
+        // Today's Deck, and the 0.22 Decks in the field (code 0).
+        for test in [
+            application_close(CONNECTION_TEST_CLOSE_CODE, CONNECTION_TEST_CLOSE_REASON),
+            application_close(0, CONNECTION_TEST_CLOSE_REASON),
+        ] {
+            assert_eq!(preauth_end(Some(&test)), PreauthEnd::ConnectionTest);
+        }
+        for left in [
+            application_close(SESSION_CLOSED_CLOSE_CODE, SESSION_CLOSED_CLOSE_REASON),
+            application_close(0, b"closed"),
+            application_close(0, b""),
+        ] {
+            assert_eq!(preauth_end(Some(&left)), PreauthEnd::ClientClosed);
+        }
+        assert_eq!(preauth_end(None), PreauthEnd::ClientClosed);
+        for lost in [ConnectionError::TimedOut, ConnectionError::Reset] {
+            assert_eq!(preauth_end(Some(&lost)), PreauthEnd::ConnectionLost);
+        }
     }
 }

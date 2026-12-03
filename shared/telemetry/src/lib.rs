@@ -25,11 +25,12 @@ mod support_bundle;
 pub mod usb_forward;
 
 pub use health::{
-    ContentWindow, FPS_CRITICAL_MIN_SHORTFALL, FPS_QUANTISATION_SLACK, HOST_FPS_WARMUP_MS,
-    HealthAssessment, HealthCause, HealthSide, HealthState, HealthTracker, HealthTrackerError,
-    HealthTransition, HostCounterTotals, HostWindow, HostWindowTracker, IDLE_CONTENT_FPS,
-    NEWEST_WINS_EXCUSED_BASIS_POINTS, OutputsContent, QosSample, QosTargetError, QosTargets,
-    assess_health, fps_expected, fps_threshold, outputs_content, unpresented_basis_points,
+    ContentWindow, FPS_CRITICAL_MIN_SHORTFALL, FPS_DEGRADED_MIN_SHORTFALL, FPS_QUANTISATION_SLACK,
+    FpsRule, HOST_FPS_WARMUP_MS, HealthAssessment, HealthCause, HealthSide, HealthState,
+    HealthTracker, HealthTrackerError, HealthTransition, HostCounterTotals, HostWindow,
+    HostWindowTracker, IDLE_CONTENT_FPS, NEWEST_WINS_EXCUSED_BASIS_POINTS, OutputsContent,
+    QosSample, QosTargetError, QosTargets, StalledStream, assess_health, fps_expected, fps_rule,
+    fps_threshold, fps_value, outputs_content, unpresented_basis_points,
 };
 pub use lifecycle::{
     LIFECYCLE_EVENT_DEFINITIONS, LifecycleEventDefinition, LifecycleEventKind,

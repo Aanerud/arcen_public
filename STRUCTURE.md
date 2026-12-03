@@ -110,7 +110,7 @@ in [`docs/architecture/platform-differences.md`](docs/architecture/platform-diff
 | Path | Is | Owner |
 | --- | --- | --- |
 | `macos/` | macOS Deck (`arcen-deck-macos`): VideoToolbox decode, Metal/egui window, input capture; `usb-helper/` is the privileged USB capture helper; `usb-iousbhost/` is its IOUSBHost capture backend (ADR 0019, not yet used by release builds); `secure-dir/` verifies and pins the root-only directories the helper keeps state in; `SETTINGS.md` documents every setting. | macOS Client |
-| `windows/` | Windows Deck (`arcen-deck-windows`, Windows 11 x64): D3D11 decode, DirectComposition presentation, Win32 window and input; `usb/` is the optional USB component (`arcen-usb-service`, `arcen-usb-prepare`) for Native tablet. | Windows Client (see `clients/windows/AGENTS.md`) |
+| `windows/` | Windows Deck (`arcen-deck-windows`, Windows 11 and Windows 10 22H2, x64): D3D11 decode, DirectComposition presentation, Win32 window and input; `usb/` is the optional USB component (`arcen-usb-service`, `arcen-usb-prepare`) for Native tablet. | Windows Client (see `clients/windows/AGENTS.md`) |
 
 ### `packaging/` — installers and release inputs
 

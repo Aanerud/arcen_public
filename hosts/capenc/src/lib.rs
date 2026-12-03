@@ -61,6 +61,8 @@ mod secure_feed;
 #[cfg(all(any(feature = "nvenc", feature = "software-h264"), windows))]
 pub use secure_feed::{owned_by_local_system, secure_desktop_showing, FeedPoll, LiveFeed};
 #[cfg(all(any(feature = "nvenc", feature = "software-h264"), windows))]
+mod even_pad;
+#[cfg(all(any(feature = "nvenc", feature = "software-h264"), windows))]
 mod wgc;
 #[cfg(windows)]
 mod win;
@@ -1320,6 +1322,25 @@ pub(crate) fn frame_interval_from_fps(fps: u32) -> Duration {
     Duration::from_micros(1_000_000 / u64::from(fps))
 }
 
+/// A stats second's working time (`busy_ms=` on the stats line) from the
+/// loop's summed stage times in milliseconds: the Pier's frame-rate
+/// governor lowers a rate only on proof that the loop itself was busy
+/// (`arcen_media::video::EncoderLoad`), never on uneven frame counts.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) fn busy_ms(stage_ms_sums: &[f64]) -> u64 {
+    let total: f64 = stage_ms_sums
+        .iter()
+        .filter(|ms| ms.is_finite() && **ms > 0.0)
+        .sum();
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a non-negative sum of one second's stage times"
+    )]
+    let busy = total.round() as u64;
+    busy
+}
+
 /// Exits with status 2 when the dispatched path cannot honour the output
 /// arguments (`framed-v2`, `refine=on`).
 #[cfg(any(windows, target_os = "linux"))]
@@ -1501,6 +1522,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_ms_sums_the_loop_stages_and_ignores_unmeasured_ones() {
+        assert_eq!(busy_ms(&[612.4, 0.0, 301.3]), 914);
+        assert_eq!(busy_ms(&[f64::NAN, -3.0, 2.6]), 3);
+        assert_eq!(busy_ms(&[]), 0);
+    }
 
     #[test]
     fn framed_v2_access_units_are_records_even_without_refinement() {

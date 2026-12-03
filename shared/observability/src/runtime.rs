@@ -684,7 +684,25 @@ impl ObservabilityHandle {
         source: impl Into<String>,
         context: LifecycleContext,
     ) -> Result<EmissionReport, RuntimeError> {
-        let mut fields = StructuredFields::default();
+        self.emit_effective_profile_with(profile, source, StructuredFields::default(), context)
+    }
+
+    /// Emits the mandatory effective-profile lifecycle record with the
+    /// record's optional fields in `extra`: a Pier's effective operator
+    /// settings (`multi_monitor`, `log_policy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns schema, clock, sequence, or sink-routing errors, including an
+    /// `extra` field the record does not declare.
+    pub fn emit_effective_profile_with(
+        &self,
+        profile: OperationalProfile,
+        source: impl Into<String>,
+        extra: StructuredFields,
+        context: LifecycleContext,
+    ) -> Result<EmissionReport, RuntimeError> {
+        let mut fields = extra;
         fields
             .insert(
                 "profile_level",
@@ -1580,6 +1598,52 @@ mod tests {
         assert_eq!(value["fields"]["profile_level"], 3);
         assert_eq!(value["fields"]["profile_name"], "debug");
         assert_eq!(value["fields"]["profile_source"], "config_level");
+    }
+
+    #[test]
+    fn effective_profile_carries_a_piers_settings_at_the_critical_floor() {
+        let writer = SharedWriter::default();
+        let runtime = ObservabilityBuilder::new(
+            TelemetryRole::Host,
+            TelemetryComponent::new("pier").expect("component"),
+            TelemetryPlatform::Macos,
+            OperationalProfile::Critical,
+        )
+        .arcen_log(Some("off"))
+        .canonical_writer("json", writer.clone())
+        .build()
+        .expect("runtime");
+        let handle = runtime.handle();
+        let mut settings = StructuredFields::default();
+        settings
+            .insert(
+                "multi_monitor",
+                FieldValue::String("multi_monitor.enabled=true (common)".into()),
+            )
+            .expect("field");
+        let report = handle
+            .emit_effective_profile_with(
+                OperationalProfile::Critical,
+                "production_default",
+                settings,
+                LifecycleContext {
+                    sid: CorrelationId::new("pier-startup").expect("correlation"),
+                    user: None,
+                    host: None,
+                    peer_addr: None,
+                    health_state: None,
+                },
+            )
+            .expect("effective profile");
+        assert_eq!(report.enqueued, 1);
+        handle.flush(Duration::from_secs(1)).expect("flush");
+        let value: serde_json::Value =
+            serde_json::from_slice(&writer.contents()).expect("canonical JSON");
+        assert_eq!(value["event_name"], "EFFECTIVE_PROFILE");
+        assert_eq!(
+            value["fields"]["multi_monitor"],
+            "multi_monitor.enabled=true (common)"
+        );
     }
 
     #[test]

@@ -32,9 +32,11 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 ///
 /// The broker picks a scenario from WTS state: a console session that matches
 /// the account and is not flagged unlocked is classified `Locked`, so it asks
-/// for `UnlockWorkstation`. LogonUI decides independently and does not always
-/// agree — an account can be signed in, not unlocked, and still be fronted by
-/// the welcome / switch-user screen, which is `CPUS_LOGON`. Measured on
+/// for `UnlockWorkstation`. LogonUI decides independently and, since Windows
+/// 10, usually fronts a locked console with the combined sign-in and unlock
+/// scenario, `CPUS_LOGON` ([`ScenarioFit::CombinedSignIn`]) — an
+/// account can be signed in, not unlocked, and still be fronted by
+/// the welcome / switch-user screen. Measured on
 /// pier-windows-software.example.internal, where the broker waited for unlock while the provider logged
 /// `SetUsageScenario: logon`, and the handshake timed out with the provider
 /// connected and verified the whole time.
@@ -59,6 +61,42 @@ pub fn acceptable_scenarios(expected: UsageScenario) -> &'static [UsageScenario]
         UsageScenario::UnlockWorkstation => {
             &[UsageScenario::UnlockWorkstation, UsageScenario::Logon]
         }
+    }
+}
+
+/// How the scenario LogonUI armed the provider for relates to the console
+/// state the broker classified.
+///
+/// Since Windows 10, `CPUS_LOGON` covers both signing in and unlocking:
+/// Microsoft's `CREDENTIAL_PROVIDER_USAGE_SCENARIO` remarks say the two
+/// scenarios "have been combined", and Windows asks for
+/// `CPUS_UNLOCK_WORKSTATION` only where a policy or the session's kind needs
+/// it (fast user switching hidden, a remote session). A locked console
+/// fronted by `Logon` is therefore the ordinary case, not a disagreement: a
+/// field Pier armed `Logon` on 13 of 13 reconnects to its locked session, and
+/// every one unlocked that session (#501).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScenarioFit {
+    /// Exactly the scenario the console state was classified as.
+    Classified,
+    /// A locked console fronted by Windows' combined sign-in and unlock
+    /// scenario (`CPUS_LOGON`).
+    CombinedSignIn,
+    /// A scenario the console state does not admit: never dispatched.
+    Mismatch,
+}
+
+/// How `armed` fits the console classified as `classified` (see
+/// [`ScenarioFit`]). Only a [`ScenarioFit::Mismatch`] is a finding; it is
+/// exactly a scenario [`acceptable_scenarios`] does not list.
+#[must_use]
+pub fn scenario_fit(classified: UsageScenario, armed: UsageScenario) -> ScenarioFit {
+    if armed == classified {
+        ScenarioFit::Classified
+    } else if acceptable_scenarios(classified).contains(&armed) {
+        ScenarioFit::CombinedSignIn
+    } else {
+        ScenarioFit::Mismatch
     }
 }
 
@@ -299,6 +337,10 @@ pub enum FirstLoginError {
     /// The sealed push failed, was rejected by the peer check, or the provider
     /// reported it did not arm.
     PushFailed(String),
+    /// The credential was dispatched to the provider, but its acknowledgement
+    /// was lost or failed: the provider may hold it, and Windows may still
+    /// complete the sign-in.
+    Unconfirmed(String),
     /// Winlogon did not produce a SID-matching unlocked session in time.
     SessionTimeout,
     /// A WTS re-binding probe returned a hard error.
@@ -317,6 +359,9 @@ impl std::fmt::Display for FirstLoginError {
             }
             Self::Payload(detail) => write!(f, "credential could not be prepared: {detail}"),
             Self::PushFailed(detail) => write!(f, "credential handoff failed: {detail}"),
+            Self::Unconfirmed(detail) => {
+                write!(f, "credential handoff was not acknowledged: {detail}")
+            }
             Self::SessionTimeout => {
                 f.write_str("timed out waiting for the interactive session to be created")
             }
@@ -629,7 +674,37 @@ mod tests {
 
 #[cfg(test)]
 mod scenario_policy_tests {
-    use super::{acceptable_scenarios, UsageScenario};
+    use super::{acceptable_scenarios, scenario_fit, ScenarioFit, UsageScenario};
+
+    #[test]
+    fn a_locked_console_fronted_by_the_combined_sign_in_is_no_mismatch() {
+        // #501: every reconnect to the field Pier's locked session armed
+        // `Logon` and unlocked the session; the broker logged each one as a
+        // disagreement.
+        assert_eq!(
+            scenario_fit(UsageScenario::UnlockWorkstation, UsageScenario::Logon),
+            ScenarioFit::CombinedSignIn
+        );
+        assert_eq!(
+            scenario_fit(
+                UsageScenario::UnlockWorkstation,
+                UsageScenario::UnlockWorkstation
+            ),
+            ScenarioFit::Classified
+        );
+        assert_eq!(
+            scenario_fit(UsageScenario::Logon, UsageScenario::Logon),
+            ScenarioFit::Classified
+        );
+    }
+
+    #[test]
+    fn unlock_armed_for_a_console_with_no_session_stays_a_mismatch() {
+        assert_eq!(
+            scenario_fit(UsageScenario::Logon, UsageScenario::UnlockWorkstation),
+            ScenarioFit::Mismatch
+        );
+    }
 
     #[test]
     fn a_locked_console_accepts_the_logon_screen_but_prefers_unlock() {

@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use arcen_deck_core::client_telemetry::further_window_frames_hidden;
 use arcen_deck_core::multi_window::runtime::{
     ActiveDisplayInfo, ViewportBindObservation, window_title_for,
 };
@@ -50,7 +51,29 @@ struct SecondaryWindow {
     hwnd: windows::Win32::Foundation::HWND,
     close_requested: bool,
     input_attached: bool,
+    /// Windows does not show the window (minimised, hidden, cloaked), as
+    /// of this pass.
+    hidden: bool,
+    /// The worker's replaced frames of this monitor as of the last pass
+    /// (`Connection::monitor_worker_superseded`); `None` before the first.
+    worker_superseded_seen: Option<u64>,
+    /// When this pass first found the layout committed with this window in
+    /// it (`arcen_deck_core::client_telemetry::FIRST_PICTURE_GRACE`).
+    committed_at: Option<std::time::Instant>,
     window: Arc<Window>,
+}
+
+impl SecondaryWindow {
+    /// This monitor's frames the worker replaced since the last pass (none
+    /// at the first: the count is the session's, not this window's).
+    fn newly_replaced(&mut self, connection: &Connection) -> u64 {
+        let superseded = connection.monitor_worker_superseded(self.monitor);
+        let replaced = self
+            .worker_superseded_seen
+            .map_or(0, |seen| superseded.saturating_sub(seen));
+        self.worker_superseded_seen = Some(superseded);
+        replaced
+    }
 }
 
 impl Drop for SecondaryWindow {
@@ -311,16 +334,58 @@ impl Secondaries {
             return;
         };
         if !connection.multi_window_committed() {
+            // Nothing is shown before every window is on its display: the
+            // further windows' frames the worker replaced meanwhile were
+            // never due on a screen, and leave session health's judgement
+            // as a hidden window's do (#497: they read as a critical
+            // window at the start of every multi-window session).
+            let mut not_shown = 0_u64;
+            for window in &mut self.windows {
+                not_shown = not_shown.saturating_add(window.newly_replaced(connection));
+            }
+            connection.note_secondary_hidden(not_shown, not_shown);
             return;
         }
         let frames = connection.take_secondary_frames();
         let mut attach = Vec::new();
+        let (mut hidden_frames, mut hidden_replaced) = (0_u64, 0_u64);
         for window in &mut self.windows {
             if !window.input_attached {
                 attach.push((window.hwnd, window.monitor));
                 window.input_attached = true;
             }
             connection.sync_secondary_input(window.hwnd, window.monitor, &window.tree);
+            // winit reports no `Occluded` on Windows: ask the window, as
+            // the root window does. A window Windows does not show
+            // presents none of its monitor's frames to the glass, so they
+            // leave session health's judgement (shared
+            // `ClientTelemetry::record_hidden_window_frames`, as on the
+            // Mac), the ones the worker replaced meanwhile too.
+            let hidden = super::window_hidden(&window.window);
+            if hidden != window.hidden {
+                tracing::info!(
+                    target: "arcen::display",
+                    monitor = window.monitor.get(),
+                    hidden,
+                    "a multi-window session's further window is {}",
+                    if hidden { "not shown" } else { "shown again" },
+                );
+                window.hidden = hidden;
+            }
+            // Until its first picture is up, a window shows nothing either:
+            // the frames replaced before then were never due on a screen,
+            // for a grace after the commit; a window that still shows
+            // nothing then is reported (shared rule).
+            let committed_at = *window
+                .committed_at
+                .get_or_insert_with(std::time::Instant::now);
+            let shows_picture =
+                window.eight_bit.has_presented_picture() || window.ten_bit.has_presented_picture();
+            let replaced = window.newly_replaced(connection);
+            if further_window_frames_hidden(hidden, shows_picture, Some(committed_at.elapsed())) {
+                hidden_frames = hidden_frames.saturating_add(replaced);
+                hidden_replaced = hidden_replaced.saturating_add(replaced);
+            }
         }
         for (monitor, pipeline, frame) in &frames {
             let Some(window) = self
@@ -335,7 +400,7 @@ impl Secondaries {
                 PresenterPipeline::TenBit => window.ten_bit.present(frame),
             };
         }
-        self.report_new_frames(connection);
+        self.report_new_frames(connection, hidden_frames, hidden_replaced);
         for (hwnd, monitor) in attach {
             launcher.attach_secondary_input(hwnd, monitor);
         }
@@ -348,18 +413,40 @@ impl Secondaries {
     /// the root window counts its own: a frame handed over and then
     /// replaced before its present is superseded, and a re-present is no
     /// new frame.
-    fn report_new_frames(&self, connection: &Connection) {
+    ///
+    /// A window Windows does not show puts nothing on the glass: what its
+    /// presenters took counts as hidden, not presented (#497: a minimised
+    /// further window's frames counted as presented hid the root window's
+    /// losses from session health). Frames still held unsubmitted count in
+    /// flight at the root window's next look.
+    /// `hidden_replaced` of `hidden_frames` are frames the worker replaced,
+    /// already counted as superseded.
+    fn report_new_frames(
+        &self,
+        connection: &Connection,
+        mut hidden_frames: u64,
+        hidden_replaced: u64,
+    ) {
+        let mut unsubmitted = 0_u64;
         for window in &self.windows {
             let (mut new_frames, mut superseded) = (0, 0);
-            for delta in [
-                window.eight_bit.take_telemetry(),
-                window.ten_bit.take_telemetry(),
-            ] {
+            for sink in [&window.eight_bit, &window.ten_bit] {
+                let delta = sink.take_telemetry();
                 new_frames += delta.new_frames_submitted();
                 superseded += delta.dropped_overflow + delta.dropped_stale;
+                unsubmitted += sink.frames_unsubmitted();
             }
-            connection.note_secondary_presented(window.monitor, new_frames, superseded);
+            if window.hidden {
+                hidden_frames = hidden_frames
+                    .saturating_add(new_frames)
+                    .saturating_add(superseded);
+                connection.note_secondary_presented(window.monitor, 0, 0);
+            } else {
+                connection.note_secondary_presented(window.monitor, new_frames, superseded);
+            }
         }
+        connection.note_secondary_hidden(hidden_frames, hidden_replaced);
+        connection.note_secondary_unsubmitted(unsubmitted);
     }
 
     /// What the shared engine sees this pass: every window and the
@@ -437,6 +524,9 @@ impl Secondaries {
             hwnd,
             close_requested: false,
             input_attached: false,
+            hidden: false,
+            worker_superseded_seen: None,
+            committed_at: None,
             window,
         })
     }

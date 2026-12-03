@@ -88,8 +88,10 @@
         "desktop_provider",
         "desktop_session",
         "direct_reconnect",
+        "foreground_vt",
         "host_lifecycle",
         "local_playback",
+        "operator_policy",
         "pier_config",
         "restore_lease",
         "session_admission",
@@ -122,6 +124,12 @@
           "reason": "Whether another product's desktop takes the Deck's layout on attach is the shared decision from the console's owner, that product's client and platform.session.guest_layout, so the launcher never lays out a desktop whose client is attached or unknown."
         },
         {
+          "id": "linux-guest-product-leaving",
+          "gate": 4,
+          "symbol": "ForeignClient::from_input",
+          "reason": "The Linux Pier counts another product's client as gone only when no keyboard or pointer of it exists and nobody outside Arcen and the desk's drivers holds /dev/uinput or /dev/uhid, through the shared rule, so a product server that is still ending is never sent the RandR screen change of a layout (#496)."
+        },
+        {
           "id": "linux-guest-layout-departure",
           "gate": 4,
           "symbol": "LeaveDecks",
@@ -132,6 +140,12 @@
           "gate": 4,
           "symbol": "DetachLock::on_detach",
           "reason": "Whether a desktop the Linux Pier created locks when its Deck leaves (kept, held for resume, handed over, ending, or without a lock screen) is the shared decision, so every departure that leaves it running locks it the same way."
+        },
+        {
+          "id": "linux-probe-foreground-vt",
+          "gate": 4,
+          "symbol": "after_probe",
+          "reason": "Whether the Linux Pier brings back the virtual terminal that was in front before its start-time NVIDIA head probe is the shared decision, so a Pier start or upgrade never leaves the probe's terminal in front and never moves a terminal someone else chose meanwhile (#519)."
         },
         {
           "id": "linux-session-handover",
@@ -530,6 +544,7 @@
         "host_lifecycle",
         "install_lifecycle",
         "local_playback",
+        "operator_policy",
         "pier_config",
         "session_admission",
         "session_setup",
@@ -668,6 +683,7 @@
         "host_lifecycle",
         "host_shutdown",
         "local_playback",
+        "operator_policy",
         "pier_config",
         "restore_lease",
         "session_admission",
@@ -722,7 +738,7 @@
           "id": "windows-lock-first-hand-back",
           "gate": 4,
           "symbol": "hand_back_order",
-          "reason": "With privacy.desk required, or a session already locked, the hand-back locks before the desk gets its displays and input back, and a refused lock is asked again through the shared lock wait without giving the desk back (ADR 0025 §4)."
+          "reason": "With privacy.desk required, a session already locked, or a secure desktop holding the session's input as the Deck leaves (DepartureScreen, #529), the hand-back locks before the desk gets its displays and input back, and a refused lock is asked again through the shared lock wait without giving the desk back (ADR 0025 §4)."
         },
         {
           "id": "windows-console-notice",

@@ -336,8 +336,9 @@ required on this Windows host.
 `pier.json` carries canonical cumulative `logging.level` (`0` Critical through
 `3` Debug), QoS targets, and retention days. Production/package configuration
 defaults to Level 0; legacy `logging.verbosity` is accepted for one release by
-the shared resolver and cannot coexist with `logging.level`. Windows-only
-active-file rotation lives at `platform.logging.rotate_mb`.
+the shared resolver and cannot coexist with `logging.level`. Active-file
+rotation is the common `logging.rotate_mb` (the earlier
+`platform.logging.rotate_mb` is still read).
 Retention is normalized to 7–100 days by `arcen-telemetry`; rotation defaults
 to 32 MiB.
 

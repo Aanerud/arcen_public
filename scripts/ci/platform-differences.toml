@@ -476,7 +476,7 @@ code = [
 id = "PD-033"
 area = "session lifetime"
 products = ["hosts/linux", "hosts/windows"]
-difference = "When a Deck leaves, the Windows Pier gives the desk its outputs and input back before it locks the session (console_session::DETACH_STEPS_OUTPUTS_FIRST); the Linux Pier locks first (DETACH_STEPS). Under privacy.desk = \"required\", and for a session already locked, the Windows Pier locks first too (console_session::hand_back_order) and restores the displays behind the lock screen as LocalSystem on the console's input desktop. Both lock before the speakers come back, and neither ends the session."
+difference = "When a Deck leaves, the Windows Pier gives the desk its outputs and input back before it locks the session (console_session::DETACH_STEPS_OUTPUTS_FIRST); the Linux Pier locks first (DETACH_STEPS). Under privacy.desk = \"required\", for a session already locked, and for one whose input any secure desktop has as the Deck leaves (a User Account Control prompt, Ctrl+Alt+Del's security options, the sign-in UI; console_session::DepartureScreen), the Windows Pier locks first too (console_session::hand_back_order) and restores the displays behind the lock screen as LocalSystem on the console's input desktop. Both lock before the speakers come back, and neither ends the session."
 earned_by = "Windows refuses display changes (SetDisplayConfig returns ERROR_ACCESS_DENIED, NVAPI a generic error) from a process whose desktop is not the input desktop, and LockWorkStation makes Winlogon's secure desktop the input desktop, so a locked session cannot restore its own displays; restoring them from outside it takes a LocalSystem process in the console session (restore-display --console). Linux restores Xorg's gamma ramps and layout as root from outside the session, behind its lock screen."
 code = [
   { path = "shared/session/src/console_session/mod.rs", symbol = "DETACH_STEPS_OUTPUTS_FIRST" },
@@ -665,6 +665,37 @@ code = [
 ]
 decision = "docs/adr/0025-arcen-joins-the-users-session.md"
 
+[[difference]]
+id = "PD-048"
+area = "multi-monitor"
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "What a Pier's multi-monitor plan is laid on, and how an operator narrows it. The policy (on/off, monitor ceiling, encoder session ceiling, software fallback) is common (arcen_session::operator_policy). Windows chooses the streaming GPU by DXGI adapter description (platform.multi_monitor.allowed_adapters, excluded_adapters); Linux lays an Xorg plan on NVIDIA heads (platform.multi_monitor.heads, discovered when empty) or a Wayland plan on compositor virtual outputs; macOS creates virtual displays and has no GPU to choose."
+earned_by = "A Windows host can carry several display adapters (a vGPU beside a physical GPU), told apart by their DXGI descriptions; the NVIDIA X driver names its heads DFP-N; macOS virtual displays (CGVirtualDisplay) belong to the session, not to a GPU."
+code = [
+  { path = "hosts/windows/src/config.rs", symbol = "allowed_adapters" },
+  { path = "hosts/linux/src/config.rs", symbol = "pub heads" },
+  { path = "hosts/macos/src/lib.rs", symbol = "can_create_virtual_displays" },
+]
+config = [
+  "hosts/windows:platform.multi_monitor.allowed_adapters",
+  "hosts/windows:platform.multi_monitor.excluded_adapters",
+]
+
+[[difference]]
+id = "PD-049"
+area = "Deck OS release"
+products = ["clients/windows"]
+difference = "The Windows Deck runs on Windows 11 and on Windows 10 version 22H2 (build 19045; the installer refuses older builds) until 12 October 2027, and on Windows 10 it says what that system changes: when the decoder probe finds HEVC but not HEVC 4:4:4, the Grading and HDR reason names Windows 10 as the likely cause; Settings > Logs and the support bundle (deck/about.json os_servicing, the public summary) carry a quiet servicing line (supported until 12 October 2027, security updates only with ESU); the background-throttling opt-out drops the timer-resolution control. The decisions are shared (arcen_deck_core::client_os, from DeckServices::client_os); the macOS Deck has no such release rule (ClientOs::Unknown)."
+earned_by = "Microsoft documents HEVC range-extension DXVA decoding (DXVA_PicParams_HEVC_RangeExt) from Windows 11 version 24H2, so a Windows 10 driver may not offer the profile Grading and HDR stream; Windows 10 was retired on 14 October 2025 and gets security updates only through Extended Security Updates (consumer ESU to 12 October 2027); PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION controls timer-resolution throttling, which exists only from Windows 11."
+code = [
+  { path = "shared/deck-core/src/client_os.rs", symbol = "pub const fn fidelity_decode_hint" },
+  { path = "shared/deck-core/src/client_os.rs", symbol = "pub const fn servicing_notice" },
+  { path = "clients/windows/src/platform/build.rs", symbol = "pub const fn client_os" },
+  { path = "clients/windows/src/platform/power.rs", symbol = "ExecutionSpeedOnly" },
+  { path = "packaging/windows-deck/wix/ArcenDeck.wxs", symbol = "ARCENWINDOWSBUILD &gt;= 19045" },
+]
+decision = "docs/adr/0024-windows-deck.md"
+
 # --- Open gaps (unearned) -------------------------------------------------------
 
 [[gap]]
@@ -720,17 +751,13 @@ code = [
 [[gap]]
 id = "GAP-009"
 area = "multi-monitor"
-products = ["hosts/windows"]
-difference = "Only the Windows Pier has operator multi-monitor settings (a monitor ceiling, adapter allow and deny lists, an NVENC session limit, a software fallback switch)."
-why_open = "Linux and macOS have the same kinds of limits with no setting; no OS reason recorded."
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "The multi-monitor settings are common (multi_monitor.enabled, max_monitors, encoder_session_limit, allow_software_fallback; arcen_session::operator_policy), but each Pier's built-in defaults and support differ: the macOS Pier (preview) is off until enabled and has no software multi-monitor encoder, so it refuses allow_software_fallback = true; the Windows Pier falls back to OpenH264 for 4:2:0 monitors by default, the Linux Pier only when allowed."
+why_open = "Not implemented yet: a macOS software multi-monitor encoder, and one default for software fallback and for enabling multi-monitor once the macOS Pier leaves preview. The macOS refusal of encoder_session_limit is earned (VideoToolbox exposes no session ceiling to set)."
 owner = "Shared/Architecture"
-code = [{ path = "hosts/windows/src/config.rs", symbol = "max_monitors" }]
-config = [
-  "hosts/windows:platform.multi_monitor.max_monitors",
-  "hosts/windows:platform.multi_monitor.allowed_adapters",
-  "hosts/windows:platform.multi_monitor.excluded_adapters",
-  "hosts/windows:platform.multi_monitor.nvenc_session_limit",
-  "hosts/windows:platform.multi_monitor.allow_software_fallback",
+code = [
+  { path = "shared/session/src/operator_policy.rs", symbol = "software_fallback_default" },
+  { path = "shared/session/src/operator_policy.rs", symbol = "enabled_by_default" },
 ]
 
 [[gap]]
@@ -822,24 +849,16 @@ owner = "Windows Client"
 code = [{ path = "clients/macos/src/ui/app.rs", symbol = "ARCEN_SHOW_STREAM_STATS" }]
 
 [[gap]]
-id = "GAP-034"
-area = "configuration"
-products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "multi_monitor.advertise_enabled sits in every Pier's platform section."
-why_open = "The same key on every Pier is a common setting, not a platform difference."
-owner = "Shared/Architecture"
-code = [{ path = "packaging/macos/arcen-pier.json", symbol = "advertise_enabled" }]
-config = ["*:platform.multi_monitor.advertise_enabled"]
-
-[[gap]]
 id = "GAP-035"
 area = "logging"
-products = ["hosts/linux", "hosts/windows"]
-difference = "Log file location and rotation are per-platform keys (a managed log path on Linux, a rotation size on Windows)."
-why_open = "Rotation and retention are portable policy; only the native sink is earned (PD-015)."
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "Log rotation and retention are common (logging.rotate_mb, logging.retention_days; arcen_session::operator_policy) and enforced by the Linux Pier (arcen_observability::rotating_file, with logrotate's daily rotation) and the Windows Pier (log_maintenance). The macOS Pier is rotated by newsyslog (20 MiB, five files) instead: it refuses logging.rotate_mb and reports logging.retention_days as not enforced. Only the Linux Pier lets an operator choose its log file (logging.managed_log)."
+why_open = "Not implemented yet: the macOS service and its agents append to one file, so in-process rotation needs every writer to reopen the file together (a shared reopen on rotation, as Linux's SIGHUP does). A chosen log location on Windows needs the installer to own that directory's ACLs; on macOS, a directory an agent running as the user can write."
 owner = "Shared/Architecture"
-code = [{ path = "packaging/windows/pier.json", symbol = "rotate_mb" }]
-config = ["hosts/linux:platform.logging.*", "hosts/windows:platform.logging.*"]
+code = [
+  { path = "shared/session/src/operator_policy.rs", symbol = "rotation_and_retention" },
+  { path = "packaging/macos/pier/newsyslog.conf", symbol = "arcen-pier-macos.jsonl" },
+]
 
 [[gap]]
 id = "GAP-040"
@@ -1008,6 +1027,33 @@ code = [
   { path = "hosts/linux/src/session/launcher.rs", symbol = "pub(crate) struct SessionDisplayMsg" },
   { path = "hosts/linux/src/session/wayland/remote.rs", symbol = "fn output_scale" },
   { path = "shared/outputs/src/ui_scale.rs", symbol = "pub fn choose_output_scale" },
+]
+
+[[gap]]
+id = "GAP-065"
+area = "Deck USB"
+products = ["clients/windows"]
+difference = "On Windows 10 22H2 the Windows Deck offers neither USB forwarding nor Native tablet: Settings > USB forwarding shows \"Not yet qualified on Windows 10\" (shared NativeUsbComponentState::NotQualifiedOs) with nothing to click, and the session's Devices menu says this computer cannot use devices on a host. Nothing reaches the component there either: the hello advertises no bridge or device forwarding (DeckServices::native_tablet_supported and forwards_usb_devices answer false), a connection captures nothing whatever the saved ticks say, the USB client refuses a capture before it opens the pipe, the installer disables its UsbComponent feature (Level 0 below build 22000, so no LocalSystem service), and the service and prepare tool refuse to claim or prepare a device. On Windows 11 x64 both are offered."
+why_open = "Not qualified yet, not impossible: the USB component's APIs need nothing newer than Windows 10 1607, its WinUSB package installs no kernel binary and its catalog declares Windows 10 (OSAttr 2:10.0), but its Secure Boot staging proof (prepare, claim, release, rollback with Secure Boot on and no test signing) has run on Windows 11 only, and the lab has no Windows 10 PC. Once that proof passes on a physical Windows 10 22H2 PC, turning on arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10, with the installer's UsbComponent Level 0 condition and the Windows wording of UnsupportedOs (tests keep both in step), closes this gap."
+owner = "Windows Client"
+code = [
+  { path = "shared/usb-bridge/src/native_component.rs", symbol = "pub const NATIVE_USB_QUALIFIED_ON_WINDOWS_10" },
+  { path = "clients/windows/usb/client/src/win/mod.rs", symbol = "windows_native_usb" },
+  { path = "clients/windows/src/platform/mod.rs", symbol = "self.native_usb_system().is_supported()" },
+  { path = "packaging/windows-deck/wix/ArcenDeck.wxs", symbol = "ARCENWINDOWSBUILD &lt; 22000" },
+]
+
+[[gap]]
+id = "GAP-066"
+area = "observability"
+products = ["hosts/macos", "hosts/windows"]
+difference = "Only the Linux Pier records a connection that ends before its client sent a sign-in (a Deck's connection test, a client that left, a lost connection) as SESSION_PREAUTH_END (1110, shared arcen_transport::quic::preauth_end). The macOS Pier still records it as SESSION_AUTH_FAIL (stage handshake, reason_class rejected); the Windows Pier logs only a broker-session warning and no lifecycle event."
+why_open = "Not implemented yet. The field noise (#503) was on Linux Piers. The macOS Pier reads the sign-in in its per-user agent behind the daemon's relay, where the QUIC close reason is not at hand yet, and tells a client leaving before the sign-in from one leaving later only by the error's stage; the Windows Pier needs the event emitted from its broker's handshake. Both reuse the shared classification and vocabulary."
+owner = "Shared/Architecture"
+code = [
+  { path = "hosts/linux/src/net/server.rs", symbol = "fn emit_session_preauth_end" },
+  { path = "hosts/macos/src/main.rs", symbol = "fn handshake_failure_class" },
+  { path = "hosts/windows/src/session.rs", symbol = "connection closed during handshake" },
 ]
 
 # --- Capability matrix ----------------------------------------------------------

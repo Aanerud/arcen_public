@@ -147,6 +147,11 @@ impl KeyboardInput {
         self.held_keys.contains(&QT_KEY_META)
     }
 
+    /// Whether ⌃ is held now (as this window last saw it).
+    pub fn control_held(&self) -> bool {
+        self.held_keys.contains(&QT_KEY_CTRL)
+    }
+
     pub fn update_focus(&mut self, focused: bool) -> bool {
         let lost_focus = self.focused && !focused;
         self.focused = focused;

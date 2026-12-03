@@ -17,7 +17,7 @@
 //!
 //! | Entry | Source |
 //! | --- | --- |
-//! | `deck/about.json` | build identity, OS, log level, folders (home as `~`) |
+//! | `deck/about.json` | build identity, OS (with its servicing line on Windows 10, `os_servicing`), log level, folders (home as `~`) |
 //! | `logs/arcen-client.log.<date>` | the newest [`LOG_FILES_KEPT`] daily logs, canonical records only, identities pseudonymised |
 //! | `config/{settings,connections,trusted_pins}.json` | redacted ([`redact`]); passwords are never saved, usernames pseudonymised, pin fingerprints kept |
 //! | `diagnostics/{displays,decode,network,platform,native-usb-component}.json` | displays and colour facts (no EDID or serial), the decoder probe, the path to the last host, GPU/adapters and platform facts, the Native tablet component |
@@ -92,6 +92,9 @@ pub struct SupportFacts {
     pub build: Option<arcen_protocol::messages::BuildIdentityMsg>,
     /// `macOS 26.1 arm64`, `Windows 11 26100 x64`.
     pub platform_summary: String,
+    /// The operating system release, for its servicing line
+    /// ([`crate::client_os::ClientOs::servicing_notice`]).
+    pub client_os: crate::client_os::ClientOs,
     /// The displays and their colour facts (read on the UI thread).
     pub displays: Vec<arcen_protocol::messages::ClientMonitor>,
     /// The decoder probe.
@@ -134,6 +137,7 @@ impl SupportFacts {
         Self {
             build: Some(services.build_identity()),
             platform_summary: services.platform_summary(),
+            client_os: services.client_os(),
             displays,
             decode: Some(services.decode_report()),
             network,

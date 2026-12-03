@@ -147,6 +147,9 @@ pub fn summary_details(facts: &SupportFacts, include_crash_reports: bool) -> Sum
         SummaryFact::flag("crash_reports_included", include_crash_reports),
         SummaryFact::flag("last_session_recorded", facts.session.is_some()),
     ];
+    if let Some(token) = facts.client_os.servicing_token() {
+        summary.push(SummaryFact::token("os_servicing", token));
+    }
     let mut preset = None;
     if let Some(session) = facts.session.as_ref() {
         for line in &session.telemetry {
@@ -587,7 +590,7 @@ impl<W: Write + Seek> Bundle<W> {
                     .into_owned()
             })
         };
-        let document = serde_json::json!({
+        let mut document = serde_json::json!({
             "component": component.name,
             "version": component.version,
             "os": component.os,
@@ -608,6 +611,9 @@ impl<W: Write + Seek> Bundle<W> {
                         per-bundle pseudonyms; this computer's home folder and account name are \
                         removed. Crash reports only when asked for.",
         });
+        if let Some(notice) = facts.client_os.servicing_notice() {
+            document["os_servicing"] = notice.into();
+        }
         self.add_json("deck/about.json", BundleSource::Diagnostics, None, document)
     }
 

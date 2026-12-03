@@ -597,6 +597,14 @@ impl Drop for ConnectOptions {
 }
 
 impl ConnectOptions {
+    /// The devices this connection forwards, as the session engine reads
+    /// them: a shell's [`crate::hid_devices::ForwardSession::start`] takes
+    /// this, so it never waits for a device the engine will not ask for.
+    #[must_use]
+    pub fn forwarded_choice(&self) -> crate::hid_devices::ForwardChoice {
+        forwarded_choice(self)
+    }
+
     #[must_use]
     pub fn credential_free_clone(&self) -> Self {
         Self {
@@ -2810,6 +2818,10 @@ async fn run_session_correlated(
                     frames_decoded = sample.frames_decoded,
                     frames_presented = sample.frames_presented,
                     frames_superseded = sample.frames_superseded,
+                    frames_submitted_untimed = sample.frames_submitted_untimed,
+                    // Frames left out because a further window could not
+                    // be seen (#497).
+                    frames_hidden = telemetry_window.hidden_frames(),
                     unpresented_basis_points = arcen_telemetry::unpresented_basis_points(&sample),
                     // Presentation is not judged for a window whose video
                     // could not be seen (minimised, hidden, occluded).
@@ -4959,9 +4971,14 @@ fn remember_tablet_refusal(
 
 /// The device a connection forwards: the ticked one, or the first tablet
 /// for a connection that asks for the bridge without a device list (the
-/// command-line tools).
-#[cfg_attr(not(feature = "native-tablet"), allow(dead_code))]
+/// command-line tools). Nothing on a Deck whose system may not use its USB
+/// component ([`crate::DeckServices::native_tablet_supported`]; Windows 10
+/// until it is qualified), whatever the saved ticks say: they stay in the
+/// settings for a system that may.
 fn forwarded_choice(options: &ConnectOptions) -> crate::hid_devices::ForwardChoice {
+    if !options.services.native_tablet_supported() {
+        return crate::hid_devices::ForwardChoice::nothing();
+    }
     crate::hid_devices::effective_choice(options.usb_forward.clone(), options.tablet_mode_requested)
 }
 
@@ -6093,7 +6110,7 @@ fn health_transition_fields(
                 .dominant_cause
                 .unwrap_or(HealthCause::Heartbeat);
             let value = match cause {
-                HealthCause::Fps => sample.fps_actual.unwrap_or(0),
+                HealthCause::Fps => arcen_telemetry::fps_value(sample),
                 HealthCause::Rtt => sample.rtt_ms.unwrap_or(0),
                 HealthCause::Loss => unpresented_basis_points(sample),
                 HealthCause::InputLatency => sample.input_latency_ms.unwrap_or(0),
@@ -6108,6 +6125,12 @@ fn health_transition_fields(
                 "threshold",
                 FieldValue::Integer(i64::from(health_threshold(cause, state, sample))),
             );
+            // The unit (`unpresented` is basis points) and the frame-rate
+            // rule, so a reader cannot take 533 for frames or percent.
+            arcen_observability::insert_health_value_context(&mut fields, cause, sample);
+            if cause == HealthCause::Loss {
+                arcen_observability::insert_unpresented_counts(&mut fields, sample);
+            }
             if state == HealthState::Critical {
                 LifecycleEventKind::HealthCritical
             } else {
@@ -7613,12 +7636,22 @@ mod tests {
             hello.input_capabilities,
             macos_input_capabilities(true, options.services.captures_typed_pen())
         );
-        // A command line asking for the bridge forwards the first tablet.
+        // A command line asking for the bridge forwards the first tablet,
+        // where the system may use the component; nothing elsewhere.
         options.usb_forward = crate::hid_devices::ForwardChoice::nothing();
-        assert_eq!(
-            forwarded_choice(&options),
-            crate::hid_devices::ForwardChoice::first_tablet()
-        );
+        assert!(!options.services.native_tablet_supported());
+        assert!(forwarded_choice(&options).is_empty());
+        #[cfg(feature = "native-tablet")]
+        {
+            options.services = Arc::new(UsbSystemServices {
+                system: arcen_usb_bridge::NativeUsbSystem::Supported,
+                captures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            assert_eq!(
+                options.forwarded_choice(),
+                crate::hid_devices::ForwardChoice::first_tablet()
+            );
+        }
         // Another device leaves the pen on Tablet support.
         options.tablet_mode_requested = TabletModeMsg::LocalTermination;
         options.usb_forward = crate::hid_devices::ForwardChoice::device(0x1234, 1, None, false);
@@ -9919,6 +9952,195 @@ mod tests {
         assert_eq!(result.fsm_state, "streaming");
         assert_eq!(result.server_hello.unwrap().server_name, "Mock Arcen");
         server.await.unwrap();
+    }
+
+    /// The test services with a USB component that may or may not be used
+    /// on this system, counting every capture the session asks for.
+    #[cfg(feature = "native-tablet")]
+    struct UsbSystemServices {
+        system: arcen_usb_bridge::NativeUsbSystem,
+        captures: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "native-tablet")]
+    impl crate::DeckServices for UsbSystemServices {
+        fn build_identity(&self) -> arcen_protocol::messages::BuildIdentityMsg {
+            crate::services::test_support::UnavailableServices.build_identity()
+        }
+        fn platform_summary(&self) -> String {
+            "test".to_owned()
+        }
+        fn client_os(&self) -> crate::client_os::ClientOs {
+            crate::client_os::ClientOs::Windows { build: 19_045 }
+        }
+        fn native_config_dir(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn native_log_dir(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn decode_capabilities(&self) -> DecodeCapabilities {
+            DecodeCapabilities::default()
+        }
+        fn displays(&self) -> Vec<arcen_protocol::messages::ClientMonitor> {
+            Vec::new()
+        }
+        fn display_color(
+            &self,
+            _display_id: u32,
+        ) -> Option<arcen_protocol::messages::DisplayColorMsg> {
+            None
+        }
+        fn captures_typed_pen(&self) -> bool {
+            false
+        }
+        fn tablet_presence(&self) -> arcen_input::CapabilityAvailability {
+            arcen_input::CapabilityAvailability::Unknown
+        }
+        fn open_clipboard(&self) -> Option<Box<dyn crate::clipboard::PlatformClipboard>> {
+            None
+        }
+        fn start_microphone(
+            &self,
+            _sink: Arc<dyn crate::microphone::MicrophoneFrameSink>,
+            _cancel: crate::microphone::MicrophoneCancel,
+        ) -> Result<
+            Box<dyn crate::microphone::MicrophoneStream>,
+            crate::microphone::MicrophoneCaptureError,
+        > {
+            Err(crate::microphone::MicrophoneCaptureError::UnsupportedPlatform)
+        }
+        fn probe_network(&self, _host: &str, _port: u16) -> crate::network::NetworkProbeResult {
+            crate::network::NetworkProbeResult {
+                snapshot: None,
+                permission: crate::network::NetworkIdentityPermission::NotRequested,
+            }
+        }
+        fn outgoing_interface(&self, _peer: std::net::IpAddr) -> crate::network::OutgoingInterface {
+            crate::network::OutgoingInterface::default()
+        }
+        fn timezone(&self) -> Option<String> {
+            None
+        }
+        fn native_tablet_supported(&self) -> bool {
+            self.system.is_supported()
+        }
+        fn forwards_usb_devices(&self) -> bool {
+            self.system.is_supported()
+        }
+        fn start_usb_tablet_responder(
+            &self,
+            _request: arcen_usb_bridge::component_ipc::CaptureRequest,
+        ) -> crate::runtime::usb::BoxFuture<
+            'static,
+            Result<Box<dyn crate::runtime::usb::UsbTabletResponder>, String>,
+        > {
+            self.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err("no tablet in this test".to_owned()) })
+        }
+        fn start_usb_device_responder(
+            &self,
+            _vendor_id: u16,
+            _product_id: u16,
+            _serial: Option<String>,
+        ) -> crate::runtime::usb::BoxFuture<
+            'static,
+            Result<Box<dyn crate::runtime::usb::UsbTabletResponder>, String>,
+        > {
+            self.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err("no device in this test".to_owned()) })
+        }
+    }
+
+    /// Connects to a Pier that offers the tablet bridge and device
+    /// forwarding, with a tablet and another device ticked and Native
+    /// tablet asked for; returns the client hello the Pier received and how
+    /// many captures the session asked the services for.
+    #[cfg(feature = "native-tablet")]
+    async fn connect_with_saved_ticks(
+        system: arcen_usb_bridge::NativeUsbSystem,
+    ) -> (ClientHelloMsg, usize) {
+        let pier = LoopbackPier::bind();
+        let (pier_port, pier_tls) = (pier.port(), pier.tls());
+        let server = tokio::spawn(async move {
+            let mut ws = pier.accept().await;
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": SERVER_HELLO,
+                    "server_name": "Forwarding Pier",
+                    "version": "3.0.0",
+                    "codec": "h264",
+                    "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC,
+                    "usb_hard_v1": true,
+                    "device_capabilities": {
+                        arcen_protocol::messages::USB_HID_FORWARD_CAPABILITY: true,
+                        arcen_protocol::messages::USB_HARD_DEVICES_CAPABILITY: 4,
+                    },
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("expected client_hello text frame");
+            };
+            let _quality_settings = ws.next().await;
+            serde_json::from_str::<ClientHelloMsg>(&text).unwrap()
+        });
+        let services = Arc::new(UsbSystemServices {
+            system,
+            captures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut options = transport_test_options();
+        options.services = Arc::clone(&services) as Arc<dyn crate::DeckServices>;
+        options.port = pier_port;
+        options.tls = pier_tls;
+        options.timeout = Duration::from_secs(5);
+        options.tablet_mode_requested = TabletModeMsg::UsbTabletBridge;
+        options.usb_forward = crate::hid_devices::ForwardChoice::device(0x056a, 0x0317, None, true)
+            .with(
+                crate::hid_devices::ForwardChoice::device(0x1234, 0x0001, None, false).ticks()[0]
+                    .clone(),
+            );
+        // The session engine, not the smoke check: only it captures.
+        let handle = spawn_session(options);
+        let hello = server.await.unwrap();
+        // Every capture comes before the client hello that names it.
+        let captures = services.captures.load(std::sync::atomic::Ordering::SeqCst);
+        drop(handle);
+        (hello, captures)
+    }
+
+    #[cfg(feature = "native-tablet")]
+    #[tokio::test]
+    async fn saved_ticks_on_windows_10_capture_nothing_and_advertise_no_bridge() {
+        let windows_10 = arcen_usb_bridge::windows_native_usb(Some(19_045), true);
+        assert!(!windows_10.is_supported());
+        let (hello, captures) = connect_with_saved_ticks(windows_10).await;
+        assert_eq!(
+            captures, 0,
+            "no capture on a system that may not use the component"
+        );
+        assert_eq!(
+            hello.tablet_mode_capabilities.usb_tablet_bridge,
+            InputCapabilityAvailability::Unavailable
+        );
+        assert!(!hello.usb_hid_forward_v1());
+        assert!(!hello.usb_hard_devices_v1());
+        assert!(!hello.usb_hard_v1);
+        assert_eq!(hello.tablet_mode_requested, TabletModeMsg::LocalTermination);
+
+        // The same ticks on Windows 11 are asked for, and the bridge offered.
+        let windows_11 = arcen_usb_bridge::windows_native_usb(Some(26_100), true);
+        let (hello, captures) = connect_with_saved_ticks(windows_11).await;
+        assert!(captures >= 1);
+        assert_eq!(
+            hello.tablet_mode_capabilities.usb_tablet_bridge,
+            InputCapabilityAvailability::Available
+        );
+        assert!(hello.usb_hid_forward_v1() && hello.usb_hard_devices_v1());
     }
 
     #[tokio::test]

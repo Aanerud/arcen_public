@@ -255,9 +255,27 @@ pub enum AuthFailure {
     /// keeps the desk private until it does (shared `lock_wait`). Worded as
     /// [`Self::HostBusy`] first, so every Deck reads it as busy.
     HostLockRefused,
+    /// The account is valid, and the Deck before it has left, but its
+    /// session did not finish tearing down within the shared bound
+    /// (`session_admission::DEPARTURE_WAIT`). Nobody is using this Mac, so
+    /// it is not worded as busy (shared
+    /// `DetachedTakeoverRefusal::OwnerDidNotAnswer`).
+    HostStillEnding,
 }
 
 impl AuthFailure {
+    /// What a refused claim on the session slot tells the Deck
+    /// (`arcen_session::session_admission::SessionAdmissionRuntime::claim`).
+    #[must_use]
+    pub const fn from_claim(refusal: arcen_session::session_admission::ClaimRefusal) -> Self {
+        use arcen_session::session_admission::ClaimRefusal;
+        match refusal {
+            ClaimRefusal::Busy | ClaimRefusal::Gate(_) => Self::HostBusy,
+            ClaimRefusal::LockRefused => Self::HostLockRefused,
+            ClaimRefusal::StillEnding => Self::HostStillEnding,
+        }
+    }
+
     /// Returns a stable code safe to log.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -270,6 +288,7 @@ impl AuthFailure {
             Self::TooManyAttempts => "too_many_attempts",
             Self::HostBusy => "host_busy",
             Self::HostLockRefused => "host_lock_refused",
+            Self::HostStillEnding => "host_still_ending",
         }
     }
 }
@@ -293,6 +312,10 @@ impl std::fmt::Display for AuthFailure {
                  Deck left, so its desk stays dark with its input blocked until it locks \
                  (privacy.desk = \"required\"). Ask this Mac's administrator to check that its \
                  lock screen is not turned off by policy"
+            }
+            Self::HostStillEnding => {
+                arcen_session::session_admission::DetachedTakeoverRefusal::OwnerDidNotAnswer
+                    .deck_reason()
             }
         })
     }
@@ -476,6 +499,8 @@ mod tests {
 
     #[test]
     fn failures_carry_a_stable_code_and_a_message_that_reveals_nothing() {
+        use arcen_session::session_admission::{ClaimRefusal, SessionAdmissionError};
+
         for failure in [
             AuthFailure::InvalidCredentials,
             AuthFailure::AccountNotPermitted,
@@ -485,6 +510,7 @@ mod tests {
             AuthFailure::TooManyAttempts,
             AuthFailure::HostBusy,
             AuthFailure::HostLockRefused,
+            AuthFailure::HostStillEnding,
         ] {
             assert!(!failure.as_str().is_empty());
             let message = failure.to_string();
@@ -498,6 +524,27 @@ mod tests {
             AuthFailure::HostLockRefused
                 .to_string()
                 .starts_with(&AuthFailure::HostBusy.to_string())
+        );
+        // A Deck that has left is not "another session": a teardown that
+        // outlasts its bound says what it is.
+        let ending = AuthFailure::HostStillEnding.to_string();
+        assert!(!ending.to_ascii_lowercase().contains("another session"));
+        assert!(ending.contains("still finishing its last connection"));
+        assert_eq!(
+            AuthFailure::from_claim(ClaimRefusal::Busy),
+            AuthFailure::HostBusy
+        );
+        assert_eq!(
+            AuthFailure::from_claim(ClaimRefusal::LockRefused),
+            AuthFailure::HostLockRefused
+        );
+        assert_eq!(
+            AuthFailure::from_claim(ClaimRefusal::StillEnding),
+            AuthFailure::HostStillEnding
+        );
+        assert_eq!(
+            AuthFailure::from_claim(ClaimRefusal::Gate(SessionAdmissionError::LockPoisoned)),
+            AuthFailure::HostBusy
         );
     }
 }

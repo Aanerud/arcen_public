@@ -831,12 +831,31 @@ impl Capture {
 /// (lowest latency on bare metal); WGC is the fallback that works on headless
 /// NVIDIA vGPU / RDP consoles where DD delivers no frames.
 #[cfg(feature = "nvenc")]
-pub(crate) enum Source {
+pub(crate) enum SourceKind {
     Dda {
         capture: Capture,
         primed: Option<ID3D11Texture2D>,
     },
     Wgc(crate::wgc::WgcCapture),
+}
+
+/// The selected capture, and the black picture an odd-sized one is padded
+/// into when the Pier asks (`pad=even`, #499): everything downstream sees
+/// the padded size.
+#[cfg(feature = "nvenc")]
+pub(crate) struct Source {
+    kind: SourceKind,
+    pad: crate::even_pad::EvenPad,
+}
+
+#[cfg(feature = "nvenc")]
+impl From<SourceKind> for Source {
+    fn from(kind: SourceKind) -> Self {
+        Self {
+            kind,
+            pad: crate::even_pad::EvenPad::new(),
+        }
+    }
 }
 
 #[cfg(feature = "nvenc")]
@@ -852,76 +871,81 @@ impl Source {
     /// format list it is given -- so only a WGC pool that was actually granted
     /// FP16 answers true.
     fn is_wide(&self) -> bool {
-        match self {
-            Source::Dda { .. } => false,
-            Source::Wgc(w) => w.is_wide(),
+        match &self.kind {
+            SourceKind::Dda { .. } => false,
+            SourceKind::Wgc(w) => w.is_wide(),
         }
     }
 
     pub(crate) fn capture_backend(&self) -> arcen_media::video::CaptureBackend {
-        match self {
-            Source::Dda { .. } => arcen_media::video::CaptureBackend::DesktopDuplication,
-            Source::Wgc(_) => arcen_media::video::CaptureBackend::WindowsGraphicsCapture,
+        match &self.kind {
+            SourceKind::Dda { .. } => arcen_media::video::CaptureBackend::DesktopDuplication,
+            SourceKind::Wgc(_) => arcen_media::video::CaptureBackend::WindowsGraphicsCapture,
         }
     }
 
     fn qp_damage_source(&self) -> crate::nvenc::QpDamageSource {
-        match self {
-            Source::Dda { .. } => crate::nvenc::QpDamageSource::DxgiRects,
-            Source::Wgc(w) if w.dirty_regions_enabled() => {
+        match &self.kind {
+            SourceKind::Dda { .. } => crate::nvenc::QpDamageSource::DxgiRects,
+            SourceKind::Wgc(w) if w.dirty_regions_enabled() => {
                 crate::nvenc::QpDamageSource::WgcDirtyRegions
             }
-            Source::Wgc(_) => crate::nvenc::QpDamageSource::None,
+            SourceKind::Wgc(_) => crate::nvenc::QpDamageSource::None,
         }
     }
 
     /// Pointer updates Desktop Duplication reported since the last call.
     /// WGC reports none: it is configured to leave the pointer out.
     pub(crate) fn take_pointer_updates(&mut self) -> u64 {
-        match self {
-            Source::Dda { capture, .. } => std::mem::take(&mut capture.pointer_updates),
-            Source::Wgc(_) => 0,
+        match &mut self.kind {
+            SourceKind::Dda { capture, .. } => std::mem::take(&mut capture.pointer_updates),
+            SourceKind::Wgc(_) => 0,
         }
     }
 
     pub(crate) fn device(&self) -> &ID3D11Device {
-        match self {
-            Source::Dda { capture, .. } => capture.device(),
-            Source::Wgc(w) => w.device(),
+        match &self.kind {
+            SourceKind::Dda { capture, .. } => capture.device(),
+            SourceKind::Wgc(w) => w.device(),
         }
     }
     pub(crate) fn context(&self) -> &ID3D11DeviceContext {
-        match self {
-            Source::Dda { capture, .. } => capture.context(),
-            Source::Wgc(w) => w.context(),
+        match &self.kind {
+            SourceKind::Dda { capture, .. } => capture.context(),
+            SourceKind::Wgc(w) => w.context(),
         }
     }
     pub(crate) fn take_raw_frames_superseded(&mut self) -> u64 {
-        match self {
-            Source::Dda { .. } => 0,
-            Source::Wgc(w) => w.take_raw_frames_superseded(),
+        match &mut self.kind {
+            SourceKind::Dda { .. } => 0,
+            SourceKind::Wgc(w) => w.take_raw_frames_superseded(),
         }
     }
     /// Desktop Duplication presents the loop was away for (see
     /// `Capture::frames_behind`); Windows.Graphics.Capture counts its own as
     /// superseded frames.
     pub(crate) fn take_frames_behind(&mut self) -> u64 {
-        match self {
-            Source::Dda { capture, .. } => std::mem::take(&mut capture.frames_behind),
-            Source::Wgc(_) => 0,
+        match &mut self.kind {
+            SourceKind::Dda { capture, .. } => std::mem::take(&mut capture.frames_behind),
+            SourceKind::Wgc(_) => 0,
         }
     }
+    fn captured_size(&self) -> (u32, u32) {
+        match &self.kind {
+            SourceKind::Dda { capture, .. } => (capture.width, capture.height),
+            SourceKind::Wgc(w) => (w.width, w.height),
+        }
+    }
+    /// The width of the picture encoded: the capture's, padded to even when
+    /// the Pier asked (`pad=even`).
     pub(crate) fn width(&self) -> u32 {
-        match self {
-            Source::Dda { capture, .. } => capture.width,
-            Source::Wgc(w) => w.width,
-        }
+        let (width, height) = self.captured_size();
+        crate::even_pad::stream_size(width, height).0
     }
+    /// The height of the picture encoded (see [`Self::width`]).
     pub(crate) fn height(&self) -> u32 {
-        match self {
-            Source::Dda { capture, .. } => capture.height,
-            Source::Wgc(w) => w.height,
-        }
+        let (width, height) = self.captured_size();
+        crate::even_pad::stream_size(width, height).1
     }
     pub(crate) unsafe fn acquire_into(
         &mut self,
@@ -930,8 +954,15 @@ impl Source {
         mut damage: Option<&mut arcen_keel::ExternalDamage>,
         mut on_new: impl FnMut(&ID3D11Texture2D),
     ) -> windows::core::Result<bool> {
-        match self {
-            Source::Dda { capture, primed } => {
+        let device = self.device().clone();
+        let context = self.context().clone();
+        let pad = &mut self.pad;
+        // SAFETY: the capture's own device and context, on this thread.
+        let mut on_new = |texture: &ID3D11Texture2D| unsafe {
+            pad.stage(&device, &context, texture, &mut on_new);
+        };
+        match &mut self.kind {
+            SourceKind::Dda { capture, primed } => {
                 if let Some(texture) = primed.take() {
                     dbg.0 += 1;
                     if let Some(ref mut damage) = damage {
@@ -943,7 +974,7 @@ impl Source {
                     capture.acquire_into(timeout_ms, dbg, damage, on_new)
                 }
             }
-            Source::Wgc(w) => w.acquire_into(dbg, damage, &mut on_new),
+            SourceKind::Wgc(w) => w.acquire_into(dbg, damage, &mut on_new),
         }
     }
 }
@@ -1133,7 +1164,8 @@ pub(crate) unsafe fn select_source(
         );
     }
     let mut capture = Capture::new(selector, device_flags);
-    if matches!(&capture, Err(error) if error.code() == E_ACCESSDENIED) {
+    let secure_desktop_waited = matches!(&capture, Err(error) if error.code() == E_ACCESSDENIED);
+    if secure_desktop_waited {
         // Duplication is refused while the secure desktop is showing, and
         // right after a sign-in that is usually only for a moment. Settling
         // for WGC at once would keep a capture that may never deliver a frame
@@ -1168,64 +1200,89 @@ pub(crate) unsafe fn select_source(
             ));
             if force_dda {
                 log("capture backend: DXGI Desktop Duplication (forced via 'ddapi' arg)");
-                return Source::Dda {
+                return SourceKind::Dda {
                     capture: cap,
                     primed: None,
-                };
-            }
-            let device = cap.device().clone();
-            let context = cap.context().clone();
-            let mut primed = None;
-            let mut retain_error = None;
-            let mut black_probe_frames = 0u64;
-            let mut dbg = (0u64, 0u64, 0u64);
-            let start = Instant::now();
-            while start.elapsed().as_secs_f64() < 1.5 {
-                let _ = cap.acquire_into(50, &mut dbg, None, |texture| {
-                    match retain_texture(&device, &context, texture) {
-                        Ok(texture) => primed = Some(texture),
-                        Err(error) => retain_error = Some(error),
-                    }
-                });
-                if let Some(error) = retain_error.take() {
-                    log(&format!("failed to retain DDA probe frame: {error:?}"));
-                    break;
                 }
-                if let Some(texture) = primed.take() {
-                    match texture_has_visible_bgra_rgb(&device, &context, &texture) {
-                        Ok(true) => {
-                            log(&format!(
-                                "capture backend: DXGI Desktop Duplication (delivered new={} \
-                                 cursor={} visible_probe=true)",
-                                dbg.0, dbg.2
-                            ));
-                            return Source::Dda {
-                                capture: cap,
-                                primed: Some(texture),
-                            };
-                        }
-                        Ok(false) => {
-                            black_probe_frames += 1;
-                        }
-                        Err(error) => {
-                            log(&format!(
-                                "DDA probe visibility check unavailable ({error}); accepting \
-                                 delivered desktop image"
-                            ));
-                            return Source::Dda {
-                                capture: cap,
-                                primed: Some(texture),
-                            };
-                        }
+                .into();
+            }
+            let (mut probe, mut dbg) = probe_dda(&mut cap);
+            // Desktop Duplication that delivered only black right after the
+            // Pier's temporary mode change (`ChangeDisplaySettingsEx`) can be
+            // a duplication of the desktop mid-mode-set; a fresh one, taken
+            // once the change settled, may show the desktop. Retried once, and
+            // only then: a visible frame still has to prove DDA before it is
+            // chosen, the normal path does not wait, and an output that never
+            // delivers or a secure-desktop wait goes to WGC as before.
+            if reprobe_black_dda(&probe, secure_desktop_waited) {
+                log(&format!(
+                    "DXGI delivered only black desktop images in {:.1}s (new={} black_probe={}) — \
+                     re-creating the duplication once in case a display mode change was \
+                     settling",
+                    DDA_PROBE.as_secs_f64(),
+                    dbg.0,
+                    probe.black_frames()
+                ));
+                drop(cap);
+                std::thread::sleep(DDA_REPROBE_SETTLE);
+                match Capture::new(selector, device_flags) {
+                    Ok(fresh) => {
+                        cap = fresh;
+                        let (second, second_dbg) = probe_dda(&mut cap);
+                        probe = second;
+                        dbg = second_dbg;
+                    }
+                    Err(error) => {
+                        log(&format!(
+                            "DXGI re-creation failed ({error:?}) — falling back to WGC"
+                        ));
+                        return build_wgc(
+                            selector,
+                            cursor_mode,
+                            wide_capture,
+                            hdr_required,
+                            device_flags,
+                        );
                     }
                 }
             }
-            log(&format!(
-                "DXGI delivered no visible desktop images in 1.5s (headless vGPU/RDP, inactive \
-                 secondary, or zero-filled DDA?) — falling back to WGC (new={} black_probe={} \
-                 timeouts={} cursor_only={})",
-                dbg.0, black_probe_frames, dbg.1, dbg.2
-            ));
+            match probe {
+                DdaProbe::Visible(texture) => {
+                    log(&format!(
+                        "capture backend: DXGI Desktop Duplication (delivered new={} \
+                         cursor={} visible_probe=true)",
+                        dbg.0, dbg.2
+                    ));
+                    return SourceKind::Dda {
+                        capture: cap,
+                        primed: Some(texture),
+                    }
+                    .into();
+                }
+                DdaProbe::Unverified(texture, error) => {
+                    log(&format!(
+                        "DDA probe visibility check unavailable ({error}); accepting \
+                         delivered desktop image"
+                    ));
+                    return SourceKind::Dda {
+                        capture: cap,
+                        primed: Some(texture),
+                    }
+                    .into();
+                }
+                DdaProbe::NotVisible { black_frames } => {
+                    log(&format!(
+                        "DXGI delivered no visible desktop images in {:.1}s (headless vGPU/RDP, \
+                         inactive secondary, or zero-filled DDA?) — falling back to WGC (new={} \
+                         black_probe={} timeouts={} cursor_only={})",
+                        DDA_PROBE.as_secs_f64(),
+                        dbg.0,
+                        black_frames,
+                        dbg.1,
+                        dbg.2
+                    ));
+                }
+            }
             drop(cap);
             build_wgc(
                 selector,
@@ -1255,6 +1312,79 @@ pub(crate) unsafe fn select_source(
             )
         }
     }
+}
+
+/// How long Desktop Duplication is given to deliver a visible desktop image
+/// before capture settles for WGC.
+#[cfg(feature = "nvenc")]
+const DDA_PROBE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The pause before the one re-created duplication of a desktop that showed
+/// only black ([`reprobe_black_dda`]).
+#[cfg(feature = "nvenc")]
+const DDA_REPROBE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What a Desktop Duplication probe saw.
+#[cfg(feature = "nvenc")]
+enum DdaProbe {
+    /// A frame with visible content: DDA proved itself.
+    Visible(ID3D11Texture2D),
+    /// A frame whose content could not be checked.
+    Unverified(ID3D11Texture2D, String),
+    /// No visible frame in [`DDA_PROBE`]: none, or only black ones.
+    NotVisible { black_frames: u64 },
+}
+
+#[cfg(feature = "nvenc")]
+impl DdaProbe {
+    const fn black_frames(&self) -> u64 {
+        match self {
+            Self::NotVisible { black_frames } => *black_frames,
+            Self::Visible(_) | Self::Unverified(..) => 0,
+        }
+    }
+}
+
+/// Probes a duplication for [`DDA_PROBE`]: the first frame with visible
+/// content proves it, black frames do not.
+#[cfg(feature = "nvenc")]
+unsafe fn probe_dda(cap: &mut Capture) -> (DdaProbe, (u64, u64, u64)) {
+    let device = cap.device().clone();
+    let context = cap.context().clone();
+    let mut primed = None;
+    let mut retain_error = None;
+    let mut black_frames = 0u64;
+    let mut dbg = (0u64, 0u64, 0u64);
+    let start = Instant::now();
+    while start.elapsed() < DDA_PROBE {
+        let _ = cap.acquire_into(50, &mut dbg, None, |texture| {
+            match retain_texture(&device, &context, texture) {
+                Ok(texture) => primed = Some(texture),
+                Err(error) => retain_error = Some(error),
+            }
+        });
+        if let Some(error) = retain_error.take() {
+            log(&format!("failed to retain DDA probe frame: {error:?}"));
+            break;
+        }
+        if let Some(texture) = primed.take() {
+            match texture_has_visible_bgra_rgb(&device, &context, &texture) {
+                Ok(true) => return (DdaProbe::Visible(texture), dbg),
+                Ok(false) => black_frames += 1,
+                Err(error) => return (DdaProbe::Unverified(texture, error), dbg),
+            }
+        }
+    }
+    (DdaProbe::NotVisible { black_frames }, dbg)
+}
+
+/// Whether a probe that found no visible frame earns one more on a fresh
+/// duplication: only when it delivered frames and every one was black (a
+/// desktop mid-mode-set), never after the secure-desktop wait has already
+/// spent the READY budget, and never for an output that delivered nothing.
+#[cfg(feature = "nvenc")]
+const fn reprobe_black_dda(probe: &DdaProbe, secure_desktop_waited: bool) -> bool {
+    !secure_desktop_waited && probe.black_frames() > 0
 }
 
 /// How long a refused Desktop Duplication is retried before capture settles
@@ -1434,7 +1564,7 @@ unsafe fn build_wgc(
         cursor_mode,
         wide_capture,
     ) {
-        Ok(w) => Source::Wgc(w),
+        Ok(w) => SourceKind::Wgc(w).into(),
         Err(e) => {
             log(&format!("WGC init failed: {e:?}"));
             if wide_capture {
@@ -1536,7 +1666,7 @@ unsafe fn hdr_sdr_white(cap: &Source, color: crate::ColorSpec) -> Option<HdrSdrW
     if color.transfer != arcen_media::TransferCharacteristics::Pq || !cap.is_wide() {
         return None;
     }
-    let Source::Wgc(wgc) = cap else {
+    let SourceKind::Wgc(wgc) = &cap.kind else {
         return None;
     };
     match sdr_white_level(wgc.monitor()) {
@@ -2218,7 +2348,7 @@ unsafe fn run_encode(
                  restage_copied={} restage_skipped={} restage_unavailable={} kbps={} \
                  capture_new={} capture_empty={} raw_superseded={} encode_submitted={} \
                  encode_skipped_no_new={} timeout={} cursor_only={} pointer_updates={} \
-                 capture_behind={} want_idr={}",
+                 capture_behind={} want_idr={} busy_ms={}",
                 enc_count,
                 dbg.0,
                 stage_avg,
@@ -2260,7 +2390,18 @@ unsafe fn run_encode(
                 // encoding: the frame-rate governor's evidence that the
                 // source outpaced the encoder.
                 raw_superseded_sum.saturating_add(dda_behind_sum),
-                control.idr_pending()
+                control.idr_pending(),
+                // The loop's working time: staging and conversion of every
+                // captured frame, restages and every encode submission. The
+                // frame-rate governor's proof that the encoder, not the
+                // capture cadence, kept the rate down.
+                crate::busy_ms(&[
+                    stage_ms_sum,
+                    restage_ms_sum,
+                    fresh_encode_ms_sum,
+                    restaged_encode_ms_sum,
+                    blank_encode_ms_sum,
+                ]),
             ));
             // A line of its own: the Pier parses the stats line above into
             // fixed fields, and refinement's would be lost in it.
@@ -3484,6 +3625,8 @@ pub fn run() -> ! {
 /// argument by one. The visible symptom is not an argument error but a codec
 /// read as the output index.
 pub fn run_with_args(args: Vec<String>) -> ! {
+    #[cfg(any(feature = "nvenc", feature = "software-h264"))]
+    crate::even_pad::enable_from_args(&args);
     if args.iter().any(|a| a == "color-probe") {
         // Research diagnostic: does this host deliver >8bpc from Desktop
         // Duplication at all? See docs/architecture/color-fidelity.md.
@@ -4123,6 +4266,22 @@ mod selector_tests {
             adapter_output_index: None,
             device_name: None,
         }
+    }
+
+    #[cfg(feature = "nvenc")]
+    #[test]
+    fn only_an_all_black_dda_probe_earns_one_reprobe() {
+        use super::{reprobe_black_dda, DdaProbe};
+        // Field: 19 black frames right after a temporary mode change.
+        let black = DdaProbe::NotVisible { black_frames: 19 };
+        assert!(reprobe_black_dda(&black, false));
+        // The secure-desktop wait already spent the READY budget.
+        assert!(!reprobe_black_dda(&black, true));
+        // An output that delivered nothing (headless, inactive) goes to WGC.
+        assert!(!reprobe_black_dda(
+            &DdaProbe::NotVisible { black_frames: 0 },
+            false
+        ));
     }
 
     #[cfg(feature = "nvenc")]

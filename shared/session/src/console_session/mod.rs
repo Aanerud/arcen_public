@@ -486,36 +486,63 @@ impl BesideProductIntruder {
     }
 }
 
-/// Whether Arcen's login session `ours`, just active on X display
+/// Where Arcen's login session stands beside the product once logind
+/// reports it active ([`started_alone_beside_product`]).
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BesideProductStart {
+    /// The session stands alone: the sign-in goes ahead.
+    Alone,
+    /// The session's own X server does not listen yet, and nothing else
+    /// does: ask again until the start's deadline. logind makes a session
+    /// active as soon as its terminal is in front, and the terminal a
+    /// product's X server just left stays in front, so the session can be
+    /// active before its X server listens.
+    NotReady,
+    /// Something else is there: the session is stopped and the sign-in
+    /// refused.
+    Intruder(BesideProductIntruder),
+}
+
+/// Whether Arcen's login session `ours`, active on X display
 /// `our_display` beside the product, stands alone there: the only X
 /// display listening is its own, logind lists no graphical session but
 /// `ours`, and no client of the product is connected. Each fact must be
 /// read and proved; the product may have started between the decision
 /// and the session taking its terminal.
 ///
-/// # Errors
-///
-/// The first [`BesideProductIntruder`] found.
+/// An intruder is judged first and refuses whether or not the session's
+/// own X server listens yet. With none, a session whose X server does not
+/// listen yet is [`BesideProductStart::NotReady`], never
+/// [`BesideProductStart::Alone`].
 pub fn started_alone_beside_product(
     read: &SessionRead,
     ours: &str,
     x_displays: Option<&[u32]>,
     our_display: u32,
     product_client: guest_layout::ForeignClient,
-) -> Result<(), BesideProductIntruder> {
-    if x_displays != Some(&[our_display][..]) {
-        return Err(BesideProductIntruder::XServer);
+) -> BesideProductStart {
+    let intruder = BesideProductStart::Intruder;
+    let Some(x_displays) = x_displays else {
+        return intruder(BesideProductIntruder::XServer);
+    };
+    if x_displays.iter().any(|&display| display != our_display) {
+        return intruder(BesideProductIntruder::XServer);
     }
     let Ok(sessions) = read else {
-        return Err(BesideProductIntruder::GraphicalSession);
+        return intruder(BesideProductIntruder::GraphicalSession);
     };
     if sessions.iter().any(|s| s.id != ours && s.graphical()) {
-        return Err(BesideProductIntruder::GraphicalSession);
+        return intruder(BesideProductIntruder::GraphicalSession);
     }
     if product_client != guest_layout::ForeignClient::Absent {
-        return Err(BesideProductIntruder::ProductClient);
+        return intruder(BesideProductIntruder::ProductClient);
     }
-    Ok(())
+    if x_displays.contains(&our_display) {
+        BesideProductStart::Alone
+    } else {
+        BesideProductStart::NotReady
+    }
 }
 
 /// [`decide_on`] from a read of logind's sessions: a read that is not
@@ -1287,6 +1314,113 @@ pub const DETACH_STEPS_OUTPUTS_FIRST: [DetachStep; 5] = [
     DetachStep::RestoreAudio,
 ];
 
+/// What the console shows of the Deck's session as the Deck leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepartureScreen {
+    /// The session's own desktop has the input.
+    Desktop,
+    /// The session is unlocked, but a secure input desktop (one only the
+    /// system may open, such as Windows' `Winlogon`) has the input: a
+    /// consent prompt (User Account Control), Windows' security options
+    /// (Ctrl+Alt+Del), its sign-in UI, or any other ([`secure_prompt`]).
+    /// The session's own processes can neither change its displays nor
+    /// hold the desk there, and the desk can answer that screen or leave it
+    /// for the unlocked desktop (#529).
+    SecureDesktop,
+    /// The session is locked already (held for its Deck's resume,
+    /// [`held_lock`]).
+    Locked,
+}
+
+impl DepartureScreen {
+    /// The screen for what was read: whether the session is locked, and
+    /// whether a secure desktop has the input of the unlocked session.
+    #[must_use]
+    pub const fn read(locked: bool, secure_desktop_has_input: bool) -> Self {
+        if locked {
+            Self::Locked
+        } else if secure_desktop_has_input {
+            Self::SecureDesktop
+        } else {
+            Self::Desktop
+        }
+    }
+
+    /// The screen a session's own process reads: the secure-desktop
+    /// bridge's `phase`, and whether the input desktop refuses this process
+    /// now (`input_desktop_refused`, which also covers a secure desktop the
+    /// bridge has not read yet, or no bridge at all). Every secure input
+    /// desktop counts, whatever it shows.
+    #[must_use]
+    pub const fn from_prompt_phase(
+        phase: secure_prompt::PromptPhase,
+        input_desktop_refused: bool,
+    ) -> Self {
+        use secure_prompt::PromptPhase;
+        match phase {
+            PromptPhase::Locked => Self::Locked,
+            PromptPhase::SecurePrompt | PromptPhase::WindowsSecurity | PromptPhase::SignIn => {
+                Self::SecureDesktop
+            }
+            PromptPhase::Desktop | PromptPhase::Unknown => Self::read(false, input_desktop_refused),
+        }
+    }
+
+    /// Stable log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::SecureDesktop => "secure_desktop",
+            Self::Locked => "locked",
+        }
+    }
+
+    /// Whether the session's own processes may give the desk its displays
+    /// back now. On a secure desktop or behind the lock screen Windows
+    /// refuses them, so the host's system part restores the displays
+    /// behind the lock screen instead and the session's processes leave
+    /// them to it, at once and without counting a failure.
+    #[must_use]
+    pub const fn session_restores_outputs(self) -> bool {
+        matches!(self, Self::Desktop)
+    }
+}
+
+/// What a session's own process that holds the desk (dark displays, input
+/// hooks) does with it as it exits, by [`DepartureScreen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskExit {
+    /// Its own desktop: restore the displays and release the desk.
+    RestoreOutputs,
+    /// A secure input desktop over the unlocked session: keep the desk dark
+    /// and its input held, lock the session itself (bounded by
+    /// [`DESK_EXIT_LOCK_BUDGET`]), then leave the displays to the host's
+    /// system part. The host's own read of the console may have missed the
+    /// secure desktop, and releasing first would hand the desk an unlocked
+    /// session (#529).
+    LockThenLeave,
+    /// Locked already: leave the displays to the host's system part, which
+    /// restores them behind the lock screen.
+    Leave,
+}
+
+/// How long [`DeskExit::LockThenLeave`] holds the desk for the lock before
+/// it gives up and releases it.
+pub const DESK_EXIT_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl DepartureScreen {
+    /// What a process holding the desk does with it as it exits.
+    #[must_use]
+    pub const fn desk_exit(self) -> DeskExit {
+        match self {
+            Self::Desktop => DeskExit::RestoreOutputs,
+            Self::SecureDesktop => DeskExit::LockThenLeave,
+            Self::Locked => DeskExit::Leave,
+        }
+    }
+}
+
 /// The order one departure hands the console back in, on a host whose own
 /// order is `host_order` ([`DETACH_STEPS`] or [`DETACH_STEPS_OUTPUTS_FIRST`]).
 ///
@@ -1294,20 +1428,22 @@ pub const DETACH_STEPS_OUTPUTS_FIRST: [DetachStep; 5] = [
 /// its outputs or input back before the lock screen is up: the
 /// administrator requires desk privacy for the attachment (`plan`,
 /// [`desk_privacy::DeskPrivacyPlan::fails_closed`]; ADR 0025 §4, amended
-/// 2026-11-25), or the session is already locked (`locked`: held for its
-/// Deck's resume, [`held_lock`]). A host whose session cannot restore its
-/// own displays once locked restores them behind the lock screen then.
+/// 2026-11-25), or the session is not on its own desktop (`screen`): it is
+/// already locked, or a secure desktop has its input, where the session
+/// cannot restore its displays and the desk is one Cancel away from the
+/// unlocked desktop (#529). A host whose session cannot restore its own
+/// displays once locked restores them behind the lock screen then.
 #[must_use]
 pub const fn hand_back_order(
     host_order: [DetachStep; 5],
     plan: Option<desk_privacy::DeskPrivacyPlan>,
-    locked: bool,
+    screen: DepartureScreen,
 ) -> [DetachStep; 5] {
     let required = match plan {
         Some(plan) => plan.fails_closed(),
         None => false,
     };
-    if required || locked {
+    if required || !screen.session_restores_outputs() {
         DETACH_STEPS
     } else {
         host_order
@@ -1956,18 +2092,23 @@ mod tests {
         let read: SessionRead = Ok(vec![ours.clone(), text]);
         assert_eq!(
             started_alone_beside_product(&read, "40", Some(&[1]), 1, Absent),
-            Ok(())
+            BesideProductStart::Alone
         );
-        let intruder = |read: &SessionRead, x: Option<&[u32]>, client| {
-            started_alone_beside_product(read, "40", x, 1, client).unwrap_err()
-        };
-        // Another X server, or none readable.
+        let intruder =
+            |read: &SessionRead, x: Option<&[u32]>, client| match started_alone_beside_product(
+                read, "40", x, 1, client,
+            ) {
+                BesideProductStart::Intruder(intruder) => intruder,
+                start => panic!("expected an intruder, got {start:?}"),
+            };
+        // Another X server, beside ours or not yet beside it, or none
+        // readable.
         assert_eq!(
             intruder(&read, Some(&[1, 100]), Absent),
             BesideProductIntruder::XServer
         );
         assert_eq!(
-            intruder(&read, Some(&[]), Absent),
+            intruder(&read, Some(&[100]), Absent),
             BesideProductIntruder::XServer
         );
         assert_eq!(
@@ -1995,6 +2136,40 @@ mod tests {
         assert_eq!(
             intruder(&read, Some(&[1]), Unknown),
             BesideProductIntruder::ProductClient
+        );
+    }
+
+    #[test]
+    fn a_login_session_active_before_its_x_server_listens_is_waited_for() {
+        use guest_layout::ForeignClient::{Absent, Attached};
+        // The product's X server on vt7 exited and left vt7 in front: the
+        // session there is active before its own X server listens (#486).
+        let ours = arcen_login("40", TIM, 7);
+        let read: SessionRead = Ok(vec![ours.clone()]);
+        assert_eq!(
+            started_alone_beside_product(&read, "40", Some(&[]), 1, Absent),
+            BesideProductStart::NotReady
+        );
+        // An intruder refuses at once, listening or not.
+        let mut product = session("p1", TIM, "user", "x11", false);
+        product.seat = String::new();
+        assert_eq!(
+            started_alone_beside_product(&Ok(vec![ours, product]), "40", Some(&[]), 1, Absent),
+            BesideProductStart::Intruder(BesideProductIntruder::GraphicalSession)
+        );
+        assert_eq!(
+            started_alone_beside_product(&read, "40", Some(&[]), 1, Attached),
+            BesideProductStart::Intruder(BesideProductIntruder::ProductClient)
+        );
+        assert_eq!(
+            started_alone_beside_product(
+                &Err(SessionsUnreadable::ListFailed),
+                "40",
+                Some(&[]),
+                1,
+                Absent
+            ),
+            BesideProductStart::Intruder(BesideProductIntruder::GraphicalSession)
         );
     }
 
@@ -2551,16 +2726,16 @@ mod tests {
     #[test]
     fn a_required_desk_or_a_locked_session_is_locked_before_the_desk_gets_anything_back() {
         use desk_privacy::DeskPrivacyPlan as Plan;
-        for (plan, locked) in [
-            (Some(Plan::Required), false),
-            (Some(Plan::Required), true),
-            (Some(Plan::BestEffort), true),
-            (None, true),
+        for (plan, screen) in [
+            (Some(Plan::Required), DepartureScreen::Desktop),
+            (Some(Plan::Required), DepartureScreen::Locked),
+            (Some(Plan::BestEffort), DepartureScreen::Locked),
+            (None, DepartureScreen::Locked),
         ] {
             assert_eq!(
-                hand_back_order(DETACH_STEPS_OUTPUTS_FIRST, plan, locked),
+                hand_back_order(DETACH_STEPS_OUTPUTS_FIRST, plan, screen),
                 DETACH_STEPS,
-                "{plan:?} {locked}"
+                "{plan:?} {screen:?}"
             );
         }
         // "on" and "off" keep the host's own order.
@@ -2572,15 +2747,124 @@ mod tests {
             Some(Plan::NotShown),
         ] {
             assert_eq!(
-                hand_back_order(DETACH_STEPS_OUTPUTS_FIRST, plan, false),
+                hand_back_order(DETACH_STEPS_OUTPUTS_FIRST, plan, DepartureScreen::Desktop),
                 DETACH_STEPS_OUTPUTS_FIRST,
                 "{plan:?}"
             );
         }
         assert_eq!(
-            hand_back_order(DETACH_STEPS, Some(Plan::OperatorOff), false),
+            hand_back_order(
+                DETACH_STEPS,
+                Some(Plan::OperatorOff),
+                DepartureScreen::Desktop
+            ),
             DETACH_STEPS
         );
+    }
+
+    #[test]
+    fn a_deck_that_leaves_on_a_secure_desktop_locks_before_the_displays_come_back() {
+        use desk_privacy::DeskPrivacyPlan as Plan;
+        // #529: the security options were up as the Deck left; whatever the
+        // desk's privacy, the lock comes first and the displays after it.
+        let screen = DepartureScreen::read(false, true);
+        assert_eq!(screen, DepartureScreen::SecureDesktop);
+        for plan in [
+            None,
+            Some(Plan::Required),
+            Some(Plan::BestEffort),
+            Some(Plan::DeckVisible),
+            Some(Plan::OperatorOff),
+            Some(Plan::NotShown),
+        ] {
+            let order = hand_back_order(DETACH_STEPS_OUTPUTS_FIRST, plan, screen);
+            assert_eq!(order[0], DetachStep::LockSession, "{plan:?}");
+            let position = |step| order.iter().position(|s| *s == step).unwrap();
+            assert!(position(DetachStep::LockSession) < position(DetachStep::RestoreOutputs));
+            assert!(position(DetachStep::LockSession) < position(DetachStep::ReleaseInput));
+        }
+    }
+
+    #[test]
+    fn a_deck_that_leaves_on_any_secure_input_desktop_locks_first() {
+        use secure_prompt::PromptPhase;
+        // A User Account Control prompt (#529 widened), the security
+        // options, the sign-in UI, and a secure desktop not read yet or
+        // without a bridge: all lock before the displays come back.
+        for (phase, refused) in [
+            (PromptPhase::SecurePrompt, true),
+            (PromptPhase::SecurePrompt, false),
+            (PromptPhase::WindowsSecurity, true),
+            (PromptPhase::SignIn, true),
+            (PromptPhase::Desktop, true),
+            (PromptPhase::Unknown, true),
+        ] {
+            let screen = DepartureScreen::from_prompt_phase(phase, refused);
+            assert_eq!(
+                screen,
+                DepartureScreen::SecureDesktop,
+                "{phase:?} {refused}"
+            );
+            assert!(!screen.session_restores_outputs());
+            assert_eq!(
+                hand_back_order(DETACH_STEPS_OUTPUTS_FIRST, None, screen)[0],
+                DetachStep::LockSession,
+                "{phase:?} {refused}"
+            );
+        }
+        assert_eq!(
+            DepartureScreen::from_prompt_phase(PromptPhase::Locked, true),
+            DepartureScreen::Locked
+        );
+        // The user's own desktop keeps the host's order.
+        for phase in [PromptPhase::Desktop, PromptPhase::Unknown] {
+            let screen = DepartureScreen::from_prompt_phase(phase, false);
+            assert_eq!(screen, DepartureScreen::Desktop);
+            assert_eq!(
+                hand_back_order(DETACH_STEPS_OUTPUTS_FIRST, None, screen),
+                DETACH_STEPS_OUTPUTS_FIRST
+            );
+        }
+    }
+
+    #[test]
+    fn a_desk_left_on_a_secure_desktop_is_locked_before_it_is_released() {
+        use secure_prompt::PromptPhase;
+        for phase in [
+            PromptPhase::SecurePrompt,
+            PromptPhase::WindowsSecurity,
+            PromptPhase::SignIn,
+        ] {
+            assert_eq!(
+                DepartureScreen::from_prompt_phase(phase, true).desk_exit(),
+                DeskExit::LockThenLeave,
+                "{phase:?}"
+            );
+        }
+        assert_eq!(
+            DepartureScreen::from_prompt_phase(PromptPhase::Unknown, true).desk_exit(),
+            DeskExit::LockThenLeave
+        );
+        assert_eq!(DepartureScreen::Locked.desk_exit(), DeskExit::Leave);
+        assert_eq!(
+            DepartureScreen::Desktop.desk_exit(),
+            DeskExit::RestoreOutputs
+        );
+        assert!(DESK_EXIT_LOCK_BUDGET <= std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn only_a_session_on_its_own_desktop_restores_its_displays_itself() {
+        assert_eq!(
+            DepartureScreen::read(false, false),
+            DepartureScreen::Desktop
+        );
+        assert_eq!(DepartureScreen::read(true, false), DepartureScreen::Locked);
+        // A lock screen is a secure desktop too; locked is what it is.
+        assert_eq!(DepartureScreen::read(true, true), DepartureScreen::Locked);
+        assert!(DepartureScreen::Desktop.session_restores_outputs());
+        assert!(!DepartureScreen::SecureDesktop.session_restores_outputs());
+        assert!(!DepartureScreen::Locked.session_restores_outputs());
     }
 
     #[test]

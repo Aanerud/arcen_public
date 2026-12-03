@@ -117,6 +117,7 @@ pub use edid::{
 };
 pub use fairness::{FairRoster, RosterError, ServiceOrder};
 pub use nvidia_heads::{
+    MAX_NVIDIA_DISPLAY_NAME_BYTES, NvidiaDisplayDevice, NvidiaDisplayNamesError, NvidiaRandrNames,
     NvidiaXorgOutput, choose_nvidia_xorg_heads, is_nvidia_dfp_head_token, nvidia_dfp_head_index,
     parse_nvidia_xorg_outputs, rank_nvidia_xorg_heads,
 };
@@ -143,4 +144,6 @@ pub use xorg_gpu::{
     BoundDriver, GpuCandidate, NVIDIA_PCI_VENDOR, PciAddress, PciAddressError, XorgGpuDecision,
     XorgTemplateError, apply_bus_id, decide_xorg_gpu, resolve_xorg_gpu,
 };
-pub use xorg_screen::{RenderedScreen, SessionScreen, raised_virtual, with_session_screen};
+pub use xorg_screen::{
+    RenderedScreen, SessionScreen, raised_virtual, with_session_screen, without_virtual,
+};

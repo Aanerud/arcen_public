@@ -2262,6 +2262,41 @@ fn record_desktop_failure(
     );
 }
 
+/// Records a connection that ended before its client sent a sign-in:
+/// `SESSION_PREAUTH_END` (1110), never `SESSION_AUTH_FAIL`. Nothing was
+/// checked; a Deck's connection test ends this way every time (#503).
+/// `connection` is the QUIC connection, whose close reason says whether it
+/// was a connection test, the client leaving, or a lost connection.
+fn emit_session_preauth_end(
+    emitter: &LifecycleEmitter,
+    peer_addr: &str,
+    stage: &'static str,
+    connection: Option<&quinn::Connection>,
+) {
+    let end = arcen_transport::quic::preauth_end(
+        connection
+            .and_then(quinn::Connection::close_reason)
+            .as_ref(),
+    );
+    let Some(fields) = arcen_telemetry::lifecycle_fields::session_preauth_end(stage, end) else {
+        return;
+    };
+    let context = emitter.session_context(
+        eventlog::random_correlation_id(),
+        None,
+        Some(peer_addr.to_owned()),
+        None,
+    );
+    crate::emit_lifecycle_event_with_context(
+        emitter,
+        LifecycleEventKind::SessionPreauthEnd,
+        context,
+        fields,
+    );
+    super::setup_watch::settled();
+}
+
+#[allow(clippy::too_many_arguments)] // Per-connection context threaded from `run_ws`.
 async fn receive_auth_response<S>(
     socket: &mut S,
     cfg: &Config,
@@ -2269,6 +2304,7 @@ async fn receive_auth_response<S>(
     detached_resume: bool,
     emitter: &LifecycleEmitter,
     remote_host: &str,
+    connection: Option<&quinn::Connection>,
 ) -> Result<(AuthResponse, CorrelationId), ()>
 where
     S: futures_util::Sink<Message>
@@ -2287,13 +2323,7 @@ where
         warn!(target: AUTH, %error, "failed to serialize auth_request");
     })?;
     if !send_critical_control(socket, Message::Text(request_json), "auth_request").await {
-        emit_session_auth_fail(
-            emitter,
-            eventlog::random_correlation_id(),
-            Some(remote_host),
-            "send_auth_request",
-            "transport_error",
-        );
+        emit_session_preauth_end(emitter, remote_host, "send_auth_request", connection);
         return Err(());
     }
 
@@ -2317,6 +2347,12 @@ where
     // The auth response carries the password: wipe the frame once parsed.
     let text = match incoming {
         Some(Ok(Message::Text(text))) => Zeroizing::new(text),
+        // A close record: the client left deliberately (a Deck that closed
+        // its sign-in), not a protocol error.
+        Some(Ok(Message::Close(_))) => {
+            emit_session_preauth_end(emitter, remote_host, "await_auth_response", connection);
+            return Err(());
+        }
         Some(Ok(_)) => {
             warn!(target: AUTH, "expected text auth_response");
             send_auth_result(socket, false, "Authentication failed").await;
@@ -2329,26 +2365,48 @@ where
             );
             return Err(());
         }
+        // Only the connection's own end is a departure; a lane that broke
+        // while the connection stayed up (a partial, oversized or malformed
+        // frame, a reset) is still a failed sign-in.
         Some(Err(error)) => {
-            warn!(target: AUTH, %error, "WebSocket failed while waiting for auth_response");
+            use crate::session::resume::{control_lane_end, ControlLaneEnd};
+            let reason_class = match control_lane_end(&error) {
+                Some(ControlLaneEnd::ConnectionLost) => {
+                    debug!(
+                        target: AUTH,
+                        %error,
+                        "connection ended while waiting for auth_response"
+                    );
+                    emit_session_preauth_end(
+                        emitter,
+                        remote_host,
+                        "await_auth_response",
+                        connection,
+                    );
+                    return Err(());
+                }
+                Some(ControlLaneEnd::Malformed) => "protocol_error",
+                Some(ControlLaneEnd::Failed) | None => "transport_error",
+            };
+            warn!(
+                target: AUTH,
+                %error,
+                reason_class,
+                "control lane failed while waiting for auth_response"
+            );
             emit_session_auth_fail(
                 emitter,
                 eventlog::random_correlation_id(),
                 Some(remote_host),
                 "await_auth_response",
-                "transport_error",
+                reason_class,
             );
             return Err(());
         }
+        // The control lane ended cleanly: the client finished its side, or
+        // closed the connection in order after everything it sent.
         None => {
-            warn!(target: AUTH, "client disconnected before auth_response");
-            emit_session_auth_fail(
-                emitter,
-                eventlog::random_correlation_id(),
-                Some(remote_host),
-                "await_auth_response",
-                "client_disconnected",
-            );
+            emit_session_preauth_end(emitter, remote_host, "await_auth_response", connection);
             return Err(());
         }
     };
@@ -3081,6 +3139,7 @@ fn log_governor_step(step: arcen_media::video::GovernorStep, session_fps: u32) {
         session_fps,
         step.reason.token(),
         step.reason.counts(),
+        step.reason.busy_ms(),
     );
 }
 
@@ -3598,8 +3657,12 @@ fn unreported_loss_error(residual_count: usize) -> Result<(), String> {
 /// Builds the closed `EFFECTIVE_PROFILE` field set for one `(profile,
 /// source)` pair. Pulled out of `emit_effective_profile` so the field
 /// mapping is directly unit-testable without constructing a `LogController`.
-fn effective_profile_fields(profile: OperationalProfile, source: &str) -> StructuredFields {
-    let mut fields = StructuredFields::default();
+fn effective_profile_fields(
+    profile: OperationalProfile,
+    source: &str,
+    settings: StructuredFields,
+) -> StructuredFields {
+    let mut fields = settings;
     let _ = fields.insert(
         "profile_level",
         FieldValue::Integer(i64::from(u8::from(profile))),
@@ -3618,7 +3681,14 @@ fn effective_profile_fields(profile: OperationalProfile, source: &str) -> Struct
 /// `production_default`). Called once at startup after `emit_service_start`
 /// and again after every successful SIGHUP reload, so an operator can always
 /// see what took effect without inferring it from verbosity of output.
-fn emit_effective_profile(emitter: &LifecycleEmitter, log_controller: &LogController) {
+///
+/// At start, `settings` carries the effective operator settings
+/// (`multi_monitor`, `log_policy`); a reload sends none.
+fn emit_effective_profile(
+    emitter: &LifecycleEmitter,
+    log_controller: &LogController,
+    settings: StructuredFields,
+) {
     let (Ok(profile), Ok(source)) = (
         log_controller.profile(),
         log_controller.profile_source_name(),
@@ -3631,7 +3701,7 @@ fn emit_effective_profile(emitter: &LifecycleEmitter, log_controller: &LogContro
         emitter,
         LifecycleEventKind::EffectiveProfile,
         eventlog::random_correlation_id(),
-        effective_profile_fields(profile, source),
+        effective_profile_fields(profile, source, settings),
     );
 }
 
@@ -3723,6 +3793,10 @@ pub async fn serve(
     let sighup = signals.take_hangup();
     let quic_port = cfg.direct_quic_port();
     let addr = format!("{}:{quic_port}", cfg.host);
+    let operator_settings = arcen_session::operator_policy::effective_settings_fields(
+        &cfg.multi_monitor_policy,
+        &cfg.log_policy,
+    );
     if cfg.unsafe_remote_no_auth() {
         warn!(
             target: NET,
@@ -3844,7 +3918,7 @@ pub async fn serve(
     // Readiness: the listener is bound and every startup dependency (TLS
     // config) is loaded — only now is the process truly "running".
     emit_service_start(&emitter);
-    emit_effective_profile(&emitter, &log_controller);
+    emit_effective_profile(&emitter, &log_controller, operator_settings);
 
     loop {
         tokio::select! {
@@ -3963,7 +4037,7 @@ fn publish_qos_targets_if_logging_reloaded(
     if !logging_outcome.state_committed() {
         return false;
     }
-    emit_effective_profile(emitter, log_controller);
+    emit_effective_profile(emitter, log_controller, StructuredFields::default());
     match log_controller.qos_targets() {
         Ok(fresh) => {
             if let Ok(mut shared) = qos_targets.write() {
@@ -4361,6 +4435,7 @@ async fn run_ws(
                 );
                 false
             });
+        let connection = ws.path_signal_connection();
         let (mut response, session_log_id) = match receive_auth_response(
             &mut ws,
             &cfg,
@@ -4368,6 +4443,7 @@ async fn run_ws(
             detached_resume,
             &emitter,
             &remote_host,
+            connection.as_ref(),
         )
         .await
         {
@@ -8175,12 +8251,29 @@ async fn run_attachment(
                     .await
                 {
                     Ok((process, websocket)) => {
+                        info!(
+                            target: SESSION,
+                            event = "clipboard_bridge_ready",
+                            backend = "x11_child",
+                            console = lease.metadata.console,
+                            "clipboard bridge started as the session's user on its display"
+                        );
                         clipboard_process = Some(process);
                         clipboard_agent = Some(crate::clipboard::ClipboardBridgeLink::new(
                             websocket,
                             crate::clipboard::ClipboardBridgeKind::X11Child,
                         ));
                     }
+                    // A joined console is the desktop the user already had:
+                    // as on Wayland, a clipboard that cannot start turns the
+                    // clipboard off for this attachment, not the desktop.
+                    Err(error) if lease.metadata.console => warn!(
+                        target: SESSION,
+                        event = "clipboard_bridge_unavailable",
+                        backend = "x11_child",
+                        %error,
+                        "clipboard bridge unavailable; clipboard off for this attachment"
+                    ),
                     Err(error) => {
                         warn!(target: SESSION, %error, "clipboard agent startup failed");
                         capenc.shutdown().await;
@@ -8218,10 +8311,13 @@ async fn run_attachment(
             }
         }
     } else if let Err(reason) = clipboard_bridge {
-        debug!(
+        // Reaches the field log: the hello already told the Deck `disabled`,
+        // and this says why.
+        info!(
             target: SESSION,
+            event = "clipboard_not_eligible",
             reason = reason.token(),
-            "clipboard not eligible for this session"
+            "clipboard not available for this session"
         );
     }
     let clipboard_bridge_kind = clipboard_bridge.ok();
@@ -9465,6 +9561,10 @@ async fn run_attachment(
     let disp_timezone = authoritative_timezone;
     let disp_started_at = session_started_at;
     let disp_clipboard = clipboard_agent;
+    let disp_clipboard_stopper = clipboard_process
+        .as_ref()
+        .map(crate::clipboard::ClipboardAgentProcess::stopper);
+    let disp_joined_console = session_lease.is_some_and(|lease| lease.metadata.console);
     let disp_clipboard_queue = Arc::clone(&clipboard_queue);
     let disp_audio_control = audio_control;
     let disp_audio_encoder = Arc::clone(&audio_encoder);
@@ -9627,10 +9727,19 @@ async fn run_attachment(
                         let agent_message = match bridge_event {
                             crate::clipboard::ClipboardBridgeEvent::Message(message) => message,
                             crate::clipboard::ClipboardBridgeEvent::Failure(failure) => {
-                                match failure {
-                                    crate::clipboard::ClipboardBridgeFailure::Stalled { sequence }
-                                        if !clipboard_bridge_survivable(clipboard_bridge_kind) =>
-                                    {
+                                let (stalled, error) = match failure {
+                                    crate::clipboard::ClipboardBridgeFailure::Stalled { sequence } => (
+                                        Some(sequence),
+                                        format!("the session agent took nothing for clipboard item {sequence} in time"),
+                                    ),
+                                    crate::clipboard::ClipboardBridgeFailure::Closed(error) => (None, error),
+                                };
+                                match clipboard_bridge_loss(
+                                    clipboard_bridge_kind,
+                                    disp_joined_console,
+                                    stalled.is_some(),
+                                ) {
+                                    ClipboardBridgeLoss::AbandonItem => {
                                         // The Xorg child stopped taking this item; it is
                                         // dropped and the next one is tried. The
                                         // attachment never waits on the child.
@@ -9639,31 +9748,23 @@ async fn run_attachment(
                                             event = "clipboard_transfer_abandoned",
                                             direction = "client_to_host",
                                             backend = "x11_child",
-                                            sequence,
+                                            sequence = stalled.unwrap_or_default(),
                                             "clipboard item not taken by the session helper in time; abandoned"
                                         );
                                     }
-                                    crate::clipboard::ClipboardBridgeFailure::Closed(error)
-                                        if !clipboard_bridge_survivable(clipboard_bridge_kind) =>
-                                    {
+                                    ClipboardBridgeLoss::EndAttachment => {
                                         warn!(target: SESSION, %error, "clipboard agent injection IPC failed");
                                         break SessionEndReason::TransportError;
                                     }
-                                    failure => {
-                                        let error = match failure {
-                                            crate::clipboard::ClipboardBridgeFailure::Stalled { sequence } => {
-                                                format!("the session agent took nothing for clipboard item {sequence} in time")
-                                            }
-                                            crate::clipboard::ClipboardBridgeFailure::Closed(error) => error,
-                                        };
-                                        disable_clipboard_bridge(
-                                            &mut clipboard_agent,
-                                            &disp_clipboard_queue,
-                                            &mut deck_reassembler,
-                                            &mut agent_reassembler,
-                                            &error,
-                                        );
-                                    }
+                                    ClipboardBridgeLoss::ClipboardOff => disable_clipboard_bridge(
+                                        &mut clipboard_agent,
+                                        &disp_clipboard_queue,
+                                        &mut deck_reassembler,
+                                        &mut agent_reassembler,
+                                        clipboard_bridge_kind,
+                                        disp_clipboard_stopper,
+                                        &error,
+                                    ),
                                 }
                                 continue;
                             }
@@ -9686,7 +9787,12 @@ async fn run_attachment(
                             None => None,
                         };
                         if let Some(error) = lost {
-                            if !clipboard_bridge_survivable(clipboard_bridge_kind) {
+                            if clipboard_bridge_loss(
+                                clipboard_bridge_kind,
+                                disp_joined_console,
+                                false,
+                            ) == ClipboardBridgeLoss::EndAttachment
+                            {
                                 warn!(target: SESSION, %error, "clipboard agent IPC failed");
                                 break SessionEndReason::TransportError;
                             }
@@ -9695,6 +9801,8 @@ async fn run_attachment(
                                 &disp_clipboard_queue,
                                 &mut deck_reassembler,
                                 &mut agent_reassembler,
+                                clipboard_bridge_kind,
+                                disp_clipboard_stopper,
                                 &error,
                             );
                         }
@@ -10381,6 +10489,7 @@ async fn run_attachment(
                                 second.encoded,
                                 second.source_evidence().source_fps(),
                                 asked_fps,
+                                second.encoder_load(),
                             )
                         {
                             log_governor_step(step, plan.fps);
@@ -10564,6 +10673,7 @@ async fn run_attachment(
                     // Each monitor at its own rate.
                     outputs_fps_target: content.fps_target,
                     stalled_outputs: 0,
+                    stalled_stream: None,
                 };
                 // SIGHUP may have replaced the validated thresholds since the
                 // last tick; apply the shared cell's current value before
@@ -10611,6 +10721,7 @@ async fn run_attachment(
                     }
                     monitor_lines = monitors;
                     counters.stalled_outputs = monitor_rates.stalled_outputs();
+                    counters.stalled_stream = monitor_rates.stalled_stream();
                 }
                 let observation = lock_recover(&health_session_health).observe(
                     monotonic_now_ms,
@@ -12682,19 +12793,57 @@ where
     }
 }
 
-/// Whether losing this clipboard bridge leaves the attachment running. The
-/// dedicated-Xorg child is supervised as part of the attachment (unchanged);
-/// a Wayland session's bridge is an auxiliary channel, so losing it turns the
-/// clipboard off and the session goes on.
-const fn clipboard_bridge_survivable(kind: Option<crate::clipboard::ClipboardBridgeKind>) -> bool {
-    matches!(
-        kind,
-        Some(crate::clipboard::ClipboardBridgeKind::WaylandSession)
-    )
+/// Whether losing this clipboard bridge leaves the attachment running. A
+/// Wayland session's bridge, and the Xorg child on a joined console (the
+/// desktop the user already had), are auxiliary channels: losing one turns
+/// the clipboard off and the session goes on, the same rule as when one
+/// cannot start. The dedicated-Xorg child is supervised as part of the
+/// attachment (unchanged).
+const fn clipboard_bridge_survivable(
+    kind: Option<crate::clipboard::ClipboardBridgeKind>,
+    joined_console: bool,
+) -> bool {
+    match kind {
+        Some(crate::clipboard::ClipboardBridgeKind::WaylandSession) => true,
+        Some(crate::clipboard::ClipboardBridgeKind::X11Child) => joined_console,
+        None => false,
+    }
+}
+
+/// What a clipboard bridge failure does to the attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardBridgeLoss {
+    /// The Xorg child did not take one item in time: that item is dropped
+    /// and the bridge kept.
+    AbandonItem,
+    /// The clipboard is off for the rest of the attachment, which goes on.
+    ClipboardOff,
+    /// The attachment ends.
+    EndAttachment,
+}
+
+const fn clipboard_bridge_loss(
+    kind: Option<crate::clipboard::ClipboardBridgeKind>,
+    joined_console: bool,
+    stalled: bool,
+) -> ClipboardBridgeLoss {
+    if stalled
+        && !matches!(
+            kind,
+            Some(crate::clipboard::ClipboardBridgeKind::WaylandSession)
+        )
+    {
+        ClipboardBridgeLoss::AbandonItem
+    } else if clipboard_bridge_survivable(kind, joined_console) {
+        ClipboardBridgeLoss::ClipboardOff
+    } else {
+        ClipboardBridgeLoss::EndAttachment
+    }
 }
 
 /// Turns the clipboard off for the rest of this attachment: no more items
-/// either way, partial transfers scrubbed. There is no wire message that
+/// either way, partial transfers scrubbed, an Xorg child stopped (it is
+/// reaped when the attachment ends). There is no wire message that
 /// withdraws a negotiated clipboard, so the Deck is not told; its items are
 /// dropped here.
 fn disable_clipboard_bridge(
@@ -12702,16 +12851,32 @@ fn disable_clipboard_bridge(
     outbound: &ClipboardWriterQueue,
     deck_reassembler: &mut Option<arcen_protocol::clipboard::ClipboardReassembler>,
     agent_reassembler: &mut Option<arcen_protocol::clipboard::ClipboardReassembler>,
+    kind: Option<crate::clipboard::ClipboardBridgeKind>,
+    stopper: Option<crate::clipboard::ClipboardAgentStopper>,
     error: &str,
 ) {
-    warn!(
-        target: SESSION,
-        event = "clipboard_bridge_lost",
-        backend = "wayland_session",
-        error,
-        "clipboard bridge lost; clipboard off for the rest of this attachment"
-    );
+    let backend = kind.map_or("none", crate::clipboard::ClipboardBridgeKind::token);
+    if kind == Some(crate::clipboard::ClipboardBridgeKind::X11Child) {
+        info!(
+            target: SESSION,
+            event = "clipboard_bridge_lost",
+            backend,
+            error,
+            "clipboard bridge lost; clipboard off for the rest of this attachment"
+        );
+    } else {
+        warn!(
+            target: SESSION,
+            event = "clipboard_bridge_lost",
+            backend,
+            error,
+            "clipboard bridge lost; clipboard off for the rest of this attachment"
+        );
+    }
     *agent = None;
+    if let Some(stopper) = stopper {
+        stopper.stop();
+    }
     outbound.close();
     if let Some(reassembler) = deck_reassembler.as_mut() {
         reassembler.abort();
@@ -13953,6 +14118,101 @@ fn cursor_authority_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_clipboard_bridge_ends_only_a_dedicated_xorg_attachment() {
+        use crate::clipboard::ClipboardBridgeKind::{WaylandSession, X11Child};
+        let x11 = Some(X11Child);
+        let wayland = Some(WaylandSession);
+        assert_eq!(
+            clipboard_bridge_loss(x11, true, false),
+            ClipboardBridgeLoss::ClipboardOff
+        );
+        assert_eq!(
+            clipboard_bridge_loss(x11, false, false),
+            ClipboardBridgeLoss::EndAttachment
+        );
+        for console in [false, true] {
+            assert_eq!(
+                clipboard_bridge_loss(x11, console, true),
+                ClipboardBridgeLoss::AbandonItem
+            );
+            assert_eq!(
+                clipboard_bridge_loss(wayland, console, false),
+                ClipboardBridgeLoss::ClipboardOff
+            );
+            assert_eq!(
+                clipboard_bridge_loss(wayland, console, true),
+                ClipboardBridgeLoss::ClipboardOff
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_joined_consoles_xorg_child_that_closes_turns_only_the_clipboard_off() {
+        use crate::clipboard::{ClipboardAgentIo, ClipboardBridgeEvent, ClipboardBridgeKind};
+        let (pier, helper) = tokio::net::UnixStream::pair().unwrap();
+        let websocket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            ClipboardAgentIo::Session(pier),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            Some(crate::clipboard::bridge_websocket_config()),
+        )
+        .await;
+        let kind = Some(ClipboardBridgeKind::X11Child);
+        let mut agent = Some(crate::clipboard::ClipboardBridgeLink::new(
+            websocket,
+            ClipboardBridgeKind::X11Child,
+        ));
+        let queue = ClipboardWriterQueue::new();
+        let mut deck_reassembler =
+            arcen_protocol::clipboard::ClipboardReassembler::new(2 * 1024 * 1024).ok();
+        let mut agent_reassembler =
+            arcen_protocol::clipboard::ClipboardReassembler::new(2 * 1024 * 1024).ok();
+        assert!(deck_reassembler.is_some() && agent_reassembler.is_some());
+        // The child dies mid-attachment.
+        drop(helper);
+        let event = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_clipboard_bridge_event(&mut agent),
+        )
+        .await
+        .expect("the closed bridge is reported");
+        let error = match event {
+            ClipboardBridgeEvent::Message(Some(Err(error))) => error.to_string(),
+            ClipboardBridgeEvent::Message(None) => "clipboard bridge closed".to_string(),
+            ClipboardBridgeEvent::Failure(crate::clipboard::ClipboardBridgeFailure::Closed(
+                error,
+            )) => error,
+            ClipboardBridgeEvent::Message(Some(Ok(_)))
+            | ClipboardBridgeEvent::Failure(crate::clipboard::ClipboardBridgeFailure::Stalled {
+                ..
+            }) => panic!("unexpected clipboard bridge event"),
+        };
+        assert_eq!(
+            clipboard_bridge_loss(kind, true, false),
+            ClipboardBridgeLoss::ClipboardOff,
+            "a joined console keeps its attachment"
+        );
+        disable_clipboard_bridge(
+            &mut agent,
+            &queue,
+            &mut deck_reassembler,
+            &mut agent_reassembler,
+            kind,
+            None,
+            &error,
+        );
+        assert!(agent.is_none() && queue.is_closed());
+        assert!(deck_reassembler.is_none() && agent_reassembler.is_none());
+        // With the clipboard off, the dispatcher's clipboard arm never fires
+        // again, so the attachment's other arms go on.
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            next_clipboard_bridge_event(&mut agent)
+        )
+        .await
+        .is_err());
+    }
 
     #[test]
     fn the_x11_cursor_watcher_reads_the_attachments_own_display() {
@@ -18137,6 +18397,139 @@ mod tests {
         CorrelationId::from_uuid_v4_bytes([7; 16])
     }
 
+    /// A socket whose Deck says `incoming` and then nothing.
+    struct ScriptedSocket(
+        std::collections::VecDeque<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    );
+
+    impl futures_util::Sink<Message> for ScriptedSocket {
+        type Error = Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl futures_util::Stream for ScriptedSocket {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    fn lane_ended(exit: arcen_transport::quic::LaneExit) -> tokio_tungstenite::tungstenite::Error {
+        crate::session::resume::lane_exit_error(&exit)
+    }
+
+    fn lane_failed(
+        failure: arcen_transport::lanes::LaneFailure,
+    ) -> arcen_transport::quic::LaneExit {
+        arcen_transport::quic::LaneExit::Failed {
+            failure,
+            action: arcen_transport::lanes::LaneRecoveryAction::Superseded,
+        }
+    }
+
+    /// The Deck's connection test, or a Deck that closed its sign-in, never
+    /// signs in: that is not a failed authentication (#503). Something
+    /// other than a sign-in, or a broken lane, still is.
+    #[tokio::test]
+    async fn a_client_that_leaves_before_signing_in_is_no_failed_sign_in() {
+        use arcen_transport::lanes::LaneFailure;
+        use arcen_transport::quic::LaneExit;
+        for (incoming, kind, reason_class) in [
+            (
+                vec![Ok(Message::Close(None))],
+                LifecycleEventKind::SessionPreauthEnd,
+                "client_closed",
+            ),
+            (
+                Vec::new(),
+                LifecycleEventKind::SessionPreauthEnd,
+                "client_closed",
+            ),
+            (
+                vec![Ok(Message::Binary(vec![1]))],
+                LifecycleEventKind::SessionAuthFail,
+                "protocol_error",
+            ),
+            // The connection itself ended (here with no close reason to
+            // read): a departure.
+            (
+                vec![Err(lane_ended(LaneExit::ConnectionLost { mismatch: None }))],
+                LifecycleEventKind::SessionPreauthEnd,
+                "client_closed",
+            ),
+            // A broken or oversized frame instead of a sign-in resets the
+            // lane, not the connection: still a failed sign-in.
+            (
+                vec![Err(lane_ended(lane_failed(LaneFailure::MalformedFrame)))],
+                LifecycleEventKind::SessionAuthFail,
+                "protocol_error",
+            ),
+            (
+                vec![Err(lane_ended(lane_failed(LaneFailure::Oversize)))],
+                LifecycleEventKind::SessionAuthFail,
+                "protocol_error",
+            ),
+            (
+                vec![Err(lane_ended(lane_failed(LaneFailure::PeerReset)))],
+                LifecycleEventKind::SessionAuthFail,
+                "transport_error",
+            ),
+            (
+                vec![Err(lane_ended(LaneExit::Cancelled(
+                    arcen_protocol::lanes::LaneStreamCode::AttachmentEnded,
+                )))],
+                LifecycleEventKind::SessionAuthFail,
+                "transport_error",
+            ),
+        ] {
+            let (emitter, recorded) = LifecycleEmitter::recording();
+            let mut socket = ScriptedSocket(incoming.into());
+            let result = receive_auth_response(
+                &mut socket,
+                &Config::default(),
+                false,
+                false,
+                &emitter,
+                "198.51.100.7",
+                None,
+            )
+            .await;
+            assert!(result.is_err());
+            let recorded = crate::eventlog::test_support::recorded_events(&recorded);
+            assert_eq!(recorded.len(), 1, "{reason_class}");
+            assert_eq!(recorded[0].kind(), kind);
+            assert_eq!(
+                recorded[0].fields().as_map().get("reason_class"),
+                Some(&FieldValue::String(reason_class.to_owned()))
+            );
+        }
+    }
+
     #[test]
     fn session_auth_ok_and_fail_emit_the_stable_lifecycle_kinds() {
         let (emitter, recorded) = LifecycleEmitter::recording();
@@ -18864,7 +19257,11 @@ mod tests {
 
     #[test]
     fn effective_profile_fields_report_level_name_and_source() {
-        let fields = effective_profile_fields(OperationalProfile::Debug, "cli_override");
+        let fields = effective_profile_fields(
+            OperationalProfile::Debug,
+            "cli_override",
+            StructuredFields::default(),
+        );
         assert_eq!(
             fields.as_map().get("profile_level"),
             Some(&FieldValue::Integer(3))
@@ -18877,10 +19274,31 @@ mod tests {
             fields.as_map().get("profile_source"),
             Some(&FieldValue::String("cli_override".to_string()))
         );
+        // At start the record also carries the effective operator settings.
+        let config = Config::default();
+        let settings = arcen_session::operator_policy::effective_settings_fields(
+            &config.multi_monitor_policy,
+            &config.log_policy,
+        );
+        let fields =
+            effective_profile_fields(OperationalProfile::Critical, "config_level", settings);
+        assert_eq!(
+            fields.as_map().get("multi_monitor"),
+            Some(&FieldValue::String(config.multi_monitor_policy.summary()))
+        );
+        arcen_telemetry::ValidatedLifecycleEvent::new(
+            LifecycleEventKind::EffectiveProfile,
+            eventlog::random_correlation_id(),
+            fields,
+        )
+        .expect("the settings are declared fields");
         // Production default (Level0/Critical) must round-trip too — this is
         // the packaged default, never baked-in Debug/pier-linux.example.internal.
-        let production =
-            effective_profile_fields(OperationalProfile::Critical, "production_default");
+        let production = effective_profile_fields(
+            OperationalProfile::Critical,
+            "production_default",
+            StructuredFields::default(),
+        );
         assert_eq!(
             production.as_map().get("profile_level"),
             Some(&FieldValue::Integer(0))

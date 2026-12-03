@@ -1988,6 +1988,7 @@ impl HealthStatsReporter {
             }
             monitors = lines;
             counters.stalled_outputs = displays.rates.stalled_outputs();
+            counters.stalled_stream = displays.rates.stalled_stream();
         }
         let observation = self.health.observe(elapsed_ms, self.fps_target, counters);
         self.last_window = observation.assessment.overall;
@@ -2481,6 +2482,9 @@ pub async fn stream(
         .and_then(arcen_media::video::PipelineId::from_served_wire)
         .and_then(|pipeline| arcen_media::video::HostRateGovernor::for_pipeline(pipeline, fps));
     let mut governor_mark = (0_u64, 0_u64);
+    // The encoder's working time at the last rate tick: the governor's
+    // proof that VideoToolbox, not the capture cadence, kept the rate down.
+    let mut governor_busy_mark = Duration::ZERO;
     let mut current_served_pipeline = served_pipeline.clone();
     let mut path_state = arcen_telemetry::PathSignalState::default();
     let mut latest_path_signal: Option<arcen_media::rate_control::PathSignal> = None;
@@ -2892,16 +2896,28 @@ pub async fn stream(
                             0 => governor.fps(),
                             published => published,
                         };
+                        let load = arcen_media::video::EncoderLoad {
+                            busy_ms: Some(
+                                u32::try_from(
+                                    total_encode.saturating_sub(governor_busy_mark).as_millis(),
+                                )
+                                .unwrap_or(u32::MAX),
+                            ),
+                            pacing: None,
+                            budget_bound: false,
+                        };
                         if let Some(step) = governor.observe(
                             second(encoded, governor_mark.1),
                             Some(second(offered, governor_mark.0)),
                             asked,
+                            load,
                         ) {
                             log_governor_step(step, fps);
                             last_detail_framerate = None;
                         }
                     }
                     governor_mark = (offered, encoded);
+                    governor_busy_mark = total_encode;
                     let host_fps = governor
                         .as_ref()
                         .map_or(fps, arcen_media::video::HostRateGovernor::fps);
@@ -4767,6 +4783,7 @@ fn log_governor_step(step: arcen_media::video::GovernorStep, session_fps: u32) {
         session_fps,
         step.reason.token(),
         step.reason.counts(),
+        step.reason.busy_ms(),
     );
 }
 

@@ -111,6 +111,15 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   `activeColorMode=HDR`, and DXGI
   `RGB_FULL_G2084_NONE_P2020` on the exact session-bound display target.
   Never count or mutate unrelated active outputs.
+- Match My Layout on a fixed-mode output is exact within one line (shared
+  `windows_topology::exact_within_one_line`, #499): an output whose own
+  mode is a column or row short of the Deck's display at the same refresh
+  (2560x1439 for 2560x1440) is driven at that mode, its desktop unscaled,
+  and every multi-monitor capture is padded to even with black lines
+  (`WindowsMonitorPlan::stream_size`, capenc `pad=even`, shared
+  `StreamPadding`). The hello publishes the stream and names the padding
+  (`stream_padded_to_even`); region input maps the padding onto the last
+  desktop line. Never scale a desktop to the Deck's size instead.
 - Switching a session display's HDR state can make Windows lay the desktop
   out again and turn back on a display the multi-display plan turned off
   (the desk's own). After the colour step the agent reads the desktop back
@@ -147,15 +156,53 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   finds its session locked unlocks it through the Credential Provider with
   its own credential (`settle_taken_over_session`), as a sign-in to a
   locked session does; it is refused only when the session changed hands.
+  A first-login or unlock that fails after its credential was dispatched to
+  the Credential Provider (`first_login_may_still_complete`: an
+  unacknowledged push, `SessionTimeout`, `SessionProbe`; never a refusal
+  before dispatch or a provider that did not arm) watches the account's
+  session for `FAILED_FIRST_LOGIN_GUARD` and locks it once if Windows
+  completes the sign-in after all (`guard_failed_first_login`). Every new
+  sign-in of the account cancels that watch before it binds
+  (`cancel_failed_sign_in_watches`), so a retry is never locked under it;
+  a sign-in that ends without binding hands the paused watch to the
+  account's newest sign-in still running, and only the last one re-arms it
+  for the rest of its time (`CancelledSignInWatches`). A watch a failure
+  starts while another sign-in of the account still runs is registered
+  paused, never live (`start_watch`). A sign-in commits (drops its
+  session's watches) and stops counting as running only once its agent
+  runs, never at the bind, so a join refused before its agent leaves the
+  watch to lock the session. From then until its `hand_back_session` the
+  session is served (`ServedSession`): no watch of the account goes live
+  on it (#489). A late failure's watch is held for it instead, and goes
+  live for the rest of its time when the last attachment serving the
+  session is handed back (the hand-back's lock does nothing to a session
+  already locked that Windows unlocks afterwards); a new attachment that
+  binds the session drops it.
 - Lock first when the desk must not see the session (shared
-  `console_session::hand_back_order`): under `privacy.desk = "required"`, or
-  for a session already locked, `lock_before_agent_exit` detaches the agent
+  `console_session::hand_back_order`): under `privacy.desk = "required"`,
+  for a session already locked, or while any secure input desktop has its
+  input (UAC, Ctrl+Alt+Del, sign-in UI: `DepartureScreen::SecureDesktop`,
+  read by the service from the session's `LogonUI`/`consent` processes,
+  `read_departure_screen`; #529),
+  `lock_before_agent_exit` detaches the agent
   (it stays, the desk dark and its input hooked) and locks before the agent
   exits; a refused lock follows the shared `lock_wait` (`WaitingDesk::Required`
   never gives the desk back; the slot says why through
   `set_lock_refused`). The displays the locked session cannot restore are
   replayed by `console_recovery::restore_behind_lock` (`restore-display
-  --console`, LocalSystem on the secure desktop). A stop or shutdown asks once.
+  --console`, LocalSystem on the secure desktop). An agent off its own
+  desktop as it exits (`secure_desktop::own_screen`: locked, or a secure
+  desktop has the input) never tries a restore Windows refuses: it leaves
+  its journals armed (`leave_to_service`; its watchdog likewise,
+  `RestoreOutcome::LeftToService`) without a `DISPLAY_RESTORE_FAILED`. On a
+  secure desktop over the unlocked session (shared `DeskExit::LockThenLeave`)
+  it first locks the session itself, holding the dark desk and its hooks
+  (`DESK_EXIT_LOCK_BUDGET`), and so does the watchdog. A hand-back that finds
+  a journal while the session reads off its own desktop locks first and
+  replays it behind the lock, without the journal wait (#529). The service
+  never trusts, follows or deletes a file in the user-writable `runtime`
+  folder for this; it reads only WTS and the session's processes.
+  A stop or shutdown asks once.
   The agent's attachments run in one block (`attachments`): on every way out
   (`?`, a desk-watch refusal, a closed broker channel) a lock-first agent runs
   `hold_desk_until_locked` (`windows_session::lock_own_session`, shared
@@ -205,7 +252,16 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   `arcen-secure-desktop-<agent pid>`, only from that agent's process id,
   only records the shared `BridgeRecord` accepts), and holds the desk's
   input there when the agent's desk hooks do. Every decision is the shared
-  `console_session::secure_prompt`. Readers (capenc's and the agent's
+  `console_session::secure_prompt`. Windows' own sign-in UI on the
+  secure desktop (`LogonUI.exe` without `consent.exe`, each counted only
+  from System32 and as `LocalSystem`, shared `secure_desktop_ui`) is
+  `PromptPhase::SignIn` until the session has reached its own desktop (a
+  sign-in completing: never copied, replayed or named to the Deck, the desk
+  held as for a prompt; the broker passes `--signed-in` for an
+  `existing_session` join and every restart, `bridge_signed_in`), and
+  `PromptPhase::WindowsSecurity` after
+  (Ctrl+Alt+Del: served and answered as a prompt, without the prompt
+  notice) (#502). Readers (capenc's and the agent's
   `arcen_capenc::LiveFeed`) trust a feed only while its heartbeat moves and
   let it go after `FEED_STALE_MS`; the broker restarts a bridge that ends
   while its agent lives. Never read the feed or write the pipe without the

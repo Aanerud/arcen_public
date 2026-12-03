@@ -8,14 +8,18 @@
 //!
 //! A monitor keeps up when it sent what its content owed: its served rate,
 //! or less when its capture proved the content changed less often (a still
-//! monitor owes only its keepalive). Below the degraded share of that for
-//! two windows running, it is limited by the host keeping up
+//! monitor owes only its keepalive). Below the degraded share of that, and
+//! by more than the counting noise of a Keel-gated stream
+//! ([`arcen_telemetry::FPS_DEGRADED_MIN_SHORTFALL`]), for two windows
+//! running, it is limited by the host keeping up
 //! ([`MONITOR_LIMITED_HOST_SHORTFALL`]); one window that keeps up clears it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use arcen_protocol::messages::MonitorRateMsg;
-use arcen_telemetry::{HOST_FPS_WARMUP_MS, IDLE_CONTENT_FPS, QosTargets};
+use arcen_telemetry::{
+    FPS_DEGRADED_MIN_SHORTFALL, HOST_FPS_WARMUP_MS, IDLE_CONTENT_FPS, QosTargets, StalledStream,
+};
 
 use super::HOST_SAMPLE_WINDOW_SECS;
 
@@ -64,6 +68,7 @@ pub struct MonitorRates {
     short_windows: BTreeMap<u16, u8>,
     limited: BTreeSet<u16>,
     stalled: u32,
+    stalled_stream: Option<StalledStream>,
 }
 
 impl MonitorRates {
@@ -90,6 +95,7 @@ impl MonitorRates {
         let mut changes = Vec::new();
         let mut seen = BTreeSet::new();
         self.stalled = 0;
+        self.stalled_stream = None;
         for monitor in monitors {
             let id = monitor.session_monitor_id;
             seen.insert(id);
@@ -107,6 +113,10 @@ impl MonitorRates {
                     .is_none_or(|content| content > IDLE_CONTENT_FPS)
             {
                 self.stalled = self.stalled.saturating_add(1);
+                self.stalled_stream.get_or_insert(StalledStream {
+                    session_monitor_id: id,
+                    fps_content: monitor.content_fps,
+                });
             }
             // Silence is a stall, never idleness: every Pier sends a
             // keepalive on a still monitor.
@@ -117,9 +127,13 @@ impl MonitorRates {
                     .content_fps
                     .map_or(target, |content| content.min(target))
             };
+            // A monitor that still sends is short only by more than its
+            // counting noise, as the session's own health judges it.
             let short = !warming_up
                 && fps_actual + FPS_SLACK
-                    < f64::from(owed) * f64::from(targets.fps_degraded_percent()) / 100.0;
+                    < f64::from(owed) * f64::from(targets.fps_degraded_percent()) / 100.0
+                && (sent == 0
+                    || f64::from(owed) - fps_actual >= f64::from(FPS_DEGRADED_MIN_SHORTFALL));
             let streak = self.short_windows.entry(id).or_default();
             *streak = if short { streak.saturating_add(1) } else { 0 };
             let now_limited =
@@ -161,6 +175,14 @@ impl MonitorRates {
     #[must_use]
     pub const fn stalled_outputs(&self) -> u32 {
         self.stalled
+    }
+
+    /// The first of [`Self::stalled_outputs`] in the last window, named, for
+    /// [`super::HostCounters::stalled_stream`]: the `HEALTH_CRITICAL` a stall
+    /// raises names the monitor.
+    #[must_use]
+    pub const fn stalled_stream(&self) -> Option<StalledStream> {
+        self.stalled_stream
     }
 }
 
@@ -302,6 +324,14 @@ mod tests {
                 &targets,
             );
             assert_eq!(rates.stalled_outputs(), stalled, "{content:?}");
+            assert_eq!(
+                rates.stalled_stream(),
+                (stalled > 0).then_some(StalledStream {
+                    session_monitor_id: 2,
+                    fps_content: content,
+                }),
+                "{content:?}"
+            );
         }
     }
 

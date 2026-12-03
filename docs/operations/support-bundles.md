@@ -214,7 +214,7 @@ memory to remove the computer's account name, which a Pier's logs never carry.
 
 | Entry | Contents |
 | --- | --- |
-| `deck/about.json` | Build identity, OS and version, the log level, the config and log folders (home folder shown as `~`) |
+| `deck/about.json` | Build identity, OS and version (on Windows 10 also `os_servicing`: how long Arcen supports the PC, and that Windows 10 gets security updates only with ESU), the log level, the config and log folders (home folder shown as `~`) |
 | `logs/arcen-client.log.<date>` | The newest seven daily Deck logs at the level they were written, canonical records only, the tail of a long day (32 MiB per file, 128 MiB in all) |
 | `config/settings.json`, `config/connections.json`, `config/trusted_pins.json` | Settings, saved connections and trusted certificate fingerprints, redacted |
 | `diagnostics/displays.json` | Displays, arrangement and colour facts (gamut, HDR headroom); no EDID and no serial number |

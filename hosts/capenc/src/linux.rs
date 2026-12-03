@@ -172,7 +172,13 @@ impl PipelineStats {
         damage_source: &str,
         qp_stats: Option<arcen_media::video::QpMapStats>,
     ) {
-        log(&self.summary_and_reset(capture, want_idr, capture_backend, damage_source, qp_stats));
+        // The loop's working time, the frame-rate governor's proof that the
+        // encoder, not the capture cadence, kept the rate down (the XShm loop
+        // reports it with its pacing verdict instead).
+        let busy_ms = self.busy().as_millis();
+        let summary =
+            self.summary_and_reset(capture, want_idr, capture_backend, damage_source, qp_stats);
+        log(&format!("{summary} busy_ms={busy_ms}"));
     }
 
     /// Wall time this window spent capturing, staging and encoding.

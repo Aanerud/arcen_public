@@ -2398,6 +2398,8 @@ pub struct PipelineStatsSample {
     /// Frames the NvFBC server generated that second while the loop was away
     /// encoding, which no grab returned (`capture_behind`).
     pub behind: Option<u32>,
+    /// Wall time the loop spent working that second (`busy_ms`).
+    pub busy_ms: Option<u32>,
 }
 
 impl PipelineStatsSample {
@@ -2425,7 +2427,28 @@ impl PipelineStatsSample {
             capture_new: field("capture_new"),
             capture_old: field("capture_old"),
             behind: field("capture_behind"),
+            busy_ms: field("busy_ms"),
         })
+    }
+
+    /// What this second proves about the encode loop's own load, for the
+    /// frame-rate governor: its working time (`busy_ms`), and the deadlines a
+    /// paced loop reached (`target_fps`, `ticks_due`). A rate is lowered only
+    /// on that proof, never on frame counts alone.
+    #[must_use]
+    pub fn encoder_load(&self) -> arcen_media::video::EncoderLoad {
+        arcen_media::video::EncoderLoad {
+            busy_ms: self.busy_ms,
+            pacing: match (self.target_fps, self.ticks_due) {
+                (Some(target_fps), Some(ticks_due)) => Some(arcen_media::video::SerialPacing {
+                    target_fps,
+                    ticks_due,
+                    fresh_frames: self.fresh.unwrap_or(0),
+                }),
+                _ => None,
+            },
+            budget_bound: false,
+        }
     }
 
     /// What this second proves the capture source delivered, for the
@@ -3718,6 +3741,7 @@ mod tests {
                 capture_new: None,
                 capture_old: None,
                 behind: None,
+                busy_ms: None,
             })
         );
         assert_eq!(
@@ -3748,12 +3772,17 @@ mod tests {
         let software = PipelineStatsSample::parse(software, 5).expect("software stats line");
         assert_eq!(software.source_evidence().source_fps(), Some(30));
         assert_eq!(software.content_fps(), None);
+        // It worked through the second and reached 8 of 30 deadlines: the
+        // encoder is the bottleneck. The still wide loop proves no load.
+        assert_eq!(software.encoder_load().busy_ms, Some(990));
+        assert!(software.encoder_load().proves_busy());
+        assert!(!sample.encoder_load().proves_busy());
         // The NvFBC loop on a still desktop (from a lab session): only the
         // keepalive went out, and nothing changed.
         let nvfbc = "[capenc] enc_fps=1 encode_submitted=1 avg_encode_ms=3.72 kbps=22 \
                      capture_backend=nvfbc capture_new=0 capture_old=484 capture_direct=0 \
                      emit_first=0 emit_idr=0 emit_activity=0 emit_keepalive=1 \
-                     damage_source=unavailable_to_cuda capture_behind=0 sid=d57d";
+                     damage_source=unavailable_to_cuda capture_behind=0 busy_ms=4 sid=d57d";
         assert_eq!(
             PipelineStatsSample::parse(nvfbc, 6).and_then(|sample| sample.content_fps()),
             Some(0)

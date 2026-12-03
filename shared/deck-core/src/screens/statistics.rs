@@ -199,7 +199,10 @@ pub fn health_overlay_text(facts: &HealthOverlayFacts<'_>) -> String {
         |stats| {
             (
                 format!(
-                    "Host delivery: {:.1}/{:.0} fps · {:.2} Mbps · stage {:.1} ms · encode {:.1} ms · drops {}",
+                    // A Pier sends on change: a still desktop's 1 fps is
+                    // healthy, so the rate is never shown as a fraction of
+                    // the served one (`arcen_telemetry` health docs).
+                    "Host delivery: {:.1} fps sent on change (up to {:.0}) · {:.2} Mbps · stage {:.1} ms · encode {:.1} ms · drops {}",
                     stats.fps_actual,
                     stats.fps_target,
                     stats.bandwidth_mbps,

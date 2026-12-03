@@ -19,7 +19,7 @@ pub struct WindowsPlatformConfig {
     pub first_login_timeout_secs: Option<u64>,
     /// `grayscale` replaces ClearType for the length of each session.
     pub font_smoothing: crate::font_smoothing::FontSmoothingPolicy,
-    pub multi_monitor: WindowsMultiMonitorConfig,
+    pub multi_monitor: WindowsMultiMonitorFile,
     /// `platform.media_foundation_hardware`: whether product Auto may use a
     /// GPU vendor's Media Foundation hardware encoder (Alpha) after NVENC and
     /// before OpenH264. Absent means on; `false` keeps such hosts on OpenH264.
@@ -29,7 +29,66 @@ pub struct WindowsPlatformConfig {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowsLoggingConfig {
+    /// Earlier name of the common `logging.rotate_mb`; still read, and must
+    /// agree with it when both are set.
     pub rotate_mb: Option<u64>,
+}
+
+/// `platform.multi_monitor`: the adapter selectors and NVIDIA headless
+/// provisioning, which only the Windows Pier has, and the earlier names of
+/// the common `multi_monitor` keys (`advertise_enabled` is
+/// `multi_monitor.enabled`, `nvenc_session_limit` is
+/// `multi_monitor.encoder_session_limit`), still read and required to agree
+/// with them when both are set.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowsMultiMonitorFile {
+    pub advertise_enabled: Option<bool>,
+    /// Exact case-insensitive DXGI adapter descriptions multi-monitor may use.
+    /// Empty means any eligible adapter.
+    pub allowed_adapters: Vec<String>,
+    /// Exact case-insensitive DXGI adapter descriptions multi-monitor must not
+    /// use. Prefer this to reserve a GPU for other work.
+    pub excluded_adapters: Vec<String>,
+    pub max_monitors: Option<u8>,
+    pub nvenc_session_limit: Option<u8>,
+    pub allow_software_fallback: Option<bool>,
+    /// Provision missing monitors through spare NVIDIA display IDs on the
+    /// chosen streaming adapter. `None` lets startup enable it for a
+    /// GRID/Quadro-class adapter; `Some(false)` is an administrator off switch;
+    /// `Some(true)` forces the NVIDIA headless provider.
+    pub nvidia_headless_enabled: Option<bool>,
+}
+
+impl WindowsMultiMonitorFile {
+    /// The earlier keys, for the shared resolution.
+    #[must_use]
+    pub const fn legacy(&self) -> arcen_session::operator_policy::LegacyMultiMonitor {
+        arcen_session::operator_policy::LegacyMultiMonitor {
+            advertise_enabled: self.advertise_enabled,
+            max_monitors: self.max_monitors,
+            nvenc_session_limit: self.nvenc_session_limit,
+            allow_software_fallback: self.allow_software_fallback,
+        }
+    }
+
+    /// The effective configuration: `policy` for the common settings, this
+    /// section for the Windows selectors.
+    #[must_use]
+    pub fn effective(
+        &self,
+        policy: &arcen_session::operator_policy::MultiMonitorPolicy,
+    ) -> WindowsMultiMonitorConfig {
+        WindowsMultiMonitorConfig {
+            advertise_enabled: policy.enabled.value,
+            allowed_adapters: self.allowed_adapters.clone(),
+            excluded_adapters: self.excluded_adapters.clone(),
+            max_monitors: policy.max_monitors.value,
+            nvenc_session_limit: policy.encoder_session_limit.value,
+            allow_software_fallback: policy.allow_software_fallback.value,
+            nvidia_headless_enabled: self.nvidia_headless_enabled,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -71,8 +130,7 @@ impl WindowsIddCxConfig {
         }
         if !multi_monitor.advertise_enabled {
             return Err(
-                "platform.iddcx.enabled requires platform.multi_monitor.advertise_enabled"
-                    .to_string(),
+                "platform.iddcx.enabled requires multi-monitor (multi_monitor.enabled)".to_string(),
             );
         }
         let stable = bounded_selector(
@@ -101,11 +159,15 @@ fn bounded_selector<'a>(value: Option<&'a str>, name: &str) -> Result<Option<&'a
     Ok(value)
 }
 
-/// Windows multi-monitor advertisement policy.
+/// The effective Windows multi-monitor policy: the shared
+/// [`arcen_session::operator_policy::MultiMonitorPolicy`] plus the Windows
+/// adapter selectors.
 ///
 /// Multi-monitor is on by default. Empty `allowed_adapters` means any eligible
 /// NVIDIA/NVENC adapter; non-empty lists and `excluded_adapters` constrain the
 /// live startup selection.
+///
+/// Serialized from the broker to each session agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowsMultiMonitorConfig {
@@ -327,7 +389,9 @@ mod tests {
         let defaulted =
             serde_json::from_str::<WindowsPlatformConfig>(r#"{}"#).expect("default platform");
         assert!(!defaulted.iddcx.enabled);
-        assert!(defaulted.multi_monitor.advertise_enabled);
+        // Nothing set: the shared policy's Windows default (on) applies.
+        assert_eq!(defaulted.multi_monitor.advertise_enabled, None);
+        assert!(WindowsMultiMonitorConfig::default().advertise_enabled);
 
         let enabled = WindowsIddCxConfig {
             enabled: true,
@@ -363,10 +427,17 @@ mod tests {
             }"#,
         )
         .expect("IddCx config");
+        let policy = arcen_session::operator_policy::resolve_multi_monitor(
+            arcen_session::desktop_provider::PierPlatform::Windows,
+            &parsed.multi_monitor,
+            &parsed.platform.multi_monitor.legacy(),
+            8,
+        )
+        .expect("policy");
         parsed
             .platform
             .iddcx
-            .validate(&parsed.platform.multi_monitor)
+            .validate(&parsed.platform.multi_monitor.effective(&policy))
             .expect("valid gates");
         assert_eq!(
             parsed.platform.iddcx.render_adapter.stable_id.as_deref(),

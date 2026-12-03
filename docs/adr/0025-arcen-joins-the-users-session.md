@@ -1,6 +1,6 @@
 # ADR 0025: Arcen joins the user's session
 
-**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor). Product-wide; the Linux Pier is its main
+**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor); amended 2026-12-02 (§8: Arcen's own login session beside the product, active before its X server listens, is waited for, not refused; §8 again: another product's desktop is not laid out while that product is still leaving it, #496); amended 2026-12-03 (§10: the login session's X screen follows each Deck's layout, so a later Deck's larger or rotated layout fits, #531). Product-wide; the Linux Pier is its main
 part. Builds on [ADR 0005](0005-direct-transport-resume-authority.md)
 (resume), [ADR 0008](0008-virtual-display-for-windows-hosts.md) and
 [ADR 0014](0014-quic-lanes-and-capture-contracts.md); changes the Linux
@@ -150,6 +150,15 @@ writable by nobody else (`console_session::xauthority_trustworthy`). The
 launcher opens the display as root with that cookie
 (`console_session::mit_magic_cookie`) only for privacy; capture and input
 run as the user, exactly as before.
+
+*Amended 2026-12-03 (#535):* the clipboard is carried on the account's own
+X11 console session as on a dedicated desktop: the per-attachment clipboard
+child runs as the user on that display and authority file. The shared
+eligibility (`arcen_media::clipboard::eligibility`, `ClipboardDesktop`)
+counts the account's joined console as its own desktop and keeps a console
+another product owns (§8) without the clipboard, since that product bridges
+its own client's clipboard on the same desktop
+(`other_product_desktop`).
 
 ### 3. Remote-first sign-in through GDM
 
@@ -412,9 +421,14 @@ unlocks the console on resume. Taking the held session off the console
 instead, so that a resume could put it back without a password, remains
 GAP-044's route.
 
-Under `privacy.desk = "required"`, and for a session that is already
-locked when its Deck leaves, the hand-back locks first (`hand_back_order`
-gives `DETACH_STEPS`): the agent stops streaming and stays, keeping the
+Under `privacy.desk = "required"`, for a session that is already
+locked when its Deck leaves, and (amended 2026-12-03, #529) for one whose
+input a secure desktop has as its Deck leaves (any secure input desktop:
+a User Account Control prompt, Windows' security options after
+Ctrl+Alt+Del, its sign-in UI: `DepartureScreen::SecureDesktop`,
+where the session cannot restore its displays and a person at the desk is
+one Cancel away from the unlocked desktop), the hand-back locks first
+(`hand_back_order` gives `DETACH_STEPS`): the agent stops streaming and stays, keeping the
 desk dark with its input blocked, until the session is locked; only then
 does it exit, and the displays Windows does not let a locked session
 restore are restored behind the lock screen by `restore-display
@@ -886,6 +900,47 @@ product owned):*
      above). In practice the join is already refused
      `console_in_use_other_product` then; the second look narrows the
      window between the join and the layout.
+     *Amended 2026-12-02 (#496, field):* **nor while the product is still
+     leaving.** On a field workstation the user closed the product's
+     client and connected a Deck 6 and 10 seconds later. The client's
+     keyboard and pointer were gone, so the client counted as absent and
+     the desktop was laid out; the product's server for that client was
+     still ending (it stays until its agent kills it, some 6 to 16 seconds
+     after the client closes), still connected to the X server and
+     still holding `/dev/uhid`. The RandR screen change of Arcen's MetaMode
+     reached its RandR watcher thread, which posted to a queue its ending
+     main thread had already destroyed, and the server aborted with a
+     core dump, both times within 0.4 s of the layout. Arcen's other steps
+     on that X server at a join (the desk's monitors blanked through CRTC
+     gamma, the desk's input devices disabled through XInput, Arcen's own
+     input devices) send no RandR screen change (X server 1.20,
+     `RRCrtcGammaSet`); every RandR change Arcen makes (`RRCreateMode`
+     and `RRAddOutputMode`, the MetaMode, `RRSetOutputPrimary`, a re-apply
+     while the desktop settles) is part of the layout. For the guest
+     layout, and for a Deck returning to a desktop Arcen laid out, the
+     client now counts as absent only when, with no keyboard or pointer
+     of its own, nobody outside Arcen and the desk's drivers holds
+     `/dev/uinput` or `/dev/uhid` either (shared
+     `ForeignClient::from_input`; a descriptor opened with `O_PATH`
+     cannot make input and does not count). A holder, or holders that
+     cannot be read, make it `Leaving`: the desktop is shown as it is
+     (`ShownBecause::ClientLeaving`) and the next connection lays it out;
+     a returning Deck is refused `console_in_use_other_product` before
+     its layout is proved or laid again. The Pier records `Leaving` at
+     every log profile, naming each holder by its executable's file name
+     and user ID. The sign-in, the join, the watch during an attachment
+     and Arcen's own login session beside the product are decided as
+     before, from the client's devices only
+     (`another_products_client_read`): a product that is still leaving
+     never refuses a sign-in. Routes considered: waiting at the
+     join for the product to let go (the product's server is often killed
+     only after 16 seconds, and a hung one may stay longer); laying the
+     desktop out later, during the attachment (a change of capture plan
+     mid-stream); asking the X server which clients are connected (X-Resource
+     names a process for each client, but not which product it belongs to).
+     A product that closes every input interface before it ends, yet stays
+     connected to the X server, is not detected; that is not seen on the
+     field product.
   3. **Disconnect leaves the layout**, as the product does
      (`console_session::guest_layout::layout_departure` is `LeaveDecks`
      for another product's desktop, `RestoreOwn` for every other console).
@@ -1052,7 +1107,17 @@ another product running GDM headless):*
   no other graphical session and that no client of the product is
   connected. If any check fails, it stops the new session, which has no
   applications yet, and refuses the same way: the product may have
-  started in between. The host is
+  started in between. *Amended 2026-12-02 (#486):* logind makes a session
+  active as soon as its terminal is in front, and the terminal the
+  product's X server just left stays in front, so after a product session
+  has ended Arcen's session can be active before its own X server
+  listens. With no X server listening at all, and nothing else in the
+  way, the Pier waits for its own one within the start's deadline
+  (shared `started_alone_beside_product` answers `NotReady`) and judges
+  only then; another X server listening, with or without its own, still
+  refuses at once. A session whose X server does not listen in time
+  ends (its own X server start gives up) or is stopped, and the sign-in
+  is refused `console_sign_in_failed`. The host is
   not taken for one without a display manager: GDM keeps running as the
   product configured it, and nothing of GDM or the product is changed.
 - **Why GDM must answer.** GNOME Shell offers its lock screen only when
@@ -1324,6 +1389,36 @@ own; every head it was created with stays available to it. A Deck with more moni
 is refused by the offer and offered Primary Display Only; the session is
 never replaced to add heads. This supersedes "later sign-ins join it at
 that size" above.
+
+*Amended 2026-12-03 (#531):* the session's X server was created with a
+`Virtual` the size of the first Deck's layout, and NVIDIA clamps every
+`MetaMode` to a configured virtual screen, even after `RandR` has grown the
+screen (measured on a physical RTX A6000, driver 580: `xrandr` reports a
+maximum of 32767x32767, yet a 5120x1440 `MetaMode` on a `Virtual 4480
+1440` screen grown to 5120x1920 was clamped). A later Deck with as many
+monitors but a larger layout (2560x1440 twice after 2560x1440 +
+1920x1080) was refused `console_layout_unsupported`, and a rotated one (a
+1080x1920 portrait monitor) was clamped yet passed the proof, and capture
+then failed. A login session with one head per monitor is now created
+without a configured `Virtual` (shared `xorg_screen::without_virtual`):
+NVIDIA sizes its screen to the configured `MetaModes`, the first Deck's
+layout, as before, and lets a later layout grow it, as on a display
+manager's console. Before each layout's `MetaMode` the launcher grows the
+screen with `RandR` (`SetScreenSize`) to hold it, within the largest
+screen the X server reports, and afterwards sets it to exactly the
+layout's size, so the desktop has no dead area and every head's capture is
+exact; the hand-back puts the session's own layout back at its own screen
+size. Only Arcen's own login session is resized (shared
+`connect_layout::resizes_screen`); a console the display manager or
+another product owns keeps its screen. On every console, a layout larger
+than the largest screen is refused before anything changes
+(`console_screen_too_large`), and a head that still reaches past the
+screen after the layout fails its proof (`console_layout_unproven`): the
+console is put back and the Deck is offered Primary Display Only, never a
+capture that cannot start (shared `console_layout::plan_screen`,
+`ConsoleLayoutPlan::held_by_screen`). A login session for one monitor
+keeps the template's `Virtual`, raised to the Deck display; a later
+one-display Deck larger than that is refused cleanly by the same proof.
 
 Known limits: without a display manager nobody can use the session at the
 desk (there is no lock screen to unlock, see above), so it is resumed only
@@ -1862,6 +1957,23 @@ nowhere, and the prompt could only be answered at the desk (PD-047).
    High integrity labels, and are used only after their owner is checked
    to be `LocalSystem`. A locked session is not served through the bridge:
    it ends or holds the attachment as §4 says.
+   *Amended 2026-12-02 (#502):* nor is the welcome screen of a sign-in
+   that is completing, as after a cold sign-in from the Deck, when Windows
+   already reports the session unlocked. The bridge tells Windows' own
+   sign-in UI from a prompt by what runs on the secure desktop
+   (`LogonUI.exe` without `consent.exe`, each counted only in System32 and
+   as `LocalSystem`: shared `secure_desktop_ui`, `InputDesktop::secure`),
+   and a sign-in from the security options by whether the session has
+   reached its own desktop: the broker says so for a join of a signed-in
+   session and for a bridge started again (`--signed-in`), and otherwise
+   the bridge learns it when it sees the desktop. Before it has
+   (`PromptPhase::SignIn`), nothing is copied or replayed and the Deck is
+   told of no prompt, while the desk's input is held and proved as for a
+   prompt. After (`PromptPhase::WindowsSecurity`, Ctrl+Alt+Del at the desk),
+   the screen is served and answered from the Deck exactly as a prompt, with
+   the same desk privacy, but without the notice that Windows asks for
+   permission. A locked session stays `Locked` whatever runs there, and with
+   neither process found the secure desktop stays a prompt, as before.
 6. **A bridge that ends is not trusted.** The bridge moves a heartbeat in
    the feed ten times a second; a reader whose heartbeat stood still for a
    second (`FEED_STALE_MS`, `HeartbeatWatch`) treats the phase as unknown:

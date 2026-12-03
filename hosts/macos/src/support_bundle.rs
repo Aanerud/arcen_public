@@ -267,6 +267,10 @@ mod tests {
             path: PathBuf::from("pier.json"),
             profile: resolved.profile,
             profile_source: resolved.source,
+            multi_monitor: arcen_session::operator_policy::MultiMonitorPolicy::defaults(
+                crate::PIER_PLATFORM,
+            ),
+            logging: arcen_session::operator_policy::LogPolicy::defaults(crate::PIER_PLATFORM),
         };
         let sources = BundleSources {
             config: &config,

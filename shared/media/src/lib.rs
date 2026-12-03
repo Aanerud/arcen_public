@@ -78,7 +78,7 @@ pub use region::{
     AppliedPoint, AppliedRect, AppliedRegionDescriptor, AppliedRegionSet, AppliedSize,
     LOGICAL_UNITS_PER_PIXEL, LogicalPoint, LogicalRect, LogicalSize, MAX_OUTPUT_IDENTITY_BYTES,
     MAX_REGION_COUNT, OutputIdentity, OutputTransform, PhysicalSize, RegionContractError,
-    RegionDescriptor, RegionGeneration, RegionId, RegionSet, Scale120,
+    RegionDescriptor, RegionGeneration, RegionId, RegionSet, Scale120, StreamPadding,
 };
 pub use region_activity::{
     RegionActivityDiagnostics, RegionActivityError, RegionActivityGrid, RegionActivityOwner,
@@ -90,9 +90,9 @@ pub use region_frame::{
 pub use topology_placement::{
     LayoutSpace, OriginPolicy, PlacedLayout, RegionPlacement, SpacedLayoutRect,
     TopologyPlacementError, TransformConvention, applied_desktop_rect, apply_origin_policy,
-    build_region_sets, checked_layout_bounds, logical_arrangement_rect,
-    logical_origin_with_stream_extent_rect, logical_rect_from_layout, place_monitors,
-    plan_edge_aware_offsets, scale120_from_scale,
+    build_even_padded_region_sets, build_region_sets, checked_layout_bounds,
+    logical_arrangement_rect, logical_origin_with_stream_extent_rect, logical_rect_from_layout,
+    place_monitors, plan_edge_aware_offsets, scale120_from_scale,
 };
 
 /// Video codecs that Arcen peers may negotiate.

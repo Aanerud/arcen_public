@@ -128,6 +128,9 @@ fn main() -> ExitCode {
         return match resolve_startup(&args[2..]) {
             Ok((config, _)) => {
                 println!("Pier configuration is valid.");
+                println!("effective {}", config.multi_monitor_policy.summary());
+                println!("effective {}", config.log_policy.summary());
+                print_legacy_keys(&config.multi_monitor_policy, &config.log_policy);
                 arcen_pier_linux::usb_bridge::configure_native_tablet(config.native_tablet);
                 if let Some(line) = arcen_pier_linux::usb_bridge::native_tablet_status() {
                     println!("{line}");
@@ -194,6 +197,27 @@ fn main() -> ExitCode {
         lossless_refinement = config.lossless_refinement,
         "arcen-host starting"
     );
+    // The effective common settings and where each came from.
+    tracing::info!(
+        target: target::NET,
+        multi_monitor = %config.multi_monitor_policy.summary(),
+        logging = %config.log_policy.summary(),
+        "effective operator settings"
+    );
+    let legacy_keys: Vec<&str> = config
+        .multi_monitor_policy
+        .legacy_keys
+        .iter()
+        .chain(&config.log_policy.legacy_keys)
+        .copied()
+        .collect();
+    if !legacy_keys.is_empty() {
+        tracing::warn!(
+            target: target::NET,
+            keys = %legacy_keys.join(", "),
+            "Pier config uses earlier platform keys; the common multi_monitor and logging keys replace them"
+        );
+    }
     if logging_options.retention_was_clamped {
         tracing::warn!(
             target: target::NET,
@@ -517,8 +541,15 @@ fn flush_logging_before_exit(log_controller: &logging::LogController) {
 }
 
 fn resolve_startup(args: &[String]) -> Result<(cli::Config, logging::LoggingOptions), String> {
-    let config = cli::parse(args)?;
+    let mut config = cli::parse(args)?;
     let logging = logging::LoggingOptions::from_config(&config, args)?;
+    // `--managed-log` outranks the configuration; report it as such.
+    if logging.managed_log != config.log_policy.managed_log.value {
+        config.log_policy.managed_log = arcen_session::operator_policy::Setting {
+            value: logging.managed_log.clone(),
+            source: arcen_session::operator_policy::SettingSource::CommandLine,
+        };
+    }
     Ok((config, logging))
 }
 
@@ -624,6 +655,25 @@ fn print_help() {
         offer = arcen_pier_linux::SOURCE_OFFER,
         source = arcen_pier_linux::SOURCE_URL
     );
+}
+
+/// Names the earlier platform keys a configuration still uses.
+fn print_legacy_keys(
+    multi_monitor: &arcen_session::operator_policy::MultiMonitorPolicy,
+    logging: &arcen_session::operator_policy::LogPolicy,
+) {
+    let keys: Vec<&str> = multi_monitor
+        .legacy_keys
+        .iter()
+        .chain(&logging.legacy_keys)
+        .copied()
+        .collect();
+    if !keys.is_empty() {
+        println!(
+            "earlier platform keys in use (the common multi_monitor and logging keys replace them): {}",
+            keys.join(", ")
+        );
+    }
 }
 
 #[cfg(test)]

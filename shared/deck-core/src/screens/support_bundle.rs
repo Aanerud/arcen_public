@@ -52,6 +52,10 @@ pub struct SupportBundleView {
     pub copied: bool,
     /// "Include crash reports" is ticked (off by default).
     pub include_crash_reports: bool,
+    /// The system's servicing line, shown quietly under the Logs page
+    /// ([`crate::client_os::ClientOs::servicing_notice`]); the bundle
+    /// records it too.
+    pub os_notice: Option<&'static str>,
 }
 
 type JobSlot = Arc<Mutex<Option<Result<PathBuf, String>>>>;
@@ -115,6 +119,7 @@ impl SupportBundlePanel {
             error: self.error.clone(),
             copied: self.copied,
             include_crash_reports: self.include_crash_reports,
+            os_notice: services.client_os().servicing_notice(),
         }
     }
 

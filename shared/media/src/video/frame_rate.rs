@@ -8,10 +8,19 @@
 //! lowered at run time when the host cannot hold it
 //! ([`HostRateGovernor`]) or the link cannot carry it (the rate
 //! controller's Detail shedding). Grading and HDR keep their fixed fidelity
-//! rate. Every Pier resolves the rate here, so the same Deck on the same
-//! display gets the same answer from every host, and the answer carries its
-//! reason ([`FrameRateBasis`]) into READY, the hello and the stream-start
-//! record.
+//! rate.
+//!
+//! A Pier sends a frame only when its content changed (Keel's damage gate,
+//! with a keepalive at least once a second), so a rate below the session's is
+//! the expected state of a still or slowly changing desktop, and an uneven
+//! capture cadence (Windows.Graphics.Capture delivers in bursts) reads as a
+//! few frames short in any one second. Neither is the host failing: the
+//! governor lowers the rate only on proof that the encode loop itself is the
+//! bottleneck ([`EncoderLoad`]), never on frame counts alone.
+//!
+//! Every Pier resolves the rate here, so the same Deck on the same display
+//! gets the same answer from every host, and the answer carries its reason
+//! ([`FrameRateBasis`]) into READY, the hello and the stream-start record.
 //!
 //! A Deck keeps sending the preset's legacy rate (`PipelineContract::max_fps`:
 //! 30 for Auto, 60 for Speed) in `QualitySettings.max_fps`, so a Pier that
@@ -356,23 +365,74 @@ pub const GOVERNOR_MIN_FPS: u32 = 10;
 /// even rate it holds beats an uneven one it misses.
 pub const GOVERNOR_SOFTWARE_MIN_FPS: u32 = 5;
 
-/// The share of a rate an encoder must hold for a second to count as
-/// holding it (jitter of a host that holds the rate does not count).
+/// The share of a rate a source must deliver for a second to be judged at
+/// all: below it the content, not the host, set the pace.
 const HOLD_PERCENT: u32 = 95;
 
 const fn held_floor(fps: u32) -> u32 {
     fps.saturating_mul(HOLD_PERCENT).div_ceil(100)
 }
 
+/// The share of a rate an encoder must hold for a second to count as
+/// holding it, the same share at which a capture loop reads as at its
+/// contract (`classify_frame_rate`): 27 of 30 is holding it.
+fn encoded_floor(fps: u32) -> u32 {
+    let floor = u64::from(fps).saturating_mul(super::fps_limiter::NEARLY_ALL_PERCENT);
+    u32::try_from(floor.div_ceil(100)).unwrap_or(u32::MAX)
+}
+
+/// What one stats second proves about the encode loop's own work, for
+/// [`HostRateGovernor::observe`]: the proof that the encoder, not the
+/// content or the capture cadence, kept the rate down.
+///
+/// A loop is the bottleneck when it worked through nearly all of the second
+/// (`busy_ms`), or, paced, reached fewer than nearly all of its deadlines
+/// because it was still busy with the last one: the same 90 % at which a
+/// capture loop's own verdict reads `pipeline` (`classify_frame_rate`). A
+/// loop that encodes 26 of 31 delivered frames in 150 ms of work is waiting
+/// for frames, however unevenly they came, and lowering its rate would only
+/// lose more of them. Every Pier fills it from its own counts; one that
+/// reports neither proves nothing, and its rate is never lowered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncoderLoad {
+    /// Wall time the loop spent capturing, converting, uploading and
+    /// encoding in the second, in milliseconds (`busy_ms`).
+    pub busy_ms: Option<u32>,
+    /// A paced loop's deadlines that second (`target_fps`, `ticks_due`).
+    pub pacing: Option<SerialPacing>,
+    /// The loop's own time budget refused work that second: a CPU canvas
+    /// whose budget could not fit every wanted surface. Proof by itself.
+    pub budget_bound: bool,
+}
+
+impl EncoderLoad {
+    /// Whether the second proves the encode loop was the bottleneck.
+    #[must_use]
+    pub fn proves_busy(&self) -> bool {
+        let nearly_all = super::fps_limiter::NEARLY_ALL_PERCENT;
+        let busy = self
+            .busy_ms
+            .is_some_and(|busy| u64::from(busy) * 100 >= 1_000 * nearly_all);
+        let late = self.pacing.is_some_and(|pacing| {
+            pacing.target_fps > 0
+                && u64::from(pacing.ticks_due) * 100 < u64::from(pacing.target_fps) * nearly_all
+        });
+        busy || late || self.budget_bound
+    }
+}
+
 /// Why a [`HostRateGovernor`] moved the rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GovernorReason {
-    /// The source delivered at the rate and the encoder did not keep up.
+    /// The source delivered at the rate and the encoder, proven busy, did
+    /// not keep up.
     Shortfall {
         /// Lowest encoded rate among the short seconds.
         encoded_fps: u32,
         /// Delivered rate in that second.
         source_fps: u32,
+        /// The loop's working time in that second, where it reports it.
+        busy_ms: Option<u32>,
     },
     /// The lowered rate held long enough to try the next one up.
     Probe,
@@ -386,7 +446,18 @@ impl GovernorReason {
             Self::Shortfall {
                 encoded_fps,
                 source_fps,
+                ..
             } => Some((encoded_fps, source_fps)),
+            Self::Probe => None,
+        }
+    }
+
+    /// The encode loop's working time in the second a shortfall was judged
+    /// on, where the loop reports it.
+    #[must_use]
+    pub const fn busy_ms(self) -> Option<u32> {
+        match self {
+            Self::Shortfall { busy_ms, .. } => busy_ms,
             Self::Probe => None,
         }
     }
@@ -472,9 +543,13 @@ impl SourceEvidence {
 /// Only seconds in which the source delivered at least 95 % of the rate the
 /// encoder was asked for are judged: a still desktop or a 24 fps video is
 /// content, not a slow host, and a rate the link's Detail shedding lowered is
-/// the link's. When three of five judged seconds encode below that, the rate
-/// steps down to the next even divisor of the session rate (60 → 30 → 20,
-/// 120 → 60 → 40) at or below what the host encoded, so pacing stays even.
+/// the link's. A judged second is short when the host encoded below 90 % of
+/// the rate *and* the encode loop proved it was the bottleneck
+/// ([`EncoderLoad::proves_busy`]); a loop that had time to spare missed
+/// frames to an uneven capture cadence, which a lower rate would not mend.
+/// When three of five judged seconds are short, the rate steps down to the
+/// next even divisor of the session rate (60 → 30 → 20, 120 → 60 → 40) at or
+/// below what the host encoded, so pacing stays even.
 /// After a hold it probes one step back up; a probe that fails doubles the
 /// hold (up to [`GOVERNOR_MAX_HOLD_SECS`]), one that holds resets it.
 #[derive(Debug, Clone)]
@@ -484,7 +559,7 @@ pub struct HostRateGovernor {
     current_fps: u32,
     judged: u32,
     short: u32,
-    lowest: Option<(u32, u32)>,
+    lowest: Option<(u32, u32, Option<u32>)>,
     hold_secs: u32,
     held_for: u32,
     probing: bool,
@@ -579,11 +654,15 @@ impl HostRateGovernor {
     /// for a second need not line up with its requests, so the second is
     /// judged against the lower of this and the previous request: a rate
     /// the link just raised is not yet the host's to keep.
+    ///
+    /// `load` is the second's proof of who kept the rate down: a short
+    /// second counts only when it proves the encode loop busy.
     pub fn observe(
         &mut self,
         encoded_fps: u32,
         source_fps: Option<u32>,
         asked_fps: u32,
+        load: EncoderLoad,
     ) -> Option<GovernorStep> {
         if self.lowered() && !self.probing {
             self.held_for = self.held_for.saturating_add(1);
@@ -604,19 +683,23 @@ impl HostRateGovernor {
         let judged_rate = self.last_asked.map_or(asked, |last| last.min(asked));
         self.last_asked = Some(asked);
         let source = source_fps?;
-        let floor = held_floor(self.current_fps.min(judged_rate));
-        if source < floor {
+        let rate = self.current_fps.min(judged_rate);
+        if source < held_floor(rate) {
             return None;
         }
         self.judged += 1;
-        if encoded_fps < floor {
+        if encoded_fps < encoded_floor(rate) && load.proves_busy() {
             self.short += 1;
-            if self.lowest.is_none_or(|(lowest, _)| encoded_fps < lowest) {
-                self.lowest = Some((encoded_fps, source));
+            if self
+                .lowest
+                .is_none_or(|(lowest, _, _)| encoded_fps < lowest)
+            {
+                self.lowest = Some((encoded_fps, source, load.busy_ms));
             }
         }
         if self.short >= GOVERNOR_SHORT_WINDOWS {
-            let (encoded, source) = self.lowest.unwrap_or((encoded_fps, source));
+            let (encoded, source, busy_ms) =
+                self.lowest.unwrap_or((encoded_fps, source, load.busy_ms));
             let next = self.step_below(encoded);
             if self.probing {
                 self.hold_secs = self.hold_secs.saturating_mul(2).min(GOVERNOR_MAX_HOLD_SECS);
@@ -635,6 +718,7 @@ impl HostRateGovernor {
                 reason: GovernorReason::Shortfall {
                     encoded_fps: encoded,
                     source_fps: source,
+                    busy_ms,
                 },
             });
         }
@@ -757,16 +841,34 @@ mod tests {
         }
     }
 
+    /// A loop that worked through the whole second: the encoder is the
+    /// bottleneck.
+    const BUSY: EncoderLoad = EncoderLoad {
+        busy_ms: Some(990),
+        pacing: None,
+        budget_bound: false,
+    };
+
     fn run(
         governor: &mut HostRateGovernor,
         seconds: u32,
         encoded: u32,
         source: u32,
     ) -> Vec<GovernorStep> {
+        run_with(governor, seconds, encoded, source, BUSY)
+    }
+
+    fn run_with(
+        governor: &mut HostRateGovernor,
+        seconds: u32,
+        encoded: u32,
+        source: u32,
+        load: EncoderLoad,
+    ) -> Vec<GovernorStep> {
         (0..seconds)
             .filter_map(|_| {
                 let asked = governor.fps();
-                governor.observe(encoded, Some(source), asked)
+                governor.observe(encoded, Some(source), asked, load)
             })
             .collect()
     }
@@ -782,14 +884,15 @@ mod tests {
                 previous_fps: 60,
                 reason: GovernorReason::Shortfall {
                     encoded_fps: 41,
-                    source_fps: 60
+                    source_fps: 60,
+                    busy_ms: Some(990),
                 }
             }]
         );
         assert!(governor.lowered());
         // Holding 30 while the source still offers 60: no change until the hold ends.
         assert!(run(&mut governor, GOVERNOR_FIRST_HOLD_SECS - 1, 30, 60).is_empty());
-        let probe = governor.observe(30, Some(60), 30).expect("probe");
+        let probe = governor.observe(30, Some(60), 30, BUSY).expect("probe");
         assert_eq!((probe.fps, probe.reason), (60, GovernorReason::Probe));
         // The probe fails again (its first second is judged at the rate it
         // left): back to 30, and the next hold is longer.
@@ -798,7 +901,9 @@ mod tests {
         assert_eq!(again[0].fps, 30);
         assert!(run(&mut governor, GOVERNOR_FIRST_HOLD_SECS * 2 - 1, 30, 60).is_empty());
         assert_eq!(
-            governor.observe(30, Some(60), 30).map(|step| step.fps),
+            governor
+                .observe(30, Some(60), 30, BUSY)
+                .map(|step| step.fps),
             Some(60)
         );
         // This time it holds: five judged seconds at the rate keep it.
@@ -811,11 +916,11 @@ mod tests {
         let mut governor = HostRateGovernor::new(120, GOVERNOR_MIN_FPS);
         assert!(run(&mut governor, 30, 5, 5).is_empty());
         assert!(run(&mut governor, 30, 118, 120).is_empty());
-        assert!(governor.observe(0, None, 120).is_none());
+        assert!(governor.observe(0, None, 120, BUSY).is_none());
         // The link asked for 40: encoding 40 of a 120 source is holding.
         assert!(
             (0..10)
-                .filter_map(|_| governor.observe(40, Some(120), 40))
+                .filter_map(|_| governor.observe(40, Some(120), 40, BUSY))
                 .next()
                 .is_none()
         );
@@ -831,7 +936,11 @@ mod tests {
         // counts still show the previous request's rate.
         let mut encoded = 20;
         for asked in [30, 40, 50, 60, 60, 60, 60, 60] {
-            assert_eq!(governor.observe(encoded, Some(60), asked), None, "{asked}");
+            assert_eq!(
+                governor.observe(encoded, Some(60), asked, BUSY),
+                None,
+                "{asked}"
+            );
             encoded = asked;
         }
         assert!(!governor.lowered());
@@ -890,14 +999,82 @@ mod tests {
         assert_eq!(serial(0, 0).source_fps(), None);
         // The governor steps the slow encoder down, never the still screen.
         let mut governor = HostRateGovernor::new(30, GOVERNOR_MIN_FPS);
+        // The loop's own deadlines are its proof of load: it reached 8 of 30
+        // because it was still encoding.
+        let load = |evidence: SourceEvidence| EncoderLoad {
+            busy_ms: None,
+            pacing: evidence.pacing,
+            budget_bound: false,
+        };
         let still: Vec<_> = (0..10)
-            .filter_map(|_| governor.observe(0, serial(30, 0).source_fps(), 30))
+            .filter_map(|_| {
+                let evidence = serial(30, 0);
+                governor.observe(0, evidence.source_fps(), 30, load(evidence))
+            })
             .collect();
         assert!(still.is_empty());
         let step = (0..GOVERNOR_SHORT_WINDOWS)
-            .find_map(|_| governor.observe(8, serial(8, 8).source_fps(), 30))
+            .find_map(|_| {
+                let evidence = serial(8, 8);
+                governor.observe(8, evidence.source_fps(), 30, load(evidence))
+            })
             .expect("a slow serial encoder steps down");
         assert_eq!((step.previous_fps, step.fps), (30, 10));
+    }
+
+    /// Field, Windows Pier Auto over Windows.Graphics.Capture on an RTX 5090:
+    /// 26 of 31 delivered frames encoded took 30 fps to 15, then 10.
+    #[test]
+    fn an_uneven_capture_cadence_on_an_idle_encoder_keeps_the_rate() {
+        let idle = EncoderLoad {
+            busy_ms: Some(150),
+            pacing: None,
+            budget_bound: false,
+        };
+        let mut governor = HostRateGovernor::for_pipeline(PipelineId::Auto, 30).expect("auto");
+        for encoded in [26, 27, 25, 26, 27, 26] {
+            assert!(run_with(&mut governor, 10, encoded, 31, idle).is_empty());
+        }
+        // Without any proof of load the rate is never lowered either.
+        assert!(run_with(&mut governor, 30, 20, 31, EncoderLoad::default()).is_empty());
+        assert_eq!(governor.fps(), 30);
+        // A busy encoder that holds 27 of 30 holds the rate.
+        assert!(run(&mut governor, 30, 27, 30).is_empty());
+        assert_eq!(governor.fps(), 30);
+        // A paced loop that reached nearly all of its deadlines was not late.
+        let paced = EncoderLoad {
+            busy_ms: None,
+            pacing: Some(SerialPacing {
+                target_fps: 30,
+                ticks_due: 28,
+                fresh_frames: 20,
+            }),
+            budget_bound: false,
+        };
+        assert!(run_with(&mut governor, 30, 20, 30, paced).is_empty());
+        assert!(!paced.proves_busy());
+        assert!(BUSY.proves_busy());
+    }
+
+    #[test]
+    fn a_saturated_encoder_still_steps_down_and_recovers_when_it_frees_up() {
+        let mut governor = HostRateGovernor::for_pipeline(PipelineId::Auto, 30).expect("auto");
+        let steps = run(&mut governor, GOVERNOR_SHORT_WINDOWS, 20, 31);
+        assert_eq!(steps.len(), 1);
+        assert_eq!((steps[0].previous_fps, steps[0].fps), (30, 15));
+        assert_eq!(steps[0].reason.busy_ms(), Some(990));
+        // The load goes away (another program stopped encoding): the probe
+        // after the hold finds the encoder holding 30 and keeps it.
+        let freed = EncoderLoad {
+            busy_ms: Some(300),
+            pacing: None,
+            budget_bound: false,
+        };
+        let probe = run_with(&mut governor, GOVERNOR_FIRST_HOLD_SECS, 15, 31, freed);
+        assert_eq!(probe.len(), 1);
+        assert_eq!((probe[0].fps, probe[0].reason), (30, GovernorReason::Probe));
+        assert!(run_with(&mut governor, GOVERNOR_WINDOWS * 6, 30, 31, freed).is_empty());
+        assert!(!governor.lowered());
     }
 
     #[test]

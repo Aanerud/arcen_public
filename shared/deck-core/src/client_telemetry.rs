@@ -29,6 +29,15 @@ pub struct ClientTelemetry {
     /// Frames the media worker replaced before a presenter took them,
     /// cumulative as the worker counts them.
     worker_superseded: AtomicU64,
+    /// Decoded frames that reached a further window of a multi-window
+    /// session while it could not be seen
+    /// ([`Self::record_hidden_window_frames`]).
+    frames_hidden: AtomicU64,
+    /// The part of `frames_hidden` the media worker had already counted
+    /// in `worker_superseded` (a further window's frame it replaced before
+    /// the window took it): taken out of the superseded frames once, so a
+    /// hidden frame is never also an excused one.
+    hidden_worker_superseded: AtomicU64,
     /// Frames the presenters held without an outcome at the coming look
     /// ([`Self::note_frames_in_flight`]); taken by that look.
     frames_in_flight: AtomicU64,
@@ -70,6 +79,8 @@ impl Default for ClientTelemetry {
             presenter_superseded: AtomicU64::new(0),
             presenter_untimed: AtomicU64::new(0),
             worker_superseded: AtomicU64::new(0),
+            frames_hidden: AtomicU64::new(0),
+            hidden_worker_superseded: AtomicU64::new(0),
             frames_in_flight: AtomicU64::new(0),
             presentation_pass: Mutex::new(PresentationPass::default()),
             video_hidden: AtomicBool::new(false),
@@ -120,6 +131,8 @@ struct PresentationPass {
     /// Presenter- and worker-superseded frames.
     frames_superseded: u64,
     frames_untimed: u64,
+    /// Frames of further windows that could not be seen.
+    frames_hidden: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,12 +147,16 @@ pub struct TelemetryWindow {
     frames_presented: u64,
     frames_superseded: u64,
     frames_untimed: u64,
+    frames_hidden: u64,
     frames_dropped: u64,
     ever_streamed: bool,
     stalled_windows: u32,
     /// Whether the last window's video could not be seen at some time
     /// ([`ClientTelemetry::note_video_hidden`]).
     video_hidden: bool,
+    /// Frames the last window left out because a further window could not
+    /// be seen ([`ClientTelemetry::record_hidden_window_frames`]).
+    hidden_frames_in_window: u64,
 }
 
 impl TelemetryWindow {
@@ -149,6 +166,14 @@ impl TelemetryWindow {
     #[must_use]
     pub const fn video_hidden(&self) -> bool {
         self.video_hidden
+    }
+
+    /// Frames the window just judged left out because they reached a
+    /// further window that could not be seen
+    /// ([`ClientTelemetry::record_hidden_window_frames`]), for the log.
+    #[must_use]
+    pub const fn hidden_frames(&self) -> u64 {
+        self.hidden_frames_in_window
     }
 }
 
@@ -183,7 +208,12 @@ impl ClientTelemetry {
         }
         self.frames_received.store(received, Ordering::Relaxed);
         self.frames_decoded.store(decoded, Ordering::Relaxed);
-        self.worker_superseded.store(superseded, Ordering::Relaxed);
+        let previous = self.worker_superseded.swap(superseded, Ordering::Relaxed);
+        if superseded < previous {
+            // A new media worker counts from zero: the hidden frames it
+            // replaced were the old worker's.
+            self.hidden_worker_superseded.store(0, Ordering::Relaxed);
+        }
         self.frames_dropped.store(dropped, Ordering::Relaxed);
         self.decode_time_ms
             .store(duration_ms(decode), Ordering::Relaxed);
@@ -307,6 +337,37 @@ impl ClientTelemetry {
         }
     }
 
+    /// Decoded frames that reached a further window of a multi-window
+    /// session (one per monitor but the root's) while that window could not
+    /// be seen: minimised, hidden or fully occluded, as the platform tells.
+    /// Call it from the root window's pass, as the frames are handed to the
+    /// window: a window that cannot be seen may run no pass of its own.
+    ///
+    /// Every monitor's frames count as decoded, and a window that cannot be
+    /// seen presents none of its monitor's: on a two-monitor session that
+    /// read as about half the frames lost, and the Pier went critical
+    /// (#497: a macOS Deck at 42-48 % on mostly still desktops, reproduced
+    /// at 49 % with the second window minimised). These frames are neither
+    /// presented nor lost: they leave the decoded frames and the content a
+    /// health window judges, so the windows that can be seen, the root's
+    /// included, are judged as ever. A hidden root window is
+    /// [`Self::note_video_hidden`].
+    ///
+    /// `worker_superseded` is the part of `frames` the media worker
+    /// replaced before the window took them, which it already counts as
+    /// superseded ([`Self::record_media`]): they leave the superseded
+    /// frames too. Counted in both, each such frame left the decoded frames
+    /// and stayed excused as superseded, and the excuse (up to
+    /// [`arcen_telemetry::NEWEST_WINS_EXCUSED_BASIS_POINTS`]) hid as many
+    /// of the root window's real losses.
+    pub fn record_hidden_window_frames(&self, frames: u64, worker_superseded: u64) {
+        if frames != 0 {
+            self.frames_hidden.fetch_add(frames, Ordering::Relaxed);
+            self.hidden_worker_superseded
+                .fetch_add(worker_superseded.min(frames), Ordering::Relaxed);
+        }
+    }
+
     /// Whether the window ending now had its video hidden at some time;
     /// the next starts with the video as it is now.
     fn take_video_hidden(&self) -> bool {
@@ -346,8 +407,13 @@ impl ClientTelemetry {
             frames_superseded: self
                 .presenter_superseded
                 .load(Ordering::Relaxed)
-                .saturating_add(self.worker_superseded.load(Ordering::Relaxed)),
+                .saturating_add(
+                    self.worker_superseded
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(self.hidden_worker_superseded.load(Ordering::Relaxed)),
+                ),
             frames_untimed: self.presenter_untimed.load(Ordering::Relaxed),
+            frames_hidden: self.frames_hidden.load(Ordering::Relaxed),
         }
     }
 
@@ -441,10 +507,12 @@ impl ClientTelemetry {
             frames_presented: judged.frames_presented,
             frames_superseded: judged.frames_superseded,
             frames_untimed: judged.frames_untimed,
+            frames_hidden: judged.frames_hidden,
             frames_dropped: dropped,
             ever_streamed: decoded != 0 || presented != 0,
             stalled_windows: 0,
             video_hidden: false,
+            hidden_frames_in_window: 0,
         }
     }
 
@@ -460,8 +528,19 @@ impl ClientTelemetry {
         // up to the last time the Deck observed its presenters
         // ([`PresentationPass`]).
         let judged = self.judged_counts(window.presentation_passes);
-        let received_delta = received.saturating_sub(window.frames_received);
-        let decoded_delta = judged.frames_decoded.saturating_sub(window.frames_decoded);
+        // Frames a further window could not show are no part of what is
+        // judged: not decoded for the screen, and not content it owed
+        // ([`Self::record_hidden_window_frames`]). Taken out once, here, of
+        // the frames received too: the Pier reads its content rate from
+        // this sample's `frames_received`, as this Deck does.
+        let hidden_delta = judged.frames_hidden.saturating_sub(window.frames_hidden);
+        let received_delta = received
+            .saturating_sub(window.frames_received)
+            .saturating_sub(hidden_delta);
+        let decoded_delta = judged
+            .frames_decoded
+            .saturating_sub(window.frames_decoded)
+            .saturating_sub(hidden_delta);
         let presented_delta = judged
             .frames_presented
             .saturating_sub(window.frames_presented);
@@ -479,6 +558,8 @@ impl ClientTelemetry {
         window.frames_presented = judged.frames_presented;
         window.frames_superseded = judged.frames_superseded;
         window.frames_untimed = judged.frames_untimed;
+        window.frames_hidden = judged.frames_hidden;
+        window.hidden_frames_in_window = hidden_delta;
         window.frames_dropped = dropped;
         window.ever_streamed |= raw_decoded != 0 || raw_presented != 0;
 
@@ -628,6 +709,29 @@ impl ClientTelemetry {
                 .fetch_max(health_code(state), Ordering::Relaxed);
         }
     }
+}
+
+/// How long a further window of a committed multi-window layout may show
+/// no picture before its frames stop counting as hidden
+/// ([`further_window_frames_hidden`]): one health window.
+pub const FIRST_PICTURE_GRACE: Duration = Duration::from_secs(5);
+
+/// Whether the frames that reach a further window of a multi-window session
+/// count as hidden ([`ClientTelemetry::record_hidden_window_frames`]) rather
+/// than as frames the window owed the screen: while the platform does not
+/// show the window (`window_hidden`), before the layout is committed
+/// (`committed_for` is `None`; nothing is shown before every window is on
+/// its display), and for [`FIRST_PICTURE_GRACE`] after it was committed
+/// while the window has not shown its first picture. A window that still
+/// shows nothing after that is reported, not excused.
+#[must_use]
+pub fn further_window_frames_hidden(
+    window_hidden: bool,
+    shows_picture: bool,
+    committed_for: Option<Duration>,
+) -> bool {
+    window_hidden
+        || (!shows_picture && committed_for.is_none_or(|since| since < FIRST_PICTURE_GRACE))
 }
 
 fn window_rate(frames: u64, elapsed_ms: u64) -> u32 {
@@ -1082,6 +1186,200 @@ mod tests {
         let (_, _, third) = telemetry.snapshot(&mut window, None, 15_000, 60, 0);
         assert!(!window.video_hidden());
         assert_eq!(third.frames_presented, Some(300));
+    }
+
+    /// A two-monitor session on a mostly still desktop, as in the field
+    /// (#497): the further window cannot be seen and presents none of its
+    /// monitor's frames. Not told, the Deck reads two in five frames as lost
+    /// and goes critical; told, those frames leave the judgement and the
+    /// root's are judged alone: healthy while it presents them, a stall
+    /// when it stops.
+    #[test]
+    fn a_hidden_further_window_leaves_the_root_judged() {
+        // Two frames a second per monitor over a five-second window.
+        let window_of = |telemetry: &ClientTelemetry,
+                         window: &mut TelemetryWindow,
+                         n: u64,
+                         hidden: u64,
+                         root_presented: u64| {
+            telemetry.record_media(20 * n, 20 * n, 0, 0, Duration::from_millis(2));
+            telemetry.record_hidden_window_frames(hidden, 0);
+            telemetry.record_presenter_frames(root_presented, 0, true);
+            telemetry.snapshot(window, None, 5_000 * n, 60, 0)
+        };
+
+        let telemetry = warmed_telemetry();
+        let mut window = telemetry.window(0);
+        let (_, health, sample) = window_of(&telemetry, &mut window, 1, 0, 10);
+        assert_eq!(
+            arcen_telemetry::unpresented_basis_points(&sample),
+            Some(4_000)
+        );
+        assert_eq!(health.client_experience.state, Some(HealthState::Critical));
+
+        let telemetry = warmed_telemetry();
+        let mut window = telemetry.window(0);
+        for n in 1..=3 {
+            let (_, health, sample) = window_of(&telemetry, &mut window, n, 10, 10);
+            assert_eq!(sample.frames_decoded, Some(10), "the root's frames alone");
+            assert_eq!(sample.frames_presented, Some(10));
+            assert_eq!(sample.fps_content, Some(2));
+            assert_eq!(arcen_telemetry::unpresented_basis_points(&sample), Some(0));
+            assert_eq!(health.client_experience.state, Some(HealthState::Ok));
+        }
+        // The window being watched stalls while the other is hidden: still
+        // reported, as a stall.
+        let (_, health, sample) = window_of(&telemetry, &mut window, 4, 10, 0);
+        assert_eq!(sample.frames_decoded, Some(10));
+        assert_eq!(sample.fps_actual, Some(0));
+        assert!(
+            health.client_experience.state >= Some(HealthState::Degraded),
+            "{health:?}"
+        );
+        assert_eq!(
+            health.client_experience.dominant_cause,
+            Some(arcen_telemetry::HealthCause::Fps)
+        );
+
+        // Moving content: the root presents a third of its frames while the
+        // other window is hidden. Unpresented, judged on the root's alone.
+        let telemetry = warmed_telemetry();
+        let mut window = telemetry.window(0);
+        telemetry.record_media(300, 300, 0, 0, Duration::from_millis(2));
+        telemetry.record_hidden_window_frames(150, 0);
+        telemetry.record_presenter_frames(50, 0, true);
+        let (_, health, sample) = telemetry.snapshot(&mut window, None, 5_000, 60, 0);
+        assert_eq!(sample.frames_decoded, Some(150));
+        assert_eq!(
+            arcen_telemetry::unpresented_basis_points(&sample),
+            Some(6_533)
+        );
+        assert_eq!(health.client_experience.state, Some(HealthState::Critical));
+    }
+
+    /// #497 review: a further window's frames the worker replaced before
+    /// the window showed them are hidden, not also superseded. Counted in
+    /// both, they stayed excused as superseded and hid the root window's
+    /// real losses: 300 root frames, 291 presented, read 0 bp.
+    #[test]
+    fn hidden_worker_replaced_frames_do_not_excuse_root_losses() {
+        let telemetry = warmed_telemetry();
+        let mut window = telemetry.window(0);
+        // 300 root frames and 30 of the further window's, all 30 replaced
+        // by the worker before the layout was committed.
+        telemetry.record_media(330, 330, 0, 30, Duration::from_millis(2));
+        telemetry.record_hidden_window_frames(30, 30);
+        telemetry.record_presenter_frames(291, 0, true);
+        let (_, health, sample) = telemetry.snapshot(&mut window, None, 5_000, 60, 0);
+        assert_eq!(sample.frames_decoded, Some(300));
+        assert_eq!(sample.frames_superseded, Some(0));
+        // 9 missed, 2 of them in flight at the boundary: 7 of 300.
+        assert_eq!(
+            arcen_telemetry::unpresented_basis_points(&sample),
+            Some(233)
+        );
+        assert_eq!(health.client_experience.state, Some(HealthState::Degraded));
+
+        // A new media worker counts from zero; its own replaced frames are
+        // superseded as ever.
+        telemetry.record_media(10, 10, 0, 1, Duration::from_millis(2));
+        assert_eq!(telemetry.frame_counts().frames_superseded, 1);
+    }
+
+    /// A further window that never shows a picture is excused only for
+    /// its first health window after the layout was committed; then its
+    /// frames are owed and the Deck reports them.
+    #[test]
+    fn a_further_window_that_never_shows_a_picture_is_reported() {
+        assert!(further_window_frames_hidden(false, false, None));
+        assert!(further_window_frames_hidden(
+            true,
+            true,
+            Some(Duration::from_secs(60))
+        ));
+        assert!(!further_window_frames_hidden(
+            false,
+            true,
+            Some(Duration::ZERO)
+        ));
+
+        let telemetry = warmed_telemetry();
+        let mut window = telemetry.window(0);
+        let mut states = Vec::new();
+        // Each window: 150 root frames, all presented, and 150 for a
+        // further window that shows nothing.
+        for n in 1..=3_u64 {
+            telemetry.record_media(300 * n, 300 * n, 0, 0, Duration::from_millis(2));
+            let committed_for = Duration::from_secs(5 * (n - 1));
+            if further_window_frames_hidden(false, false, Some(committed_for)) {
+                telemetry.record_hidden_window_frames(150, 0);
+            }
+            telemetry.record_presenter_frames(150, 0, true);
+            let (_, health, sample) = telemetry.snapshot(&mut window, None, 5_000 * n, 60, 0);
+            states.push((
+                arcen_telemetry::unpresented_basis_points(&sample),
+                health.client_experience.state,
+            ));
+        }
+        assert_eq!(states[0], (Some(0), Some(HealthState::Ok)));
+        for state in &states[1..] {
+            assert_eq!(state.1, Some(HealthState::Critical), "{states:?}");
+        }
+    }
+
+    /// The Pier judges the Deck's sample too, its content rate from
+    /// `frames_received`: a hidden further window's moving content is no
+    /// content the Deck owed there either, while a stall on the window
+    /// being watched still goes critical on the Pier (#497).
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn the_pier_leaves_a_hidden_further_window_out_and_still_sees_a_stall() {
+        use arcen_observability::session_health::{ContentEvidence, HostCounters, SessionHealth};
+
+        // Five-second windows: `main` frames of the root's monitor arrive
+        // and `presented` of them are shown; the hidden window's monitor
+        // moves at ten changes a second.
+        let pier_view = |main: u64, presented: u64| {
+            let telemetry = warmed_telemetry();
+            let mut window = telemetry.window(0);
+            let mut pier = SessionHealth::new(QosTargets::default());
+            let mut assessed = Vec::new();
+            for n in 1..=3 {
+                telemetry.record_media((main + 50) * n, (main + 50) * n, 0, 0, Duration::ZERO);
+                telemetry.record_hidden_window_frames(50, 0);
+                telemetry.record_presenter_frames(presented, 0, true);
+                let (snapshot, _, _) = telemetry.snapshot(&mut window, None, 5_000 * n, 60, 0);
+                assert_eq!(
+                    snapshot.qos.as_ref().and_then(|qos| qos.frames_received),
+                    Some(main),
+                    "the hidden window's frames are taken out once"
+                );
+                pier.record_client_at(5_000 * n, Some(snapshot));
+                let observation = pier.observe(
+                    5_000 * n,
+                    60,
+                    HostCounters {
+                        frames_sent: (main + 50) * n,
+                        content: ContentEvidence::Rate(Some(
+                            u32::try_from((main + 50) / 5).unwrap(),
+                        )),
+                        outputs: 2,
+                        ..HostCounters::default()
+                    },
+                );
+                assessed.push(observation.assessment.client_experience);
+            }
+            assessed
+        };
+
+        // A still root window (a keepalive a second, all shown).
+        for side in pier_view(5, 5) {
+            assert_eq!(side.state, Some(HealthState::Ok), "{side:?}");
+        }
+        // The root window's content moves and nothing of it is shown.
+        for side in pier_view(50, 0) {
+            assert_eq!(side.state, Some(HealthState::Critical), "{side:?}");
+        }
     }
 
     /// An idle desktop's keepalive a second, seen in batches: healthy.

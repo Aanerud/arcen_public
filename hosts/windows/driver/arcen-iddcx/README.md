@@ -47,15 +47,15 @@ The operator gate is intentionally redundant:
 
 ```json
 {
+  "multi_monitor": {
+    "enabled": true
+  },
   "platform": {
     "iddcx": {
       "enabled": true,
       "render_adapter": {
         "stable_id": "host-specific-stable-adapter-id"
       }
-    },
-    "multi_monitor": {
-      "advertise_enabled": true
     }
   }
 }

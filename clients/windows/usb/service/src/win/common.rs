@@ -33,6 +33,41 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Why this Windows may not use the component, in the Deck's words; `None`
+/// where it may. The shared verdict on `CurrentBuildNumber` and the
+/// architecture ([`arcen_usb_bridge::windows_native_usb`]; Windows 10 until
+/// it is qualified). The service and the prepare tool refuse to prepare or
+/// claim a device where it says so, even though the installer does not
+/// install them there; cleanup and recovery run everywhere.
+pub(crate) fn system_refusal() -> Option<String> {
+    arcen_usb_bridge::windows_native_usb(windows_build(), cfg!(target_arch = "x86_64")).refusal()
+}
+
+/// `CurrentBuildNumber`, read as the Deck reads it.
+fn windows_build() -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let value = wide("CurrentBuildNumber");
+    let mut buffer = [0_u16; 32];
+    let mut size = u32::try_from(std::mem::size_of_val(&buffer)).ok()?;
+    // SAFETY: reads one REG_SZ into a buffer of `size` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&raw mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    from_wide(&buffer).trim().parse().ok()
+}
+
 /// The text before the first NUL of a UTF-16 buffer.
 pub(crate) fn from_wide(buffer: &[u16]) -> String {
     let end = buffer

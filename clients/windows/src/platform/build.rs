@@ -109,11 +109,23 @@ impl WindowsVersion {
     /// `ProductName` still says Windows 10 there).
     #[must_use]
     pub const fn product(&self) -> &'static str {
-        if self.build >= 22_000 {
+        if self.build >= arcen_deck_core::client_os::WINDOWS_11_FIRST_BUILD {
             "Windows 11"
         } else {
             "Windows 10"
         }
+    }
+
+    /// The release for the shared decisions it drives
+    /// ([`arcen_deck_core::client_os`]); unknown when the build could not
+    /// be read.
+    #[must_use]
+    pub const fn client_os(&self) -> arcen_deck_core::client_os::ClientOs {
+        arcen_deck_core::client_os::ClientOs::windows(if self.build == 0 {
+            None
+        } else {
+            Some(self.build)
+        })
     }
 }
 
@@ -280,6 +292,11 @@ mod tests {
             ..WindowsVersion::default()
         };
         assert_eq!(platform_summary(&old, "x64", None), "Windows 10 19045 x64");
+        assert!(old.client_os().is_windows_10());
+        assert_eq!(
+            WindowsVersion::default().client_os(),
+            arcen_deck_core::client_os::ClientOs::Unknown
+        );
         assert_eq!(architecture_token("x86_64"), "x64");
         assert_eq!(architecture_token("aarch64"), "arm64");
     }

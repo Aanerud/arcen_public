@@ -376,6 +376,15 @@ pub enum ConsoleLayoutError {
         width: u32,
         height: u32,
     },
+    /// The layout's bounding box (rotation included) is larger than the X
+    /// screen can be: the largest the server takes, or, once applied, the
+    /// screen it shows.
+    ScreenTooSmall {
+        width: u32,
+        height: u32,
+        max_width: u32,
+        max_height: u32,
+    },
 }
 
 impl ConsoleLayoutError {
@@ -389,6 +398,7 @@ impl ConsoleLayoutError {
             Self::PrimaryCount(_) => "console_layout_primary",
             Self::ShownLayoutDiffers { .. } => "console_layout_differs",
             Self::NoNativeMode { .. } => "console_layout_no_native_mode",
+            Self::ScreenTooSmall { .. } => "console_screen_too_large",
         }
     }
 }
@@ -422,6 +432,15 @@ impl std::fmt::Display for ConsoleLayoutError {
             } => write!(
                 formatter,
                 "output {output} has no {width}x{height} mode and would not take one; another product's desktop is never scaled"
+            ),
+            Self::ScreenTooSmall {
+                width,
+                height,
+                max_width,
+                max_height,
+            } => write!(
+                formatter,
+                "the layout needs a {width}x{height} screen; this X server's is at most {max_width}x{max_height}"
             ),
         }
     }
@@ -1167,6 +1186,269 @@ impl ConsoleLayoutPlan {
     pub fn fits_screen(&self, max_width: u32, max_height: u32) -> bool {
         let (width, height) = self.screen_size();
         width <= max_width && height <= max_height
+    }
+
+    /// How the X screen is sized around this layout ([`plan_screen`] for
+    /// [`Self::screen_size`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`plan_screen`].
+    pub fn screen_plan(
+        &self,
+        screen: ScreenFacts,
+        sizing: ScreenSizing,
+    ) -> Result<ScreenPlan, ConsoleLayoutError> {
+        plan_screen(self.screen_size(), screen, sizing)
+    }
+
+    /// Proves, after the layout was applied, that the X screen holds every
+    /// head: a head that reaches past the screen cannot be captured (#531:
+    /// NVIDIA "adjusts" a `MetaMode` panning domain larger than its
+    /// virtual screen, keeps the head, and capture then fails).
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleLayoutError::ScreenTooSmall`] with the screen's size.
+    pub fn held_by_screen(&self, screen: (u32, u32)) -> Result<(), ConsoleLayoutError> {
+        let (width, height) = self.screen_size();
+        if width <= screen.0 && height <= screen.1 {
+            Ok(())
+        } else {
+            Err(ConsoleLayoutError::ScreenTooSmall {
+                width,
+                height,
+                max_width: screen.0,
+                max_height: screen.1,
+            })
+        }
+    }
+}
+
+/// Whether Arcen sizes a console's X screen to the Deck's layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenSizing {
+    /// Arcen's own login session (ADR 0025 §10): its X screen is resized
+    /// (`RandR` `SetScreenSize`) to each Deck's layout, within the largest
+    /// screen the X server takes, so whoever connects gets their own layout
+    /// whatever the first Deck's was.
+    FollowLayout,
+    /// A console another program owns (the display manager's session,
+    /// another product's desktop): its screen is not resized; a layout
+    /// larger than the largest screen it takes is refused.
+    Keep,
+}
+
+/// The console's X screen as its server reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenFacts {
+    /// The screen's size now (the root window).
+    pub current: (u32, u32),
+    /// The largest screen the server takes (`RandR` `GetScreenSizeRange`,
+    /// NVIDIA's maximum for the GPU: 32767x32767 on a physical RTX board,
+    /// 30720x17280 on a GRID vGPU).
+    pub max: (u32, u32),
+}
+
+/// The X screen around one layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenPlan {
+    /// The size the screen is grown to before the layout's `MetaMode` is
+    /// applied: NVIDIA clamps a `MetaMode` to its current virtual screen.
+    pub grow_to: Option<(u32, u32)>,
+    /// The size the screen is set to once the layout is applied: exactly
+    /// the layout's, so the desktop and its captures see no dead area.
+    pub settle_to: Option<(u32, u32)>,
+}
+
+/// How the X screen is sized for a layout of `needed` (its bounding box,
+/// rotation included) on a screen of `screen`.
+///
+/// # Errors
+///
+/// [`ConsoleLayoutError::ScreenTooSmall`] when the layout is larger than
+/// the largest screen the server takes, whatever the sizing: the Deck is
+/// refused before anything changes and offered Primary Display Only.
+pub fn plan_screen(
+    needed: (u32, u32),
+    screen: ScreenFacts,
+    sizing: ScreenSizing,
+) -> Result<ScreenPlan, ConsoleLayoutError> {
+    if needed.0 > screen.max.0 || needed.1 > screen.max.1 {
+        return Err(ConsoleLayoutError::ScreenTooSmall {
+            width: needed.0,
+            height: needed.1,
+            max_width: screen.max.0,
+            max_height: screen.max.1,
+        });
+    }
+    if sizing == ScreenSizing::Keep || needed.0 == 0 || needed.1 == 0 {
+        return Ok(ScreenPlan::default());
+    }
+    let grown = (
+        screen.current.0.max(needed.0),
+        screen.current.1.max(needed.1),
+    );
+    Ok(ScreenPlan {
+        grow_to: (grown != screen.current).then_some(grown),
+        settle_to: (grown != needed).then_some(needed),
+    })
+}
+
+#[cfg(test)]
+mod screen_sizing_tests {
+    use super::*;
+
+    const RTX: (u32, u32) = (32_767, 32_767);
+
+    fn head(output: &str, size: (u32, u32), x: i32, y: i32, rotation: Rotation) -> ConsoleHeadPlan {
+        let mode = OutputMode {
+            width: size.0,
+            height: size.1,
+            refresh_mhz: 60_000,
+        };
+        ConsoleHeadPlan {
+            output: output.to_owned(),
+            mode,
+            viewport_in: size,
+            x,
+            y,
+            rotation,
+            primary: x == 0,
+            scaled: false,
+            mode_name: None,
+        }
+    }
+
+    fn layout(heads: Vec<ConsoleHeadPlan>) -> ConsoleLayoutPlan {
+        ConsoleLayoutPlan {
+            heads,
+            unused: Vec::new(),
+            scaling: HeadScaling::ViewPortIn,
+        }
+    }
+
+    /// The layouts of issue #531, on a session created for the first.
+    fn first() -> ConsoleLayoutPlan {
+        layout(vec![
+            head("DP-0", (2560, 1440), 0, 0, Rotation::Degrees0),
+            head("DP-2", (1920, 1080), 2560, 304, Rotation::Degrees0),
+        ])
+    }
+
+    fn wider() -> ConsoleLayoutPlan {
+        layout(vec![
+            head("DP-0", (2560, 1440), 0, 0, Rotation::Degrees0),
+            head("DP-2", (2560, 1440), 2560, 0, Rotation::Degrees0),
+        ])
+    }
+
+    fn rotated() -> ConsoleLayoutPlan {
+        layout(vec![
+            head("DP-0", (2560, 1440), 0, 240, Rotation::Degrees0),
+            head("DP-2", (1920, 1080), 2560, 0, Rotation::Degrees90),
+        ])
+    }
+
+    #[test]
+    fn arcens_login_session_grows_its_screen_for_a_later_larger_or_rotated_layout() {
+        let screen = ScreenFacts {
+            current: first().screen_size(),
+            max: RTX,
+        };
+        assert_eq!(screen.current, (4480, 1440));
+        assert_eq!(
+            wider().screen_plan(screen, ScreenSizing::FollowLayout),
+            Ok(ScreenPlan {
+                grow_to: Some((5120, 1440)),
+                settle_to: None,
+            })
+        );
+        // Rotated: grown on both axes first, then settled to the layout.
+        assert_eq!(rotated().screen_size(), (3640, 1920));
+        assert_eq!(
+            rotated().screen_plan(screen, ScreenSizing::FollowLayout),
+            Ok(ScreenPlan {
+                grow_to: Some((4480, 1920)),
+                settle_to: Some((3640, 1920)),
+            })
+        );
+        // A smaller layout shrinks the screen to itself; the same one
+        // changes nothing.
+        let after_rotated = ScreenFacts {
+            current: (3640, 1920),
+            max: RTX,
+        };
+        assert_eq!(
+            first().screen_plan(after_rotated, ScreenSizing::FollowLayout),
+            Ok(ScreenPlan {
+                grow_to: Some((4480, 1920)),
+                settle_to: Some((4480, 1440)),
+            })
+        );
+        assert_eq!(
+            first().screen_plan(screen, ScreenSizing::FollowLayout),
+            Ok(ScreenPlan::default())
+        );
+    }
+
+    #[test]
+    fn a_layout_larger_than_the_largest_screen_is_refused_whatever_the_sizing() {
+        let screen = ScreenFacts {
+            current: (4480, 1440),
+            max: (30_720, 17_280),
+        };
+        let huge = layout(vec![
+            head("DVI-D-0", (7680, 4320), 0, 0, Rotation::Degrees90),
+            head("DVI-D-1", (7680, 4320), 0, 7680, Rotation::Degrees90),
+            head("DVI-D-2", (7680, 4320), 0, 15_360, Rotation::Degrees0),
+        ]);
+        assert_eq!(huge.screen_size(), (7680, 19_680));
+        for sizing in [ScreenSizing::FollowLayout, ScreenSizing::Keep] {
+            let refused = huge.screen_plan(screen, sizing).unwrap_err();
+            assert_eq!(refused.token(), "console_screen_too_large");
+            assert_eq!(
+                refused,
+                ConsoleLayoutError::ScreenTooSmall {
+                    width: 7680,
+                    height: 19_680,
+                    max_width: 30_720,
+                    max_height: 17_280,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_console_arcen_does_not_own_keeps_its_screen() {
+        let screen = ScreenFacts {
+            current: (4480, 1440),
+            max: RTX,
+        };
+        for plan in [first(), wider(), rotated()] {
+            assert_eq!(
+                plan.screen_plan(screen, ScreenSizing::Keep),
+                Ok(ScreenPlan::default())
+            );
+        }
+    }
+
+    #[test]
+    fn a_head_past_the_screen_it_was_applied_to_is_not_proven() {
+        // #531: the rotated layout on the first Deck's 4480x1440 screen.
+        let refused = rotated().held_by_screen((4480, 1440)).unwrap_err();
+        assert_eq!(
+            refused,
+            ConsoleLayoutError::ScreenTooSmall {
+                width: 3640,
+                height: 1920,
+                max_width: 4480,
+                max_height: 1440,
+            }
+        );
+        assert!(wider().held_by_screen((4480, 1440)).is_err());
+        assert_eq!(rotated().held_by_screen((3640, 1920)), Ok(()));
+        assert_eq!(first().held_by_screen((4480, 1440)), Ok(()));
     }
 }
 

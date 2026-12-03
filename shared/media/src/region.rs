@@ -547,6 +547,56 @@ fn validate_descriptors(regions: &[RegionDescriptor]) -> Result<usize, RegionCon
         .ok_or(RegionContractError::PrimaryRegionCount(0))
 }
 
+/// The lines a stream adds to a desktop of an odd size so that it can be
+/// encoded: one black column at the right where the width is odd, one black
+/// row at the bottom where the height is odd (4:2:0 video has no odd
+/// sizes). Every desktop pixel keeps its place in the stream; nothing is
+/// scaled (#499).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct StreamPadding {
+    /// Black columns at the right, 0 or 1.
+    pub columns: u32,
+    /// Black rows at the bottom, 0 or 1.
+    pub rows: u32,
+}
+
+impl StreamPadding {
+    /// No padding: the stream is the desktop.
+    pub const NONE: Self = Self {
+        columns: 0,
+        rows: 0,
+    };
+
+    /// The reason a host names on a padded display's applied media plan
+    /// (`degradation_reason`, not degraded): its stream is its desktop plus
+    /// this padding.
+    pub const REASON: &'static str = "stream_padded_to_even";
+
+    /// The padding that makes a `width` by `height` desktop an even picture.
+    #[must_use]
+    pub const fn to_even(width: u32, height: u32) -> Self {
+        Self {
+            columns: width % 2,
+            rows: height % 2,
+        }
+    }
+
+    /// Whether nothing is added.
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.columns == 0 && self.rows == 0
+    }
+
+    /// The stream a `width` by `height` desktop is encoded as.
+    #[must_use]
+    pub const fn padded(self, width: u32, height: u32) -> (u32, u32) {
+        (
+            width.saturating_add(self.columns),
+            height.saturating_add(self.rows),
+        )
+    }
+}
+
 /// One requested region placed in the applied pixel desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AppliedRegionDescriptor {
@@ -570,6 +620,36 @@ impl AppliedRegionDescriptor {
             return Err(RegionContractError::AppliedSizeMismatch {
                 expected,
                 actual: applied_rect.size,
+            });
+        }
+        Ok(Self {
+            descriptor,
+            applied_rect,
+        })
+    }
+
+    /// Creates an applied region whose stream pads an odd desktop footprint
+    /// to an even picture ([`StreamPadding::to_even`]): the stream extent is
+    /// the footprint plus that padding, at the right and bottom. Region
+    /// input maps the stream's pixels one to one onto the footprint, and the
+    /// padding onto its last column or row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegionContractError::AppliedSizeMismatch`] when the stream
+    /// is neither the footprint nor the footprint padded to even.
+    pub fn padded_to_even(
+        descriptor: RegionDescriptor,
+        applied_rect: AppliedRect,
+    ) -> Result<Self, RegionContractError> {
+        let expected = descriptor.expected_applied_size()?;
+        let footprint = applied_rect.size;
+        let padded = StreamPadding::to_even(footprint.width, footprint.height)
+            .padded(footprint.width, footprint.height);
+        if (expected.width, expected.height) != padded {
+            return Err(RegionContractError::AppliedSizeMismatch {
+                expected,
+                actual: footprint,
             });
         }
         Ok(Self {

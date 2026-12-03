@@ -27,7 +27,8 @@ templates drift apart; only paths and the `platform` section may differ.
 | `microphone_input.enabled` | on | Linux creates a virtual source. Windows needs the optional microphone driver; without it the microphone is reported unavailable and the session carries on. macOS does not implement it yet. |
 | `clipboard` | both directions, all content | |
 | `redirection.timezone` | on | Linux sets `TZ` in the authenticated desktop process tree. Windows temporarily changes the system time zone under a recovery journal. macOS sets `TZ` in the served GUI launchd session for newly launched apps only. |
-| Multi-display | on where the host can prove it | Windows resolves the streaming adapter at Pier startup from live DXGI/NVAPI inventory; `allowed_adapters` limits to named GPUs and `excluded_adapters` reserves GPUs for other work. Linux probes the NVIDIA Xorg head roster at service start; `platform.multi_monitor.heads` is only an administrator override. macOS advertises it when it can create virtual displays. `advertise_enabled: false` turns it off everywhere. |
+| Multi-display | on where the host can prove it | Windows resolves the streaming adapter at Pier startup from live DXGI/NVAPI inventory; `allowed_adapters` limits to named GPUs and `excluded_adapters` reserves GPUs for other work. Linux probes the NVIDIA Xorg head roster at service start; `platform.multi_monitor.heads` is only an administrator override. macOS advertises it when it can create virtual displays. `multi_monitor.enabled: false` turns it off everywhere, and `multi_monitor.max_monitors` caps the monitors offered. |
+| Log rotation | 32 MiB, kept 30 days | `logging.rotate_mb` and `logging.retention_days`, applied by the Linux and Windows Piers; the macOS Pier's log is rotated by newsyslog (20 MiB, five files). `logging.managed_log` (Linux) names the log file. |
 
 A configuration that is already installed is kept on upgrade; these defaults
 apply to new installs.

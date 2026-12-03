@@ -120,7 +120,7 @@ pub use session_lanes::{
     LocalLaneWriter, PeerLaneEvent, PeerLaneReader, SESSION_CONTROL_LINGER, SessionLane,
     SessionLaneReader, SessionLaneSetupError, SessionLaneSocket, accept_attachment,
     accept_session_lanes, closed_in_order, connect_session_lanes, follow_lane_exit,
-    grant_attachment, next_attachment_generation, session_record_bytes,
+    grant_attachment, next_attachment_generation, preauth_end, session_record_bytes,
 };
 
 use std::net::SocketAddr;

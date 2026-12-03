@@ -14,8 +14,8 @@
 //!
 //! - [`DeckServices`]: what the session engine asks of the operating system
 //!   (clipboard, decode capabilities, microphone, network facts, pen
-//!   capture, build identity, config and log directories, displays and
-//!   their colour facts, time zone).
+//!   capture, build identity, the operating system release, config and log
+//!   directories, displays and their colour facts, time zone).
 //! - [`decode::VideoDecoderBackend`] (with [`decode::VideoDecoderFactory`]):
 //!   one hardware decoder per monitor, producing a native picture the
 //!   platform presenter can sample without a copy.
@@ -55,6 +55,7 @@
 pub mod about;
 pub mod account_switch;
 pub mod canvas;
+pub mod client_os;
 pub mod client_telemetry;
 pub mod clipboard;
 pub mod config;

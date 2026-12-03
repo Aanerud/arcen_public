@@ -135,6 +135,9 @@ pub struct CanvasForward {
 /// since every Pier links `arcen-capenc/software-h264`.
 pub const SOFTWARE_COMPILED: bool = true;
 
+/// The capenc argument that pads an odd capture to an even picture.
+pub(crate) const PAD_TO_EVEN_ARG: &str = "pad=even";
+
 pub struct CapencConfig {
     pub binary: String,
     pub output_index: u32,
@@ -170,6 +173,11 @@ pub struct CapencConfig {
     /// source-built OpenH264).
     pub encoder: Option<EncoderRequest>,
     pub cursor_mode: CursorMode,
+    /// Pad an odd-sized capture to the even picture `width` by `height`
+    /// names (`pad=even`, shared `StreamPadding::to_even`): one black
+    /// column or row, nothing scaled. Set for Match My Layout, whose plan
+    /// streams a desktop a line short of the Deck's display so (#499).
+    pub pad_to_even: bool,
     pub session_log_id: CorrelationId,
     /// Exact still image (ADR 0016): the operator's switch and the Deck's
     /// capability. `None` for probes and multi-monitor pipelines. Whether
@@ -288,6 +296,10 @@ pub struct PipelineTelemetrySnapshot {
     /// Frames the source produced that second while capenc was away
     /// encoding (`capture_behind`); `None` from a capenc that does not say.
     pub capture_behind: Option<u64>,
+    /// Wall time capenc's loop spent working that second (`busy_ms`): the
+    /// frame-rate governor's proof that the encoder, not the capture
+    /// cadence, kept the rate down. `None` from a capenc that does not say.
+    pub busy_ms: Option<u64>,
     pub average_stage_ms: f64,
     pub maximum_stage_ms: f64,
     pub average_readback_ms: f64,
@@ -306,6 +318,8 @@ struct PipelineTelemetry {
     capture_fps: AtomicU64,
     /// `capture_behind + 1`, zero while not reported.
     capture_behind: AtomicU64,
+    /// `busy_ms + 1`, zero while not reported.
+    busy_ms: AtomicU64,
     average_stage_ms: AtomicU64,
     maximum_stage_ms: AtomicU64,
     average_readback_ms: AtomicU64,
@@ -339,6 +353,10 @@ impl PipelineTelemetry {
             stats
                 .capture_behind
                 .map_or(0, |behind| behind.saturating_add(1)),
+            Ordering::Relaxed,
+        );
+        self.busy_ms.store(
+            stats.busy_ms.map_or(0, |busy| busy.saturating_add(1)),
             Ordering::Relaxed,
         );
         self.average_stage_ms.store(
@@ -384,6 +402,7 @@ impl PipelineTelemetry {
             encoder_fps: f64::from_bits(self.encoder_fps.load(Ordering::Relaxed)),
             capture_fps: f64::from_bits(self.capture_fps.load(Ordering::Relaxed)),
             capture_behind: self.capture_behind.load(Ordering::Relaxed).checked_sub(1),
+            busy_ms: self.busy_ms.load(Ordering::Relaxed).checked_sub(1),
             average_stage_ms: f64::from_bits(self.average_stage_ms.load(Ordering::Relaxed)),
             maximum_stage_ms: f64::from_bits(self.maximum_stage_ms.load(Ordering::Relaxed)),
             average_readback_ms: f64::from_bits(self.average_readback_ms.load(Ordering::Relaxed)),
@@ -1150,7 +1169,7 @@ impl Capenc {
         }
     }
 
-    fn build_args(cfg: &CapencConfig) -> Vec<String> {
+    pub(crate) fn build_args(cfg: &CapencConfig) -> Vec<String> {
         let mut args = vec![
             cfg.output_index.to_string(),
             codec_name(cfg.codec).to_string(),
@@ -1224,6 +1243,9 @@ impl Capenc {
         }
         if let Some(device_name) = cfg.device_name.as_deref() {
             args.push(format!("device={device_name}"));
+        }
+        if cfg.pad_to_even {
+            args.push(PAD_TO_EVEN_ARG.to_string());
         }
         args.push(format!(
             "cursor={}",
@@ -2135,6 +2157,7 @@ struct PipelineStats {
     capture_cursor_only: Option<u64>,
     capture_pointer_updates: Option<u64>,
     capture_behind: Option<u64>,
+    busy_ms: Option<u64>,
     encode_submitted: Option<u64>,
     encode_skipped_no_new: Option<u64>,
     kilobits_per_second: Option<u64>,
@@ -2203,6 +2226,7 @@ fn parse_pipeline_stats(line: &str) -> PipelineStats {
             "cursor_only" => stats.capture_cursor_only = value.parse().ok(),
             "pointer_updates" => stats.capture_pointer_updates = value.parse().ok(),
             "capture_behind" => stats.capture_behind = value.parse().ok(),
+            "busy_ms" => stats.busy_ms = value.parse().ok(),
             "encode_submitted" => stats.encode_submitted = value.parse().ok(),
             "encode_skipped_no_new" => stats.encode_skipped_no_new = value.parse().ok(),
             "kbps" => stats.kilobits_per_second = value.parse().ok(),
@@ -2360,6 +2384,7 @@ mod tests {
             height: 1080,
             encoder: Some(EncoderRequest::SoftwareH264),
             cursor_mode: CursorMode::Host,
+            pad_to_even: false,
             session_log_id: CorrelationId::from_uuid_v4_bytes([0; 16]),
             refine: None,
             canvas: None,
@@ -2837,7 +2862,8 @@ mod tests {
         telemetry.record(&parse_pipeline_stats(
             "[capenc] enc_fps=8 cap_fps=9 avg_stage_ms=108.5 max_stage_ms=140 \
              avg_readback_ms=18.5 max_readback_ms=24 avg_conversion_ms=90 \
-             max_conversion_ms=116 avg_encode_ms=2.5 max_encode_ms=4 slow=3 dropped=2",
+             max_conversion_ms=116 avg_encode_ms=2.5 max_encode_ms=4 slow=3 dropped=2 \
+             busy_ms=998",
         ));
         assert_eq!(
             telemetry.snapshot(),
@@ -2845,6 +2871,7 @@ mod tests {
                 encoder_fps: 8.0,
                 capture_fps: 9.0,
                 capture_behind: None,
+                busy_ms: Some(998),
                 average_stage_ms: 108.5,
                 maximum_stage_ms: 140.0,
                 average_readback_ms: 18.5,

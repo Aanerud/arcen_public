@@ -172,6 +172,12 @@ pub struct SessionPolicy {
     pub desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy,
     /// `usb.hid_devices`: device forwarding (ADR 0030), on when absent.
     pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
+    /// The network service's id for this connection's relay, under the
+    /// service: the session that takes the slot reports it
+    /// (`SessionAdmissionRuntime::record_holder`), so a newcomer of the
+    /// same account can ask the service whether its Deck is still there.
+    /// `None` in `serve`, where there is no service to ask.
+    pub relay_carrier: Option<u64>,
 }
 
 impl SessionPolicy {
@@ -183,7 +189,7 @@ impl SessionPolicy {
     /// configuration is invalid.
     pub fn from_config(config: &crate::PierFileConfig) -> Result<Self, String> {
         Ok(Self {
-            multi_monitor: config.platform.multi_monitor.clone(),
+            multi_monitor: crate::effective_multi_monitor(config)?,
             audio_enabled: config.audio.enabled,
             audio_compressed: config.audio.compressed,
             microphone_enabled: config.microphone_input.enabled,
@@ -214,6 +220,7 @@ impl SessionPolicy {
                 );
                 policy
             },
+            relay_carrier: None,
         })
     }
 
@@ -252,6 +259,7 @@ impl Default for SessionPolicy {
             desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default(
             ),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            relay_carrier: None,
         }
     }
 }
@@ -492,14 +500,16 @@ impl RequestedDesktop {
     /// Arranges a display of the requested size, when one is needed and can be
     /// had.
     ///
-    /// Returns `None` when the host's own display already offers the size, or
-    /// when this macOS provides no way to add one — both of which leave the
-    /// session serving the real display at the reduced size
-    /// [`RequestedDesktop::resolve`] produces.
+    /// Returns `None` when the host's own display already is the size
+    /// (`host_size`: its size as [`RequestedDesktop::resolve`] takes it, the
+    /// display's `CGDisplayPixelsWide`/`High`), or when this macOS provides
+    /// no way to add one — both of which leave the session serving the real
+    /// display at the size `resolve` produces.
     #[must_use]
     pub fn arrange(
         self,
         host_display: u32,
+        host_size: (u32, u32),
         fps: u32,
         panel: crate::virtual_display::VirtualPanel,
         client_display: Option<&arcen_protocol::messages::ClientMonitor>,
@@ -507,19 +517,13 @@ impl RequestedDesktop {
         let Self::Exact { width, height } = self else {
             return None;
         };
-        // Asked, not assumed. A host with a real monitor that already offers
+        // Asked, not assumed. A host with a real monitor that already serves
         // the size must not gain a second display it did not need — unless
         // HDR was asked for and the real one cannot show it.
         let host_can_serve_panel = panel == crate::virtual_display::VirtualPanel::Sdr
             || crate::displays::potential_headroom(host_display)
                 .is_some_and(|headroom| headroom > 1.0);
-        if host_can_serve_panel
-            && crate::displays::available_modes(host_display).iter().any(
-                |(mode_width, mode_height)| {
-                    *mode_width == width as usize && *mode_height == height as usize
-                },
-            )
-        {
+        if host_display_serves((width, height), host_size, host_can_serve_panel) {
             return None;
         }
         let identity = client_display.map(|monitor| panel_identity(monitor, width, height));
@@ -607,6 +611,33 @@ impl RequestedDesktop {
         };
         (scaled(host_width), scaled(host_height))
     }
+}
+
+/// Whether the host's own display serves an exact `requested` size as it
+/// is, so no display is arranged: it shows that size now (`host_size`, in
+/// the units [`RequestedDesktop::resolve`] serves it in: the "looks like"
+/// size of a Retina mode) and can show the panel asked for (shared
+/// [`arcen_outputs::display_truth::mode_already_serves`], ADR 0025 §14).
+/// Any other request gets its own display, a smaller one of the same shape
+/// included. A size the display merely lists never serves: this Pier
+/// changes no physical display's mode, so serving it would fit the desktop
+/// it shows into the request instead — a 2560x1440 desk monitor that lists
+/// 1920x1200 was sent to a 16:10 Deck as 1920x1080, letterboxed.
+#[must_use]
+pub fn host_display_serves(
+    requested: (u32, u32),
+    host_size: (u32, u32),
+    can_serve_panel: bool,
+) -> bool {
+    use arcen_outputs::display_truth::{ModeTruth, mode_already_serves};
+    // The size alone: this Pier sets no refresh on a display it did not
+    // make, and an arranged one is made at its own rate (`arranged_refresh_hz`).
+    can_serve_panel
+        && mode_already_serves(
+            ModeTruth::at_hz(requested.0, requested.1, 0),
+            ModeTruth::at_hz(host_size.0, host_size.1, 0),
+            false,
+        )
 }
 
 /// The largest edge a Deck may ask for.
@@ -1442,6 +1473,15 @@ impl AdmissionGuard {
             .is_some_and(|lease| self.runtime.yield_requested(lease))
     }
 
+    /// The Deck has left, however the stream ended: the session is tearing
+    /// down, and a newcomer waits for it rather than being told the host is
+    /// busy (shared `SessionAdmissionRuntime::mark_departed`).
+    pub fn departed(&self) {
+        if let Some(lease) = self.lease.as_ref() {
+            let _ = self.runtime.mark_departed(lease);
+        }
+    }
+
     /// The session has ended and its private desk is held because it
     /// refuses to lock under `privacy.desk = "required"` (`refused`;
     /// shared `SessionAdmissionRuntime::set_lock_refused`): a Deck that
@@ -1453,35 +1493,135 @@ impl AdmissionGuard {
     }
 }
 
-/// Takes the host's session slot for an authenticated Deck. When a session
-/// that has ended holds it only to wait for its lock screen on a desk that
-/// was not private, that session is asked to give it up
-/// (`SessionAdmissionRuntime::request_yield`) and the Deck waits up to
-/// `YIELD_WAIT` for it, rather than being told the host is busy.
-async fn admit_after_hand_back(
+/// The principal a session slot's holder and claimant are compared by: the
+/// account's numeric id when the directory resolved one, its short name
+/// otherwise. Never the name the Deck typed.
+fn slot_principal(authenticated: &crate::auth::Authenticated) -> String {
+    authenticated.uid.map_or_else(
+        || format!("user:{}", authenticated.user),
+        |uid| format!("uid:{uid}"),
+    )
+}
+
+/// Takes the host's session slot for an authenticated Deck (`claimant`),
+/// as the shared claim decides (`arcen_session::session_admission::SlotClaim`):
+/// a free slot at once; a session whose Deck has left is waited for while it
+/// tears down (`DEPARTURE_WAIT`), one that ended and waits for its lock
+/// screen on a desk that was not private is asked to give the slot up
+/// (`YIELD_WAIT`); a session still serving a Deck of the same account has
+/// that Deck proven alive or silent by the network service
+/// ([`ask_service_about_holder`]), and a silent one, closed as lost, is
+/// waited for. A live Deck, or another account's, keeps the host.
+async fn claim_slot(
     runtime: &std::sync::Arc<arcen_session::session_admission::SessionAdmissionRuntime>,
+    socket: &mut PierSocket,
+    claimant: &str,
 ) -> Result<
     arcen_session::session_admission::SessionAdmissionLease,
-    arcen_session::session_admission::SessionAdmissionError,
+    arcen_session::session_admission::ClaimRefusal,
 > {
-    use arcen_session::session_admission::{SessionAdmissionError, YIELD_WAIT};
-    match runtime.admit_new() {
-        Err(SessionAdmissionError::SessionAlreadyActive) if runtime.request_yield() => {
-            tracing::info!(
-                target: arcen_telemetry::names::target::SESSION,
-                "the session before this one waits for its lock screen; it gives the slot up"
-            );
-            let deadline = tokio::time::Instant::now() + YIELD_WAIT;
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                match runtime.admit_new() {
-                    Err(SessionAdmissionError::SessionAlreadyActive)
-                        if tokio::time::Instant::now() < deadline => {}
-                    admitted => return admitted,
+    use arcen_session::session_admission::{CLAIM_POLL, ClaimStep, SlotClaim};
+    let started = tokio::time::Instant::now();
+    let mut claim = SlotClaim::new(claimant);
+    let mut waiting_reported = false;
+    loop {
+        match runtime.claim(&mut claim, started.elapsed()) {
+            ClaimStep::Admitted(lease) => {
+                if waiting_reported {
+                    tracing::info!(
+                        target: arcen_telemetry::names::target::SESSION,
+                        waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "the session before this one gave the slot up"
+                    );
                 }
+                return Ok(lease);
+            }
+            ClaimStep::Wait => {
+                if !waiting_reported {
+                    waiting_reported = true;
+                    tracing::info!(
+                        target: arcen_telemetry::names::target::SESSION,
+                        "the session before this one is ending; waiting for it to give the slot up"
+                    );
+                }
+                tokio::time::sleep(CLAIM_POLL).await;
+            }
+            ClaimStep::Prove { carrier } => {
+                let proof = ask_service_about_holder(socket, carrier).await;
+                tracing::info!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    proof = proof.token(),
+                    "the session slot is held for a Deck of the same account; the service checked whether it is still there"
+                );
+                claim.proved(proof, started.elapsed());
+            }
+            ClaimStep::Refused(refusal) => {
+                tracing::info!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    refusal = refusal.token(),
+                    "the session slot is not free for this Deck"
+                );
+                return Err(refusal);
             }
         }
-        admitted => admitted,
+    }
+}
+
+/// How long the agent waits for the service's
+/// [`arcen_session::agent_relay::ServiceMessage::IncumbentProof`]: the
+/// service's proof window and a margin for the answer.
+const INCUMBENT_PROOF_WAIT: Duration =
+    arcen_transport::liveness::PEER_SILENCE_PROOF.saturating_add(Duration::from_secs(2));
+
+/// Asks the network service, on this Deck's own relayed stream before its
+/// `auth_result`, whether the Deck of the relayed session `carrier` is still
+/// there ([`arcen_session::agent_relay::AgentMessage::IncumbentCheck`]).
+/// The Deck itself sends nothing while it waits for its `auth_result`, so
+/// the next message is the service's answer; without one in time (no
+/// service, an older one) the holder's Deck counts as present.
+async fn ask_service_about_holder(
+    socket: &mut PierSocket,
+    carrier: u64,
+) -> arcen_session::session_admission::IncumbentProof {
+    use arcen_session::session_admission::IncumbentProof;
+    let Ok(check) =
+        serde_json::to_string(&arcen_session::agent_relay::AgentMessage::IncumbentCheck {
+            carrier,
+        })
+    else {
+        return IncumbentProof::Unknown;
+    };
+    if net::send_json(socket, check).await.is_err() {
+        return IncumbentProof::Unknown;
+    }
+    let answer = async {
+        loop {
+            match net::receive_json(socket).await {
+                Ok(Some(text)) => {
+                    if let Some(proof) = incumbent_proof_from(&text, carrier) {
+                        return proof;
+                    }
+                }
+                Ok(None) | Err(_) => return IncumbentProof::Unknown,
+            }
+        }
+    };
+    tokio::time::timeout(INCUMBENT_PROOF_WAIT, answer)
+        .await
+        .unwrap_or(IncumbentProof::Unknown)
+}
+
+/// The service's answer about `carrier`, when `text` is one.
+fn incumbent_proof_from(
+    text: &str,
+    carrier: u64,
+) -> Option<arcen_session::session_admission::IncumbentProof> {
+    match serde_json::from_str::<arcen_session::agent_relay::ServiceMessage>(text) {
+        Ok(arcen_session::agent_relay::ServiceMessage::IncumbentProof {
+            carrier: answered,
+            proof,
+        }) if answered == carrier => Some(proof),
+        _ => None,
     }
 }
 
@@ -1540,6 +1680,7 @@ async fn perform_application_handshake(
         policy.account_switch_relay,
         peer,
         admission,
+        policy.relay_carrier,
     )
     .await?;
 
@@ -1596,6 +1737,7 @@ async fn perform_application_handshake(
     let arranged = if single_monitor_session && !lock_screen {
         requested_desktop.arrange(
             advertised.display_id,
+            (advertised.width, advertised.height),
             admitted_video.session_fps(),
             panel,
             client_display.as_ref(),
@@ -2755,6 +2897,7 @@ fn credentials_from(response: &arcen_protocol::messages::AuthResponse) -> Option
 ///
 /// The messages are built from the shared types rather than hand-written
 /// JSON, because the field names are not guessable.
+#[allow(clippy::too_many_arguments)]
 async fn authenticate(
     socket: &mut PierSocket,
     capabilities: &AdvertisedCapabilities,
@@ -2763,6 +2906,7 @@ async fn authenticate(
     account_switch_relay: bool,
     peer: Option<std::net::IpAddr>,
     admission: Option<&std::sync::Arc<arcen_session::session_admission::SessionAdmissionRuntime>>,
+    relay_carrier: Option<u64>,
 ) -> Result<
     (
         String,
@@ -2916,21 +3060,23 @@ async fn authenticate(
     // The slot, only now that the account is proved and servable.
     let outcome = match (outcome, admission) {
         (Ok((authenticated, video)), None) => Ok((authenticated, None, video)),
-        (Ok((authenticated, video)), Some(runtime)) => match admit_after_hand_back(runtime).await {
-            Ok(lease) => Ok((
-                authenticated,
-                Some(AdmissionGuard {
-                    runtime: std::sync::Arc::clone(runtime),
-                    lease: Some(lease),
-                }),
-                video,
-            )),
-            // A slot held for a session that refuses to lock says so.
-            Err(_) if runtime.holder_lock_refused() => {
-                Err(crate::auth::AuthFailure::HostLockRefused)
+        (Ok((authenticated, video)), Some(runtime)) => {
+            let principal = slot_principal(&authenticated);
+            match claim_slot(runtime, socket, &principal).await {
+                Ok(lease) => {
+                    let _ = runtime.record_holder(&lease, &principal, relay_carrier);
+                    Ok((
+                        authenticated,
+                        Some(AdmissionGuard {
+                            runtime: std::sync::Arc::clone(runtime),
+                            lease: Some(lease),
+                        }),
+                        video,
+                    ))
+                }
+                Err(refusal) => Err(crate::auth::AuthFailure::from_claim(refusal)),
             }
-            Err(_) => Err(crate::auth::AuthFailure::HostBusy),
-        },
+        }
         (Err(failure), _) => Err(failure),
     };
     // Match My Layout's displays, once the slot is held and before the Deck
@@ -3029,6 +3175,43 @@ async fn authenticate(
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_holder_is_compared_by_its_account_id_and_proofs_are_read_only_for_its_carrier() {
+        use arcen_session::session_admission::IncumbentProof;
+        let alias = crate::auth::Authenticated {
+            user: "admin".to_owned(),
+            uid: Some(501),
+        };
+        assert_eq!(slot_principal(&alias), "uid:501");
+        let unresolved = crate::auth::Authenticated {
+            user: "admin".to_owned(),
+            uid: None,
+        };
+        assert_eq!(slot_principal(&unresolved), "user:admin");
+
+        let proof = |carrier: u64, proof: IncumbentProof| {
+            serde_json::to_string(
+                &arcen_session::agent_relay::ServiceMessage::IncumbentProof { carrier, proof },
+            )
+            .expect("encode")
+        };
+        assert_eq!(
+            incumbent_proof_from(&proof(7, IncumbentProof::Gone), 7),
+            Some(IncumbentProof::Gone)
+        );
+        assert_eq!(
+            incumbent_proof_from(&proof(8, IncumbentProof::Gone), 7),
+            None
+        );
+        for other in [
+            r#"{"type":"auth_response","username":"u"}"#,
+            r#"{"type":"incumbent_proof","carrier":7,"proof":"maybe"}"#,
+            "",
+        ] {
+            assert_eq!(incumbent_proof_from(other, 7), None, "{other}");
+        }
+    }
 
     #[test]
     fn native_tablet_is_refused_with_a_reason_and_tablet_support_is_served() {
@@ -4567,7 +4750,16 @@ mod tests {
             serde_json::from_str::<AuthResult>(&result).expect("auth_result parses")
         };
         let capabilities = capabilities();
-        let pier_side = authenticate(&mut pier, &capabilities, None, None, false, None, None);
+        let pier_side = authenticate(
+            &mut pier,
+            &capabilities,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
         let (result, outcome) = tokio::join!(deck_side, pier_side);
         (result, outcome.map(|_| ()))
     }
@@ -4600,7 +4792,16 @@ mod tests {
         };
         // This host offered no multi-monitor support at all.
         let capabilities = capabilities();
-        let pier_side = authenticate(&mut pier, &capabilities, None, None, false, None, None);
+        let pier_side = authenticate(
+            &mut pier,
+            &capabilities,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
         let (result, outcome) = tokio::join!(deck_side, pier_side);
         assert!(!result.success);
         assert!(result.session_setup_failed, "{result:?}");
@@ -4891,5 +5092,39 @@ mod requested_desktop_tests {
                 height: MAX_REQUESTED_EDGE
             }
         );
+    }
+
+    #[test]
+    fn a_desk_display_that_only_lists_the_size_gets_a_display_arranged() {
+        use super::host_display_serves;
+        // A 2560x1440 desk monitor that lists 1920x1200 among its modes,
+        // asked for 1920x1200 by a 16:10 Deck: serving it as it is sent
+        // 1920x1080, letterboxed on the Deck.
+        assert!(!host_display_serves((1920, 1200), (2560, 1440), true));
+        assert_eq!(
+            RequestedDesktop::from_auth(1920, 1200).resolve(2560, 1440),
+            (1920, 1080)
+        );
+        // A smaller size of the same shape gets its own display too.
+        assert!(!host_display_serves((1920, 1080), (2560, 1440), true));
+        // A display already at the size serves it.
+        assert!(host_display_serves((1920, 1200), (1920, 1200), true));
+        // Not when it cannot show the panel (HDR asked of an SDR display).
+        assert!(!host_display_serves((1920, 1200), (1920, 1200), false));
+    }
+
+    #[test]
+    fn a_retina_display_is_judged_by_its_looks_like_size() {
+        use super::host_display_serves;
+        // A Retina panel's pixels (3600x2338) asked of a display that looks
+        // like 1800x1169: `resolve` would serve 1800x1168, so a display of
+        // the requested size is arranged.
+        assert!(!host_display_serves((3600, 2338), (1800, 1169), true));
+        assert_eq!(
+            RequestedDesktop::from_auth(3600, 2338).resolve(1800, 1169),
+            (1800, 1168)
+        );
+        // Asked for exactly the looks-like size: served as it is.
+        assert!(host_display_serves((1800, 1169), (1800, 1169), true));
     }
 }

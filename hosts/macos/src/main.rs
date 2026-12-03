@@ -604,6 +604,24 @@ fn main() -> ExitCode {
     };
     if command == "validate-config" {
         println!("Pier configuration is valid.");
+        println!("effective {}", startup.multi_monitor.summary());
+        println!("effective {}", startup.logging.summary());
+        let legacy_keys: Vec<&str> = startup
+            .multi_monitor
+            .legacy_keys
+            .iter()
+            .chain(&startup.logging.legacy_keys)
+            .copied()
+            .collect();
+        if !legacy_keys.is_empty() {
+            println!(
+                "earlier platform keys in use (the common multi_monitor and logging keys replace them): {}",
+                legacy_keys.join(", ")
+            );
+        }
+        for notice in startup.multi_monitor.earlier_key_notices() {
+            println!("warning: {notice}");
+        }
         return ExitCode::SUCCESS;
     }
     if command == "diagnostics" {
@@ -656,14 +674,21 @@ fn main() -> ExitCode {
         peer_addr: None,
         health_state: None,
     };
-    if let Err(error) =
-        observability
-            .handle()
-            .emit_effective_profile(startup.profile, source, context)
-    {
+    // At every logging level: the profile and the effective operator
+    // settings, each with its source.
+    if let Err(error) = observability.handle().emit_effective_profile_with(
+        startup.profile,
+        source,
+        arcen_session::operator_policy::effective_settings_fields(
+            &startup.multi_monitor,
+            &startup.logging,
+        ),
+        context,
+    ) {
         eprintln!("startup profile record failed: {error}");
         return ExitCode::FAILURE;
     }
+    arcen_pier_macos::report_operator_settings(&startup);
     match arcen_pier_macos::run(&config, &startup) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1356,7 +1381,10 @@ fn load_session_host(config_path: &std::path::Path) -> Result<SessionHost, ExitC
     // operator saw a connection time out against a host that had never once
     // listened.
     let file_config = match arcen_pier_macos::load_config(config_path) {
-        Ok((config, _)) => config,
+        Ok((config, startup)) => {
+            arcen_pier_macos::report_operator_settings(&startup);
+            config
+        }
         Err(error)
             if arcen_pier_macos::is_missing_config(&error)
                 && config_path == std::path::Path::new(arcen_pier_macos::DEFAULT_CONFIG_PATH) =>
@@ -3210,6 +3238,9 @@ async fn serve_one(
     let mut session_policy = session_policy.clone();
     session_policy.microphone_backend_available =
         arcen_pier_macos::microphone_input::backend_available();
+    session_policy.relay_carrier = audio_channel_request
+        .as_ref()
+        .map(|request| request.session);
     wake_displays().await;
     // One correlation id per accepted connection, so the auth result, the
     // stream start and the session end can be gathered from a log that
@@ -3481,6 +3512,11 @@ async fn serve_one(
                 handshake.lock_screen.then(session_unlocked),
             )
             .await;
+            // The Deck has left, however the stream ended: a newcomer waits
+            // for this teardown instead of being told the Mac is busy.
+            if let Some(admission) = handshake.admission.as_ref() {
+                admission.departed();
+            }
             if matches!(outcome, Watched::WatchEnded { .. }) {
                 // Why the desk's privacy ended the session, as the shared
                 // verdict says: a console another account (or the login

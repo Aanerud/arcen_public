@@ -573,15 +573,27 @@ pub(crate) async fn start(
     );
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     let mut polls: u32 = 0;
+    // Beside the product: the session became active, and its own X server
+    // did not listen yet (the product's terminal stayed in front).
+    let mut waiting_for_x_server = false;
     while tokio::time::Instant::now() < deadline {
         polls = polls.wrapping_add(1);
         // A session that failed to start ended its unit: say so now.
         if polls.is_multiple_of(4) && !unit_active(&unit).await {
-            tracing::error!(
-                target: target::SESSION,
-                unit,
-                "the login session ended before it became active (journalctl -u {unit})"
-            );
+            if waiting_for_x_server {
+                tracing::error!(
+                    target: target::SESSION,
+                    unit,
+                    x_display = %format!(":{display_number}"),
+                    "the login session ended before its own X server listened (journalctl -u {unit})"
+                );
+            } else {
+                tracing::error!(
+                    target: target::SESSION,
+                    unit,
+                    "the login session ended before it became active (journalctl -u {unit})"
+                );
+            }
             return Err(ConsoleRefusal::SignInFailed);
         }
         // Waiting for the session to appear: an unreadable logind proves
@@ -598,34 +610,62 @@ pub(crate) async fn start(
                 })
             });
         if let Some(session) = started {
+            if beside_product {
+                let (start, x_displays) = alone_beside_product(&session.id, display_number).await;
+                match start {
+                    model::BesideProductStart::Alone => {}
+                    model::BesideProductStart::NotReady => {
+                        if !waiting_for_x_server {
+                            waiting_for_x_server = true;
+                            tracing::info!(
+                                target: target::SESSION,
+                                session_id = %session.id,
+                                vt = session.vtnr,
+                                x_display = %format!(":{display_number}"),
+                                "the login session is active before its own X server listens; waiting for it before judging the product beside it"
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    model::BesideProductStart::Intruder(intruder) => {
+                        tracing::error!(
+                            target: target::SESSION,
+                            unit,
+                            session_id = %session.id,
+                            intruder = intruder.token(),
+                            x_displays = ?x_displays,
+                            "the product became active while Arcen's own login session started beside it; the new session is stopped"
+                        );
+                        stop_unit(&unit).await;
+                        return Err(ConsoleRefusal::SignInOtherProduct);
+                    }
+                }
+            }
             tracing::info!(
                 target: target::SESSION,
                 session_id = %session.id,
                 vt = session.vtnr,
                 "the login session is active on seat0"
             );
-            if beside_product {
-                if let Err(intruder) = alone_beside_product(&session.id, display_number).await {
-                    tracing::error!(
-                        target: target::SESSION,
-                        unit,
-                        session_id = %session.id,
-                        intruder = intruder.token(),
-                        "the product became active while Arcen's own login session started beside it; the new session is stopped"
-                    );
-                    stop_unit(&unit).await;
-                    return Err(ConsoleRefusal::SignInOtherProduct);
-                }
-            }
             return Ok(session.id);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    tracing::error!(
-        target: target::SESSION,
-        unit,
-        "the login session did not become active in time; it is stopped (journalctl -u {unit})"
-    );
+    if waiting_for_x_server {
+        tracing::error!(
+            target: target::SESSION,
+            unit,
+            x_display = %format!(":{display_number}"),
+            "the login session's own X server did not listen in time; it is stopped (journalctl -u {unit})"
+        );
+    } else {
+        tracing::error!(
+            target: target::SESSION,
+            unit,
+            "the login session did not become active in time; it is stopped (journalctl -u {unit})"
+        );
+    }
     stop_unit(&unit).await;
     Err(ConsoleRefusal::SignInFailed)
 }
@@ -636,13 +676,14 @@ async fn stop_unit(unit: &str) {
     let _ = bounded(stop).await;
 }
 
-/// Whether the login session `ours`, just active on X display
-/// `display_number` beside the product, stands alone there (shared
-/// `started_alone_beside_product`).
+/// Whether the login session `ours`, active on X display
+/// `display_number` beside the product, stands alone there, or its own X
+/// server does not listen yet (shared `started_alone_beside_product`),
+/// with the X displays found listening (`None`: unreadable).
 async fn alone_beside_product(
     ours: &str,
     display_number: u32,
-) -> Result<(), model::BesideProductIntruder> {
+) -> (model::BesideProductStart, Option<Vec<u32>>) {
     use model::guest_layout::ForeignClient;
     let sessions = super::console::read_sessions().await;
     let x_displays = listening_x_displays();
@@ -651,13 +692,14 @@ async fn alone_beside_product(
         Ok(Some(_)) => ForeignClient::Attached,
         Err(_) => ForeignClient::Unknown,
     };
-    model::started_alone_beside_product(
+    let start = model::started_alone_beside_product(
         &sessions,
         ours,
         x_displays.as_deref(),
         display_number,
         product_client,
-    )
+    );
+    (start, x_displays)
 }
 
 async fn unit_active(unit: &str) -> bool {
@@ -1208,6 +1250,25 @@ mod tests {
         .expect("config");
         assert!(config.contains("Option         \"ConnectedMonitor\" \"DFP-0, DFP-2\""));
         assert!(!config.contains("DFP-1"));
+        // Its screen follows later layouts: no configured `Virtual` (#531),
+        // unlike a dedicated desktop's, which is sized to its plan.
+        let screen_lines = |config: &str| {
+            config
+                .lines()
+                .filter(|line| line.trim_start().starts_with("Virtual"))
+                .count()
+        };
+        assert_eq!(screen_lines(&config), 0);
+        let dedicated = session_xorg_config(
+            TEMPLATE,
+            "DFP-2",
+            Some(&plan),
+            &[],
+            XorgSeat::Dedicated,
+            ":2",
+        )
+        .expect("config");
+        assert_eq!(screen_lines(&dedicated), 1);
     }
 
     /// A Deck monitor: `(x, y, width, height)`, the first primary.

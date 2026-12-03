@@ -45,6 +45,15 @@ SEVERITIES = {"debug", "info", "warn", "error"}
 ROLES = {"host", "client"}
 PLATFORMS = {"linux", "macos", "windows"}
 HEALTH_STATES = {"ok", "degraded", "critical"}
+# How to read a HEALTH_DEGRADED/HEALTH_CRITICAL `value`
+# (`arcen_telemetry::HealthCause::value_unit`, `arcen_telemetry::FpsRule`):
+# `unpresented` and `loss` are basis points, never frames or percent.
+HEALTH_VALUE_UNITS = {"fps", "ms", "basis_points", "misses"}
+FPS_RULES = {"stalled_stream", "silent", "content", "target"}
+ENUMERATED_FIELDS = {"value_unit": HEALTH_VALUE_UNITS, "fps_rule": FPS_RULES}
+# Fields that name the stream a stalled-stream verdict was about.
+STALLED_STREAM_FIELDS = {"session_monitor_id", "fps_content"}
+HEALTH_TRANSITION_EVENTS = {"HEALTH_DEGRADED", "HEALTH_CRITICAL"}
 IDENTITY_KEYS = {"sid", "user", "host", "peer_addr"}
 SENSITIVE_KEY_PARTS = {
     "password",
@@ -250,6 +259,19 @@ def _validate_event_fields(
         for key in fields
     ):
         raise _fail(source, line, "lifecycle event field has the wrong type")
+    if any(
+        key in fields and fields[key] not in values
+        for key, values in ENUMERATED_FIELDS.items()
+    ):
+        raise _fail(source, line, "lifecycle event field has an unknown value")
+    if (
+        definition.name in HEALTH_TRANSITION_EVENTS
+        and fields.keys() & STALLED_STREAM_FIELDS
+        and fields.get("fps_rule") != "stalled_stream"
+    ):
+        raise _fail(
+            source, line, "a stalled monitor is named only under fps_rule stalled_stream"
+        )
 
 
 def _validate_event(value: dict[str, Any], source: str, line: int) -> None:

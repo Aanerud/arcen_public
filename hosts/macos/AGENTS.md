@@ -548,7 +548,15 @@ answered while somebody is logged in.
   anyway, so it offers the slot (`SessionAdmissionRuntime::offer_yield`)
   and an authenticated Deck that finds it taken asks for it
   (`request_yield`), waits up to `YIELD_WAIT`, and is served, ending the
-  wait. Whether the console is still this account's is read fail-closed
+  wait. Which of these a Deck that finds the slot taken gets is the shared
+  claim's (`session_admission::SlotClaim`, `claim_slot` in `session.rs`):
+  the holder reports its account and relay id (`record_holder`) and,
+  once its stream ends however it ended, that its Deck has left
+  (`AdmissionGuard::departed`); a newcomer waits up to `DEPARTURE_WAIT`
+  for that teardown, and asks the service (`incumbent_check`, answered by
+  `AgentRegistry::prove_incumbent`) whether a same-account Deck that still
+  holds the slot is alive or silent. Never refuse a newcomer as busy
+  because a Deck that has left still holds the slot (#528). Whether the console is still this account's is read fail-closed
   (`console::console_is_ours`, shared `console_still_ours`: the console
   user, or this session's own `kCGSessionOnConsoleKey`), so a failed read
   never skips the lock.

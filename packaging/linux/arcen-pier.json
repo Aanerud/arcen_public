@@ -55,6 +55,7 @@
   "logging": {
     "level": 0,
     "retention_days": 30,
+    "managed_log": "/var/log/arcen/arcen-pier.log",
     "qos_targets": {
       "fps_degraded_percent": 90,
       "fps_critical_percent": 70,
@@ -69,6 +70,9 @@
   },
   "privacy": {
     "desk": "on"
+  },
+  "multi_monitor": {
+    "enabled": true
   },
   "platform": {
     "auth": {
@@ -101,17 +105,11 @@
       "user": "session",
       "pactl_binary": "/usr/bin/pactl"
     },
-    "logging": {
-      "managed_log": "/var/log/arcen/arcen-pier.log"
-    },
     "deskside": {
       "enabled": false,
       "firmware_sha256": "",
       "input_devices": [],
       "outputs": []
-    },
-    "multi_monitor": {
-      "advertise_enabled": true
     }
   }
 }

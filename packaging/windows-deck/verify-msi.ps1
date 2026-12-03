@@ -177,6 +177,12 @@ if ($wer["DumpFolder"] -ne "#%%LOCALAPPDATA%\Arcen\Deck\CrashDumps") {
     Fail "WER DumpFolder is '$($wer['DumpFolder'])', expected an expandable %LOCALAPPDATA%\Arcen\Deck\CrashDumps"
 }
 
+# --- Supported Windows: 10 version 22H2 (build 19045) and 11, x64 ----------------
+$launch = @(@(Get-Rows "LaunchCondition" @("Condition", "Description")) | Where-Object { $_.Condition -like "*ARCENWINDOWSBUILD*" })
+if ($launch.Count -ne 1 -or $launch[0].Condition -ne "Installed OR (VersionNT64 AND ARCENWINDOWSBUILD >= 19045)") {
+    Fail "the launch condition is not 'Windows 10 22H2 (build 19045) or later, x64'"
+}
+
 # --- USB support (feature UsbComponent) ---------------------------------------
 $featureOf = @{}
 foreach ($row in Get-Rows "FeatureComponents" @("Feature_", "Component_")) { $featureOf[$row.Component_] = $row.Feature_ }
@@ -193,9 +199,19 @@ if (-not $feature -or $feature.Level -ne "1") { Fail "feature UsbComponent is mi
 # Off only for an older Deck without USB support: a Level above
 # INSTALLLEVEL (100), never 0, which would make ADDLOCAL refuse it.
 $levels = @(@(Get-Rows "Condition" @("Feature_", "Level", "Condition")) | Where-Object { $_.Feature_ -eq "UsbComponent" })
-if ($levels.Count -ne 1 -or $levels[0].Level -ne "200" -or
-    $levels[0].Condition -ne "WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND") {
+$off = @($levels | Where-Object { $_.Level -eq "200" })
+if ($off.Count -ne 1 -or
+    $off[0].Condition -ne "WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND AND ARCENWINDOWSBUILD >= 22000") {
     Fail "feature UsbComponent's level condition is not 'off only for an older Deck without USB support'"
+}
+# Disabled on Windows 10 until USB support is qualified there: no install,
+# upgrade or ADDLOCAL puts the LocalSystem service on it.
+$disabled = @($levels | Where-Object { $_.Level -eq "0" })
+if ($levels.Count -ne 2 -or $disabled.Count -ne 1 -or $disabled[0].Condition -ne "ARCENWINDOWSBUILD < 22000") {
+    Fail "feature UsbComponent is not disabled on Windows 10 (Level 0 when ARCENWINDOWSBUILD < 22000)"
+}
+foreach ($row in @(Get-Rows "Condition" @("Feature_", "Level", "Condition")) | Where-Object { $_.Feature_ -ne "UsbComponent" }) {
+    if ($row.Condition -like "*ARCENWINDOWSBUILD*") { Fail "feature $($row.Feature_) has a Windows-build level condition" }
 }
 $search = @(Get-Rows "RegLocator" @("Signature_", "Root", "Key", "Name")) | Where-Object { $_.Signature_ -eq "ArcenUsbServiceSearch" }
 if (-not $search -or $search.Key -ne "SYSTEM\CurrentControlSet\Services\ArcenUsbComponent" -or $search.Name -ne "ImagePath") {

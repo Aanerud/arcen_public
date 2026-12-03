@@ -622,7 +622,9 @@ small helper (on Intel Macs it has not been tried with a real tablet yet).
 turn it on once in System Settings › General › Login Items (**Open Login
 Items…**). On a PC, the Arcen Deck installer includes it as USB support; a
 Deck updated from a version without it shows **Install USB support…**, which
-adds it with one administrator approval. The component's line always says
+adds it with one administrator approval. On a PC, USB forwarding needs
+Windows 11 for now: on Windows 10 it is greyed out as not yet qualified
+there, and your pen works through Tablet support. The component's line always says
 where it stands. On a PC, **Prepare this device…** on the tablet's row
 prepares each tablet model once, with an administrator. Tick as many devices as you like (one tablet
 among them): the ticks are this Deck's default for every host, and apply
@@ -865,9 +867,9 @@ macOS acts on ⌘Tab, ⌘Space, Mission Control and ⌃←/⌃→ before any win
 sees them. To send them to the remote computer in Remote, the Deck needs the
 **Accessibility** permission:
 
-- The first time ⌘Tab takes you out of a session in Remote, the Deck asks
-  once: **Send ⌘Tab to the remote? macOS needs the Accessibility
-  permission.** **Allow** turns the sending on and macOS asks you to allow
+- The first time ⌘Tab, ⌃←/⌃→ (this Mac's Spaces) or Mission Control
+  takes you out of a session in Remote, the Deck asks once: **Send system
+  shortcuts to the remote?** **Allow** turns the sending on and macOS asks you to allow
   Arcen Deck in **System Settings › Privacy & Security › Accessibility**.
   **Not now** is remembered and the Deck does not ask again.
 - You can turn it on or off at any time in **Settings › Input › Keyboard ›
@@ -878,7 +880,7 @@ sees them. To send them to the remote computer in Remote, the Deck needs the
   › **System shortcuts go to the remote computer**, **App default (…)**,
   **On** or **Off**. Settings counts the connections that do ("1 connection
   uses its own"). The permission is one for the whole app: a connection set
-  to **On** without it gets the same question the first time ⌘Tab leaves its
+  to **On** without it gets the same question the first time one of them leaves its
   session, and Settings shows **Needs Accessibility permission.** while any
   connection sends them. On a PC the same choice decides whether Alt+Tab,
   the Windows key and Print Screen go to that connection's computer.

@@ -395,10 +395,11 @@ impl SecureFeed {
         poll.header
     }
 
-    /// Whether the session shows a secure prompt now.
+    /// Whether a secure desktop has the input now, as the bridge reads it: a
+    /// prompt, or Windows' sign-in screen over the unlocked session.
     pub(crate) fn prompt_showing(&mut self) -> bool {
         self.header()
-            .is_some_and(|header| header.phase() == PromptPhase::SecurePrompt)
+            .is_some_and(|header| header.phase().secure_desktop_has_input())
     }
 
     /// Serves the prompt to the encoder while one is up: a new picture goes
@@ -424,10 +425,10 @@ impl SecureFeed {
                 "secure prompt: phase {:?} -> {phase:?}",
                 self.phase
             ));
-            if phase == PromptPhase::SecurePrompt {
+            if phase.serves_secure_desktop() {
                 self.shown = 0;
                 self.told_cannot_show = false;
-            } else if self.phase == PromptPhase::SecurePrompt {
+            } else if self.phase.serves_secure_desktop() {
                 // Back to the desktop (or to the engine's own capture, the
                 // bridge gone): the desktop starts again on a keyframe.
                 crate::request_desktop_return_idr();
@@ -443,7 +444,7 @@ impl SecureFeed {
         match secure_prompt::capture_source(phase, covers) {
             CaptureSource::Desktop => return Served::Desktop,
             CaptureSource::HoldLastFrame => {
-                if phase == PromptPhase::SecurePrompt && !self.told_cannot_show {
+                if phase.serves_secure_desktop() && !self.told_cannot_show {
                     self.told_cannot_show = true;
                     log("secure prompt: no picture covers this output yet; the Deck keeps the last one");
                 }

@@ -1,12 +1,13 @@
 # Windows Deck packaging
 
-One MSI for Windows 11 x64, built by [`build.ps1`](build.ps1), with two
-features (ADR 0024, amended 2026-11-30):
+One MSI for Windows 11 x64 and Windows 10 x64 version 22H2, built by
+[`build.ps1`](build.ps1), with two features (ADR 0024, amended 2026-11-30
+and 2026-12-02):
 
 | Feature | Installs | Privilege |
 | --- | --- | --- |
 | `Deck` (always) | `C:\Program Files\Arcen\Deck\arcen-deck.exe`, the five legal files, an all-users Start-menu shortcut "Arcen Deck", and WER LocalDumps for `arcen-deck.exe` | Per-machine install (one UAC prompt). The Deck itself never runs elevated; the package does not launch it. |
-| `UsbComponent`, "USB support" | `C:\Program Files\Arcen\USB\{arcen-usb-service.exe, arcen-usb-prepare.exe}`, the LocalSystem service `ArcenUsbComponent` and its event-log source | The only privileged part of the Windows Deck. On for a fresh install and wherever USB support is already installed; **off when a Deck without it is updated**, so an update never adds a SYSTEM service. |
+| `UsbComponent`, "USB support" | `C:\Program Files\Arcen\USB\{arcen-usb-service.exe, arcen-usb-prepare.exe}`, the LocalSystem service `ArcenUsbComponent` and its event-log source | The only privileged part of the Windows Deck. On for a fresh install and wherever USB support is already installed; **off when a Deck without it is updated**, so an update never adds a SYSTEM service; **never on Windows 10** until it is qualified there. |
 
 The five legal files are `LICENSE`, `LICENSE-EXCEPTION.md`, `NOTICE`,
 `TRADEMARKS.md` and `THIRD_PARTY_NOTICES.md`, beside the Deck, as in every
@@ -106,8 +107,18 @@ progress bar and UAC, with no licence or folder dialog.
 ## Package behaviour
 
 **Install location and UI.** `Program Files\Arcen\Deck` and `…\USB`, beside
-an existing `…\Pier`. Windows 11 x64 only: the launch condition reads the real
-build number (the installer engine reports 603 for every Windows 10/11).
+an existing `…\Pier`. Windows 10 version 22H2 (build 19045) or later, x64
+only: the launch condition reads the real build number (the installer engine
+reports 603 for every Windows 10/11) and refuses with "Arcen Deck needs
+64-bit Windows 10 version 22H2 (build 19045) or Windows 11." The minimum is
+`arcen_deck_core::client_os::WINDOWS_MIN_BUILD`, whose test reads this
+package. **USB support is never installed on Windows 10** (below build
+22000) until it is qualified there: the feature `UsbComponent` gets Level 0
+(disabled) on those builds, so a fresh install, an upgrade and
+`ADDLOCAL=UsbComponent` all leave the LocalSystem service out; on Windows 11
+its rules below are unchanged. `arcen_usb_bridge`'s test keeps the condition
+in step with `NATIVE_USB_QUALIFIED_ON_WINDOWS_10`, and `verify-msi.ps1`
+checks the built package.
 
 **Upgrade.** `MajorUpgrade` with `Schedule="afterInstallValidate"`: the
 previous build is removed completely before the new one is installed, so two

@@ -290,6 +290,41 @@ pub fn window_display_id(_window_title: &str) -> Option<u32> {
     None
 }
 
+/// Whether the on-screen `NSWindow` whose title is exactly `window_title`
+/// can be seen: visible, not minimised and not fully occluded (in another
+/// Space, behind another window, on a display that sleeps). `None` off the
+/// main thread or when no window has this title.
+///
+/// Asked from the root window's pass: a further window that cannot be seen
+/// does not run a pass of its own, so it cannot say so itself.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn window_visible_for_title(window_title: &str) -> Option<bool> {
+    use objc2_app_kit::{NSApplication, NSWindowOcclusionState};
+    use objc2_foundation::{MainThreadMarker, NSString};
+
+    let mtm = MainThreadMarker::new()?;
+    let app = NSApplication::sharedApplication(mtm);
+    let target_title = NSString::from_str(window_title);
+    app.windows()
+        .iter()
+        .find(|window| window.title().isEqualToString(&target_title))
+        .map(|window| {
+            window.isVisible()
+                && !window.isMiniaturized()
+                && window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::Visible)
+        })
+}
+
+/// Non-macOS stub: see [`window_display_id`]'s identical non-macOS stub.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn window_visible_for_title(_window_title: &str) -> Option<bool> {
+    None
+}
+
 /// Resolves the `-[NSEvent windowNumber]`-comparable native window number of
 /// the on-screen `NSWindow` whose title is exactly `window_title`.
 ///

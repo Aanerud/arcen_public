@@ -287,6 +287,8 @@ impl LifecycleEmitter {
     }
 
     pub(crate) fn emit_drop_notices(&self, _context: arcen_observability::LifecycleContext) {}
+
+    pub(crate) fn emit_loss_notices(&self) {}
 }
 
 #[cfg(test)]
@@ -850,6 +852,10 @@ pub(crate) struct Args {
     profile_source: arcen_session::pier_config::LoggingProfileSource,
     log_policy: arcen_telemetry::RetentionPolicy,
     retention_was_clamped: bool,
+    /// The effective common settings and where each came from, for the
+    /// startup report.
+    multi_monitor_policy: arcen_session::operator_policy::MultiMonitorPolicy,
+    common_log_policy: arcen_session::operator_policy::LogPolicy,
     config_path: Option<std::path::PathBuf>,
     config_disabled: bool,
     disclaimer: Option<Arc<arcen_identity::PreparedDisclaimer>>,
@@ -1781,6 +1787,12 @@ where
         arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default();
     let mut iddcx = config::WindowsIddCxConfig::default();
     let mut multi_monitor = config::WindowsMultiMonitorConfig::default();
+    let mut multi_monitor_policy = arcen_session::operator_policy::MultiMonitorPolicy::defaults(
+        arcen_session::desktop_provider::PierPlatform::Windows,
+    );
+    let mut common_log_policy = arcen_session::operator_policy::LogPolicy::defaults(
+        arcen_session::desktop_provider::PierPlatform::Windows,
+    );
     let mut output_selector = display::OutputSelector::GlobalIndex(0);
     let mut disclaimer_config = config::DisclaimerConfig::default();
     let mut quic_port: Option<u16> = None;
@@ -1797,9 +1809,18 @@ where
         debug_diagnostics = profile.includes(arcen_telemetry::OperationalProfile::Debug);
         profile_source = resolved.source;
         qos_targets = file.logging.qos_targets;
-        if let Some(value) = file.platform.logging.rotate_mb {
-            rotate_mb = value;
-        }
+        // `logging.rotate_mb`, or the earlier `platform.logging.rotate_mb`.
+        common_log_policy = arcen_session::operator_policy::resolve_logging(
+            arcen_session::desktop_provider::PierPlatform::Windows,
+            &file.logging,
+            &arcen_session::operator_policy::LegacyLogging {
+                rotate_mb: file.platform.logging.rotate_mb,
+                managed_log: None,
+            },
+            None,
+        )
+        .map_err(|error| format!("Pier config: {error}"))?;
+        rotate_mb = common_log_policy.retention.rotate_bytes() / (1024 * 1024);
         if let Some(value) = file.logging.retention_days {
             retention_days = value;
         }
@@ -1956,7 +1977,16 @@ where
         if let Some(value) = file.redirection.timezone {
             timezone_redirection = value;
         }
-        multi_monitor = file.platform.multi_monitor.clone();
+        // The common `multi_monitor` keys, or the earlier
+        // `platform.multi_monitor` ones; the adapter selectors stay here.
+        multi_monitor_policy = arcen_session::operator_policy::resolve_multi_monitor(
+            arcen_session::desktop_provider::PierPlatform::Windows,
+            &file.multi_monitor,
+            &file.platform.multi_monitor.legacy(),
+            u8::try_from(arcen_media::MAX_MULTI_MONITOR_COUNT).unwrap_or(u8::MAX),
+        )
+        .map_err(|error| format!("Pier config: {error}"))?;
+        multi_monitor = file.platform.multi_monitor.effective(&multi_monitor_policy);
         iddcx = file.platform.iddcx.clone();
         iddcx.validate(&multi_monitor)?;
         let desktop = file.platform.desktop;
@@ -2226,19 +2256,6 @@ where
                 "platform.multi_monitor.allowed_adapters contains a duplicate adapter".to_string(),
             );
         }
-        if multi_monitor.nvenc_session_limit == Some(0) {
-            return Err(
-                "platform.multi_monitor.nvenc_session_limit must be at least 1".to_string(),
-            );
-        }
-        if let Some(max_monitors) = multi_monitor.max_monitors {
-            let ceiling = u8::try_from(arcen_media::MAX_MULTI_MONITOR_COUNT).unwrap_or(u8::MAX);
-            if max_monitors == 0 || max_monitors > ceiling {
-                return Err(format!(
-                    "platform.multi_monitor.max_monitors must be between 1 and {ceiling}"
-                ));
-            }
-        }
         if multi_monitor.nvidia_headless_enabled == Some(true)
             && !multi_monitor.allowed_adapters.is_empty()
             && multi_monitor.allowed_adapters.len() != 1
@@ -2344,6 +2361,8 @@ where
         profile_source,
         log_policy,
         retention_was_clamped,
+        multi_monitor_policy,
+        common_log_policy,
         config_path,
         config_disabled,
         disclaimer,
@@ -2927,6 +2946,21 @@ fn main() {
                 eprintln!("config validation failed: TLS configuration: {error}");
                 std::process::exit(1);
             }
+            println!("effective {}", args.multi_monitor_policy.summary());
+            println!("effective {}", args.common_log_policy.summary());
+            let legacy_keys: Vec<&str> = args
+                .multi_monitor_policy
+                .legacy_keys
+                .iter()
+                .chain(&args.common_log_policy.legacy_keys)
+                .copied()
+                .collect();
+            if !legacy_keys.is_empty() {
+                println!(
+                    "earlier platform keys in use (the common multi_monitor and logging keys replace them): {}",
+                    legacy_keys.join(", ")
+                );
+            }
             if schema_only {
                 println!("Pier configuration schema and TLS material are valid.");
                 return;
@@ -3441,6 +3475,27 @@ where
             args.config.lossless_refinement,
         )
     );
+    // The effective common settings and where each came from.
+    tracing::info!(
+        target: NET,
+        multi_monitor = %args.multi_monitor_policy.summary(),
+        logging = %args.common_log_policy.summary(),
+        "effective operator settings"
+    );
+    let legacy_keys: Vec<&str> = args
+        .multi_monitor_policy
+        .legacy_keys
+        .iter()
+        .chain(&args.common_log_policy.legacy_keys)
+        .copied()
+        .collect();
+    if !legacy_keys.is_empty() {
+        tracing::warn!(
+            target: NET,
+            keys = %legacy_keys.join(", "),
+            "Pier config uses earlier platform keys; the common multi_monitor and logging keys replace them"
+        );
+    }
     if args.retention_was_clamped {
         tracing::warn!(
             target: NET,
@@ -3553,6 +3608,10 @@ where
         &emitter,
         args.profile,
         profile_source_name(args.profile_source),
+        arcen_session::operator_policy::effective_settings_fields(
+            &args.multi_monitor_policy,
+            &args.common_log_policy,
+        ),
     );
 
     loop {
@@ -3576,6 +3635,7 @@ where
                                     &emitter,
                                     arcen_telemetry::OperationalProfile::Debug,
                                     "scm_temporary_debug",
+                                    arcen_telemetry::StructuredFields::default(),
                                 );
                                 tracing::info!(
                                     target: NET,
@@ -3599,6 +3659,7 @@ where
                                         &emitter,
                                         profile,
                                         profile_source_name(source),
+                                        arcen_telemetry::StructuredFields::default(),
                                     );
                                     tracing::info!(
                                         target: NET,
@@ -3948,12 +4009,16 @@ fn profile_source_name(source: arcen_session::pier_config::LoggingProfileSource)
     }
 }
 
+/// `EFFECTIVE_PROFILE`, at every logging level. At start `settings` carries
+/// the effective operator settings (`multi_monitor`, `log_policy`); a reload
+/// sends none.
 fn emit_effective_profile(
     emitter: &LifecycleEmitter,
     profile: arcen_telemetry::OperationalProfile,
     source: &'static str,
+    settings: arcen_telemetry::StructuredFields,
 ) {
-    let mut fields = arcen_telemetry::StructuredFields::default();
+    let mut fields = settings;
     let _ = fields.insert(
         "profile_level",
         arcen_telemetry::FieldValue::Integer(i64::from(u8::from(profile))),
@@ -4370,6 +4435,137 @@ mod tests {
             "adapter descriptions match case-insensitively everywhere else in this host, \
              so case alone must not be reported as a different GPU",
         );
+    }
+
+    #[test]
+    fn common_and_earlier_operator_keys_resolve_and_contradictions_are_refused() {
+        let root = std::env::temp_dir().join(format!(
+            "arcen-pier-operator-settings-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("config dir");
+        let path = root.join("pier.json");
+        let parse = |sections: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"tls":{{"cert":"host.crt","key":"host.key"}},"audio":{{"enabled":true,"compressed":false}},"microphone_input":{{"enabled":false}},{sections}}}"#
+                ),
+            )
+            .expect("write config");
+            parse_args_from(
+                ["--config", path.to_str().expect("config path")]
+                    .into_iter()
+                    .map(str::to_string),
+            )
+        };
+        // Defaults: on, software fallback on, 32 MiB rotation.
+        let args = parse(r#""platform":{}"#).expect("defaults");
+        assert!(args.config.multi_monitor.advertise_enabled);
+        assert!(args.config.multi_monitor.allow_software_fallback);
+        assert_eq!(args.log_policy.rotate_bytes(), 32 * 1024 * 1024);
+        // An earlier configuration: the operator's off and its limits.
+        let args = parse(
+            r#""platform":{"multi_monitor":{"advertise_enabled":false,"max_monitors":2,"nvenc_session_limit":3,"allow_software_fallback":false},"logging":{"rotate_mb":16}}"#,
+        )
+        .expect("earlier keys");
+        assert!(!args.config.multi_monitor.advertise_enabled);
+        assert_eq!(args.config.multi_monitor.max_monitors, Some(2));
+        assert_eq!(args.config.multi_monitor.nvenc_session_limit, Some(3));
+        assert!(!args.config.multi_monitor.allow_software_fallback);
+        assert_eq!(args.log_policy.rotate_bytes(), 16 * 1024 * 1024);
+        assert_eq!(args.multi_monitor_policy.legacy_keys.len(), 4);
+        assert_eq!(
+            args.common_log_policy.legacy_keys,
+            ["platform.logging.rotate_mb"]
+        );
+        // The common keys.
+        let args = parse(
+            r#""multi_monitor":{"enabled":false,"max_monitors":2,"encoder_session_limit":3,"allow_software_fallback":false},"logging":{"rotate_mb":16},"platform":{"multi_monitor":{"allowed_adapters":["NVIDIA GRID V100D-16Q"]}}"#,
+        )
+        .expect("common keys");
+        assert!(!args.config.multi_monitor.advertise_enabled);
+        assert_eq!(args.config.multi_monitor.max_monitors, Some(2));
+        assert_eq!(args.config.multi_monitor.nvenc_session_limit, Some(3));
+        assert_eq!(
+            args.config.multi_monitor.allowed_adapters,
+            ["NVIDIA GRID V100D-16Q"]
+        );
+        assert_eq!(args.log_policy.rotate_bytes(), 16 * 1024 * 1024);
+        assert!(args.multi_monitor_policy.legacy_keys.is_empty());
+        for refused in [
+            r#""multi_monitor":{"enabled":true},"platform":{"multi_monitor":{"advertise_enabled":false}}"#,
+            r#""multi_monitor":{"max_monitors":2},"platform":{"multi_monitor":{"max_monitors":3}}"#,
+            r#""logging":{"rotate_mb":8},"platform":{"logging":{"rotate_mb":16}}"#,
+            r#""multi_monitor":{"max_monitors":0},"platform":{}"#,
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        let error = match parse(r#""logging":{"managed_log":"C:/Logs/arcen.log"},"platform":{}"#) {
+            Ok(_) => panic!("a managed log is not this Pier's"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("logging.managed_log is not supported"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deployed_configurations_keep_their_multi_monitor_and_log_settings() {
+        // Anonymised copies of the pier.json files deployed on a lab and a
+        // customer Windows Pier at 0.22.3 (explicit nulls included). Each
+        // still loads, nothing in it is refused, and the multi-monitor and
+        // log settings are those 0.22.3 made of it, now read through the
+        // earlier keys it names.
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/operator-settings");
+        for (name, excluded, profile) in [
+            (
+                "lab",
+                &["NVIDIA GRID EXAMPLE-8Q"][..],
+                arcen_telemetry::OperationalProfile::Critical,
+            ),
+            (
+                "workstation",
+                &[][..],
+                arcen_telemetry::OperationalProfile::Debug,
+            ),
+        ] {
+            let path = directory.join(format!("{name}.pier.json"));
+            let args = parse_args_from(
+                ["--config", path.to_str().expect("fixture path")]
+                    .into_iter()
+                    .map(str::to_string),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let multi_monitor = &args.config.multi_monitor;
+            assert!(multi_monitor.advertise_enabled, "{name}");
+            assert!(multi_monitor.allowed_adapters.is_empty(), "{name}");
+            assert_eq!(multi_monitor.excluded_adapters, excluded, "{name}");
+            assert_eq!(multi_monitor.max_monitors, None, "{name}");
+            assert_eq!(multi_monitor.nvenc_session_limit, None, "{name}");
+            assert!(multi_monitor.allow_software_fallback, "{name}");
+            assert_eq!(multi_monitor.nvidia_headless_enabled, None, "{name}");
+            assert_eq!(args.log_policy.rotate_bytes(), 32 * 1024 * 1024, "{name}");
+            assert_eq!(args.log_policy.retention_days(), 30, "{name}");
+            assert!(!args.retention_was_clamped, "{name}");
+            assert_eq!(args.profile, profile, "{name}");
+            assert_eq!(
+                args.multi_monitor_policy.legacy_keys,
+                [
+                    "platform.multi_monitor.advertise_enabled",
+                    "platform.multi_monitor.allow_software_fallback"
+                ],
+                "{name}"
+            );
+            assert_eq!(
+                args.common_log_policy.legacy_keys,
+                ["platform.logging.rotate_mb"],
+                "{name}"
+            );
+        }
     }
 
     #[test]

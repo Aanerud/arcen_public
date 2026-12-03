@@ -100,8 +100,11 @@ screen and the account's next sign-in reconnects the same session. Windows
 refuses display changes from a locked session, which is why the displays are
 restored before the lock (`console_session::DETACH_STEPS_OUTPUTS_FIRST`).
 
-With `privacy.desk = "required"`, and for a session that is already locked when
-its Deck leaves, the lock comes first (`console_session::hand_back_order`): the
+With `privacy.desk = "required"`, for a session that is already locked when its
+Deck leaves, and for one whose input any secure desktop has as its Deck leaves
+(a User Account Control prompt, the Ctrl+Alt+Delete security options, the
+sign-in UI; #529), the lock comes
+first (`console_session::hand_back_order`): the
 session agent stays, keeping the desk dark with its keyboard and mouse blocked,
 until the session is locked or disconnected; then it exits, and the displays it
 can no longer restore from the locked session are restored behind the lock

@@ -28,9 +28,7 @@ pub(crate) fn dll_add_ref() {
 
 /// Record the death of a COM object owned by this server.
 pub(crate) fn dll_release() {
-    let _ = DLL_OBJECTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-        count.checked_sub(1)
-    });
+    release_one(&DLL_OBJECTS);
 }
 
 /// Apply an `IClassFactory::LockServer` request.
@@ -38,9 +36,20 @@ pub(crate) fn server_lock(lock: bool) {
     if lock {
         SERVER_LOCKS.fetch_add(1, Ordering::AcqRel);
     } else {
-        let _ = SERVER_LOCKS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            count.checked_sub(1)
-        });
+        release_one(&SERVER_LOCKS);
+    }
+}
+
+/// A decrement that stops at zero. Not `fetch_update` (deprecated by Rust
+/// 1.99) nor `try_update` (stable only from 1.95, above the MSRV).
+fn release_one(count: &AtomicUsize) {
+    let mut current = count.load(Ordering::Acquire);
+    while current > 0 {
+        match count.compare_exchange_weak(current, current - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
     }
 }
 

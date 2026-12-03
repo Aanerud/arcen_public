@@ -505,6 +505,22 @@ fn client_presentation_loss_is_reported_with_the_client_value_not_host_zero() {
             QosTargets::default().drop_critical_basis_points()
         ))
     );
+    // Says what it counts: 1380 is 13.8 %, not 1380 frames (#497).
+    assert_eq!(
+        field_string(&fields, "value_unit").as_deref(),
+        Some("basis_points")
+    );
+    // And the client's counts it was judged on, so a level-0 log tells
+    // superseded from lost frames (#497).
+    assert_eq!(field_integer(&fields, "frames_decoded"), Some(2_000));
+    assert_eq!(field_integer(&fields, "frames_presented"), Some(1_722));
+    assert_eq!(field_integer(&fields, "frames_superseded"), None);
+    ValidatedLifecycleEvent::new(
+        kind,
+        CorrelationId::new("0123456789abcdef").expect("valid correlation identifier"),
+        fields,
+    )
+    .expect("the fields fit the event's schema");
 }
 
 #[test]
@@ -562,9 +578,11 @@ fn fps_transitions_report_a_threshold_above_the_failing_rate() {
     // Three frames short of eight is never critical (#463): the threshold
     // reported is the rate that would be.
     assert_eq!(reported(HealthState::Critical, &sample(5, 8)), (5, Some(4)));
+    // Two frames short of fifteen is counting noise (#500): 13 passes, and
+    // 12 (three short, 80 %) is the highest rate that fails.
     assert_eq!(
-        reported(HealthState::Degraded, &sample(13, 15)),
-        (13, Some(14))
+        reported(HealthState::Degraded, &sample(12, 15)),
+        (12, Some(13))
     );
 }
 
@@ -614,6 +632,11 @@ fn host_delivery_loss_keeps_its_name_and_host_counters() {
         Some("loss")
     );
     assert_eq!(field_integer(&fields, "value"), Some(5_000));
+    assert_eq!(
+        field_string(&fields, "value_unit").as_deref(),
+        Some("basis_points")
+    );
+    assert_eq!(field_integer(&fields, "frames_decoded"), None);
 }
 
 /// One `HealthCause`, two meanings. If these ever agree, the distinction
@@ -1180,14 +1203,65 @@ fn a_stalled_monitor_beside_a_still_one_commits_critical() {
                 content: rate(Some(6)),
                 outputs: 2,
                 stalled_outputs: 1,
+                stalled_stream: Some(arcen_telemetry::StalledStream {
+                    session_monitor_id: 2,
+                    fps_content: Some(6),
+                }),
                 ..HostCounters::default()
             },
         ));
     }
     let observation = last.expect("observed");
     assert_eq!(observation.assessment.overall, Some(HealthState::Critical));
-    assert!(matches!(
-        observation.transition,
-        Some((LifecycleEventKind::HealthCritical, _))
-    ));
+    let Some((LifecycleEventKind::HealthCritical, fields)) = observation.transition else {
+        panic!("a stalled monitor commits HEALTH_CRITICAL");
+    };
+    // #500: the event names the rule and the monitor, and reports the stalled
+    // monitor's rate against the one frame that would have passed, never the
+    // pair's total against `total + 1` ("29 against 30").
+    assert_eq!(
+        field_string(&fields, "dominant_cause").as_deref(),
+        Some("fps")
+    );
+    assert_eq!(
+        field_string(&fields, "fps_rule").as_deref(),
+        Some("stalled_stream")
+    );
+    assert_eq!(field_integer(&fields, "session_monitor_id"), Some(2));
+    assert_eq!(field_integer(&fields, "fps_content"), Some(6));
+    assert_eq!(field_integer(&fields, "value"), Some(0));
+    assert_eq!(field_integer(&fields, "threshold"), Some(1));
+    assert_eq!(field_string(&fields, "value_unit").as_deref(), Some("fps"));
+    ValidatedLifecycleEvent::new(
+        LifecycleEventKind::HealthCritical,
+        CorrelationId::new("0123456789abcdef").expect("valid correlation identifier"),
+        fields,
+    )
+    .expect("the fields fit the event's schema");
+}
+
+/// #500: an `unpresented` value is basis points, and says so.
+#[test]
+fn a_health_value_names_its_unit() {
+    let mut fields = StructuredFields::default();
+    insert_health_value_context(&mut fields, HealthCause::Loss, &QosSample::default());
+    assert_eq!(
+        field_string(&fields, "value_unit").as_deref(),
+        Some("basis_points")
+    );
+    assert_eq!(field_string(&fields, "fps_rule"), None);
+    let mut fields = StructuredFields::default();
+    let content = QosSample {
+        fps_actual: Some(20),
+        fps_target: Some(30),
+        fps_content: Some(24),
+        frames_sent: Some(40),
+        ..QosSample::default()
+    };
+    insert_health_value_context(&mut fields, HealthCause::Fps, &content);
+    assert_eq!(
+        field_string(&fields, "fps_rule").as_deref(),
+        Some("content")
+    );
+    assert_eq!(field_integer(&fields, "session_monitor_id"), None);
 }

@@ -256,13 +256,14 @@ async fn observe(
             observations.round_trip = RoundTripObservation {
                 smoothed_ms: Some(socket.lanes().connection().rtt().as_secs_f64() * 1_000.0),
             };
-            // Leave like a client that walks away from the sign-in screen: no
-            // session record (a Pier reads any record there as the answer to
-            // its sign-in request), just the QUIC close with a reason.
-            socket
-                .lanes()
-                .connection()
-                .close(quinn::VarInt::from_u32(0), b"connection test");
+            // Leave with no session record (a Pier reads any record there as
+            // the answer to its sign-in request), just the QUIC close that
+            // tells the Pier this was a connection test, not a failed
+            // sign-in.
+            socket.lanes().connection().close(
+                quinn::VarInt::from_u32(arcen_protocol::lanes::CONNECTION_TEST_CLOSE_CODE),
+                arcen_protocol::lanes::CONNECTION_TEST_CLOSE_REASON,
+            );
         }
         if stop {
             break;
@@ -508,13 +509,19 @@ mod tests {
     }
 
     /// A Pier that grants the attachment, sends `greeting` and reports the
-    /// first record the Deck sends afterwards (`None` when it only closes).
+    /// first record the Deck sends afterwards (`None` when it only closes)
+    /// and how a Pier classes the end.
     async fn fake_pier(
         greeting: &'static str,
     ) -> (
         u16,
         CertificateDer<'static>,
-        tokio::task::JoinHandle<Option<arcen_protocol::lanes::SessionRecord>>,
+        tokio::task::JoinHandle<
+            Option<(
+                Option<arcen_protocol::lanes::SessionRecord>,
+                arcen_telemetry::lifecycle_fields::PreauthEnd,
+            )>,
+        >,
     ) {
         let key_pair = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
@@ -551,10 +558,15 @@ mod tests {
                 .send(arcen_protocol::lanes::SessionRecord::Text(greeting.into()))
                 .await
                 .ok()?;
-            match timeout(LOOPBACK.greeting, socket.next()).await {
+            let record = match timeout(LOOPBACK.greeting, socket.next()).await {
                 Ok(Some(Ok(record))) => Some(record),
                 _ => None,
-            }
+            };
+            // How a Pier would record this departure.
+            let end = arcen_transport::quic::preauth_end(
+                socket.lanes().connection().close_reason().as_ref(),
+            );
+            Some((record, end))
         });
         (port, certificate_der, task)
     }
@@ -583,10 +595,15 @@ mod tests {
             report.render_text("test")
         );
         assert_ne!(findings[5], Finding::NotRun);
+        let (record, end) = pier.await.unwrap().unwrap();
         assert_eq!(
-            pier.await.unwrap(),
-            None,
+            record, None,
             "the test must never answer the sign-in request"
+        );
+        assert_eq!(
+            end,
+            arcen_telemetry::lifecycle_fields::PreauthEnd::ConnectionTest,
+            "a Pier records a connection test, not a failed sign-in (#503)"
         );
     }
 

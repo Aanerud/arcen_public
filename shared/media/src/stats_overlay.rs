@@ -128,8 +128,11 @@ pub fn stats_overlay_lines(inputs: &StatsOverlayInputs<'_>) -> [String; 3] {
 }
 
 /// The Pier's per-display rates of a multi-monitor session, one entry per
-/// display ("Host displays: 1 60/60 · 2 41/60 limited by the host keeping
-/// up"), each limited one with its reason; `None` without per-display rates.
+/// display ("Host displays: 1 60 fps (up to 60) · 2 41 fps (up to 60)
+/// limited by the host keeping up"), each limited one with its reason;
+/// `None` without per-display rates. A Pier sends on change, so a sent rate
+/// is never shown as a fraction of the served one: a still display's
+/// `1 fps (up to 60)` is healthy, and only a limited display says it is not.
 #[must_use]
 pub fn host_display_rates_line(monitors: &[MonitorRateMsg]) -> Option<String> {
     if monitors.is_empty() {
@@ -139,7 +142,7 @@ pub fn host_display_rates_line(monitors: &[MonitorRateMsg]) -> Option<String> {
         .iter()
         .map(|monitor| {
             let rate = format!(
-                "{} {:.0}/{}",
+                "{} {:.0} fps (up to {})",
                 monitor.session_monitor_id, monitor.fps_actual, monitor.fps_target
             );
             match monitor.limited_by_token() {
@@ -177,7 +180,10 @@ mod tests {
         ]);
         assert_eq!(
             line.as_deref(),
-            Some("Host displays: 1 60/60 · 2 41/60 limited by the host keeping up")
+            Some(
+                "Host displays: 1 60 fps (up to 60) · 2 41 fps (up to 60) limited by the host \
+                 keeping up"
+            )
         );
         assert_eq!(host_display_rates_line(&[]), None);
     }

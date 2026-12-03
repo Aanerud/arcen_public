@@ -58,6 +58,49 @@ class EveryPackage(unittest.TestCase):
             self.assertEqual(upgrade.get("Schedule"), "afterInstallValidate", name)
             self.assertTrue(upgrade.get("DowngradeErrorMessage"), name)
 
+    def test_windows_10_22h2_and_later_on_x64(self) -> None:
+        # The build arcen_deck_core::client_os::WINDOWS_MIN_BUILD names; the
+        # USB feature has no gate of its own (the Deck greys it out where it
+        # is not qualified).
+        package = load("ArcenDeck.wxs").find("w:Package", NS)
+        assert package is not None
+        launches = package.findall("w:Launch", NS)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(
+            launches[0].get("Condition"), "Installed OR (VersionNT64 AND ARCENWINDOWSBUILD >= 19045)"
+        )
+        self.assertEqual(
+            launches[0].get("Message"),
+            "Arcen Deck needs 64-bit Windows 10 version 22H2 (build 19045) or Windows 11.",
+        )
+
+    def test_no_usb_service_on_windows_10_until_qualified(self) -> None:
+        # Windows 10 (below 22000) gets the Deck without USB support: the
+        # LocalSystem service is never installed there, by an install, an
+        # upgrade or ADDLOCAL. Windows 11 keeps every earlier rule.
+        package = load("ArcenDeck.wxs").find("w:Package", NS)
+        assert package is not None
+        for feature in package.iter(f"{{{NS['w']}}}Feature"):
+            gates = [
+                (level.get("Value"), level.get("Condition"))
+                for level in feature.findall("w:Level", NS)
+                if "ARCENWINDOWSBUILD <" in level.get("Condition", "")
+            ]
+            if feature.get("Id") == "UsbComponent":
+                self.assertEqual(gates, [("0", "ARCENWINDOWSBUILD < 22000")])
+            else:
+                self.assertEqual(gates, [], feature.get("Id"))
+        # The service is only in the gated feature's component groups.
+        usb = [f for f in package.iter(f"{{{NS['w']}}}Feature") if f.get("Id") == "UsbComponent"][0]
+        groups = {ref.get("Id") for ref in usb.findall("w:ComponentGroupRef", NS)}
+        service_groups = {
+            group.get("Id")
+            for group in package.iter(f"{{{NS['w']}}}ComponentGroup")
+            if group.find(".//w:ServiceInstall", NS) is not None
+        }
+        self.assertTrue(service_groups)
+        self.assertLessEqual(service_groups, groups)
+
     def test_legal_files_in_every_package(self) -> None:
         for name in UPGRADE_CODES:
             self.assertEqual(sorted(set(file_names(load(name))) & set(LEGAL)), sorted(LEGAL), name)
@@ -121,12 +164,19 @@ class UsbFeature(unittest.TestCase):
 
     def test_on_for_new_installs_and_where_usb_support_is_installed_off_for_deck_only_updates(self) -> None:
         # Level 200 > INSTALLLEVEL 100: off by default, ADDLOCAL still works
-        # (Level 0 would disable the feature outright).
+        # (Level 0 disables the feature outright: Windows 10 only).
         self.assertEqual(self.feature.get("Level"), "1")
         levels = self.feature.findall("w:Level", NS)
         self.assertEqual(
             [(level.get("Value"), level.get("Condition")) for level in levels],
-            [("200", "WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND")],
+            [
+                (
+                    "200",
+                    "WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND"
+                    " AND ARCENWINDOWSBUILD >= 22000",
+                ),
+                ("0", "ARCENWINDOWSBUILD < 22000"),
+            ],
         )
         self.assertIsNone(self.feature.get("AllowAbsent"))
         upgrade = self.package.find("w:MajorUpgrade", NS)

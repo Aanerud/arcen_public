@@ -78,7 +78,14 @@ pub const fn luid_from_i64(luid: i64) -> windows::Win32::Foundation::LUID {
 /// Windows Error Reporting to keep minidumps of this executable's crashes
 /// (`logging::register_crash_dumps`). Failures are logged, never fatal.
 pub fn prepare_process() {
-    if !power::disable_background_throttling() {
+    if let Some(opt_out) = power::disable_background_throttling() {
+        tracing::info!(
+            target: arcen_deck_core::log_target::SESSION,
+            control_mask = opt_out.control_mask(),
+            "Windows accepted the power throttling opt-out: {}",
+            opt_out.describe()
+        );
+    } else {
         tracing::warn!(
             target: arcen_deck_core::log_target::SESSION,
             "Windows refused the power throttling opt-out"
@@ -106,6 +113,8 @@ pub struct WindowsDeckServices {
     decode: OnceLock<DecodeCapabilities>,
     identity: OnceLock<BuildIdentityMsg>,
     summary: OnceLock<String>,
+    client_os: OnceLock<arcen_deck_core::client_os::ClientOs>,
+    native_usb: OnceLock<arcen_usb_client::NativeUsbSystem>,
 }
 
 impl std::fmt::Debug for WindowsDeckServices {
@@ -138,7 +147,28 @@ impl WindowsDeckServices {
             decode: OnceLock::new(),
             identity: OnceLock::new(),
             summary: OnceLock::new(),
+            client_os: OnceLock::new(),
+            native_usb: OnceLock::new(),
         }
+    }
+
+    /// Answers as if this Windows were `system` for the USB component
+    /// (tests, tools), instead of the verdict on this PC's build.
+    #[must_use]
+    pub fn with_native_usb_system(self, system: arcen_usb_client::NativeUsbSystem) -> Self {
+        let _ = self.native_usb.set(system);
+        self
+    }
+
+    /// Whether this Windows may use the USB component: the shared verdict
+    /// on its build and architecture, read once. Where it may not (Windows
+    /// 10 until qualified), the hello advertises no bridge, a connection
+    /// captures nothing whatever the saved ticks say, and a capture is
+    /// refused before the pipe is opened.
+    fn native_usb_system(&self) -> arcen_usb_client::NativeUsbSystem {
+        *self
+            .native_usb
+            .get_or_init(arcen_usb_client::native_usb_system)
     }
 
     /// Uses `probe` for [`DeckServices::decode_capabilities`] on the
@@ -190,6 +220,12 @@ impl DeckServices for WindowsDeckServices {
             .clone()
     }
 
+    fn client_os(&self) -> arcen_deck_core::client_os::ClientOs {
+        *self
+            .client_os
+            .get_or_init(|| build::running_windows().client_os())
+    }
+
     fn native_config_dir(&self) -> Option<PathBuf> {
         folders::native_config_dir()
     }
@@ -218,10 +254,13 @@ impl DeckServices for WindowsDeckServices {
             Some(luid_from_i64(adapter))
         };
         let Some(luid) = luid else {
-            return arcen_deck_core::decode_report::DecodeReport::from_capabilities(
-                "no hardware video adapter",
-                capabilities,
-            );
+            return arcen_deck_core::decode_report::DecodeReport {
+                os: self.client_os(),
+                ..arcen_deck_core::decode_report::DecodeReport::from_capabilities(
+                    "no hardware video adapter",
+                    capabilities,
+                )
+            };
         };
         let report = crate::decode::probe_report_for_adapter(luid);
         arcen_deck_core::decode_report::DecodeReport {
@@ -237,6 +276,7 @@ impl DeckServices for WindowsDeckServices {
                     },
                 )
                 .collect(),
+            os: self.client_os(),
         }
     }
 
@@ -316,7 +356,7 @@ impl DeckServices for WindowsDeckServices {
     // Native tablet: the optional Arcen USB component (`arcen-usb-client`).
 
     fn native_tablet_supported(&self) -> bool {
-        true
+        self.native_usb_system().is_supported()
     }
 
     fn start_usb_tablet_responder(
@@ -326,6 +366,9 @@ impl DeckServices for WindowsDeckServices {
         'static,
         Result<Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>, String>,
     > {
+        if let Some(reason) = self.native_usb_system().refusal() {
+            return Box::pin(async move { Err(reason) });
+        }
         Box::pin(arcen_usb_client::start_responder(request))
     }
 
@@ -338,15 +381,19 @@ impl DeckServices for WindowsDeckServices {
         'static,
         Result<Box<dyn arcen_deck_core::runtime::usb::UsbTabletResponder>, String>,
     > {
+        if let Some(reason) = self.native_usb_system().refusal() {
+            return Box::pin(async move { Err(reason) });
+        }
         Box::pin(arcen_usb_client::start_responder(
             arcen_usb_client::CaptureRequest::device(vendor_id, product_id, serial),
         ))
     }
 
     /// The component captures any ticked device the shared classifier
-    /// admits; one that predates device requests refuses it visibly.
+    /// admits; one that predates device requests refuses it visibly. Never
+    /// where this Windows may not use the component.
     fn forwards_usb_devices(&self) -> bool {
-        true
+        self.native_usb_system().is_supported()
     }
 
     /// The HID scan's USB devices, each classified; off the UI thread.
@@ -432,10 +479,42 @@ mod tests {
     }
 
     #[test]
+    fn windows_10_offers_no_usb_forwarding_and_refuses_a_capture() {
+        use std::task::{Context, Poll, Waker};
+        let system = arcen_usb_client::NativeUsbSystem::NotQualified;
+        let services = WindowsDeckServices::new().with_native_usb_system(system);
+        assert!(!services.native_tablet_supported());
+        assert!(!services.forwards_usb_devices());
+        let mut context = Context::from_waker(Waker::noop());
+        let mut capture = services.start_usb_tablet_responder(
+            arcen_usb_client::CaptureRequest::device(0x056a, 0x0317, None),
+        );
+        match capture.as_mut().poll(&mut context) {
+            Poll::Ready(Err(reason)) => assert_eq!(Some(reason), system.refusal()),
+            _ => panic!("a capture on Windows 10 must be refused at once"),
+        }
+        let mut device = services.start_usb_device_responder(0x1234, 0x0001, None);
+        assert!(matches!(
+            device.as_mut().poll(&mut context),
+            Poll::Ready(Err(_))
+        ));
+        // This lab host (Windows 11 x64) may use it.
+        let here = WindowsDeckServices::new();
+        assert_eq!(
+            here.native_tablet_supported(),
+            arcen_usb_client::native_usb_system().is_supported()
+        );
+    }
+
+    #[test]
     fn services_report_this_machine() {
         let services = WindowsDeckServices::new();
         assert_eq!(services.build_identity().product, build::PRODUCT);
         assert!(services.platform_summary().starts_with("Windows"));
+        assert!(matches!(
+            services.client_os(),
+            arcen_deck_core::client_os::ClientOs::Windows { build } if build >= 10_240
+        ));
         let dirs = services.directories();
         assert!(dirs.config.is_some() && dirs.logs.is_some());
         assert!(services.timezone().is_some());

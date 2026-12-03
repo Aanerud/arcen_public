@@ -819,6 +819,34 @@ impl Connection {
         self.note_presented(monitor, frames);
     }
 
+    /// Frames for `monitor` that reached its further window while Windows
+    /// did not show the window: left out of session health, as on the Mac
+    /// (shared `ClientTelemetry::record_hidden_window_frames`), and never
+    /// counted as presented; `worker_superseded` of them the media worker
+    /// replaced before the window took them.
+    pub(super) fn note_secondary_hidden(&self, frames: u64, worker_superseded: u64) {
+        self.media
+            .record_secondary_hidden(frames, worker_superseded);
+    }
+
+    /// Frames the further windows' presenters still hold unsubmitted after
+    /// this pass's drain (`MediaSession::note_secondary_unsubmitted`).
+    pub(super) fn note_secondary_unsubmitted(&self, frames: u64) {
+        self.media.note_secondary_unsubmitted(frames);
+    }
+
+    /// `monitor`'s frames the media worker replaced before a window took
+    /// them, so far (the per-monitor `presentation_superseded`).
+    pub(super) fn monitor_worker_superseded(&self, monitor: SessionMonitorId) -> u64 {
+        self.media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .monitor_media
+            .get(&monitor)
+            .map_or(0, |counters| counters.presentation_superseded)
+    }
+
     /// One window's new frames for `monitor`, once: the shared per-monitor
     /// count the media worker logs and the local history Stream
     /// Statistics shows.

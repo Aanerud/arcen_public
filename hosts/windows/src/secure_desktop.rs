@@ -16,6 +16,13 @@
 //! * reads which desktop has the input and whether the session is locked,
 //!   ten times a second, and publishes it in a read-only feed section
 //!   (shared `secure_prompt::FeedHeader`);
+//! * tells a consent prompt from Windows' own sign-in UI on the secure
+//!   desktop by what runs there (`consent.exe`, `LogonUI.exe` in System32
+//!   as `LocalSystem`; shared `InputDesktop::secure`): the welcome screen of
+//!   a sign-in that is completing, before the session reached its desktop,
+//!   is not a prompt and is neither copied nor answered; the security
+//!   options (Ctrl+Alt+Del) of an unlocked session are served and answered
+//!   as a prompt is, without the Deck being told of one (#502);
 //! * while an unlocked session shows a secure prompt, copies the secure
 //!   desktop into the feed with GDI (Desktop Duplication returns no picture
 //!   on some virtual GPUs, GDI always does), which the capture engine
@@ -45,6 +52,7 @@
 use arcen_session::console_session::secure_prompt::{
     self, CanaryGrace, DeskInputCheck, HostNotice, PromptPhase, RefusedInputTally, TallyNote,
 };
+use arcen_session::console_session::DepartureScreen;
 
 use crate::logging::SESSION;
 
@@ -56,15 +64,34 @@ pub(crate) const SUBCOMMAND: &str = "secure-desktop";
 pub(crate) struct BridgeArguments {
     /// The session agent the bridge serves.
     pub(crate) agent_pid: u32,
+    /// `--signed-in`: the session has already reached its own desktop
+    /// ([`bridge_signed_in`]), so Windows' sign-in UI on its secure desktop
+    /// is the security options, not a sign-in completing (#502).
+    pub(crate) signed_in: bool,
 }
 
-/// Parses `--agent-pid N`.
+/// The argument that tells a bridge its session is already signed in.
+const SIGNED_IN_ARG: &str = "--signed-in";
+
+/// Whether a bridge starts knowing its session has reached its own desktop.
+/// A join of an unlocked, signed-in session (`existing_session`) has, and so
+/// has every bridge started again after the agent ran; a sign-in or unlock
+/// through the Credential Provider (`cp_first_login`,
+/// `cp_exact_console_unlock`) may still be on Windows' welcome screen until
+/// the bridge sees the desktop itself.
+pub(crate) fn bridge_signed_in(identity_binding: &str, restarts: u32) -> bool {
+    restarts > 0 || identity_binding == "existing_session"
+}
+
+/// Parses `--agent-pid N [--signed-in]`.
 pub(crate) fn parse_arguments(
     arguments: &mut impl Iterator<Item = String>,
 ) -> Result<BridgeArguments, String> {
     let mut agent_pid = None;
+    let mut signed_in = false;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            SIGNED_IN_ARG => signed_in = true,
             "--agent-pid" => {
                 let value = arguments
                     .next()
@@ -82,6 +109,7 @@ pub(crate) fn parse_arguments(
     }
     Ok(BridgeArguments {
         agent_pid: agent_pid.ok_or_else(|| format!("{SUBCOMMAND} requires --agent-pid"))?,
+        signed_in,
     })
 }
 
@@ -119,11 +147,12 @@ const fn bridge_ended(agent_alive: bool, restarts: u32) -> BridgeEnded {
 /// `session_id`, and supervises it on a thread of its own: a bridge that
 /// ends while its agent lives is logged and started again (a few times).
 /// Without a bridge the session is as before this bridge existed: a secure
-/// prompt freezes the picture until it closes.
-pub(crate) fn start_bridge(session_id: u32, agent_pid: u32) {
+/// prompt freezes the picture until it closes. `identity_binding` is how
+/// the attachment bound the session ([`bridge_signed_in`]).
+pub(crate) fn start_bridge(session_id: u32, agent_pid: u32, identity_binding: &'static str) {
     let supervised = std::thread::Builder::new()
         .name("arcen-secure-bridge-supervisor".to_string())
-        .spawn(move || platform::supervise_bridge(session_id, agent_pid));
+        .spawn(move || platform::supervise_bridge(session_id, agent_pid, identity_binding));
     if let Err(error) = supervised {
         tracing::warn!(
             target: SESSION,
@@ -137,7 +166,7 @@ pub(crate) fn start_bridge(session_id: u32, agent_pid: u32) {
 
 /// Runs the bridge until its agent exits.
 pub(crate) fn run(arguments: BridgeArguments) -> Result<(), String> {
-    platform::run_bridge(arguments.agent_pid)
+    platform::run_bridge(arguments.agent_pid, arguments.signed_in)
 }
 
 /// Agent: starts watching this agent's bridge feed.
@@ -156,10 +185,30 @@ pub(crate) fn desk_input_check() -> (DeskInputCheck, bool) {
 /// open for this process.
 fn secure_desktop_has_input() -> bool {
     match platform::agent_phase() {
-        PromptPhase::SecurePrompt | PromptPhase::Locked => true,
-        PromptPhase::Desktop => false,
+        PromptPhase::Locked => true,
         PromptPhase::Unknown => platform::input_desktop_refused(),
+        phase => phase.secure_desktop_has_input(),
     }
+}
+
+/// Service: whether a secure desktop has the input of `session_id`, an
+/// unlocked session that has reached its own desktop, read from what runs
+/// in it (shared `SecureDesktopProcesses::secure_desktop_up`): the service
+/// cannot open the session's input desktop. A Deck that leaves then has the
+/// session locked before its displays come back (#529).
+pub(crate) fn secure_desktop_up_in(session_id: u32) -> bool {
+    platform::secure_desktop_processes(session_id).secure_desktop_up()
+}
+
+/// Agent (or its watchdog): what the console shows of its own session now
+/// (shared `DepartureScreen::from_prompt_phase`): locked, any secure input
+/// desktop (a consent prompt, the security options, the sign-in UI, or one
+/// the input desktop refuses this process for), or its own desktop.
+pub(crate) fn own_screen() -> DepartureScreen {
+    if crate::windows_session::own_session_locked() == Some(true) {
+        return DepartureScreen::Locked;
+    }
+    DepartureScreen::from_prompt_phase(platform::agent_phase(), platform::input_desktop_refused())
 }
 
 /// Agent: what the Deck is told now (`health_stats` `host_notice`).
@@ -270,7 +319,7 @@ mod platform {
 
     use arcen_session::console_session::secure_prompt::{
         self, BridgeRecord, DeskInputCheck, FeedFrame, FeedHeader, InputDesktop, PromptPhase,
-        FEED_HEADER_BYTES,
+        SecureDesktopProcesses, FEED_HEADER_BYTES,
     };
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
@@ -291,6 +340,10 @@ mod platform {
         OPEN_EXISTING, PIPE_ACCESS_INBOUND, READ_CONTROL, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT,
     };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
         MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
@@ -305,8 +358,9 @@ mod platform {
         DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentThreadId, GetExitCodeProcess, OpenProcess, WaitForMultipleObjects,
-        WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        GetCurrentThreadId, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+        WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -352,6 +406,73 @@ mod platform {
         unsafe { ProcessIdToSessionId(process_id, &mut session) }
             .map_err(|error| format!("ProcessIdToSessionId({process_id}): {error}"))?;
         Ok(session)
+    }
+
+    /// What runs on the secure desktop in `session`: the consent UI of a User
+    /// Account Control prompt and Windows' sign-in UI (#502). A process
+    /// counts only as the shared `secure_desktop_ui` identifies it: that
+    /// image in the system directory, run as `LocalSystem`; one that cannot
+    /// be read is absent.
+    pub(super) fn secure_desktop_processes(session: u32) -> SecureDesktopProcesses {
+        let mut found = SecureDesktopProcesses::default();
+        let system32 = crate::system_paths::system32();
+        let system32 = system32.to_string_lossy();
+        // SAFETY: no pointers; the snapshot is owned below.
+        let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return found;
+        };
+        let snapshot = own(snapshot);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a live snapshot and a sized entry.
+        let mut more = unsafe { Process32FirstW(raw(&snapshot), &mut entry) }.is_ok();
+        while more {
+            let length = entry
+                .szExeFile
+                .iter()
+                .position(|unit| *unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+            if (name.eq_ignore_ascii_case("consent.exe")
+                || name.eq_ignore_ascii_case("LogonUI.exe"))
+                && session_of(entry.th32ProcessID).ok() == Some(session)
+            {
+                if let Some(ui) = process_identity(entry.th32ProcessID).and_then(|(image, sid)| {
+                    secure_prompt::secure_desktop_ui(&image, &sid, &system32)
+                }) {
+                    found.note(ui);
+                }
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(raw(&snapshot), &mut entry) }.is_ok();
+        }
+        found
+    }
+
+    /// A process's full image path and its token user's SID; `None` when
+    /// either cannot be read.
+    fn process_identity(process_id: u32) -> Option<(String, String)> {
+        // SAFETY: no pointers; the handle is owned below.
+        let process =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
+        let process = own(process);
+        let mut buffer = vec![0_u16; 1024];
+        let mut size = buffer.len() as u32;
+        // SAFETY: a live handle; the buffer and size are valid out-params.
+        unsafe {
+            QueryFullProcessImageNameW(
+                raw(&process),
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            )
+        }
+        .ok()?;
+        let image = String::from_utf16_lossy(buffer.get(..size as usize)?);
+        let sid = crate::auth::process_user_sid(raw(&process)).ok()?;
+        Some((image, sid))
     }
 
     /// The bridge's own injection marker, so its hooks pass what it replays.
@@ -657,6 +778,8 @@ mod platform {
             PromptPhase::Desktop => 1,
             PromptPhase::SecurePrompt => 2,
             PromptPhase::Locked => 3,
+            PromptPhase::SignIn => 4,
+            PromptPhase::WindowsSecurity => 5,
         }
     }
 
@@ -665,13 +788,15 @@ mod platform {
             1 => PromptPhase::Desktop,
             2 => PromptPhase::SecurePrompt,
             3 => PromptPhase::Locked,
+            4 => PromptPhase::SignIn,
+            5 => PromptPhase::WindowsSecurity,
             _ => PromptPhase::Unknown,
         }
     }
 
     // --- Broker -----------------------------------------------------------------
 
-    pub(super) fn supervise_bridge(session_id: u32, agent_pid: u32) {
+    pub(super) fn supervise_bridge(session_id: u32, agent_pid: u32, identity_binding: &str) {
         // Held for the supervision's life, so the id cannot name another
         // process later.
         // SAFETY: no pointers; the handle is owned below.
@@ -685,10 +810,12 @@ mod platform {
         let pid = agent_pid.to_string();
         let mut restarts = 0u32;
         loop {
-            let started = crate::console_recovery::start_local_system_in_session(
-                session_id,
-                &[super::SUBCOMMAND, "--agent-pid", &pid],
-            );
+            let mut arguments = vec![super::SUBCOMMAND, "--agent-pid", pid.as_str()];
+            if super::bridge_signed_in(identity_binding, restarts) {
+                arguments.push(super::SIGNED_IN_ARG);
+            }
+            let started =
+                crate::console_recovery::start_local_system_in_session(session_id, &arguments);
             let exit_code = match started {
                 Ok((bridge, bridge_pid)) => {
                     tracing::info!(
@@ -743,7 +870,7 @@ mod platform {
 
     // --- The bridge process ------------------------------------------------------
 
-    pub(super) fn run_bridge(agent_pid: u32) -> Result<(), String> {
+    pub(super) fn run_bridge(agent_pid: u32, signed_in: bool) -> Result<(), String> {
         crate::input::initialize_process_dpi_awareness();
         let session = session_of(std::process::id())?;
         if session_of(agent_pid)? != session {
@@ -796,12 +923,20 @@ mod platform {
         let started = Instant::now();
         let mut episode: Option<Episode> = None;
         let mut last_phase = PromptPhase::Unknown;
+        // Whether the session has shown its own desktop since this bridge
+        // started: before, Windows' sign-in UI is a sign-in completing;
+        // after, it is the security options (#502).
+        let mut reached_desktop = signed_in;
         loop {
             // SAFETY: the handle is live.
             if unsafe { WaitForSingleObject(raw(&agent), 0) } == WAIT_OBJECT_0 {
                 break;
             }
-            let desktop = read_input_desktop();
+            let mut desktop = read_input_desktop();
+            reached_desktop |= desktop == InputDesktop::Default;
+            if desktop.is_secure() {
+                desktop = InputDesktop::secure(secure_desktop_processes(session), reached_desktop);
+            }
             // A lock state Windows does not give counts as locked: nothing is
             // served or replayed on it.
             let locked = crate::windows_session::own_session_locked().unwrap_or(true);
@@ -817,13 +952,22 @@ mod platform {
                 );
                 last_phase = phase;
             }
-            if phase == PromptPhase::SecurePrompt && episode.is_none() {
-                let number = bridge.episode.fetch_add(1, Ordering::AcqRel) + 1;
-                episode = Some(Episode::start(&bridge, number));
-            } else if phase != PromptPhase::SecurePrompt {
+            // One episode for each stretch of a secure desktop holding the
+            // input of the unlocked session: the desk's hold for each, a copy
+            // of the desktop for the Deck only of one it serves (a prompt,
+            // the security options), not of a sign-in completing.
+            let holds_input = phase.secure_desktop_has_input();
+            if episode
+                .as_ref()
+                .is_some_and(|current| current.phase != phase)
+            {
                 if let Some(ending) = episode.take() {
                     ending.stop(&bridge);
                 }
+            }
+            if holds_input && episode.is_none() {
+                let number = bridge.episode.fetch_add(1, Ordering::AcqRel) + 1;
+                episode = Some(Episode::start(&bridge, number, phase));
             }
             if let Some(current) = episode.as_mut() {
                 current.sync_hooks(&bridge);
@@ -839,7 +983,7 @@ mod platform {
                     header.desk_input_blocked = blocked;
                     header.prompt_episode = number;
                     header.heartbeat_ms = heartbeat;
-                    if phase != PromptPhase::SecurePrompt {
+                    if !phase.serves_secure_desktop() {
                         header.frame = None;
                     }
                 });
@@ -865,9 +1009,11 @@ mod platform {
         }
     }
 
-    /// One secure prompt: the capture thread, and the hook thread when the
-    /// desk's input is held.
+    /// One secure prompt, security-options screen or sign-in: the capture
+    /// thread (not for a sign-in), and the hook thread when the desk's input
+    /// is held.
     struct Episode {
+        phase: PromptPhase,
         stop: Arc<AtomicBool>,
         capture: Option<std::thread::JoinHandle<()>>,
         hooks: Option<(u32, std::thread::JoinHandle<()>)>,
@@ -876,17 +1022,25 @@ mod platform {
     }
 
     impl Episode {
-        fn start(bridge: &Arc<Bridge>, number: u64) -> Self {
+        fn start(bridge: &Arc<Bridge>, number: u64, phase: PromptPhase) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
-            let capture = {
+            let capture = if phase.serves_secure_desktop() {
                 let bridge = Arc::clone(bridge);
                 let stop = Arc::clone(&stop);
                 std::thread::Builder::new()
                     .name("arcen-secure-capture".to_string())
                     .spawn(move || capture_thread(&bridge, &stop, number))
                     .ok()
+            } else {
+                tracing::info!(
+                    target: SESSION,
+                    episode = number,
+                    "secure-desktop bridge: Windows' sign-in screen has the input; it is not a prompt, and nothing is copied for the Deck or replayed"
+                );
+                None
             };
             let mut episode = Self {
+                phase,
                 stop,
                 capture,
                 hooks: None,
@@ -1311,7 +1465,7 @@ mod platform {
                 // so a lock in between never gets an event on the lock
                 // screen.
                 let unlocked = crate::windows_session::own_session_locked() == Some(false);
-                if phase != PromptPhase::SecurePrompt || !unlocked {
+                if !phase.serves_secure_desktop() || !unlocked {
                     dropped += 1;
                     continue;
                 }
@@ -1412,7 +1566,7 @@ mod platform {
             );
             if let Ok(mut seen) = link.prompt_seen.lock() {
                 match (phase, header) {
-                    (PromptPhase::SecurePrompt, Some(header)) => {
+                    (phase, Some(header)) if phase.secure_desktop_has_input() => {
                         if seen.is_none_or(|(episode, _)| episode != header.prompt_episode) {
                             *seen = Some((header.prompt_episode, Instant::now()));
                         }
@@ -1428,7 +1582,7 @@ mod platform {
                 );
                 last_phase = phase;
             }
-            if phase == PromptPhase::SecurePrompt {
+            if phase.secure_desktop_has_input() {
                 super::renew_canary_grace();
             }
             // Connected early, so the bridge knows the desk's hold before a
@@ -1604,9 +1758,9 @@ mod platform {
         self, DeskInputCheck, HostNotice, PromptPhase, RefusedInputTally, TallyNote,
     };
 
-    pub(super) fn supervise_bridge(_session_id: u32, _agent_pid: u32) {}
+    pub(super) fn supervise_bridge(_session_id: u32, _agent_pid: u32, _identity_binding: &str) {}
 
-    pub(super) fn run_bridge(_agent_pid: u32) -> Result<(), String> {
+    pub(super) fn run_bridge(_agent_pid: u32, _signed_in: bool) -> Result<(), String> {
         Err("the secure-desktop bridge is only available on Windows".to_string())
     }
 
@@ -1623,6 +1777,10 @@ mod platform {
     pub(super) fn agent_desk_input_check() -> (DeskInputCheck, bool) {
         (DeskInputCheck::AgentCanary, false)
     }
+
+    pub(super) fn secure_desktop_processes(_session: u32) -> secure_prompt::SecureDesktopProcesses {
+        secure_prompt::SecureDesktopProcesses::default()
+    }
 }
 
 #[cfg(test)]
@@ -1635,12 +1793,36 @@ mod tests {
             |words: &[&str]| parse_arguments(&mut words.iter().map(|word| (*word).to_string()));
         assert_eq!(
             parse(&["--agent-pid", "4242"]),
-            Ok(BridgeArguments { agent_pid: 4242 })
+            Ok(BridgeArguments {
+                agent_pid: 4242,
+                signed_in: false
+            })
+        );
+        assert_eq!(
+            parse(&["--agent-pid", "4242", "--signed-in"]),
+            Ok(BridgeArguments {
+                agent_pid: 4242,
+                signed_in: true
+            })
         );
         assert!(parse(&[]).is_err());
         assert!(parse(&["--agent-pid", "0"]).is_err());
         assert!(parse(&["--agent-pid", "x"]).is_err());
         assert!(parse(&["--agent-pid", "1", "--other"]).is_err());
+    }
+
+    /// #502 review: a Deck joining a signed-in, unlocked session while the
+    /// security options are up must be able to cancel them; only a sign-in
+    /// or unlock through the Credential Provider starts on the welcome
+    /// screen.
+    #[test]
+    fn only_a_credential_provider_sign_in_starts_before_the_desktop() {
+        assert!(bridge_signed_in("existing_session", 0));
+        assert!(!bridge_signed_in("cp_first_login", 0));
+        assert!(!bridge_signed_in("cp_exact_console_unlock", 0));
+        // Started again after the agent ran: the session has signed in.
+        assert!(bridge_signed_in("cp_first_login", 1));
+        assert!(bridge_signed_in("cp_exact_console_unlock", BRIDGE_RESTARTS));
     }
 
     #[test]

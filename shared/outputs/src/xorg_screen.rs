@@ -53,6 +53,46 @@ fn parse_virtual(line: &str) -> Option<(u32, u32)> {
     fields.next().is_none().then_some((width, height))
 }
 
+/// `config` without its `Display` subsection's `Virtual` line, for an X
+/// server whose screen must follow every later layout: Arcen's own login
+/// session with one head per Deck monitor (ADR 0025 §10, #531). NVIDIA
+/// clamps a `MetaMode` to an explicitly configured virtual screen, even
+/// after `RandR` grows the screen; without one it sizes the screen to the
+/// configured `MetaModes` (the first Deck's layout) and lets a later layout
+/// grow it. `None` unless there is exactly one such line, of the packaged
+/// `Virtual W H` shape: an operator's own shape is kept.
+#[must_use]
+pub fn without_virtual(config: &str) -> Option<String> {
+    let mut in_display = false;
+    let mut found = Vec::new();
+    for (index, line) in config.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let keyword = trimmed.split_whitespace().next().unwrap_or_default();
+        if keyword == "SubSection" && trimmed.contains("\"Display\"") {
+            in_display = true;
+        } else if keyword == "EndSubSection" {
+            in_display = false;
+        } else if in_display && keyword == "Virtual" {
+            found.push(index);
+        }
+    }
+    let [index] = found[..] else {
+        return None;
+    };
+    parse_virtual(config.lines().nth(index)?)?;
+    let mut rendered = config
+        .lines()
+        .enumerate()
+        .filter(|(line, _)| *line != index)
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if config.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Some(rendered)
+}
+
 /// Rewrites the depth and `Virtual` lines of `config` for `screen`.
 #[must_use]
 pub fn with_session_screen(config: &str, screen: SessionScreen) -> RenderedScreen {
@@ -246,6 +286,36 @@ EndSection
             );
             assert_eq!(rendered.config, template, "{line}");
         }
+    }
+
+    #[test]
+    fn a_screen_that_follows_its_layouts_has_no_virtual_line() {
+        let rendered = without_virtual(PACKAGED).expect("packaged shape");
+        assert_eq!(
+            rendered,
+            PACKAGED.replace("        Virtual    3840 2160\n", "")
+        );
+        // An operator's shape, none, or two: kept.
+        let operator = PACKAGED.replace("Virtual    3840 2160", "Virtual    3840");
+        assert_eq!(without_virtual(&operator), None);
+        assert_eq!(
+            without_virtual(&PACKAGED.replace("        Virtual    3840 2160\n", "")),
+            None
+        );
+        let two = PACKAGED.replace(
+            "        Virtual    3840 2160\n",
+            "        Virtual    3840 2160\n        Virtual    1920 1080\n",
+        );
+        assert_eq!(without_virtual(&two), None);
+        // A `Virtual` outside the Display subsection is not the screen's.
+        let outside = PACKAGED.replace(
+            "    DefaultDepth   30\n",
+            "    DefaultDepth   30\n    Virtual 1 1\n",
+        );
+        assert_eq!(
+            without_virtual(&outside),
+            Some(outside.replace("        Virtual    3840 2160\n", ""))
+        );
     }
 
     #[test]

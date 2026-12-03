@@ -30,6 +30,10 @@ pub struct PierConfig<P> {
     pub redirection: RedirectionConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// Multi-monitor policy common to every Pier (`multi_monitor`); see
+    /// [`crate::operator_policy::resolve_multi_monitor`].
+    #[serde(default)]
+    pub multi_monitor: MultiMonitorConfig,
     /// Linux headless Wayland desktop policy.
     #[serde(default)]
     pub wayland: WaylandConfig,
@@ -40,6 +44,27 @@ pub struct PierConfig<P> {
     #[serde(default)]
     pub privacy: PrivacyConfig,
     pub platform: P,
+}
+
+/// Multi-monitor policy every Pier reads (`multi_monitor`). Each key is
+/// optional; a Pier still reads its earlier `platform.multi_monitor` keys,
+/// and a key set in both places must agree. Which monitors and adapters
+/// are used, and what the host can prove it serves, stay with the Pier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MultiMonitorConfig {
+    /// `false` turns multi-monitor off. `true` permits it; the Pier still
+    /// offers it only where it proves it can serve several monitors.
+    /// Absent: the Pier's built-in default.
+    pub enabled: Option<bool>,
+    /// The most monitors offered to a Deck, from 1 to the protocol limit.
+    pub max_monitors: Option<u8>,
+    /// The most hardware encoder sessions (NVENC) multi-monitor opens at
+    /// once; absent: measured at run time. Linux and Windows.
+    pub encoder_session_limit: Option<u8>,
+    /// Whether monitors that allow 4:2:0 may use the software encoder when
+    /// the hardware sessions run out. Linux and Windows.
+    pub allow_software_fallback: Option<bool>,
 }
 
 /// Privacy policy (`privacy`).
@@ -533,6 +558,11 @@ pub struct LoggingConfig {
     /// One-release compatibility input using the old numeric semantics.
     pub verbosity: Option<u8>,
     pub retention_days: Option<u16>,
+    /// Size at which the active log file is rotated, in MiB (1 to 4194304);
+    /// absent: 32. See [`crate::operator_policy::resolve_logging`].
+    pub rotate_mb: Option<u64>,
+    /// The canonical log file, an absolute path; Linux only.
+    pub managed_log: Option<String>,
     pub qos_targets: QosTargets,
 }
 
@@ -597,6 +627,8 @@ impl<'de> Deserialize<'de> for LoggingConfig {
             level,
             verbosity: raw.verbosity,
             retention_days: raw.retention_days,
+            rotate_mb: raw.rotate_mb,
+            managed_log: raw.managed_log,
             qos_targets: raw.qos_targets,
         })
     }
@@ -608,6 +640,8 @@ struct LoggingConfigRaw {
     level: Option<u8>,
     verbosity: Option<u8>,
     retention_days: Option<u16>,
+    rotate_mb: Option<u64>,
+    managed_log: Option<String>,
     qos_targets: QosTargets,
 }
 

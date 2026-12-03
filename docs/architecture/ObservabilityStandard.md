@@ -212,16 +212,25 @@ Emitted by the client for attach/forward and by the host for inject failures
 | ID | Stable name | Minimum profile | Required | Optional |
 |---|---|---|---|---|
 | 1800 | `HEALTH_OK` | 0 | previous_state, degraded_duration_ms | — |
-| 1801 | `HEALTH_DEGRADED` | 0 | dominant_cause (`fps`\|`rtt`\|`loss`\|`input_latency`\|`heartbeat`), value | threshold |
-| 1802 | `HEALTH_CRITICAL` | 0 | dominant_cause, value | threshold |
+| 1801 | `HEALTH_DEGRADED` | 0 | dominant_cause (`fps`\|`rtt`\|`loss`\|`unpresented`\|`input_latency`\|`heartbeat`), value | threshold, value_unit (`fps`\|`ms`\|`basis_points`\|`misses`), fps_rule (`content`\|`target`\|`silent`\|`stalled_stream`), session_monitor_id, fps_content (both only under `stalled_stream`), frames_decoded, frames_presented, frames_superseded, frames_submitted_untimed (the Deck's counts, only for `unpresented`) |
+| 1802 | `HEALTH_CRITICAL` | 0 | dominant_cause, value | threshold, value_unit, fps_rule, session_monitor_id, fps_content, frames_decoded, frames_presented, frames_superseded, frames_submitted_untimed |
 | 1803 | `HEARTBEAT_LOST` | 0 | missed_intervals | — |
 | 1804 | `TELEMETRY_DROPPED` | 0 | sink, dropped_count | — |
-| 1805 | `EFFECTIVE_PROFILE` | 0 | profile_level, profile_name, profile_source | — |
+| 1805 | `EFFECTIVE_PROFILE` | 0 | profile_level, profile_name, profile_source | multi_monitor, log_policy (a Pier's effective operator settings, at start) |
 | 1806 | `HEALTH_SNAPSHOT` | 0 | overall_state (the committed state the last 1800–1802 reported) | dominant_cause (while degraded or critical), window_state, host_state, client_state (this window's assessment), QoS summary fields (fps_actual, fps_target, fps_content per stream; outputs; rtt_ms, drop_basis_points, heartbeat_misses), client network (client_network_kind, client_network_scope, client_link_mbps, client_mtu) |
 
 For `fps`, `threshold` is the lowest whole frame rate that passes
 (`arcen_telemetry::fps_threshold` rounds up), so a failing `value` is always
-below it.
+below it. `value_unit` says how to read `value` and `threshold`
+(`HealthCause::value_unit`): `unpresented` and `loss` are basis points (533
+is 5.33 %), never frames or percent. `fps_rule` names the frame-rate rule
+that judged the window (`arcen_telemetry::FpsRule`): `content` (against the
+changed-content rate the source proved), `target`, `silent` (nothing was
+sent) or `stalled_stream`. Under `stalled_stream` one monitor sent nothing
+while its content changed: `value` is that monitor's rate (0), `threshold`
+the one frame that would have passed, and `session_monitor_id` and
+`fps_content` name the monitor and the content rate that proved it was
+changing, not the session's total against `total + 1`.
 
 1804 is the "counted loss" escape valve (§7): any sink that dropped since the last
 heartbeat reports it here and resets its counter. 1806 is the mandatory compact
@@ -313,6 +322,20 @@ Pure function in `arcen-telemetry`; identical logic on both ends.
 | **Degraded** ("something is off") | fps 0.7–0.9 × expected, or rtt 60–150 ms, or drops 0.5–5 %, or input_latency 50–120 ms |
 | **Critical** ("it's not working") | fps < 0.7 × expected, or rtt > 150 ms, or drops > 5 %, or input_latency > 120 ms, or ≥ 3 missed heartbeats |
 
+**A sent frame rate below the target is not a fault.** A Pier sends a
+frame only when its content changed (Keel's damage gate, plus a keepalive at
+least once a second), so a still or slowly changing desktop sends far fewer
+frames than its target, and the count is never on its own evidence of a
+problem. Frame rate is judged against what the content offered, never the
+nominal rate, and a shortfall counts only beyond the counting noise of
+Keel-gated streams; the host's frame-rate governor
+(`arcen_media::video::HostRateGovernor`) lowers a rate only on proof that
+its encoder is the bottleneck (`EncoderLoad`: the loop worked through 90 %
+of the second, or a paced loop missed its deadlines), never on frame counts
+or an uneven capture cadence; and nothing a Deck shows as a frame rate
+presents a still desktop's rate as a shortfall (Stream Statistics: `1.0 fps
+sent on change (up to 30)`). New frame-rate checks keep to this rule.
+
 "Expected" is `fps_expected`: the target, lowered to `QosSample::fps_content`
 (the changed-content rate the source offered) when the capture path proves the
 source, not the pipeline, set the pace — a still desktop is not a frame-rate
@@ -320,9 +343,16 @@ fault. Frames the pipeline failed to keep up with (superseded, shed) count as
 content, so a backlog still trips the state. A window that sent nothing is
 judged against the target (every Pier sends a keepalive at least once a
 second), and a shortfall of one frame a second per stream is window
-quantisation, not a fault. A window that still delivers is critical only
-when it also falls `FPS_CRITICAL_MIN_SHORTFALL` (five) frames a second or
-more per stream short; a smaller low-motion shortfall is at most degraded.
+quantisation, not a fault. A window that still delivers is degraded only
+when it falls `FPS_DEGRADED_MIN_SHORTFALL` (three) frames a second or more
+per stream short: content and sent frames are counted at different
+instants, and two changes inside one frame interval send one frame by
+design, so one or two frames a second either way is measurement (seen live:
+`HEALTH_DEGRADED fps value 27 threshold 28` about forty times an hour on a
+still two-monitor Grading desktop). At 24 and 30 fps this coincides with the
+90 % rule, and at 60 the 90 % rule decides. It is critical only when it
+also falls `FPS_CRITICAL_MIN_SHORTFALL` (five) frames a second or more per
+stream short; a smaller low-motion shortfall is at most degraded.
 A session whose rates add up several monitors (`QosSample::fps_streams`)
 gets the quantisation slack, the idle floor and the critical floor once per
 monitor, and each monitor is judged on its own as well: one that sent no

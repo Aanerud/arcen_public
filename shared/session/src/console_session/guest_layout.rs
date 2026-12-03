@@ -71,6 +71,20 @@ pub enum ForeignClient {
     Attached,
     /// The host proved no client is attached.
     Absent,
+    /// No client of it is attached, but the product has not proved it let
+    /// go of the desktop: a process outside Arcen and the desk's drivers
+    /// still holds an interface that makes input in user space
+    /// (`/dev/uinput`, `/dev/uhid`) with no keyboard or pointer of its own,
+    /// or those holders could not be read. A product's server for its last
+    /// client keeps its interfaces, and its connection to the X server,
+    /// while it ends: a field workstation's product server, its client
+    /// closed, still held `/dev/uhid` while it ended, and aborted on the
+    /// screen change Arcen's layout made (ADR 0025 §8, amended 2026-12-02).
+    /// Only the guest layout and a returning Deck's attach ask about it
+    /// (the Linux Pier reads the holders for them alone): the desktop is
+    /// not changed. The sign-in and join checks read the client's devices
+    /// only and never see this answer.
+    Leaving,
     /// The check could not run or could not be completed.
     Unknown,
 }
@@ -82,7 +96,27 @@ impl ForeignClient {
         match self {
             Self::Attached => "attached",
             Self::Absent => "absent",
+            Self::Leaving => "leaving",
             Self::Unknown => "unknown",
+        }
+    }
+
+    /// The answer from what the host read: whether a keyboard or pointer
+    /// of the product's client exists now
+    /// ([`super::another_products_client_input`]), and, when none does,
+    /// who else holds the user-space input interfaces at all (any
+    /// interface). Only nobody outside Arcen and the desk's drivers proves
+    /// the client gone; holders that could not be read never do.
+    #[must_use]
+    pub const fn from_input(client_input: bool, holders: super::UserSpaceInputCreators) -> Self {
+        if client_input {
+            return Self::Attached;
+        }
+        match holders {
+            super::UserSpaceInputCreators::ArcenOnly => Self::Absent,
+            super::UserSpaceInputCreators::Other | super::UserSpaceInputCreators::Unknown => {
+                Self::Leaving
+            }
         }
     }
 }
@@ -96,6 +130,9 @@ pub enum ShownBecause {
     ClientAttached,
     /// Whether its client is attached is not known.
     ClientUnknown,
+    /// Its client is gone but the product has not let go of the desktop
+    /// ([`ForeignClient::Leaving`]).
+    ClientLeaving,
 }
 
 impl ShownBecause {
@@ -106,6 +143,7 @@ impl ShownBecause {
             Self::SettingKeep => "guest_layout_keep",
             Self::ClientAttached => "foreign_client_attached",
             Self::ClientUnknown => "foreign_client_unknown",
+            Self::ClientLeaving => "foreign_client_leaving",
         }
     }
 }
@@ -178,7 +216,7 @@ pub struct GuestLayoutFacts {
 /// back when it leaves (ADR 0025 §6).
 ///
 /// Only a proved absent client lets Arcen change the desktop; an attached
-/// client or an unknown answer shows it as it is.
+/// client, one still leaving or an unknown answer shows it as it is.
 #[must_use]
 pub const fn guest_layout_policy(facts: GuestLayoutFacts) -> Option<GuestLayoutPolicy> {
     if !matches!(facts.origin, ConsoleOrigin::OtherProduct) {
@@ -187,6 +225,7 @@ pub const fn guest_layout_policy(facts: GuestLayoutFacts) -> Option<GuestLayoutP
     Some(match (facts.foreign_client, facts.setting) {
         (ForeignClient::Attached, _) => GuestLayoutPolicy::Shown(ShownBecause::ClientAttached),
         (ForeignClient::Unknown, _) => GuestLayoutPolicy::Shown(ShownBecause::ClientUnknown),
+        (ForeignClient::Leaving, _) => GuestLayoutPolicy::Shown(ShownBecause::ClientLeaving),
         (ForeignClient::Absent, GuestLayoutSetting::Keep) => {
             GuestLayoutPolicy::Shown(ShownBecause::SettingKeep)
         }
@@ -254,6 +293,48 @@ mod tests {
     }
 
     #[test]
+    fn a_product_still_leaving_keeps_its_layout() {
+        use crate::console_session::UserSpaceInputCreators;
+        // Field (#496): the client closed, its devices gone, the product's
+        // server still held /dev/uhid while it ended.
+        let leaving = ForeignClient::from_input(false, UserSpaceInputCreators::Other);
+        assert_eq!(leaving, ForeignClient::Leaving);
+        for setting in GuestLayoutSetting::ALL {
+            assert_eq!(
+                guest_layout_policy(facts(ConsoleOrigin::OtherProduct, leaving, setting)),
+                Some(GuestLayoutPolicy::Shown(ShownBecause::ClientLeaving))
+            );
+        }
+        // Holders that cannot be read never prove the product gone.
+        assert_eq!(
+            ForeignClient::from_input(false, UserSpaceInputCreators::Unknown),
+            ForeignClient::Leaving
+        );
+        // Nobody outside Arcen and the desk's drivers: gone, laid out.
+        let absent = ForeignClient::from_input(false, UserSpaceInputCreators::ArcenOnly);
+        assert_eq!(absent, ForeignClient::Absent);
+        assert_eq!(
+            guest_layout_policy(facts(
+                ConsoleOrigin::OtherProduct,
+                absent,
+                GuestLayoutSetting::Deck
+            )),
+            Some(GuestLayoutPolicy::ApplyOnAttach)
+        );
+        // A client's own keyboard or pointer is attached, whoever holds what.
+        for holders in [
+            UserSpaceInputCreators::ArcenOnly,
+            UserSpaceInputCreators::Other,
+            UserSpaceInputCreators::Unknown,
+        ] {
+            assert_eq!(
+                ForeignClient::from_input(true, holders),
+                ForeignClient::Attached
+            );
+        }
+    }
+
+    #[test]
     fn the_administrator_can_keep_the_other_products_layout() {
         assert_eq!(
             guest_layout_policy(facts(
@@ -271,6 +352,7 @@ mod tests {
             for client in [
                 ForeignClient::Attached,
                 ForeignClient::Absent,
+                ForeignClient::Leaving,
                 ForeignClient::Unknown,
             ] {
                 assert_eq!(

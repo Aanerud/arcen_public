@@ -66,6 +66,9 @@
   "privacy": {
     "desk": "on"
   },
+  "multi_monitor": {
+    "enabled": true
+  },
   "platform": {
     "desktop": {
       "output_index": 0,
@@ -79,16 +82,9 @@
       "render_adapter": {}
     },
     "multi_monitor": {
-      "advertise_enabled": true,
       "allowed_adapters": [],
       "excluded_adapters": [],
-      "max_monitors": null,
-      "nvenc_session_limit": null,
-      "allow_software_fallback": true,
       "nvidia_headless_enabled": null
-    },
-    "logging": {
-      "rotate_mb": 32
     },
     "first_login_timeout_secs": 300,
     "media_foundation_hardware": true

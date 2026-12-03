@@ -177,7 +177,65 @@ fn lane_send_error(error: arcen_transport::quic::LaneSendError) -> WebSocketErro
     ))
 }
 
-fn lane_exit_error(exit: &arcen_transport::quic::LaneExit) -> WebSocketError {
+/// How the control lane ended, kept inside the I/O error the session's
+/// WebSocket-shaped stream reports ([`lane_exit_error`]), so the sign-in
+/// wait can tell a client that left from a broken lane (#503).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlLaneEnd {
+    /// The QUIC connection ended: the client closed it, or it was lost.
+    /// Its close reason says which.
+    ConnectionLost,
+    /// The client sent something that is no session record: a partial,
+    /// oversized or malformed frame, or another transport layout.
+    Malformed,
+    /// The lane failed or was cancelled while the connection stayed up.
+    Failed,
+}
+
+impl ControlLaneEnd {
+    fn of(exit: &arcen_transport::quic::LaneExit) -> Self {
+        use arcen_transport::lanes::LaneFailure;
+        use arcen_transport::quic::LaneExit;
+        match exit {
+            LaneExit::ConnectionLost { mismatch: None } => Self::ConnectionLost,
+            LaneExit::ConnectionLost { mismatch: Some(_) }
+            | LaneExit::Failed {
+                failure:
+                    LaneFailure::PartialFrame | LaneFailure::Oversize | LaneFailure::MalformedFrame,
+                ..
+            } => Self::Malformed,
+            LaneExit::Failed { .. } | LaneExit::Cancelled(_) | LaneExit::Finished => Self::Failed,
+        }
+    }
+}
+
+/// The I/O error's payload: what [`control_lane_end`] reads back.
+#[derive(Debug)]
+struct ControlLaneEnded {
+    end: ControlLaneEnd,
+    detail: String,
+}
+
+impl std::fmt::Display for ControlLaneEnded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for ControlLaneEnded {}
+
+/// How the control lane ended, when `error` came from it.
+pub(crate) fn control_lane_end(error: &WebSocketError) -> Option<ControlLaneEnd> {
+    let WebSocketError::Io(error) = error else {
+        return None;
+    };
+    error
+        .get_ref()?
+        .downcast_ref::<ControlLaneEnded>()
+        .map(|ended| ended.end)
+}
+
+pub(crate) fn lane_exit_error(exit: &arcen_transport::quic::LaneExit) -> WebSocketError {
     let detail = match exit {
         arcen_transport::quic::LaneExit::ConnectionLost {
             mismatch: Some(mismatch),
@@ -193,7 +251,10 @@ fn lane_exit_error(exit: &arcen_transport::quic::LaneExit) -> WebSocketError {
     };
     WebSocketError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionAborted,
-        detail,
+        ControlLaneEnded {
+            end: ControlLaneEnd::of(exit),
+            detail,
+        },
     ))
 }
 

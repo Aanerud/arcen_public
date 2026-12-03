@@ -5,6 +5,8 @@
 driver, gamepads); shipped in 0.20.0 (status note below). Amended
 2026-11-30: the USB component ships inside the Deck installer as an
 optional feature ([amendment](#amendment-2026-11-30-usb-support-inside-the-deck-installer)).
+Amended 2026-12-02: Windows 10 version 22H2 is a supported client OS until
+12 October 2027 ([amendment](#amendment-2026-12-02-windows-10-22h2)).
 Starts step 3 of [ADR 0004](0004-platform-scope.md) for Windows. Builds on
 [ADR 0001](0001-workspace-boundaries.md),
 [ADR 0014](0014-quic-lanes-and-capture-contracts.md),
@@ -183,7 +185,8 @@ drifted apart in features.
 6. **Out of scope for the first release:** general USB redirection, any
    Arcen kernel driver, ARM64 releases, AV1, touch, Windows Server
    multi-session clients, remembered passwords. Windows 11 is the supported
-   client OS. Gamepads follow in a later release through the typed devices
+   client OS (amended 2026-12-02: Windows 10 version 22H2 too, until
+   12 October 2027, [below](#amendment-2026-12-02-windows-10-22h2)). Gamepads follow in a later release through the typed devices
    of [ADR 0018](0018-unified-typed-devices.md), captured on both Decks
    through SDL3's gamepad layer (zlib).
 7. **The first beta** connects to Linux hosts (X11 and Wayland) and the
@@ -288,6 +291,78 @@ component's UpgradeCode writes one value into Windows Installer's own
 registry (`HKLM\SOFTWARE\Classes\Installer\UpgradeCodes`), removed with the
 feature; it is the only way to make the already published component MSIs
 refuse, and it needs Release/Security review.
+
+## Amendment 2026-12-02: Windows 10 22H2
+
+**Decision (owner, issue #493).** The Windows Deck supports **Windows 10
+version 22H2 (build 19045)** as well as Windows 11, on x64, **until 12
+October 2027**, the end of Microsoft's consumer Extended Security Updates
+for Windows 10. The next release after that date raises the installer's
+minimum back to Windows 11 (build 22000). Earlier Windows 10 builds stay
+refused: 22H2 is the only general-availability Windows 10 release Microsoft
+still services, and only for PCs enrolled in ESU. Enterprise and IoT LTSC
+2021 (build 19044) are not admitted.
+
+What Windows 10 cannot do, or what has not been qualified there, is greyed
+out with the reason; nothing fails silently. Every decision is shared
+(`arcen_deck_core::client_os`, from the build the Windows shell reads):
+
+- **Grading and HDR** stay decided by the decoder probe, as on every PC.
+  They stream HEVC Main 4:4:4 10-bit, whose hardware decoding Microsoft
+  documents from Windows 11 version 24H2 (`DXVA_PicParams_HEVC_RangeExt`);
+  whether a Windows 10 driver still offers it is the driver's choice. When
+  the probe finds HEVC but not 4:4:4 on Windows 10, Settings names Windows
+  10 as the likely cause instead of only the GPU. HDR presentation itself
+  (`G2084_P2020`, HDR10 metadata) works on Windows 10.
+- **USB forwarding and Native tablet** are greyed out on Windows 10 ("not
+  yet qualified on Windows 10") until the USB component's Secure Boot
+  staging proof (prepare, claim, release, rollback), so far run on Windows 11
+  only, passes on Windows 10 22H2. The component's APIs need nothing newer
+  than Windows 10 1607, its package installs no kernel binary, and its
+  catalog already declares Windows 10, so the gate is qualification, not
+  capability. Until then nothing on Windows 10 reaches the component: the
+  installer disables its USB support feature there (no LocalSystem
+  service), the Deck advertises no bridge or device forwarding in its hello
+  and captures nothing whatever its saved ticks say (they are kept for a
+  Windows 11 PC), and the component service and prepare tool refuse to
+  claim or prepare a device. One shared switch,
+  `arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10`, with the
+  installer's matching level condition, lifts it.
+- **Ten bits at the glass in a window** on an SDR display: Windows 10 has no
+  Advanced Color for SDR displays, so windowed Grading keeps the existing
+  persistent "reduced to eight bits" warning; fullscreen 1:1 can still
+  reach ten bits.
+- **Background throttling:** the Deck's opt-out drops the timer-resolution
+  control Windows 10 does not know and keeps the execution-speed one.
+
+A quiet line in Settings › Logs and in the support bundle (`deck/about.json`
+`os_servicing`, and the public summary) states that Arcen supports the PC
+until 12 October 2027 and that Windows 10 gets security updates only with
+Extended Security Updates. There is no prompt.
+
+**Security.** Arcen's TLS stays inside the application: rustls with ring
+over QUIC (TLS 1.3), the same handshake and cryptography on every Windows
+version; no Schannel or CNG TLS. The Windows root store is read only for
+the High ("System CA") certificate mode; on a Windows 10 PC whose root
+updates stop, Medium (trust on first use) or a private CA bundle does not
+depend on it. No control of the Deck or its USB component relies on
+Windows 11 (the per-user folders, the password-file ACL check, the USB
+service's folder and pipe ACLs, the pipe's server-process check, the
+per-install signing key destroyed after use, minidump-only crash dumps):
+lowering the floor changes none of them. Arcen cannot make an unpatched PC
+a trustworthy endpoint; the operating system's patch level is the
+customer's responsibility, which the servicing line says.
+
+**Why.** People asked to reach their desktop from a home PC still on
+Windows 10. An audit of every API the Deck and its USB component call found
+nothing above Windows 10 1809; the Windows 11 floor was a lifecycle choice.
+
+**Consequences.** Every release until the end date is smoke-tested on
+Windows 10 22H2 (install, Auto, keyboard, pointer, pen, clipboard, audio),
+or the claim is dropped. The Deck build is not yet qualified on real
+Windows 10: the lab has no Windows 10 machine. The ledger rows are PD-049
+(the release-dependent decisions) and GAP-065 (USB forwarding on Windows
+10).
 
 ## Alternatives considered
 

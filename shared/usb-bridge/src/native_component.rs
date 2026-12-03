@@ -111,6 +111,10 @@ pub enum NativeUsbComponentState {
     BlockedByPolicy,
     /// This system cannot run the component at all.
     UnsupportedOs,
+    /// The component may run on this system, but has not been qualified
+    /// there yet (Windows 10, until its Secure Boot staging proof passes:
+    /// `arcen_deck_core::client_os`), so the Deck offers no forwarding.
+    NotQualifiedOs,
     /// The component runs and can bridge the tablet.
     Ready,
     /// The component answered and refused, with its own reason.
@@ -166,6 +170,7 @@ impl NativeUsbComponentState {
             Self::DeviceNotPrepared => NativeComponentAction::Prepare,
             Self::BlockedByPolicy
             | Self::UnsupportedOs
+            | Self::NotQualifiedOs
             | Self::Ready
             | Self::Refused(_)
             | Self::Outdated { .. }
@@ -175,12 +180,13 @@ impl NativeUsbComponentState {
     }
 
     /// Whether the component block offers its action as a button. Ready,
-    /// a blocking policy and an unsupported system have nothing to click.
+    /// a blocking policy and an unsupported or unqualified system have
+    /// nothing to click.
     #[must_use]
     pub const fn offers_action(&self) -> bool {
         !matches!(
             self,
-            Self::Ready | Self::BlockedByPolicy | Self::UnsupportedOs
+            Self::Ready | Self::BlockedByPolicy | Self::UnsupportedOs | Self::NotQualifiedOs
         )
     }
 
@@ -202,6 +208,10 @@ impl NativeUsbComponentState {
             Self::UnsupportedOs => match platform {
                 DeckPlatform::MacOs => "Requires macOS 13",
                 DeckPlatform::Windows => "Requires Windows 11 x64",
+            },
+            Self::NotQualifiedOs => match platform {
+                DeckPlatform::MacOs => "Not yet qualified on this macOS",
+                DeckPlatform::Windows => "Not yet qualified on Windows 10",
             },
             Self::Ready => "Component ready",
             Self::Refused(_) | Self::Outdated { .. } | Self::NotStarting | Self::Unknown => {
@@ -246,6 +256,17 @@ impl NativeUsbComponentState {
                     DeckPlatform::Windows => "Windows 11 on an x64 PC",
                 }
             ),
+            Self::NotQualifiedOs => match platform {
+                DeckPlatform::MacOs => "USB forwarding and Native tablet are not yet qualified on \
+                                        this version of macOS, so this Mac does not offer them. \
+                                        Tablet support still works."
+                    .to_owned(),
+                DeckPlatform::Windows => "USB forwarding and Native tablet are not yet qualified \
+                                          on Windows 10, so this PC does not offer them. They \
+                                          need Windows 11 on an x64 PC for now; Tablet support \
+                                          still works."
+                    .to_owned(),
+            },
             Self::Ready => "Installed and running.".to_owned(),
             Self::Refused(reason) => format!("The Arcen USB component refused: {reason}"),
             Self::Outdated { running } => format!(
@@ -339,6 +360,9 @@ impl NativeComponentAction {
 pub struct NativeComponentFacts {
     /// The system cannot run the component (wrong OS version or CPU).
     pub unsupported_os: bool,
+    /// The component may run on this system but has not been qualified
+    /// there yet.
+    pub os_not_qualified: bool,
     /// A system policy blocks the component.
     pub blocked_by_policy: bool,
     /// The component is installed.
@@ -362,6 +386,8 @@ impl NativeComponentFacts {
     pub fn resolve(&self) -> NativeUsbComponentState {
         if self.unsupported_os {
             NativeUsbComponentState::UnsupportedOs
+        } else if self.os_not_qualified {
+            NativeUsbComponentState::NotQualifiedOs
         } else if self.blocked_by_policy {
             NativeUsbComponentState::BlockedByPolicy
         } else if !self.installed {
@@ -380,6 +406,78 @@ impl NativeComponentFacts {
     }
 }
 
+/// The first Windows build the Windows Deck supports: Windows 10 version
+/// 22H2. Its installer refuses older builds
+/// (`packaging/windows-deck/wix/ArcenDeck.wxs`).
+pub const WINDOWS_DECK_MIN_BUILD: u32 = 19_045;
+
+/// The first Windows 11 build.
+pub const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
+
+/// Whether the Windows USB component's Secure Boot staging proof (prepare,
+/// claim, release, rollback) has passed on Windows 10 22H2. Until it has,
+/// a Windows 10 PC gets no USB support from the installer, the Deck offers
+/// neither USB forwarding nor Native tablet nor their capabilities in its
+/// hello, and the component refuses to prepare or claim a device. Turning
+/// this on is the one change in code that lifts that (with the installer's
+/// `UsbComponent` level condition and the Windows wording of
+/// [`NativeUsbComponentState::UnsupportedOs`], which tests keep in step).
+pub const NATIVE_USB_QUALIFIED_ON_WINDOWS_10: bool = false;
+
+/// Whether a Windows system may use the Deck's USB component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeUsbSystem {
+    /// It may: Windows 11 on x64 (and Windows 10 once qualified).
+    Supported,
+    /// It cannot: not x64, or a build the Deck does not support, or one it
+    /// could not read.
+    Unsupported,
+    /// It may run there, but has not been qualified there yet: Windows 10
+    /// until [`NATIVE_USB_QUALIFIED_ON_WINDOWS_10`].
+    NotQualified,
+}
+
+impl NativeUsbSystem {
+    /// Whether the component may be used at all.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+
+    /// Why nothing may be forwarded on this system, in the Deck's words;
+    /// `None` where it may.
+    #[must_use]
+    pub fn refusal(self) -> Option<String> {
+        match self {
+            Self::Supported => None,
+            Self::Unsupported => {
+                Some(NativeUsbComponentState::UnsupportedOs.guidance(DeckPlatform::Windows))
+            }
+            Self::NotQualified => {
+                Some(NativeUsbComponentState::NotQualifiedOs.guidance(DeckPlatform::Windows))
+            }
+        }
+    }
+}
+
+/// Whether the Windows Deck's USB component may be used on this system:
+/// `build` is `CurrentBuildNumber` (`None` when it could not be read), `x64`
+/// whether the system is x64. The Deck, the component service and the
+/// prepare tool all ask this.
+#[must_use]
+pub const fn windows_native_usb(build: Option<u32>, x64: bool) -> NativeUsbSystem {
+    match build {
+        Some(build) if x64 && build >= WINDOWS_DECK_MIN_BUILD => {
+            if build < WINDOWS_11_FIRST_BUILD && !NATIVE_USB_QUALIFIED_ON_WINDOWS_10 {
+                NativeUsbSystem::NotQualified
+            } else {
+                NativeUsbSystem::Supported
+            }
+        }
+        _ => NativeUsbSystem::Unsupported,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +492,7 @@ mod tests {
             NativeUsbComponentState::DeviceNotPrepared,
             NativeUsbComponentState::BlockedByPolicy,
             NativeUsbComponentState::UnsupportedOs,
+            NativeUsbComponentState::NotQualifiedOs,
             NativeUsbComponentState::Ready,
             NativeUsbComponentState::Refused(ComponentReason::new("tablet busy")),
             NativeUsbComponentState::Outdated {
@@ -444,6 +543,7 @@ mod tests {
                 NativeUsbComponentState::AwaitingApproval,
                 NativeUsbComponentState::BlockedByPolicy,
                 NativeUsbComponentState::UnsupportedOs,
+                NativeUsbComponentState::NotQualifiedOs,
                 // A launchd daemon's record and a Windows service's
                 // installation are repaired differently.
                 NativeUsbComponentState::NotStarting,
@@ -458,7 +558,15 @@ mod tests {
             .into_iter()
             .filter(|state| !state.offers_action())
             .collect();
-        assert_eq!(without, [S::BlockedByPolicy, S::UnsupportedOs, S::Ready]);
+        assert_eq!(
+            without,
+            [
+                S::BlockedByPolicy,
+                S::UnsupportedOs,
+                S::NotQualifiedOs,
+                S::Ready
+            ]
+        );
         assert!(S::DeviceNotPrepared.is_running() && S::Ready.is_running());
         // An outdated component still serves what it can.
         assert!(S::Outdated { running: None }.is_running());
@@ -497,6 +605,7 @@ mod tests {
         for state in [
             S::BlockedByPolicy,
             S::UnsupportedOs,
+            S::NotQualifiedOs,
             S::Ready,
             S::Refused(ComponentReason::new("x")),
             S::Unknown,
@@ -584,10 +693,94 @@ mod tests {
             ..missing
         };
         assert_eq!(blocked.resolve(), S::BlockedByPolicy);
-        let unsupported = NativeComponentFacts {
-            unsupported_os: true,
+        let not_qualified = NativeComponentFacts {
+            os_not_qualified: true,
             ..blocked
         };
+        assert_eq!(not_qualified.resolve(), S::NotQualifiedOs);
+        let unsupported = NativeComponentFacts {
+            unsupported_os: true,
+            ..not_qualified
+        };
         assert_eq!(unsupported.resolve(), S::UnsupportedOs);
+    }
+
+    #[test]
+    fn usb_forwarding_waits_for_its_windows_10_qualification() {
+        use NativeUsbSystem as S;
+        assert_eq!(windows_native_usb(Some(26_200), true), S::Supported);
+        assert_eq!(
+            windows_native_usb(Some(WINDOWS_11_FIRST_BUILD), true),
+            S::Supported
+        );
+        let windows_10 = if NATIVE_USB_QUALIFIED_ON_WINDOWS_10 {
+            S::Supported
+        } else {
+            S::NotQualified
+        };
+        assert_eq!(windows_native_usb(Some(19_045), true), windows_10);
+        assert_eq!(
+            windows_native_usb(Some(19_044), true),
+            S::Unsupported,
+            "below the Deck's minimum"
+        );
+        assert_eq!(
+            windows_native_usb(Some(26_200), false),
+            S::Unsupported,
+            "ARM64"
+        );
+        assert_eq!(
+            windows_native_usb(None, true),
+            S::Unsupported,
+            "unknown build"
+        );
+        assert_eq!(S::Supported.refusal(), None);
+        assert_eq!(
+            S::NotQualified.refusal(),
+            Some(NativeUsbComponentState::NotQualifiedOs.guidance(DeckPlatform::Windows))
+        );
+        assert!(S::Unsupported.refusal().is_some());
+    }
+
+    #[test]
+    fn the_installer_withholds_usb_support_exactly_where_it_is_not_qualified() {
+        let wxs = include_str!("../../../packaging/windows-deck/wix/ArcenDeck.wxs");
+        let gate = format!(
+            "<Level Value=\"0\" Condition=\"ARCENWINDOWSBUILD &lt; {WINDOWS_11_FIRST_BUILD}\" />"
+        );
+        assert_eq!(
+            wxs.contains(&gate),
+            !NATIVE_USB_QUALIFIED_ON_WINDOWS_10,
+            "{gate}"
+        );
+    }
+
+    #[test]
+    fn the_unsupported_wording_names_the_system_usb_forwarding_needs() {
+        let state = NativeUsbComponentState::UnsupportedOs;
+        let words = format!(
+            "{} {}",
+            state.action_label(DeckPlatform::Windows),
+            state.guidance(DeckPlatform::Windows)
+        );
+        // Lifting the switch makes Windows 10 22H2 enough: say so then.
+        assert_eq!(
+            words.contains("Windows 11"),
+            !NATIVE_USB_QUALIFIED_ON_WINDOWS_10,
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn an_unqualified_system_is_greyed_with_its_reason_and_nothing_to_click() {
+        let state = NativeUsbComponentState::NotQualifiedOs;
+        assert!(!state.is_ready() && !state.is_running() && !state.offers_action());
+        assert_eq!(state.action(), NativeComponentAction::Recheck);
+        assert_eq!(
+            state.guidance(DeckPlatform::Windows),
+            "USB forwarding and Native tablet are not yet qualified on Windows 10, so this PC \
+             does not offer them. They need Windows 11 on an x64 PC for now; Tablet support \
+             still works."
+        );
     }
 }

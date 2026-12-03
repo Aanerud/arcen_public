@@ -74,8 +74,16 @@
     {
       "package": "arcen-pier-linux",
       "dependency_kind": "normal",
-      "contracts": ["runtime", "session_health", "sink", "support_bundle", "usb_forward"],
+      "contracts": ["rotating_file", "runtime", "session_health", "sink", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
+      "production_uses": [
+        {
+          "id": "named-stalled-monitor",
+          "gate": 6,
+          "symbol": "stalled_stream",
+          "reason": "Every Pier names the monitor a stalled-stream HEALTH_CRITICAL is about (#500) from the shared MonitorRates, so the event reports that monitor and its rate, not the session total against total + 1."
+        }
+      ],
       "paths": [
         {
           "id": "linux-xorg-grading",
@@ -133,6 +141,14 @@
       "dependency_kind": "normal",
       "contracts": ["runtime", "sampler", "session_health", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
+      "production_uses": [
+        {
+          "id": "named-stalled-monitor",
+          "gate": 6,
+          "symbol": "stalled_stream",
+          "reason": "Every Pier names the monitor a stalled-stream HEALTH_CRITICAL is about (#500) from the shared MonitorRates, so the event reports that monitor and its rate, not the session total against total + 1."
+        }
+      ],
       "paths": [
         {
           "id": "macos-pier-session",
@@ -176,6 +192,14 @@
       "dependency_kind": "normal",
       "contracts": ["runtime", "session_health", "sink", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
+      "production_uses": [
+        {
+          "id": "named-stalled-monitor",
+          "gate": 6,
+          "symbol": "stalled_stream",
+          "reason": "Every Pier names the monitor a stalled-stream HEALTH_CRITICAL is about (#500) from the shared MonitorRates, so the event reports that monitor and its rate, not the session total against total + 1."
+        }
+      ],
       "paths": [
         {
           "id": "windows-grading",

@@ -647,6 +647,12 @@
           "reason": "Every Pier drives live bitrate changes through the shared transport-aware controller instead of a host-local rule."
         },
         {
+          "id": "host-rate-governor-encoder-load",
+          "gate": 6,
+          "symbol": "EncoderLoad",
+          "reason": "Every Pier's frame-rate governor lowers a follow-display rate only on the encode loop's own proof that it is the bottleneck (busy_ms, missed deadlines; #498), never on frame counts or an uneven capture cadence."
+        },
+        {
           "id": "adaptive-rate-priority",
           "gate": 7,
           "symbol": "operational_rate_control_policy",
@@ -925,6 +931,12 @@
           "reason": "Every Pier drives live bitrate changes through the shared transport-aware controller instead of a host-local rule."
         },
         {
+          "id": "host-rate-governor-encoder-load",
+          "gate": 6,
+          "symbol": "EncoderLoad",
+          "reason": "Every Pier's frame-rate governor lowers a follow-display rate only on the encode loop's own proof that it is the bottleneck (busy_ms, missed deadlines; #498), never on frame counts or an uneven capture cadence."
+        },
+        {
           "id": "adaptive-rate-priority",
           "gate": 7,
           "symbol": "operational_rate_control_policy",
@@ -1083,6 +1095,12 @@
           "gate": 6,
           "symbol": "RateController",
           "reason": "Every Pier drives live bitrate changes through the shared transport-aware controller instead of a host-local rule."
+        },
+        {
+          "id": "host-rate-governor-encoder-load",
+          "gate": 6,
+          "symbol": "EncoderLoad",
+          "reason": "Every Pier's frame-rate governor lowers a follow-display rate only on the encode loop's own proof that it is the bottleneck (busy_ms, missed deadlines; #498), never on frame counts or an uneven capture cadence."
         },
         {
           "id": "adaptive-rate-priority",

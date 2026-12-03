@@ -132,6 +132,16 @@ pub enum MacSystemChord {
     Dock,
 }
 
+/// Whether a session window that lost the keyboard focus with `held` down
+/// most likely lost it to a system chord the Deck did not take: every chord
+/// above holds ⌘ (⌘Tab, ⌘Space, the screenshots) or ⌃ (⌃← and ⌃→ change
+/// the Space, ⌃↑ and ⌃↓ open Mission Control). A Deck without the tap asks
+/// once whether to send them (Settings › Input) when this is so.
+#[must_use]
+pub const fn focus_lost_to_system_chord(held: MacTapModifiers) -> bool {
+    held.command || held.control
+}
+
 impl MacSystemChord {
     /// The system chord a key press is, if any. Exact modifier sets only:
     /// ⌃⌥← is not ⌃← and stays an ordinary key.
@@ -276,6 +286,15 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn a_focus_lost_with_command_or_control_held_is_a_system_chord() {
+        assert!(focus_lost_to_system_chord(CMD));
+        // ⌃← and ⌃→ change the Deck Mac's own Space.
+        assert!(focus_lost_to_system_chord(CTRL));
+        assert!(!focus_lost_to_system_chord(held(false, false, true, true)));
+        assert!(!focus_lost_to_system_chord(MacTapModifiers::default()));
     }
 
     #[test]

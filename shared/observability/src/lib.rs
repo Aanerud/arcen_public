@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+pub mod rotating_file;
 mod runtime;
 mod sampler;
 mod service_health;
@@ -31,7 +32,8 @@ pub use session_health::monitor_rates::{
 };
 pub use session_health::{
     ContentEvidence, HealthObservation, HostCounters, SessionHealth, health_state_message,
-    health_stats_with_path, log_governed_frame_rate,
+    health_stats_with_path, insert_health_value_context, insert_unpresented_counts,
+    log_governed_frame_rate,
 };
 pub use sink::{
     BoundedSink, DeliveryOutcome, Sink, SinkBuildError, SinkError, SinkLossClass, SinkLossDelta,

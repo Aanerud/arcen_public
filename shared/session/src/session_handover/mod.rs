@@ -313,6 +313,7 @@ impl RemoteAttachment {
         match self.foreign_client() {
             ForeignClient::Attached => GuestLayoutPolicy::Shown(ShownBecause::ClientAttached),
             ForeignClient::Unknown => GuestLayoutPolicy::Shown(ShownBecause::ClientUnknown),
+            ForeignClient::Leaving => GuestLayoutPolicy::Shown(ShownBecause::ClientLeaving),
             ForeignClient::Absent => GuestLayoutPolicy::ApplyOnAttach,
         }
     }
