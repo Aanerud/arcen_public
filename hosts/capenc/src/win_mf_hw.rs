@@ -966,7 +966,7 @@ pub(crate) fn run(opts: &RunOpts<'_>) -> i32 {
                  avg_conversion_ms={:.2} max_conversion_ms={:.2} kbps={} capture_new={} \
                  capture_empty={} timeout={} cursor_only={} pointer_updates={} \
                  encode_submitted={} encode_skipped_no_new={} capture_superseded={} \
-                 backend=media-foundation-hw",
+                 busy_ms={} backend=media-foundation-hw",
                 stats.encoded,
                 stats.captured,
                 stats.encode_ms_sum / encoded,
@@ -982,6 +982,7 @@ pub(crate) fn run(opts: &RunOpts<'_>) -> i32 {
                 stats.encoded,
                 stats.skipped_no_new,
                 source.take_raw_frames_superseded(),
+                crate::busy_ms(&[stats.encode_ms_sum, stats.convert_ms_sum]),
             ));
             stats = SecondStats::default();
             dbg = (0, 0, 0);

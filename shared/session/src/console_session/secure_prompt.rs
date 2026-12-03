@@ -13,9 +13,11 @@
 //! that desktop and replays the agent's input there. This module holds every
 //! decision of that arrangement that needs no operating system:
 //!
-//! * which phase the session is in ([`prompt_phase`]) and what capture,
-//!   input and desk-privacy proof do in it ([`capture_source`],
-//!   [`input_route`], [`desk_input_check`]);
+//! * which phase the session is in ([`prompt_phase`]), including whether
+//!   the secure desktop shows a prompt or Windows' own sign-in screen
+//!   ([`InputDesktop::secure`]), and what capture, input and desk-privacy
+//!   proof do in it ([`capture_source`], [`input_route`],
+//!   [`desk_input_check`]);
 //! * the frame feed the bridge writes and the capture engine reads
 //!   ([`FeedHeader`], [`crop_plan`], the sequence lock [`seqlock_read`] and
 //!   the bridge's liveness [`HeartbeatWatch`], [`FeedVerdict`]);
@@ -37,6 +39,89 @@ pub enum InputDesktop {
     Secure,
     /// Not known (not read yet, or the read failed).
     Unknown,
+    /// The secure desktop showing Windows' own sign-in UI and nothing else
+    /// before the session has reached its own desktop: the welcome screen
+    /// of a sign-in that is completing. Not a prompt (#502).
+    SignInScreen,
+    /// The secure desktop showing Windows' own sign-in UI and nothing else
+    /// after the session has reached its own desktop: the security options
+    /// (Ctrl+Alt+Del: Lock, Switch user, Sign out, Task Manager, Cancel).
+    /// Served and answered as a prompt, but not named as one (#502).
+    WindowsSecurity,
+}
+
+/// What runs on the secure desktop in the session, as the bridge reads the
+/// session's processes ([`secure_desktop_ui`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecureDesktopProcesses {
+    /// The consent UI of a User Account Control prompt (`consent.exe`).
+    pub consent_ui: bool,
+    /// Windows' sign-in UI (`LogonUI.exe`): the sign-in, welcome, lock and
+    /// security-options screens.
+    pub sign_in_ui: bool,
+}
+
+impl SecureDesktopProcesses {
+    /// Counts one process [`secure_desktop_ui`] identified.
+    pub fn note(&mut self, ui: SecureDesktopUi) {
+        match ui {
+            SecureDesktopUi::Consent => self.consent_ui = true,
+            SecureDesktopUi::SignIn => self.sign_in_ui = true,
+        }
+    }
+
+    /// Whether these processes put a secure desktop in front of a session
+    /// that is unlocked and has reached its own desktop, for a reader that
+    /// cannot open the session's input desktop (the Windows service, as a
+    /// Deck leaves; #529): the consent UI is a prompt, and the sign-in UI of
+    /// such a session is its security options.
+    #[must_use]
+    pub const fn secure_desktop_up(self) -> bool {
+        self.consent_ui || self.sign_in_ui
+    }
+}
+
+/// A process of Windows' own secure-desktop UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureDesktopUi {
+    /// `consent.exe`, the User Account Control prompt.
+    Consent,
+    /// `LogonUI.exe`, the sign-in, lock and security-options screens.
+    SignIn,
+}
+
+/// The `LocalSystem` account's SID.
+pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+
+/// Which of Windows' secure-desktop UIs a process is, from its full image
+/// path, its token user's SID and the system directory
+/// (`GetSystemDirectoryW`): `consent.exe` or `LogonUI.exe` in that
+/// directory (compared case-insensitively), run as `LocalSystem`. Anything
+/// else is neither, also a process of the user that takes either name, and
+/// a caller counts a process it cannot read as neither.
+#[must_use]
+pub fn secure_desktop_ui(
+    image_path: &str,
+    user_sid: &str,
+    system_directory: &str,
+) -> Option<SecureDesktopUi> {
+    if user_sid != LOCAL_SYSTEM_SID {
+        return None;
+    }
+    let directory = system_directory.trim_end_matches('\\');
+    if directory.is_empty() {
+        return None;
+    }
+    [
+        ("consent.exe", SecureDesktopUi::Consent),
+        ("LogonUI.exe", SecureDesktopUi::SignIn),
+    ]
+    .into_iter()
+    .find(|(name, _)| {
+        image_path.len() == directory.len() + 1 + name.len()
+            && image_path.eq_ignore_ascii_case(&format!("{directory}\\{name}"))
+    })
+    .map(|(_, ui)| ui)
 }
 
 impl InputDesktop {
@@ -55,11 +140,41 @@ impl InputDesktop {
         }
     }
 
+    /// The secure desktop, told apart by what runs on it and by whether the
+    /// session has reached its own desktop since the bridge started
+    /// (`reached_desktop`). Wherever the consent UI runs it is a prompt,
+    /// the Deck's to answer, even while the sign-in UI has not exited yet.
+    /// Where only the sign-in UI runs it is the sign-in of a session that
+    /// has not reached its desktop yet ([`Self::SignInScreen`]), or, once it
+    /// has, the security options ([`Self::WindowsSecurity`]). With neither
+    /// found it stays a prompt, as before the processes were read (#449).
+    #[must_use]
+    pub const fn secure(processes: SecureDesktopProcesses, reached_desktop: bool) -> Self {
+        if !processes.sign_in_ui || processes.consent_ui {
+            Self::Secure
+        } else if reached_desktop {
+            Self::WindowsSecurity
+        } else {
+            Self::SignInScreen
+        }
+    }
+
+    /// Whether this is a desktop only the system may open.
+    #[must_use]
+    pub const fn is_secure(self) -> bool {
+        matches!(
+            self,
+            Self::Secure | Self::SignInScreen | Self::WindowsSecurity
+        )
+    }
+
     const fn code(self) -> u32 {
         match self {
             Self::Unknown => 0,
             Self::Default => 1,
             Self::Secure => 2,
+            Self::SignInScreen => 3,
+            Self::WindowsSecurity => 4,
         }
     }
 
@@ -68,6 +183,8 @@ impl InputDesktop {
             0 => Some(Self::Unknown),
             1 => Some(Self::Default),
             2 => Some(Self::Secure),
+            3 => Some(Self::SignInScreen),
+            4 => Some(Self::WindowsSecurity),
             _ => None,
         }
     }
@@ -85,6 +202,34 @@ pub enum PromptPhase {
     Locked,
     /// Nothing is known: the agent and capture behave as without a bridge.
     Unknown,
+    /// A session that has not reached its own desktop yet shows Windows'
+    /// sign-in UI: the welcome screen of a sign-in that is completing, not a
+    /// prompt (#502). Nothing is copied or replayed and the Deck is told of
+    /// no prompt; the desk's input is proved and held as for a prompt.
+    SignIn,
+    /// An unlocked session shows Windows' security options (Ctrl+Alt+Del).
+    /// Served and answered from the Deck as a prompt is, with the same desk
+    /// privacy, but the Deck is not told Windows asks for permission (#502).
+    WindowsSecurity,
+}
+
+impl PromptPhase {
+    /// Whether the bridge serves the secure desktop to the Deck in this
+    /// phase: copies it, and replays the Deck's input on it.
+    #[must_use]
+    pub const fn serves_secure_desktop(self) -> bool {
+        matches!(self, Self::SecurePrompt | Self::WindowsSecurity)
+    }
+
+    /// Whether a secure desktop has the input of the unlocked session: the
+    /// bridge holds the desk's input there when desk privacy asks.
+    #[must_use]
+    pub const fn secure_desktop_has_input(self) -> bool {
+        matches!(
+            self,
+            Self::SecurePrompt | Self::WindowsSecurity | Self::SignIn
+        )
+    }
 }
 
 /// The phase for what the bridge read.
@@ -96,6 +241,8 @@ pub const fn prompt_phase(desktop: InputDesktop, session_locked: bool) -> Prompt
     match desktop {
         InputDesktop::Default => PromptPhase::Desktop,
         InputDesktop::Secure => PromptPhase::SecurePrompt,
+        InputDesktop::SignInScreen => PromptPhase::SignIn,
+        InputDesktop::WindowsSecurity => PromptPhase::WindowsSecurity,
         InputDesktop::Unknown => PromptPhase::Unknown,
     }
 }
@@ -120,8 +267,13 @@ pub enum CaptureSource {
 pub const fn capture_source(phase: PromptPhase, feed_covers_output: bool) -> CaptureSource {
     match phase {
         PromptPhase::Desktop | PromptPhase::Unknown => CaptureSource::Desktop,
-        PromptPhase::SecurePrompt if feed_covers_output => CaptureSource::SecureFeed,
-        PromptPhase::SecurePrompt | PromptPhase::Locked => CaptureSource::HoldLastFrame,
+        PromptPhase::SecurePrompt | PromptPhase::WindowsSecurity if feed_covers_output => {
+            CaptureSource::SecureFeed
+        }
+        PromptPhase::SecurePrompt
+        | PromptPhase::WindowsSecurity
+        | PromptPhase::SignIn
+        | PromptPhase::Locked => CaptureSource::HoldLastFrame,
     }
 }
 
@@ -141,8 +293,13 @@ pub enum InputRoute {
 pub const fn input_route(phase: PromptPhase, bridge_connected: bool) -> InputRoute {
     match phase {
         PromptPhase::Desktop | PromptPhase::Unknown => InputRoute::Desktop,
-        PromptPhase::SecurePrompt if bridge_connected => InputRoute::SecureBridge,
-        PromptPhase::SecurePrompt | PromptPhase::Locked => InputRoute::Drop,
+        PromptPhase::SecurePrompt | PromptPhase::WindowsSecurity if bridge_connected => {
+            InputRoute::SecureBridge
+        }
+        PromptPhase::SecurePrompt
+        | PromptPhase::WindowsSecurity
+        | PromptPhase::SignIn
+        | PromptPhase::Locked => InputRoute::Drop,
     }
 }
 
@@ -164,14 +321,20 @@ pub enum DeskInputCheck {
 pub const BRIDGE_HOOK_SETTLE_MS: u64 = 3_000;
 
 /// How the desk's input is proved in `phase`. `prompt_age_ms` is how long
-/// the agent has seen this prompt.
+/// the agent has seen this secure desktop: a prompt, the security options or
+/// a sign-in screen each take the input from the agent's hooks, so the
+/// bridge holds the desk on all of them.
 #[must_use]
 pub const fn desk_input_check(phase: PromptPhase, prompt_age_ms: u64) -> DeskInputCheck {
     match phase {
-        PromptPhase::SecurePrompt if prompt_age_ms < BRIDGE_HOOK_SETTLE_MS => {
+        PromptPhase::SecurePrompt | PromptPhase::WindowsSecurity | PromptPhase::SignIn
+            if prompt_age_ms < BRIDGE_HOOK_SETTLE_MS =>
+        {
             DeskInputCheck::Settling
         }
-        PromptPhase::SecurePrompt => DeskInputCheck::Bridge,
+        PromptPhase::SecurePrompt | PromptPhase::WindowsSecurity | PromptPhase::SignIn => {
+            DeskInputCheck::Bridge
+        }
         PromptPhase::Desktop | PromptPhase::Unknown | PromptPhase::Locked => {
             DeskInputCheck::AgentCanary
         }
@@ -248,13 +411,20 @@ impl HostNotice {
 /// The notice for the session now: `phase` as the agent reads the bridge,
 /// `secure_desktop_has_input` whether the user's desktop has lost the input
 /// to a desktop the agent cannot open. A locked session names nothing: it
-/// ends or holds the attachment (ADR 0025 §4).
+/// ends or holds the attachment (ADR 0025 §4). Nor do Windows' own sign-in
+/// UI screens: the welcome screen of a sign-in asks the Deck nothing, and
+/// the security options are shown and answered as they are, not as a
+/// request for permission (#502).
 #[must_use]
 pub const fn host_notice(phase: PromptPhase, secure_desktop_has_input: bool) -> Option<HostNotice> {
     match phase {
         PromptPhase::SecurePrompt => Some(HostNotice::SecurePrompt),
         PromptPhase::Unknown if secure_desktop_has_input => Some(HostNotice::SecurePromptUnserved),
-        PromptPhase::Desktop | PromptPhase::Locked | PromptPhase::Unknown => None,
+        PromptPhase::Desktop
+        | PromptPhase::Locked
+        | PromptPhase::SignIn
+        | PromptPhase::WindowsSecurity
+        | PromptPhase::Unknown => None,
     }
 }
 
@@ -962,6 +1132,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn either_secure_desktop_ui_in_a_signed_in_session_puts_a_secure_desktop_up() {
+        let mut found = SecureDesktopProcesses::default();
+        assert!(!found.secure_desktop_up());
+        found.note(SecureDesktopUi::SignIn);
+        assert!(found.secure_desktop_up());
+        // A User Account Control prompt is a secure desktop like the
+        // security options (#529).
+        let mut found = SecureDesktopProcesses::default();
+        found.note(SecureDesktopUi::Consent);
+        assert!(found.secure_desktop_up());
+    }
+
+    #[test]
     fn a_secure_desktop_over_an_unlocked_session_is_a_prompt() {
         assert_eq!(InputDesktop::from_name("Default"), InputDesktop::Default);
         assert_eq!(InputDesktop::from_name("default"), InputDesktop::Default);
@@ -1031,6 +1214,178 @@ mod tests {
             desk_input_check(PromptPhase::Desktop, 0),
             DeskInputCheck::AgentCanary
         );
+    }
+
+    const LOGON_UI_ONLY: SecureDesktopProcesses = SecureDesktopProcesses {
+        consent_ui: false,
+        sign_in_ui: true,
+    };
+
+    #[test]
+    fn a_first_sign_in_is_not_a_prompt() {
+        // #502: a cold sign-in from the Deck (`cp_first_login`) leaves an
+        // unlocked session on the Winlogon desktop while LogonUI shows the
+        // welcome screen, before the session has reached its desktop; the
+        // bridge copied it as a consent prompt.
+        let sign_in = InputDesktop::secure(LOGON_UI_ONLY, false);
+        assert_eq!(sign_in, InputDesktop::SignInScreen);
+        assert!(sign_in.is_secure());
+        assert_eq!(prompt_phase(sign_in, false), PromptPhase::SignIn);
+        assert!(!PromptPhase::SignIn.serves_secure_desktop());
+        assert!(PromptPhase::SignIn.secure_desktop_has_input());
+        assert_eq!(
+            capture_source(PromptPhase::SignIn, true),
+            CaptureSource::HoldLastFrame
+        );
+        assert_eq!(input_route(PromptPhase::SignIn, true), InputRoute::Drop);
+        assert_eq!(host_notice(PromptPhase::SignIn, true), None);
+        // Desk privacy is proved and held as for a prompt.
+        assert_eq!(
+            desk_input_check(PromptPhase::SignIn, 0),
+            DeskInputCheck::Settling
+        );
+        assert_eq!(
+            desk_input_check(PromptPhase::SignIn, BRIDGE_HOOK_SETTLE_MS),
+            DeskInputCheck::Bridge
+        );
+        let mut bytes = [0_u8; FEED_HEADER_BYTES];
+        let header = FeedHeader {
+            desktop: InputDesktop::SignInScreen,
+            ..header(None)
+        };
+        header.encode_into(&mut bytes);
+        let decoded = FeedHeader::decode(&bytes).expect("decodes");
+        assert_eq!(decoded, header);
+        assert_eq!(decoded.phase(), PromptPhase::SignIn);
+    }
+
+    #[test]
+    fn ctrl_alt_del_in_an_unlocked_session_is_answered_from_the_deck() {
+        // Security options (Lock, Switch user, Sign out, Task Manager,
+        // Cancel) over a session that has reached its desktop: served and
+        // answered as before #502, with the same desk privacy, but not
+        // named as Windows asking for permission.
+        let options = InputDesktop::secure(LOGON_UI_ONLY, true);
+        assert_eq!(options, InputDesktop::WindowsSecurity);
+        assert!(options.is_secure());
+        let phase = prompt_phase(options, false);
+        assert_eq!(phase, PromptPhase::WindowsSecurity);
+        assert!(phase.serves_secure_desktop());
+        assert_eq!(capture_source(phase, true), CaptureSource::SecureFeed);
+        assert_eq!(capture_source(phase, false), CaptureSource::HoldLastFrame);
+        assert_eq!(input_route(phase, true), InputRoute::SecureBridge);
+        assert_eq!(input_route(phase, false), InputRoute::Drop);
+        assert_eq!(desk_input_check(phase, 0), DeskInputCheck::Settling);
+        assert_eq!(
+            desk_input_check(phase, BRIDGE_HOOK_SETTLE_MS),
+            DeskInputCheck::Bridge
+        );
+        assert_eq!(host_notice(phase, true), None);
+        let mut bytes = [0_u8; FEED_HEADER_BYTES];
+        let header = FeedHeader {
+            desktop: InputDesktop::WindowsSecurity,
+            ..header(None)
+        };
+        header.encode_into(&mut bytes);
+        assert_eq!(
+            FeedHeader::decode(&bytes).expect("decodes").phase(),
+            PromptPhase::WindowsSecurity
+        );
+
+        // The consent UI makes it a prompt, also while LogonUI is still
+        // exiting; with neither found it stays a prompt, as before (#449).
+        for reached_desktop in [false, true] {
+            for processes in [
+                SecureDesktopProcesses {
+                    consent_ui: true,
+                    sign_in_ui: true,
+                },
+                SecureDesktopProcesses {
+                    consent_ui: true,
+                    sign_in_ui: false,
+                },
+                SecureDesktopProcesses::default(),
+            ] {
+                let desktop = InputDesktop::secure(processes, reached_desktop);
+                assert_eq!(desktop, InputDesktop::Secure, "{processes:?}");
+                let phase = prompt_phase(desktop, false);
+                assert_eq!(phase, PromptPhase::SecurePrompt);
+                assert!(phase.serves_secure_desktop());
+                assert_eq!(host_notice(phase, true), Some(HostNotice::SecurePrompt));
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_session_stays_locked_whatever_the_secure_desktop_shows() {
+        for reached_desktop in [false, true] {
+            for processes in [
+                LOGON_UI_ONLY,
+                SecureDesktopProcesses {
+                    consent_ui: true,
+                    sign_in_ui: true,
+                },
+                SecureDesktopProcesses::default(),
+            ] {
+                let desktop = InputDesktop::secure(processes, reached_desktop);
+                let phase = prompt_phase(desktop, true);
+                assert_eq!(phase, PromptPhase::Locked);
+                assert!(!phase.serves_secure_desktop());
+                assert_eq!(input_route(phase, true), InputRoute::Drop);
+                assert_eq!(capture_source(phase, true), CaptureSource::HoldLastFrame);
+                assert_eq!(host_notice(phase, true), None);
+            }
+        }
+    }
+
+    #[test]
+    fn only_windows_own_secure_desktop_ui_running_as_local_system_counts() {
+        let system = r"C:\Windows\system32";
+        assert_eq!(
+            secure_desktop_ui(r"C:\Windows\System32\consent.exe", LOCAL_SYSTEM_SID, system),
+            Some(SecureDesktopUi::Consent)
+        );
+        assert_eq!(
+            secure_desktop_ui(
+                r"c:\windows\system32\LOGONUI.EXE",
+                LOCAL_SYSTEM_SID,
+                r"C:\Windows\System32\"
+            ),
+            Some(SecureDesktopUi::SignIn)
+        );
+        // A user's process that takes either name, from elsewhere or as
+        // the user, and anything unread, counts as neither.
+        for (image, sid, directory) in [
+            (r"C:\Users\alice\consent.exe", LOCAL_SYSTEM_SID, system),
+            (
+                r"C:\Windows\System32\LogonUI.exe",
+                "S-1-5-21-1-2-3-1001",
+                system,
+            ),
+            (
+                r"C:\Windows\System32\sub\LogonUI.exe",
+                LOCAL_SYSTEM_SID,
+                system,
+            ),
+            (
+                r"C:\Windows\System32\LogonUI.exe.evil",
+                LOCAL_SYSTEM_SID,
+                system,
+            ),
+            (r"C:\Windows\System32\cmd.exe", LOCAL_SYSTEM_SID, system),
+            ("", LOCAL_SYSTEM_SID, system),
+            (r"C:\Windows\System32\consent.exe", "", system),
+            (r"\consent.exe", LOCAL_SYSTEM_SID, ""),
+        ] {
+            assert_eq!(
+                secure_desktop_ui(image, sid, directory),
+                None,
+                "{image} {sid}"
+            );
+        }
+        let mut found = SecureDesktopProcesses::default();
+        found.note(SecureDesktopUi::SignIn);
+        assert_eq!(found, LOGON_UI_ONLY);
     }
 
     fn header(frame: Option<FeedFrame>) -> FeedHeader {

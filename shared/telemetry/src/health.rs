@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Pure `QoS` assessment and caller-clocked health hysteresis.
+//!
+//! # Frame rate is judged against the content, never the nominal rate
+//!
+//! A Pier sends a frame only when its content changed (Keel's damage gate,
+//! with a keepalive at least once a second), so a sent rate below the
+//! session's target is the expected state of a still or slowly changing
+//! desktop, and is never on its own evidence of a fault. Frame rate is
+//! judged against what the content offered ([`QosSample::fps_content`],
+//! [`fps_expected`]), and a shortfall counts only when it is larger than the
+//! window's counting noise: content and sent frames are counted at different
+//! instants, so a few frames a second either side of a window boundary is
+//! measurement, not degradation ([`FPS_DEGRADED_MIN_SHORTFALL`],
+//! [`FPS_CRITICAL_MIN_SHORTFALL`]). The same rule holds for the host's
+//! frame-rate governor (`arcen_media::video::HostRateGovernor`, which lowers
+//! a rate only on proof that the encoder is busy) and for anything a Deck
+//! shows as a frame rate. New frame-rate checks follow it: compare with the
+//! content rate where the pipeline proves one, and allow for the counting
+//! noise.
 
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -52,6 +70,10 @@ pub struct QosSample {
     /// makes the window critical, as a silent single monitor is. `None` (or
     /// zero) where the Pier has no per-stream counts.
     pub fps_stalled_streams: Option<u32>,
+    /// The first of [`Self::fps_stalled_streams`], named, so the event a
+    /// stalled window raises says which monitor stalled. `None` where the
+    /// Pier does not name its streams.
+    pub stalled_stream: Option<StalledStream>,
     /// FPS is inside a stream start/resume/recovery grace window.
     pub fps_warmup: bool,
     /// Estimated path bandwidth.
@@ -110,6 +132,80 @@ pub struct QosSample {
     pub input_events: Option<u64>,
     /// Consecutive missed health intervals.
     pub heartbeat_misses: Option<u32>,
+}
+
+/// A stream (monitor) that sent no frame in a window while its content
+/// changed ([`QosSample::fps_stalled_streams`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StalledStream {
+    /// The stream's session monitor id.
+    pub session_monitor_id: u16,
+    /// Changed frames per second its capture proved; `None` when unproven
+    /// (an unproven stream that sends nothing is a stall, as every Pier
+    /// sends a still monitor its keepalive).
+    pub fps_content: Option<u32>,
+}
+
+/// Which frame-rate rule judged a window, for the `fps_rule` field of a
+/// health event: the same `value` and `threshold` mean different things
+/// under each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpsRule {
+    /// One stream sent nothing while its content changed
+    /// ([`QosSample::fps_stalled_streams`]): `value` is that stream's rate
+    /// (zero) and `threshold` the one frame that would have passed.
+    StalledStream,
+    /// Nothing was delivered at all: judged against the target.
+    Silent,
+    /// Judged against the changed-content rate the source proved, below the
+    /// target ([`QosSample::fps_content`]).
+    Content,
+    /// Judged against the target: the content rate is unproven, or at least
+    /// the target.
+    Target,
+}
+
+impl FpsRule {
+    /// Stable log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::StalledStream => "stalled_stream",
+            Self::Silent => "silent",
+            Self::Content => "content",
+            Self::Target => "target",
+        }
+    }
+}
+
+/// The rule [`assess_health`] judges a sample's frame rate by, or `None`
+/// when frame rate cannot be judged.
+#[must_use]
+pub fn fps_rule(sample: &QosSample) -> Option<FpsRule> {
+    let target = sample.fps_target.filter(|target| *target != 0)?;
+    Some(if stalled_stream(sample) {
+        FpsRule::StalledStream
+    } else if silent_window(sample) {
+        FpsRule::Silent
+    } else if sample.fps_content.is_some_and(|content| content < target) {
+        FpsRule::Content
+    } else {
+        FpsRule::Target
+    })
+}
+
+/// The frame rate a health event reports as its `value`: the window's rate,
+/// or under [`FpsRule::StalledStream`] the stalled stream's, which sent
+/// nothing (the window's total includes the streams that did, and once read
+/// as "one frame short").
+#[must_use]
+pub fn fps_value(sample: &QosSample) -> u32 {
+    if stalled_stream(sample) {
+        0
+    } else {
+        sample.fps_actual.unwrap_or(0)
+    }
 }
 
 /// Validated health thresholds.
@@ -361,6 +457,21 @@ pub enum HealthCause {
     Heartbeat,
 }
 
+impl HealthCause {
+    /// The unit of the `value` (and `threshold`) a health event reports for
+    /// this cause, for its `value_unit` field: `loss` and `unpresented` are
+    /// basis points (500 is 5 %), never frames or percent.
+    #[must_use]
+    pub const fn value_unit(self) -> &'static str {
+        match self {
+            Self::Fps => "fps",
+            Self::Rtt | Self::InputLatency => "ms",
+            Self::Loss => "basis_points",
+            Self::Heartbeat => "misses",
+        }
+    }
+}
+
 /// State and cause for one side of a session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthSide {
@@ -548,13 +659,21 @@ pub fn fps_threshold(sample: &QosSample, targets: &QosTargets, state: HealthStat
         let by_percent = u64::from(expected)
             .saturating_mul(u64::from(percent))
             .div_ceil(100);
+        let silent = silent_window(sample);
+        let noise = if silent {
+            // A silent window is judged on the quantisation slack alone.
+            per_streams(sample, FPS_QUANTISATION_SLACK)
+        } else {
+            per_streams(sample, FPS_DEGRADED_MIN_SHORTFALL).saturating_sub(1)
+        };
         let threshold = u32::try_from(by_percent)
             .unwrap_or(u32::MAX)
-            .min(expected.saturating_sub(per_streams(sample, FPS_QUANTISATION_SLACK)));
+            .min(expected.saturating_sub(noise));
         if stalled_stream(sample) {
-            // Whatever the totals, a stalled stream fails the window.
-            threshold.max(sample.fps_actual.unwrap_or(0).saturating_add(1))
-        } else if critical && !silent_window(sample) {
+            // Judged on the stalled stream ([`fps_value`]): any frame passes.
+            return 1;
+        }
+        let threshold = if critical && !silent {
             // Critical needs a shortfall of the floor or more: a rate of
             // `expected - floor` fails, one frame more does not.
             threshold.min(
@@ -564,12 +683,18 @@ pub fn fps_threshold(sample: &QosSample, targets: &QosTargets, state: HealthStat
             )
         } else {
             threshold
-        }
+        };
+        // A rate of zero is a silent window, which fails whenever the target
+        // is more than the quantisation slack, however small the shortfall.
+        threshold.max(u32::from(
+            expected > per_streams(sample, FPS_QUANTISATION_SLACK),
+        ))
     })
 }
 
-/// Whole frames per second, per stream, a window may fall short of
-/// [`fps_expected`] by before it counts at all.
+/// Whole frames per second, per stream, of a window's shortfall that is
+/// counting, not delivery: the part of [`FPS_DEGRADED_MIN_SHORTFALL`] that
+/// also applies to a window that delivered nothing.
 ///
 /// Rates are integer frames per window, and content and sent frames are not
 /// counted at the same instant: at two changed frames a second, a frame
@@ -578,6 +703,21 @@ pub fn fps_threshold(sample: &QosSample, targets: &QosTargets, state: HealthStat
 /// shortfall. Each stream has its own boundary, so a two-monitor session
 /// has two frames of it.
 pub const FPS_QUANTISATION_SLACK: u32 = 1;
+
+/// Fewest whole frames per second, per stream, a window that still
+/// delivers must fall short of [`fps_expected`] by to be judged at all.
+///
+/// Keel-gated streams send on change, and the content and sent counts of a
+/// window are taken at different instants: a burst that lands across a
+/// window boundary, or two changes inside one frame interval (the newer
+/// supersedes the older, by design), reads as one or two frames short per
+/// stream. Seen live on a still Grading desktop, such windows raised
+/// `HEALTH_DEGRADED fps` about forty times an hour, two thirds of them less
+/// than five frames short ("27 against 28" on two monitors). At the usual
+/// content rates this changes nothing real: 24 fps content that delivers 21
+/// is three short and below 90 %, as before; at 60 the 90 % rule (six short)
+/// still decides first. A window that delivers nothing is judged without it.
+pub const FPS_DEGRADED_MIN_SHORTFALL: u32 = 3;
 
 /// Fewest whole frames per second, per stream, a window that still
 /// delivers must fall short of [`fps_expected`] by to be judged critical; a
@@ -615,8 +755,10 @@ fn assess_fps(sample: &QosSample, targets: &QosTargets, side: &mut SideAccumulat
         side.observe(HealthState::Critical, HealthCause::Fps);
         return;
     }
+    let within_noise =
+        expected.saturating_sub(actual) < per_streams(sample, FPS_DEGRADED_MIN_SHORTFALL);
     if actual.saturating_add(per_streams(sample, FPS_QUANTISATION_SLACK)) >= expected
-        || (!silent && idle_content(sample))
+        || (!silent && (within_noise || idle_content(sample)))
     {
         side.observe(HealthState::Ok, HealthCause::Fps);
         return;
@@ -1406,14 +1548,20 @@ mod tests {
     fn a_small_low_motion_shortfall_is_degraded_never_critical() {
         let targets = QosTargets::default();
         // Seen live (#463): 3 sent of 5 changed frames, critical at a
-        // threshold of 4. Two frames short is uneven, not broken.
+        // threshold of 4. Two frames short is counting noise (#500); three
+        // short is uneven, not broken.
         let three_of_five = host_sample(3, 30, Some(5));
         assert_eq!(
             host_state(&three_of_five),
+            (Some(HealthState::Ok), Some(HealthCause::Fps))
+        );
+        let two_of_five = host_sample(2, 30, Some(5));
+        assert_eq!(
+            host_state(&two_of_five),
             (Some(HealthState::Degraded), Some(HealthCause::Fps))
         );
         assert_eq!(
-            fps_threshold(&three_of_five, &targets, HealthState::Critical),
+            fps_threshold(&two_of_five, &targets, HealthState::Critical),
             Some(1)
         );
         // Moving content that loses five frames a second or more still is.
@@ -1460,8 +1608,11 @@ mod tests {
                 (Some(HealthState::Critical), Some(HealthCause::Fps)),
                 "0 of {content} beside a keepalive"
             );
+            // Reported as the stalled monitor's rate against the one frame
+            // that would have passed (#500), never the pair's total.
+            assert_eq!(fps_rule(&pair), Some(FpsRule::StalledStream));
             let threshold = fps_threshold(&pair, &targets, HealthState::Critical).expect("judged");
-            assert!(1 < threshold, "the reported threshold fails the rate");
+            assert_eq!((fps_value(&pair), threshold), (0, 1));
             let unstalled = QosSample {
                 fps_stalled_streams: Some(0),
                 ..pair
@@ -1476,6 +1627,46 @@ mod tests {
             ..host_sample(1, 60, Some(6))
         };
         assert_ne!(host_state(&warming).0, Some(HealthState::Critical));
+    }
+
+    /// #500: `HEALTH_DEGRADED fps value 27 threshold 28` about forty times an
+    /// hour on a still two-monitor Grading desktop: two frames a second short
+    /// per stream, the counting noise of Keel-gated streams.
+    #[test]
+    fn counting_noise_is_not_degradation_and_real_shortfalls_still_are() {
+        let two = |actual, content| QosSample {
+            fps_streams: Some(2),
+            ..host_sample(actual, 60, Some(content))
+        };
+        assert_eq!(host_state(&two(27, 31)).0, Some(HealthState::Ok));
+        assert_eq!(host_state(&two(25, 31)).0, Some(HealthState::Degraded));
+        // One stream: film-rate judder and a 60 fps shortfall keep their
+        // thresholds (90 %, three and six frames short).
+        assert_eq!(
+            host_state(&host_sample(21, 24, Some(24))).0,
+            Some(HealthState::Degraded)
+        );
+        assert_eq!(
+            host_state(&host_sample(22, 24, Some(24))).0,
+            Some(HealthState::Ok)
+        );
+        assert_eq!(
+            host_state(&host_sample(53, 60, Some(60))).0,
+            Some(HealthState::Degraded)
+        );
+        assert_eq!(
+            host_state(&host_sample(26, 30, None)).0,
+            Some(HealthState::Degraded)
+        );
+        assert_eq!(fps_rule(&host_sample(26, 30, None)), Some(FpsRule::Target));
+        assert_eq!(
+            fps_rule(&host_sample(8, 30, Some(10))),
+            Some(FpsRule::Content)
+        );
+        assert_eq!(
+            fps_rule(&host_sample(0, 30, Some(10))),
+            Some(FpsRule::Silent)
+        );
     }
 
     #[test]
@@ -1579,14 +1770,14 @@ mod tests {
             fps_threshold(&critical, &targets, HealthState::Critical),
             Some(13)
         );
-        let degraded = host_sample(13, 30, Some(15));
+        let degraded = host_sample(12, 30, Some(15));
         assert_eq!(
             host_state(&degraded),
             (Some(HealthState::Degraded), Some(HealthCause::Fps))
         );
         assert_eq!(
             fps_threshold(&degraded, &targets, HealthState::Degraded),
-            Some(14)
+            Some(13)
         );
     }
 

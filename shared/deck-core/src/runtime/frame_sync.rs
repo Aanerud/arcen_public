@@ -122,6 +122,12 @@ impl<F> FrameSync<F> {
         (None, overflow)
     }
 
+    /// Frames held now, every monitor's: decoded, not yet published.
+    #[must_use]
+    pub fn held_frames(&self) -> usize {
+        self.held.len()
+    }
+
     /// The earliest instant a held frame falls due.
     #[must_use]
     pub fn next_due(&self) -> Option<Instant> {

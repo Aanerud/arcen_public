@@ -92,7 +92,7 @@ use arcen_media::{
     AppliedSize, LayoutBounds, LayoutRect, LogicalRect, MediaContractError, OriginPolicy,
     OutputIdentity, PhysicalSize, RegionContractError, RegionGeneration, RegionId, RegionPlacement,
     RegionSet, RequestedMonitor, RequestedMonitorTopology, Rotation, Scale120, SessionMonitorId,
-    TopologyGeneration, TopologyPlacementError, TransformConvention,
+    StreamPadding, TopologyGeneration, TopologyPlacementError, TransformConvention,
 };
 
 use crate::ui_scale::{OutputScaleFacts, WindowsUiScale, whole_millimetres};
@@ -132,6 +132,42 @@ pub struct OutputMode {
     pub refresh_hz: u32,
 }
 
+/// Whether an output listing `offered_hz` runs at the refresh a Deck names
+/// as `wanted_hz`: the same whole hertz, or one lower.
+///
+/// Windows enumerates refresh rates as whole hertz rounded down
+/// (`DEVMODEW::dmDisplayFrequency`): a 2560x1440 panel whose native timing
+/// runs at 59.951 Hz is offered as 2560x1440@59, while a Deck names its
+/// 60 Hz display (or a 59.94 Hz one) as 60 (#465).
+#[must_use]
+pub const fn same_refresh(offered_hz: u32, wanted_hz: u32) -> bool {
+    offered_hz == wanted_hz || offered_hz.saturating_add(1) == wanted_hz
+}
+
+/// Whether a fixed `offered` mode serves a Deck display of `wanted` exactly
+/// within one line, and the padding that takes: at the same refresh
+/// ([`same_refresh`]), either the Deck's size itself (padded only where it
+/// is odd) or the Deck's even size less one column, one row or both, which
+/// the stream pads back with black lines at the right and bottom
+/// ([`StreamPadding::to_even`]).
+///
+/// Every desktop pixel then reaches the Deck one to one, at the panel's own
+/// timing: nothing is scaled, on the stream or at the desk, and only the
+/// padding line is not the desktop's. A panel whose 60 Hz mode is
+/// 2560x1439, with 2560x1440 only at 30 Hz, serves a 2560x1440@60 display
+/// so (#499).
+#[must_use]
+pub fn exact_within_one_line(offered: OutputMode, wanted: OutputMode) -> Option<StreamPadding> {
+    if !same_refresh(offered.refresh_hz, wanted.refresh_hz) {
+        return None;
+    }
+    let padding = StreamPadding::to_even(offered.width, offered.height);
+    let size = (offered.width, offered.height);
+    (size == (wanted.width, wanted.height)
+        || padding.padded(offered.width, offered.height) == (wanted.width, wanted.height))
+        .then_some(padding)
+}
+
 /// How a physical output's drivable modes are bounded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputModeCapability {
@@ -168,30 +204,25 @@ impl OutputModeCapability {
     }
 
     /// The mode this output is driven at for a request of `wanted`: `wanted`
-    /// itself when the output offers it, else, on a fixed list, the same
-    /// size one hertz lower.
+    /// itself when the output offers it; else, on a fixed list, a mode that
+    /// serves it exactly within one line ([`exact_within_one_line`]): the
+    /// same size one hertz lower (#465), then a mode one line short at the
+    /// same hertz, then one line short one hertz lower (#499).
     ///
-    /// Windows enumerates refresh rates as whole hertz rounded down
-    /// (`DEVMODEW::dmDisplayFrequency`): a 2560x1440 panel whose native
-    /// timing runs at 59.951 Hz is offered as 2560x1440@59, while a Deck
-    /// names its 60 Hz display (or a 59.94 Hz one) as 60. Refusing that as
-    /// "no supported mode" showed Match My Layout as never exact on such a
-    /// panel (#465), although the same size was applied.
+    /// Refusing those as "no supported mode" showed Match My Layout as never
+    /// exact on such panels, although every desktop pixel reached the Deck.
     fn matching_mode(&self, wanted: OutputMode) -> Option<OutputMode> {
         match self {
-            Self::FixedModes(modes) => {
-                modes
-                    .iter()
-                    .copied()
-                    .find(|mode| *mode == wanted)
-                    .or_else(|| {
-                        modes.iter().copied().find(|mode| {
-                            mode.width == wanted.width
-                                && mode.height == wanted.height
-                                && mode.refresh_hz.checked_add(1) == Some(wanted.refresh_hz)
-                        })
-                    })
-            }
+            Self::FixedModes(modes) => modes
+                .iter()
+                .copied()
+                .filter(|mode| exact_within_one_line(*mode, wanted).is_some())
+                .min_by_key(|mode| {
+                    (
+                        (mode.width, mode.height) != (wanted.width, wanted.height),
+                        mode.refresh_hz != wanted.refresh_hz,
+                    )
+                }),
             Self::CustomTimingCapable { .. } => self.supports_custom(wanted).then_some(wanted),
         }
     }
@@ -324,6 +355,15 @@ pub enum WindowsTopologyError {
         /// or a custom-timing output), so a refusal says why.
         offered_refresh_hz: Vec<u32>,
     },
+    /// A monitor's output offers its size only one line short (#499), and
+    /// another monitor touches the edge the shorter desktop would lose.
+    LineShortBesideAnother {
+        client_display_id: String,
+        width: u32,
+        height: u32,
+        offered_width: u32,
+        offered_height: u32,
+    },
     /// A monitor's requested rotation exceeds its assigned output's
     /// capability.
     UnsupportedRotation {
@@ -360,6 +400,7 @@ impl From<TopologyPlacementError> for WindowsTopologyError {
 }
 
 impl std::fmt::Display for WindowsTopologyError {
+    #[allow(clippy::too_many_lines, reason = "one arm per refusal")]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptyInventory => {
@@ -419,6 +460,16 @@ impl std::fmt::Display for WindowsTopologyError {
                     write!(formatter, " (it offers {width}x{height} at {offered})")
                 }
             }
+            Self::LineShortBesideAnother {
+                client_display_id,
+                width,
+                height,
+                offered_width,
+                offered_height,
+            } => write!(
+                formatter,
+                "monitor {client_display_id:?} requests {width}x{height}, which its assigned output offers only as {offered_width}x{offered_height}, and another monitor touches the edge that desktop would lose"
+            ),
             Self::UnsupportedRotation {
                 client_display_id,
                 rotation,
@@ -703,9 +754,10 @@ pub struct WindowsMonitorPlan {
     /// Host virtual-desktop vertical origin. Signed; same primary-at-`0`
     /// guarantee as `x`.
     pub y: i32,
-    /// Windows CCD source mode and capture/READY desktop footprint. For
-    /// 90/270-degree targets this is the already-rotated portrait desktop
-    /// surface, not the native target timing.
+    /// Windows CCD source mode: the desktop footprint. For 90/270-degree
+    /// targets this is the already-rotated portrait desktop surface, not the
+    /// native target timing. Captured and streamed padded to even
+    /// ([`Self::stream_size`]).
     pub width: u32,
     pub height: u32,
     /// Exact native target timing this output must be set to before CCD
@@ -795,15 +847,51 @@ impl WindowsTopologyPlan {
             .iter()
             .map(WindowsMonitorPlan::region_placement)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(arcen_media::build_region_sets(
+        Ok(arcen_media::build_even_padded_region_sets(
             generation,
             TRANSFORM_CONVENTION,
             &placements,
         )?)
     }
+
+    /// The rectangle every monitor's stream covers, each at its desktop
+    /// origin and [`WindowsMonitorPlan::stream_size`]: the Deck's layout as
+    /// served, which a monitor a line short of the Deck's (#499) fills with
+    /// its padding.
+    ///
+    /// # Errors
+    ///
+    /// When a stream rectangle cannot be represented.
+    pub fn stream_bounds(&self) -> Result<LayoutBounds, WindowsTopologyError> {
+        signed_desktop_bounds(
+            self.monitors
+                .iter()
+                .map(|monitor| {
+                    let (width, height) = monitor.stream_size();
+                    LayoutRect::new(monitor.x, monitor.y, width, height)
+                })
+                .collect::<Result<Vec<_>, MediaContractError>>()?,
+        )
+    }
 }
 
 impl WindowsMonitorPlan {
+    /// The lines this monitor's stream adds to its desktop: none, unless the
+    /// desktop is odd-sized, as on an output whose own mode is a line short
+    /// of the Deck's display (#499). The capture engine pads it so
+    /// (`pad=even`).
+    #[must_use]
+    pub const fn stream_padding(&self) -> StreamPadding {
+        StreamPadding::to_even(self.width, self.height)
+    }
+
+    /// The size this monitor is captured, encoded and shown at: its desktop,
+    /// padded to even ([`Self::stream_padding`]).
+    #[must_use]
+    pub const fn stream_size(&self) -> (u32, u32) {
+        self.stream_padding().padded(self.width, self.height)
+    }
+
     fn region_placement(&self) -> Result<RegionPlacement, WindowsTopologyError> {
         Ok(RegionPlacement {
             region_id: RegionId::new(u32::from(self.session_monitor_id.get()))?,
@@ -812,7 +900,10 @@ impl WindowsMonitorPlan {
                 self.adapter_luid.high_part, self.adapter_luid.low_part, self.target_id
             ))?,
             logical_rect: self.logical_rect,
-            stream_size: PhysicalSize::new(self.width, self.height)?,
+            stream_size: {
+                let (width, height) = self.stream_size();
+                PhysicalSize::new(width, height)?
+            },
             scale: self.scale,
             rotation: self.rotation,
             primary: self.primary,
@@ -867,6 +958,29 @@ fn region_scale(client_display_id: &str, scale: f32) -> Result<Scale120, Windows
 /// [`OriginPolicy::PreserveSigned`] policy, which never translates a layout
 /// (so the primary stays anchored at `(0, 0)` and monitors above/left of it
 /// keep their negative coordinates).
+/// Whether a monitor shown at `shown` instead of its requested `requested`
+/// rectangle (#499) loses an edge another of `rects` touches: a monitor
+/// right of a narrower one, or below a shorter one, would sit a line away
+/// from it on the desktop, which the Deck's layout does not have.
+fn loses_a_touching_edge(requested: LayoutRect, shown: (u32, u32), rects: &[LayoutRect]) -> bool {
+    let right = i64::from(requested.x) + i64::from(requested.width);
+    let bottom = i64::from(requested.y) + i64::from(requested.height);
+    rects.iter().any(|other| {
+        let (left, top) = (i64::from(other.x), i64::from(other.y));
+        let other_right = left + i64::from(other.width);
+        let other_bottom = top + i64::from(other.height);
+        let beside = shown.0 < requested.width
+            && left == right
+            && top < bottom
+            && i64::from(requested.y) < other_bottom;
+        let below = shown.1 < requested.height
+            && top == bottom
+            && left < right
+            && i64::from(requested.x) < other_right;
+        beside || below
+    })
+}
+
 fn signed_desktop_bounds(rects: Vec<LayoutRect>) -> Result<LayoutBounds, WindowsTopologyError> {
     Ok(arcen_media::apply_origin_policy(rects, ORIGIN_POLICY)?.bounds())
 }
@@ -934,8 +1048,10 @@ pub fn plan_current_topology(
 /// its output offers that best fits the Deck monitor ([`fitted_mode`]: an
 /// even size, the closest shape, the largest that is not bigger than the
 /// Deck's). A fixed-mode output (a dummy plug on a consumer GPU) is never
-/// asked for a mode it does not list, and an odd-sized desktop it happens to
-/// run (2560x1439) is never streamed: 4:2:0 video needs even sizes. The
+/// asked for a mode it does not list, and an odd-sized mode it lists
+/// (2560x1439) is never shown: 4:2:0 video needs even sizes, and only the
+/// exact plan serves one, padded, where it touches no neighbour
+/// ([`exact_within_one_line`]). The
 /// primary sits at the desktop origin and every other monitor beside the
 /// shown ones, on the side the Deck has it ([`place_beside`]). Deck monitors
 /// beyond the host's outputs are left out of the plan (the Deck shows them
@@ -1076,7 +1192,15 @@ pub fn fitted_mode(output: &AvailableOutput, monitor: &arcen_media::Monitor) -> 
         height: monitor.height_px,
         refresh_hz: monitor.refresh_hz,
     };
-    if let Some(mode) = output.mode_capability.matching_mode(wanted) {
+    // The Deck's own size only: a mode a line short (#499) is exact only
+    // where `plan_topology` placed it, and shown beside its neighbours it
+    // would be published at its padded stream and overlap the one below or
+    // right of it.
+    if let Some(mode) = output
+        .mode_capability
+        .matching_mode(wanted)
+        .filter(|mode| (mode.width, mode.height) == (wanted.width, wanted.height))
+    {
         return Some(mode);
     }
     let modes: Vec<OutputMode> = match &output.mode_capability {
@@ -1450,7 +1574,28 @@ pub fn plan_topology(
             });
         };
         let refresh_hz = driven.refresh_hz;
-        let rect = footprint_rects[monitor_index];
+        // The output's own mode may be a line short of the Deck's display
+        // (#499): the desktop is that mode, at the Deck's place, and its
+        // stream pads it back to the Deck's size.
+        let requested_rect = footprint_rects[monitor_index];
+        let (width, height) = crate::windows_multi_monitor::windows_ccd_source_of_target(
+            driven.width,
+            driven.height,
+            rotation,
+            output.ccd_output_kind,
+        );
+        if (width, height) != (requested_rect.width, requested_rect.height)
+            && loses_a_touching_edge(requested_rect, (width, height), &footprint_rects)
+        {
+            return Err(WindowsTopologyError::LineShortBesideAnother {
+                client_display_id,
+                width: requested_rect.width,
+                height: requested_rect.height,
+                offered_width: width,
+                offered_height: height,
+            });
+        }
+        let rect = LayoutRect::new(requested_rect.x, requested_rect.y, width, height)?;
         requires_custom_timing |= output.mode_capability.requires_custom_timing();
         plans[monitor_index] = Some(WindowsMonitorPlan {
             session_monitor_id: applied_monitor.session_monitor_id,
@@ -1465,8 +1610,8 @@ pub fn plan_topology(
             y: rect.y,
             width: rect.width,
             height: rect.height,
-            mode_width: ccd_mode.target_width,
-            mode_height: ccd_mode.target_height,
+            mode_width: driven.width,
+            mode_height: driven.height,
             logical_rect: region_logical_rect(applied_monitor.requested_monitor())?,
             scale,
             ui_scale: monitor_ui_scale(applied_monitor.monitor()),
@@ -1486,6 +1631,14 @@ pub fn plan_topology(
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .expect("every monitor index was assigned exactly one output slot above");
+    // The desktop of what is applied: a monitor a line short of the Deck's
+    // makes it a line smaller too.
+    let bounds = signed_desktop_bounds(
+        monitors
+            .iter()
+            .map(|monitor| LayoutRect::new(monitor.x, monitor.y, monitor.width, monitor.height))
+            .collect::<Result<Vec<_>, MediaContractError>>()?,
+    )?;
 
     Ok(WindowsTopologyPlan {
         generation,
@@ -3271,6 +3424,256 @@ mod tests {
             (-1_920, 1_920, 1_080)
         );
         assert_eq!(second.refresh_hz, 60, "an exact mode stays exact");
+    }
+
+    /// #499, the field panels: the primary's 60 Hz mode is 2560x1439
+    /// (listed at 59 Hz; 2560x1440 only at 30 Hz), the other's 1920x1079.
+    /// Each is driven at its own mode, unscaled, and streamed padded back to
+    /// the Deck's size with one black row.
+    #[test]
+    fn a_panel_one_row_short_at_the_same_refresh_is_exact_and_streamed_padded() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            fixed_mode_output(
+                luid(1),
+                0,
+                vec![
+                    mode(2_560, 1_440, 30),
+                    mode(2_560, 1_439, 59),
+                    mode(1_920, 1_080, 30),
+                ],
+            ),
+            fixed_mode_output(luid(1), 1, vec![mode(1_920, 1_079, 60)]),
+        ])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("1", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor("2", (-1_920, 0), (1_920, 1_080), false, Rotation::Degrees0),
+        ])
+        .expect("requested topology");
+
+        let plan = plan_topology(&requested, generation(), &inventory).expect("exact plan");
+        let first = &plan.monitors[0];
+        assert_eq!(
+            (
+                first.width,
+                first.height,
+                first.mode_width,
+                first.mode_height
+            ),
+            (2_560, 1_439, 2_560, 1_439),
+            "the panel's own mode, not 2560x1440 at 30 Hz"
+        );
+        assert_eq!(first.refresh_hz, 59);
+        assert_eq!(first.stream_size(), (2_560, 1_440));
+        assert_eq!(
+            first.stream_padding(),
+            StreamPadding {
+                columns: 0,
+                rows: 1
+            }
+        );
+        let second = &plan.monitors[1];
+        assert_eq!(
+            (second.x, second.y, second.width, second.height),
+            (-1_920, 0, 1_920, 1_079)
+        );
+        assert_eq!(second.stream_size(), (1_920, 1_080));
+        assert_eq!(
+            (plan.desktop_x, plan.desktop_width, plan.desktop_height),
+            (-1_920, 4_480, 1_439),
+            "the desktop is what is applied"
+        );
+        let streams = plan.stream_bounds().expect("stream bounds");
+        assert_eq!(
+            (streams.x, streams.y, streams.width, streams.height),
+            (-1_920, 0, 4_480, 1_440),
+            "the streams are the Deck's layout"
+        );
+        let (requested_regions, applied) = plan.region_sets().expect("padded regions");
+        assert_eq!(
+            requested_regions.primary().physical_size(),
+            PhysicalSize::new(2_560, 1_440).expect("size")
+        );
+        assert_eq!(
+            applied.primary().applied_rect().size(),
+            AppliedSize::new(2_560, 1_439).expect("size")
+        );
+    }
+
+    #[test]
+    fn exact_within_one_line_never_scales_or_crops() {
+        let wanted = mode(2_560, 1_440, 60);
+        assert_eq!(
+            exact_within_one_line(mode(2_560, 1_440, 60), wanted),
+            Some(StreamPadding::NONE)
+        );
+        assert_eq!(
+            exact_within_one_line(mode(2_560, 1_439, 60), wanted),
+            Some(StreamPadding {
+                columns: 0,
+                rows: 1
+            })
+        );
+        assert_eq!(
+            exact_within_one_line(mode(2_559, 1_439, 59), wanted),
+            Some(StreamPadding {
+                columns: 1,
+                rows: 1
+            })
+        );
+        // Another refresh, a larger desktop (it would be cropped), two lines
+        // short, and an odd Deck size are not exact.
+        for offered in [
+            mode(2_560, 1_439, 30),
+            mode(2_560, 1_441, 60),
+            mode(2_560, 1_438, 60),
+        ] {
+            assert_eq!(exact_within_one_line(offered, wanted), None, "{offered:?}");
+        }
+        assert_eq!(
+            exact_within_one_line(mode(1_920, 1_079, 60), mode(1_920, 1_079, 60)),
+            Some(StreamPadding {
+                columns: 0,
+                rows: 1
+            }),
+            "an odd desktop the Deck asked for exactly still streams padded"
+        );
+        assert_eq!(
+            exact_within_one_line(mode(1_920, 1_078, 60), mode(1_920, 1_079, 60)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_listed_size_wins_over_one_line_short() {
+        let inventory = PhysicalOutputInventory::new(vec![fixed_mode_output(
+            luid(1),
+            0,
+            vec![mode(2_560, 1_439, 60), mode(2_560, 1_440, 59)],
+        )])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![monitor(
+            "1",
+            (0, 0),
+            (2_560, 1_440),
+            true,
+            Rotation::Degrees0,
+        )])
+        .expect("requested topology");
+        let plan = plan_topology(&requested, generation(), &inventory).expect("exact plan");
+        assert_eq!(
+            (plan.monitors[0].height, plan.monitors[0].refresh_hz),
+            (1_440, 59)
+        );
+        assert_eq!(plan.monitors[0].stream_padding(), StreamPadding::NONE);
+    }
+
+    /// A monitor right below one a row short would sit a row away from it:
+    /// not the Deck's layout, so not exact.
+    #[test]
+    fn one_row_short_above_another_monitor_is_not_exact() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            fixed_mode_output(luid(1), 0, vec![mode(2_560, 1_439, 60)]),
+            fixed_mode_output(luid(1), 1, vec![mode(2_560, 1_440, 60)]),
+        ])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("top", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor(
+                "below",
+                (0, 1_440),
+                (2_560, 1_440),
+                false,
+                Rotation::Degrees0,
+            ),
+        ])
+        .expect("requested topology");
+        let error = plan_topology(&requested, generation(), &inventory).expect_err("a gap");
+        assert!(
+            matches!(
+                error,
+                WindowsTopologyError::LineShortBesideAnother {
+                    offered_height: 1_439,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let beside = RequestedMonitorTopology::new(vec![
+            monitor("top", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor(
+                "right",
+                (2_560, 0),
+                (2_560, 1_440),
+                false,
+                Rotation::Degrees0,
+            ),
+        ])
+        .expect("requested topology");
+        let plan = plan_topology(&beside, generation(), &inventory)
+            .expect("a monitor beside loses no touching edge");
+        assert_eq!(plan.monitors[0].height, 1_439);
+    }
+
+    /// The exact plan refuses a row-short panel above another monitor; the
+    /// shown layout that follows must not take the row-short mode either,
+    /// or the published streams (its padded 2560x1440 and the monitor
+    /// placed at its 1439th row) overlap by a row.
+    #[test]
+    fn the_shown_layout_after_a_refused_short_panel_publishes_no_overlap() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            fixed_mode_output(
+                luid(1),
+                0,
+                vec![mode(2_560, 1_440, 30), mode(2_560, 1_439, 59)],
+            ),
+            fixed_mode_output(luid(1), 1, vec![mode(1_920, 1_080, 60)]),
+        ])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("top", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor(
+                "below",
+                (0, 1_440),
+                (1_920, 1_080),
+                false,
+                Rotation::Degrees0,
+            ),
+        ])
+        .expect("requested topology");
+        assert!(matches!(
+            plan_topology(&requested, generation(), &inventory),
+            Err(WindowsTopologyError::LineShortBesideAnother { .. })
+        ));
+
+        let plan = plan_shown_topology(&requested, generation(), &inventory).expect("shown");
+        let streams = plan
+            .monitors
+            .iter()
+            .map(|monitor| {
+                let (width, height) = monitor.stream_size();
+                (
+                    i64::from(monitor.x),
+                    i64::from(monitor.y),
+                    i64::from(width),
+                    i64::from(height),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (index, a) in streams.iter().enumerate() {
+            for b in &streams[index + 1..] {
+                let overlap =
+                    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+                assert!(!overlap, "{a:?} overlaps {b:?}");
+            }
+        }
+        assert_eq!(
+            (plan.monitors[0].width, plan.monitors[0].height),
+            (2_560, 1_440),
+            "the even mode, not the row-short one"
+        );
+        assert_eq!(plan.monitors[0].stream_padding(), StreamPadding::NONE);
     }
 
     #[test]

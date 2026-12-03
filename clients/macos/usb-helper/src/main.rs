@@ -574,12 +574,21 @@ struct VersionOnlyTurn;
 impl VersionOnlyTurn {
     fn take() -> Option<Self> {
         use std::sync::atomic::Ordering;
-        VERSION_ONLY
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
-                (running < MAX_VERSION_ONLY).then_some(running + 1)
-            })
-            .ok()
-            .map(|_| Self)
+        // Not `fetch_update` (deprecated by Rust 1.99) nor `try_update`
+        // (stable only from 1.95, above the MSRV).
+        let mut running = VERSION_ONLY.load(Ordering::Acquire);
+        while running < MAX_VERSION_ONLY {
+            match VERSION_ONLY.compare_exchange_weak(
+                running,
+                running + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => running = actual,
+            }
+        }
+        None
     }
 }
 

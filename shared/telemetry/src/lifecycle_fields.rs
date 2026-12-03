@@ -139,6 +139,50 @@ pub fn session_auth_fail(
     Some(fields)
 }
 
+/// Why a connection ended before its client sent a sign-in
+/// (`SESSION_PREAUTH_END`). None of these is a failed authentication:
+/// nothing was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreauthEnd {
+    /// A Deck's connection test: it read the greeting and left, as it
+    /// always does.
+    ConnectionTest,
+    /// The client closed the connection deliberately (a Deck that closed
+    /// its sign-in, or quit).
+    ClientClosed,
+    /// The connection was lost: it timed out, was reset, or failed.
+    ConnectionLost,
+}
+
+impl PreauthEnd {
+    /// The record's `reason_class`.
+    #[must_use]
+    pub const fn reason_class(self) -> &'static str {
+        match self {
+            Self::ConnectionTest => "connection_test",
+            Self::ClientClosed => "client_closed",
+            Self::ConnectionLost => "connection_lost",
+        }
+    }
+}
+
+/// Fields for `SESSION_PREAUTH_END`: the handshake `stage` the connection
+/// ended in and why.
+#[must_use]
+pub fn session_preauth_end(stage: &str, end: PreauthEnd) -> Option<StructuredFields> {
+    let mut fields = StructuredFields::default();
+    fields
+        .insert("stage", FieldValue::String(stage.to_owned()))
+        .ok()?;
+    fields
+        .insert(
+            "reason_class",
+            FieldValue::String(end.reason_class().to_owned()),
+        )
+        .ok()?;
+    Some(fields)
+}
+
 /// Geometry and codec of a starting stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamStart<'a> {
@@ -488,6 +532,16 @@ mod tests {
             LifecycleEventKind::SessionAuthFail,
             session_auth_fail("pam", "authenticate", "rejected")
         ));
+        for end in [
+            PreauthEnd::ConnectionTest,
+            PreauthEnd::ClientClosed,
+            PreauthEnd::ConnectionLost,
+        ] {
+            assert!(accepted(
+                LifecycleEventKind::SessionPreauthEnd,
+                session_preauth_end("await_auth_response", end)
+            ));
+        }
         assert!(accepted(
             LifecycleEventKind::SessionEnd,
             session_end("completed", 1_483, 51)

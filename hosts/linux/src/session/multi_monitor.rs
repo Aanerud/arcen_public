@@ -104,6 +104,9 @@ pub struct MultiMonitorGate {
     /// ([`LinuxTopologyBackend::ConsoleOutputs`]); [`Self::inventory`] (the
     /// GPU's heads) bounds the offer.
     pub console: bool,
+    /// The operator's `multi_monitor.max_monitors`: the offer never
+    /// exceeds it, whatever the heads or virtual outputs allow.
+    pub operator_ceiling: Option<u8>,
 }
 
 /// What a Wayland Pier can serve as virtual outputs.
@@ -151,6 +154,7 @@ impl MultiMonitorGate {
             encoder: EncoderSelection::Auto,
             virtual_outputs: None,
             console: false,
+            operator_ceiling: None,
         }
     }
 
@@ -187,6 +191,7 @@ impl MultiMonitorGate {
             encoder,
             virtual_outputs,
             console: false,
+            operator_ceiling: config.max_monitors,
         }
     }
 
@@ -199,8 +204,15 @@ impl MultiMonitorGate {
         }
     }
 
-    /// The `(max_monitors, supported_rotations)` this gate declares.
+    /// The `(max_monitors, supported_rotations)` this gate declares: what
+    /// the host can serve, within the operator's ceiling.
     fn advertised(&self) -> Option<(u8, Vec<RotationMsg>)> {
+        let (max, rotations) = self.host_capability()?;
+        Some((max.min(self.operator_ceiling.unwrap_or(max)), rotations))
+    }
+
+    /// The `(max_monitors, supported_rotations)` the host itself can serve.
+    fn host_capability(&self) -> Option<(u8, Vec<RotationMsg>)> {
         match self.virtual_outputs {
             // Mutter accepts a transform on a virtual monitor, but what its
             // stream then carries is unproven, so virtual outputs are not
@@ -252,6 +264,7 @@ impl MultiMonitorGate {
                 encoder,
                 virtual_outputs: None,
                 console: false,
+                operator_ceiling: config.max_monitors,
             });
         }
         let heads = config
@@ -267,6 +280,7 @@ impl MultiMonitorGate {
             encoder,
             virtual_outputs: None,
             console: false,
+            operator_ceiling: config.max_monitors,
         })
     }
 
@@ -935,6 +949,7 @@ mod tests {
             encoder,
             virtual_outputs: None,
             console: false,
+            operator_ceiling: None,
         }
     }
 
@@ -959,6 +974,7 @@ mod tests {
             encoder: EncoderSelection::NativeNvenc,
             virtual_outputs: None,
             console: false,
+            operator_ceiling: None,
         };
         assert!(build_offer(&gate).is_none());
     }
@@ -1031,6 +1047,36 @@ mod tests {
             .expect("valid config");
         assert!(gate.advertise_enabled);
         assert!(gate.usable_inventory().is_none());
+    }
+
+    #[test]
+    fn the_operator_ceiling_caps_the_offer_of_heads_and_virtual_outputs() {
+        // `multi_monitor.max_monitors`: three heads, or four proven
+        // virtual outputs, offered as two.
+        let config = LinuxMultiMonitorConfig {
+            heads: vec!["DFP-0".to_owned(), "DFP-1".to_owned(), "DFP-2".to_owned()],
+            max_monitors: Some(2),
+            ..LinuxMultiMonitorConfig::default()
+        };
+        let gate = MultiMonitorGate::from_config(&config, EncoderSelection::NativeNvenc)
+            .expect("valid config");
+        assert_eq!(build_offer(&gate).expect("offer").max_monitors(), 2);
+        let wayland = MultiMonitorGate::wayland(
+            &config,
+            EncoderSelection::NativeNvenc,
+            Some(VirtualOutputGate::new(
+                arcen_session::wayland_outputs::VirtualOutputMode::RemoteMonitors,
+                4,
+            )),
+        );
+        assert_eq!(build_offer(&wayland).expect("offer").max_monitors(), 2);
+        let unlimited = LinuxMultiMonitorConfig {
+            max_monitors: None,
+            ..config
+        };
+        let gate = MultiMonitorGate::from_config(&unlimited, EncoderSelection::NativeNvenc)
+            .expect("valid config");
+        assert_eq!(build_offer(&gate).expect("offer").max_monitors(), 3);
     }
 
     #[test]
@@ -1153,6 +1199,7 @@ mod tests {
         // console head drives the panel's native landscape mode, rotated.
         let gate = MultiMonitorGate {
             console: true,
+            operator_ceiling: None,
             ..enabled_gate(2)
         };
         let requested = sample_request(vec![
@@ -1240,6 +1287,7 @@ mod tests {
     fn a_guest_plan_is_served_as_the_desktop_shows_it() {
         let gate = MultiMonitorGate {
             console: true,
+            operator_ceiling: None,
             ..enabled_gate(4)
         };
         let requested = sample_request(vec![
@@ -1329,6 +1377,7 @@ mod tests {
     fn a_deck_monitor_without_an_output_gets_no_window_but_its_primary_must_have_one() {
         let gate = MultiMonitorGate {
             console: true,
+            operator_ceiling: None,
             ..enabled_gate(4)
         };
         let requested = sample_request(vec![
@@ -1369,6 +1418,7 @@ mod tests {
     fn a_rotated_output_is_served_at_its_screen_extent() {
         let gate = MultiMonitorGate {
             console: true,
+            operator_ceiling: None,
             ..enabled_gate(4)
         };
         let requested = sample_request(vec![
@@ -1495,6 +1545,7 @@ mod tests {
             encoder: EncoderSelection::NativeNvenc,
             virtual_outputs: None,
             console: false,
+            operator_ceiling: None,
         };
         let outcomes = [
             baseline_outcome_name(admit_requested_topology(
@@ -1602,6 +1653,7 @@ mod tests {
             encoder: EncoderSelection::NativeNvenc,
             virtual_outputs: None,
             console: false,
+            operator_ceiling: None,
         };
         let offer = sample_offer(2);
         let request = sample_request(vec![descriptor(
@@ -2179,6 +2231,7 @@ mod tests {
             encoder: EncoderSelection::NativeNvenc,
             virtual_outputs: None,
             console: false,
+            operator_ceiling: None,
         };
         let error =
             build_applied_capability(&empty_gate, &plan, carrier, &media, &negotiated, None)

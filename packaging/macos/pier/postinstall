@@ -144,17 +144,27 @@ done
 ACTIVATION_STATUS=0
 "$ARCEN_PIER_BIN" activate "$@" || ACTIVATION_STATUS=$?
 
-if [ -z "$AGENT_UIDS" ]; then
-  # Nobody is logged in, so the login window is on screen. Its agents are
-  # loaded when a login-window session starts, and launchctl offers no domain
-  # to bootstrap one into; restarting the login window loads the new agent.
-  # Safe only here: with no user session there is nothing to lose.
-  if [ "$(stat -f%Su /dev/console 2>/dev/null)" = "root" ]; then
-    for pid in $(pgrep -x loginwindow); do kill "$pid"; done
+# --- The login window ----------------------------------------------------------
+# The login window on screen is its own launchd session, `loginwindow`, with or
+# without signed-in users behind it (Fast User Switching). preinstall booted
+# the old agent out of it, so the new one is loaded there; a login-window
+# session that starts later loads it from its plist by itself. Restarting the
+# login window does the same and is the fallback, only while nobody is signed
+# in: with a session behind it, it is never done.
+if [ "$(stat -f%Su /dev/console 2>/dev/null)" = "root" ]; then
+  LOGINWINDOW_TARGET="$ARCEN_LOGINWINDOW_DOMAIN/$ARCEN_AGENT_LABEL"
+  if launchctl print "$LOGINWINDOW_TARGET" >/dev/null 2>&1; then
+    arcen_log "the login window's desktop agent is already loaded"
+  elif arcen_loginwindow_session \
+    && launchctl bootstrap "$ARCEN_LOGINWINDOW_DOMAIN" "$ARCEN_AGENT_PLIST"; then
+    arcen_log "loaded the desktop agent into the login window's session"
+  elif arcen_restart_login_window; then
     arcen_log "nobody is logged in; restarted the login window so it is served"
   else
-    arcen_log "nobody is logged in; each user's desktop agent starts when they log in"
+    arcen_log "the login window is served once it restarts; signed-in sessions are served now"
   fi
+elif [ -z "$AGENT_UIDS" ]; then
+  arcen_log "nobody is logged in; each user's desktop agent starts when they log in"
 fi
 
 cat <<'NOTE'

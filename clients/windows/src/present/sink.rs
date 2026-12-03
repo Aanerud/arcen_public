@@ -74,6 +74,27 @@ impl D3d11VideoSink {
             .map_or(0, |thread| thread.handle().frames_in_flight())
     }
 
+    /// New frames handed to this sink that, as of the last
+    /// [`VideoPresenterSink::take_telemetry`], were neither submitted nor
+    /// replaced, skipped or failed: one waiting in the slot, or one being
+    /// drawn. A further window counts a frame presented when it is
+    /// submitted, so these are what it still holds at that drain.
+    #[must_use]
+    pub fn frames_unsubmitted(&self) -> u64 {
+        let baseline = *self
+            .baseline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        baseline.received.saturating_sub(
+            baseline
+                .presented
+                .saturating_sub(baseline.represented)
+                .saturating_add(baseline.replaced)
+                .saturating_add(baseline.skipped)
+                .saturating_add(baseline.failed),
+        )
+    }
+
     /// A sink for `pipeline` on `gpu` (the window's device, on the adapter
     /// that owns the root window's monitor), drawing into `tree`'s video
     /// visual.

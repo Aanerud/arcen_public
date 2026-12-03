@@ -37,7 +37,7 @@ use arcen_outputs::console_layout::{
     console_monitor_capacity, match_shown_layout, missing_native_modes, plan_console_layout,
     plan_native_console_layout, shown_size, takes_a_monitor, ConsoleHeadRequest,
     ConsoleLayoutError, ConsoleLayoutPlan, ConsoleOutput, HeadScaling, ModeTiming, NativeModeNeed,
-    OutputMode, ShownLayoutMatch, ShownOutput,
+    OutputMode, ScreenFacts, ScreenSizing, ShownLayoutMatch, ShownOutput,
 };
 use arcen_outputs::display_truth::{
     restore_differences, ColourMode, DisplayTruth, DisplayTruthReason, ModeTruth, OutputTruth,
@@ -104,6 +104,11 @@ struct LayoutJournal {
     /// from what was left, and nothing retries it in a loop.
     #[serde(default)]
     restore_incomplete: Option<String>,
+    /// The X screen's size before the layout, when Arcen resizes it to the
+    /// layout (its own login session, [`ScreenSizing::FollowLayout`]): the
+    /// restore puts it back with the console's own layout.
+    #[serde(default)]
+    screen_before: Option<(u32, u32)>,
 }
 
 /// One output of [`LayoutJournal::before`]: the shared `OutputTruth` as the
@@ -235,6 +240,8 @@ pub(crate) struct AppliedLayout {
     /// console's own, so a layout that fails, or a launcher that dies
     /// before it is proved, leaves the Pier's recovery to put it back.
     departure: LayoutDeparture,
+    /// Whether the X screen follows the layout ([`ScreenSizing`]).
+    sizing: ScreenSizing,
 }
 
 impl AppliedLayout {
@@ -586,6 +593,20 @@ pub(crate) async fn nv_snapshot(display: &SessionDisplay) -> Result<String, Stri
     })
     .await
     .map_err(nv_work_error)
+}
+
+/// The driver's map from each display device of X screen 0 to its `RandR`
+/// output name, read over NV-CONTROL (a dedicated desktop's X server, to
+/// match `RandR` outputs to the heads Arcen started it with).
+pub(crate) async fn nv_randr_names(
+    display: &SessionDisplay,
+) -> Result<arcen_outputs::NvidiaRandrNames, String> {
+    let devices = on_display(display, NV_CONTROL_TIMEOUT, |connection, _| {
+        nv_control::display_devices(connection, 0).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(nv_work_error)?;
+    arcen_outputs::NvidiaRandrNames::from_driver(devices).map_err(|error| error.to_string())
 }
 
 /// Switches the display to `metamode` over NV-CONTROL.
@@ -1184,15 +1205,112 @@ fn read_outputs(
     Ok((outputs, facts))
 }
 
-/// The largest X screen this server can show (`RandR`
+/// The X screen's size now (the root window, which follows every `RandR`
+/// resize) and the largest this server can show (`RandR`
 /// `GetScreenSizeRange`).
-fn screen_maximum(connection: &RustConnection, root: xproto::Window) -> Result<(u32, u32), String> {
+fn screen_facts(connection: &RustConnection, root: xproto::Window) -> Result<ScreenFacts, String> {
     let range = connection
         .randr_get_screen_size_range(root)
         .map_err(|error| format!("request RandR screen range: {error}"))?
         .reply()
         .map_err(|error| format!("RandR screen range: {error}"))?;
-    Ok((u32::from(range.max_width), u32::from(range.max_height)))
+    Ok(ScreenFacts {
+        current: screen_now(connection, root)?,
+        max: (u32::from(range.max_width), u32::from(range.max_height)),
+    })
+}
+
+fn screen_now(connection: &RustConnection, root: xproto::Window) -> Result<(u32, u32), String> {
+    let geometry = connection
+        .get_geometry(root)
+        .map_err(|error| format!("request root geometry: {error}"))?
+        .reply()
+        .map_err(|error| format!("root geometry: {error}"))?;
+    Ok((u32::from(geometry.width), u32::from(geometry.height)))
+}
+
+/// Resizes the X screen (`RandR` `SetScreenSize`, as `xrandr --fb`), at
+/// the pixel density it was started with.
+fn set_screen_size(
+    connection: &RustConnection,
+    root: xproto::Window,
+    (width, height): (u32, u32),
+) -> Result<(), String> {
+    let too_large = || format!("{width}x{height} is not an X screen size");
+    let width = u16::try_from(width).map_err(|_| too_large())?;
+    let height = u16::try_from(height).map_err(|_| too_large())?;
+    let screen = connection
+        .setup()
+        .roots
+        .iter()
+        .find(|screen| screen.root == root)
+        .ok_or_else(|| "the root window's screen is not in the setup".to_owned())?;
+    // 96 DPI when the server states no physical size.
+    let millimetres = |pixels: u16, ref_pixels: u16, ref_mm: u16| {
+        if ref_pixels == 0 || ref_mm == 0 {
+            u32::from(pixels) * 254 / 960
+        } else {
+            u32::from(pixels) * u32::from(ref_mm) / u32::from(ref_pixels)
+        }
+    };
+    connection
+        .randr_set_screen_size(
+            root,
+            width,
+            height,
+            millimetres(width, screen.width_in_pixels, screen.width_in_millimeters),
+            millimetres(
+                height,
+                screen.height_in_pixels,
+                screen.height_in_millimeters,
+            ),
+        )
+        .map_err(|error| format!("request RandR screen size {width}x{height}: {error}"))?
+        .check()
+        .map_err(|error| format!("RandR screen size {width}x{height}: {error}"))
+}
+
+/// Applies `metamode` on a screen sized for a layout of `needed`: grown
+/// first when it is smaller (NVIDIA clamps a `MetaMode` to its virtual
+/// screen, #531), then set to exactly `needed`. A screen that is kept
+/// ([`ScreenSizing::Keep`]) is not resized.
+async fn assign_sized(
+    display: &SessionDisplay,
+    connection: &RustConnection,
+    root: xproto::Window,
+    metamode: &str,
+    needed: (u32, u32),
+    sizing: ScreenSizing,
+) -> Result<(), LayoutFailure> {
+    let facts = screen_facts(connection, root)
+        .map_err(|error| LayoutFailure::new("console_randr_failed", error))?;
+    let sized = arcen_outputs::console_layout::plan_screen(needed, facts, sizing)
+        .map_err(|error| LayoutFailure::new(error.token(), error.to_string()))?;
+    let resize = |size: (u32, u32)| {
+        set_screen_size(connection, root, size)
+            .map_err(|error| LayoutFailure::new("console_screen_resize_refused", error))
+    };
+    if let Some(size) = sized.grow_to {
+        resize(size)?;
+    }
+    nv_assign(display, metamode)
+        .await
+        .map_err(|error| LayoutFailure::new("console_layout_refused", error))?;
+    if let Some(size) = sized.settle_to {
+        resize(size)?;
+    }
+    if sized != arcen_outputs::console_layout::ScreenPlan::default() {
+        tracing::info!(
+            target: target::SESSION,
+            before_width = facts.current.0,
+            before_height = facts.current.1,
+            width = needed.0,
+            height = needed.1,
+            grown = ?sized.grow_to,
+            "the login session's X screen follows the layout"
+        );
+    }
+    Ok(())
 }
 
 fn refresh_mhz(mode: &randr::ModeInfo) -> u32 {
@@ -1288,6 +1406,9 @@ fn verify(
     root: xproto::Window,
     plan: &ConsoleLayoutPlan,
 ) -> Result<(), String> {
+    // A head past the screen cannot be captured (#531).
+    plan.held_by_screen(screen_now(connection, root)?)
+        .map_err(|error| error.to_string())?;
     let (_, facts) = read_outputs(connection, root)?;
     let timestamp = connection
         .randr_get_screen_resources_current(root)
@@ -1521,21 +1642,19 @@ pub(crate) async fn apply(
     session_id: &str,
     requests: &[ConsoleHeadRequest],
     departure: LayoutDeparture,
+    sizing: ScreenSizing,
 ) -> Result<AppliedLayout, LayoutFailure> {
     let connection = connect(display)
         .map_err(|error| LayoutFailure::new("console_display_unreachable", error))?;
     let root = root_of(&connection)
         .map_err(|error| LayoutFailure::new("console_display_unreachable", error))?;
     let (plan, facts) = plan_on(&connection, root, requests, head_scaling(departure))?;
-    let (max_width, max_height) = screen_maximum(&connection, root)
+    // Refused before anything changes when no screen this server takes
+    // holds the layout.
+    let screen = screen_facts(&connection, root)
         .map_err(|error| LayoutFailure::new("console_randr_failed", error))?;
-    if !plan.fits_screen(max_width, max_height) {
-        let (width, height) = plan.screen_size();
-        return Err(LayoutFailure::new(
-            "console_screen_too_large",
-            format!("the layout needs a {width}x{height} screen; this X server's largest is {max_width}x{max_height}"),
-        ));
-    }
+    plan.screen_plan(screen, sizing)
+        .map_err(|error| LayoutFailure::new(error.token(), error.to_string()))?;
     // A journal left by an earlier attachment of this console holds the
     // console's own layout; never replace it with Arcen's.
     // That includes one whose restore left the outputs different from
@@ -1556,6 +1675,9 @@ pub(crate) async fn apply(
                 windows_after: None,
                 departure: LayoutDeparture::RestoreOwn,
                 restore_incomplete: None,
+                screen_before: journal
+                    .screen_before
+                    .or((sizing == ScreenSizing::FollowLayout).then_some(screen.current)),
                 ..journal
             }
         }
@@ -1587,15 +1709,25 @@ pub(crate) async fn apply(
                 },
             ),
             restore_incomplete: None,
+            screen_before: (sizing == ScreenSizing::FollowLayout).then_some(screen.current),
         },
     };
     journal
         .write()
         .map_err(|error| LayoutFailure::new("console_layout_unavailable", error))?;
     let metamode = plan.nvidia_metamode();
-    if let Err(error) = nv_assign(display, &metamode).await {
+    if let Err(failure) = assign_sized(
+        display,
+        &connection,
+        root,
+        &metamode,
+        plan.screen_size(),
+        sizing,
+    )
+    .await
+    {
         restore_journal(&journal).await;
-        return Err(LayoutFailure::new("console_layout_refused", error));
+        return Err(failure);
     }
     let outcome = finish_apply(&connection, root, &plan, &mut journal);
     if let Err(error) = outcome {
@@ -1618,6 +1750,7 @@ pub(crate) async fn apply(
         journal,
         plan,
         departure,
+        sizing,
     })
 }
 
@@ -1726,7 +1859,20 @@ async fn restore_journal(journal: &LayoutJournal) -> bool {
             }
         }
     }
-    if let Err(error) = nv_assign(&journal.display, &journal.metamode).await {
+    let restored = match journal.screen_before {
+        Some(size) => assign_sized(
+            &journal.display,
+            &connection,
+            root,
+            &journal.metamode,
+            size,
+            ScreenSizing::FollowLayout,
+        )
+        .await
+        .map_err(|failure| failure.detail),
+        None => nv_assign(&journal.display, &journal.metamode).await,
+    };
+    if let Err(error) = restored {
         tracing::error!(
             target: target::SESSION,
             %error,
@@ -1937,13 +2083,16 @@ impl SettleDesk for LiveSettleDesk<'_> {
     }
 
     async fn reapply(&mut self) -> Result<(), LayoutFailure> {
-        nv_assign(
-            &self.layout.journal.display,
-            &self.layout.plan.nvidia_metamode(),
-        )
-        .await
-        .map_err(|error| LayoutFailure::new("console_layout_refused", error))?;
         let (connection, root) = self.connection()?;
+        assign_sized(
+            &self.layout.journal.display,
+            &connection,
+            root,
+            &self.layout.plan.nvidia_metamode(),
+            self.layout.plan.screen_size(),
+            self.layout.sizing,
+        )
+        .await?;
         let (_, facts) = read_outputs(&connection, root)
             .map_err(|error| LayoutFailure::new("console_randr_failed", error))?;
         if let Some(primary) = self.layout.plan.primary_output() {
@@ -2103,8 +2252,10 @@ mod tests {
                 scaling: HeadScaling::NativeOnly,
             },
             departure: LayoutDeparture::LeaveDecks,
+            sizing: ScreenSizing::Keep,
         };
         assert!(!applied.leaves_decks());
+        assert_eq!(applied.journal.screen_before, None);
         assert!(prove_departure(
             &mut applied.journal,
             LayoutDeparture::LeaveDecks

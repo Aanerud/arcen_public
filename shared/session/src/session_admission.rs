@@ -328,6 +328,162 @@ impl std::error::Error for SessionAdmissionError {}
 /// seconds) and then hands its displays and sound back.
 pub const YIELD_WAIT: Duration = Duration::from_secs(15);
 
+/// How long an authenticated Deck waits for a session whose Deck has left to
+/// finish its teardown (hand the displays, sound and desk back, lock) and
+/// give the slot up, before it is told the host is still finishing its last
+/// connection. Counted from when the newcomer learnt the Deck has gone.
+pub const DEPARTURE_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a waiting newcomer looks at the slot again.
+pub const CLAIM_POLL: Duration = Duration::from_millis(100);
+
+/// What a Pier's transport proved about the Deck of the session that holds
+/// the slot ([`ClaimStep::Prove`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncumbentProof {
+    /// It was heard within the proof window: a Deck is attached.
+    Alive,
+    /// Its connection is closed: it closed, or it was proven silent and
+    /// closed as lost. The session is tearing down.
+    Gone,
+    /// It could not be proven either way (no carrier, an older service, no
+    /// answer in time). Never read as gone.
+    Unknown,
+}
+
+impl IncumbentProof {
+    /// Stable log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Alive => "alive",
+            Self::Gone => "gone",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why an authenticated newcomer did not get the slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRefusal {
+    /// A Deck is attached: another account's, or one of this account that
+    /// was heard (or could not be proven gone). One remote session per host;
+    /// an attached Deck is never taken over.
+    Busy,
+    /// The holder's private desk waits for a lock its session refuses
+    /// ([`SessionAdmissionRuntime::set_lock_refused`]).
+    LockRefused,
+    /// The holder's Deck has left, but the session did not finish its
+    /// teardown within [`DEPARTURE_WAIT`] (or [`YIELD_WAIT`] for a holder
+    /// that offered its slot). Not busy: nobody is using the host.
+    StillEnding,
+    /// The gate itself failed.
+    Gate(SessionAdmissionError),
+}
+
+impl ClaimRefusal {
+    /// Stable log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::LockRefused => "lock_refused",
+            Self::StillEnding => "still_ending",
+            Self::Gate(_) => "gate_error",
+        }
+    }
+}
+
+/// What a newcomer does next ([`SessionAdmissionRuntime::claim`]).
+#[derive(Debug)]
+pub enum ClaimStep {
+    /// The slot is this newcomer's.
+    Admitted(SessionAdmissionLease),
+    /// The holder is giving the slot up: look again after [`CLAIM_POLL`].
+    Wait,
+    /// The holder serves a Deck of the newcomer's own account: ask the
+    /// transport whether that Deck is still there (`carrier` is the id the
+    /// holder reported, [`SessionAdmissionRuntime::record_holder`]), then
+    /// report it with [`SlotClaim::proved`] and claim again. A Deck proven
+    /// silent is closed as lost by the transport, never a live one.
+    Prove {
+        /// The holder's carrier.
+        carrier: u64,
+    },
+    /// The newcomer does not get the slot.
+    Refused(ClaimRefusal),
+}
+
+/// What a newcomer is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimWait {
+    /// The holder's Deck has left (reported, or proven): its teardown.
+    Departure,
+    /// The holder offered its slot and was asked for it.
+    Yield,
+}
+
+/// One authenticated newcomer's claim on a held session slot: whether it
+/// waits, asks the transport about the holder's Deck, or is refused, decided
+/// the same way on every Pier ([`SessionAdmissionRuntime::claim`]).
+///
+/// A Deck that has left never blocks a new authenticated connection: the
+/// newcomer waits, bounded, for its session's teardown. One that may still be
+/// attached is proven alive or silent first, and only for the same account
+/// (ADR 0025 §13: another account's attached Deck is never probed or taken
+/// over). A live Deck keeps the host.
+#[derive(Debug)]
+pub struct SlotClaim {
+    claimant: String,
+    /// The holder this claim's state is about (a new holder starts over).
+    holder: Option<u64>,
+    waiting: Option<(ClaimWait, Duration)>,
+    /// The holder's Deck was asked about and not proven gone.
+    proven_present: bool,
+}
+
+impl SlotClaim {
+    /// A claim by the authenticated account `claimant` (the canonical
+    /// principal the Pier recorded for its holders, never a typed alias).
+    #[must_use]
+    pub fn new(claimant: impl Into<String>) -> Self {
+        Self {
+            claimant: claimant.into(),
+            holder: None,
+            waiting: None,
+            proven_present: false,
+        }
+    }
+
+    /// Reports what the transport proved after [`ClaimStep::Prove`], at the
+    /// claim's monotonic time `now`.
+    pub fn proved(&mut self, proof: IncumbentProof, now: Duration) {
+        match proof {
+            IncumbentProof::Gone => {
+                self.waiting = Some((ClaimWait::Departure, now.saturating_add(DEPARTURE_WAIT)));
+            }
+            IncumbentProof::Alive | IncumbentProof::Unknown => self.proven_present = true,
+        }
+    }
+
+    fn wait_for(&mut self, wait: ClaimWait, bound: Duration, now: Duration) -> ClaimStep {
+        let until = match self.waiting {
+            Some((current, until)) if current == wait => until,
+            _ => {
+                let until = now.saturating_add(bound);
+                self.waiting = Some((wait, until));
+                until
+            }
+        };
+        if now < until {
+            ClaimStep::Wait
+        } else {
+            ClaimStep::Refused(ClaimRefusal::StillEnding)
+        }
+    }
+}
+
 /// Whether the session holding the slot will give it up to a newcomer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Yield {
@@ -345,11 +501,24 @@ enum Yield {
     LockRefused,
 }
 
+/// What the holder of the slot reported about itself.
+#[derive(Debug, Default)]
+struct HolderFacts {
+    /// The account its Deck authenticated as.
+    account: Option<String>,
+    /// The transport's id for its Deck's connection, when a newcomer may ask
+    /// the transport about it.
+    carrier: Option<u64>,
+    /// Its Deck has left; the session is tearing down.
+    departed: bool,
+}
+
 #[derive(Debug)]
 struct SessionAdmissionGate {
     active_token: Option<u64>,
     next_token: u64,
     yielding: Yield,
+    holder: HolderFacts,
 }
 
 impl SessionAdmissionGate {
@@ -358,7 +527,72 @@ impl SessionAdmissionGate {
             active_token: None,
             next_token: 1,
             yielding: Yield::Holding,
+            holder: HolderFacts {
+                account: None,
+                carrier: None,
+                departed: false,
+            },
         }
+    }
+
+    fn claim(&mut self, claim: &mut SlotClaim, now: Duration) -> ClaimStep {
+        let token = match self.admit_new() {
+            Ok(lease) => return ClaimStep::Admitted(lease),
+            Err(SessionAdmissionError::SessionAlreadyActive) => self.active_token,
+            Err(error) => return ClaimStep::Refused(ClaimRefusal::Gate(error)),
+        };
+        if claim.holder != token {
+            claim.holder = token;
+            claim.waiting = None;
+            claim.proven_present = false;
+        }
+        match self.yielding {
+            Yield::LockRefused => return ClaimStep::Refused(ClaimRefusal::LockRefused),
+            Yield::Offered | Yield::Requested => {
+                self.yielding = Yield::Requested;
+                return claim.wait_for(ClaimWait::Yield, YIELD_WAIT, now);
+            }
+            Yield::Holding => {}
+        }
+        if self.holder.departed {
+            return claim.wait_for(ClaimWait::Departure, DEPARTURE_WAIT, now);
+        }
+        // Proven gone, and the holder has not noticed yet.
+        if claim.waiting.is_some() {
+            return claim.wait_for(ClaimWait::Departure, DEPARTURE_WAIT, now);
+        }
+        if claim.proven_present {
+            return ClaimStep::Refused(ClaimRefusal::Busy);
+        }
+        match (&self.holder.account, self.holder.carrier) {
+            (Some(account), Some(carrier)) if *account == claim.claimant => {
+                // Asked once per holder: an answer that is not "gone" is busy.
+                claim.proven_present = true;
+                ClaimStep::Prove { carrier }
+            }
+            _ => ClaimStep::Refused(ClaimRefusal::Busy),
+        }
+    }
+
+    fn record_holder(
+        &mut self,
+        lease: &SessionAdmissionLease,
+        account: &str,
+        carrier: Option<u64>,
+    ) -> Result<(), SessionAdmissionError> {
+        self.validate_lease(lease)?;
+        self.holder.account = Some(account.to_owned());
+        self.holder.carrier = carrier;
+        Ok(())
+    }
+
+    fn mark_departed(
+        &mut self,
+        lease: &SessionAdmissionLease,
+    ) -> Result<(), SessionAdmissionError> {
+        self.validate_lease(lease)?;
+        self.holder.departed = true;
+        Ok(())
     }
 
     fn admit_new(&mut self) -> Result<SessionAdmissionLease, SessionAdmissionError> {
@@ -369,6 +603,7 @@ impl SessionAdmissionGate {
         self.next_token = self.next_token.saturating_add(1);
         self.active_token = Some(token);
         self.yielding = Yield::Holding;
+        self.holder = HolderFacts::default();
         Ok(SessionAdmissionLease {
             token,
             reconnect_until: None,
@@ -420,6 +655,7 @@ impl SessionAdmissionGate {
         if self.active_token == Some(lease.token) {
             self.active_token = None;
             self.yielding = Yield::Holding;
+            self.holder = HolderFacts::default();
             Ok(())
         } else {
             Err(SessionAdmissionError::ForeignLease)
@@ -616,6 +852,60 @@ impl SessionAdmissionRuntime {
             .lock()
             .is_ok_and(|gate| gate.active_token.is_some() && gate.yielding == Yield::LockRefused)
     }
+
+    /// The session holding `lease` serves a Deck authenticated as `account`
+    /// (the canonical principal), over the transport's `carrier` when a
+    /// newcomer may ask the transport about that Deck ([`ClaimStep::Prove`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionAdmissionError::ForeignLease`] for a lease that does not
+    /// hold the slot, or [`SessionAdmissionError::LockPoisoned`].
+    pub fn record_holder(
+        &self,
+        lease: &SessionAdmissionLease,
+        account: &str,
+        carrier: Option<u64>,
+    ) -> Result<(), SessionAdmissionError> {
+        self.gate
+            .lock()
+            .map_err(|_| SessionAdmissionError::LockPoisoned)?
+            .record_holder(lease, account, carrier)
+    }
+
+    /// The Deck of the session holding `lease` has left, however its stream
+    /// ended; the session is tearing down and gives the slot up when it
+    /// completes. A newcomer waits for that ([`DEPARTURE_WAIT`]) rather
+    /// than being told the host is busy.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionAdmissionError::ForeignLease`] for a lease that does not
+    /// hold the slot, or [`SessionAdmissionError::LockPoisoned`].
+    pub fn mark_departed(
+        &self,
+        lease: &SessionAdmissionLease,
+    ) -> Result<(), SessionAdmissionError> {
+        self.gate
+            .lock()
+            .map_err(|_| SessionAdmissionError::LockPoisoned)?
+            .mark_departed(lease)
+    }
+
+    /// One step of an authenticated newcomer's `claim` at its monotonic
+    /// time `now` (any origin, the same for every step of one claim): the
+    /// slot when it is free; otherwise wait for a holder whose Deck has
+    /// left or that offered its slot (asking it for the slot), ask the
+    /// transport about a holder's Deck of the same account, or refuse.
+    /// A Pier repeats it after [`CLAIM_POLL`] while it says
+    /// [`ClaimStep::Wait`].
+    #[must_use]
+    pub fn claim(&self, claim: &mut SlotClaim, now: Duration) -> ClaimStep {
+        match self.gate.lock() {
+            Ok(mut gate) => gate.claim(claim, now),
+            Err(_) => ClaimStep::Refused(ClaimRefusal::Gate(SessionAdmissionError::LockPoisoned)),
+        }
+    }
 }
 
 /// Why a fresh sign-in that authenticated could not take over the desktop a
@@ -782,6 +1072,195 @@ mod tests {
             runtime.set_lock_refused(&lease, true).err(),
             Some(SessionAdmissionError::ForeignLease)
         );
+    }
+
+    #[test]
+    fn a_deck_that_left_never_blocks_a_newcomer_it_waits_for_the_teardown() {
+        let runtime = SessionAdmissionRuntime::new();
+        let lease = runtime.admit_new().expect("first session");
+        runtime
+            .record_holder(&lease, "uid:501", Some(7))
+            .expect("holder");
+        runtime.mark_departed(&lease).expect("departed");
+        // Any account: nobody is using the host, so nothing is proven.
+        let mut claim = SlotClaim::new("uid:502");
+        let at = Duration::from_millis;
+        assert!(matches!(runtime.claim(&mut claim, at(0)), ClaimStep::Wait));
+        assert!(matches!(
+            runtime.claim(&mut claim, at(4_900)),
+            ClaimStep::Wait
+        ));
+        runtime.complete(&lease).expect("teardown done");
+        assert!(matches!(
+            runtime.claim(&mut claim, at(4_950)),
+            ClaimStep::Admitted(_)
+        ));
+
+        // A teardown that outlasts the bound is said as it is: not busy.
+        let runtime = SessionAdmissionRuntime::new();
+        let lease = runtime.admit_new().expect("first session");
+        runtime.mark_departed(&lease).expect("departed");
+        let mut claim = SlotClaim::new("uid:501");
+        assert!(matches!(
+            runtime.claim(&mut claim, at(100)),
+            ClaimStep::Wait
+        ));
+        assert!(matches!(
+            runtime.claim(&mut claim, at(100) + DEPARTURE_WAIT),
+            ClaimStep::Refused(ClaimRefusal::StillEnding)
+        ));
+    }
+
+    #[test]
+    fn only_the_same_accounts_deck_is_proven_and_only_a_gone_one_is_waited_for() {
+        let at = Duration::from_millis;
+        let runtime = SessionAdmissionRuntime::new();
+        let lease = runtime.admit_new().expect("first session");
+        runtime
+            .record_holder(&lease, "uid:501", Some(7))
+            .expect("holder");
+
+        // Another account's attached Deck is never probed or taken over.
+        let mut other = SlotClaim::new("uid:502");
+        assert!(matches!(
+            runtime.claim(&mut other, at(0)),
+            ClaimStep::Refused(ClaimRefusal::Busy)
+        ));
+
+        // The same account: its Deck is proven first. A live one keeps the
+        // host, and is asked about once.
+        let mut alive = SlotClaim::new("uid:501");
+        assert!(matches!(
+            runtime.claim(&mut alive, at(0)),
+            ClaimStep::Prove { carrier: 7 }
+        ));
+        alive.proved(IncumbentProof::Alive, at(3_000));
+        assert!(matches!(
+            runtime.claim(&mut alive, at(3_000)),
+            ClaimStep::Refused(ClaimRefusal::Busy)
+        ));
+        let mut unknown = SlotClaim::new("uid:501");
+        assert!(matches!(
+            runtime.claim(&mut unknown, at(0)),
+            ClaimStep::Prove { .. }
+        ));
+        unknown.proved(IncumbentProof::Unknown, at(3_000));
+        assert!(matches!(
+            runtime.claim(&mut unknown, at(3_000)),
+            ClaimStep::Refused(ClaimRefusal::Busy)
+        ));
+
+        // A gone one: wait for the teardown, even before the holder noticed.
+        let mut gone = SlotClaim::new("uid:501");
+        assert!(matches!(
+            runtime.claim(&mut gone, at(0)),
+            ClaimStep::Prove { .. }
+        ));
+        gone.proved(IncumbentProof::Gone, at(3_000));
+        assert!(matches!(
+            runtime.claim(&mut gone, at(3_100)),
+            ClaimStep::Wait
+        ));
+        runtime.mark_departed(&lease).expect("noticed");
+        assert!(matches!(
+            runtime.claim(&mut gone, at(7_900)),
+            ClaimStep::Wait
+        ));
+        assert!(matches!(
+            runtime.claim(&mut gone, at(8_000)),
+            ClaimStep::Refused(ClaimRefusal::StillEnding)
+        ));
+        runtime.complete(&lease).expect("done");
+        assert!(matches!(
+            runtime.claim(&mut gone, at(8_100)),
+            ClaimStep::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn a_holder_without_a_carrier_or_account_is_busy_and_a_new_holder_starts_over() {
+        let at = Duration::from_millis;
+        let runtime = SessionAdmissionRuntime::new();
+        let lease = runtime.admit_new().expect("first session");
+        let mut claim = SlotClaim::new("uid:501");
+        assert!(matches!(
+            runtime.claim(&mut claim, at(0)),
+            ClaimStep::Refused(ClaimRefusal::Busy)
+        ));
+        runtime
+            .record_holder(&lease, "uid:501", None)
+            .expect("holder");
+        assert!(matches!(
+            runtime.claim(&mut SlotClaim::new("uid:501"), at(0)),
+            ClaimStep::Refused(ClaimRefusal::Busy)
+        ));
+
+        // Proven gone, then the slot went to somebody else: that holder is
+        // judged afresh, not waited for.
+        runtime
+            .record_holder(&lease, "uid:501", Some(9))
+            .expect("holder");
+        let mut claim = SlotClaim::new("uid:501");
+        assert!(matches!(
+            runtime.claim(&mut claim, at(0)),
+            ClaimStep::Prove { carrier: 9 }
+        ));
+        claim.proved(IncumbentProof::Gone, at(3_000));
+        runtime.complete(&lease).expect("done");
+        let next = runtime.admit_new().expect("another Deck was quicker");
+        runtime
+            .record_holder(&next, "uid:502", Some(10))
+            .expect("holder");
+        assert!(matches!(
+            runtime.claim(&mut claim, at(3_200)),
+            ClaimStep::Refused(ClaimRefusal::Busy)
+        ));
+        assert_eq!(
+            runtime.record_holder(&lease, "uid:501", None).err(),
+            Some(SessionAdmissionError::ForeignLease)
+        );
+        assert_eq!(
+            runtime.mark_departed(&lease).err(),
+            Some(SessionAdmissionError::ForeignLease)
+        );
+    }
+
+    #[test]
+    fn a_claim_asks_a_holder_that_offered_its_slot_and_honours_a_refused_lock() {
+        let at = Duration::from_millis;
+        let runtime = SessionAdmissionRuntime::new();
+        let lease = runtime.admit_new().expect("first session");
+        runtime.mark_departed(&lease).expect("departed");
+        runtime.offer_yield(&lease, true).expect("offered");
+        let mut claim = SlotClaim::new("uid:502");
+        assert!(matches!(runtime.claim(&mut claim, at(0)), ClaimStep::Wait));
+        assert!(runtime.yield_requested(&lease));
+        assert!(matches!(
+            runtime.claim(&mut claim, YIELD_WAIT.saturating_sub(at(1))),
+            ClaimStep::Wait
+        ));
+        assert!(matches!(
+            runtime.claim(&mut claim, at(0) + YIELD_WAIT),
+            ClaimStep::Refused(ClaimRefusal::StillEnding)
+        ));
+
+        runtime.set_lock_refused(&lease, true).expect("held");
+        assert!(matches!(
+            runtime.claim(&mut SlotClaim::new("uid:501"), at(0)),
+            ClaimStep::Refused(ClaimRefusal::LockRefused)
+        ));
+    }
+
+    #[test]
+    fn a_proof_travels_as_snake_case_words() {
+        for (proof, word) in [
+            (IncumbentProof::Alive, "\"alive\""),
+            (IncumbentProof::Gone, "\"gone\""),
+            (IncumbentProof::Unknown, "\"unknown\""),
+        ] {
+            assert_eq!(serde_json::to_string(&proof).expect("encode"), word);
+            assert_eq!(proof.token(), word.trim_matches('"'));
+        }
     }
 
     #[test]

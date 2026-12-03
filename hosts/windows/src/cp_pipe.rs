@@ -152,7 +152,7 @@ impl CpCoordinator {
         self.server
             .recycle_session_through(target_session, post_sas_generation);
 
-        let ready = self
+        let ready = match self
             .server
             .wait_ready(
                 crate::first_login::READY_TIMEOUT,
@@ -161,7 +161,32 @@ impl CpCoordinator {
                 post_sas_generation,
             )
             .await
-            .ok_or(FirstLoginError::NoCredentialProvider)?;
+        {
+            Some(ready) => ready,
+            None => {
+                // A provider LogonUI armed for a scenario this console does
+                // not admit is never dispatched to; say so, or the refusal
+                // reads as no provider at all.
+                for armed in self
+                    .server
+                    .ready_scenarios(target_session, post_sas_generation)
+                {
+                    if crate::first_login::scenario_fit(usage, armed)
+                        == crate::first_login::ScenarioFit::Mismatch
+                    {
+                        tracing::warn!(
+                            target: crate::logging::CPPIPE,
+                            correlation_id,
+                            request_id,
+                            expected = ?usage,
+                            observed = ?armed,
+                            "credential provider armed for a scenario the console state does not admit; nothing was dispatched"
+                        );
+                    }
+                }
+                return Err(FirstLoginError::NoCredentialProvider);
+            }
+        };
         if crate::logon_activation::active_console_session().map_err(FirstLoginError::PushFailed)?
             != target_session
         {
@@ -172,16 +197,19 @@ impl CpCoordinator {
         // Validate against the scenario LogonUI actually armed for, not the one
         // classified from WTS state. The provider builds its LSA buffer from the
         // same value, so this keeps the check and the credential describing the
-        // same operation.
+        // same operation. A locked console fronted by the combined sign-in
+        // scenario is Windows' ordinary behaviour (#501), not a mismatch.
         let observed_usage = ready.usage();
-        if observed_usage != usage {
-            tracing::info!(
+        if crate::first_login::scenario_fit(usage, observed_usage)
+            == crate::first_login::ScenarioFit::Mismatch
+        {
+            tracing::warn!(
                 target: crate::logging::CPPIPE,
                 correlation_id,
                 request_id,
                 expected = ?usage,
                 observed = ?observed_usage,
-                "credential provider armed for a different scenario than the console state implied"
+                "credential provider armed for a scenario the console state does not admit"
             );
         }
         crate::windows_session::validate_cp_target(account, observed_usage, target_session)
@@ -200,10 +228,12 @@ impl CpCoordinator {
             .map_err(|_| {
                 FirstLoginError::PushFailed("credential provider disconnected before push".into())
             })?;
+        // From here the provider has the credential, or may have it: a lost
+        // or failed acknowledgement does not mean Windows will not use it.
         let armed = reply_rx
             .await
-            .map_err(|_| FirstLoginError::PushFailed("no push acknowledgement".into()))?
-            .map_err(FirstLoginError::PushFailed)?;
+            .map_err(|_| FirstLoginError::Unconfirmed("no push acknowledgement".into()))?
+            .map_err(FirstLoginError::Unconfirmed)?;
         if !armed {
             return Err(FirstLoginError::PushFailed(
                 "credential provider did not arm the pushed credential".into(),
@@ -213,6 +243,8 @@ impl CpCoordinator {
             target: crate::logging::CPPIPE,
             correlation_id,
             request_id,
+            classified = ?usage,
+            armed = ?observed_usage,
             "remote first-login: credential armed; polling for the new session"
         );
 
@@ -346,6 +378,21 @@ mod windows_impl {
                     })
             })
         }
+
+        /// The scenarios every provider ready for this session armed for,
+        /// whatever the broker accepts.
+        fn scenarios(&self, session_id: u32, min_generation: u64) -> Vec<UsageScenario> {
+            let mut scenarios: Vec<UsageScenario> = Vec::new();
+            for peer in self.ready.values() {
+                if peer.generation > min_generation
+                    && peer.session_id == session_id
+                    && !scenarios.contains(&peer.usage)
+                {
+                    scenarios.push(peer.usage);
+                }
+            }
+            scenarios
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -453,6 +500,15 @@ mod windows_impl {
         ) -> Option<ReadyTicket> {
             let state = self.state.lock().ok()?;
             state.select(acceptable, session_id, min_generation)
+        }
+
+        /// The scenarios providers in `session_id` are ready for now, for a
+        /// wait that found none it may use.
+        pub fn ready_scenarios(&self, session_id: u32, min_generation: u64) -> Vec<UsageScenario> {
+            self.state
+                .lock()
+                .map(|state| state.scenarios(session_id, min_generation))
+                .unwrap_or_default()
         }
 
         pub fn dispatch(&self, ticket: &ReadyTicket, job: PushJob) -> Result<(), ()> {
@@ -763,6 +819,26 @@ mod windows_impl {
                 session_id,
                 job_tx,
             }
+        }
+
+        #[test]
+        fn a_wait_that_found_nothing_names_the_scenario_it_could_not_use() {
+            // A console with no session and a provider armed only to unlock:
+            // nothing is selected, and the armed scenario is what the
+            // refusal reports as the mismatch.
+            let mut state = ServerState::default();
+            state
+                .ready
+                .insert(1, peer(4, UsageScenario::UnlockWorkstation, 300, 1));
+            state.ready.insert(2, peer(5, UsageScenario::Logon, 301, 2));
+            state.ready.insert(3, peer(1, UsageScenario::Logon, 302, 1));
+            assert!(state.select(&[UsageScenario::Logon], 1, 2).is_none());
+            let armed = state.scenarios(1, 2);
+            assert_eq!(armed, [UsageScenario::UnlockWorkstation]);
+            assert_eq!(
+                crate::first_login::scenario_fit(UsageScenario::Logon, armed[0]),
+                crate::first_login::ScenarioFit::Mismatch
+            );
         }
 
         #[test]

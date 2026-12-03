@@ -86,7 +86,8 @@ Frame type is chosen by whether the monitor id is nonzero. For HEVC that is
 
 The offer is still withheld unless all of these are true:
 
-1. `platform.multi_monitor.advertise_enabled` is set.
+1. `multi_monitor.enabled` (or the earlier
+   `platform.multi_monitor.advertise_enabled`) is set.
 2. More than one display is attached.
 3. This build's multi-display capture gate is enabled.
 

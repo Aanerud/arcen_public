@@ -1249,12 +1249,9 @@ impl Launcher {
             .filter(|nonce| !nonce.is_empty());
         // The connection's own device and mode, matched against the host's
         // answers until it ends.
-        self.usb_session = Some(
-            arcen_deck_core::hid_devices::ForwardSession::for_connection(
-                options.usb_forward.clone(),
-                options.tablet_mode_requested,
-            ),
-        );
+        self.usb_session = Some(arcen_deck_core::hid_devices::ForwardSession::start(
+            options.forwarded_choice(),
+        ));
         match Connection::start(
             options,
             &self.surface,
@@ -1916,12 +1913,9 @@ impl Launcher {
                     devices.apply_to(&mut options);
                     devices.on_resumed();
                 }
-                self.usb_session = Some(
-                    arcen_deck_core::hid_devices::ForwardSession::for_connection(
-                        options.usb_forward.clone(),
-                        options.tablet_mode_requested,
-                    ),
-                );
+                self.usb_session = Some(arcen_deck_core::hid_devices::ForwardSession::start(
+                    options.forwarded_choice(),
+                ));
                 // The lost picture stays under "Authenticating…" until the
                 // resumed session's hello; its fresh decoder then waits for a
                 // fresh keyframe.

@@ -145,9 +145,9 @@ pub struct MacOsPlatformConfig {
     pub native_login_enabled: bool,
     #[serde(default)]
     pub virtual_display_enabled: bool,
-    /// Multi-monitor advertisement, matching the Windows host's knob.
+    /// Earlier names of the common `multi_monitor` keys.
     #[serde(default)]
-    pub multi_monitor: MacOsMultiMonitorConfig,
+    pub multi_monitor: MacOsMultiMonitorFile,
     /// How keyboard input reaches a logged-in desktop.
     #[serde(default)]
     pub input_backend: InputBackendChoice,
@@ -194,10 +194,9 @@ pub enum InputBackendChoice {
     VirtualHid,
 }
 
-/// Explicit operator opt-in for advertising `multi_monitor_v1`.
-///
-/// The same shape and the same default as the Windows host's setting, so an
-/// operator who knows one knows the other. Disabled unless set.
+/// The effective operator opt-in for advertising `multi_monitor_v1`
+/// (`multi_monitor.enabled` and `max_monitors`, shared with every Pier).
+/// Disabled unless set.
 ///
 /// Enabling it is necessary and not sufficient. This host also requires native
 /// multi-display capture and more than one attached display before it
@@ -205,13 +204,74 @@ pub enum InputBackendChoice {
 /// `multi_monitor_v1` on the strength of a configuration flag would have a
 /// Deck negotiate Match My Layout and then receive one screen of several,
 /// which is worse than a refusal an operator can read.
-#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MacOsMultiMonitorConfig {
     /// Explicit operator opt-in. `false` unless set.
     pub advertise_enabled: bool,
     /// Optional operator ceiling on the advertised monitor count.
     pub max_monitors: Option<u8>,
+}
+
+/// `platform.multi_monitor`: the earlier names of the common
+/// `multi_monitor` keys (`advertise_enabled` is `multi_monitor.enabled`),
+/// still read and required to agree with them when both are set.
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MacOsMultiMonitorFile {
+    pub advertise_enabled: Option<bool>,
+    pub max_monitors: Option<u8>,
+}
+
+/// The macOS Pier, for the shared configuration rules.
+pub const PIER_PLATFORM: arcen_session::desktop_provider::PierPlatform =
+    arcen_session::desktop_provider::PierPlatform::Macos;
+
+/// The effective common settings of `config` (`arcen_session::operator_policy`).
+///
+/// # Errors
+///
+/// A common key that contradicts its earlier `platform` key, a value out of
+/// range, or a key this Pier cannot honour.
+pub fn operator_settings(
+    config: &PierFileConfig,
+) -> Result<
+    (
+        arcen_session::operator_policy::MultiMonitorPolicy,
+        arcen_session::operator_policy::LogPolicy,
+    ),
+    arcen_session::operator_policy::OperatorPolicyError,
+> {
+    let multi_monitor = arcen_session::operator_policy::resolve_multi_monitor(
+        PIER_PLATFORM,
+        &config.multi_monitor,
+        &arcen_session::operator_policy::LegacyMultiMonitor {
+            advertise_enabled: config.platform.multi_monitor.advertise_enabled,
+            max_monitors: config.platform.multi_monitor.max_monitors,
+            nvenc_session_limit: None,
+            allow_software_fallback: None,
+        },
+        u8::try_from(arcen_media::MAX_MULTI_MONITOR_COUNT).unwrap_or(u8::MAX),
+    )?;
+    let logging = arcen_session::operator_policy::resolve_logging(
+        PIER_PLATFORM,
+        &config.logging,
+        &arcen_session::operator_policy::LegacyLogging::default(),
+        None,
+    )?;
+    Ok((multi_monitor, logging))
+}
+
+/// The effective multi-monitor opt-in and ceiling of `config`.
+///
+/// # Errors
+///
+/// As [`operator_settings`].
+pub fn effective_multi_monitor(config: &PierFileConfig) -> Result<MacOsMultiMonitorConfig, String> {
+    let (policy, _) = operator_settings(config).map_err(|error| error.to_string())?;
+    Ok(MacOsMultiMonitorConfig {
+        advertise_enabled: policy.enabled.value,
+        max_monitors: policy.max_monitors.value,
+    })
 }
 
 /// Whether this host may advertise `multi_monitor_v1` for a given inventory.
@@ -246,7 +306,7 @@ impl Default for MacOsPlatformConfig {
             privileged_broker_enabled: false,
             native_login_enabled: false,
             virtual_display_enabled: false,
-            multi_monitor: MacOsMultiMonitorConfig::default(),
+            multi_monitor: MacOsMultiMonitorFile::default(),
             input_backend: InputBackendChoice::Auto,
             desktop: MacOsDesktopConfig::default(),
         }
@@ -274,6 +334,34 @@ impl MacOsPlatformConfig {
 
 pub type PierFileConfig = PierConfig<MacOsPlatformConfig>;
 
+/// Logs the effective common settings, where each came from, and any
+/// earlier platform key still in use.
+pub fn report_operator_settings(startup: &StartupConfig) {
+    tracing::info!(
+        target: arcen_telemetry::names::target::SESSION,
+        multi_monitor = %startup.multi_monitor.summary(),
+        logging = %startup.logging.summary(),
+        "effective operator settings"
+    );
+    let legacy_keys: Vec<&str> = startup
+        .multi_monitor
+        .legacy_keys
+        .iter()
+        .chain(&startup.logging.legacy_keys)
+        .copied()
+        .collect();
+    if !legacy_keys.is_empty() {
+        tracing::warn!(
+            target: arcen_telemetry::names::target::SESSION,
+            keys = %legacy_keys.join(", "),
+            "Pier config uses earlier platform keys; the common multi_monitor and logging keys replace them"
+        );
+    }
+    for notice in startup.multi_monitor.earlier_key_notices() {
+        tracing::warn!(target: arcen_telemetry::names::target::SESSION, "{notice}");
+    }
+}
+
 /// Whether macOS should request system timezone redirection for a session.
 ///
 /// Omission follows the shared built-in default: disabled. Packaged templates
@@ -288,6 +376,10 @@ pub struct StartupConfig {
     pub path: PathBuf,
     pub profile: OperationalProfile,
     pub profile_source: LoggingProfileSource,
+    /// The effective common settings and where each came from, for the
+    /// startup report.
+    pub multi_monitor: arcen_session::operator_policy::MultiMonitorPolicy,
+    pub logging: arcen_session::operator_policy::LogPolicy,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -388,6 +480,7 @@ pub fn default_config() -> PierFileConfig {
         auth: arcen_session::pier_config::AuthConfig::default(),
         redirection: arcen_session::pier_config::RedirectionConfig::default(),
         logging: arcen_session::pier_config::LoggingConfig::default(),
+        multi_monitor: arcen_session::pier_config::MultiMonitorConfig::default(),
         wayland: arcen_session::pier_config::WaylandConfig::default(),
         usb: arcen_session::pier_config::UsbConfig::default(),
         privacy: arcen_session::pier_config::PrivacyConfig::default(),
@@ -422,12 +515,19 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<(PierFileConfig, StartupCon
     })?;
     let config = parse_config(&bytes, &path)?;
     let resolved = config.logging.resolved_profile()?;
+    let (multi_monitor, logging) =
+        operator_settings(&config).map_err(|error| ConfigError::Policy {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
     Ok((
         config,
         StartupConfig {
             path,
             profile: resolved.profile,
             profile_source: resolved.source,
+            multi_monitor,
+            logging,
         },
     ))
 }
@@ -475,6 +575,10 @@ pub fn parse_config(bytes: &[u8], path: &Path) -> Result<PierFileConfig, ConfigE
                 message,
             })?;
     }
+    operator_settings(&config).map_err(|error| ConfigError::Policy {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
     validate_desk_privacy(&config).map_err(|message| ConfigError::Platform {
         path: path.to_path_buf(),
         message,
@@ -812,6 +916,13 @@ mod tests {
             Some("0.0.0.0"),
             "the shipped configuration is what makes an installed host reachable",
         );
+        // Multi-monitor is permitted through the common key, as before
+        // through the platform one.
+        assert!(
+            effective_multi_monitor(&config)
+                .expect("policy")
+                .advertise_enabled
+        );
     }
 
     #[test]
@@ -1061,6 +1172,10 @@ mod tests {
             path: PathBuf::from("test.json"),
             profile: resolved.profile,
             profile_source: resolved.source,
+            multi_monitor: arcen_session::operator_policy::MultiMonitorPolicy::defaults(
+                crate::PIER_PLATFORM,
+            ),
+            logging: arcen_session::operator_policy::LogPolicy::defaults(crate::PIER_PLATFORM),
         };
         assert!(run(&config, &startup).is_err());
     }
@@ -1077,6 +1192,10 @@ mod tests {
             path: PathBuf::from("test.json"),
             profile: resolved.profile,
             profile_source: resolved.source,
+            multi_monitor: arcen_session::operator_policy::MultiMonitorPolicy::defaults(
+                crate::PIER_PLATFORM,
+            ),
+            logging: arcen_session::operator_policy::LogPolicy::defaults(crate::PIER_PLATFORM),
         };
         let report = DiagnosticsReport::collect(&config, &startup).unwrap();
         assert_eq!(report.profile, "info");
@@ -1121,8 +1240,145 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod multi_monitor_tests {
-    use super::{MacOsMultiMonitorConfig, may_advertise_multi_monitor};
+    use super::{
+        MacOsMultiMonitorConfig, effective_multi_monitor, may_advertise_multi_monitor,
+        operator_settings, parse_config,
+    };
+
+    fn parse(sections: &str) -> Result<super::PierFileConfig, super::ConfigError> {
+        parse_config(
+            format!(
+                r#"{{"audio":{{"enabled":false,"compressed":true}},"microphone_input":{{"enabled":false}},{sections}}}"#
+            )
+            .as_bytes(),
+            std::path::Path::new("pier.json"),
+        )
+    }
+
+    #[test]
+    fn old_new_and_default_keys_resolve_and_contradictions_are_refused() {
+        let effective = |sections: &str| {
+            effective_multi_monitor(&parse(sections).expect("config")).expect("policy")
+        };
+        let on_three = MacOsMultiMonitorConfig {
+            advertise_enabled: true,
+            max_monitors: Some(3),
+        };
+        assert_eq!(
+            effective(r#""platform":{}"#),
+            MacOsMultiMonitorConfig::default()
+        );
+        assert_eq!(
+            effective(
+                r#""platform":{"multi_monitor":{"advertise_enabled":true,"max_monitors":3}}"#
+            ),
+            on_three
+        );
+        assert_eq!(
+            effective(r#""multi_monitor":{"enabled":true,"max_monitors":3},"platform":{}"#),
+            on_three
+        );
+        let config = parse(
+            r#""multi_monitor":{"enabled":true},"platform":{"multi_monitor":{"advertise_enabled":true}}"#,
+        )
+        .expect("agreeing keys");
+        let (policy, _) = operator_settings(&config).expect("policy");
+        assert_eq!(
+            policy.legacy_keys,
+            vec!["platform.multi_monitor.advertise_enabled"]
+        );
+        for refused in [
+            // An operator's off contradicted.
+            r#""multi_monitor":{"enabled":true},"platform":{"multi_monitor":{"advertise_enabled":false}}"#,
+            // What this Pier cannot honour.
+            r#""multi_monitor":{"encoder_session_limit":2},"platform":{}"#,
+            r#""multi_monitor":{"allow_software_fallback":true},"platform":{}"#,
+            r#""logging":{"rotate_mb":64},"platform":{}"#,
+            r#""logging":{"managed_log":"/tmp/arcen.log"},"platform":{}"#,
+            // The common ceiling is checked.
+            r#""multi_monitor":{"enabled":true,"max_monitors":0},"platform":{}"#,
+            r#""multi_monitor":{"enabled":true,"max_monitors":8},"platform":{}"#,
+            r#""multi_monitor":{"enabled":true,"max_monitors":8},"platform":{"multi_monitor":{"max_monitors":8}}"#,
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        // The earlier ceiling was never checked on this Pier: 0 withholds
+        // the offer and a larger value is capped at four, as in 0.22.3.
+        for (written, ceiling) in [(0, 0), (5, 4), (8, 4), (255, 4)] {
+            let config = parse(&format!(
+                r#""platform":{{"multi_monitor":{{"advertise_enabled":true,"max_monitors":{written}}}}}"#
+            ))
+            .expect("an earlier ceiling keeps loading");
+            assert_eq!(
+                effective_multi_monitor(&config).expect("policy"),
+                MacOsMultiMonitorConfig {
+                    advertise_enabled: true,
+                    max_monitors: Some(ceiling),
+                },
+                "{written}"
+            );
+            let (policy, _) = operator_settings(&config).expect("policy");
+            assert_eq!(policy.earlier_key_notices().len(), 1, "{written}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_ceiling_above_four_still_loads_as_four() {
+        // A 0.22.3 configuration with multi-monitor on, as the packaged
+        // template ships it, and an earlier ceiling of 8.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/operator-settings/earlier-ceiling.pier.json");
+        let (config, startup) = super::load_config(&path).expect("0.22.3 configuration");
+        assert_eq!(
+            effective_multi_monitor(&config).expect("policy"),
+            MacOsMultiMonitorConfig {
+                advertise_enabled: true,
+                max_monitors: Some(4),
+            }
+        );
+        assert!(
+            startup
+                .multi_monitor
+                .summary()
+                .contains("max_monitors=4 (legacy_platform_key, capped from 8)"),
+            "{}",
+            startup.multi_monitor.summary()
+        );
+        assert!(
+            startup.multi_monitor.earlier_key_notices()[0]
+                .contains("the common multi_monitor.max_monitors refuses")
+        );
+    }
+
+    #[test]
+    fn a_deployed_configuration_keeps_its_multi_monitor_and_log_settings() {
+        // An anonymised copy of the pier.json deployed on a lab macOS Pier at
+        // 0.22.3. It still loads, nothing in it is refused, and multi-monitor
+        // is on with no ceiling, as 0.22.3 read it, now through the earlier
+        // key it names.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/operator-settings/lab.pier.json");
+        let (config, startup) = super::load_config(&path).expect("deployed configuration");
+        assert_eq!(
+            effective_multi_monitor(&config).expect("policy"),
+            MacOsMultiMonitorConfig {
+                advertise_enabled: true,
+                max_monitors: None,
+            }
+        );
+        assert_eq!(
+            startup.multi_monitor.legacy_keys,
+            ["platform.multi_monitor.advertise_enabled"]
+        );
+        assert_eq!(startup.logging.retention.retention_days(), 30);
+        assert!(startup.logging.legacy_keys.is_empty());
+        assert_eq!(
+            startup.profile,
+            arcen_telemetry::OperationalProfile::Critical
+        );
+    }
 
     #[test]
     fn the_default_is_off_matching_the_windows_host() {

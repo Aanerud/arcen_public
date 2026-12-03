@@ -357,9 +357,22 @@ Each product is a thin adapter over one shared layer:
   12 s (`ATTACHMENT_HANDOVER_WAIT`) for its teardown instead of being
   refused. A live incumbent, or another user's, is never probed or closed;
   that newcomer is refused with the reason `shared display is busy`. The
-  Windows and macOS Piers admit before authentication, so they get the
-  shorter idle timeout only. Smoke Decks (`media-smoke`, `input-smoke`)
-  close their session explicitly before exiting.
+  Windows Pier applies the same proof to a same-user sign-in that finds
+  the account's session attached. The macOS Pier decides with the shared
+  claim (`arcen_session::session_admission::SlotClaim`, #528): a session
+  whose Deck has left (`mark_departed`) is waited for while it tears down
+  (`DEPARTURE_WAIT`, 5 s), whatever the newcomer's account; a session still
+  serving a Deck of the same account has that Deck proven by the network
+  service, which holds the QUIC connection the agent cannot see (agent
+  `incumbent_check`, service `incumbent_proof` on the newcomer's relayed
+  stream before its `auth_result`; only about a session relayed to an agent
+  of the same account), and a silent one is closed with `0x41524C02` and
+  waited for, as is one whose relay already ended while its agent is
+  still tearing the session down. A teardown that outlasts the bound is refused as
+  `still finishing its last connection`, not as busy. Smoke Decks
+  (`media-smoke`, `input-smoke`) close their session before exiting, but
+  the process can exit before QUIC sends that close; the Pier then learns
+  of it by the proof or the idle timeout.
 - Close (ADR 0014 amendment 7): closing a QUIC connection abandons stream
   data the peer has not acknowledged, so a session never closes the
   connection right after its last words. Closing the `SessionLaneSocket`

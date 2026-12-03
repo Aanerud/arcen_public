@@ -3842,6 +3842,9 @@ async fn run_console(
     // product's desktop a Deck that matches its layout with one display
     // too.
     let layout_requests = console_layout_requests(open, origin);
+    if arcen_session::console_session::connect_layout::resizes_screen(origin) {
+        privacy.size_screen_to_layout();
+    }
     let mut console_outputs = None;
     let mut console_shown = None;
     let console_layout = match layout_requests.as_deref() {
@@ -3879,6 +3882,20 @@ async fn run_console(
                         false
                     }
                 }
+            } else if foreign_client == model::guest_layout::ForeignClient::Leaving {
+                // Its server for its last client may still be connected to
+                // this X server while it ends; a screen change then aborted
+                // it on a field workstation (#496). Nothing of the X server's
+                // layout or modes is touched. Recorded at every profile
+                // (the launcher's errors reach the Pier's log at level 0).
+                tracing::error!(
+                    target: target::SESSION,
+                    policy = policy.map_or("none", model::guest_layout::GuestLayoutPolicy::token),
+                    foreign_client = foreign_client.token(),
+                    detail = detail.as_deref().unwrap_or(""),
+                    "another product's desktop has no client of its own, but the product has not let go of it yet; it is shown as it is and its layout is not changed (the next connection lays it out)"
+                );
+                false
             } else {
                 tracing::info!(
                     target: target::SESSION,
@@ -4089,6 +4106,41 @@ async fn run_console(
                                 );
                                 let _ = write_response(&LauncherResponse::console_refusal(&notice));
                                 break;
+                            }
+                            // The layout it holds is proved, and laid again
+                            // if it changed, only under the rule the first
+                            // attach used: a product that has not let go of
+                            // the desktop yet (#496) refuses the returning
+                            // Deck rather than see the screen change.
+                            if console_layout.as_deref() == Some(CONSOLE_LAYOUT_APPLIED) {
+                                let (foreign_client, detail) = console::foreign_client().await;
+                                let policy = model::guest_layout::guest_layout_policy(
+                                    model::guest_layout::GuestLayoutFacts {
+                                        origin,
+                                        foreign_client,
+                                        setting: open.guest_layout,
+                                    },
+                                );
+                                if policy
+                                    != Some(model::guest_layout::GuestLayoutPolicy::ApplyOnAttach)
+                                {
+                                    tracing::error!(
+                                        target: target::SESSION,
+                                        policy = policy.map_or("none", model::guest_layout::GuestLayoutPolicy::token),
+                                        foreign_client = foreign_client.token(),
+                                        detail = detail.as_deref().unwrap_or(""),
+                                        "another product has not let go of this desktop; the returning Deck is refused and its layout is not touched"
+                                    );
+                                    let service = console::session_fact(&session_id)
+                                        .await
+                                        .map(|fact| console::foreign_service(&fact));
+                                    let notice = model::ConsoleNotice::naming(
+                                        ConsoleRefusal::InUseOtherProduct,
+                                        service,
+                                    );
+                                    let _ = write_response(&LauncherResponse::console_refusal(&notice));
+                                    break;
+                                }
                             }
                         }
                         // The desk's speakers are silent again before
@@ -5242,6 +5294,16 @@ pub(super) fn session_xorg_config(
         XorgSeat::Dedicated => with_session_input_isolation(&config_text, x_display)?,
         XorgSeat::Console { .. } => with_console_input(&config_text),
     };
+    // A login session's X screen follows every later Deck's layout (ADR
+    // 0025 §10, #531): NVIDIA clamps a MetaMode to a configured `Virtual`
+    // whatever RandR does, and sizes the screen to the MetaModes without
+    // one.
+    let config_text = match (seat, plan) {
+        (XorgSeat::Console { .. }, Some(_)) => {
+            arcen_outputs::without_virtual(&config_text).unwrap_or(config_text)
+        }
+        _ => config_text,
+    };
     Ok(with_dont_zap(&config_text))
 }
 
@@ -5886,8 +5948,11 @@ impl DedicatedXorg {
     /// Runs `/usr/bin/xrandr --query` against this session's private
     /// display/`XAUTHORITY` (hardcoded, matching the existing
     /// `/usr/bin/xdpyinfo`/`/usr/bin/xauth` convention in this file rather
-    /// than introducing a new configurable binary path) and delegates the
-    /// actual comparison to the pure [`super::randr_verify::verify_applied_topology`].
+    /// than introducing a new configurable binary path), reads the NVIDIA
+    /// driver's own `DFP-N` → `RandR` output names from the same X server
+    /// over NV-CONTROL (`console_layout::nv_randr_names`, on a connection
+    /// proved like a joined console's), and delegates the actual comparison
+    /// to the pure [`super::randr_verify::verify_applied_topology`].
     async fn verify_applied_topology(
         &self,
         x_display: &str,
@@ -5910,7 +5975,29 @@ impl DedicatedXorg {
             return Err(LauncherError::XorgVerify);
         }
         let stdout = String::from_utf8(output.stdout).map_err(|_| LauncherError::XorgVerify)?;
-        if let Err(error) = super::randr_verify::verify_applied_topology(&stdout, plan) {
+        // RandR names the planned heads by connector; only the driver knows
+        // which output each `DFP-N` is (issue #492).
+        let session_display = super::console::SessionDisplay {
+            display: x_display.to_owned(),
+            number: u32::from(self.display_number),
+            xauthority: self.xauthority.clone(),
+            uid: None,
+        };
+        let driver_names = match super::console_layout::nv_randr_names(&session_display).await {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::error!(
+                    target: target::SESSION,
+                    x_display,
+                    %error,
+                    "could not read the NVIDIA driver's RandR output names while verifying dedicated Xorg topology"
+                );
+                return Err(LauncherError::XorgVerify);
+            }
+        };
+        if let Err(error) =
+            super::randr_verify::verify_applied_topology(&stdout, plan, &driver_names)
+        {
             tracing::error!(
                 target: target::SESSION,
                 x_display,
@@ -5918,6 +6005,7 @@ impl DedicatedXorg {
                 expected_width = plan.virtual_width,
                 expected_height = plan.virtual_height,
                 expected_regions = plan.monitors.len(),
+                driver_names = %driver_names,
                 "dedicated Xorg RandR topology did not match the committed plan"
             );
             return Err(LauncherError::XorgVerify);

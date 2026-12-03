@@ -787,6 +787,23 @@ impl<M: MediaPlatform> SharedMediaState<M> {
         *presented = presented.saturating_add(frames);
     }
 
+    /// Decoded frames of a multi-monitor session that no presenter has
+    /// taken yet: held by the timeline for the other monitors (ADR 0026),
+    /// and further windows' frames waiting in `secondary_frames` for the
+    /// UI thread. Their outcome is not known at a look at the presenters;
+    /// a Deck adds them to what it reports through
+    /// [`crate::client_telemetry::ClientTelemetry::note_frames_in_flight`],
+    /// so each counts in the health window that learns its outcome.
+    #[must_use]
+    pub fn frames_awaiting_presenter(&self) -> u64 {
+        u64::try_from(
+            self.frame_sync
+                .held_frames()
+                .saturating_add(self.secondary_frames.len()),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
     /// Ends the presentation epoch of a multi-window layout (teardown): the
     /// presented counts and display targets go, and the next counts start a
     /// new epoch.
@@ -4319,6 +4336,41 @@ mod tests {
             backend: "scripted",
             native: None,
         }
+    }
+
+    /// #497: a multi-window session's decoded frames that no presenter has
+    /// taken yet (held by the timeline, or waiting for the UI thread) are
+    /// in flight at a look at the presenters, not unpresented.
+    #[test]
+    fn frames_held_for_the_timeline_or_a_further_window_await_a_presenter() {
+        let monitor = |id| arcen_media::SessionMonitorId::new(id).expect("monitor id");
+        let mut state = SharedMediaState::default();
+        assert_eq!(state.frames_awaiting_presenter(), 0);
+        let start = Instant::now();
+        let mut held = 0;
+        // Monitor 2 arrives 20 ms sooner after capture than monitor 1, so
+        // the timeline holds its frames for monitor 1's.
+        for index in 0..10_u32 {
+            let captured = 1_000 + index * 16;
+            let now = start + Duration::from_millis(u64::from(index) * 16);
+            let _ = state
+                .frame_sync
+                .admit(monitor(1), rgba_frame(captured, 1), now, captured + 30);
+            let (published, _) =
+                state
+                    .frame_sync
+                    .admit(monitor(2), rgba_frame(captured, 2), now, captured + 10);
+            held = state.frame_sync.held_frames();
+            if published.is_none() && held > 0 {
+                break;
+            }
+        }
+        assert!(held > 0, "the timeline holds the faster monitor's frame");
+        assert_eq!(state.frames_awaiting_presenter(), held as u64);
+        let _ = state
+            .secondary_frames
+            .insert(monitor(2), rgba_frame(2_000, 2));
+        assert_eq!(state.frames_awaiting_presenter(), held as u64 + 1);
     }
 
     fn ten_bit_video() -> arcen_media::VideoConfiguration {

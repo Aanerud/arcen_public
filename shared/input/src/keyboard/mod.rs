@@ -71,6 +71,7 @@ pub use mac_capture::{
     MAC_KEY_3, MAC_KEY_4, MAC_KEY_5, MAC_KEY_D, MAC_KEY_DOWN, MAC_KEY_ESCAPE, MAC_KEY_GRAVE,
     MAC_KEY_HOME, MAC_KEY_LEFT, MAC_KEY_Q, MAC_KEY_RIGHT, MAC_KEY_SPACE, MAC_KEY_TAB, MAC_KEY_UP,
     MacKeyCode, MacSystemChord, MacTapEvent, MacTapModifiers, MacTapRouter, TapRoute,
+    focus_lost_to_system_chord,
 };
 pub use pc_input::{
     AltGrKey, HookRoute, HookRouter, LocalKeyFacts, LocalTextInput, MacHostCommandKey, PcKeyAction,

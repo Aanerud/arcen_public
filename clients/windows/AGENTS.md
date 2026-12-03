@@ -4,8 +4,11 @@
 
 Own the Windows Deck (ADR 0024): its Win32 window, D3D11 video decode and
 presentation, input capture, audio, clipboard, display facts, and the
-optional Arcen USB component (`usb/`). Windows 11 x64 only; ARM64 is
-check-only later.
+optional Arcen USB component (`usb/`). Windows 11 x64 and Windows 10 x64
+version 22H2 (build 19045, until 12 October 2027; ADR 0024 amendment
+2026-12-02); ARM64 is check-only later. What depends on the release is
+decided in shared `arcen_deck_core::client_os` from the build this crate
+reads (`DeckServices::client_os`); never branch on the build here.
 
 This crate is a **thin shell**. Everything portable lives in
 `shared/deck-core` (`arcen-deck-core`) and the other shared crates; this

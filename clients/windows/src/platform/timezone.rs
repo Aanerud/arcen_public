@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn this_machine_reports_an_iana_zone() {
-        let zone = current_identifier().expect("Windows 11 ships ICU");
+        let zone = current_identifier().expect("Windows 10 1903 and later ship ICU");
         assert!(is_plausible_iana_identifier(&zone), "{zone}");
     }
 }

@@ -98,10 +98,10 @@ are separate Apple mechanisms. An app can need one, both, or neither for a given
   computer"); the Deck checks `AXIsProcessTrusted()` and never creates the tap without
   the grant, and it asks for the grant (`AXIsProcessTrustedWithOptions` with the
   prompt option) only when the user clicks **Allow in Accessibility…** next to that
-  switch, or **Allow** in the one-time question the Deck shows the first time ⌘Tab
-  leaves a session without the tap ("Send ⌘Tab to the remote? macOS needs the
-  Accessibility permission.", Allow / Not now; Not now is remembered and the Deck
-  never asks again). No entitlement and no Info.plist usage string exists for it: the system's own
+  switch, or **Allow** in the one-time question the Deck shows the first time ⌘Tab,
+  ⌃←/⌃→ or Mission Control leaves a session without the tap ("Send system shortcuts
+  to the remote?", Allow / Not now; Not now is remembered and the Deck never asks
+  again). No entitlement and no Info.plist usage string exists for it: the system's own
   prompt names the app. The tap exists only while the host has the keyboard and a
   session window is key, reads only key-down/key-up events (key code, autorepeat flag,
   modifier flags), lets every event go while Secure Event Input is on or when the event

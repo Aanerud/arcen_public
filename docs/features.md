@@ -51,12 +51,43 @@ Read this before you invest time.
 | **Linux Pier** (host) | Works, on **X11** and **Wayland** (GNOME Shell/Mutter). The Pier chooses from what the host has, never from the distribution's name: an installed Xorg server serves X11, and an existing installation never moves to Wayland. An X11 Pier joins the session the account already holds at the workstation, with its applications open (or signs the account in through GDM's login screen, so the desk later resumes the same session); a disconnect locks the session and never ends it ([ADR 0025](adr/0025-arcen-joins-the-users-session.md)). A private desktop per sign-in (`platform.session.mode` `dedicated`) is an explicit opt-in; without Xorg, each sign-in gets its own GNOME desktop, which the installer qualifies on the host before the service starts and the service re-qualifies after updates. **X11:** Auto and Speed on the NvFBC GPU path (Speed at 60 fps on a head paced at 120 Hz), Grading on a separate depth-30 XShm path for genuine 10-bit SDR, HDR visibly served as Grading unless the operator declares a Rec.2100 PQ desktop; Match my layout gets one stream per monitor on the console's own outputs, in step on one timeline; one X11 desktop per host. **Wayland:** qualified on Rocky Linux 10 (GNOME 49) and Rocky Linux 9 (GNOME 40) with an NVIDIA vGPU; other GNOME hosts are admitted only by the same qualification. Auto everywhere, Speed where qualification proves it, Grading and HDR on GNOME/Mutter 50 or newer, and a real pen with pressure and tilt on stock GNOME when the desktop runs natively on its own seat (one per host). Everything Wayland cannot do yet is served visibly lower, with the reason — see [X11 and Wayland compared](#linux-pier-x11-and-wayland-compared) and [How Wayland support works](platforms/linux-wayland.md#how-wayland-support-works). On both, the Pier keeps the host from sleeping while it serves a desktop, and a remote desktop gets polkit's remote answers, never the console's, so its user cannot power off, reboot or suspend the host, change its networking or mount disks without an administrator (polkit older than 0.106 cannot be given Arcen's rule, and the Pier logs a `SECURITY:` error there). |
 | **Windows Pier** (host) | Works. Multi-display is automatic: the service picks an eligible NVIDIA adapter at start, and an administrator can reserve a GPU for other work. Auto/Speed use the 8-bit capture path; Grading uses WGC FP16 scRGB re-encoded with the sRGB curve Windows linearised with, so the Deck gets the desktop's own code values (Decks older than 0.18.0 get the BT.709 curve); HDR provisions and verifies an HDR head before a separate FP16-to-PQ/BT.2020 encode path. |
 | **macOS Deck** (client) | Works. Signed and notarised. On Apple silicon VideoToolbox hardware-decodes H.264 and HEVC, including 4:4:4 10-bit. A dedicated 10-bit Metal layer presents Grading in SDR and enables PQ/EDR only for a host-confirmed HDR stream. Two apps from one source, both for macOS 12 or later: **Arcen Deck** for Apple silicon and **Arcen Deck Intel** for Intel Macs. AV1 decode needs Apple silicon M3 or later (macOS 14); the Intel app never offers AV1, and on Intel VideoToolbox may decode in software. Native tablet needs macOS 13, and on an Intel Deck it is untested on hardware. |
-| **Windows Deck** (client) | Works. Windows 11 x64, two unsigned MSIs: the Deck, and an optional USB component for Native tablet. Built on the same shared Deck core as the macOS Deck (same screens, presets, sign-in, reconnect and support bundle). A D3D11 hardware decoder handles H.264 and HEVC 4:2:0 eight-bit for Auto and Speed; Grading and HDR (HEVC 4:4:4 ten-bit) need the GPU driving the window's monitor to decode a probe keyframe; on a GPU without it Settings greys them out with the GPU and the profile it lacks, and the Deck never asks for them (a saved Grading or HDR connects as Auto). Auto and Speed offer the host only the codecs the GPU decodes (no AV1 yet). Tablet support through Windows Ink; Native tablet with the USB component. Qualified against Linux X11, GNOME Wayland and macOS Piers; not yet qualified against a Windows Pier. |
+| **Windows Deck** (client) | Works. Windows 11 x64, and Windows 10 x64 version 22H2 until 12 October 2027 ([Windows 10](#windows-10): not yet tested on a real Windows 10 PC). One unsigned MSI, with USB support for Native tablet as its optional feature. Built on the same shared Deck core as the macOS Deck (same screens, presets, sign-in, reconnect and support bundle). A D3D11 hardware decoder handles H.264 and HEVC 4:2:0 eight-bit for Auto and Speed; Grading and HDR (HEVC 4:4:4 ten-bit) need the GPU driving the window's monitor to decode a probe keyframe; on a GPU without it Settings greys them out with the GPU and the profile it lacks, and the Deck never asks for them (a saved Grading or HDR connects as Auto). Auto and Speed offer the host only the codecs the GPU decodes (no AV1 yet). Tablet support through Windows Ink; Native tablet with the USB component. Qualified against Linux X11, GNOME Wayland and macOS Piers; not yet qualified against a Windows Pier. |
 | **Linux Deck** | Does not exist. [Help wanted.](project.md#where-help-is-wanted) |
 | **macOS Pier** | Preview. A signed, notarised package ships with each release, and a logged-in user can serve a real Deck: PAM sign-in, ScreenCaptureKit → VideoToolbox video in Auto, Speed and Grading, HDR when the display being captured has HDR headroom, one virtual display per Deck display, pointer and keyboard input, typed text (input method, Characters mode and Paste as Keystrokes), a pen that applications see as a tablet (pressure, tilt, rotation, eraser, barrel buttons) and trackpad gestures, clipboard both ways, host audio, and session-scoped time-zone redirection for newly launched apps. It installs as a network service under a hidden `_arcen` account plus a helper in each signed-in session ([why two parts](security/macos-pier-process-model.md)). A virtual microphone (an AudioServerPlugIn) ships in the package and negotiates with the Deck, but end-to-end microphone capture has not been qualified. Native tablet on a macOS Pier: pressure, tilt, eraser and barrel buttons for a tablet model the Pier knows (the Wacom Intuos5 touch L and Intuos Pro M, read by the Pier itself); any other model is refused with a reason. Desk privacy (on by default, `privacy.desk`; not yet qualified on hardware). Not yet: qualification of cold-boot login-window operation and of multi-display on physical hardware. FileVault's pre-boot unlock screen cannot be served. |
 
 Every claim above was tested on real hardware, running real work, not merely
 compiled.
+
+### Windows 10
+
+The Windows Deck supports **Windows 10 x64 version 22H2 (build 19045)** as
+well as Windows 11, **until 12 October 2027**, the end of Microsoft's
+consumer Extended Security Updates for Windows 10 ([ADR 0024
+amendment](adr/0024-windows-deck.md#amendment-2026-12-02-windows-10-22h2)).
+The installer refuses older Windows 10 builds. Unlike the rows above, this
+has not been tested on a real Windows 10 PC yet: the lab has none, and the
+Windows Deck has been qualified on Windows 11 only. What differs on Windows 10
+is greyed out with the reason, never silently missing:
+
+- **Grading and HDR** follow the decoder probe, as on every PC. They need
+  HEVC 4:4:4 hardware decoding, which Microsoft documents from Windows 11
+  version 24H2, so on many Windows 10 drivers the probe fails; Settings then
+  names Windows 10 as the likely cause.
+- **USB forwarding and Native tablet** are not offered on Windows 10 yet
+  ("not yet qualified on Windows 10"), until the USB component's Secure Boot
+  test passes there. The installer does not install USB support on Windows
+  10, and the Deck never offers a device to a host there, even one ticked on
+  another PC. Tablet support (Windows Ink) works.
+- **Ten bits in a window** on an SDR display: Windows 10 composes it at
+  eight bits, and the Deck says so; fullscreen can still show ten bits.
+
+Settings › Logs and the support bundle carry a quiet line: Arcen supports
+the PC until 12 October 2027, and Windows 10 gets security updates only on
+PCs enrolled in Extended Security Updates (ESU). Arcen's own TLS (rustls with
+ring) is part of the app and the same on every Windows version. Only
+Certificate checking › High relies on Windows: it trusts the authorities in
+Windows' root list, which stops being updated on a PC without updates;
+the default, Medium, does not use that list.
 
 **Windows headless HDR account requirement.** The account being signed in must
 be a member of the host's local Administrators group when Arcen has
@@ -388,8 +419,11 @@ Stream Statistics shows the rate and why ("up to 60 · your 60 Hz display",
 too, where `fps_basis` is `contract`). While the
 session runs, Auto gives up frame rate before sharpness when the link is tight
 and climbs back when it clears; when the host itself cannot encode the rate
-while its capture delivers it, the Pier steps to an even divisor of the
-display's refresh (60 → 30) and probes back up later.
+while its capture delivers it, and its encoder proves it is the bottleneck
+(it worked through nearly the whole second), the Pier steps to an even
+divisor of the display's refresh (60 → 30) and probes back up later. A few
+frames short of an uneven capture cadence (Windows.Graphics.Capture
+delivers in bursts) on an encoder with time to spare keeps the rate.
 
 A Deck still asks the host for a remote display mode no faster than 60 Hz (in
 every Displays mode),

@@ -6,6 +6,227 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-12-03
+
+Multi-monitor and log settings are now the same keys on every Pier, and
+each Pier records every setting it runs with. The Windows Deck runs on
+Windows 10 22H2. Signing in with Arcen first works beside another
+remote-desktop product, and from several monitors on a workstation with a
+physical NVIDIA card. Frame rate no longer halves when capture is uneven,
+and health warnings no longer fire on a still desktop. On a Windows Pier,
+Match My Layout takes a desk monitor one line short of the Deck's size, and
+Windows' welcome screen is no longer reported as a prompt. A macOS Pier
+gives a 16:10 Deck a display of its own size.
+
+### Windows Pier
+
+- A sign-in the Pier gives up on after handing your password to Windows
+  (it timed out waiting for the session, or could not check it) no longer
+  risks leaving the session unlocked with no Deck attached. For 30 seconds,
+  or until you sign in again, the Pier locks the session once if Windows
+  completes the sign-in or unlock after all.
+
+- A session that starts right after the Pier changes the desktop's display
+  mode no longer falls back to the slower capture when the first frames are
+  black: the Pier tries the faster capture once more before it gives up.
+  (#498)
+- Match My Layout now takes a desk monitor whose mode is one line short of
+  the Deck's display, such as 2560×1439 for 2560×1440. The Pier keeps the
+  monitor's own mode and adds one black line, instead of refusing the
+  layout. (#499)
+- During a first sign-in from the Deck, Windows' welcome screen is no
+  longer reported on the Deck as a prompt to answer at the host. (#502)
+- A Deck that leaves while the Ctrl+Alt+Del screen or a User Account
+  Control prompt is up now has the session locked within seconds, before
+  the desk gets its monitors and keyboard back. Before, the lock came
+  28–39 seconds later. For part of that time the session was unlocked and
+  the desk's keyboard and mouse were free, so a person at the desk could
+  press Cancel and reach the desktop. The Pier now locks first, keeping the
+  desk dark and its input blocked until the lock is up, and then restores
+  the desk's monitors behind the lock screen. Such a departure no longer
+  logs a false `DISPLAY_RESTORE_FAILED` or "session agent failed" error.
+  (#529)
+
+### Linux Pier
+
+- A Deck's connection test, or a client that leaves before signing in, is
+  no longer logged as a failed sign-in. The Pier records it as
+  `SESSION_PREAUTH_END` and says whether it was a connection test, the
+  client leaving, or a lost connection.
+- On a workstation where another remote-desktop product runs the
+  sign-in, signing in with Arcen first after someone had
+  used and left that product no longer fails with "another remote-desktop
+  product runs this workstation's sign-in". The product's screen was still
+  in front, so Arcen's new desktop counted as started before its own
+  display was ready, and the Pier took the missing display for the other
+  product. The Pier now waits for its own display, within the usual start
+  time, before it checks that nothing else is there. Another product's
+  display that is running still refuses the sign-in, as before. (#486)
+- Connecting with Arcen just after closing another remote-desktop
+  product's client on the same desktop no longer makes that product's
+  server crash. Until the product has let go of the desktop, Arcen shows it
+  as it is instead of laying it out for your Deck's monitors, and your next
+  connection lays it out; a Deck returning to it in that time is refused,
+  naming the product. (#496)
+- Signing in with Arcen first from a Deck with several monitors now works
+  on a workstation with a physical NVIDIA graphics card. The desktop
+  started correctly, but the Pier did not recognise the card's
+  DisplayPort outputs as the screens it had asked for and refused the
+  sign-in. It now asks the NVIDIA driver which output is which. (#492)
+- Starting, restarting or upgrading the Pier on a host with no X server
+  running no longer moves the desk to another virtual terminal: the Pier's
+  short check of the NVIDIA card's outputs brings back the terminal that was
+  in front, unless someone switched terminals meanwhile. (#519)
+- On a host where Arcen starts the login session itself, a later Deck with
+  the same number of monitors but larger or rotated screens now gets its
+  own layout. Before, the session's screen kept the size of the first
+  Deck's layout: a larger layout was refused with "Match My Layout could
+  not be negotiated with this host", and a layout with a portrait monitor
+  was accepted and then failed with a capture/encoder error. The session's
+  screen now follows each Deck's layout, up to the largest screen the GPU
+  takes. On any console, a layout that still cannot fit is refused before
+  capture starts, and the Deck offers Primary Display Only. (#531)
+- Copy and paste between the Mac and the host now work when the Deck joins
+  your own desktop session on Xorg, whether you were already signed in at
+  the desk or signed in through Arcen; until now the clipboard silently
+  stayed off there. It follows the same clipboard settings as before. A
+  desktop that another remote-desktop product runs still has no Arcen
+  clipboard, and the Pier log now says why when a session has none. (#535)
+
+### macOS Pier
+
+- A Deck now gets a display of its own size whenever it asks for any
+  size other than the one the Pier's desk monitor runs at now. Before,
+  a size the monitor merely listed among its modes was taken as a match,
+  but the Pier never changes a desk monitor's mode, so it served the
+  monitor as it was, scaled into the request: a 16:10 Deck asking for
+  1920×1200 of a 2560×1440 monitor was sent 1920×1080 and shown
+  letterboxed. This includes smaller sizes of the same shape: 1920×1080
+  asked of a 2560×1440 monitor used to be a scaled-down capture of it,
+  and is now a 1920×1080 display of its own. On a Retina display the
+  size compared is the one it looks like. (#504)
+- Uninstalling at the login window, with nobody signed in, now stops the
+  login window's own desktop agent and exits 0. Before, it removed every
+  file but reported "removal is incomplete" (exit 1), because the agent
+  was still loaded in the login window's session and was started again
+  from the deleted app. Upgrades stop that agent before replacing the
+  files too, and load the new one into the login window without
+  restarting it when the system allows that (#518).
+- A Deck that connects within seconds of another leaving is no longer
+  refused with "another session is already using this Mac". If the Deck
+  that left is still being cleaned up, the new connection now waits up to
+  5 seconds for it. If the Deck vanished without closing its connection
+  (it quit or crashed while connected, or lost its network), a sign-in as
+  the same account has the Pier check whether that Deck is still there.
+  When nothing has been heard from it for 3 seconds, its connection is
+  closed and the new Deck is let in. A Deck that is still connected keeps
+  the Mac, and so does another account's. If cleanup takes longer than
+  5 seconds, the Deck is told that the Mac is still finishing its last
+  connection, not that another session is using it. (#528)
+
+### Every Pier
+
+- An Auto or Software session no longer drops to half its frame rate, or
+  less, when the host's capture delivers frames unevenly: the Pier lowers
+  the rate only when its encoder is busy for the whole of each second.
+  (#498)
+- Health warnings about frame rate no longer fire on a still or slowly
+  changing desktop for being one or two frames a second short, and a
+  warning about a monitor that stopped sending names that monitor and its
+  own frame rate. (#500)
+- Multi-monitor and log settings are now the same keys on every Pier. In
+  `pier.json`, `multi_monitor.enabled`, `multi_monitor.max_monitors`,
+  `multi_monitor.encoder_session_limit` and
+  `multi_monitor.allow_software_fallback` replace the keys under
+  `platform.multi_monitor`; `logging.rotate_mb` and `logging.managed_log`
+  replace `platform.logging.rotate_mb` and `platform.logging.managed_log`.
+  Existing configurations keep working: the earlier keys are still read and
+  logged as earlier keys at start. If a setting appears under both names
+  with different values, the Pier refuses to start instead of picking one.
+  Each Pier now records every effective setting and where it came from
+  when it starts, in its `EFFECTIVE_PROFILE` record at every logging level,
+  and `validate-config` prints them.
+- A Linux Pier can now cap the monitors it offers
+  (`multi_monitor.max_monitors`), and rotates its log file itself at
+  `logging.rotate_mb`; logrotate still rotates it daily and compresses the
+  files it rotates. A macOS Pier refuses settings it cannot apply
+  (`encoder_session_limit`, software fallback, `rotate_mb`, and with
+  multi-monitor on a common `max_monitors` of 0 or above 4) instead of
+  ignoring them, reports them as unsupported, and says that its log
+  retention is newsyslog's. Its earlier
+  `platform.multi_monitor.max_monitors` keeps its meaning: 0 offers no
+  Match My Layout and a value above 4 is capped at 4, with a warning.
+- `HEALTH_DEGRADED` and `HEALTH_CRITICAL` with cause `unpresented` now carry
+  the Deck's frame counts they were judged on (`frames_decoded`,
+  `frames_presented`, `frames_superseded`, `frames_submitted_untimed`), on
+  the Pier and in the Deck's log, so a log says whether frames were replaced
+  by newer ones or lost. The Deck's five-second QoS line also names
+  `frames_submitted_untimed` and the frames a hidden window left out. (#497)
+
+### Windows Deck
+
+- The Windows Deck installs and runs on Windows 10 version 22H2 (64-bit),
+  as well as Windows 11. Arcen supports Windows 10 until 12 October 2027.
+- On Windows 10, USB forwarding and Native tablet are greyed out, as not
+  yet qualified there, and the installer leaves USB support out; your pen
+  works through Tablet support.
+- On Windows 10, when Grading and HDR are unavailable because the graphics
+  driver cannot decode them, Settings says Windows 10 is the likely cause.
+- On Windows 10, Settings › Logs and the support bundle say how long Arcen
+  supports the PC, and that Windows 10 gets security updates only with
+  Extended Security Updates.
+- With Match My Layout, a monitor's window that is minimised or on another
+  virtual desktop now counts as not shown: its frames no longer count as
+  presented, so they cannot hide the other window's missed frames from the
+  host's health report. (#497)
+- On a multi-monitor session, frames still on their way to a window when the
+  five-second health window ends (held to keep the monitors in step, or
+  waiting for a further window) count in the next window, no longer as not
+  presented. (#497)
+
+### macOS Deck
+
+- On a multi-monitor session, a monitor's window that is minimised, hidden
+  or covered no longer makes the host report up to half the frames as not
+  presented.
+
+- ⌃← and ⌃→ in a session now lead to the same one-time question as ⌘Tab,
+  as do ⌃↑ and ⌃↓, when the Deck is not sending system shortcuts. Until then
+  these keys switched this Mac's own Spaces and the session lost the
+  keyboard with no word why, which looked like a broken remote. The
+  question is now **Send system shortcuts to the remote?**; **Allow**
+  turns on Settings › Input › *System shortcuts go to the remote
+  computer* and asks for the Accessibility permission, as before. With it
+  on, ⌃← and ⌃→ change the remote Mac's Space. (#505)
+
+- In Stream Statistics, the host delivery line shows the host's frame rate
+  as frames sent on change, up to the session's rate (for example "1.0 fps
+  sent on change (up to 60)"), rather than as a fraction of it. (#500)
+
+### macOS Deck and Windows Deck
+
+- In Stream Statistics for a multi-monitor session, the line for each of
+  the host's displays shows its frame rate as frames per second, up to the
+  display's rate (for example "41 fps (up to 60)"), rather than as a
+  fraction of it. The main stream line is unchanged. (#500)
+
+### Known limits
+
+- The Windows Deck has not yet run on a real Windows 10 PC. On Windows 10,
+  Native tablet and USB forwarding are greyed out; your pen works through
+  Tablet support.
+- The Linux Pier's wait for another remote-desktop product to leave its
+  desktop has not yet been tried at the exact moment that product shuts
+  its server down.
+- A Windows Pier monitor one line short of the Deck's size has not yet
+  been served on a real monitor.
+- On the macOS Deck, ⌃← and ⌃→ reach the remote only after you answer
+  **Allow** to **Send system shortcuts to the remote?** and give Arcen Deck
+  the Accessibility permission.
+- To go back to an earlier macOS Pier, run `uninstall.sh` from the app's
+  Resources first: an older package installed over a newer one changes
+  nothing.
+
 ## [0.22.3] — 2026-12-02
 
 A fix release. A User Account Control prompt on a Windows Pier now shows on
@@ -1969,7 +2190,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.22.3...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/Aanerud/arcen_public/compare/v0.22.3...v0.23.0
 [0.22.3]: https://github.com/Aanerud/arcen_public/compare/v0.22.2...v0.22.3
 [0.22.2]: https://github.com/Aanerud/arcen_public/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/Aanerud/arcen_public/compare/v0.22.0...v0.22.1

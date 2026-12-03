@@ -345,6 +345,12 @@ pub struct Config {
     /// startup NVIDIA-head discovery succeeds; `advertise_enabled: false`
     /// remains the administrator off switch.
     pub multi_monitor: crate::config::LinuxMultiMonitorConfig,
+    /// The effective common `multi_monitor` policy, with where each value
+    /// came from; reported at startup.
+    pub multi_monitor_policy: arcen_session::operator_policy::MultiMonitorPolicy,
+    /// The effective common `logging` policy, with where each value came
+    /// from; reported at startup.
+    pub log_policy: arcen_session::operator_policy::LogPolicy,
     /// Explicit acknowledgement that a no-auth host will accept remote clients.
     pub unsafe_allow_remote_no_auth: bool,
     /// Advertised screen size in the server hello (informational until Stage 3
@@ -1499,6 +1505,10 @@ impl Default for Config {
             desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default(
             ),
             multi_monitor: crate::config::LinuxMultiMonitorConfig::default(),
+            multi_monitor_policy: arcen_session::operator_policy::MultiMonitorPolicy::defaults(
+                linux_pier(),
+            ),
+            log_policy: arcen_session::operator_policy::LogPolicy::defaults(linux_pier()),
             unsafe_allow_remote_no_auth: false,
             width: 0,
             height: 0,
@@ -1765,6 +1775,11 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
     }
     if let Some(enabled) = last_boolean_override(args, "--multi-monitor", "--no-multi-monitor") {
         cfg.multi_monitor.advertise_enabled = enabled;
+        cfg.multi_monitor_policy = cfg
+            .multi_monitor_policy
+            .clone()
+            .with_command_line(Some(enabled))
+            .map_err(|error| format!("--multi-monitor: {error}"))?;
     }
     let multi_monitor_heads = flag_values(args, "--multi-monitor-head")?;
     if !multi_monitor_heads.is_empty() {
@@ -1943,17 +1958,13 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         && cfg.encoder == EncoderSelection::MediaFoundationHardware
     {
         return Err(format!(
-            "platform.multi_monitor.advertise_enabled requires an explicit encoder pin \
+            "multi_monitor.enabled requires an explicit encoder pin \
             (nvenc or software-h264) or auto with discovered NVIDIA heads; {} is not permitted for a multi-monitor session, because \
             its own per-attempt fallback could silently select a different backend/geometry per \
             monitor after the Xorg multi-head commit",
             cfg.encoder.as_arg()
         ));
     }
-    if cfg.multi_monitor.nvenc_session_limit == Some(0) {
-        return Err("platform.multi_monitor.nvenc_session_limit must be at least 1".to_string());
-    }
-
     Ok(cfg)
 }
 
@@ -2274,6 +2285,28 @@ fn apply_file_config(cfg: &mut Config, file: crate::config::PierFileConfig) -> R
     file.logging
         .resolved_profile()
         .map_err(|error| format!("Pier config logging: {error}"))?;
+    // The common settings, with the earlier `platform` keys read as before
+    // (arcen_session::operator_policy).
+    let multi_monitor_policy = arcen_session::operator_policy::resolve_multi_monitor(
+        linux_pier(),
+        &file.multi_monitor,
+        &file.platform.multi_monitor.legacy(),
+        u8::try_from(arcen_media::MAX_MULTI_MONITOR_COUNT).unwrap_or(u8::MAX),
+    )
+    .map_err(|error| format!("Pier config: {error}"))?;
+    let log_policy = arcen_session::operator_policy::resolve_logging(
+        linux_pier(),
+        &file.logging,
+        &arcen_session::operator_policy::LegacyLogging {
+            rotate_mb: None,
+            managed_log: file.platform.logging.managed_log.clone(),
+        },
+        cfg.config_path
+            .as_deref()
+            .map(crate::config::config_directory)
+            .as_deref(),
+    )
+    .map_err(|error| format!("Pier config: {error}"))?;
     cfg.logging = file.logging;
 
     let platform = file.platform;
@@ -2379,16 +2412,32 @@ fn apply_file_config(cfg: &mut Config, file: crate::config::PierFileConfig) -> R
     if let Some(value) = platform.audio.pactl_binary {
         cfg.pactl_bin = PathBuf::from(value);
     }
-    cfg.managed_log = platform.logging.managed_log.map(PathBuf::from);
+    cfg.managed_log = log_policy.managed_log.value.clone();
     cfg.deskside = platform.deskside;
     for head in &platform.multi_monitor.heads {
         validate_gpu_head(head)
             .map_err(|_| format!("platform.multi_monitor.heads must be DFP-N, got {head}"))?;
     }
-    cfg.multi_monitor = platform.multi_monitor;
+    cfg.multi_monitor = crate::config::LinuxMultiMonitorConfig {
+        advertise_enabled: multi_monitor_policy.enabled.value,
+        heads: platform.multi_monitor.heads,
+        nvenc_session_limit: multi_monitor_policy.encoder_session_limit.value,
+        allow_software_fallback: multi_monitor_policy.allow_software_fallback.value,
+        max_monitors: multi_monitor_policy.max_monitors.value,
+        gpu_heads: Vec::new(),
+    };
+    cfg.multi_monitor_policy = multi_monitor_policy;
+    cfg.log_policy = log_policy;
 
     cfg.disclaimer_settings = file.auth.disclaimer;
     Ok(())
+}
+
+/// This Pier, for the shared configuration rules.
+const fn linux_pier() -> arcen_session::desktop_provider::PierPlatform {
+    arcen_session::desktop_provider::PierPlatform::Linux {
+        wayland_adapter_built: crate::session::wayland::WAYLAND_ADAPTER_BUILT,
+    }
 }
 
 fn validate_disconnected_idle_timeout(seconds: u64) -> Result<Duration, String> {
@@ -5183,6 +5232,240 @@ mod tests {
             ":0".into(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn common_and_earlier_operator_keys_resolve_and_contradictions_are_refused() {
+        let apply = |sections: &str| {
+            let file: crate::config::PierFileConfig = serde_json::from_str(&format!(
+                r#"{{"audio":{{"enabled":true,"compressed":false}},"microphone_input":{{"enabled":false}},{sections}}}"#
+            ))
+            .expect("config");
+            let mut cfg = Config::default();
+            apply_file_config(&mut cfg, file).map(|()| cfg)
+        };
+        const MIB: u64 = 1024 * 1024;
+        // Defaults: on, no software fallback, 32 MiB rotation, journald only.
+        let cfg = apply(r#""platform":{}"#).expect("defaults");
+        assert!(cfg.multi_monitor.advertise_enabled);
+        assert!(!cfg.multi_monitor.allow_software_fallback);
+        assert_eq!(cfg.multi_monitor.max_monitors, None);
+        assert_eq!(cfg.log_policy.retention.rotate_bytes(), 32 * MIB);
+        assert_eq!(cfg.managed_log, None);
+        // An earlier configuration: the operator's off and its limits.
+        let cfg = apply(
+            r#""platform":{"multi_monitor":{"advertise_enabled":false,"nvenc_session_limit":2,"allow_software_fallback":true},"logging":{"managed_log":"/var/log/arcen/arcen-pier.log"}}"#,
+        )
+        .expect("earlier keys");
+        assert!(!cfg.multi_monitor.advertise_enabled);
+        assert_eq!(cfg.multi_monitor.nvenc_session_limit, Some(2));
+        assert!(cfg.multi_monitor.allow_software_fallback);
+        assert_eq!(
+            cfg.managed_log.as_deref(),
+            Some(std::path::Path::new("/var/log/arcen/arcen-pier.log"))
+        );
+        assert_eq!(cfg.multi_monitor_policy.legacy_keys.len(), 3);
+        // The common keys, including the ceiling the Linux Pier lacked.
+        let cfg = apply(
+            r#""multi_monitor":{"enabled":true,"max_monitors":2,"encoder_session_limit":2,"allow_software_fallback":true},"logging":{"rotate_mb":8,"managed_log":"/var/log/arcen/arcen-pier.log"},"platform":{"multi_monitor":{"heads":["DFP-0","DFP-1","DFP-2"]}}"#,
+        )
+        .expect("common keys");
+        assert_eq!(cfg.multi_monitor.max_monitors, Some(2));
+        assert_eq!(cfg.multi_monitor.heads.len(), 3);
+        assert_eq!(cfg.log_policy.retention.rotate_bytes(), 8 * MIB);
+        assert_eq!(
+            crate::logging::LoggingOptions::from_config(&cfg, &[])
+                .expect("logging options")
+                .policy
+                .rotate_bytes(),
+            8 * MIB
+        );
+        assert!(cfg.multi_monitor_policy.legacy_keys.is_empty());
+        for refused in [
+            r#""multi_monitor":{"enabled":true},"platform":{"multi_monitor":{"advertise_enabled":false}}"#,
+            r#""multi_monitor":{"encoder_session_limit":2},"platform":{"multi_monitor":{"nvenc_session_limit":3}}"#,
+            r#""logging":{"managed_log":"/var/log/arcen/a.log"},"platform":{"logging":{"managed_log":"/var/log/arcen/b.log"}}"#,
+            r#""logging":{"managed_log":"relative.log"},"platform":{}"#,
+            r#""multi_monitor":{"max_monitors":0},"platform":{}"#,
+            r#""multi_monitor":{"encoder_session_limit":0},"platform":{}"#,
+            r#""logging":{"rotate_mb":0},"platform":{}"#,
+        ] {
+            assert!(apply(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn deployed_configurations_keep_their_multi_monitor_and_log_settings() {
+        // Anonymised copies of the pier.json files deployed on lab and
+        // customer Linux Piers at 0.22.3. Each still loads, nothing in it is
+        // refused, and the multi-monitor and log settings are those 0.22.3
+        // made of it, now read through the earlier keys it names.
+        const MIB: u64 = 1024 * 1024;
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/operator-settings");
+        for name in ["lab-x11", "lab-wayland", "workstation-a", "workstation-b"] {
+            let text = std::fs::read_to_string(directory.join(format!("{name}.pier.json")))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let file: crate::config::PierFileConfig =
+                serde_json::from_str(&text).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut cfg = Config::default();
+            apply_file_config(&mut cfg, file).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(cfg.multi_monitor.advertise_enabled, "{name}");
+            assert!(cfg.multi_monitor.heads.is_empty(), "{name}");
+            assert_eq!(cfg.multi_monitor.max_monitors, None, "{name}");
+            assert_eq!(cfg.multi_monitor.nvenc_session_limit, None, "{name}");
+            assert!(!cfg.multi_monitor.allow_software_fallback, "{name}");
+            assert_eq!(
+                cfg.managed_log.as_deref(),
+                Some(std::path::Path::new("/var/log/arcen/arcen-pier.log")),
+                "{name}"
+            );
+            let logging = crate::logging::LoggingOptions::from_config(&cfg, &[])
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(logging.policy.rotate_bytes(), 32 * MIB, "{name}");
+            assert_eq!(logging.policy.retention_days(), 30, "{name}");
+            assert!(!logging.retention_was_clamped, "{name}");
+            assert_eq!(
+                logging.profile,
+                arcen_telemetry::OperationalProfile::Critical,
+                "{name}"
+            );
+            assert_eq!(
+                cfg.multi_monitor_policy.legacy_keys,
+                ["platform.multi_monitor.advertise_enabled"],
+                "{name}"
+            );
+            assert_eq!(
+                cfg.log_policy.legacy_keys,
+                ["platform.logging.managed_log"],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_monitor_on_the_command_line_refuses_a_limit_set_aside_while_off() {
+        // Off in the file, with a limit that is only accepted because it is
+        // off: `--multi-monitor` must not run with that limit gone.
+        let directory =
+            std::env::temp_dir().join(format!("arcen-pier-cli-mm-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("config dir");
+        let path = directory.join("pier.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "tls":{"cert":"host.crt","key":"host.key"},
+                "audio":{"enabled":true,"compressed":false},
+                "microphone_input":{"enabled":false},
+                "multi_monitor":{"enabled":false,"encoder_session_limit":0},
+                "platform":{}
+            }"#,
+        )
+        .expect("write config");
+        let arguments = |extra: &[&str]| {
+            let mut arguments = vec!["--config".to_string(), path.display().to_string()];
+            arguments.extend(extra.iter().map(|value| (*value).to_string()));
+            arguments
+        };
+        let off = parse(&arguments(&[])).expect("off keeps loading");
+        assert!(!off.multi_monitor.advertise_enabled);
+        assert_eq!(off.multi_monitor.nvenc_session_limit, None);
+        let error = parse(&arguments(&["--multi-monitor"])).expect_err("limit refused");
+        assert!(
+            error.contains("--multi-monitor")
+                && error.contains("multi_monitor.encoder_session_limit"),
+            "{error}"
+        );
+        assert!(parse(&arguments(&["--no-multi-monitor"])).is_ok());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn managed_log_paths_keep_their_earlier_meaning_wherever_the_configuration_is() {
+        let root = std::env::temp_dir().join(format!(
+            "arcen-pier-managed-log-paths-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("sub")).expect("config dirs");
+        let path = root.join("pier.json");
+        let parse_with = |logging: &str, config: &std::path::Path, extra: &[&str]| {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"tls":{{"cert":"host.crt","key":"host.key"}},"audio":{{"enabled":true,"compressed":false}},"microphone_input":{{"enabled":false}},{logging}}}"#
+                ),
+            )
+            .expect("write config");
+            let mut arguments = vec!["--config".to_string(), config.display().to_string()];
+            arguments.extend(extra.iter().map(|value| (*value).to_string()));
+            parse(&arguments)
+        };
+        // A configuration named through `./` or `..`, with a relative path
+        // in the earlier key and in the common one: both are placed in the
+        // configuration's directory, as the earlier key always was.
+        for config in [root.join("./pier.json"), root.join("sub/../pier.json")] {
+            let directory = crate::config::config_directory(&config);
+            for logging in [
+                r#""platform":{"logging":{"managed_log":"logs/pier.log"}}"#,
+                r#""logging":{"managed_log":"logs/pier.log"},"platform":{}"#,
+            ] {
+                let cfg = parse_with(logging, &config, &[]).expect("relative managed log");
+                assert_eq!(
+                    cfg.managed_log.as_deref(),
+                    Some(directory.join("logs/pier.log").as_path()),
+                    "{} {logging}",
+                    config.display()
+                );
+                assert!(cfg
+                    .managed_log
+                    .as_deref()
+                    .is_some_and(std::path::Path::is_absolute));
+            }
+        }
+        // The earlier key still takes `..` in its value; the common key
+        // checks the value the operator wrote.
+        let cfg = parse_with(
+            r#""platform":{"logging":{"managed_log":"../logs/pier.log"}}"#,
+            &path,
+            &[],
+        )
+        .expect("earlier key with ..");
+        assert_eq!(
+            cfg.managed_log.as_deref(),
+            Some(root.join("../logs/pier.log").as_path())
+        );
+        assert!(parse_with(
+            r#""logging":{"managed_log":"../logs/pier.log"},"platform":{}"#,
+            &path,
+            &[]
+        )
+        .is_err());
+        // `--managed-log` stays relative to the directory the Pier starts in.
+        let options = crate::logging::LoggingOptions::from_args(&[
+            "--managed-log".to_string(),
+            "logs/pier.log".to_string(),
+        ])
+        .expect("relative --managed-log");
+        assert_eq!(
+            options.managed_log,
+            Some(std::env::current_dir().expect("cwd").join("logs/pier.log"))
+        );
+        // `pier.json`, `./pier.json` and `../etc/pier.json` relative to the
+        // working directory.
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(
+            crate::config::config_directory(std::path::Path::new("pier.json")),
+            cwd
+        );
+        assert_eq!(
+            crate::config::config_directory(std::path::Path::new("./pier.json")),
+            cwd
+        );
+        assert_eq!(
+            crate::config::config_directory(std::path::Path::new("../etc/pier.json")),
+            cwd.join("../etc")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

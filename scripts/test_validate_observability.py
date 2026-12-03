@@ -56,7 +56,13 @@ def validate_documents(*documents, cross_file=False):
         VALIDATOR.validate_cross_file_lifecycle(context.lifecycle)
 
 
-def sample_value(field_type):
+# Valid values for fields the validator enumerates.
+ENUMERATED_SAMPLES = {"value_unit": "fps", "fps_rule": "stalled_stream"}
+
+
+def sample_value(field_type, key=None):
+    if key in ENUMERATED_SAMPLES:
+        return ENUMERATED_SAMPLES[key]
     return {
         VALIDATOR.BOOLEAN: True,
         VALIDATOR.INTEGER: 1,
@@ -91,7 +97,7 @@ def event_record(event_id, *, include_optional=True):
         "health_state": None,
         "message": "synthetic lifecycle event",
         "fields": {
-            key: sample_value(field_type) for key, field_type in field_types.items()
+            key: sample_value(field_type, key) for key, field_type in field_types.items()
         },
     }
 
@@ -180,12 +186,12 @@ class ObservabilityValidationTests(unittest.TestCase):
                     cross_file=True,
                 )
 
-    def test_static_table_matches_all_59_rust_event_definitions(self):
+    def test_static_table_matches_all_60_rust_event_definitions(self):
         static = {
             event_id: tuple(definition)
             for event_id, definition in VALIDATOR.EVENT_DEFINITIONS.items()
         }
-        self.assertEqual(len(static), 59)
+        self.assertEqual(len(static), 60)
         self.assertEqual(static, rust_event_definitions())
 
     def test_frozen_canonical_record_fixture_conforms(self):
@@ -194,11 +200,40 @@ class ObservabilityValidationTests(unittest.TestCase):
         self.assertEqual(records[0].get("event_id"), 1100)
         VALIDATOR.validate_paths([FROZEN_CANONICAL_FIXTURE])
 
-    def test_all_59_event_definitions_accept_required_and_optional_fields(self):
-        self.assertEqual(len(VALIDATOR.EVENT_DEFINITIONS), 59)
+    def test_all_60_event_definitions_accept_required_and_optional_fields(self):
+        self.assertEqual(len(VALIDATOR.EVENT_DEFINITIONS), 60)
         for event_id in VALIDATOR.EVENT_DEFINITIONS:
             with self.subTest(event_id=event_id):
                 validate_documents(encoded([event_record(event_id)]))
+
+    def test_health_values_carry_a_known_unit_and_rule(self):
+        stalled = event_record(1802)
+        stalled["fields"] = {
+            "dominant_cause": "fps",
+            "value": 0,
+            "threshold": 1,
+            "value_unit": "fps",
+            "fps_rule": "stalled_stream",
+            "session_monitor_id": 2,
+            "fps_content": 6,
+        }
+        validate_documents(encoded([stalled]))
+        unpresented = event_record(1801)
+        unpresented["fields"] = {
+            "dominant_cause": "unpresented",
+            "value": 533,
+            "threshold": 50,
+            "value_unit": "basis_points",
+        }
+        validate_documents(encoded([unpresented]))
+        for key, value in (("value_unit", "percent"), ("fps_rule", "nominal")):
+            with self.subTest(key=key):
+                record = copy.deepcopy(stalled)
+                record["fields"][key] = value
+                self.assert_rejected([record], "unknown value")
+        named = copy.deepcopy(stalled)
+        named["fields"]["fps_rule"] = "content"
+        self.assert_rejected([named], "stalled monitor is named only")
 
     def test_malformed_json_is_rejected_without_echoing_content(self):
         hostile = b'{"schema_version":1,"message":"do-not-echo"\n'

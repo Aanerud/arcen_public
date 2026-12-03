@@ -105,9 +105,29 @@ pub const fn console_layout_ask(
     }
 }
 
+/// Whether Arcen resizes a joined console's X screen to the Deck's layout
+/// (`RandR` `SetScreenSize`, within the largest screen its server takes).
+/// Only its own login session (§10): its X server was created for the first
+/// Deck's layout, nobody at the desk uses it, and a later Deck of the same
+/// account is laid out to its own monitors on the heads the session has, a
+/// larger or rotated layout included (#531). A console the display manager
+/// or another product owns keeps its screen: a layout it cannot hold is
+/// refused, and the Deck offered Primary Display Only.
+#[must_use]
+pub const fn resizes_screen(origin: ConsoleOrigin) -> bool {
+    matches!(origin, ConsoleOrigin::Arcen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_arcens_own_login_session_has_its_screen_resized() {
+        assert!(resizes_screen(ConsoleOrigin::Arcen));
+        assert!(!resizes_screen(ConsoleOrigin::DisplayManager));
+        assert!(!resizes_screen(ConsoleOrigin::OtherProduct));
+    }
 
     #[test]
     fn several_monitors_are_always_laid_out_on_every_console() {

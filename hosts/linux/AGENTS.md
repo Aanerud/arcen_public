@@ -393,7 +393,10 @@ older deployments may be removed from `/opt/arcen/bin/`.
   admitted plan, on the first of the start-time discovered heads in order
   (`gpu_heads`, shared `console_layout::login_session_heads`); never use a
   plan's or a live console's head names for an X server Arcen creates, and
-  never start it on one head and expect the console layout to add outputs. Only a complete read of logind's
+  never start it on one head and expect the console layout to add outputs.
+  Its applied RandR state is matched to the planned `DFP-N` heads only
+  through the names the driver gives each display device (NV-CONTROL,
+  shared `NvidiaRandrNames`); never by name prefix or index. Only a complete read of logind's
   sessions proves the account has none (`console::read_sessions` returns a
   shared `console_session::SessionRead`): never turn a `loginctl` failure,
   timeout or partial answer into an empty list; decide with the `*_read`
@@ -412,7 +415,13 @@ older deployments may be removed from `/opt/arcen/bin/`.
 - Another product's X11 desktop (ADR 0025 §8) takes the Deck's layout only
   when the shared `console_session::guest_layout::guest_layout_policy` says
   `ApplyOnAttach` (its client proved absent just before, `platform.session.guest_layout`
-  not `keep`); an attached or unknown client is `Shown`. Lay it out only in
+  not `keep`); an attached, leaving (`ForeignClient::Leaving`: no client
+  device, but a process outside Arcen and the desk's drivers still holds
+  `/dev/uinput` or `/dev/uhid`, #496) or unknown client is `Shown`, and a
+  returning Deck is refused rather than see the layout re-proved under
+  it. Never change another product's X server (MetaMode, RandR mode or
+  primary) while its server may still be connected: a RandR screen change
+  aborted a field product's server that was ending. Lay it out only in
   modes of the Deck monitors' own sizes with identity transforms (shared
   `plan_native_console_layout`; add a missing mode, never `ViewPortIn`
   scaling), and leave it when the Deck goes (`LayoutDeparture::LeaveDecks`:

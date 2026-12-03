@@ -122,9 +122,12 @@ pub(crate) fn usb_devices() -> Vec<arcen_deck_core::hid_devices::AttachedDevice>
     devices
 }
 
+pub(crate) fn native_usb_system() -> arcen_usb_bridge::NativeUsbSystem {
+    arcen_usb_bridge::windows_native_usb(build_number(), cfg!(target_arch = "x86_64"))
+}
+
 pub(crate) fn facts() -> NativeComponentFacts {
-    let os = crate::os_supported(build_number(), cfg!(target_arch = "x86_64"));
-    crate::facts_from(os, scm::service_facts(), &tablet())
+    crate::facts_from(native_usb_system(), scm::service_facts(), &tablet())
 }
 
 pub(crate) fn run_action(action: NativeComponentAction) -> Result<(), String> {

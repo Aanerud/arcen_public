@@ -161,6 +161,14 @@ pub struct AgentRegistry {
     /// Attached sessions whose agent may still open an audio side channel.
     audio_channels: Mutex<std::collections::HashMap<u64, AudioChannelSlot>>,
     active_sessions: Arc<Mutex<std::collections::HashMap<u64, u32>>>,
+    /// Each relayed session's Deck connection, so an agent can ask whether
+    /// the Deck holding its session slot is still there
+    /// ([`Self::prove_incumbent`]).
+    carriers: Mutex<std::collections::HashMap<u64, quinn::Connection>>,
+    /// Relayed sessions that ended, newest last, with the account their
+    /// agent runs as: their Deck has gone even while the agent is still
+    /// tearing the session down. Bounded by [`ENDED_SESSIONS_KEPT`].
+    ended_sessions: Mutex<std::collections::VecDeque<(u64, u32)>>,
     /// The service's own account, which is never handed a Deck.
     service_uid: Option<u32>,
     /// The only executable allowed to register, when known.
@@ -194,6 +202,8 @@ impl AgentRegistry {
             sequence: AtomicU64::new(1),
             audio_channels: Mutex::new(std::collections::HashMap::new()),
             active_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            carriers: Mutex::new(std::collections::HashMap::new()),
+            ended_sessions: Mutex::new(std::collections::VecDeque::new()),
             service_uid,
             expected_program,
             handover: Arc::new(crate::handover::HandoverDesk::new()),
@@ -472,8 +482,102 @@ impl AgentRegistry {
         if let Ok(mut slots) = self.audio_channels.lock() {
             slots.remove(&session);
         }
-        if let Ok(mut sessions) = self.active_sessions.lock() {
-            sessions.remove(&session);
+        let uid = self
+            .active_sessions
+            .lock()
+            .ok()
+            .and_then(|mut sessions| sessions.remove(&session));
+        let tracked = self
+            .carriers
+            .lock()
+            .ok()
+            .and_then(|mut carriers| carriers.remove(&session))
+            .is_some();
+        if let (Some(uid), true, Ok(mut ended)) = (uid, tracked, self.ended_sessions.lock()) {
+            if ended.len() >= ENDED_SESSIONS_KEPT {
+                ended.pop_front();
+            }
+            ended.push_back((session, uid));
+        }
+    }
+
+    /// Records the Deck connection relayed as `session`.
+    fn track_carrier(&self, session: u64, connection: quinn::Connection) {
+        if let Ok(mut carriers) = self.carriers.lock() {
+            carriers.insert(session, connection);
+        }
+    }
+
+    /// The relayed session `carrier`, for the agent that serves the relayed
+    /// session `asking`: only when both are (or were) relayed to agents of
+    /// one account, so an agent asks only about its own sessions.
+    fn carrier_for(&self, asking: u64, carrier: u64) -> Carrier {
+        if asking == carrier {
+            return Carrier::Unknown;
+        }
+        let Some((asker, holder)) =
+            self.active_sessions.lock().ok().and_then(|sessions| {
+                Some((*sessions.get(&asking)?, sessions.get(&carrier).copied()))
+            })
+        else {
+            return Carrier::Unknown;
+        };
+        match holder {
+            Some(holder) if holder == asker => self
+                .carriers
+                .lock()
+                .ok()
+                .and_then(|carriers| carriers.get(&carrier).cloned())
+                .map_or(Carrier::Unknown, Carrier::Relayed),
+            // Its relay ended: the Deck has gone, though its agent may still
+            // be tearing the session down.
+            None if self
+                .ended_sessions
+                .lock()
+                .is_ok_and(|ended| ended.contains(&(carrier, asker))) =>
+            {
+                Carrier::Ended
+            }
+            _ => Carrier::Unknown,
+        }
+    }
+
+    /// Answers [`AgentMessage::IncumbentCheck`] from the agent serving the
+    /// relayed session `asking`: proves the Deck of the relayed session
+    /// `carrier` alive or silent (shared `arcen_transport::liveness`), and
+    /// closes a silent one as lost so its session ends and gives the slot
+    /// up. A live Deck is never touched; a session this service does not
+    /// relay to the same account is [`IncumbentProof::Unknown`].
+    ///
+    /// [`IncumbentProof::Unknown`]: arcen_session::session_admission::IncumbentProof::Unknown
+    pub async fn prove_incumbent(
+        &self,
+        asking: u64,
+        carrier: u64,
+    ) -> arcen_session::session_admission::IncumbentProof {
+        use arcen_session::session_admission::IncumbentProof;
+        use arcen_transport::liveness::{PEER_SILENCE_PROOF, PeerLivenessVerdict};
+        let connection = match self.carrier_for(asking, carrier) {
+            Carrier::Relayed(connection) => connection,
+            Carrier::Ended => return IncumbentProof::Gone,
+            Carrier::Unknown => return IncumbentProof::Unknown,
+        };
+        match arcen_transport::quic::prove_peer_liveness(&connection, PEER_SILENCE_PROOF).await {
+            PeerLivenessVerdict::Alive => IncumbentProof::Alive,
+            PeerLivenessVerdict::Silent { silent_for } => {
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    carrier,
+                    silent_ms = u64::try_from(silent_for.as_millis()).unwrap_or(u64::MAX),
+                    "the Deck holding the session slot is silent; its connection is closed as lost for a new Deck of the same account"
+                );
+                connection.close(
+                    quinn::VarInt::from_u32(arcen_transport::quic::PEER_SILENT_CLOSE_CODE),
+                    arcen_transport::quic::PEER_SILENT_CLOSE_REASON.as_bytes(),
+                );
+                IncumbentProof::Gone
+            }
+            PeerLivenessVerdict::Closed => IncumbentProof::Gone,
         }
     }
 
@@ -559,6 +663,20 @@ impl AgentRegistry {
             }
         }
     }
+}
+
+/// Ended relayed sessions the service remembers, for an agent that asks
+/// about the Deck of one while it still tears that session down.
+const ENDED_SESSIONS_KEPT: usize = 64;
+
+/// What the service knows of a relayed session an agent asks about.
+enum Carrier {
+    /// Relayed now, over this Deck connection.
+    Relayed(quinn::Connection),
+    /// Its relay has ended.
+    Ended,
+    /// Not one of the asking agent's account's sessions, or never relayed.
+    Unknown,
 }
 
 /// An agent that took a Deck.
@@ -965,6 +1083,9 @@ where
 
     let lanes = deck.lanes().clone();
     let connection = lanes.connection().clone();
+    if let Some(handover) = handover.as_ref() {
+        handover.registry.track_carrier(session, connection.clone());
+    }
     // The agent is local and trusted to send large frames: a keyframe is
     // megabytes. Tungstenite's defaults already bound it.
     let agent_ws = WebSocketStream::from_raw_socket(agent, Role::Client, None).await;
@@ -1110,6 +1231,24 @@ where
                         );
                         drop(stored);
                         if let Err(error) = agent_tx.send(resend).await {
+                            break Err(format!("to agent: {error}"));
+                        }
+                        continue;
+                    }
+                    // The agent asks whether the Deck holding its slot is
+                    // still there; the answer goes to the agent alone.
+                    if let Some(carrier) = incumbent_check(text) {
+                        let proof = handover.registry.prove_incumbent(session, carrier).await;
+                        let answer = match serde_json::to_string(
+                            &ServiceMessage::IncumbentProof { carrier, proof },
+                        ) {
+                            Ok(answer) => answer,
+                            Err(error) => break Err(format!("incumbent proof encode: {error}")),
+                        };
+                        if let Err(error) = agent_tx
+                            .send(tokio_tungstenite::tungstenite::Message::Text(answer))
+                            .await
+                        {
                             break Err(format!("to agent: {error}"));
                         }
                         continue;
@@ -1368,6 +1507,18 @@ fn account_switch_request(text: &str) -> Option<bool> {
 }
 
 /// The agent's [`AgentMessage::SwitchCandidate`], when `text` is one.
+/// The relayed session an agent's [`AgentMessage::IncumbentCheck`] asks
+/// about, when `text` is one.
+fn incumbent_check(text: &str) -> Option<u64> {
+    if !text.contains("incumbent_check") {
+        return None;
+    }
+    match serde_json::from_str::<AgentMessage>(text) {
+        Ok(AgentMessage::IncumbentCheck { carrier }) => Some(carrier),
+        _ => None,
+    }
+}
+
 fn switch_candidate(text: &str) -> Option<(u32, String, bool)> {
     match serde_json::from_str::<AgentMessage>(text).ok()? {
         AgentMessage::SwitchCandidate {
@@ -1375,7 +1526,9 @@ fn switch_candidate(text: &str) -> Option<(u32, String, bool)> {
             user,
             logout_route,
         } => Some((uid, user, logout_route)),
-        AgentMessage::Attached | AgentMessage::SignOutRequested { .. } => None,
+        AgentMessage::Attached
+        | AgentMessage::SignOutRequested { .. }
+        | AgentMessage::IncumbentCheck { .. } => None,
     }
 }
 
@@ -2030,7 +2183,9 @@ pub async fn park(
     write_line(&mut stream, &AgentRegistration::new(kind, crate::VERSION)).await?;
     match read_service_message(&mut stream).await? {
         ServiceMessage::Registered { .. } => {}
-        ServiceMessage::PathSignal { .. } | ServiceMessage::VideoReleased { .. } => {}
+        ServiceMessage::PathSignal { .. }
+        | ServiceMessage::VideoReleased { .. }
+        | ServiceMessage::IncumbentProof { .. } => {}
         ServiceMessage::Refused { reason } => return Err(RelayError::Refused(reason)),
         ServiceMessage::Attach { .. } | ServiceMessage::SignOut { .. } => {
             return Err(RelayError::Protocol(
@@ -2062,6 +2217,9 @@ pub async fn park(
         )),
         ServiceMessage::VideoReleased { .. } => Err(RelayError::Protocol(
             "received a video release before Deck attachment".to_owned(),
+        )),
+        ServiceMessage::IncumbentProof { .. } => Err(RelayError::Protocol(
+            "received an incumbent proof before Deck attachment".to_owned(),
         )),
         ServiceMessage::Registered { .. } => {
             Err(RelayError::Protocol("registered twice".to_owned()))
@@ -2109,7 +2267,9 @@ pub async fn open_audio_channel(
     .await?;
     match read_service_message(&mut stream).await? {
         ServiceMessage::Registered { .. } => Ok(stream),
-        ServiceMessage::PathSignal { .. } | ServiceMessage::VideoReleased { .. } => Ok(stream),
+        ServiceMessage::PathSignal { .. }
+        | ServiceMessage::VideoReleased { .. }
+        | ServiceMessage::IncumbentProof { .. } => Ok(stream),
         ServiceMessage::Refused { reason } => Err(RelayError::Refused(reason)),
         ServiceMessage::Attach { .. } | ServiceMessage::SignOut { .. } => Err(
             RelayError::Protocol("offered a Deck on an audio channel".to_owned()),
@@ -2339,6 +2499,7 @@ mod tests {
             AuthFailure::NotConsoleOwner,
             AuthFailure::HostBusy,
             AuthFailure::HostLockRefused,
+            AuthFailure::HostStillEnding,
             AuthFailure::TooManyAttempts,
         ] {
             assert_eq!(
@@ -2387,6 +2548,16 @@ mod tests {
     }
 
     async fn lane_rig_with(name: &str, path_signal: bool) -> LaneRig {
+        lane_rig_relayed(name, path_signal, None).await
+    }
+
+    /// [`lane_rig_with`], relayed as the service relays a Deck: as
+    /// `session` of `registry`, with its part in a change of account.
+    async fn lane_rig_relayed(
+        name: &str,
+        path_signal: bool,
+        relayed: Option<(Arc<AgentRegistry>, u64)>,
+    ) -> LaneRig {
         use arcen_protocol::lanes::LaneEndpoint;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::current_dir()
@@ -2444,7 +2615,32 @@ mod tests {
         let (pier, _peer) = accepted.expect("accept");
         let (deck, deck_control) = connected.expect("connect");
         let (agent_end, relay_end) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(relay_lanes(pier, relay_end, 1, None, path_signal, false));
+        match relayed {
+            None => {
+                tokio::spawn(relay_lanes(pier, relay_end, 1, None, path_signal, false));
+            }
+            Some((registry, session)) => {
+                tokio::spawn(async move {
+                    let _ = relay_lanes_handover(
+                        pier,
+                        relay_end,
+                        session,
+                        None,
+                        path_signal,
+                        false,
+                        None,
+                        Some(HandoverRelay {
+                            registry,
+                            agent_uid: None,
+                            connection: session,
+                            peer: "203.0.113.7:50000".to_owned(),
+                            replay: None,
+                        }),
+                    )
+                    .await;
+                });
+            }
+        }
         let agent = tokio_tungstenite::WebSocketStream::from_raw_socket(
             agent_end,
             tokio_tungstenite::tungstenite::protocol::Role::Server,
@@ -2598,6 +2794,93 @@ mod tests {
         }
         assert!(asked, "a dropped video frame must ask for a keyframe");
         std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    /// What the service answers the agent of `rig` about `carrier`.
+    async fn ask_incumbent(
+        rig: &mut LaneRig,
+        carrier: u64,
+    ) -> arcen_session::session_admission::IncumbentProof {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        rig.agent
+            .send(Message::Text(
+                serde_json::to_string(&AgentMessage::IncumbentCheck { carrier }).expect("check"),
+            ))
+            .await
+            .expect("check sent");
+        let answer = tokio::time::timeout(Duration::from_secs(8), rig.agent.next())
+            .await
+            .expect("answered in time")
+            .expect("message")
+            .expect("valid");
+        let Message::Text(answer) = answer else {
+            panic!("text answer, got {answer:?}");
+        };
+        match serde_json::from_str::<ServiceMessage>(&answer).expect("service message") {
+            ServiceMessage::IncumbentProof {
+                carrier: answered,
+                proof,
+            } if answered == carrier => proof,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_learns_whether_the_deck_holding_its_slot_is_still_there() {
+        use arcen_session::session_admission::IncumbentProof;
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let registry = AgentRegistry::new(None, None);
+        // Sessions 1 and 2 relayed to the login window's agent, 3 to a
+        // user's.
+        for (session, uid) in [(1, 0), (2, 0), (3, 501)] {
+            registry
+                .active_sessions
+                .lock()
+                .expect("sessions")
+                .insert(session, uid);
+        }
+        let mut holder = lane_rig_relayed("holder", false, Some((Arc::clone(&registry), 1))).await;
+        let mut asker = lane_rig_relayed("asker", false, Some((Arc::clone(&registry), 2))).await;
+        for rig in [&mut holder, &mut asker] {
+            rig.agent
+                .send(Message::Text(
+                    r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+                ))
+                .await
+                .expect("auth_request");
+            assert!(deck_text(rig).await.contains("auth_request"));
+        }
+        // A live Deck is heard and left alone.
+        assert_eq!(ask_incumbent(&mut asker, 1).await, IncumbentProof::Alive);
+        assert!(holder.deck.connection().close_reason().is_none());
+        // Never about itself, another account's session or one not relayed.
+        assert_eq!(ask_incumbent(&mut asker, 2).await, IncumbentProof::Unknown);
+        assert_eq!(ask_incumbent(&mut asker, 3).await, IncumbentProof::Unknown);
+        assert_eq!(ask_incumbent(&mut asker, 99).await, IncumbentProof::Unknown);
+        // A Deck that has gone is gone, and stays gone once its relay ended
+        // while its agent may still be tearing the session down.
+        holder
+            .deck
+            .connection()
+            .close(quinn::VarInt::from_u32(0), b"left");
+        assert_eq!(ask_incumbent(&mut asker, 1).await, IncumbentProof::Gone);
+        registry.end_session(1);
+        assert_eq!(ask_incumbent(&mut asker, 1).await, IncumbentProof::Gone);
+        // The Deck saw none of it: its next message is its answer.
+        asker
+            .agent
+            .send(Message::Text(
+                r#"{"type":"auth_result","success":false,"message":"x"}"#.into(),
+            ))
+            .await
+            .expect("auth_result");
+        assert!(deck_text(&mut asker).await.contains("auth_result"));
+        std::fs::remove_dir_all(&holder.dir).ok();
+        std::fs::remove_dir_all(&asker.dir).ok();
     }
 
     #[tokio::test]

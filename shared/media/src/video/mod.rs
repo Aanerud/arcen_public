@@ -116,7 +116,7 @@ pub use frame_queue::{
     video_backlog_is_legacy_from_env,
 };
 pub use frame_rate::{
-    DISPLAY_REFRESH_FALLBACK_HZ, FrameRateBasis, FrameRatePolicy, FrameRateRequest,
+    DISPLAY_REFRESH_FALLBACK_HZ, EncoderLoad, FrameRateBasis, FrameRatePolicy, FrameRateRequest,
     GOVERNOR_FIRST_HOLD_SECS, GOVERNOR_MAX_HOLD_SECS, GOVERNOR_MIN_FPS, GOVERNOR_SHORT_WINDOWS,
     GOVERNOR_SOFTWARE_MIN_FPS, GOVERNOR_WINDOWS, GovernorReason, GovernorStep, HostRateGovernor,
     MAX_SESSION_FPS, SerialPacing, SessionFrameRate, SourceEvidence, UNQUALIFIED_COPY_FPS,

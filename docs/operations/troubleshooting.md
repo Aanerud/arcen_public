@@ -190,7 +190,8 @@ host): it types the Mac clipboard's plain text there.
 | --- | --- | --- |
 | Pier policy | `clipboard.direction` is `disabled` or one-way; `clipboard.content` excludes images or text. | Change the policy and restart. The host decides; the Deck cannot override it. |
 | The copy is too large | A host copy above `clipboard.max_bytes` (8 MiB by default, at most 20 MiB) is refused and the session goes on. | Raise `clipboard.max_bytes` or copy less. |
-| A Wayland desktop whose clipboard could not be proved | The hello advertises clipboard disabled; the session log has `clipboard_bridge_unavailable` or `clipboard_bridge_lost`. | Reconnect; a lost bridge turns the clipboard off for that attachment only. |
+| The session may not carry it | The hello advertises clipboard disabled; the session log has `clipboard_not_eligible` and a reason: `other_product_desktop` (the account's console that another remote-desktop product owns, which bridges its own clipboard), `not_authenticated` (no-auth mode), `shared_desktop`, `privileged_user` (root), `no_native_bridge`. | Use that product's clipboard there, or sign in through Arcen; the clipboard needs an authenticated, non-root session of the account's own. |
+| A Wayland desktop whose clipboard could not be proved, or a joined Xorg console whose clipboard helper could not start | A Wayland hello advertises clipboard disabled; the session log has `clipboard_bridge_unavailable` or `clipboard_bridge_lost`. | Reconnect; a lost bridge turns the clipboard off for that attachment only. |
 | Not negotiated | Clipboard starts only after clipboard v1 is negotiated for an authenticated session. | Update the Deck and Pier to the same release. |
 
 See [Clipboard redirection](../security/clipboard-redirection.md) for the policy.

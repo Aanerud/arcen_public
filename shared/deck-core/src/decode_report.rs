@@ -91,6 +91,11 @@ pub struct DecodeReport {
     pub capabilities: DecodeCapabilities,
     /// Every profile it refused, with the reason.
     pub refusals: Vec<DecodeRefusal>,
+    /// The operating system release the probe ran on
+    /// ([`crate::DeckServices::client_os`]), so a refusal can name the
+    /// system when it is the likely cause
+    /// ([`crate::client_os::ClientOs::fidelity_decode_hint`]).
+    pub os: crate::client_os::ClientOs,
 }
 
 /// The codecs Auto and Speed may be served in, best first: the Pier's own
@@ -173,6 +178,7 @@ impl DecodeReport {
             decoder: decoder.into(),
             capabilities,
             refusals: Vec::new(),
+            os: crate::client_os::ClientOs::Unknown,
         }
     }
 
@@ -398,6 +404,7 @@ mod tests {
                 DecodeRefusal::not_offered(FIDELITY_PROFILE, "NVIDIA GRID V100D-16Q"),
                 DecodeRefusal::not_offered(AV1_PROFILE, "NVIDIA GRID V100D-16Q"),
             ],
+            os: crate::client_os::ClientOs::Unknown,
         }
     }
 

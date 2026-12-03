@@ -331,12 +331,21 @@ struct ThreadState {
 
 impl ThreadState {
     fn next_sequence(&self) -> Option<u64> {
-        self.next_sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(1)
-            })
-            .ok()
-            .filter(|sequence| *sequence != 0)
+        // Not `fetch_update` (deprecated by Rust 1.99) nor `try_update`
+        // (stable only from 1.95, above the MSRV).
+        let mut current = self.next_sequence.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(1)?;
+            match self.next_sequence.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(previous) => return (previous != 0).then_some(previous),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn replace_inbound(&self, mut item: ClipboardItem) -> bool {

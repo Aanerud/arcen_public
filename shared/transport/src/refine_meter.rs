@@ -45,11 +45,20 @@ impl RefineLaneMeter {
 
     /// The video lane's writer took a queued frame.
     pub fn note_video_taken(&self) {
-        let _ = self
-            .video_pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                Some(pending.saturating_sub(1))
-            });
+        // A saturating decrement. Not `fetch_update` (deprecated by Rust
+        // 1.99) nor `update` (stable only from 1.95, above the MSRV).
+        let mut pending = self.video_pending.load(Ordering::Acquire);
+        while pending > 0 {
+            match self.video_pending.compare_exchange_weak(
+                pending,
+                pending - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => pending = actual,
+            }
+        }
     }
 
     /// Video is waiting for its writer: motion wins, refinement waits.
@@ -84,5 +93,30 @@ mod tests {
         meter.note_written(40_000);
         meter.note_written(2_000);
         assert_eq!(meter.written_bytes(), 42_000);
+    }
+
+    #[test]
+    fn contended_takes_never_wrap_below_zero() {
+        let meter = RefineLaneMeter::default();
+        for _ in 0..1_000 {
+            meter.note_video_queued();
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        meter.note_video_taken();
+                    }
+                });
+            }
+        });
+        assert!(
+            !meter.video_backlog(),
+            "1 600 takes of 1 000 frames end at zero"
+        );
+        meter.note_video_queued();
+        assert!(meter.video_backlog());
+        meter.note_video_taken();
+        assert!(!meter.video_backlog());
     }
 }

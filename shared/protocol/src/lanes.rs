@@ -69,6 +69,13 @@ pub const LEGACY_PIER_PREFACE_CLOSE_REASON: &[u8] = b"invalid direct stream pref
 pub const SESSION_CLOSED_CLOSE_CODE: u32 = 0x4152_4C03;
 /// Close reason sent with [`SESSION_CLOSED_CLOSE_CODE`].
 pub const SESSION_CLOSED_CLOSE_REASON: &[u8] = b"session closed";
+/// QUIC application close code a Deck's connection test ends with ("ARL" +
+/// 0x04), once it has read the Pier's greeting. It never signs in, so a Pier
+/// records the end as a connection test, not as a failed sign-in. Decks up
+/// to 0.22 closed with code 0 and [`CONNECTION_TEST_CLOSE_REASON`].
+pub const CONNECTION_TEST_CLOSE_CODE: u32 = 0x4152_4C04;
+/// Close reason sent with [`CONNECTION_TEST_CLOSE_CODE`].
+pub const CONNECTION_TEST_CLOSE_REASON: &[u8] = b"connection test";
 /// WebSocket close status (1008, policy violation) of
 /// [`legacy_direct_stream_refusal_frame`].
 pub const LEGACY_REFUSAL_WEBSOCKET_CODE: u16 = 1008;

@@ -151,7 +151,9 @@ fn run_inner(opts: OpenH264RunOpts) -> i32 {
             return 2;
         }
     };
-    let (width, height) = (capture.width, capture.height);
+    // Padded to even when the Pier asked (`pad=even`, #499).
+    let (width, height) = crate::even_pad::stream_size(capture.width, capture.height);
+    let mut pad = crate::even_pad::EvenPad::new();
     if width == 0 || height == 0 {
         log(&format!(
             "{backend_label}: capture reported invalid size {width}x{height}"
@@ -233,20 +235,22 @@ fn run_inner(opts: OpenH264RunOpts) -> i32 {
         let mut stage_error: Option<String> = None;
         let _ = unsafe {
             cap.acquire_into(&mut dbg, None, &mut |tex: &ID3D11Texture2D| {
-                if let Err(error) = stage_texture(
-                    &device,
-                    &context,
-                    tex,
-                    &mut staging,
-                    width as usize,
-                    height as usize,
-                ) {
-                    stage_error = Some(format!("{error:?}"));
-                } else {
-                    // WGC hands over a frame only when DWM composed one.
-                    damage_pending = true;
-                    black = None;
-                }
+                pad.stage(&device, &context, tex, &mut |tex: &ID3D11Texture2D| {
+                    if let Err(error) = stage_texture(
+                        &device,
+                        &context,
+                        tex,
+                        &mut staging,
+                        width as usize,
+                        height as usize,
+                    ) {
+                        stage_error = Some(format!("{error:?}"));
+                    } else {
+                        // WGC hands over a frame only when DWM composed one.
+                        damage_pending = true;
+                        black = None;
+                    }
+                });
             })
         };
         if let Some(error) = stage_error {
@@ -398,14 +402,18 @@ fn run_inner(opts: OpenH264RunOpts) -> i32 {
         if sec.elapsed() >= Duration::from_secs(1) {
             let canvas_on = encode.is_canvas();
             let state = encode.governor_state();
+            let loop_stats = encode.take_stats();
             log(&format!(
                 "enc_fps={emitted} kbps={} cap_fps={changed_frames} capture_behind={} \
-                 capture_new={} capture_empty={} {}",
+                 capture_new={} capture_empty={} busy_ms={} {}",
                 bytes_sum * 8 / 1000,
                 cap.take_raw_frames_superseded(),
                 dbg.0,
                 dbg.1 + dbg.2,
-                encode.take_stats().line(canvas_on, state),
+                // The encode loop's working time: the governor's proof that
+                // the CPU encoder, not the capture cadence, kept the rate down.
+                crate::busy_ms(&[loop_stats.tick_ms_sum]),
+                loop_stats.line(canvas_on, state),
             ));
             dbg = (0, 0, 0);
             emitted = 0;

@@ -55,7 +55,7 @@ use arcen_session::console_session::held_lock::{
 use arcen_session::console_session::lock_wait::{
     LockAttempt, LockWait, LockWaitEnd, LockWaitVerdict, WaitingDesk, HELD_LOCK_RETRY,
 };
-use arcen_session::console_session::{ConsoleRefusal, Departure, DetachStep};
+use arcen_session::console_session::{ConsoleRefusal, Departure, DepartureScreen, DetachStep};
 use arcen_session::deskside::{
     DesksideControl, DesksideEffect, DesksideEvent, DesksideLeaseSpec, DesksideProtection,
 };
@@ -1694,6 +1694,11 @@ async fn run_correlated_broker(
     // Existing active-session attach is unchanged. Only when no SID-matching
     // session exists (or a matching one is locked) do we hand the credential to
     // the Credential Provider for a remote first-login / unlock.
+    // This sign-in binds the account's session now (joins it, unlocks it or
+    // signs it in): a watch of an earlier failed sign-in must not lock it.
+    // Unless this sign-in binds the session or dispatches its own
+    // credential, the watches are re-armed when this guard drops.
+    let paused_watches = cancel_failed_sign_in_watches(&account);
     let mut takeover_credential = None;
     let (mut identity, mut selected, mut identity_binding) =
         match classify_bind_with_console_takeover(&account, peer) {
@@ -1733,6 +1738,12 @@ async fn run_correlated_broker(
                             correlation_id,
                             %error,
                             "remote first-login failed"
+                        );
+                        guard_failed_first_login(
+                            &error,
+                            session_id,
+                            account.string_sid(),
+                            &paused_watches,
                         );
                         emit_cp_logon_fail(
                             emitter,
@@ -1776,6 +1787,12 @@ async fn run_correlated_broker(
                             windows_session_id = session_id,
                             %error,
                             "remote exact-console unlock failed"
+                        );
+                        guard_failed_first_login(
+                            &error,
+                            session_id,
+                            account.string_sid(),
+                            &paused_watches,
                         );
                         emit_cp_logon_fail(
                             emitter,
@@ -1932,6 +1949,7 @@ async fn run_correlated_broker(
                     &response.username,
                     peer,
                     &mut ws,
+                    &paused_watches,
                 )
                 .await?
                 {
@@ -2003,6 +2021,7 @@ async fn run_correlated_broker(
                 &response.username,
                 peer,
                 &mut ws,
+                &paused_watches,
             )
             .await?
             {
@@ -2196,7 +2215,7 @@ async fn run_correlated_broker(
     // A consent prompt on the secure desktop reaches the Deck through a
     // `LocalSystem` bridge in the session that lives as long as the agent
     // (issue #449).
-    crate::secure_desktop::start_bridge(identity.session_id, launched.process_id);
+    crate::secure_desktop::start_bridge(identity.session_id, launched.process_id, identity_binding);
     let hand_back_session_id = identity.session_id;
     let hand_back_sid = native_user_sid.clone();
     // The plan the agent applies to the desk (`privacy.desk`, ADR 0025 §5):
@@ -2211,6 +2230,12 @@ async fn run_correlated_broker(
     });
     let mut locked_first = false;
     early_lock.armed = false;
+    // The binding has settled: the agent runs in this session, whether this
+    // sign-in joined it, unlocked it, signed it in or took it over. No
+    // earlier failed sign-in's watch may lock it, and this sign-in stops
+    // counting as one that may still bind (#487). Until its hand-back, the
+    // session is served: no watch of the account may start on it (#489).
+    let served_session = paused_watches.serve(identity.session_id);
     owner_guard.set_lock_on_drop(true);
     // A Deck that fails before streaming leaves the desk as a Deck that
     // left: locked (ADR 0025).
@@ -2394,20 +2419,25 @@ async fn run_correlated_broker(
         if departure.locks_session() {
             // The lock comes first when the desk must not get anything
             // back before the lock screen (shared `hand_back_order`): the
-            // agent, still alive, keeps the desk private meanwhile.
+            // agent, still alive, keeps the desk private meanwhile. That
+            // includes a Deck that leaves while a secure desktop (the
+            // security options, a consent prompt) has the input (#529).
             let windows_session_id = hand_back_session_id;
-            let sid = hand_back_sid.clone();
-            let locked = tokio::task::spawn_blocking(move || {
-                !crate::windows_session::still_unlocked_session_of(windows_session_id, &sid)
-            })
-            .await
-            .unwrap_or(true);
+            let screen = read_departure_screen(windows_session_id, &hand_back_sid).await;
             let order = arcen_session::console_session::hand_back_order(
                 arcen_session::console_session::DETACH_STEPS_OUTPUTS_FIRST,
                 hand_back_desk_plan,
-                locked,
+                screen,
             );
             if order[0] == DetachStep::LockSession {
+                if screen == DepartureScreen::SecureDesktop {
+                    tracing::info!(
+                        target: SESSION,
+                        windows_session_id,
+                        departure = departure.token(),
+                        "the Deck left while a secure desktop has the session's input; the session is locked before the desk gets its displays and input back"
+                    );
+                }
                 locked_first = lock_before_agent_exit(
                     &mut agent_ws,
                     hand_back_session_id,
@@ -2441,6 +2471,7 @@ async fn run_correlated_broker(
         local_playback_lease,
     )
     .await;
+    drop(served_session);
     owner_guard.release();
     match (result, cleanup_result) {
         (Ok(()), Ok(())) => Ok(()),
@@ -2907,6 +2938,43 @@ async fn resolve_departure(
     departure
 }
 
+/// What the console shows of the Deck's session `session_id` (of
+/// `user_sid`) now, as the service reads it: locked (or no longer the
+/// account's active session), a secure desktop with the input of the
+/// unlocked session, or its own desktop. A read that fails counts as
+/// locked: the lock then comes first.
+async fn read_departure_screen(session_id: u32, user_sid: &str) -> DepartureScreen {
+    let sid = user_sid.to_string();
+    tokio::task::spawn_blocking(move || {
+        let locked = !crate::windows_session::still_unlocked_session_of(session_id, &sid);
+        DepartureScreen::read(
+            locked,
+            !locked && crate::secure_desktop::secure_desktop_up_in(session_id),
+        )
+    })
+    .await
+    .unwrap_or(DepartureScreen::Locked)
+}
+
+/// Whether a display journal the agent left is replayed behind the lock
+/// screen, locked first: the session reads off its own desktop (locked, by
+/// its agent or watchdog on a secure desktop, or a secure desktop still up).
+fn journal_left_off_desktop(screen: DepartureScreen) -> bool {
+    arcen_session::console_session::hand_back_order(
+        arcen_session::console_session::DETACH_STEPS_OUTPUTS_FIRST,
+        None,
+        screen,
+    )[0] == DetachStep::LockSession
+}
+
+/// `lock_own_session` off the runtime.
+async fn lock_own_session_task() -> Result<bool, String> {
+    tokio::task::spawn_blocking(crate::windows_session::lock_own_session)
+        .await
+        .map_err(|_| "session lock task failed".to_string())
+        .and_then(|locked| locked)
+}
+
 /// Gives the desk its session back after the Deck's agent has ended.
 ///
 /// In the order Windows allows (`DETACH_STEPS_OUTPUTS_FIRST`): the agent's
@@ -2918,8 +2986,10 @@ async fn resolve_departure(
 ///
 /// `locked_first`: the session was locked while the agent still held the
 /// desk ([`lock_before_agent_exit`], shared `hand_back_order`): the order is
-/// `DETACH_STEPS`, and the displays the agent could not restore behind the
-/// lock screen are restored there by the console recovery.
+/// `DETACH_STEPS`, and the displays the agent left behind the lock screen
+/// are restored there by the console recovery. An agent that exited off its
+/// own desktop with its display journal still armed (#529) is handed back in
+/// that order too: locked first, the displays behind the lock screen.
 async fn hand_back_session(
     departure: Departure,
     locked_first: bool,
@@ -2931,14 +3001,35 @@ async fn hand_back_session(
 ) {
     let mut local_playback_lease = local_playback_lease;
     let departure = resolve_departure(departure, windows_session_id, &user_sid, agent_lease).await;
-    let order = if locked_first {
+    // An agent that exited off its own desktop (a secure desktop came up
+    // after the departure's order was chosen) locked its session first, or
+    // left a journal on a secure desktop (#529): the lock comes now, and the
+    // displays behind it, without waiting for a journal nothing in the
+    // session can replay. Only the console's own state, read by the service
+    // (WTS and the session's processes), decides; nothing in the
+    // user-writable runtime folder is trusted or touched.
+    let journal_left = departure.locks_session() && crate::recovery::default_path().exists();
+    let behind_lock = locked_first
+        || (journal_left
+            && journal_left_off_desktop(
+                read_departure_screen(windows_session_id, &user_sid).await,
+            ));
+    if behind_lock && !locked_first {
+        tracing::info!(
+            target: SESSION,
+            windows_session_id,
+            departure = departure.token(),
+            "the session agent left the desk's displays off its own desktop; the session is locked first and the displays are restored behind the lock screen"
+        );
+    }
+    let order = if behind_lock {
         arcen_session::console_session::DETACH_STEPS
     } else {
         arcen_session::console_session::DETACH_STEPS_OUTPUTS_FIRST
     };
     for step in order {
         match step {
-            DetachStep::RestoreOutputs if locked_first => {
+            DetachStep::RestoreOutputs if behind_lock => {
                 let awaits_restore = crate::service::stop_cause()
                     .is_none_or(arcen_session::host_shutdown::StopCause::awaits_display_restore);
                 if awaits_restore {
@@ -3050,6 +3141,602 @@ async fn restore_displays_behind_lock(windows_session_id: u32) {
             "the session is locked; its displays could not be restored behind the lock screen and are restored at the next unlock"
         ),
     }
+}
+
+/// How long a sign-in that failed after its credential reached the
+/// Credential Provider keeps watching its session: Windows may still complete
+/// a sign-in or unlock it was handed. Any new sign-in of the account ends the
+/// watch at once.
+const FAILED_FIRST_LOGIN_GUARD: Duration = Duration::from_secs(30);
+const FAILED_FIRST_LOGIN_POLL: Duration = Duration::from_millis(250);
+
+/// Whether Windows may still complete a first-login that failed: the
+/// credential was dispatched to the provider and its acknowledgement was
+/// lost (`Unconfirmed`), or the provider armed it and the session did not
+/// appear in time or could not be read. Every failure before the dispatch,
+/// and a provider that said it did not arm the credential, cannot sign
+/// anything in.
+fn first_login_may_still_complete(error: &crate::first_login::FirstLoginError) -> bool {
+    use crate::first_login::FirstLoginError;
+    match error {
+        FirstLoginError::Unconfirmed(_)
+        | FirstLoginError::SessionTimeout
+        | FirstLoginError::SessionProbe(_) => true,
+        FirstLoginError::Busy
+        | FirstLoginError::NoCredentialProvider
+        | FirstLoginError::Payload(_)
+        | FirstLoginError::PushFailed(_)
+        | FirstLoginError::Unsupported => false,
+    }
+}
+
+/// The watches of failed sign-ins, by (WTS session, account SID).
+///
+/// A live watch acts only while its generation is still registered. A new
+/// sign-in of the account pauses the account's watches: they move to
+/// `paused`, owned by that sign-in, and a later sign-in takes over the
+/// ownership of any still paused. `active` holds the account's sign-ins
+/// still running. One that ends without taking the session hands what it
+/// owns to the newest still running; only the last one re-arms it. A
+/// sign-in that binds a session drops that session's watches, and a new
+/// watch on a session replaces the paused one. Every entry leaves when its
+/// sign-in or watch ends, so the registry stays bounded.
+#[derive(Debug, Default)]
+struct FailedSignInWatches {
+    next: u64,
+    live: std::collections::HashMap<(u32, String), (u64, std::time::Instant)>,
+    paused: std::collections::HashMap<(u32, String), (std::time::Instant, u64)>,
+    active: std::collections::HashMap<String, std::collections::BTreeSet<u64>>,
+    /// Sessions a Deck of the account is being served in, counted per
+    /// attachment, from the commit until `hand_back_session` (#489): no
+    /// watch may go live on them.
+    served: std::collections::HashMap<(u32, String), usize>,
+    /// Watches held for a served session, by their deadline: never live
+    /// while it is served, re-armed for the rest of their time when the
+    /// last attachment serving it is handed back, dropped if a new
+    /// attachment binds it.
+    held_for_served: std::collections::HashMap<(u32, String), std::time::Instant>,
+}
+
+/// A paused watch handed back for re-arming: its session, account and the
+/// deadline it was first given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CancelledWatch {
+    windows_session_id: u32,
+    user_sid: String,
+    deadline: std::time::Instant,
+}
+
+fn watch_key(windows_session_id: u32, user_sid: &str) -> (u32, String) {
+    (windows_session_id, user_sid.to_ascii_uppercase())
+}
+
+impl FailedSignInWatches {
+    fn start(
+        &mut self,
+        windows_session_id: u32,
+        user_sid: &str,
+        deadline: std::time::Instant,
+    ) -> u64 {
+        self.next += 1;
+        let key = watch_key(windows_session_id, user_sid);
+        self.paused.remove(&key);
+        self.live.insert(key, (self.next, deadline));
+        self.next
+    }
+
+    /// A failed sign-in's new watch. While another sign-in of the account
+    /// still runs, and may yet bind the session, it is registered paused,
+    /// owned by `owner` (the failing sign-in) or else by the newest sign-in
+    /// running, and the release hand-over decides when it goes live; returns
+    /// `None` then. Otherwise it goes live at once and returns its
+    /// generation.
+    fn start_watch(
+        &mut self,
+        owner: Option<u64>,
+        windows_session_id: u32,
+        user_sid: &str,
+        deadline: std::time::Instant,
+    ) -> Option<u64> {
+        if self.is_served(windows_session_id, user_sid) {
+            // A Deck of the account serves the session: never live now.
+            // Held until its last attachment is handed back, since the
+            // hand-back's lock does nothing to a session already locked
+            // that Windows unlocks afterwards.
+            self.hold_for_served(windows_session_id, user_sid, deadline);
+            return None;
+        }
+        let others = self
+            .active
+            .get(&user_sid.to_ascii_uppercase())
+            .and_then(|owners| owners.iter().rev().copied().find(|&o| Some(o) != owner));
+        let Some(newest_other) = others else {
+            return Some(self.start(windows_session_id, user_sid, deadline));
+        };
+        let holder = owner
+            .filter(|owner| {
+                self.active
+                    .get(&user_sid.to_ascii_uppercase())
+                    .is_some_and(|owners| owners.contains(owner))
+            })
+            .unwrap_or(newest_other);
+        let key = watch_key(windows_session_id, user_sid);
+        self.live.remove(&key);
+        let deadline = match self.paused.get(&key) {
+            Some((earlier, _)) => deadline.max(*earlier),
+            None => deadline,
+        };
+        self.paused.insert(key, (deadline, holder));
+        None
+    }
+
+    fn is_current(&self, windows_session_id: u32, user_sid: &str, generation: u64) -> bool {
+        self.live
+            .get(&watch_key(windows_session_id, user_sid))
+            .is_some_and(|(live, _)| *live == generation)
+    }
+
+    fn finish(&mut self, windows_session_id: u32, user_sid: &str, generation: u64) {
+        if self.is_current(windows_session_id, user_sid, generation) {
+            self.live.remove(&watch_key(windows_session_id, user_sid));
+        }
+    }
+
+    /// A new sign-in of the account: pauses the account's live watches and
+    /// takes over every paused one; returns its owner token.
+    fn pause_account(&mut self, user_sid: &str) -> u64 {
+        self.next += 1;
+        let owner = self.next;
+        self.active
+            .entry(user_sid.to_ascii_uppercase())
+            .or_default()
+            .insert(owner);
+        let mut moved = Vec::new();
+        self.live.retain(|key, (_, deadline)| {
+            let keep = !key.1.eq_ignore_ascii_case(user_sid);
+            if !keep {
+                moved.push((key.clone(), *deadline));
+            }
+            keep
+        });
+        for (key, (_, paused_owner)) in &mut self.paused {
+            if key.1.eq_ignore_ascii_case(user_sid) {
+                *paused_owner = owner;
+            }
+        }
+        for (key, deadline) in moved {
+            self.paused.insert(key, (deadline, owner));
+        }
+        owner
+    }
+
+    fn is_served(&self, windows_session_id: u32, user_sid: &str) -> bool {
+        self.served
+            .contains_key(&watch_key(windows_session_id, user_sid))
+    }
+
+    fn hold_for_served(
+        &mut self,
+        windows_session_id: u32,
+        user_sid: &str,
+        deadline: std::time::Instant,
+    ) {
+        let held = self
+            .held_for_served
+            .entry(watch_key(windows_session_id, user_sid))
+            .or_insert(deadline);
+        *held = (*held).max(deadline);
+    }
+
+    /// A Deck of the account is served in this session from now on: no
+    /// earlier watch of it may act, and no new one may start live, until
+    /// [`Self::unserve`].
+    fn serve(&mut self, windows_session_id: u32, user_sid: &str) {
+        self.bound(windows_session_id, user_sid);
+        *self
+            .served
+            .entry(watch_key(windows_session_id, user_sid))
+            .or_default() += 1;
+    }
+
+    /// One attachment serving this session was handed back. When it was the
+    /// last, a watch held for the session is started again for the rest of
+    /// its time, as any new watch (paused while another sign-in of the
+    /// account runs); returns it when it went live.
+    fn unserve(
+        &mut self,
+        windows_session_id: u32,
+        user_sid: &str,
+        now: std::time::Instant,
+    ) -> Option<(CancelledWatch, u64)> {
+        let key = watch_key(windows_session_id, user_sid);
+        let count = self.served.get_mut(&key)?;
+        *count = count.saturating_sub(1);
+        if *count != 0 {
+            return None;
+        }
+        self.served.remove(&key);
+        let deadline = self.held_for_served.remove(&key)?;
+        if deadline <= now {
+            return None;
+        }
+        let generation = self.start_watch(None, windows_session_id, user_sid, deadline)?;
+        Some((
+            CancelledWatch {
+                windows_session_id,
+                user_sid: key.1,
+                deadline,
+            },
+            generation,
+        ))
+    }
+
+    /// The sign-in bound this session: no earlier watch of it may act.
+    fn bound(&mut self, windows_session_id: u32, user_sid: &str) {
+        let key = watch_key(windows_session_id, user_sid);
+        self.paused.remove(&key);
+        self.live.remove(&key);
+        self.held_for_served.remove(&key);
+    }
+
+    /// The sign-in ended without taking the session. While another sign-in
+    /// of the account still runs, the paused watches it owns pass to the
+    /// newest of those: that one may yet bind their session. The last one
+    /// re-registers them where their time has not run out, and returns them
+    /// with their new generations.
+    fn release(
+        &mut self,
+        owner: u64,
+        user_sid: &str,
+        now: std::time::Instant,
+    ) -> Vec<(CancelledWatch, u64)> {
+        let account = user_sid.to_ascii_uppercase();
+        let successor = match self.active.get_mut(&account) {
+            Some(owners) => {
+                owners.remove(&owner);
+                let newest = owners.last().copied();
+                if owners.is_empty() {
+                    self.active.remove(&account);
+                }
+                newest
+            }
+            None => None,
+        };
+        if let Some(successor) = successor {
+            for (_, paused_owner) in self.paused.values_mut() {
+                if *paused_owner == owner {
+                    *paused_owner = successor;
+                }
+            }
+            return Vec::new();
+        }
+        let mut owned = Vec::new();
+        self.paused.retain(|key, (deadline, paused_owner)| {
+            let keep = *paused_owner != owner;
+            if !keep {
+                owned.push((key.clone(), *deadline));
+            }
+            keep
+        });
+        let mut rearmed = Vec::new();
+        for ((windows_session_id, user_sid), deadline) in owned {
+            if deadline > now && self.is_served(windows_session_id, &user_sid) {
+                self.hold_for_served(windows_session_id, &user_sid, deadline);
+                continue;
+            }
+            if deadline <= now
+                || self
+                    .live
+                    .contains_key(&(windows_session_id, user_sid.clone()))
+            {
+                continue;
+            }
+            let generation = self.start(windows_session_id, &user_sid, deadline);
+            rearmed.push((
+                CancelledWatch {
+                    windows_session_id,
+                    user_sid,
+                    deadline,
+                },
+                generation,
+            ));
+        }
+        rearmed
+    }
+}
+
+fn failed_sign_in_watches() -> &'static std::sync::Mutex<FailedSignInWatches> {
+    static WATCHES: std::sync::OnceLock<std::sync::Mutex<FailedSignInWatches>> =
+        std::sync::OnceLock::new();
+    WATCHES.get_or_init(std::sync::Mutex::default)
+}
+
+/// A sign-in's hold on the account's paused failed-sign-in watches. It
+/// drops the watches of a session it binds ([`Self::serve`]); when it
+/// drops, it re-arms the paused watches it still owns for the rest of their
+/// original time, unless another sign-in of the account still runs: that
+/// one takes them over. So no sign-in that gives up re-arms a watch under
+/// another, earlier or later, that may still take the session; and the last
+/// one re-arms them, so a retry that goes nowhere never leaves an earlier
+/// sign-in Windows may still complete unwatched.
+struct CancelledSignInWatches {
+    user_sid: Option<String>,
+    owner: u64,
+}
+
+impl CancelledSignInWatches {
+    /// This sign-in's owner token, when it is registered.
+    fn owner(&self) -> Option<u64> {
+        self.user_sid.as_ref().map(|_| self.owner)
+    }
+
+    /// This sign-in's agent runs in `windows_session_id`: no earlier watch
+    /// of the account may lock it. Called once the binding has settled,
+    /// never at the bind itself: a sign-in refused between its bind and its
+    /// agent must leave the watches to be re-armed. Records the session as
+    /// served by this attachment and ends the hold. The returned record
+    /// keeps every watch of the account off that session until it is
+    /// dropped, after `hand_back_session` (#489).
+    fn serve(self, windows_session_id: u32) -> ServedSession {
+        let user_sid = self.user_sid.clone();
+        if let Some(user_sid) = user_sid.as_deref() {
+            failed_sign_in_watches()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .serve(windows_session_id, user_sid);
+        }
+        drop(self);
+        ServedSession {
+            windows_session_id,
+            user_sid,
+        }
+    }
+}
+
+/// A session a Deck of the account is served in; dropped after its
+/// hand-back.
+struct ServedSession {
+    windows_session_id: u32,
+    user_sid: Option<String>,
+}
+
+impl Drop for ServedSession {
+    fn drop(&mut self) {
+        let Some(user_sid) = self.user_sid.as_deref() else {
+            return;
+        };
+        let rearmed = failed_sign_in_watches()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unserve(self.windows_session_id, user_sid, std::time::Instant::now());
+        if let Some((watch, generation)) = rearmed {
+            tracing::info!(
+                target: SESSION,
+                windows_session_id = watch.windows_session_id,
+                "the Deck's session was handed back; a failed sign-in held for it is watched again"
+            );
+            spawn_failed_sign_in_watch(
+                watch.windows_session_id,
+                watch.user_sid,
+                generation,
+                watch.deadline,
+            );
+        }
+    }
+}
+
+impl Drop for CancelledSignInWatches {
+    fn drop(&mut self) {
+        let Some(user_sid) = self.user_sid.as_deref() else {
+            return;
+        };
+        rearm_released_watches(
+            failed_sign_in_watches(),
+            self.owner,
+            user_sid,
+            std::time::Instant::now(),
+            |watch, generation| {
+                tracing::info!(
+                    target: SESSION,
+                    windows_session_id = watch.windows_session_id,
+                    "the new sign-in did not take the session; the earlier failed sign-in is watched again"
+                );
+                spawn_failed_sign_in_watch(
+                    watch.windows_session_id,
+                    watch.user_sid,
+                    generation,
+                    watch.deadline,
+                );
+            },
+        );
+    }
+}
+
+fn rearm_released_watches(
+    watches: &std::sync::Mutex<FailedSignInWatches>,
+    owner: u64,
+    user_sid: &str,
+    now: std::time::Instant,
+    mut spawn: impl FnMut(CancelledWatch, u64),
+) {
+    let rearmed = watches
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .release(owner, user_sid, now);
+    for (watch, generation) in rearmed {
+        spawn(watch, generation);
+    }
+}
+
+/// Pauses the account's failed-sign-in watches: a new sign-in (a retry, its
+/// first-login push or its join of the unlocked session) is about to take
+/// the session, and must not be locked under it. The returned hold re-arms
+/// them unless the sign-in binds their session, or a later sign-in takes
+/// them over.
+fn cancel_failed_sign_in_watches(
+    account: &crate::auth::AuthenticatedAccount,
+) -> CancelledSignInWatches {
+    let Ok(user_sid) = account.string_sid() else {
+        return CancelledSignInWatches {
+            user_sid: None,
+            owner: 0,
+        };
+    };
+    let owner = failed_sign_in_watches()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pause_account(&user_sid);
+    CancelledSignInWatches {
+        user_sid: Some(user_sid),
+        owner,
+    }
+}
+
+/// What one failed-sign-in watch did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedSignInWatchEnd {
+    /// Windows completed the sign-in or unlock; the session was locked once.
+    Locked(crate::windows_session::LockOutcome),
+    /// A new sign-in of the account took over before anything happened.
+    Cancelled,
+    /// Nothing completed within the guard.
+    Expired,
+}
+
+/// One watch, with the lock, the clock and the sleep injected: it checks
+/// that it is still current before every lock attempt, and ends after the
+/// first lock it performs, so it can neither lock a newer sign-in nor loop.
+/// One registered watch: its session, account and generation.
+#[derive(Debug, Clone, Copy)]
+struct FailedSignInWatch<'a> {
+    windows_session_id: u32,
+    user_sid: &'a str,
+    generation: u64,
+}
+
+fn run_failed_sign_in_watch(
+    watches: &std::sync::Mutex<FailedSignInWatches>,
+    watch: FailedSignInWatch<'_>,
+    deadline: std::time::Instant,
+    mut lock: impl FnMut() -> Result<crate::windows_session::LockOutcome, String>,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(Duration),
+) -> FailedSignInWatchEnd {
+    use crate::windows_session::LockOutcome;
+    let FailedSignInWatch {
+        windows_session_id,
+        user_sid,
+        generation,
+    } = watch;
+    let current = |watches: &std::sync::Mutex<FailedSignInWatches>| {
+        watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_current(windows_session_id, user_sid, generation)
+    };
+    let end = loop {
+        if !current(watches) {
+            break FailedSignInWatchEnd::Cancelled;
+        }
+        match lock() {
+            // Still locked, not signed in yet, or another account's.
+            Ok(LockOutcome::AlreadySecured | LockOutcome::Elsewhere) => {}
+            Ok(outcome @ (LockOutcome::Locked | LockOutcome::Disconnected)) => {
+                break FailedSignInWatchEnd::Locked(outcome);
+            }
+            Err(error) => tracing::warn!(
+                target: SESSION,
+                windows_session_id,
+                %error,
+                "a failed sign-in's session could not be checked; trying again"
+            ),
+        }
+        if now() >= deadline {
+            break FailedSignInWatchEnd::Expired;
+        }
+        sleep(FAILED_FIRST_LOGIN_POLL);
+    };
+    watches
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(windows_session_id, user_sid, generation);
+    end
+}
+
+/// A first-login or unlock that failed after its credential reached the
+/// Credential Provider leaves no Deck to serve, but Windows may still
+/// complete it (#459 follow-up). For [`FAILED_FIRST_LOGIN_GUARD`], or until
+/// the account signs in again, the account's session is locked once if it is
+/// signed in or unlocked; another account's session is never touched
+/// (`lock_session` matches the SID).
+fn guard_failed_first_login(
+    error: &crate::first_login::FirstLoginError,
+    windows_session_id: u32,
+    user_sid: Result<String, String>,
+    hold: &CancelledSignInWatches,
+) {
+    if !first_login_may_still_complete(error) {
+        return;
+    }
+    let user_sid = match user_sid {
+        Ok(user_sid) => user_sid,
+        Err(error) => {
+            tracing::error!(
+                target: SESSION,
+                windows_session_id,
+                %error,
+                "a failed sign-in cannot be guarded: the account's SID is unreadable"
+            );
+            return;
+        }
+    };
+    let deadline = std::time::Instant::now() + FAILED_FIRST_LOGIN_GUARD;
+    let generation = failed_sign_in_watches()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .start_watch(hold.owner(), windows_session_id, &user_sid, deadline);
+    match generation {
+        Some(generation) => {
+            spawn_failed_sign_in_watch(windows_session_id, user_sid, generation, deadline);
+        }
+        None => tracing::info!(
+            target: SESSION,
+            windows_session_id,
+            "another sign-in of the account is still running; the failed sign-in's watch waits for it"
+        ),
+    }
+}
+
+fn spawn_failed_sign_in_watch(
+    windows_session_id: u32,
+    user_sid: String,
+    generation: u64,
+    deadline: std::time::Instant,
+) {
+    let _ = std::thread::Builder::new()
+        .name("failed-sign-in-lock".to_string())
+        .spawn(move || {
+            let end = run_failed_sign_in_watch(
+                failed_sign_in_watches(),
+                FailedSignInWatch {
+                    windows_session_id,
+                    user_sid: &user_sid,
+                    generation,
+                },
+                deadline,
+                || crate::windows_session::lock_session(windows_session_id, &user_sid),
+                std::time::Instant::now,
+                std::thread::sleep,
+            );
+            if let FailedSignInWatchEnd::Locked(outcome) = end {
+                tracing::warn!(
+                    target: SESSION,
+                    windows_session_id,
+                    outcome = outcome.token(),
+                    "Windows completed a sign-in Arcen had given up on; the session is locked"
+                );
+            }
+        });
 }
 
 /// Locks the session when a sign-in that unlocked it, signed it in or took
@@ -3226,6 +3913,7 @@ async fn settle_taken_over_session(
     username: &str,
     peer: &str,
     ws: &mut crate::resume::DirectSessionSocket,
+    paused_watches: &CancelledSignInWatches,
 ) -> Result<TakenOver, String> {
     let observed_identity = identity.clone();
     let sid = user_sid.to_string();
@@ -3278,6 +3966,12 @@ async fn settle_taken_over_session(
                 windows_session_id = identity.session_id,
                 %error,
                 "remote exact-console unlock of the session taken over failed"
+            );
+            guard_failed_first_login(
+                &error,
+                identity.session_id,
+                Ok(user_sid.to_string()),
+                paused_watches,
             );
             emit_cp_logon_fail(
                 emitter,
@@ -3549,7 +4243,7 @@ fn cp_failure_reason_class(error: &crate::first_login::FirstLoginError) -> &'sta
         FirstLoginError::Busy => "cp_busy",
         FirstLoginError::NoCredentialProvider => "cp_not_ready",
         FirstLoginError::Payload(_) => "cp_payload_invalid",
-        FirstLoginError::PushFailed(_) => "cp_push_failed",
+        FirstLoginError::PushFailed(_) | FirstLoginError::Unconfirmed(_) => "cp_push_failed",
         FirstLoginError::SessionTimeout => "cp_session_timeout",
         FirstLoginError::SessionProbe(_) => "cp_session_probe_failed",
         FirstLoginError::Unsupported => "cp_unsupported_platform",
@@ -3908,6 +4602,16 @@ type ActiveAdvancedColorGuard = crate::advanced_color::AdvancedColorSessionGuard
 struct ActiveAdvancedColorGuard;
 
 impl ActiveDisplayLease {
+    /// Leaves the displays as they are with every recovery journal still
+    /// armed, as a terminated agent does, for the service to replay behind
+    /// the lock screen: the session is no longer on its own desktop, where
+    /// Windows refuses its display changes (#529). Nothing is restored, and
+    /// no Drop retries a restore Windows refuses; the agent exits next.
+    fn leave_to_service(self, advanced_color: Option<ActiveAdvancedColorGuard>) {
+        std::mem::forget(advanced_color);
+        std::mem::forget(self);
+    }
+
     fn report(&self) -> &DisplayReport {
         match self {
             Self::Single(display) => display.report(),
@@ -4724,7 +5428,7 @@ where
         && arcen_session::console_session::hand_back_order(
             arcen_session::console_session::DETACH_STEPS_OUTPUTS_FIRST,
             Some(desk_plan),
-            false,
+            DepartureScreen::Desktop,
         )[0] == DetachStep::LockSession;
     let desk_watch_on_refusal = if desk_plan.fails_closed() {
         arcen_session::console_session::desk_privacy::DeskWatchOnRefusal::End
@@ -5750,16 +6454,7 @@ where
     }
     .await;
     if desk_locks_first {
-        hold_desk_until_locked(
-            || async {
-                tokio::task::spawn_blocking(crate::windows_session::lock_own_session)
-                    .await
-                    .map_err(|_| "session lock task failed".to_string())
-                    .and_then(|locked| locked)
-            },
-            1,
-        )
-        .await;
+        hold_desk_until_locked(lock_own_session_task, 1).await;
     }
     let final_result = attachments?;
     lifecycle_end.finish();
@@ -5773,14 +6468,54 @@ where
         );
     }
     let final_display_report = display.report().clone();
-    let restore = tokio::task::spawn_blocking(move || {
-        display.restore_with_advanced_color(&mut advanced_color_guard)
-    })
-    .await
-    .map_err(|error| format!("display restore task failed: {error}"))
-    .and_then(|result| result);
+    // Windows refuses the session's own display changes on a secure desktop
+    // and behind the lock screen (#529): the displays are left, journalled,
+    // to the service, which restores them behind the lock screen as
+    // LocalSystem (shared `DepartureScreen::session_restores_outputs`).
+    let mut screen = crate::secure_desktop::own_screen();
+    if screen.desk_exit() == arcen_session::console_session::DeskExit::LockThenLeave {
+        // The service may not have seen the secure desktop (#529): the desk
+        // stays dark with its input held until the session is locked, and
+        // the service then finds it locked and restores the displays behind
+        // the lock screen.
+        tracing::info!(
+            target: SESSION,
+            screen = screen.token(),
+            "the session ends on a secure input desktop; the desk stays dark with its input held until the session is locked"
+        );
+        let locked = tokio::time::timeout(
+            arcen_session::console_session::DESK_EXIT_LOCK_BUDGET,
+            lock_own_session_task(),
+        )
+        .await;
+        if !matches!(locked, Ok(Ok(true))) {
+            tracing::error!(
+                target: SESSION,
+                ?locked,
+                "the session did not lock before the desk was released"
+            );
+        }
+        screen = crate::secure_desktop::own_screen();
+    }
+    let left_to_service = !screen.session_restores_outputs();
+    let restore = if left_to_service {
+        tracing::info!(
+            target: SESSION,
+            screen = screen.token(),
+            "the session is not on its own desktop, where Windows refuses its display changes; the Pier service restores the desk's displays behind the lock screen"
+        );
+        display.leave_to_service(advanced_color_guard.take());
+        Ok(())
+    } else {
+        tokio::task::spawn_blocking(move || {
+            display.restore_with_advanced_color(&mut advanced_color_guard)
+        })
+        .await
+        .map_err(|error| format!("display restore task failed: {error}"))
+        .and_then(|result| result)
+    };
     if let Some(protection) = deskside_protection.as_mut() {
-        let display_event = if restore.is_ok() {
+        let display_event = if restore.is_ok() && !left_to_service {
             DesksideEvent::RestoreSucceeded(DesksideControl::LocalDisplays)
         } else {
             DesksideEvent::RestoreFailed(DesksideControl::LocalDisplays)
@@ -5790,7 +6525,7 @@ where
     // The restore is proved by reading every display back (shared
     // `restore_differences`), not by the active set and primary alone.
     let restore_truth = match (&restore, display_truth_before) {
-        (Ok(()), Some(before)) => {
+        (Ok(()), Some(before)) if !left_to_service => {
             tokio::task::spawn_blocking(move || crate::display_truth::verify_restored(&before))
                 .await
                 .map_err(|error| format!("display truth task failed: {error}"))
@@ -5836,15 +6571,17 @@ where
             totals.frames_dropped,
         );
     }
-    emit_display_restore_outcome(
-        &emitter,
-        attachment_session_log_id,
-        &windows_session.user,
-        &peer,
-        &final_display_report,
-        &restore,
-        &restore_truth,
-    );
+    if !left_to_service {
+        emit_display_restore_outcome(
+            &emitter,
+            attachment_session_log_id,
+            &windows_session.user,
+            &peer,
+            &final_display_report,
+            &restore,
+            &restore_truth,
+        );
+    }
     let restore = match (restore, input_restore) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -6660,14 +7397,22 @@ const fn display_policy_name(policy: crate::display::DisplayPolicy) -> &'static 
 }
 
 fn next_microphone_generation() -> Result<u32, String> {
+    use std::sync::atomic::Ordering;
     static NEXT_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    NEXT_GENERATION
-        .fetch_update(
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-            |generation| Some(generation.wrapping_add(1).max(1)),
-        )
-        .map_err(|_| "microphone generation counter unavailable".to_string())
+    // Never zero, wrapping past it. Not `fetch_update` (deprecated by Rust
+    // 1.99) nor `try_update` (stable only from 1.95, above the MSRV).
+    let mut generation = NEXT_GENERATION.load(Ordering::Acquire);
+    loop {
+        match NEXT_GENERATION.compare_exchange_weak(
+            generation,
+            generation.wrapping_add(1).max(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(previous) => return Ok(previous),
+            Err(actual) => generation = actual,
+        }
+    }
 }
 
 fn resolve_session_log_id(value: Option<&str>) -> Result<(CorrelationId, bool), String> {
@@ -9475,17 +10220,20 @@ async fn prepare_multi_monitor_media(
             .iter()
             .find(|monitor| monitor.session_monitor_id == pipeline.session_monitor_id)
             .ok_or_else(|| "started pipeline is absent from topology plan".to_string())?;
-        if pipeline.plan.width != planned.width || pipeline.plan.height != planned.height {
+        let (stream_width, stream_height) = planned.stream_size();
+        if pipeline.plan.width != stream_width || pipeline.plan.height != stream_height {
             let mut capenc = pipeline.capenc;
             capenc.shutdown().await;
             for pipeline in &mut pipelines {
                 pipeline.capenc.shutdown().await;
             }
             return Err(format!(
-                "monitor {} capture resolved {}x{} instead of applied {}x{}",
+                "monitor {} capture resolved {}x{} instead of the {}x{} stream of its applied {}x{}",
                 planned.session_monitor_id.get(),
                 pipeline.plan.width,
                 pipeline.plan.height,
+                stream_width,
+                stream_height,
                 planned.width,
                 planned.height
             ));
@@ -9530,6 +10278,31 @@ async fn prepare_multi_monitor_media(
                 degraded: false,
             });
         }
+    }
+    for monitor in &plan.monitors {
+        let padding = monitor.stream_padding();
+        if padding.is_none() {
+            continue;
+        }
+        let (stream_width, stream_height) = monitor.stream_size();
+        tracing::info!(
+            target: SESSION,
+            sid = %session_log_id,
+            session_monitor_id = monitor.session_monitor_id.get(),
+            desktop_width = monitor.width,
+            desktop_height = monitor.height,
+            refresh_hz = monitor.refresh_hz,
+            stream_width,
+            stream_height,
+            padding_columns = padding.columns,
+            padding_rows = padding.rows,
+            "display's desktop is the output's own odd-sized mode; it is streamed one to one with black padding to an even picture, nothing scaled"
+        );
+        region_reasons.push(crate::multi_monitor_gate::RegionReason {
+            session_monitor_id: monitor.session_monitor_id,
+            reason: arcen_media::StreamPadding::REASON,
+            degraded: false,
+        });
     }
     let capability = crate::multi_monitor_gate::build_applied_capability(
         plan,
@@ -11492,10 +12265,21 @@ where
                                 .map(|behind| u32::try_from(behind).unwrap_or(u32::MAX)),
                             pacing: None,
                         };
+                        // capenc's own working time is the proof that the
+                        // encoder, not WGC's uneven cadence, kept the rate
+                        // down.
+                        let load = arcen_media::video::EncoderLoad {
+                            busy_ms: pipeline
+                                .busy_ms
+                                .map(|busy| u32::try_from(busy).unwrap_or(u32::MAX)),
+                            pacing: None,
+                            budget_bound: false,
+                        };
                         governor.observe(
                             pipeline.encoder_fps.round() as u32,
                             source.source_fps(),
                             asked_fps.load(Ordering::Relaxed),
+                            load,
                         )
                     }) {
                         log_governor_step(step, media_plan.fps);
@@ -11516,6 +12300,7 @@ where
                     // Each monitor at its own rate.
                     outputs_fps_target: content.fps_target,
                     stalled_outputs: 0,
+                    stalled_stream: None,
                 };
                 // Each monitor's own rate, and the one that fell behind its
                 // content named with why (ADR 0026: degrade visibly).
@@ -11546,6 +12331,7 @@ where
                     }
                     monitor_lines = monitors;
                     counters.stalled_outputs = monitor_rates.stalled_outputs();
+                    counters.stalled_stream = monitor_rates.stalled_stream();
                 }
                 let observation = session_health.observe(timestamp_ms, target_fps, counters);
                 crate::session_end::note_monitors_served(counters.outputs.max(1));
@@ -12057,6 +12843,7 @@ fn log_governor_step(step: arcen_media::video::GovernorStep, session_fps: u32) {
         session_fps,
         step.reason.token(),
         step.reason.counts(),
+        step.reason.busy_ms(),
     );
 }
 
@@ -12367,6 +13154,7 @@ fn start_capture_after_display<I, C, F>(
         height: display.applied.height,
         encoder: Some(cfg.encoder),
         cursor_mode,
+        pad_to_even: false,
         session_log_id: session_log_id.clone(),
         // Exact still image is decided per capture by the shared plan; the
         // single-display path is the only one that may refine.
@@ -15165,6 +15953,37 @@ fn log_state(peer: &str, state: ServerState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_journal_left_off_the_sessions_desktop_is_replayed_behind_a_lock_that_comes_first() {
+        use arcen_session::console_session::DepartureScreen;
+        // #529: decided by the console's own state only (the agent or its
+        // watchdog locked the session, or a secure desktop is still up),
+        // never by a file in the user-writable runtime folder.
+        assert!(super::journal_left_off_desktop(DepartureScreen::Locked));
+        assert!(super::journal_left_off_desktop(
+            DepartureScreen::SecureDesktop
+        ));
+        // A journal on the user's own desktop is the watchdog's to replay.
+        assert!(!super::journal_left_off_desktop(DepartureScreen::Desktop));
+    }
+
+    #[tokio::test]
+    async fn a_held_desk_is_locked_by_the_agent_before_it_is_released() {
+        // The lock-first hand-back's agent side, as #529's agent uses it on
+        // a secure desktop: released only once the lock is confirmed.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        super::hold_desk_until_locked(
+            move || {
+                let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok(n >= 1) }
+            },
+            1000,
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn a_path_signal_before_client_hello_does_not_fail_the_handshake() {
         use tokio_tungstenite::tungstenite::Message;
@@ -18431,6 +19250,7 @@ mod tests {
                 height: report.applied.height,
                 encoder: None,
                 cursor_mode: CursorMode::Local,
+                pad_to_even: false,
                 session_log_id: CorrelationId::from_uuid_v4_bytes([0; 16]),
                 refine: None,
                 canvas: None,
@@ -19661,6 +20481,477 @@ mod tests {
             arcen_telemetry::QosTargets::default(),
         );
         assert!(restarted_broker.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn only_a_sign_in_that_failed_after_its_credential_was_dispatched_is_guarded() {
+        use crate::first_login::FirstLoginError;
+        for error in [
+            FirstLoginError::Unconfirmed("no push acknowledgement".to_string()),
+            FirstLoginError::SessionTimeout,
+            FirstLoginError::SessionProbe("WTS query failed".to_string()),
+        ] {
+            assert!(first_login_may_still_complete(&error), "{error}");
+        }
+        for error in [
+            FirstLoginError::Busy,
+            FirstLoginError::NoCredentialProvider,
+            FirstLoginError::Payload("too long".to_string()),
+            FirstLoginError::PushFailed("did not arm the pushed credential".to_string()),
+            FirstLoginError::PushFailed("disconnected before push".to_string()),
+            FirstLoginError::Unsupported,
+        ] {
+            assert!(!first_login_may_still_complete(&error), "{error}");
+        }
+    }
+
+    fn far_deadline() -> std::time::Instant {
+        std::time::Instant::now() + FAILED_FIRST_LOGIN_GUARD
+    }
+
+    #[test]
+    fn a_retry_that_fails_before_its_dispatch_rearms_the_earlier_watch() {
+        use crate::windows_session::LockOutcome;
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        let started = std::time::Instant::now();
+        let original_deadline = started + FAILED_FIRST_LOGIN_GUARD;
+        // Attempt 1 failed Unconfirmed: its watch runs to the original deadline.
+        watches.lock().unwrap().start(1, sid, original_deadline);
+        // The retry pauses it as it starts to bind...
+        let retry = watches.lock().unwrap().pause_account(sid);
+        assert!(watches.lock().unwrap().live.is_empty());
+        // ...and fails before its own dispatch (busy, no provider ready, a
+        // refused bind): its hold drops uncommitted, 10 s later.
+        let mut spawned = Vec::new();
+        rearm_released_watches(
+            &watches,
+            retry,
+            sid,
+            started + Duration::from_secs(10),
+            |watch, generation| spawned.push((watch, generation)),
+        );
+        assert_eq!(spawned.len(), 1);
+        let (watch, generation) = spawned.remove(0);
+        assert_eq!(watch.deadline, original_deadline, "the rest of its time");
+        // Windows completes attempt 1: the re-armed watch locks it.
+        let mut outcomes = vec![LockOutcome::AlreadySecured, LockOutcome::Locked];
+        let (end, locks) = run_watch_script(&watches, generation, &mut outcomes, |_| {});
+        assert_eq!(end, FailedSignInWatchEnd::Locked(LockOutcome::Locked));
+        assert_eq!(locks, 2);
+
+        // Nothing is re-armed once its time has run out.
+        watches.lock().unwrap().start(1, sid, started);
+        let late = watches.lock().unwrap().pause_account(sid);
+        rearm_released_watches(
+            &watches,
+            late,
+            sid,
+            started + Duration::from_secs(1),
+            |_, _| panic!("an expired watch was re-armed"),
+        );
+    }
+
+    #[test]
+    fn a_sign_in_that_gives_up_rearms_nothing_under_a_later_one_that_bound() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        watches.lock().unwrap().start(1, sid, far_deadline());
+        // X pauses W; Y starts while X is still running, then binds session 1.
+        let x = watches.lock().unwrap().pause_account(sid);
+        let y = watches.lock().unwrap().pause_account(sid);
+        watches.lock().unwrap().bound(1, sid);
+        // X then fails (busy, a refused bind) and drops: nothing is re-armed.
+        rearm_released_watches(&watches, x, sid, std::time::Instant::now(), |_, _| {
+            panic!("an earlier sign-in re-armed a watch under the one that bound")
+        });
+        rearm_released_watches(&watches, y, sid, std::time::Instant::now(), |_, _| {
+            panic!("the bound session's watch came back")
+        });
+        assert!(watches.lock().unwrap().live.is_empty());
+        assert!(watches.lock().unwrap().paused.is_empty());
+
+        // X drops first instead: Y owns W now, so X re-arms nothing either,
+        // and Y re-arms W only if it ends without binding.
+        watches.lock().unwrap().start(1, sid, far_deadline());
+        let x = watches.lock().unwrap().pause_account(sid);
+        let y = watches.lock().unwrap().pause_account(sid);
+        rearm_released_watches(&watches, x, sid, std::time::Instant::now(), |_, _| {
+            panic!("a watch was re-armed under a later sign-in still running")
+        });
+        let mut rearmed = 0;
+        rearm_released_watches(&watches, y, sid, std::time::Instant::now(), |_, _| {
+            rearmed += 1
+        });
+        assert_eq!(rearmed, 1, "the last sign-in that gave up re-arms it");
+
+        // A sign-in that dispatched its own credential on session 1 replaces
+        // the paused watch there, and still re-arms one on another session.
+        watches.lock().unwrap().live.clear();
+        watches.lock().unwrap().start(2, sid, far_deadline());
+        watches.lock().unwrap().start(1, sid, far_deadline());
+        let z = watches.lock().unwrap().pause_account(sid);
+        watches.lock().unwrap().start(1, sid, far_deadline());
+        let mut sessions = Vec::new();
+        rearm_released_watches(&watches, z, sid, std::time::Instant::now(), |watch, _| {
+            sessions.push(watch.windows_session_id)
+        });
+        assert_eq!(sessions, [2]);
+    }
+
+    #[test]
+    fn a_later_sign_in_that_fails_fast_hands_its_watch_to_the_earlier_one() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        watches.lock().unwrap().start(1, sid, far_deadline());
+        // X pauses W and is still binding; Y, a later sign-in of the same
+        // account, takes W over and fails fast (busy, a refused bind).
+        let x = watches.lock().unwrap().pause_account(sid);
+        let y = watches.lock().unwrap().pause_account(sid);
+        rearm_released_watches(&watches, y, sid, std::time::Instant::now(), |_, _| {
+            panic!("a sign-in that failed fast re-armed a watch while another still binds")
+        });
+        assert!(watches.lock().unwrap().live.is_empty());
+        assert_eq!(watches.lock().unwrap().paused.len(), 1, "X holds W now");
+        // X binds session 1: W is dropped, and X's end re-arms nothing.
+        watches.lock().unwrap().bound(1, sid);
+        rearm_released_watches(&watches, x, sid, std::time::Instant::now(), |_, _| {
+            panic!("the bound session's watch came back")
+        });
+        let watches = watches.lock().unwrap();
+        assert!(watches.live.is_empty());
+        assert!(watches.paused.is_empty());
+        assert!(watches.active.is_empty(), "no sign-in left registered");
+    }
+
+    #[test]
+    fn the_last_sign_in_to_give_up_rearms_the_watch_in_either_order() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        for later_ends_first in [true, false] {
+            let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+            watches.lock().unwrap().start(1, sid, far_deadline());
+            let x = watches.lock().unwrap().pause_account(sid);
+            let y = watches.lock().unwrap().pause_account(sid);
+            let (first, last) = if later_ends_first { (y, x) } else { (x, y) };
+            rearm_released_watches(&watches, first, sid, std::time::Instant::now(), |_, _| {
+                panic!("re-armed while another sign-in still runs")
+            });
+            let mut rearmed = 0;
+            rearm_released_watches(&watches, last, sid, std::time::Instant::now(), |_, _| {
+                rearmed += 1
+            });
+            assert_eq!(rearmed, 1);
+            assert!(watches.lock().unwrap().active.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_watch_started_while_a_newer_sign_in_runs_waits_for_it() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        let x = watches.lock().unwrap().pause_account(sid);
+        let y = watches.lock().unwrap().pause_account(sid);
+        // X, the older sign-in, fails after its dispatch while Y still runs:
+        // its watch is registered paused, never live.
+        let generation = watches
+            .lock()
+            .unwrap()
+            .start_watch(Some(x), 1, sid, far_deadline());
+        assert_eq!(generation, None);
+        assert!(watches.lock().unwrap().live.is_empty());
+        rearm_released_watches(&watches, x, sid, std::time::Instant::now(), |_, _| {
+            panic!("live while a newer sign-in may still bind")
+        });
+        assert!(watches.lock().unwrap().live.is_empty());
+        // Y ends without binding: only now does the watch go live.
+        let mut rearmed = Vec::new();
+        rearm_released_watches(
+            &watches,
+            y,
+            sid,
+            std::time::Instant::now(),
+            |watch, generation| rearmed.push((watch.windows_session_id, generation)),
+        );
+        assert_eq!(rearmed.len(), 1);
+        let (session, generation) = rearmed[0];
+        assert!(watches.lock().unwrap().is_current(session, sid, generation));
+    }
+
+    #[test]
+    fn a_takeover_that_unlocks_after_another_sign_in_started_a_watch_is_not_locked() {
+        use crate::windows_session::LockOutcome;
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        // Y bound S1 and waits for the agent slot to take it over.
+        let y = watches.lock().unwrap().pause_account(sid);
+        // X arrives, finds S1 locked, and its unlock fails after dispatch.
+        let x = watches.lock().unwrap().pause_account(sid);
+        assert_eq!(
+            watches
+                .lock()
+                .unwrap()
+                .start_watch(Some(x), 1, sid, far_deadline()),
+            None
+        );
+        rearm_released_watches(&watches, x, sid, std::time::Instant::now(), |_, _| {
+            panic!("re-armed under the takeover")
+        });
+        // Y's takeover unlocks S1 and its agent runs: it commits S1 and ends.
+        watches.lock().unwrap().bound(1, sid);
+        rearm_released_watches(&watches, y, sid, std::time::Instant::now(), |_, _| {
+            panic!("the takeover's session got a watch back")
+        });
+        {
+            let watches = watches.lock().unwrap();
+            assert!(watches.live.is_empty() && watches.paused.is_empty());
+            assert!(watches.active.is_empty());
+        }
+        // Nothing current is left to lock the unlocked session.
+        let mut outcomes = vec![LockOutcome::Locked];
+        let (end, locks) = run_watch_script(&watches, 1, &mut outcomes, |_| {});
+        assert_eq!(end, FailedSignInWatchEnd::Cancelled);
+        assert_eq!(locks, 0);
+    }
+
+    #[test]
+    fn a_late_failure_never_watches_a_served_session_live_and_holds_it_for_the_hand_back() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        // X and Y sign in; Y's agent runs in S1: S1 is served, Y's hold ends.
+        let x = watches.lock().unwrap().pause_account(sid);
+        let y = watches.lock().unwrap().pause_account(sid);
+        watches.lock().unwrap().serve(1, sid);
+        rearm_released_watches(&watches, y, sid, std::time::Instant::now(), |_, _| {
+            panic!("nothing to re-arm")
+        });
+        // X then fails after its dispatch: no watch on the served session,
+        // live or paused; it is held for the hand-back.
+        assert_eq!(
+            watches
+                .lock()
+                .unwrap()
+                .start_watch(Some(x), 1, sid, far_deadline()),
+            None
+        );
+        {
+            let watches = watches.lock().unwrap();
+            assert!(watches.live.is_empty() && watches.paused.is_empty());
+            assert_eq!(watches.held_for_served.len(), 1);
+        }
+        // A paused watch on it that a third sign-in Z ends up holding is
+        // held too, never re-armed live.
+        let z = watches.lock().unwrap().pause_account(sid);
+        watches
+            .lock()
+            .unwrap()
+            .paused
+            .insert(watch_key(1, sid), (far_deadline(), z));
+        rearm_released_watches(&watches, x, sid, std::time::Instant::now(), |_, _| {
+            panic!("re-armed while another sign-in runs")
+        });
+        rearm_released_watches(&watches, z, sid, std::time::Instant::now(), |_, _| {
+            panic!("re-armed a watch on a served session")
+        });
+        {
+            let watches = watches.lock().unwrap();
+            assert!(watches.live.is_empty() && watches.paused.is_empty());
+            assert_eq!(watches.held_for_served.len(), 1);
+        }
+        // A new attachment that binds S1 drops what was held for it.
+        watches.lock().unwrap().serve(1, sid);
+        assert!(watches.lock().unwrap().held_for_served.is_empty());
+        let now = std::time::Instant::now();
+        assert_eq!(watches.lock().unwrap().unserve(1, sid, now), None);
+        assert_eq!(watches.lock().unwrap().unserve(1, sid, now), None);
+        assert!(watches.lock().unwrap().served.is_empty());
+    }
+
+    #[test]
+    fn a_failed_unlock_of_a_served_locked_session_is_watched_after_its_hand_back() {
+        use crate::windows_session::LockOutcome;
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        let started = std::time::Instant::now();
+        let deadline = started + FAILED_FIRST_LOGIN_GUARD;
+        // Y's Deck is served in S1, which is locked (a desk lock, a resume
+        // hold). X's unlock of S1 fails after its dispatch.
+        watches.lock().unwrap().serve(1, sid);
+        let x = watches.lock().unwrap().pause_account(sid);
+        assert_eq!(
+            watches
+                .lock()
+                .unwrap()
+                .start_watch(Some(x), 1, sid, deadline),
+            None
+        );
+        rearm_released_watches(&watches, x, sid, started, |_, _| {
+            panic!("live while the session is served")
+        });
+        // Y's hand-back: its lock finds S1 locked already. The held watch
+        // goes live with the rest of its original time.
+        let (watch, generation) = watches
+            .lock()
+            .unwrap()
+            .unserve(1, sid, started + Duration::from_secs(10))
+            .expect("re-armed at the hand-back");
+        assert_eq!(watch.deadline, deadline);
+        // Windows then completes X's unlock: the watch locks the console.
+        let mut outcomes = vec![LockOutcome::AlreadySecured, LockOutcome::Locked];
+        let (end, locks) = run_watch_script(&watches, generation, &mut outcomes, |_| {});
+        assert_eq!(end, FailedSignInWatchEnd::Locked(LockOutcome::Locked));
+        assert_eq!(locks, 2);
+
+        // A held watch whose time ran out by the hand-back is dropped.
+        watches.lock().unwrap().serve(1, sid);
+        watches.lock().unwrap().start_watch(None, 1, sid, started);
+        assert_eq!(
+            watches
+                .lock()
+                .unwrap()
+                .unserve(1, sid, started + Duration::from_secs(1)),
+            None
+        );
+        assert!(watches.lock().unwrap().held_for_served.is_empty());
+    }
+
+    #[test]
+    fn a_session_served_twice_stays_served_until_both_are_handed_back() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let mut watches = FailedSignInWatches::default();
+        let now = std::time::Instant::now();
+        watches.serve(1, sid);
+        watches.serve(1, sid);
+        assert_eq!(watches.start_watch(None, 1, sid, far_deadline()), None);
+        assert_eq!(watches.unserve(1, sid, now), None, "one is still served");
+        assert!(watches.live.is_empty());
+        assert!(
+            watches.unserve(1, sid, now).is_some(),
+            "live after the last"
+        );
+    }
+
+    #[test]
+    fn a_join_refused_before_its_agent_runs_leaves_the_watch_to_lock_the_session() {
+        // existing_session commits only once its agent runs: a retry that
+        // joined the unlocked session (`Bound`) and was refused before its
+        // agent never commits, so the watch it paused comes back and locks
+        // the session nobody serves.
+        let sid = "S-1-5-21-1-2-3-1001";
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        watches.lock().unwrap().start(1, sid, far_deadline());
+        let retry = watches.lock().unwrap().pause_account(sid);
+        let mut rearmed = 0;
+        rearm_released_watches(&watches, retry, sid, std::time::Instant::now(), |_, _| {
+            rearmed += 1
+        });
+        assert_eq!(rearmed, 1);
+        // The same retry whose agent ran commits first: nothing comes back.
+        let retry = watches.lock().unwrap().pause_account(sid);
+        watches.lock().unwrap().bound(1, sid);
+        rearm_released_watches(&watches, retry, sid, std::time::Instant::now(), |_, _| {
+            panic!("a served session got its watch back")
+        });
+    }
+
+    fn run_watch_script(
+        watches: &std::sync::Mutex<FailedSignInWatches>,
+        generation: u64,
+        outcomes: &mut Vec<crate::windows_session::LockOutcome>,
+        mut between_polls: impl FnMut(&std::sync::Mutex<FailedSignInWatches>),
+    ) -> (FailedSignInWatchEnd, usize) {
+        let start = std::time::Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let mut locks = 0usize;
+        let end = run_failed_sign_in_watch(
+            watches,
+            FailedSignInWatch {
+                windows_session_id: 1,
+                user_sid: "S-1-5-21-1-2-3-1001",
+                generation,
+            },
+            start + FAILED_FIRST_LOGIN_GUARD,
+            || {
+                locks += 1;
+                Ok(if outcomes.is_empty() {
+                    crate::windows_session::LockOutcome::AlreadySecured
+                } else {
+                    outcomes.remove(0)
+                })
+            },
+            || clock.get(),
+            |step| {
+                clock.set(clock.get() + step);
+                between_polls(watches);
+            },
+        );
+        (end, locks)
+    }
+
+    #[test]
+    fn a_retry_ends_the_watch_of_a_failed_sign_in_before_it_can_lock() {
+        use crate::windows_session::LockOutcome;
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        let generation = watches
+            .lock()
+            .unwrap()
+            .start(1, "S-1-5-21-1-2-3-1001", far_deadline());
+        // The first poll finds the session still locked; then the Deck
+        // retries (its bind cancels the account's watches) and the retry
+        // unlocks the session, which the watch must leave alone.
+        let mut outcomes = vec![LockOutcome::AlreadySecured, LockOutcome::Locked];
+        let mut retried = false;
+        let (end, locks) = run_watch_script(&watches, generation, &mut outcomes, |watches| {
+            if !retried {
+                retried = true;
+                assert_eq!(
+                    watches.lock().unwrap().pause_account("s-1-5-21-1-2-3-1001"),
+                    2
+                );
+            }
+        });
+        assert_eq!(end, FailedSignInWatchEnd::Cancelled);
+        assert_eq!(locks, 1, "no lock attempt after the retry started");
+        assert!(watches.lock().unwrap().live.is_empty());
+    }
+
+    #[test]
+    fn a_failed_sign_in_watch_locks_once_and_then_ends() {
+        use crate::windows_session::LockOutcome;
+        let watches = std::sync::Mutex::new(FailedSignInWatches::default());
+        let generation = watches
+            .lock()
+            .unwrap()
+            .start(1, "S-1-5-21-1-2-3-1001", far_deadline());
+        let mut outcomes = vec![
+            LockOutcome::AlreadySecured,
+            LockOutcome::Locked,
+            LockOutcome::Locked,
+        ];
+        let (end, locks) = run_watch_script(&watches, generation, &mut outcomes, |_| {});
+        assert_eq!(end, FailedSignInWatchEnd::Locked(LockOutcome::Locked));
+        assert_eq!(locks, 2, "the watch ends after the one lock it performed");
+        assert!(watches.lock().unwrap().live.is_empty());
+
+        // A newer failure's watch for the same session is not ended by an
+        // older one finishing, and a watch with nothing to lock expires.
+        let older = watches
+            .lock()
+            .unwrap()
+            .start(1, "S-1-5-21-1-2-3-1001", far_deadline());
+        let newer = watches
+            .lock()
+            .unwrap()
+            .start(1, "S-1-5-21-1-2-3-1001", far_deadline());
+        watches
+            .lock()
+            .unwrap()
+            .finish(1, "S-1-5-21-1-2-3-1001", older);
+        assert!(watches
+            .lock()
+            .unwrap()
+            .is_current(1, "S-1-5-21-1-2-3-1001", newer));
+        let (end, _) = run_watch_script(&watches, newer, &mut Vec::new(), |_| {});
+        assert_eq!(end, FailedSignInWatchEnd::Expired);
     }
 
     #[test]

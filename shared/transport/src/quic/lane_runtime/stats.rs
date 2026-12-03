@@ -132,9 +132,20 @@ pub(super) fn add(counter: &AtomicU64, value: u64) {
 }
 
 pub(super) fn sub(counter: &AtomicU64, value: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_sub(value))
-    });
+    // A saturating subtraction. Not `fetch_update` (deprecated by Rust
+    // 1.99) nor `update` (stable only from 1.95, above the MSRV).
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        match counter.compare_exchange_weak(
+            current,
+            current.saturating_sub(value),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 pub(super) fn raise(counter: &AtomicU64, value: u64) {
@@ -183,5 +194,19 @@ impl RoleStats {
                 discarded_on_close: load(&self.discarded_on_close),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_stops_at_zero_instead_of_wrapping() {
+        let counter = AtomicU64::new(5);
+        sub(&counter, 3);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        sub(&counter, 10);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 }

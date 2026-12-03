@@ -2,7 +2,8 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! NVIDIA's NV-CONTROL X extension, spoken over an X connection the caller
 //! already opened and proved, for the one attribute Arcen changes on a
-//! session's X server: the X screen's current MetaMode.
+//! session's X server (the X screen's current MetaMode) and the display
+//! device names Arcen reads from it.
 //!
 //! This replaces running `nvidia-settings` as root against a desktop's X
 //! server: no privileged child process parses that server's replies, reads
@@ -15,7 +16,12 @@
 //! string query is minor opcode 4 and the string assignment minor opcode 9;
 //! both address a target (type 0 = X screen) and an attribute, here
 //! `CurrentMetaMode` in its second syntax (45, the `DPY-N:` names
-//! `nvidia-settings --query CurrentMetaMode` prints).
+//! `nvidia-settings --query CurrentMetaMode` prints). The binary data query
+//! is minor opcode 20 with the same request layout; Arcen asks it only for
+//! the display devices assigned to an X screen (18: a `CARD32` count, then
+//! one `CARD32` display target ID each), then each display target (type 8)
+//! for its type-based name (47, `DFP-2`) and `RandR` output name (51,
+//! `DP-2`): the names `nvidia-settings --query dpys` lists for each device.
 
 use std::io::IoSlice;
 
@@ -28,7 +34,19 @@ use x11rb::x11_utils::TryParse;
 pub const EXTENSION_NAME: &str = "NV-CONTROL";
 const QUERY_STRING_ATTRIBUTE: u8 = 4;
 const SET_STRING_ATTRIBUTE: u8 = 9;
+const QUERY_BINARY_DATA: u8 = 20;
 const TARGET_TYPE_X_SCREEN: u16 = 0;
+const TARGET_TYPE_DISPLAY: u16 = 8;
+/// `NV_CTRL_BINARY_DATA_DISPLAYS_ASSIGNED_TO_XSCREEN`: the driver makes one
+/// `RandR` output for each of these.
+const DISPLAYS_ASSIGNED_TO_XSCREEN: u32 = 18;
+/// `NV_CTRL_STRING_DISPLAY_NAME_TYPE_ID`.
+const DISPLAY_NAME_TYPE_ID: u32 = 47;
+/// `NV_CTRL_STRING_DISPLAY_NAME_RANDR`.
+const DISPLAY_NAME_RANDR: u32 = 51;
+/// More display devices than any one X screen has; a longer list is not an
+/// answer Arcen reads.
+pub const MAX_DISPLAY_DEVICES: usize = 64;
 /// `NV_CTRL_STRING_CURRENT_METAMODE_VERSION_2`.
 const CURRENT_METAMODE: u32 = 45;
 /// A MetaMode longer than this is not one Arcen wrote or can journal.
@@ -47,6 +65,12 @@ pub enum NvControlError {
     NoMetaMode,
     #[error("the MetaMode is not one Arcen sends: {0}")]
     Invalid(&'static str),
+    #[error("NV-CONTROL listed no display devices for the X screen")]
+    NoDisplays,
+    #[error("NV-CONTROL's display device list is malformed: {0}")]
+    MalformedDisplays(&'static str),
+    #[error("NV-CONTROL gave display device {0} no name of the kind asked")]
+    NoDisplayName(u16),
 }
 
 /// The X screen's current MetaMode, without the `token=value … ::` prefix
@@ -61,7 +85,13 @@ pub fn current_metamode(
     screen: u16,
 ) -> Result<String, NvControlError> {
     let major = major_opcode(connection)?;
-    let request = query_string_request(major, screen, CURRENT_METAMODE);
+    let request = query_request(
+        major,
+        QUERY_STRING_ATTRIBUTE,
+        TARGET_TYPE_X_SCREEN,
+        screen,
+        CURRENT_METAMODE,
+    );
     let reply = connection
         .send_request_with_reply::<StringReply>(&[IoSlice::new(&request)], Vec::new())
         .map_err(|error| NvControlError::Connection(error.to_string()))?
@@ -96,6 +126,112 @@ pub fn set_current_metamode(
     }
 }
 
+/// Every display device the driver assigned to X `screen`, each with the
+/// type-based name and the `RandR` output name the driver gives it
+/// (`nvidia-settings --query dpys`).
+///
+/// # Errors
+///
+/// When the server has no NV-CONTROL, a request fails, the list is empty or
+/// malformed, or a device lacks either name.
+pub fn display_devices(
+    connection: &impl RequestConnection,
+    screen: u16,
+) -> Result<Vec<arcen_outputs::NvidiaDisplayDevice>, NvControlError> {
+    let major = major_opcode(connection)?;
+    let request = query_request(
+        major,
+        QUERY_BINARY_DATA,
+        TARGET_TYPE_X_SCREEN,
+        screen,
+        DISPLAYS_ASSIGNED_TO_XSCREEN,
+    );
+    let list = send_query(connection, &request)?;
+    let targets = display_targets(&list)?;
+    let mut devices = Vec::with_capacity(targets.len());
+    for target in targets {
+        let name = |attribute| {
+            let request = query_request(
+                major,
+                QUERY_STRING_ATTRIBUTE,
+                TARGET_TYPE_DISPLAY,
+                target,
+                attribute,
+            );
+            display_name(&send_query(connection, &request)?, target)
+        };
+        devices.push(arcen_outputs::NvidiaDisplayDevice {
+            type_name: name(DISPLAY_NAME_TYPE_ID)?,
+            randr_output: name(DISPLAY_NAME_RANDR)?,
+        });
+    }
+    Ok(devices)
+}
+
+fn send_query(
+    connection: &impl RequestConnection,
+    request: &[u8],
+) -> Result<StringReply, NvControlError> {
+    connection
+        .send_request_with_reply::<StringReply>(&[IoSlice::new(request)], Vec::new())
+        .map_err(|error| NvControlError::Connection(error.to_string()))?
+        .reply()
+        .map_err(|error| NvControlError::Connection(error.to_string()))
+}
+
+/// The display target IDs of a `DISPLAYS_ASSIGNED_TO_XSCREEN` answer.
+fn display_targets(reply: &StringReply) -> Result<Vec<u16>, NvControlError> {
+    if !reply.exists {
+        return Err(NvControlError::NoDisplays);
+    }
+    let word = |index: usize| {
+        reply
+            .value
+            .get(index * 4..index * 4 + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_ne_bytes)
+            .ok_or(NvControlError::MalformedDisplays("shorter than its count"))
+    };
+    let count = usize::try_from(word(0)?)
+        .map_err(|_| NvControlError::MalformedDisplays("count out of range"))?;
+    if count == 0 {
+        return Err(NvControlError::NoDisplays);
+    }
+    if count > MAX_DISPLAY_DEVICES {
+        return Err(NvControlError::MalformedDisplays(
+            "too many display devices",
+        ));
+    }
+    let mut targets = Vec::with_capacity(count);
+    for index in 1..=count {
+        let target = u16::try_from(word(index)?)
+            .map_err(|_| NvControlError::MalformedDisplays("target ID out of range"))?;
+        if targets.contains(&target) {
+            return Err(NvControlError::MalformedDisplays("a target listed twice"));
+        }
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+/// One display name answer, without its terminating NUL.
+fn display_name(reply: &StringReply, target: u16) -> Result<String, NvControlError> {
+    if !reply.exists {
+        return Err(NvControlError::NoDisplayName(target));
+    }
+    let end = reply
+        .value
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(reply.value.len());
+    let name = std::str::from_utf8(&reply.value[..end])
+        .map_err(|_| NvControlError::NoDisplayName(target))?;
+    if name.is_empty() || name.len() > arcen_outputs::MAX_NVIDIA_DISPLAY_NAME_BYTES {
+        return Err(NvControlError::NoDisplayName(target));
+    }
+    Ok(name.to_owned())
+}
+
 fn major_opcode(connection: &impl RequestConnection) -> Result<u8, NvControlError> {
     connection
         .extension_information(EXTENSION_NAME)
@@ -127,13 +263,13 @@ fn put_u32(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend_from_slice(&value.to_ne_bytes());
 }
 
-/// `X_nvCtrlQueryStringAttribute` for an X screen: 16 bytes, in the
-/// connection's (native) byte order.
-fn query_string_request(major: u8, screen: u16, attribute: u32) -> Vec<u8> {
-    let mut bytes = vec![major, QUERY_STRING_ATTRIBUTE];
+/// `X_nvCtrlQueryStringAttribute` or `X_nvCtrlQueryBinaryData` (`minor`)
+/// for one target: 16 bytes, in the connection's (native) byte order.
+fn query_request(major: u8, minor: u8, target_type: u16, target: u16, attribute: u32) -> Vec<u8> {
+    let mut bytes = vec![major, minor];
     put_u16(&mut bytes, 4);
-    put_u16(&mut bytes, screen);
-    put_u16(&mut bytes, TARGET_TYPE_X_SCREEN);
+    put_u16(&mut bytes, target);
+    put_u16(&mut bytes, target_type);
     put_u32(&mut bytes, 0);
     put_u32(&mut bytes, attribute);
     bytes
@@ -192,7 +328,8 @@ fn reply_body(value: &[u8]) -> Result<(&[u8], &[u8]), ParseError> {
     Ok((&value[..end], &value[end..]))
 }
 
-/// `xnvCtrlQueryStringAttributeReply` and its string.
+/// `xnvCtrlQueryStringAttributeReply` and its string, or
+/// `xnvCtrlQueryBinaryDataReply` and its data (the same layout).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StringReply {
     exists: bool,
@@ -272,7 +409,13 @@ mod tests {
 
     #[test]
     fn the_query_names_the_screens_current_metamode() {
-        let request = query_string_request(150, 0, CURRENT_METAMODE);
+        let request = query_request(
+            150,
+            QUERY_STRING_ATTRIBUTE,
+            TARGET_TYPE_X_SCREEN,
+            0,
+            CURRENT_METAMODE,
+        );
         assert_eq!(request.len(), 16);
         assert_eq!(&request[..2], &[150, 4]);
         assert_eq!(u16::from_ne_bytes([request[2], request[3]]), 4);
@@ -359,5 +502,85 @@ mod tests {
         assert!(!set.accepted);
         let (set, _) = SetReply::try_parse(&reply(1, &[], b"")).unwrap();
         assert!(set.accepted);
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn the_display_queries_address_the_screen_then_each_display() {
+        let list = query_request(
+            150,
+            QUERY_BINARY_DATA,
+            TARGET_TYPE_X_SCREEN,
+            0,
+            DISPLAYS_ASSIGNED_TO_XSCREEN,
+        );
+        assert_eq!(&list[..2], &[150, 20]);
+        assert_eq!(u16::from_ne_bytes([list[6], list[7]]), 0);
+        assert_eq!(u32::from_ne_bytes(list[12..16].try_into().unwrap()), 18);
+        let name = query_request(
+            150,
+            QUERY_STRING_ATTRIBUTE,
+            TARGET_TYPE_DISPLAY,
+            3,
+            DISPLAY_NAME_RANDR,
+        );
+        assert_eq!(&name[..2], &[150, 4]);
+        assert_eq!(u16::from_ne_bytes([name[4], name[5]]), 3);
+        assert_eq!(u16::from_ne_bytes([name[6], name[7]]), 8);
+        assert_eq!(u32::from_ne_bytes(name[12..16].try_into().unwrap()), 51);
+    }
+
+    #[test]
+    fn the_assigned_display_list_is_read_bounded() {
+        let parse = |flags: u32, data: &[u8]| {
+            let bytes = reply(flags, &[u32::try_from(data.len()).unwrap()], data);
+            StringReply::try_parse(&bytes).unwrap().0
+        };
+        assert_eq!(
+            display_targets(&parse(1, &words(&[3, 0, 2, 5]))),
+            Ok(vec![0, 2, 5])
+        );
+        assert_eq!(
+            display_targets(&parse(0, b"")),
+            Err(NvControlError::NoDisplays)
+        );
+        assert_eq!(
+            display_targets(&parse(1, &words(&[0]))),
+            Err(NvControlError::NoDisplays)
+        );
+        for malformed in [
+            words(&[3, 0, 2]),
+            words(&[2, 0, 0]),
+            words(&[1, 70_000]),
+            words(&[u32::try_from(MAX_DISPLAY_DEVICES).unwrap() + 1]),
+        ] {
+            assert!(matches!(
+                display_targets(&parse(1, &malformed)),
+                Err(NvControlError::MalformedDisplays(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_display_name_is_its_text_or_refused() {
+        let parse = |flags: u32, text: &[u8]| {
+            let bytes = reply(flags, &[u32::try_from(text.len()).unwrap()], text);
+            StringReply::try_parse(&bytes).unwrap().0
+        };
+        assert_eq!(display_name(&parse(1, b"DP-2\0"), 2).as_deref(), Ok("DP-2"));
+        assert_eq!(
+            display_name(&parse(0, b""), 2),
+            Err(NvControlError::NoDisplayName(2))
+        );
+        assert_eq!(
+            display_name(&parse(1, b"\0"), 2),
+            Err(NvControlError::NoDisplayName(2))
+        );
     }
 }

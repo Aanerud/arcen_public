@@ -415,8 +415,13 @@ impl Sink<CanonicalRecord> for PanickingDeliverySink {
     }
 }
 
+/// Bound for waits that end on a worker's own signal. It exists only so a
+/// broken build fails instead of hanging CI; a correct one never approaches it,
+/// however loaded the runner is.
+const SAFETY_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn wait_for_worker_exit(handle: &arcen_observability::ObservabilityHandle, sink: &str) {
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + SAFETY_TIMEOUT;
     while handle
         .sink_stats()
         .iter()
@@ -489,15 +494,22 @@ fn delivery_panic_is_counted_once_and_dead_origin_is_never_routed_again() {
         1
     );
 
-    let started = Instant::now();
-    assert!(matches!(
-        runtime.guard().shutdown(Duration::from_millis(50)),
-        Err(RuntimeError::SinkWait {
-            error: WaitError::WorkerPanicked,
-            ..
-        })
-    ));
-    assert!(started.elapsed() < Duration::from_millis(200));
+    // The healthy sink drains for real and needs scheduler time, so the first
+    // shutdown gets the safety budget; the panicked sink must still be reported
+    // as panicked, never as a timeout.
+    let panicked = |result: Result<(), RuntimeError>| {
+        matches!(
+            result,
+            Err(RuntimeError::SinkWait {
+                ref sink,
+                error: WaitError::WorkerPanicked,
+            }) if sink == "panicking-native"
+        )
+    };
+    assert!(panicked(runtime.guard().shutdown(SAFETY_TIMEOUT)));
+    // Bounded: with every worker gone, a shutdown with no time budget at all
+    // still reports the panic instead of timing out.
+    assert!(panicked(runtime.guard().shutdown(Duration::ZERO)));
 }
 
 #[derive(Debug, Default)]
@@ -517,48 +529,45 @@ impl Sink<u64> for PanickingFlushSink {
 fn flush_panic_finishes_worker_and_reports_bounded_panicked_waits() {
     let queue = BoundedSink::new("panicking-flush", 2, PanickingFlushSink).expect("queue");
     assert_eq!(queue.try_send(1), DeliveryOutcome::Enqueued);
-    assert_eq!(
-        queue.flush(Duration::from_secs(1)),
-        Err(WaitError::WorkerPanicked)
-    );
+    assert_eq!(queue.flush(SAFETY_TIMEOUT), Err(WaitError::WorkerPanicked));
 
     let stats = queue.stats();
     assert_eq!(stats.delivered, 1);
     assert_eq!(stats.failures, 1);
     assert!(!stats.healthy);
+    // `worker_panicked` is stored before the panic resumes unwinding, so the
+    // sink stops counting as alive before `flush` can even return.
+    assert!(!queue.is_alive());
 
-    // Wait for the worker to finish rather than assuming it already has.
+    // Wait on `worker_finished` itself, not on `is_alive`.
     //
-    // `flush` reports `WorkerPanicked` as soon as it sees the panic, but
-    // `worker_finished` is set by the worker guard's `Drop`, which runs while
-    // that thread is still unwinding. The two are not ordered, so asserting the
-    // flag immediately passed on an idle machine and failed intermittently on a
-    // loaded CI runner. `shutdown` polls the same flag for the same reason.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while queue.is_alive() && Instant::now() < deadline {
-        std::thread::yield_now();
+    // `flush` returns `WorkerPanicked` when the unwinding worker drops the
+    // reply sender; `worker_finished` is stored later, by the completion
+    // guard's `Drop` further up the same unwind. A worker descheduled between
+    // the two leaves the flag unset for a moment, so the test must wait for the
+    // flag it asserts.
+    let deadline = Instant::now() + SAFETY_TIMEOUT;
+    while !queue.stats().worker_finished {
+        assert!(
+            Instant::now() < deadline,
+            "worker_finished was never set after the flush panic"
+        );
+        thread::sleep(Duration::from_millis(1));
     }
-    assert!(
-        queue.stats().worker_finished,
-        "worker did not finish within 5s of the flush panic"
-    );
     assert!(!queue.is_alive());
     let deltas = queue.take_loss_deltas();
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].class(), SinkLossClass::FlushFailure);
     assert_eq!(deltas[0].count(), 1);
     assert!(queue.take_loss_deltas().is_empty());
-    assert_eq!(
-        queue.flush(Duration::from_millis(10)),
-        Err(WaitError::WorkerPanicked)
-    );
-    assert!(queue.take_loss_deltas().is_empty());
 
-    let started = Instant::now();
+    // Bounded: with no time budget at all, both waits still report the panic
+    // instead of timing out, so neither waits on a dead worker.
+    assert_eq!(queue.flush(Duration::ZERO), Err(WaitError::WorkerPanicked));
+    assert!(queue.take_loss_deltas().is_empty());
     assert_eq!(
-        queue.shutdown(Duration::from_millis(50)),
+        queue.shutdown(Duration::ZERO),
         Err(WaitError::WorkerPanicked)
     );
-    assert!(started.elapsed() < Duration::from_millis(200));
     assert!(queue.take_loss_deltas().is_empty());
 }

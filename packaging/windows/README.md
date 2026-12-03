@@ -18,7 +18,7 @@ overrides (such as Level 2) belong in deployment configuration, never in this
 production template.
 
 Windows multi-display is automatic in the production template:
-`platform.multi_monitor.advertise_enabled` is `true`, `allowed_adapters` is
+`multi_monitor.enabled` is `true`, `platform.multi_monitor.allowed_adapters` is
 empty ("any eligible NVIDIA/NVENC adapter"), and `nvidia_headless_enabled` is
 `null` so the Pier decides from live DXGI/NVAPI inventory at startup. Use
 `excluded_adapters` to reserve a GPU for local work; for example exclude an RTX

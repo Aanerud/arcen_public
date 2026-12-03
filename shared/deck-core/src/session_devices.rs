@@ -189,6 +189,13 @@ pub fn install_line() -> &'static str {
     "To use devices on a host, install the Arcen USB component before you connect."
 }
 
+/// The Devices menu's line when this system cannot use the component, or
+/// it is not qualified here yet.
+#[must_use]
+pub fn unavailable_line() -> &'static str {
+    "This computer cannot use devices on a host. Settings › USB forwarding says why."
+}
+
 /// The Devices menu's line when the component is installed but not running.
 #[must_use]
 pub fn start_component_line() -> &'static str {
@@ -882,6 +889,12 @@ impl SessionDevices {
     #[must_use]
     pub fn menu(&self, connection: Option<&ForwardSession>) -> DevicesMenu {
         let lead = match self.component {
+            ComponentStage::Unavailable => {
+                return DevicesMenu {
+                    lead: unavailable_line().to_owned(),
+                    devices: Vec::new(),
+                };
+            }
             ComponentStage::NotInstalled => {
                 return DevicesMenu {
                     lead: install_line().to_owned(),
@@ -1601,6 +1614,12 @@ mod tests {
         session.set_component(ComponentStage::NotInstalled);
         let menu = session.menu(Some(&connection));
         assert_eq!(menu.lead, install_line());
+        assert!(menu.devices.is_empty());
+        // A system that cannot use it (Windows 10 until it is qualified)
+        // offers nothing to install.
+        session.set_component(ComponentStage::Unavailable);
+        let menu = session.menu(Some(&connection));
+        assert_eq!(menu.lead, unavailable_line());
         assert!(menu.devices.is_empty());
     }
 }

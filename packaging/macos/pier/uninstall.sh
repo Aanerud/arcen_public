@@ -47,6 +47,19 @@ arcen_log "removing launchd definitions, PAM policy and log rotation"
 rm -f "$ARCEN_SERVICE_PLIST" "$ARCEN_AGENT_PLIST" \
   "$ARCEN_LEGACY_SERVICE_PLIST" "$ARCEN_LEGACY_AGENT_PLIST" "$ARCEN_LEGACY_TZ_HELPER_PLIST" \
   "$ARCEN_PAM" "$ARCEN_NEWSYSLOG"
+# Once more without the definitions: a session that started in between (a user
+# signing in) loaded the agent from a plist that is now gone, and nothing can
+# load it again.
+arcen_stop_everything
+# A launchctl that cannot address the login window's session leaves its agent
+# loaded, and launchd restarts whatever is killed. With nobody signed in, a
+# new login window ends that session and starts one without the agent.
+if [ -n "$(arcen_loaded_jobs)" ] || pgrep -f "$(arcen_process_pattern)" >/dev/null 2>&1; then
+  if arcen_restart_login_window; then
+    arcen_log "nobody is logged in; restarted the login window to end its agent"
+    arcen_stop_everything
+  fi
+fi
 rm -f /tmp/arcen-pier.out.log /tmp/arcen-pier.err.log
 rm -rf "$ARCEN_RUN" "$ARCEN_TZ_SOCKET_DIR"
 rm -rf "$ARCEN_MICROPHONE_DRIVER"
@@ -100,6 +113,12 @@ fi
 
 # --- Check -------------------------------------------------------------------
 LEFT=0
+LOADED="$(arcen_loaded_jobs)"
+if [ -n "$LOADED" ]; then
+  arcen_log "still loaded in launchd:" >&2
+  echo "$LOADED" >&2
+  LEFT=1
+fi
 if pgrep -f "$(arcen_process_pattern)" >/dev/null 2>&1; then
   arcen_log "still running:" >&2
   pgrep -lf "$(arcen_process_pattern)" >&2

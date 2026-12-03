@@ -873,11 +873,20 @@ extern "C" fn stop_io(
         if device != DEVICE_OBJECT {
             return K_AUDIO_HARDWARE_BAD_OBJECT_ERROR;
         }
-        RUNNING_CLIENTS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_sub(1)
-            })
-            .ok();
+        // A decrement that stops at zero. Not `fetch_update` (deprecated by
+        // Rust 1.99) nor `try_update` (stable only from 1.95, above the MSRV).
+        let mut value = RUNNING_CLIENTS.load(Ordering::Acquire);
+        while value > 0 {
+            match RUNNING_CLIENTS.compare_exchange_weak(
+                value,
+                value - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => value = actual,
+            }
+        }
         NO_ERR
     })
 }
@@ -1159,7 +1168,7 @@ fn write_plugin_property(
         }
         K_AUDIO_OBJECT_PROPERTY_IDENTIFY => write_value(0_u32, data_size, out_size, out_data),
         K_AUDIO_OBJECT_PROPERTY_SERIAL_NUMBER | K_AUDIO_OBJECT_PROPERTY_FIRMWARE_VERSION => {
-            write_cf_string("0.22.3", data_size, out_size, out_data)
+            write_cf_string("0.23.0", data_size, out_size, out_data)
         }
         K_AUDIO_OBJECT_PROPERTY_CUSTOM_PROPERTY_INFO_LIST => {
             write_array::<u8>(&[], data_size, out_size, out_data)
@@ -1253,7 +1262,7 @@ fn write_device_property(
         }
         K_AUDIO_OBJECT_PROPERTY_IDENTIFY => write_value(0_u32, data_size, out_size, out_data),
         K_AUDIO_OBJECT_PROPERTY_SERIAL_NUMBER | K_AUDIO_OBJECT_PROPERTY_FIRMWARE_VERSION => {
-            write_cf_string("0.22.3", data_size, out_size, out_data)
+            write_cf_string("0.23.0", data_size, out_size, out_data)
         }
         K_AUDIO_OBJECT_PROPERTY_CUSTOM_PROPERTY_INFO_LIST
         | K_AUDIO_OBJECT_PROPERTY_CONTROL_LIST => {
@@ -1398,7 +1407,7 @@ fn write_stream_property(
         }
         K_AUDIO_OBJECT_PROPERTY_IDENTIFY => write_value(0_u32, data_size, out_size, out_data),
         K_AUDIO_OBJECT_PROPERTY_SERIAL_NUMBER | K_AUDIO_OBJECT_PROPERTY_FIRMWARE_VERSION => {
-            write_cf_string("0.22.3", data_size, out_size, out_data)
+            write_cf_string("0.23.0", data_size, out_size, out_data)
         }
         K_AUDIO_OBJECT_PROPERTY_CUSTOM_PROPERTY_INFO_LIST => {
             write_array::<u8>(&[], data_size, out_size, out_data)

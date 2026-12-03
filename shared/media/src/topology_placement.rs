@@ -740,6 +740,46 @@ pub fn build_region_sets(
     convention: TransformConvention,
     placements: &[RegionPlacement],
 ) -> Result<(RegionSet, AppliedRegionSet), RegionContractError> {
+    build_sets(
+        generation,
+        convention,
+        placements,
+        AppliedRegionDescriptor::new,
+    )
+}
+
+/// [`build_region_sets`] for a host whose capture pads an odd desktop
+/// footprint to an even stream ([`crate::StreamPadding::to_even`]): each
+/// placement's stream extent is its applied footprint, padded to even
+/// ([`AppliedRegionDescriptor::padded_to_even`]). The Windows Pier serves a
+/// display one row or column short of the Deck's this way (#499).
+///
+/// # Errors
+///
+/// As [`build_region_sets`], with the padded footprint in place of the
+/// footprint.
+pub fn build_even_padded_region_sets(
+    generation: RegionGeneration,
+    convention: TransformConvention,
+    placements: &[RegionPlacement],
+) -> Result<(RegionSet, AppliedRegionSet), RegionContractError> {
+    build_sets(
+        generation,
+        convention,
+        placements,
+        AppliedRegionDescriptor::padded_to_even,
+    )
+}
+
+fn build_sets(
+    generation: RegionGeneration,
+    convention: TransformConvention,
+    placements: &[RegionPlacement],
+    applied_region: fn(
+        RegionDescriptor,
+        AppliedRect,
+    ) -> Result<AppliedRegionDescriptor, RegionContractError>,
+) -> Result<(RegionSet, AppliedRegionSet), RegionContractError> {
     let descriptors = placements
         .iter()
         .map(|placement| {
@@ -759,9 +799,7 @@ pub fn build_region_sets(
         .regions()
         .iter()
         .zip(placements)
-        .map(|(descriptor, placement)| {
-            AppliedRegionDescriptor::new(descriptor.clone(), placement.applied_rect)
-        })
+        .map(|(descriptor, placement)| applied_region(descriptor.clone(), placement.applied_rect))
         .collect::<Result<Vec<_>, RegionContractError>>()?;
     Ok((requested, AppliedRegionSet::new(generation, applied)?))
 }

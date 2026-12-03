@@ -179,6 +179,7 @@ impl Fixture {
             facts: SupportFacts {
                 build: Some(BuildIdentityMsg::development("arcen-deck-test", "0.0.0")),
                 platform_summary: "Test OS 1 test".to_owned(),
+                client_os: arcen_deck_core::client_os::ClientOs::Unknown,
                 displays: vec![ClientMonitor {
                     id: 1,
                     width_px: 3840,
@@ -204,6 +205,7 @@ impl Fixture {
                         reason: "hevc-main10-444 is not offered by NVIDIA GRID V100D-16Q"
                             .to_owned(),
                     }],
+                    os: arcen_deck_core::client_os::ClientOs::Unknown,
                 }),
                 network: None,
                 outgoing: None,
@@ -354,6 +356,7 @@ fn the_public_summary_and_the_sealed_bundle_carry_no_identity() {
             artifact_sha256: Some("1a45c17b".repeat(8)),
             ..BuildIdentityMsg::development("arcen-deck-test", "0.0.0")
         });
+        request.facts.client_os = arcen_deck_core::client_os::ClientOs::Windows { build: 19_045 };
         request.facts.session.as_mut().unwrap().telemetry.extend(
             [
                 "average_fps=59",
@@ -381,6 +384,17 @@ fn the_public_summary_and_the_sealed_bundle_carry_no_identity() {
         .expect("passes the preflight");
     let archive = fingerprint(plain.as_slice()).unwrap();
     assert!(markdown.contains(&archive.sha256.to_string()));
+    // Windows 10's servicing line, in the bundle as in Settings › Logs.
+    let about = entries(plain.clone())
+        .into_iter()
+        .find(|(name, _)| name == "deck/about.json")
+        .unwrap()
+        .1;
+    let about: serde_json::Value = serde_json::from_slice(&about).unwrap();
+    assert_eq!(
+        about["os_servicing"].as_str(),
+        arcen_deck_core::client_os::ClientOs::Windows { build: 19_045 }.servicing_notice()
+    );
     let home = fixture.home.display().to_string().to_ascii_lowercase();
     let lower = markdown.to_ascii_lowercase();
     for secret in [
@@ -414,6 +428,7 @@ fn the_public_summary_and_the_sealed_bundle_carry_no_identity() {
         "| average_fps | 59 |",
         "| worst_health | degraded |",
         "| decoder_refused_stream | no |",
+        "| os_servicing | windows-10-supported-until-2027-10-12-esu-only |",
         "| runtime | omitted | sensitive_runtime_excluded | 3 |",
     ] {
         assert!(

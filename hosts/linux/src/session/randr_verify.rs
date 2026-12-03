@@ -17,8 +17,15 @@
 //! disconnected head) must never be served to a client as if it were the
 //! planned topology; this module is the one place that closes that gap.
 //!
+//! The plan names its heads as the NVIDIA Xorg configuration does
+//! (`DFP-N`); `RandR` names the same display devices by connector (`DP-N`,
+//! `HDMI-N`, `DVI-D-N` on a vGPU). An applied output is a planned head only
+//! when the driver itself says so: the caller passes the driver's own map
+//! ([`NvidiaRandrNames`], read over NV-CONTROL from the same X server), and
+//! a name the driver did not give matches nothing.
+//!
 //! This module performs no process I/O itself: the caller runs `xrandr
-//! --query` and passes this module its captured stdout text.
+//! --query`, reads the driver's names, and passes this module both.
 //!
 //! # `xrandr --query` output shape this parser understands
 //!
@@ -41,6 +48,7 @@
 
 use crate::display::topology::LinuxTopologyPlan;
 use arcen_media::Rotation;
+use arcen_outputs::NvidiaRandrNames;
 use thiserror::Error;
 
 /// One parsed RandR output header line.
@@ -84,6 +92,10 @@ pub enum RandrVerifyError {
         actual_width: u32,
         actual_height: u32,
     },
+    #[error(
+        "planned head {0:?} is not a display device the NVIDIA driver named on this X server, so no RandR output can be matched to it"
+    )]
+    HeadNotNamedByDriver(String),
     #[error("planned head {0:?} is not reported as a connected RandR output at all")]
     HeadNotConnected(String),
     #[error(
@@ -141,25 +153,6 @@ fn parse_rotation_word(word: &str) -> Option<Rotation> {
         "left" => Some(Rotation::Degrees270),
         _ => None,
     }
-}
-
-/// NVIDIA's Xorg configuration vocabulary uses `DFP-N` while RandR exposes
-/// the same VGX connectors as `DVI-D-N` on the current GRID driver. Treat
-/// those names as exact aliases only when both suffixes parse to the same
-/// connector index; no fuzzy/name-only matching is permitted.
-fn same_nvidia_head(planned: &str, applied: &str) -> bool {
-    if planned == applied {
-        return true;
-    }
-    fn connector_index(name: &str) -> Option<u8> {
-        name.strip_prefix("DFP-")
-            .or_else(|| name.strip_prefix("DVI-D-"))?
-            .parse()
-            .ok()
-    }
-    connector_index(planned)
-        .zip(connector_index(applied))
-        .is_some_and(|(planned_index, applied_index)| planned_index == applied_index)
 }
 
 /// Parses one `WxH+X+Y` geometry token (e.g. `"1920x1080+0+0"`).
@@ -275,9 +268,13 @@ pub fn parse_xrandr_query(text: &str) -> Result<ParsedRandrState, RandrVerifyErr
 /// Verifies that `xrandr_query_output` (this display's captured `xrandr
 /// --query` stdout) exactly matches every geometry/rotation/primary flag
 /// [`LinuxTopologyPlan::monitors`] planned, plus the overall bounding
-/// `Screen` size.
+/// `Screen` size. `driver_names` is the NVIDIA driver's map from each
+/// planned head (`DFP-N`) to its `RandR` output name on this X server; an
+/// output matches a head only through it.
 ///
-/// Verification is exact in three independent ways, checked in this order:
+/// Every planned head must first be named by the driver
+/// ([`RandrVerifyError::HeadNotNamedByDriver`]). Verification is then exact
+/// in three independent ways, checked in this order:
 /// 1. **Roster**: the set of RandR-connected outputs must equal the set of
 ///    planned heads exactly — no head connected that the plan did not
 ///    assign ([`RandrVerifyError::UnexpectedConnectedHead`]), and no
@@ -299,8 +296,9 @@ pub fn parse_xrandr_query(text: &str) -> Result<ParsedRandrState, RandrVerifyErr
 /// # Errors
 ///
 /// Returns [`RandrVerifyError`] the moment any planned monitor's assigned
-/// head is missing/disconnected, any extra head is connected beyond the
-/// plan, RandR's connected-output order does not match the plan's order,
+/// head is not named by the driver or is missing/disconnected, any extra
+/// head is connected beyond the plan, RandR's connected-output order does
+/// not match the plan's order,
 /// any planned head's applied geometry, rotation, or primary flag differs
 /// from the plan, or the overall applied screen bounds differ from
 /// [`LinuxTopologyPlan::virtual_width`]/[`LinuxTopologyPlan::virtual_height`].
@@ -308,8 +306,17 @@ pub fn parse_xrandr_query(text: &str) -> Result<ParsedRandrState, RandrVerifyErr
 pub fn verify_applied_topology(
     xrandr_query_output: &str,
     plan: &LinuxTopologyPlan,
+    driver_names: &NvidiaRandrNames,
 ) -> Result<(), RandrVerifyError> {
     let state = parse_xrandr_query(xrandr_query_output)?;
+    if let Some(monitor) = plan
+        .monitors
+        .iter()
+        .find(|monitor| driver_names.randr_output(&monitor.head).is_none())
+    {
+        return Err(RandrVerifyError::HeadNotNamedByDriver(monitor.head.clone()));
+    }
+    let same_head = |head: &str, output: &str| driver_names.is_head(head, output);
     if state.screen_width != plan.virtual_width || state.screen_height != plan.virtual_height {
         return Err(RandrVerifyError::ScreenBoundsMismatch {
             expected_width: plan.virtual_width,
@@ -326,7 +333,7 @@ pub fn verify_applied_topology(
         if !plan
             .monitors
             .iter()
-            .any(|monitor| same_nvidia_head(&monitor.head, &applied.name))
+            .any(|monitor| same_head(&monitor.head, &applied.name))
         {
             return Err(RandrVerifyError::UnexpectedConnectedHead(
                 applied.name.clone(),
@@ -338,7 +345,7 @@ pub fn verify_applied_topology(
         if !state
             .outputs
             .iter()
-            .any(|applied| same_nvidia_head(&monitor.head, &applied.name))
+            .any(|applied| same_head(&monitor.head, &applied.name))
         {
             return Err(RandrVerifyError::HeadNotConnected(monitor.head.clone()));
         }
@@ -351,7 +358,7 @@ pub fn verify_applied_topology(
     // any permutation).
     for (position, (monitor, applied)) in plan.monitors.iter().zip(state.outputs.iter()).enumerate()
     {
-        if !same_nvidia_head(&monitor.head, &applied.name) {
+        if !same_head(&monitor.head, &applied.name) {
             return Err(RandrVerifyError::OutputOrderMismatch {
                 position,
                 expected_head: monitor.head.clone(),
@@ -363,7 +370,7 @@ pub fn verify_applied_topology(
         let applied = state
             .outputs
             .iter()
-            .find(|output| same_nvidia_head(&monitor.head, &output.name))
+            .find(|output| same_head(&monitor.head, &output.name))
             .expect("roster and order already verified exactly above");
         if applied.x != monitor.x
             || applied.y != monitor.y
@@ -532,8 +539,148 @@ mod tests {
         assert_eq!(state.outputs[1].x, 1920);
     }
 
+    fn driver_names(pairs: &[(&str, &str)]) -> NvidiaRandrNames {
+        NvidiaRandrNames::from_driver(pairs.iter().map(|(type_name, randr_output)| {
+            arcen_outputs::NvidiaDisplayDevice {
+                type_name: (*type_name).to_owned(),
+                randr_output: (*randr_output).to_owned(),
+            }
+        }))
+        .expect("driver names")
+    }
+
+    /// The synthetic fixtures above name each output by its type-based name;
+    /// this driver map says exactly that.
+    fn type_named() -> NvidiaRandrNames {
+        NvidiaRandrNames::from_driver((0..8).map(|index| arcen_outputs::NvidiaDisplayDevice {
+            type_name: format!("DFP-{index}"),
+            randr_output: format!("DFP-{index}"),
+        }))
+        .expect("driver names")
+    }
+
+    /// Recorded on a GRID V100D-16Q vGPU (driver 580.65.06) with
+    /// `nvidia-settings --query dpys`: each `DFP-N` is `RandR`'s `DVI-D-N`.
+    const GRID_DRIVER_NAMES: [(&str, &str); 4] = [
+        ("DFP-0", "DVI-D-0"),
+        ("DFP-1", "DVI-D-1"),
+        ("DFP-2", "DVI-D-2"),
+        ("DFP-3", "DVI-D-3"),
+    ];
+
+    /// Recorded from an RTX A6000 workstation's driver (580 series): its
+    /// four DisplayPort connectors are `DFP-0/2/4/6` (the odd `DFP`s are
+    /// their TMDS devices), and the driver set its modes on `DP-0/2/4/6`.
+    const A6000_DRIVER_NAMES: [(&str, &str); 4] = [
+        ("DFP-0", "DP-0"),
+        ("DFP-2", "DP-2"),
+        ("DFP-4", "DP-4"),
+        ("DFP-6", "DP-6"),
+    ];
+
+    /// The issue #492 field shape: a Deck with a 2560x1440 and a 1920x1080
+    /// monitor, served on the A6000's first two discovered heads.
+    const A6000_TWO_HEAD: &str = concat!(
+        "Screen 0: minimum 8 x 8, current 4480 x 1440, maximum 32767 x 32767\n",
+        "DP-0 connected primary 2560x1440+0+0 (normal left inverted right x axis y axis) 597mm x 336mm\n",
+        "   2560x1440     59.95*+\n",
+        "DP-1 disconnected (normal left inverted right x axis y axis)\n",
+        "DP-2 connected 1920x1080+2560+304 (normal left inverted right x axis y axis) 527mm x 296mm\n",
+        "   1920x1080     60.00*+\n",
+        "DP-3 disconnected (normal left inverted right x axis y axis)\n",
+        "DP-4 disconnected (normal left inverted right x axis y axis)\n",
+        "DP-5 disconnected (normal left inverted right x axis y axis)\n",
+        "DP-6 disconnected (normal left inverted right x axis y axis)\n",
+        "DP-7 disconnected (normal left inverted right x axis y axis)\n",
+    );
+
+    fn a6000_plan() -> LinuxTopologyPlan {
+        let requested = RequestedMonitorTopology::new(vec![
+            requested_monitor("primary", 0, 0, 2560, 1440, true, Rotation::Degrees0),
+            requested_monitor("second", 2560, 304, 1920, 1080, false, Rotation::Degrees0),
+        ])
+        .expect("requested topology");
+        let inventory =
+            HeadInventory::uniform(["DFP-0", "DFP-2", "DFP-4", "DFP-6"]).expect("heads");
+        plan_topology(
+            &requested,
+            TopologyGeneration::new(1).expect("generation"),
+            &inventory,
+        )
+        .expect("plan")
+    }
+
     #[test]
-    fn verifies_randr_dvi_aliases_against_planned_dfp_heads() {
+    fn a_physical_boards_displayport_heads_verify_through_the_drivers_names() {
+        let plan = a6000_plan();
+        assert_eq!(
+            plan.monitors
+                .iter()
+                .map(|monitor| monitor.head.as_str())
+                .collect::<Vec<_>>(),
+            ["DFP-0", "DFP-2"]
+        );
+        assert_eq!(
+            verify_applied_topology(A6000_TWO_HEAD, &plan, &driver_names(&A6000_DRIVER_NAMES)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_extra_connected_head_is_refused_under_the_drivers_names() {
+        let plan = a6000_plan();
+        let extra = A6000_TWO_HEAD.replace(
+            "DP-4 disconnected (normal left inverted right x axis y axis)\n",
+            "DP-4 connected 1920x1080+4480+0 (normal left inverted right x axis y axis) 527mm x 296mm\n   1920x1080     60.00*+\n",
+        );
+        assert_eq!(
+            verify_applied_topology(&extra, &plan, &driver_names(&A6000_DRIVER_NAMES)),
+            Err(RandrVerifyError::UnexpectedConnectedHead("DP-4".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_head_is_never_matched_by_its_index_or_an_unknown_name() {
+        let plan = a6000_plan();
+        // A driver that names DFP-2 HDMI-0: RandR's DP-2 is not that head,
+        // however well its index lines up.
+        let hdmi = driver_names(&[("DFP-0", "DP-0"), ("DFP-2", "HDMI-0")]);
+        assert_eq!(
+            verify_applied_topology(A6000_TWO_HEAD, &plan, &hdmi),
+            Err(RandrVerifyError::UnexpectedConnectedHead("DP-2".to_owned()))
+        );
+        // A planned head the driver did not name at all.
+        assert_eq!(
+            verify_applied_topology(A6000_TWO_HEAD, &plan, &driver_names(&[("DFP-0", "DP-0")])),
+            Err(RandrVerifyError::HeadNotNamedByDriver("DFP-2".to_owned()))
+        );
+        // RandR names the GRID driver gives are not this driver's.
+        assert_eq!(
+            verify_applied_topology(
+                A6000_TWO_HEAD,
+                &plan,
+                &driver_names(&[("DFP-0", "DVI-D-0"), ("DFP-2", "DVI-D-2")])
+            ),
+            Err(RandrVerifyError::UnexpectedConnectedHead("DP-0".to_owned()))
+        );
+    }
+
+    #[test]
+    fn an_hdmi_head_verifies_when_the_driver_names_it() {
+        let plan = a6000_plan();
+        let hdmi_board = A6000_TWO_HEAD.replace("DP-2 connected", "HDMI-0 connected");
+        assert_eq!(
+            verify_applied_topology(
+                &hdmi_board,
+                &plan,
+                &driver_names(&[("DFP-0", "DP-0"), ("DFP-1", "DP-1"), ("DFP-2", "HDMI-0")])
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verifies_randr_dvi_names_on_a_vgpu_against_planned_dfp_heads() {
         let plan = plan_for(
             vec![
                 requested_monitor("primary", 0, 0, 1920, 1080, true, Rotation::Degrees0),
@@ -541,12 +688,17 @@ mod tests {
             ],
             2,
         );
+        let grid = driver_names(&GRID_DRIVER_NAMES);
         assert_eq!(
-            verify_applied_topology(TWO_HEAD_RANDR_DVI_ALIASES, &plan),
+            verify_applied_topology(TWO_HEAD_RANDR_DVI_ALIASES, &plan, &grid),
             Ok(())
         );
-        assert!(same_nvidia_head("DFP-0", "DVI-D-0"));
-        assert!(!same_nvidia_head("DFP-0", "DVI-D-1"));
+        // The same RandR state under a map that swaps the two heads.
+        let swapped = driver_names(&[("DFP-0", "DVI-D-1"), ("DFP-1", "DVI-D-0")]);
+        assert!(matches!(
+            verify_applied_topology(TWO_HEAD_RANDR_DVI_ALIASES, &plan, &swapped),
+            Err(RandrVerifyError::OutputOrderMismatch { position: 0, .. })
+        ));
     }
 
     #[test]
@@ -584,7 +736,10 @@ mod tests {
             )],
             1,
         );
-        assert_eq!(verify_applied_topology(ONE_HEAD, &plan), Ok(()));
+        assert_eq!(
+            verify_applied_topology(ONE_HEAD, &plan, &type_named()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -596,7 +751,10 @@ mod tests {
             ],
             2,
         );
-        assert_eq!(verify_applied_topology(TWO_HEAD, &plan), Ok(()));
+        assert_eq!(
+            verify_applied_topology(TWO_HEAD, &plan, &type_named()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -613,7 +771,10 @@ mod tests {
             )],
             1,
         );
-        assert_eq!(verify_applied_topology(ROTATED_HEAD, &plan), Ok(()));
+        assert_eq!(
+            verify_applied_topology(ROTATED_HEAD, &plan, &type_named()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -632,7 +793,7 @@ mod tests {
         );
         let wrong_bounds = ONE_HEAD.replace("current 1920 x 1080", "current 1920 x 1200");
         assert_eq!(
-            verify_applied_topology(&wrong_bounds, &plan),
+            verify_applied_topology(&wrong_bounds, &plan, &type_named()),
             Err(RandrVerifyError::ScreenBoundsMismatch {
                 expected_width: 1920,
                 expected_height: 1080,
@@ -660,7 +821,7 @@ mod tests {
             "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 8192 x 8192\n\
 DFP-0 disconnected (normal left inverted right x axis y axis)\n";
         assert_eq!(
-            verify_applied_topology(disconnected, &plan),
+            verify_applied_topology(disconnected, &plan, &type_named()),
             Err(RandrVerifyError::HeadNotConnected("DFP-0".to_owned()))
         );
     }
@@ -684,7 +845,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             1,
         );
         assert_eq!(
-            verify_applied_topology(ONE_HEAD_PLUS_UNPLANNED_EXTRA, &plan),
+            verify_applied_topology(ONE_HEAD_PLUS_UNPLANNED_EXTRA, &plan, &type_named()),
             Err(RandrVerifyError::UnexpectedConnectedHead(
                 "DFP-1".to_owned()
             ))
@@ -709,7 +870,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             2,
         );
         assert_eq!(
-            verify_applied_topology(TWO_HEAD_REORDERED, &plan),
+            verify_applied_topology(TWO_HEAD_REORDERED, &plan, &type_named()),
             Err(RandrVerifyError::OutputOrderMismatch {
                 position: 0,
                 expected_head: "DFP-0".to_owned(),
@@ -730,7 +891,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
         // DFP-1 applied at +1921+0 instead of the planned +1920+0.
         let shifted = TWO_HEAD.replace("1280x720+1920+0", "1280x720+1921+0");
         assert!(matches!(
-            verify_applied_topology(&shifted, &plan),
+            verify_applied_topology(&shifted, &plan, &type_named()),
             Err(RandrVerifyError::GeometryMismatch { head, .. }) if head == "DFP-1"
         ));
     }
@@ -754,7 +915,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             "primary 1920x1080+0+0 inverted (normal",
         );
         assert_eq!(
-            verify_applied_topology(&inverted, &plan),
+            verify_applied_topology(&inverted, &plan, &type_named()),
             Err(RandrVerifyError::RotationMismatch {
                 head: "DFP-0".to_owned(),
                 expected: Rotation::Degrees0,
@@ -777,7 +938,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             .replace("DFP-0 connected primary", "DFP-0 connected")
             .replace("DFP-1 connected", "DFP-1 connected primary");
         assert!(matches!(
-            verify_applied_topology(&swapped, &plan),
+            verify_applied_topology(&swapped, &plan, &type_named()),
             Err(RandrVerifyError::PrimaryMismatch { head, .. }) if head == "DFP-0"
         ));
     }

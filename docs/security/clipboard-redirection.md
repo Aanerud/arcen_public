@@ -2,7 +2,14 @@
 
 Clipboard v1 is available only after exact subprotocol-version negotiation on
 direct macOS Deck connections to the active Windows Pier and to Linux Piers
-serving a dedicated-Xorg or headless Wayland (GNOME/Mutter) desktop. The host policy is authoritative in both directions and is rechecked
+serving a dedicated-Xorg or headless Wayland (GNOME/Mutter) desktop, or the
+authenticated account's own console session (ADR 0025: an X11 or Wayland
+session the display manager or Arcen's login session started). On an X11
+console the bridge is the same per-attachment child as on dedicated Xorg,
+run as the session's user on the display and authority file the session's
+own processes name. A console another remote-desktop product owns (ADR 0025
+§8) carries no Arcen clipboard: that product bridges its own client's
+clipboard on the same desktop. The host policy is authoritative in both directions and is rechecked
 before offers, allocation growth, native injection, and host emission.
 
 Clipboard payloads are ephemeral. Arcen retains at most one active transfer and
@@ -15,7 +22,10 @@ metadata only.
 The private origin marker prevents loops; it is not a credential or integrity
 control. QUIC/TLS 1.3 and authenticated host-session binding remain the security
 boundary. Unnegotiated, disabled, old-peer, Linux no-auth/shared-display, and
-Deck-local-off states start no OS watcher and send/accept no clipboard payload.
+Deck-local-off states, and another product's console, start no OS watcher and
+send/accept no clipboard payload. The Pier logs `clipboard_not_eligible` with
+the reason (`not_authenticated`, `shared_desktop`, `other_product_desktop`,
+`privileged_user`, `no_native_bridge`) when an attachment carries none.
 A headless Wayland desktop whose agent did not prove the compositor clipboard
 at start advertises disabled. Linux helpers receive the negotiated directions
 as well as the host policy, so a helper never reads a kind the Deck did not

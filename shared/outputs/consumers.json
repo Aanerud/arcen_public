@@ -59,6 +59,12 @@
           "reason": "The dedicated Xorg's depth and single-head screen size are written into the root-owned template by the shared rule, which only touches the packaged shape."
         },
         {
+          "id": "linux-login-session-screen",
+          "gate": 8,
+          "symbol": "without_virtual",
+          "reason": "A login session with one head per Deck monitor drops the template's Virtual by the shared rule, so NVIDIA lets a later Deck's larger or rotated layout grow the screen (#531)."
+        },
+        {
           "id": "linux-nvidia-head-discovery",
           "gate": 8,
           "symbol": "choose_nvidia_xorg_heads",

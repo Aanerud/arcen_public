@@ -33,16 +33,15 @@ use arcen_usb_bridge::component_root::RootRefusal;
 use arcen_usb_bridge::winusb_package::{TabletPreparation, is_device_instance_id};
 
 pub use arcen_usb_bridge::component_ipc::CaptureRequest;
-pub use arcen_usb_bridge::{DeckPlatform, NativeComponentAction, NativeUsbComponentState};
+pub use arcen_usb_bridge::{
+    DeckPlatform, NativeComponentAction, NativeUsbComponentState, NativeUsbSystem,
+};
 
 /// The platform whose wording the Windows Deck shows.
 pub const PLATFORM: DeckPlatform = DeckPlatform::Windows;
 
 /// How messages name the other end of the pipe.
 pub const PEER: &str = "Arcen USB component";
-
-/// First Windows 11 build.
-pub const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
 
 /// Win32 exit codes that mean a system policy kept the service from
 /// running: `ERROR_ACCESS_DISABLED_BY_POLICY` (1260) and
@@ -66,15 +65,18 @@ pub struct ServiceFacts {
     pub refusal_code: u32,
 }
 
-/// The shared facts, from what the Windows adapter observed.
+/// The shared facts, from what the Windows adapter observed: `system` is
+/// the shared verdict on this Windows
+/// ([`arcen_usb_bridge::windows_native_usb`]).
 #[must_use]
 pub fn facts_from(
-    os_supported: bool,
+    system: NativeUsbSystem,
     service: ServiceFacts,
     tablet: &TabletPreparation,
 ) -> NativeComponentFacts {
     NativeComponentFacts {
-        unsupported_os: !os_supported,
+        unsupported_os: system == NativeUsbSystem::Unsupported,
+        os_not_qualified: system == NativeUsbSystem::NotQualified,
         blocked_by_policy: service.installed
             && !service.running
             && POLICY_BLOCK_CODES.contains(&service.exit_code),
@@ -84,15 +86,6 @@ pub fn facts_from(
         refusal: (service.running && service.refusal_code != 0)
             .then(|| RootRefusal::reason_for_code(service.refusal_code)),
         device_prepared: tablet.device_prepared(),
-    }
-}
-
-/// Whether this Windows can run the component: Windows 11 on x64.
-#[must_use]
-pub const fn os_supported(build: Option<u32>, x64: bool) -> bool {
-    match build {
-        Some(build) => x64 && build >= WINDOWS_11_FIRST_BUILD,
-        None => false,
     }
 }
 
@@ -245,7 +238,11 @@ pub fn component_facts() -> NativeComponentFacts {
     }
     #[cfg(not(windows))]
     {
-        facts_from(false, ServiceFacts::default(), &TabletPreparation::NoTablet)
+        facts_from(
+            NativeUsbSystem::Unsupported,
+            ServiceFacts::default(),
+            &TabletPreparation::NoTablet,
+        )
     }
 }
 
@@ -274,12 +271,30 @@ pub fn usb_devices() -> Vec<arcen_deck_core::hid_devices::AttachedDevice> {
 pub fn prepare_device(key: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
+        if let Some(reason) = native_usb_system().refusal() {
+            return Err(reason);
+        }
         win::prepare_instance(key)
     }
     #[cfg(not(windows))]
     {
         let _ = key;
         nothing_to_do(NativeComponentAction::Prepare)
+    }
+}
+
+/// Whether this Windows may use the component at all: the shared verdict
+/// ([`arcen_usb_bridge::windows_native_usb`]) on this PC's build and
+/// architecture. Off Windows, never.
+#[must_use]
+pub fn native_usb_system() -> NativeUsbSystem {
+    #[cfg(windows)]
+    {
+        win::native_usb_system()
+    }
+    #[cfg(not(windows))]
+    {
+        NativeUsbSystem::Unsupported
     }
 }
 
@@ -302,6 +317,15 @@ pub fn component_state() -> NativeUsbComponentState {
 pub fn run_action(action: NativeComponentAction) -> Result<(), String> {
     #[cfg(windows)]
     {
+        // Nothing is installed, started or prepared on a system that may
+        // not use the component.
+        if !matches!(
+            action,
+            NativeComponentAction::Approve | NativeComponentAction::Recheck
+        ) && let Some(reason) = native_usb_system().refusal()
+        {
+            return Err(reason);
+        }
         win::run_action(action)
     }
     #[cfg(not(windows))]
@@ -318,11 +342,16 @@ pub fn run_action(action: NativeComponentAction) -> Result<(), String> {
 /// # Errors
 ///
 /// Why the device could not be captured, in the Deck's words (`in use:`
-/// when another application holds it).
+/// when another application holds it). On a system that may not use the
+/// component (Windows 10 until it is qualified) it refuses at once, with
+/// the reason Settings shows, and never opens the pipe.
 #[cfg_attr(not(windows), allow(clippy::unused_async))]
 pub async fn start_responder(
     request: arcen_usb_bridge::component_ipc::CaptureRequest,
 ) -> Result<Box<dyn UsbTabletResponder>, String> {
+    if let Some(reason) = native_usb_system().refusal() {
+        return Err(reason);
+    }
     #[cfg(windows)]
     {
         use arcen_observability::usb_forward::{self, UsbForwardLog};
@@ -381,15 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_11_on_x64_is_required() {
-        assert!(os_supported(Some(26_200), true));
-        assert!(os_supported(Some(WINDOWS_11_FIRST_BUILD), true));
-        assert!(!os_supported(Some(19_045), true), "Windows 10");
-        assert!(!os_supported(Some(26_200), false), "ARM64");
-        assert!(!os_supported(None, true), "unknown build");
-    }
-
-    #[test]
     fn the_facts_resolve_to_the_shared_states() {
         let prepared = TabletPreparation::Prepared {
             instance_id: INSTANCE.to_owned(),
@@ -401,19 +421,23 @@ mod tests {
         let state =
             |os, service, tablet: &TabletPreparation| facts_from(os, service, tablet).resolve();
         assert_eq!(
-            state(true, running(), &prepared),
+            state(NativeUsbSystem::Supported, running(), &prepared),
             NativeUsbComponentState::Ready
         );
         assert_eq!(
-            state(true, running(), &none),
+            state(NativeUsbSystem::Supported, running(), &none),
             NativeUsbComponentState::Ready
         );
         assert_eq!(
-            state(true, running(), &unprepared),
+            state(NativeUsbSystem::Supported, running(), &unprepared),
             NativeUsbComponentState::DeviceNotPrepared
         );
         assert_eq!(
-            state(true, ServiceFacts::default(), &prepared),
+            state(
+                NativeUsbSystem::Supported,
+                ServiceFacts::default(),
+                &prepared
+            ),
             NativeUsbComponentState::NotInstalled
         );
         let stopped = ServiceFacts {
@@ -422,7 +446,7 @@ mod tests {
             ..ServiceFacts::default()
         };
         assert_eq!(
-            state(true, stopped, &prepared),
+            state(NativeUsbSystem::Supported, stopped, &prepared),
             NativeUsbComponentState::ServiceStopped
         );
         for code in POLICY_BLOCK_CODES {
@@ -431,13 +455,18 @@ mod tests {
                 ..stopped
             };
             assert_eq!(
-                state(true, blocked, &prepared),
+                state(NativeUsbSystem::Supported, blocked, &prepared),
                 NativeUsbComponentState::BlockedByPolicy
             );
         }
         assert_eq!(
-            state(false, running(), &prepared),
+            state(NativeUsbSystem::Unsupported, running(), &prepared),
             NativeUsbComponentState::UnsupportedOs
+        );
+        // Windows 10, installed and running: not offered until qualified.
+        assert_eq!(
+            state(NativeUsbSystem::NotQualified, running(), &prepared),
+            NativeUsbComponentState::NotQualifiedOs
         );
     }
 
@@ -450,7 +479,7 @@ mod tests {
         let prepared = TabletPreparation::Prepared {
             instance_id: INSTANCE.to_owned(),
         };
-        let state = facts_from(true, refused, &prepared).resolve();
+        let state = facts_from(NativeUsbSystem::Supported, refused, &prepared).resolve();
         assert_eq!(
             state,
             NativeUsbComponentState::Refused(RootRefusal::Untrusted.reason())
@@ -464,7 +493,7 @@ mod tests {
             ..refused
         };
         assert!(matches!(
-            facts_from(true, unknown, &prepared).resolve(),
+            facts_from(NativeUsbSystem::Supported, unknown, &prepared).resolve(),
             NativeUsbComponentState::Refused(reason) if reason.as_str().contains("event log")
         ));
         // What a service that has stopped recorded is history, not a refusal.
@@ -473,7 +502,7 @@ mod tests {
             ..refused
         };
         assert_eq!(
-            facts_from(true, stopped, &prepared).resolve(),
+            facts_from(NativeUsbSystem::Supported, stopped, &prepared).resolve(),
             NativeUsbComponentState::ServiceStopped
         );
     }

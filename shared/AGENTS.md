@@ -148,7 +148,8 @@ logic under `hosts/`.
 The portable half of every Deck (ADR 0024). A platform shell
 implements three seams and nothing else crosses the boundary:
 `DeckServices` (clipboard, decode capabilities, microphone, network facts,
-typed pen capture, build identity, config/log folders, displays and colour
+typed pen capture, build identity, the OS release (`client_os`; what it
+decides is the `client_os` module), config/log folders, displays and colour
 facts, time zone), `decode::VideoDecoderBackend` + `VideoDecoderFactory`
 (native picture as an associated type; HEVC RExt 4:4:4 10-bit, P010/Y410;
 frame-exact pictures for Exact still image fences) and

@@ -30,7 +30,7 @@ There is one Pier installer per host OS (a single-file installer for Linux and
 Windows, an installer package for macOS) and one Deck archive per Mac
 architecture: `Arcen Deck.app` for Apple silicon and `Arcen Deck Intel.app` for
 Intel, built from the same source; and one Windows Deck MSI for Windows 11
-x64, whose USB support (Native tablet) is a feature of the same MSI; the
+and Windows 10 22H2, x64, whose USB support (Native tablet) is a feature of the same MSI; the
 separate USB component MSI is retired. Auto, Speed,
 Grading, and HDR support are built into those same artifacts; there is no HDR
 add-on or separate fidelity package. The Linux Pier binary contains both the

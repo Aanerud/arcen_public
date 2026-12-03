@@ -8624,6 +8624,11 @@ mod windows_backend {
             width: u32,
             height: u32,
         },
+        /// The watchdog's session is no longer on its own desktop (locked,
+        /// or a secure desktop has the input), where Windows refuses its
+        /// display changes: the journal is left, armed, to the service,
+        /// which replays it behind the lock screen (#529). Not a failure.
+        LeftToService,
     }
 
     fn journal_restore_backend_name(has_nvapi: bool, has_headless_edids: bool) -> &'static str {
@@ -9363,6 +9368,25 @@ mod windows_backend {
             }
             crate::recovery::WatchdogWait::ParentExited => {}
         }
+        let exit = crate::secure_desktop::own_screen().desk_exit();
+        if path.exists() && exit != arcen_session::console_session::DeskExit::RestoreOutputs {
+            // An agent that ended on a secure input desktop over the
+            // unlocked session: lock it before anything else (#529).
+            if exit == arcen_session::console_session::DeskExit::LockThenLeave {
+                let locked = crate::windows_session::lock_own_session();
+                tracing::info!(
+                    target: DISPLAY,
+                    ?locked,
+                    "host exited on a secure input desktop; the watchdog locked the session first"
+                );
+            }
+            tracing::info!(
+                target: DISPLAY,
+                journal = %path.display(),
+                "host exited with armed display recovery off the session's own desktop, where Windows refuses display changes; the Pier service restores it behind the lock screen"
+            );
+            return Ok(RestoreOutcome::LeftToService);
+        }
         if path.exists() {
             tracing::warn!(
                 target: DISPLAY,
@@ -9557,7 +9581,7 @@ pub fn run_restore_watchdog(
     crate::input::initialize_process_dpi_awareness();
     match windows_backend::watchdog(parent_handle, ready_handle, &path) {
         Ok(outcome) => {
-            let restored = !matches!(outcome, windows_backend::RestoreOutcome::AlreadyClean);
+            let restored = matches!(outcome, windows_backend::RestoreOutcome::Restored { .. });
             emit_watchdog_restore_outcome(emitter, correlation_id, outcome);
             if restored {
                 crate::window_layout::repatriate_pending(&path);
@@ -9653,7 +9677,8 @@ fn emit_cli_restore_outcome(
 ) {
     use arcen_telemetry::{FieldValue, LifecycleEventKind, StructuredFields};
     match outcome {
-        windows_backend::RestoreOutcome::AlreadyClean => {}
+        windows_backend::RestoreOutcome::AlreadyClean
+        | windows_backend::RestoreOutcome::LeftToService => {}
         windows_backend::RestoreOutcome::Restored {
             restore_backend,
             width,
@@ -9688,7 +9713,8 @@ fn emit_watchdog_restore_outcome(
 ) {
     use arcen_telemetry::{FieldValue, LifecycleEventKind, StructuredFields};
     let restore_backend = match outcome {
-        windows_backend::RestoreOutcome::AlreadyClean => return,
+        windows_backend::RestoreOutcome::AlreadyClean
+        | windows_backend::RestoreOutcome::LeftToService => return,
         windows_backend::RestoreOutcome::Restored {
             restore_backend, ..
         } => restore_backend,
@@ -11453,6 +11479,7 @@ mod tests {
         let correlation_id = crate::eventlog::random_correlation_id();
         for outcome in [
             windows_backend::RestoreOutcome::AlreadyClean,
+            windows_backend::RestoreOutcome::LeftToService,
             windows_backend::RestoreOutcome::Restored {
                 restore_backend: "set-display-config-plus-exact-devmode",
                 width: 1920,

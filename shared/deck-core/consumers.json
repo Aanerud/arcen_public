@@ -217,6 +217,7 @@
       "contracts": [
         "account_switch",
         "canvas",
+        "client_os",
         "clipboard",
         "config",
         "connect_plan",

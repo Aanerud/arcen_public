@@ -78,13 +78,15 @@ pub fn session_status_line(keyboard: String, clipboard: Option<&str>) -> String 
     }
 }
 
-/// The one-time question when ⌘Tab is pressed in a session without the
-/// permission.
-pub const MAC_SHORTCUT_OFFER_TITLE: &str = "Send ⌘Tab to the remote?";
+/// The one-time question when a system shortcut (⌘Tab, ⌃← or ⌃→, Mission
+/// Control) takes a session window's focus without the event tap
+/// (`arcen_input::keyboard::focus_lost_to_system_chord`).
+pub const MAC_SHORTCUT_OFFER_TITLE: &str = "Send system shortcuts to the remote?";
 
 /// Its explanation.
-pub const MAC_SHORTCUT_OFFER_TEXT: &str = "macOS needs the Accessibility permission. You can \
-     change this later in Settings ▸ Input.";
+pub const MAC_SHORTCUT_OFFER_TEXT: &str = "⌘Tab, ⌃← ⌃→ (Spaces) and Mission Control act on \
+     this Mac until you allow it. macOS needs the Accessibility permission. You can change this \
+     later in Settings ▸ Input.";
 
 /// Settings ▸ Input ▸ Keyboard switch: what the switch is.
 #[must_use]
@@ -245,7 +247,7 @@ pub fn render_keyboard_toast(ctx: &egui::Context, toast: &mut Option<KeyboardToa
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.max(0.05)));
 }
 
-/// The one-time ⌘Tab question (macOS Deck): `Some(true)` Allow,
+/// The one-time system-shortcut question (macOS Deck): `Some(true)` Allow,
 /// `Some(false)` Not now, `None` not answered yet.
 #[must_use]
 pub fn render_mac_shortcut_offer(ctx: &egui::Context) -> Option<bool> {

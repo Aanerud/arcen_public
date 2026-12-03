@@ -151,6 +151,9 @@ fn today() -> InfDate {
 }
 
 fn prepare(packages: &Path, model: TabletModel) -> Result<(), String> {
+    if let Some(reason) = common::system_refusal() {
+        return Err(reason);
+    }
     let name = model.package_name();
     let dir = packages.join(&name);
     // A fresh package each time: a new key, a new certificate.

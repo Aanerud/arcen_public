@@ -307,6 +307,7 @@ impl LoginSessionProof {
             match self.product_client {
                 ForeignClient::Attached => "product_client_connected",
                 ForeignClient::Unknown => "product_client_unknown",
+                ForeignClient::Leaving => "product_client_leaving",
                 ForeignClient::Absent => "qualified",
             }
         }

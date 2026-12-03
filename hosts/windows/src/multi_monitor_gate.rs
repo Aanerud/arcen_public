@@ -649,7 +649,16 @@ pub fn build_applied_capability(
     // desktop as the interactive session already laid it out, so its origin
     // can legitimately be negative and the applied topology must publish the
     // shift that normalises it.
-    let translation = OriginTranslation::to_origin(plan.desktop_x, plan.desktop_y);
+    //
+    // Each display is published at its stream: its desktop, padded to even
+    // (#499). A display a line short of the Deck's is published at the
+    // Deck's size, and its media plan names the padding
+    // (`StreamPadding::REASON`), so a Deck draws every desktop pixel one to
+    // one and maps its input as it always has.
+    let streams = plan
+        .stream_bounds()
+        .map_err(|_| desktop_translation_overflow())?;
+    let translation = OriginTranslation::to_origin(streams.x, streams.y);
     let descriptors = assemble_applied_regions(
         &WindowsAppliedRegions {
             degradation_reason,
@@ -663,13 +672,13 @@ pub fn build_applied_capability(
     let topology = AppliedMonitorTopologyMsg::new(
         plan.generation.get(),
         translation
-            .apply_x(plan.desktop_x)
+            .apply_x(streams.x)
             .map_err(|_| desktop_translation_overflow())?,
         translation
-            .apply_y(plan.desktop_y)
+            .apply_y(streams.y)
             .map_err(|_| desktop_translation_overflow())?,
-        plan.desktop_width,
-        plan.desktop_height,
+        streams.width,
+        streams.height,
         translation.x(),
         translation.y(),
         carrier,
@@ -761,8 +770,8 @@ impl AppliedRegionAssembler for WindowsAppliedRegions<'_> {
                 .translation
                 .apply_y(monitor.y)
                 .map_err(|_| monitor_translation_overflow())?,
-            width_px: monitor.width,
-            height_px: monitor.height,
+            width_px: monitor.stream_size().0,
+            height_px: monitor.stream_size().1,
             refresh_hz: monitor.refresh_hz,
             rotation: monitor.rotation.into(),
             is_primary: monitor.primary,

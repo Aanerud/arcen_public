@@ -156,8 +156,9 @@ pub use ledger::{
     MAX_CANCELLED_URBS, UrbRecord,
 };
 pub use native_component::{
-    ComponentReason, DeckPlatform, MAX_COMPONENT_REASON_CHARS, NativeComponentAction,
-    NativeComponentFacts, NativeUsbComponentState,
+    ComponentReason, DeckPlatform, MAX_COMPONENT_REASON_CHARS, NATIVE_USB_QUALIFIED_ON_WINDOWS_10,
+    NativeComponentAction, NativeComponentFacts, NativeUsbComponentState, NativeUsbSystem,
+    WINDOWS_11_FIRST_BUILD, WINDOWS_DECK_MIN_BUILD, windows_native_usb,
 };
 pub use policy::{
     DeviceProfile, DeviceSnapshot, InterfaceRule, PolicyDecision, PolicyDenial, evaluate_profile,

@@ -320,3 +320,55 @@ fn windows_pier_secondary_never_overlaps_the_primary_across_its_whole_rect() {
         "a logical point past the secondary's exclusive extent must fail closed"
     );
 }
+
+/// #499: a desktop one row short of its stream, padded to even. Every
+/// stream pixel maps onto the same desktop pixel, and the padding row onto
+/// the desktop's last row; nothing is scaled.
+#[test]
+fn a_stream_padded_past_its_desktop_maps_one_to_one() {
+    let descriptor = RegionDescriptor::new(
+        RegionId::new(1).unwrap(),
+        OutputIdentity::new("panel").unwrap(),
+        LogicalRect::new(
+            LogicalPoint::from_pixels(0, 0).unwrap(),
+            LogicalSize::from_pixels(6, 4).unwrap(),
+        )
+        .unwrap(),
+        PhysicalSize::new(6, 4).unwrap(),
+        Scale120::new(120).unwrap(),
+        OutputTransform::Normal,
+        true,
+    );
+    let footprint = AppliedRect::new(
+        AppliedPoint::new(-6, 0),
+        arcen_media::AppliedSize::new(6, 3).unwrap(),
+    )
+    .unwrap();
+    assert!(AppliedRegionDescriptor::new(descriptor.clone(), footprint).is_err());
+    let two_short = AppliedRect::new(
+        AppliedPoint::new(-6, 0),
+        arcen_media::AppliedSize::new(6, 2).unwrap(),
+    )
+    .unwrap();
+    assert!(AppliedRegionDescriptor::padded_to_even(descriptor.clone(), two_short).is_err());
+    let region = AppliedRegionDescriptor::padded_to_even(descriptor, footprint).unwrap();
+    let set = AppliedRegionSet::new(RegionGeneration::new(1).unwrap(), vec![region]).unwrap();
+    let service = RegionCoordinateTransformer::new(&set);
+    let id = RegionId::new(1).unwrap();
+    // Pixel centres: the shared mapping is exact there.
+    let unit = arcen_media::LOGICAL_UNITS_PER_PIXEL;
+    for y in 0..4_i64 {
+        for x in 0..6_i64 {
+            let centre = LogicalPoint::new(x * unit + unit / 2, y * unit + unit / 2);
+            let applied = service.logical_to_applied(id, centre).unwrap();
+            assert_eq!(applied, AppliedPoint::new(x - 6, y.min(2)), "({x}, {y})");
+            let logical = service.applied_to_logical(id, applied).unwrap();
+            assert_eq!(service.logical_to_applied(id, logical).unwrap(), applied);
+        }
+    }
+    assert!(
+        service
+            .applied_to_logical(id, AppliedPoint::new(0, 3))
+            .is_err()
+    );
+}

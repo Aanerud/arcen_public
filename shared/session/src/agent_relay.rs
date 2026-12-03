@@ -151,17 +151,29 @@ pub enum ServiceMessage {
         /// Why, in words an operator can act on.
         reason: String,
     },
+    /// The answer to [`AgentMessage::IncumbentCheck`], on the asking
+    /// Deck's stream before its `auth_result`: what the service's transport
+    /// proved about the Deck of the relayed session `carrier`. A silent one
+    /// was closed as lost; a live one was left alone. An older service never
+    /// sends it, and the agent then treats the holder's Deck as present.
+    IncumbentProof {
+        /// The relayed session that was asked about.
+        carrier: u64,
+        /// What the transport proved.
+        proof: crate::session_admission::IncumbentProof,
+    },
 }
 
 impl ServiceMessage {
     /// Every `type` this enum is tagged with.
-    pub const TYPES: [&'static str; 6] = [
+    pub const TYPES: [&'static str; 7] = [
         "registered",
         "attach",
         "path_signal",
         "video_released",
         "sign_out",
         "refused",
+        "incumbent_proof",
     ];
 
     /// Whether a message `type` belongs to the service's own vocabulary to its
@@ -202,6 +214,17 @@ pub enum AgentMessage {
     SignOutRequested {
         /// The native status of the request.
         status: i32,
+    },
+    /// Sent on an attached Deck's stream before its `auth_result`, to the
+    /// service only: the Deck authenticated as the account whose Deck holds
+    /// this agent's session slot through the relayed session `carrier`
+    /// (`session_admission::ClaimStep::Prove`). The service proves that
+    /// Deck alive or silent on its own connection, closes a silent one as
+    /// lost, and answers with [`ServiceMessage::IncumbentProof`]. It only
+    /// answers about a session it relays to an agent of the same account.
+    IncumbentCheck {
+        /// The relayed session whose Deck holds the slot.
+        carrier: u64,
     },
 }
 
@@ -392,6 +415,10 @@ mod tests {
             ServiceMessage::SignOut { session: 7 },
             ServiceMessage::Refused {
                 reason: "no".to_string(),
+            },
+            ServiceMessage::IncumbentProof {
+                carrier: 7,
+                proof: crate::session_admission::IncumbentProof::Gone,
             },
         ];
         for sample in samples {

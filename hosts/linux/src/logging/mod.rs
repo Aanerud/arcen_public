@@ -17,11 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use arcen_observability::rotating_file::RotatingFile;
 use arcen_observability::{ObservabilityBuilder, ObservabilityHandle, ObservabilityRuntime};
 use arcen_session::pier_config::LoggingConfig;
 use arcen_telemetry::{
-    names, plan_log_maintenance, LogFileId, LogFileKind, LogFileRecord, OperationalProfile,
-    RetentionPolicy, TelemetryComponent, TelemetryPlatform, TelemetryRole, VerbosityTier,
+    names, OperationalProfile, RetentionPolicy, TelemetryComponent, TelemetryPlatform,
+    TelemetryRole, VerbosityTier,
 };
 use serde::Deserialize;
 
@@ -73,22 +74,25 @@ impl LoggingOptions {
             .map_err(|error| format!("Pier config logging: {error:?}"))?;
         let profile_override = profile_override_from_args(args)?;
         let profile = profile_override.unwrap_or(resolved.profile);
-        let retention_days = config
-            .logging
-            .retention_days
-            .unwrap_or(arcen_telemetry::DEFAULT_RETENTION_DAYS);
-        let policy = RetentionPolicy::new(arcen_telemetry::DEFAULT_ROTATE_BYTES, retention_days)
-            .map_err(|error| format!("Pier config logging: {error}"))?;
-        let managed_log = argument_value(args, "--managed-log")?
-            .map(PathBuf::from)
-            .or_else(|| config.managed_log.clone());
+        // `logging.rotate_mb` and `logging.retention_days`, resolved by the
+        // shared rules when the configuration was read.
+        let policy = config.log_policy.retention;
+        // `--managed-log` keeps its earlier meaning: any path, relative to
+        // the directory the Pier starts in.
+        let managed_log = match argument_value(args, "--managed-log")? {
+            Some(path) => Some(
+                std::path::absolute(&path)
+                    .map_err(|error| format!("--managed-log {path:?}: {error}"))?,
+            ),
+            None => config.managed_log.clone(),
+        };
         Ok(Self {
             profile,
             profile_source: resolved.source,
             policy,
             config_path: config.config_path.clone(),
             managed_log,
-            retention_was_clamped: policy.retention_days() != retention_days,
+            retention_was_clamped: config.log_policy.retention_clamped_from.is_some(),
             qos_targets: config.logging.qos_targets,
             profile_override,
         })
@@ -300,7 +304,9 @@ impl LogController {
             .logging
             .retention_days
             .unwrap_or(arcen_telemetry::DEFAULT_RETENTION_DAYS);
-        let policy = RetentionPolicy::new(arcen_telemetry::DEFAULT_ROTATE_BYTES, retention_days)
+        // Retention is reloaded; the rotation size the file was opened with
+        // stays until the Pier restarts.
+        let policy = RetentionPolicy::new(current.policy.rotate_bytes(), retention_days)
             .map_err(|error| format!("logging config: {error}"))?;
         Ok(RuntimeState {
             profile,
@@ -314,65 +320,13 @@ impl LogController {
         let Some(path) = self.managed_log_path() else {
             return Ok(());
         };
-        let directory = path
-            .parent()
-            .ok_or_else(|| format!("managed log has no parent: {}", path.display()))?;
-        let active_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("managed log name is not UTF-8: {}", path.display()))?;
-        let prefix = format!("{active_name}-");
-        let mut paths = Vec::new();
-        let entries = std::fs::read_dir(directory)
-            .map_err(|error| format!("enumerate {}: {error}", directory.display()))?;
-        for entry in entries {
-            let entry =
-                entry.map_err(|error| format!("enumerate {}: {error}", directory.display()))?;
-            let archive = entry.path();
-            let metadata = std::fs::symlink_metadata(&archive)
-                .map_err(|error| format!("inspect {}: {error}", archive.display()))?;
-            let recognized = archive
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix));
-            if recognized && metadata.is_file() && !metadata.file_type().is_symlink() {
-                paths.push((archive, metadata));
-            }
-            if paths.len() > arcen_telemetry::MAX_LOG_FILE_RECORDS {
-                return Err(format!(
-                    "recognized log count exceeds {}",
-                    arcen_telemetry::MAX_LOG_FILE_RECORDS
-                ));
-            }
-        }
-
         let policy = self
             .state
             .lock()
             .map_err(|_| "logging runtime state lock is poisoned".to_string())?
             .policy;
-        let now = SystemTime::now();
-        let records = paths
-            .iter()
-            .enumerate()
-            .map(|(index, (_, metadata))| LogFileRecord {
-                id: LogFileId::new(index as u32),
-                kind: LogFileKind::Archive,
-                size_bytes: metadata.len(),
-                age_seconds: metadata
-                    .modified()
-                    .ok()
-                    .and_then(|modified| now.duration_since(modified).ok())
-                    .map_or(0, |age| age.as_secs()),
-            })
-            .collect::<Vec<_>>();
-        let plan = plan_log_maintenance(&policy, &records).map_err(|error| error.to_string())?;
-        for id in plan.delete {
-            let archive = &paths[id.value() as usize].0;
-            std::fs::remove_file(archive)
-                .map_err(|error| format!("delete expired log {}: {error}", archive.display()))?;
-        }
-        Ok(())
+        arcen_observability::rotating_file::prune_archives(path, &policy, SystemTime::now())
+            .map(|_| ())
     }
 }
 
@@ -586,7 +540,10 @@ fn build_controller(
     options: &LoggingOptions,
 ) -> Result<(LogController, tracing::Dispatch), String> {
     let managed = match options.managed_log.as_ref() {
-        Some(path) => Some(ManagedFileWriter::open(path.clone())?),
+        Some(path) => Some(ManagedFileWriter::open(
+            path.clone(),
+            options.policy.rotate_bytes(),
+        )?),
         None => None,
     };
 
@@ -718,16 +675,19 @@ fn profile_override_from_args(args: &[String]) -> Result<Option<OperationalProfi
 #[derive(Clone, Debug)]
 pub struct ManagedFileWriter {
     path: Arc<PathBuf>,
-    file: Arc<Mutex<File>>,
+    file: Arc<Mutex<RotatingFile>>,
 }
 
 impl ManagedFileWriter {
-    pub fn open(path: PathBuf) -> Result<Self, String> {
+    /// Opens the managed log, rotated once it would pass `rotate_bytes`
+    /// (`logging.rotate_mb`); logrotate still rotates it daily.
+    pub fn open(path: PathBuf, rotate_bytes: u64) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create {}: {error}", parent.display()))?;
         }
-        let file = open_append(&path)?;
+        let file = RotatingFile::open(path.clone(), rotate_bytes, append_or_create)
+            .map_err(|error| format!("open {}: {error}", path.display()))?;
         Ok(Self {
             path: Arc::new(path),
             file: Arc::new(Mutex::new(file)),
@@ -739,15 +699,11 @@ impl ManagedFileWriter {
     }
 
     pub fn reopen(&self) -> Result<(), String> {
-        let replacement = open_append(self.path())?;
-        let mut file = self
-            .file
+        self.file
             .lock()
-            .map_err(|_| "managed log writer lock is poisoned".to_string())?;
-        file.flush()
-            .map_err(|error| format!("flush {}: {error}", self.path.display()))?;
-        *file = replacement;
-        Ok(())
+            .map_err(|_| "managed log writer lock is poisoned".to_string())?
+            .reopen()
+            .map_err(|error| format!("reopen {}: {error}", self.path.display()))
     }
 }
 
@@ -769,12 +725,15 @@ impl Write for ManagedFileWriter {
     }
 }
 
-fn open_append(path: &Path) -> Result<File, String> {
+/// A file the Pier creates, at start or when it rotates by size, gets the
+/// mode logrotate's `create 0640` gives the files it starts.
+fn append_or_create(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o640)
         .open(path)
-        .map_err(|error| format!("open {}: {error}", path.display()))
 }
 
 #[cfg(test)]
@@ -845,7 +804,9 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("arcen-managed-log-test-{}", std::process::id()));
         let path = root.join("arcen-pier.log");
-        let mut writer = ManagedFileWriter::open(path.clone()).expect("managed writer");
+        let mut writer =
+            ManagedFileWriter::open(path.clone(), arcen_telemetry::DEFAULT_ROTATE_BYTES)
+                .expect("managed writer");
         writer.write_all(b"before\n").expect("first write");
         let archive = root.join("arcen-pier.log-1");
         std::fs::rename(&path, &archive).expect("rename active");
@@ -856,6 +817,52 @@ mod tests {
             "before\n"
         );
         assert_eq!(std::fs::read_to_string(path).expect("active"), "after\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_managed_log_rotates_at_logging_rotate_mb() {
+        // A file that would pass its rotation size starts a new one, named
+        // as logrotate's dateext names it, so SIGHUP's pruning sees both.
+        let root = std::env::temp_dir().join(format!(
+            "arcen-managed-log-rotation-test-{}",
+            std::process::id()
+        ));
+        let path = root.join("arcen-pier.log");
+        let mut writer = ManagedFileWriter::open(path.clone(), 16).expect("managed writer");
+        writer.write_all(b"first record\n").expect("first");
+        writer.write_all(b"second record\n").expect("second");
+        writer.flush().expect("flush");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("active"),
+            "second record\n"
+        );
+        let archives: Vec<_> = std::fs::read_dir(&root)
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .filter(|name| name.starts_with("arcen-pier.log-"))
+            .collect();
+        assert_eq!(archives.len(), 1, "{archives:?}");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("active")
+                .permissions()
+                .mode();
+            // 0640, or narrower under a stricter umask.
+            assert_eq!(mode & 0o777 & !0o640, 0, "{mode:o}");
+            assert_eq!(mode & 0o600, 0o600, "{mode:o}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join(&archives[0])).expect("archive"),
+            "first record\n"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

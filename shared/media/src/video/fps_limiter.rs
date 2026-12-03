@@ -89,8 +89,10 @@ pub struct FrameRateVerdict {
     pub rate_capped: bool,
 }
 
-/// Share of the window, or of a rate, that counts as "all of it".
-const NEARLY_ALL_PERCENT: u64 = 90;
+/// Share of the window, or of a rate, that counts as "all of it"; the
+/// frame-rate governor proves a busy encoder with the same share
+/// ([`super::EncoderLoad`]).
+pub(crate) const NEARLY_ALL_PERCENT: u64 = 90;
 /// Share of due ticks without change that makes content the limiter.
 const CONTENT_LIMITED_PERCENT: u64 = 10;
 

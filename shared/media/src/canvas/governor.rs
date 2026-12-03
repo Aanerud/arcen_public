@@ -44,8 +44,8 @@
 use super::cost::CostModel;
 use super::surface::{SurfaceQuality, SurfaceScale};
 use crate::video::{
-    GOVERNOR_FIRST_HOLD_SECS, GOVERNOR_MAX_HOLD_SECS, GOVERNOR_MIN_FPS, GOVERNOR_SHORT_WINDOWS,
-    GOVERNOR_WINDOWS, GovernorReason, HostRateGovernor,
+    EncoderLoad, GOVERNOR_FIRST_HOLD_SECS, GOVERNOR_MAX_HOLD_SECS, GOVERNOR_MIN_FPS,
+    GOVERNOR_SHORT_WINDOWS, GOVERNOR_WINDOWS, GovernorReason, HostRateGovernor,
 };
 use arcen_keel::WorkKind;
 use arcen_protocol::canvas::CanvasControlMsg;
@@ -488,6 +488,7 @@ impl Ladder {
                 reason: GovernorReason::Shortfall {
                     encoded_fps: painted,
                     source_fps: source,
+                    busy_ms: None,
                 },
             });
         }
@@ -778,7 +779,13 @@ impl CanvasGovernor {
         let session_fps = self.config.session_fps.max(1);
         let source_fps = (counts.wanted > 0).then_some(counts.wanted);
         if self.ladder.clear() {
-            if let Some(step) = self.rate.observe(counts.painted, source_fps, asked) {
+            // A tick that left a wanted surface unpainted did so because the
+            // budget could not fit it: the encoder is the bottleneck.
+            let load = EncoderLoad {
+                budget_bound: counts.painted < counts.wanted,
+                ..EncoderLoad::default()
+            };
+            if let Some(step) = self.rate.observe(counts.painted, source_fps, asked, load) {
                 self.ladder.reset_window();
                 self.phase = session_fps;
                 return Some(GovernorEvent {

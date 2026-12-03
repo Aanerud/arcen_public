@@ -297,8 +297,24 @@ sudo "/Applications/Arcen Pier.app/Contents/Resources/uninstall.sh" --purge  # r
 ```
 
 It boots the agent out of **every** graphical session (found through each
-session's `loginwindow`), not only the console's, then the service, then
-checks by path, by process and by UDP 18444.
+session's `loginwindow`), not only the console's, and out of the login
+window's own session, then the service, then checks by path, by process, by
+launchd job and by UDP 18444.
+
+The login window is a launchd session of its own, and it is not `gui/0`:
+launchd calls the domain `loginwindow` (`launchctl procinfo <agent pid>` reads
+`domain = loginwindow/<pid of loginwindow>`), and the agent's
+`LimitLoadToSessionType LoginWindow` and `KeepAlive` put it there. Address it
+as `loginwindow/pier.arcen.tech.agent` to print or boot it out, and load it
+with `launchctl bootstrap loginwindow <plist>` (macOS 26.7, measured). Booting
+out only `gui/<uid>` left that job loaded: launchd restarted the agent it
+killed, from the bundle it had just deleted, and the uninstaller exited 1
+(#518). The package loads the new agent into the same session, and restarts
+the login window only if that fails while nobody is signed in.
+
+```sh
+sudo launchctl print loginwindow/pier.arcen.tech.agent   # at the login window
+```
 
 Everything a full install leaves:
 

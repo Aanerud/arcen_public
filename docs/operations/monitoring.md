@@ -73,7 +73,11 @@ Every successful profile change (including at startup) emits an
 `config_legacy_verbosity`, `cli_override` (Linux), and `startup`,
 `user_setting` (macOS) — use this event to confirm what level a process is
 actually running at, rather than assuming the packaged default is still in
-effect.
+effect. At start a Pier's record also carries its effective operator settings,
+each value with where it came from: `multi_monitor` (for example
+`multi_monitor.enabled=true (legacy_platform_key), max_monitors=host_limit
+(default), …`) and `log_policy` (the level, rotation, retention and managed
+log). They are in the record at every level, including 0.
 
 **There is no remote log-level control.** A Deck cannot change a Pier's
 profile, and a Pier cannot change a Deck's profile. Each process's profile is
@@ -139,17 +143,41 @@ the primary's rate), each monitor owing what its own capture proved (two
 still monitors owe nothing but their keepalives; a busy monitor that proved
 nothing owes its whole target). Each monitor brings its own one-frame
 window slack and idle floor, so two still monitors are judged like two still
-desktops. A window that still sends frames is `critical` only when it falls
-five frames a second or more short on each monitor (`FPS_CRITICAL_MIN_SHORTFALL`);
-a smaller, low-motion shortfall (3 of 5 changed frames) is at most
-`degraded`. Each monitor is also judged on its own: one that sends nothing
-in a window while its screen changes (more than two changed frames a
-second, or unproven) makes the window `critical`, whatever the others send. `health_stats.fps_target` and `fps_actual`
+desktops. A window that still sends frames is `degraded` only when it falls
+three frames a second or more short on each monitor
+(`FPS_DEGRADED_MIN_SHORTFALL`): a Pier sends on change, and content and sent
+frames counted at different instants differ by a frame or two a second (two
+monitors at 27 sent of 31 changed is that noise, not degradation). It is
+`critical` only when it falls five frames a second or more short on each
+monitor (`FPS_CRITICAL_MIN_SHORTFALL`); a smaller, low-motion shortfall
+(2 of 5 changed frames) is at most `degraded`. Each monitor is also judged
+on its own: one that sends nothing in a window while its screen changes
+(more than two changed frames a second, or unproven) makes the window
+`critical`, whatever the others send, and its `HEALTH_CRITICAL` says so:
+`fps_rule=stalled_stream`, `session_monitor_id` and that monitor's
+`fps_content`, with `value` its rate (0) and `threshold` 1. `health_stats.fps_target` and `fps_actual`
 stay per stream, the rate a Deck paces each monitor by, and so do
 `HEALTH_SNAPSHOT`'s `fps_target` (the rate each monitor is served at: 30 for
 two monitors at a 30 fps contract), `fps_actual` and `fps_content`, with
 `outputs` the number of monitors. The `HEALTH_DEGRADED`/`HEALTH_CRITICAL`
-`value` and `threshold` are the session's totals, which is what was judged.
+`value` and `threshold` are the session's totals, which is what was judged,
+except under `fps_rule=stalled_stream` (the stalled monitor's own rate).
+`value_unit` says how to read them: `fps`, `ms`, `misses`, or
+`basis_points` for `loss` and `unpresented` (533 is 5.33 %, never frames);
+for `fps`, `fps_rule` says what the rate was judged against (`content`, the
+changed-content rate; `target`; `silent`, nothing sent; `stalled_stream`).
+`unpresented` judges only what a Deck could show: the frames of a
+multi-monitor window that is minimised, hidden or covered leave its
+`frames_decoded` (the windows that can be seen are judged as ever; the
+Windows Deck can tell minimised, hidden and on another virtual desktop, not
+covered), and a window in which the Deck's main window could not be seen is
+not judged for presentation at all. Frames still on their way to a window
+when the Deck's five-second window ends count in the next one. An
+`unpresented` event carries the Deck's counts it was judged on:
+`frames_decoded`, `frames_presented`, `frames_superseded` (replaced by a
+newer frame before they were shown; excused up to 3 % of the decoded frames)
+and `frames_submitted_untimed` (returned by the compositor without a
+presentation time; excused).
 `HEALTH_SNAPSHOT`'s `overall_state` is the session's committed state, the
 one the last `HEALTH_*` event reported, with its `dominant_cause` while it
 is degraded or critical; `window_state` is the last window's own assessment,
@@ -158,8 +186,12 @@ rate; a monitor that sent below what its content owed for two windows
 running carries `limited_by: host_shortfall`, the Pier logs it at WARN
 (`a monitor delivers below what its content owed`, with `owed_fps` and
 `fps_actual`) and INFO when it keeps up again, and both Decks show the line
-in Stream Statistics (`Host displays: 1 60/60 · 2 41/60 limited by the host
-keeping up`) and log each change. The client side is
+in Stream Statistics (`Host displays: 1 60 fps (up to 60) · 2 41 fps (up to
+60) limited by the host keeping up`) and log each change. A monitor counts
+as limited only by more than the counting noise (three frames a second, as
+above), and Stream Statistics never shows a sent rate as a fraction of the
+target: a Pier sends on change, so a still desktop's `Host delivery: 1.0 fps
+sent on change (up to 30)` is healthy. The client side is
 judged the same way against the frames it received: a Deck that presents
 every keepalive of a still desktop is healthy. One decoded frame still in
 flight at a window boundary is not counted as `unpresented`, and
@@ -313,6 +345,7 @@ against Level-0 log output, you will never see it fire.
 | 1104 | `SESSION_INTERRUPTED` | reconnect | failed | warning | 0 | investigate |
 | 1108 | `RESUME_HOLD_ENDED` | reconnect | succeeded | information | 0 | audit-only |
 | 1109 | `SESSION_HANDOVER` | reconnect | succeeded | information | 0 | audit-only |
+| 1110 | `SESSION_PREAUTH_END` | machine_authentication | succeeded | information | 0 | audit-only |
 | 1200 | `DISPLAY_ARMED` | health | started | information | 2 | audit-only |
 | 1201 | `DISPLAY_RESTORED` | cleanup | succeeded | information | 2 | audit-only |
 | 1202 | `DISPLAY_RESTORE_DEGRADED` | cleanup | succeeded | warning | 1 | investigate (gated, §3.2) |
@@ -372,16 +405,17 @@ zero; a Deck that advertises no build identity has no `deck` field.
 
 - Canonical JSONL: `/var/log/arcen/arcen-pier.log`, mode `0640`, owned
   `root:root`.
-- Rotation: packaged `logrotate` policy
-  (`packaging/linux/arcen-pier.logrotate`) rotates **daily or at 32 MiB**,
-  whichever comes first, keeps 100 generations, compresses with a one-cycle
-  delay, and names archives
-  `arcen-pier.log-YYYYMMDD-<unix-epoch>[.gz]`. After rotation it sends
-  `systemctl kill --kill-who=main -s HUP arcen-pier.service` so the process
-  reopens its file handle. The process also runs its own internal
-  size/age-based maintenance sweep (archive at ≥32 MiB or ≥24h; delete
-  archives older than the configured retention, default 30 days, bounded
-  7-100) as a backstop independent of `logrotate`.
+- Rotation: the Pier starts a new file when the next record would take the
+  active one past `logging.rotate_mb` (32 MiB by default), and the packaged
+  `logrotate` policy (`packaging/linux/arcen-pier.logrotate`) adds a **daily**
+  rotation, keeps 100 generations and compresses with a one-cycle delay.
+  Both name archives `arcen-pier.log-YYYYMMDD-<unix-epoch>`; logrotate
+  compresses the files it rotates (`.gz`), while a file the Pier rotates by
+  size stays uncompressed until it expires. After its
+  rotation logrotate sends
+  `systemctl kill --kill-who=main -s HUP arcen-pier.service`, and the process
+  reopens its file and deletes archives older than `logging.retention_days`
+  (default 30 days, bounded 7-100).
 - Reload: `sudo systemctl reload arcen-pier` (see §1.2).
 - Native mirror — journald: every record that has an `event_id` (i.e. every
   stable lifecycle event, never ad-hoc diagnostics) is also sent to journald

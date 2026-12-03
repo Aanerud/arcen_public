@@ -25,6 +25,7 @@ use std::sync::Arc;
 use arcen_input::CapabilityAvailability;
 use arcen_protocol::messages::{BuildIdentityMsg, ClientMonitor, DisplayColorMsg};
 
+use crate::client_os::ClientOs;
 use crate::clipboard::PlatformClipboard;
 use crate::decode::DecodeCapabilities;
 use crate::directories::DeckDirectories;
@@ -45,6 +46,15 @@ pub trait DeckServices: Send + Sync + 'static {
     /// architecture, for the log header and support bundles (for example
     /// `macOS 26.1 arm64` or `Windows 11 26100 x64`).
     fn platform_summary(&self) -> String;
+
+    /// The operating system release, for what it decides
+    /// ([`crate::client_os`]): the Windows Deck's Windows 10 servicing line,
+    /// why Grading and HDR may be unavailable, whether USB forwarding is
+    /// offered. Cheap. The default, [`ClientOs::Unknown`], decides nothing
+    /// (the macOS Deck).
+    fn client_os(&self) -> ClientOs {
+        ClientOs::Unknown
+    }
 
     // --- Directories ------------------------------------------------------
 
@@ -76,12 +86,16 @@ pub trait DeckServices: Send + Sync + 'static {
     /// every refused profile, for Settings' explanation of an unavailable
     /// Grading or HDR preset and for the support bundle. Same cost and
     /// thread rules as [`Self::decode_capabilities`]. The default knows
-    /// only the flags.
+    /// only the flags and [`Self::client_os`]; an override sets
+    /// `DecodeReport::os` itself.
     fn decode_report(&self) -> crate::decode_report::DecodeReport {
-        crate::decode_report::DecodeReport::from_capabilities(
-            String::new(),
-            self.decode_capabilities(),
-        )
+        crate::decode_report::DecodeReport {
+            os: self.client_os(),
+            ..crate::decode_report::DecodeReport::from_capabilities(
+                String::new(),
+                self.decode_capabilities(),
+            )
+        }
     }
 
     // --- Displays (UI thread) ---------------------------------------------

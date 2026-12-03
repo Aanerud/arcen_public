@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 # Copyright (C) 2026 TUTTIFRUTTI AS
 
+# The Pier rotates this file itself at logging.rotate_mb (32 MiB by default)
+# and deletes rotated files after logging.retention_days when it is told to
+# reopen; logrotate adds the daily rotation and compresses the files it
+# rotates (a file the Pier rotated by size stays uncompressed until it
+# expires).
 /var/log/arcen/arcen-pier.log {
     daily
-    maxsize 32M
     rotate 100
     missingok
     notifempty

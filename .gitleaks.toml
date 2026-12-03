@@ -36,3 +36,25 @@ id = "arcen-portal-credential"
 description = "Portal, store or payment account credentials written into a file"
 regex = '''(?i)(portal|partner[_-]?center|app[_-]?store[_-]?connect|marketplace|payment|stripe|vipps|adyen)[_-]?(password|secret|token|api[_-]?key)\s*[:=]\s*["']?[^\s"']{8,}'''
 keywords = ["portal", "partner", "connect", "marketplace", "payment", "stripe", "vipps", "adyen"]
+
+# One exemption from the built-in `private-key` rule, and nothing wider.
+#
+# A commit of #273 (2026-11-20) added two Windows installer ACL tests that
+# staged the bare header line `-----BEGIN PRIVATE KEY-----` as dummy file bytes,
+# with no key body. The rule's multi-line pattern joins the two headers into a
+# "key". The tree has not contained that literal since (the fixture is now
+# `b"test key bytes"`), but the scan reads every commit and published history
+# is not rewritten, so the old commit keeps failing it.
+#
+# All of these must hold for a finding to be dropped: it is this rule, in this
+# one file, and the matched text begins with the header immediately closed by
+# the test's own `", true)` argument, which no real PEM key can contain. A real
+# key added to the same file, or the same fixture anywhere else, is still found.
+[[rules]]
+id = "private-key"
+
+[[rules.allowlists]]
+description = "Windows installer ACL test fixture: a bare PEM header, no key"
+condition = "AND"
+paths = ['''^packaging/windows/installer/src/main\.rs$''']
+regexes = ['''^-----BEGIN PRIVATE KEY-----", true\)''']

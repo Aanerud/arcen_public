@@ -316,6 +316,7 @@ impl NativeTabletControl {
             State::AwaitingApproval
             | State::BlockedByPolicy
             | State::UnsupportedOs
+            | State::NotQualifiedOs
             | State::Outdated { .. }
             | State::NotStarting
             | State::Unknown => ComponentTint::Attention,
@@ -329,9 +330,8 @@ impl NativeTabletControl {
             state
         };
         let list_stage = match state {
-            State::NotInstalled | State::UnsupportedOs | State::BlockedByPolicy => {
-                ComponentStage::NotInstalled
-            }
+            State::UnsupportedOs | State::NotQualifiedOs => ComponentStage::Unavailable,
+            State::NotInstalled | State::BlockedByPolicy => ComponentStage::NotInstalled,
             State::Ready | State::DeviceNotPrepared | State::Outdated { .. } => {
                 ComponentStage::Running
             }
@@ -1468,6 +1468,16 @@ pub fn render_settings(
                                     .into_iter()
                                     .map(SettingsAction::SupportBundle),
                                 );
+                            }
+                            // The system's servicing line (Windows 10):
+                            // stated here and in the bundle, never a prompt.
+                            if let Some(notice) = facts
+                                .support_bundle
+                                .as_ref()
+                                .and_then(|bundle| bundle.os_notice)
+                            {
+                                ui.add_space(theme::GROUP_GAP);
+                                quiet(ui, notice);
                             }
                         }
                         SettingsTab::Advanced => {
@@ -2712,6 +2722,26 @@ mod tests {
             .expect("the sidebar");
         texts.drain(..=sidebar_end);
         texts
+    }
+
+    #[test]
+    fn logs_shows_the_windows_10_servicing_line_quietly_and_only_there() {
+        let notice = crate::client_os::ClientOs::Windows { build: 19_045 }
+            .servicing_notice()
+            .unwrap();
+        let values = SettingsValues {
+            tab: SettingsTab::Logs,
+            ..sample_values()
+        };
+        let mut facts = sample_facts(DeckPlatform::Pc, &[]);
+        let without = panel_text(DeckPlatform::Pc, &values, &facts);
+        assert!(!without.iter().any(|text| text.contains("Windows 10")));
+        facts.support_bundle = Some(super::super::support_bundle::SupportBundleView {
+            os_notice: Some(notice),
+            ..super::super::support_bundle::SupportBundleView::default()
+        });
+        let with = panel_text(DeckPlatform::Pc, &values, &facts);
+        assert!(with.iter().any(|text| text == notice), "{with:?}");
     }
 
     #[test]

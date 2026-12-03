@@ -336,9 +336,6 @@ $config = @{
       adapter = $desktopAdapter
       output = 0
     }
-    logging = @{
-      rotate_mb = 32
-    }
     first_login_timeout_secs = 300
   }
 }
@@ -375,7 +372,8 @@ and NVENC encoding remain on this same GPU for zero-copy. Use
 `desktop.output_index` only as a legacy global-index fallback, never together
 with `desktop.adapter`.
 
-`platform.multi_monitor.advertise_enabled` defaults to `true`. The Pier chooses
+`multi_monitor.enabled` defaults to `true` (the earlier
+`platform.multi_monitor.advertise_enabled` is still read). The Pier chooses
 the streaming adapter at startup from the live DXGI/NVAPI inventory: first the
 configured/current desktop adapter when it is NVIDIA/NVENC-capable, then a
 GRID/Quadro-class adapter for native NVIDIA headless provisioning, then the
@@ -387,7 +385,6 @@ choice. Use `excluded_adapters` to reserve a GPU for other work, for example:
 {
   "platform": {
     "multi_monitor": {
-      "advertise_enabled": true,
       "allowed_adapters": [],
       "excluded_adapters": ["NVIDIA RTX 6000 Ada Generation"],
       "nvidia_headless_enabled": null
@@ -397,8 +394,8 @@ choice. Use `excluded_adapters` to reserve a GPU for other work, for example:
 ```
 
 That keeps the RTX available for applications such as DaVinci Resolve while the
-Pier can stream on an eligible V100D. Set `advertise_enabled` to `false` to turn
-multi-display off. Set `nvidia_headless_enabled` to `false` to forbid NVIDIA
+Pier can stream on an eligible V100D. Set `multi_monitor.enabled` to `false` to
+turn multi-display off. Set `nvidia_headless_enabled` to `false` to forbid NVIDIA
 headless provisioning or `true` to force it; `null` is the automatic default.
 
 `clipboard` is strict and host-authoritative. `max_bytes` must be from
@@ -429,7 +426,8 @@ The settings file also supports:
 - `logging.qos_targets` (validated shared host/client health thresholds)
 - legacy `logging.verbosity` for one release only; it is mutually exclusive
   with `logging.level`
-- `platform.logging.rotate_mb` (default 32)
+- `logging.rotate_mb` (default 32; the earlier `platform.logging.rotate_mb` is
+  still read)
 - `logging.retention_days` (default 30, normalized to 7–100)
 - `platform.first_login_timeout_secs`
 - `platform.font_smoothing` (`unchanged` default, or `grayscale` to serve

@@ -19,7 +19,7 @@ pub struct LinuxPlatformConfig {
     pub audio: LinuxAudioBackendConfig,
     pub logging: LinuxLoggingConfig,
     pub deskside: crate::deskside::LinuxDesksideConfig,
-    pub multi_monitor: LinuxMultiMonitorConfig,
+    pub multi_monitor: LinuxMultiMonitorFile,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -91,20 +91,52 @@ pub struct LinuxAudioBackendConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LinuxLoggingConfig {
+    /// Earlier name of the common `logging.managed_log`; still read, and
+    /// must agree with it when both are set.
     pub managed_log: Option<String>,
 }
 
-/// Operator-facing configuration gate for the `multi_monitor_v1` capability.
-/// Defaults to advertisement enabled with an empty `heads` roster: the Linux
-/// Pier discovers NVIDIA heads automatically at service startup. Empty
-/// `heads` means "discover"; non-empty `heads` is an administrator override;
-/// `advertise_enabled: false` is the administrator off switch.
+/// `platform.multi_monitor`: the NVIDIA head roster, which only the Linux
+/// Pier has, and the earlier names of the common `multi_monitor` keys
+/// (`advertise_enabled` is `multi_monitor.enabled`, `nvenc_session_limit`
+/// is `multi_monitor.encoder_session_limit`), still read and required to
+/// agree with them when both are set.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinuxMultiMonitorFile {
+    pub advertise_enabled: Option<bool>,
+    /// Ordered NVIDIA head tokens available to plan against, e.g.
+    /// `["DFP-0", "DFP-1"]`. Empty (the default) means discover heads at
+    /// service startup.
+    pub heads: Vec<String>,
+    pub nvenc_session_limit: Option<u8>,
+    pub allow_software_fallback: Option<bool>,
+}
+
+impl LinuxMultiMonitorFile {
+    /// The earlier keys, for the shared resolution.
+    #[must_use]
+    pub const fn legacy(&self) -> arcen_session::operator_policy::LegacyMultiMonitor {
+        arcen_session::operator_policy::LegacyMultiMonitor {
+            advertise_enabled: self.advertise_enabled,
+            max_monitors: None,
+            nvenc_session_limit: self.nvenc_session_limit,
+            allow_software_fallback: self.allow_software_fallback,
+        }
+    }
+}
+
+/// The effective `multi_monitor_v1` operator gate: the shared
+/// [`arcen_session::operator_policy::MultiMonitorPolicy`] plus the head
+/// roster. Defaults to advertisement enabled with an empty `heads` roster:
+/// the Linux Pier discovers NVIDIA heads automatically at service startup.
+/// Empty `heads` means "discover"; non-empty `heads` is an administrator
+/// override; `advertise_enabled: false` is the administrator off switch.
 /// This gate is the sole production safety switch: the separate, hardcoded
 /// `media::multi_capenc::MULTI_MONITOR_CARRIER_READY` gate is `true` now
 /// that Carrier A is fully wired end to end (see `session::multi_monitor`),
 /// so it no longer withholds anything on its own.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct LinuxMultiMonitorConfig {
     /// Advertisement switch. `false` is an explicit administrator off switch.
     pub advertise_enabled: bool,
@@ -118,11 +150,12 @@ pub struct LinuxMultiMonitorConfig {
     /// Whether monitors that explicitly permit 4:2:0 may use the software
     /// encoder when the NVENC ceiling is exhausted.
     pub allow_software_fallback: bool,
+    /// Operator ceiling on the monitors offered (`multi_monitor.max_monitors`).
+    pub max_monitors: Option<u8>,
     /// The GPU's own heads, set once at start from `heads` (configured, or
     /// found by the start-time NVIDIA discovery): the only names an X server
     /// Arcen creates for a joined console may use. A live console read
     /// replaces `heads` for one connection's offer, never these.
-    #[serde(skip)]
     pub gpu_heads: Vec<String>,
 }
 
@@ -133,6 +166,7 @@ impl Default for LinuxMultiMonitorConfig {
             heads: Vec::new(),
             nvenc_session_limit: None,
             allow_software_fallback: false,
+            max_monitors: None,
             gpu_heads: Vec::new(),
         }
     }
@@ -186,7 +220,14 @@ pub fn load(explicit_path: Option<PathBuf>) -> Result<Option<LoadedConfig>, Stri
     resolve_optional_path(&mut value.platform.session.zoneinfo_root, base);
     resolve_optional_path(&mut value.platform.audio.capture_binary, base);
     resolve_optional_path(&mut value.platform.audio.pactl_binary, base);
-    resolve_optional_path(&mut value.platform.logging.managed_log, base);
+    // The earlier key, as before, relative to the configuration's
+    // directory, now made absolute (`--config pier.json` gave a path
+    // relative to wherever the Pier ran). The common `logging.managed_log`
+    // is checked as written and placed by the shared rules.
+    resolve_optional_path(
+        &mut value.platform.logging.managed_log,
+        &config_directory(&path),
+    );
     resolve_optional_pathbuf(&mut value.platform.deskside.console_xauthority, base);
     for path in &mut value.platform.deskside.input_devices {
         if path.is_relative() {
@@ -194,6 +235,16 @@ pub fn load(explicit_path: Option<PathBuf>) -> Result<Option<LoadedConfig>, Stri
         }
     }
     Ok(Some(LoadedConfig { path, value }))
+}
+
+/// The absolute directory of the configuration file `path`, made absolute
+/// lexically: `pier.json`, `./pier.json` and `../etc/pier.json` all work.
+#[must_use]
+pub fn config_directory(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    absolute
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
 }
 
 fn resolve_optional_pathbuf(value: &mut Option<PathBuf>, base: &Path) {

@@ -165,11 +165,12 @@ pub struct MonitorPipelineSpec {
     /// Stable identity: see `arcen_outputs::windows_topology`'s module documentation.
     pub adapter_luid: AdapterLuid,
     pub target_id: u32,
-    /// Rotation-aware applied on-desktop footprint (`WindowsMonitorPlan::width`/
-    /// `height` — already swapped from the native mode at 90/270 degrees).
-    /// This is the capture/READY geometry; the native pre-rotation mode
-    /// (`mode_width`/`mode_height`) is display-set/recovery-journal only and
-    /// is never copied here.
+    /// The stream: the rotation-aware applied on-desktop footprint
+    /// (`WindowsMonitorPlan::width`/`height`, already swapped from the
+    /// native mode at 90/270 degrees), padded to even
+    /// (`WindowsMonitorPlan::stream_size`, #499). This is the capture/READY
+    /// geometry; the native pre-rotation mode (`mode_width`/`mode_height`)
+    /// is display-set/recovery-journal only and is never copied here.
     pub width: u32,
     pub height: u32,
     pub encoder: Option<EncoderRequest>,
@@ -217,12 +218,13 @@ pub fn build_pipeline_specs(
             adapter_luid: monitor.adapter_luid,
             target_id: monitor.target_id,
             // Capture/READY geometry is the rotation-aware applied footprint
-            // (already swapped from the native mode at 90/270 degrees), not
-            // the pre-rotation `mode_width`/`mode_height` — those remain
-            // display-set/recovery-journal only. See `WindowsMonitorPlan`'s
-            // field docs in `arcen_outputs::windows_topology`.
-            width: monitor.width,
-            height: monitor.height,
+            // (already swapped from the native mode at 90/270 degrees),
+            // padded to even, not the pre-rotation `mode_width`/`mode_height`
+            // — those remain display-set/recovery-journal only. See
+            // `WindowsMonitorPlan`'s field docs in
+            // `arcen_outputs::windows_topology`.
+            width: monitor.stream_size().0,
+            height: monitor.stream_size().1,
             encoder: None,
             codec: None,
             chroma: None,
@@ -369,6 +371,7 @@ pub fn resolve_pipeline_specs(
                 height: spec.height,
                 encoder: spec.encoder.or(template.encoder),
                 cursor_mode: template.cursor_mode,
+                pad_to_even: true,
                 session_log_id: template.session_log_id.clone(),
                 refine: None,
                 canvas: None,
@@ -1063,6 +1066,41 @@ mod tests {
         assert_eq!(resolved[0].config.height, 1_920);
     }
 
+    /// #499: a desktop a row short of the Deck's display is captured padded
+    /// back to the Deck's size, and capenc is asked to pad.
+    #[test]
+    fn a_desktop_one_row_short_is_captured_padded_to_the_decks_size() {
+        let short = WindowsMonitorPlan {
+            width: 2_560,
+            height: 1_439,
+            mode_width: 2_560,
+            mode_height: 1_439,
+            refresh_hz: 59,
+            ..monitor_plan(1, 0, true)
+        };
+        let plan = WindowsTopologyPlan {
+            generation: generation(1),
+            desktop_x: 0,
+            desktop_y: 0,
+            desktop_width: 2_560,
+            desktop_height: 1_439,
+            monitors: vec![short],
+            requires_custom_timing: false,
+        };
+        let specs = build_pipeline_specs(&plan).expect("specs");
+        assert_eq!((specs[0].width, specs[0].height), (2_560, 1_440));
+        let resolved =
+            resolve_pipeline_specs(&specs, &fresh_inventory(&plan), &template()).expect("resolved");
+        assert_eq!(
+            (resolved[0].config.width, resolved[0].config.height),
+            (2_560, 1_440)
+        );
+        assert!(resolved[0].config.pad_to_even);
+        assert!(crate::capenc::Capenc::build_args(&resolved[0].config)
+            .iter()
+            .any(|arg| arg == crate::capenc::PAD_TO_EVEN_ARG));
+    }
+
     #[test]
     fn resolve_pipeline_specs_degrades_mf_depth_and_identity_matrix() {
         let plan = plan(1);
@@ -1282,6 +1320,7 @@ mod tests {
             height: 1_080,
             encoder: Some(EncoderRequest::Auto),
             cursor_mode: CursorMode::Local,
+            pad_to_even: false,
             session_log_id: CorrelationId::from_uuid_v4_bytes([0; 16]),
             refine: None,
             canvas: None,

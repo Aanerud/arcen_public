@@ -34,8 +34,8 @@ use crate::ui::multi_window_activation::{
 };
 use crate::ui::multi_window_runtime::{
     build_plan, live_active_displays, monitor_index_in, viewport_builder_for, viewport_id_for,
-    window_display_id, window_number_for_title, window_title_for, ActiveDisplayInfo,
-    MultiWindowEnterAttempt, MultiWindowEnterPoll, ViewportBindObservation,
+    window_display_id, window_number_for_title, window_title_for, window_visible_for_title,
+    ActiveDisplayInfo, MultiWindowEnterAttempt, MultiWindowEnterPoll, ViewportBindObservation,
 };
 use crate::ui::multi_window_session::ValidatedAppliedTopology;
 use crate::ui::pen_input::{PenInput, PenLink, PenRoute, SharedInputSequence, SharedRegionRuntime};
@@ -1351,6 +1351,10 @@ pub struct ArcenApp {
     secondary_paced_frames:
         BTreeMap<arcen_media::SessionMonitorId, arcen_media::RefreshPacedSlot<DecodedVideoFrame>>,
     secondary_refresh_superseded_pending: BTreeMap<arcen_media::SessionMonitorId, u64>,
+    /// Each secondary monitor's frames the media worker replaced before
+    /// a pass took them, as last seen, so the ones replaced while its
+    /// window could not be seen count as that window's hidden frames.
+    secondary_worker_superseded_seen: BTreeMap<arcen_media::SessionMonitorId, u64>,
     /// Per-frame `(window_number, monitor_id, ViewSize)` for every currently
     /// open secondary viewport, refreshed every `drive_multi_window` call
     /// from that viewport's own `NSWindow` (via
@@ -2357,6 +2361,7 @@ impl ArcenApp {
             secondary_deferred_viewports: BTreeMap::new(),
             secondary_paced_frames: BTreeMap::new(),
             secondary_refresh_superseded_pending: BTreeMap::new(),
+            secondary_worker_superseded_seen: BTreeMap::new(),
             secondary_tablet_targets: Vec::new(),
             pending_viewport_closes: Vec::new(),
             root_pre_entry_snapshot: None,
@@ -2733,10 +2738,20 @@ impl eframe::App for ArcenApp {
                 raw_input.focused,
                 self.active_secondary_keyboard_focus,
             )
-            && self.keyboard.update_focus(false)
         {
-            self.release_remote_keys("focus_out");
-            self.forget_partial_notches();
+            // Read before the edge is taken and the keys are released: the
+            // later `update_viewer_keyboard_focus` sees neither. Single
+            // window only: with several windows this frame's secondary focus
+            // is not known yet (`drive_multi_window` sets it later), so a
+            // move to another monitor's window reads as a total loss here;
+            // `sync_keyboard_focus_across_viewports(None)` notes a real one.
+            if self.keyboard.focused() && !self.multi_window.is_committed() {
+                self.note_system_shortcut_without_tap();
+            }
+            if self.keyboard.update_focus(false) {
+                self.release_remote_keys("focus_out");
+                self.forget_partial_notches();
+            }
         }
         if !matches!(self.screen, AppScreen::InSession)
             || !raw_input.focused
@@ -4540,6 +4555,7 @@ impl ArcenApp {
         self.secondary_deferred_viewports.clear();
         self.secondary_paced_frames.clear();
         self.secondary_refresh_superseded_pending.clear();
+        self.secondary_worker_superseded_seen.clear();
         self.secondary_tablet_targets.clear();
         self.secondary_wheels.clear();
         self.secondary_retained_frames.clear();
@@ -5838,13 +5854,19 @@ impl ArcenApp {
             // what keeps painting the last-known frame on every such repaint
             // -- the frame itself does not need to still be present in the
             // map for that.
-            let frame = self.media.as_ref().and_then(|shared| {
-                shared
-                    .lock()
-                    .expect("media state poisoned")
-                    .secondary_frames
-                    .remove(&monitor_id)
+            let (frame, worker_superseded) = self.media.as_ref().map_or((None, 0), |shared| {
+                let mut state = shared.lock().expect("media state poisoned");
+                let superseded = state
+                    .monitor_media
+                    .get(&monitor_id)
+                    .map_or(0, |counters| counters.presentation_superseded);
+                (state.secondary_frames.remove(&monitor_id), superseded)
             });
+            let worker_superseded_new = worker_superseded.saturating_sub(
+                self.secondary_worker_superseded_seen
+                    .insert(monitor_id, worker_superseded)
+                    .unwrap_or(0),
+            );
             if let Some(frame) = &frame {
                 self.secondary_retained_frames
                     .insert(monitor_id, frame.clone());
@@ -5891,6 +5913,19 @@ impl ArcenApp {
                     window_title_for(monitor_id)
                 }
             };
+            // A window that cannot be seen runs no pass and presents none
+            // of its monitor's frames: they leave session health's
+            // judgement, and the windows that can be seen are judged alone.
+            let window_hidden =
+                already_committed && window_visible_for_title(&title) == Some(false);
+            if window_hidden {
+                if let Some(telemetry) = &self.session_telemetry {
+                    telemetry.record_hidden_window_frames(
+                        u64::from(frame.is_some()).saturating_add(worker_superseded_new),
+                        worker_superseded_new,
+                    );
+                }
+            }
             let builder = {
                 #[cfg(feature = "dev-tools")]
                 if let Some((_, _, tile)) = windowed_tile {
@@ -5977,6 +6012,14 @@ impl ArcenApp {
             };
             let held_wait = slot.wait(now, display_refresh_hz);
             if superseded {
+                // Handed on for a newer frame, as a root presenter's
+                // newest-wins drop is: not lost (the shared health rule
+                // excuses a bunched stream's few). A hidden window's frames
+                // were counted out above.
+                if let Some(telemetry) = self.session_telemetry.as_ref().filter(|_| !window_hidden)
+                {
+                    telemetry.record_presenter_superseded(1);
+                }
                 *self
                     .secondary_refresh_superseded_pending
                     .entry(monitor_id)
@@ -12144,7 +12187,7 @@ impl ArcenApp {
             "keyboard focus sample",
         );
         if lost_focus {
-            self.note_command_tab_without_tap();
+            self.note_system_shortcut_without_tap();
             self.release_pointer_lock("focus_out");
             self.release_remote_keys("focus_out");
             self.forget_partial_notches();
@@ -12990,7 +13033,7 @@ impl ArcenApp {
         self.keyboard_toast_text = Some(text);
     }
 
-    /// Whether the ⌘Tab question was answered for this session: the
+    /// Whether the system-shortcut question was answered for this session: the
     /// app-wide answer, or this connection's when its own switch sends the
     /// system shortcuts. A connection whose own switch keeps them on this
     /// Mac is never asked.
@@ -13002,13 +13045,15 @@ impl ArcenApp {
         }
     }
 
-    /// A session window lost the focus while ⌘ was held, the remote
-    /// computer had the keyboard and no event tap took ⌘Tab: macOS switched
-    /// apps. The first time, the Deck offers to send ⌘Tab to the remote
+    /// A session window lost the focus while ⌘ or ⌃ was held, the remote
+    /// computer had the keyboard and no event tap took the chord: macOS
+    /// acted on it here (⌘Tab switched apps, ⌃← or ⌃→ this Mac's Space,
+    /// ⌃↑ Mission Control; shared `focus_lost_to_system_chord`). The first
+    /// time, the Deck offers to send the system shortcuts to the remote
     /// computer (it needs Accessibility); "Not now" is remembered. A
     /// connection whose own switch sends them, without the permission, is
     /// asked once per connection.
-    fn note_command_tab_without_tap(&mut self) {
+    fn note_system_shortcut_without_tap(&mut self) {
         let tap_takes = self
             .system_shortcut_tap
             .as_ref()
@@ -13021,12 +13066,20 @@ impl ArcenApp {
                 .policy()
                 .takes_system_shortcuts(self.fullscreen)
             && !tap_takes
-            && self.keyboard.command_held()
+            && arcen_input::keyboard::focus_lost_to_system_chord(
+                arcen_input::keyboard::MacTapModifiers {
+                    command: self.keyboard.command_held(),
+                    control: self.keyboard.control_held(),
+                    ..arcen_input::keyboard::MacTapModifiers::default()
+                },
+            )
         {
             self.mac_system_shortcut_offer_pending = true;
             tracing::info!(
                 target: crate::logging::target::INPUT,
-                "command-tab left the session without the event tap; offering it once"
+                command = self.keyboard.command_held(),
+                control = self.keyboard.control_held(),
+                "a system shortcut left the session without the event tap; offering it once"
             );
         }
     }
@@ -18648,6 +18701,78 @@ mod tests {
         app.keyboard.update_focus(true);
         app.keyboard
             .held_keys_insert_for_test(crate::protocol::keymap::QT_KEY_META);
+        app.update_viewer_keyboard_focus(false);
+        assert!(!app.mac_system_shortcut_offer_pending);
+    }
+
+    #[test]
+    fn a_single_window_focus_loss_with_control_or_command_held_offers_once() {
+        // The production path of a single-window session: the root pass's
+        // `raw_input_hook` sees the total focus loss first (and releases
+        // the keys), then `sync_keyboard_focus_across_viewports(None)`.
+        for held in [
+            crate::protocol::keymap::QT_KEY_CTRL,
+            crate::protocol::keymap::QT_KEY_META,
+        ] {
+            let (mut app, _receiver) = app_with_captured_keyboard();
+            app.screen = AppScreen::InSession;
+            app.capture_mac_system_shortcuts = false;
+            app.sync_keyboard_focus_across_viewports(Some(FocusedKeyboardViewport::Root));
+            app.keyboard.held_keys_insert_for_test(held);
+            let mut raw_input = egui::RawInput {
+                focused: false,
+                ..egui::RawInput::default()
+            };
+            eframe::App::raw_input_hook(&mut app, &egui::Context::default(), &mut raw_input);
+            app.sync_keyboard_focus_across_viewports(None);
+            assert!(app.mac_system_shortcut_offer_pending, "{held:#x}");
+            assert_eq!(app.keyboard.held_count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_control_click_into_another_monitors_window_offers_nothing() {
+        // Committed Match My Layout: the root pass's hook runs before
+        // `drive_multi_window` knows this frame's secondary focus, so a
+        // move from root into a secondary reads as a total loss there.
+        let (mut app, _receiver, _validated, _main, _builtin) = drag_test_app();
+        app.screen = AppScreen::InSession;
+        app.keyboard_owner.set_session(true);
+        app.keyboard_owner.set_focused(true);
+        app.keyboard_owner_session = true;
+        app.capture_mac_system_shortcuts = false;
+        app.sync_keyboard_focus_across_viewports(Some(FocusedKeyboardViewport::Root));
+        app.keyboard
+            .held_keys_insert_for_test(crate::protocol::keymap::QT_KEY_CTRL);
+        let mut raw_input = egui::RawInput {
+            focused: false,
+            ..egui::RawInput::default()
+        };
+        eframe::App::raw_input_hook(&mut app, &egui::Context::default(), &mut raw_input);
+        let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
+        app.active_secondary_keyboard_focus = Some(monitor_id);
+        app.sync_keyboard_focus_across_viewports(Some(FocusedKeyboardViewport::Secondary(
+            monitor_id,
+        )));
+        assert!(!app.mac_system_shortcut_offer_pending);
+    }
+
+    #[test]
+    fn control_arrows_without_the_tap_offer_the_system_shortcuts_once() {
+        let (mut app, _receiver) = app_with_captured_keyboard();
+        app.capture_mac_system_shortcuts = false;
+        app.keyboard.update_focus(true);
+        // ⌃ is down (it reached the host), then ⌃→ changes this Mac's Space.
+        app.keyboard
+            .held_keys_insert_for_test(crate::protocol::keymap::QT_KEY_CTRL);
+        app.update_viewer_keyboard_focus(false);
+        assert!(app.mac_system_shortcut_offer_pending);
+        // A focus lost with no ⌘ or ⌃ held (a click on another window)
+        // asks nothing.
+        app.mac_system_shortcut_offer_pending = false;
+        app.keyboard.update_focus(true);
+        app.keyboard
+            .held_keys_insert_for_test(crate::protocol::keymap::QT_KEY_SHIFT);
         app.update_viewer_keyboard_focus(false);
         assert!(!app.mac_system_shortcut_offer_pending);
     }

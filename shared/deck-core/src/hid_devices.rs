@@ -1217,6 +1217,9 @@ pub enum DeviceListing {
 /// Where the component stands, as the list needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentStage {
+    /// This system cannot use the component, or it is not qualified here
+    /// yet; the component's own line says which.
+    Unavailable,
     /// Not installed.
     NotInstalled,
     /// Installed and not running (or waiting for an approval).
@@ -1264,6 +1267,9 @@ pub struct DeviceList {
 #[must_use]
 pub const fn list_line(component: ComponentStage) -> &'static str {
     match component {
+        ComponentStage::Unavailable => {
+            "This computer cannot forward devices; the line above says why."
+        }
         ComponentStage::NotInstalled => "Install the component above to forward a device.",
         ComponentStage::NotRunning => "Forwarding starts once the component above is running.",
         ComponentStage::Running => DEVICE_LIST_LINE,
@@ -1761,7 +1767,11 @@ pub(crate) mod tests {
     fn the_boxes_wait_for_the_component_and_say_what_this_computer_cannot_send() {
         let devices = devices();
         let pad = ForwardChoice::of(&devices[1]);
-        for stage in [ComponentStage::NotInstalled, ComponentStage::NotRunning] {
+        for stage in [
+            ComponentStage::Unavailable,
+            ComponentStage::NotInstalled,
+            ComponentStage::NotRunning,
+        ] {
             let list = device_list(
                 &DeviceListing::Listed(devices.clone()),
                 ListContext {

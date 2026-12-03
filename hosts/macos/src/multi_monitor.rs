@@ -126,9 +126,7 @@ pub enum MultiMonitorOfferWithheld {
 impl std::fmt::Display for MultiMonitorOfferWithheld {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::OperatorDisabled => {
-                formatter.write_str("platform.multi_monitor.advertise_enabled is false")
-            }
+            Self::OperatorDisabled => formatter.write_str("multi_monitor.enabled is false"),
             Self::CaptureUnavailable => {
                 formatter.write_str("this build cannot capture multiple displays concurrently")
             }

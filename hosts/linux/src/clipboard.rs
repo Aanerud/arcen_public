@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! Dedicated-Xorg clipboard policy, bounded relay state, and user-agent supervision.
+//! Linux clipboard eligibility, bounded relay state, and user-agent supervision.
 
 use arcen_media::clipboard::eligibility::{
-    clipboard_eligibility, ClipboardHostFacts, ClipboardIneligible,
+    clipboard_eligibility, ClipboardDesktop, ClipboardHostFacts, ClipboardIneligible,
 };
 use arcen_media::clipboard::{
     ClipboardPolicy, ClipboardRequest, RepeatedCopyFilter, HARD_MAX_CLIPBOARD_BYTES,
@@ -49,8 +49,9 @@ pub(crate) const BRIDGE_FRAME_LIMIT: usize = arcen_protocol::CLIPBOARD_HEADER_SI
 /// How the clipboard reaches a desktop session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardBridgeKind {
-    /// A per-attachment `session-agent --clipboard-agent` child on the
-    /// dedicated Xorg display.
+    /// A per-attachment `session-agent --clipboard-agent` child, as the
+    /// session's user, on its X display (dedicated Xorg or a joined X11
+    /// console).
     X11Child,
     /// The headless Wayland session agent's `arcen-clipboard.sock`.
     WaylandSession,
@@ -70,26 +71,35 @@ impl ClipboardBridgeKind {
 /// The shared eligibility facts of this host's session.
 ///
 /// Dedicated Xorg: authenticated through PAM on the configured session
-/// display. Headless Wayland: authenticated through PAM, its own logind
-/// session, and an agent that proved its compositor clipboard at start.
+/// display. A joined console (ADR 0025): the authenticated account's own
+/// session, on the display its own processes name (proved when it was
+/// joined); one another remote-desktop product owns stays without. Headless
+/// or joined Wayland: an agent that proved its compositor clipboard at start.
 fn host_facts(cfg: &Config, session: Option<&SessionMetadata>) -> ClipboardHostFacts {
     let authenticated = cfg.auth_mode == AuthMode::Pam && session.is_some();
-    let (dedicated_desktop, native_bridge) = match session {
-        Some(session) if session.session_type == "x11" => {
-            (session.display == cfg.session_display, true)
-        }
+    let desktop = |own: bool| match session {
+        Some(session) if session.console_guest => ClipboardDesktop::OtherProductConsole,
+        Some(session) if session.console && own => ClipboardDesktop::JoinedConsole,
+        _ if own => ClipboardDesktop::Dedicated,
+        _ => ClipboardDesktop::Unproven,
+    };
+    let (desktop, native_bridge) = match session {
+        Some(session) if session.session_type == "x11" => (
+            desktop(session.console || session.display == cfg.session_display),
+            true,
+        ),
         Some(session) if session.session_type == "wayland" => (
-            session.wayland.is_some(),
+            desktop(session.wayland.is_some()),
             session
                 .wayland
                 .as_ref()
                 .is_some_and(|ready| ready.clipboard.is_some()),
         ),
-        _ => (false, false),
+        _ => (ClipboardDesktop::Unproven, false),
     };
     ClipboardHostFacts {
         authenticated,
-        dedicated_desktop,
+        desktop,
         unprivileged_user: session.is_some_and(|session| session.uid != 0),
         native_bridge,
     }
@@ -112,8 +122,8 @@ pub fn eligibility(
 }
 
 /// Advertises the exact host policy only for an eligible session, and
-/// disabled otherwise (no-auth, shared display, root, or a Wayland desktop
-/// whose compositor clipboard was not proven).
+/// disabled otherwise (no-auth, shared display, another product's console,
+/// root, or a Wayland desktop whose compositor clipboard was not proven).
 #[must_use]
 pub fn advertised_policy(cfg: &Config, session: Option<&SessionMetadata>) -> ClipboardPolicyMsg {
     let mut message = policy_message(cfg.clipboard_policy);
@@ -936,7 +946,36 @@ pub struct ClipboardAgentProcess {
     stderr: JoinHandle<()>,
 }
 
+/// Stops a clipboard child whose bridge was lost mid-attachment, so it does
+/// not outlive its use. [`ClipboardAgentProcess::shutdown`] still reaps it
+/// at the end of the attachment; until then the unreaped child keeps its
+/// pid (and so its process group id), so the signal cannot reach another
+/// process.
+#[derive(Debug, Clone, Copy)]
+pub struct ClipboardAgentStopper {
+    pid: Option<u32>,
+}
+
+impl ClipboardAgentStopper {
+    pub fn stop(self) {
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.pid {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX)),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+        }
+    }
+}
+
 impl ClipboardAgentProcess {
+    #[must_use]
+    pub fn stopper(&self) -> ClipboardAgentStopper {
+        ClipboardAgentStopper {
+            pid: self.child.id(),
+        }
+    }
+
     pub async fn shutdown(mut self) {
         terminate_child(&mut self.child).await;
         finish_stderr(&mut self.stderr).await;
@@ -1220,6 +1259,54 @@ mod tests {
         assert_eq!(
             advertised_policy(&no_auth, Some(&own)).direction,
             ClipboardDirectionMsg::Disabled
+        );
+    }
+
+    #[test]
+    fn the_accounts_own_x11_console_carries_the_clipboard_and_another_products_does_not() {
+        let cfg = Config {
+            auth_mode: AuthMode::Pam,
+            ..Config::default()
+        };
+        let mut console = session("x11", ":1", 1000);
+        console.console = true;
+        assert_eq!(
+            eligibility(&cfg, Some(&console)),
+            Ok(ClipboardBridgeKind::X11Child)
+        );
+        assert_eq!(
+            advertised_policy(&cfg, Some(&console)),
+            policy_message(cfg.clipboard_policy)
+        );
+        let mut guest = console.clone();
+        guest.console_guest = true;
+        assert_eq!(
+            eligibility(&cfg, Some(&guest)),
+            Err(ClipboardIneligible::OtherProductDesktop)
+        );
+        assert_eq!(
+            advertised_policy(&cfg, Some(&guest)).direction,
+            ClipboardDirectionMsg::Disabled
+        );
+        let mut root = console.clone();
+        root.uid = 0;
+        assert_eq!(
+            eligibility(&cfg, Some(&root)),
+            Err(ClipboardIneligible::PrivilegedUser)
+        );
+        let no_auth = Config {
+            auth_mode: AuthMode::None,
+            ..Config::default()
+        };
+        assert_eq!(
+            eligibility(&no_auth, Some(&console)),
+            Err(ClipboardIneligible::NotAuthenticated)
+        );
+        let mut wayland_console = wayland_session(true);
+        wayland_console.console = true;
+        assert_eq!(
+            eligibility(&cfg, Some(&wayland_console)),
+            Ok(ClipboardBridgeKind::WaylandSession)
         );
     }
 

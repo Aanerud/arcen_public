@@ -507,10 +507,12 @@ pub fn run(
             let superseded = leases.superseded.load(Ordering::Relaxed);
             let canvas_on = encoder.is_canvas();
             let state = encoder.governor_state();
+            let loop_stats = encoder.take_stats();
             log(&format!(
                 "enc_fps={emitted} source_fps={} source_superseded={} kbps={} \
                  keyframes={keyframes} backend={} capture_backend=pipewire copy_path={} route={} \
-                 served={} fps_ceiling={} want_idr={} damage_source=pipewire_meta cursor={} {}",
+                 served={} fps_ceiling={} want_idr={} damage_source=pipewire_meta cursor={} \
+                 busy_ms={} {}",
                 // The rate the Pier's governor judges the encoder against:
                 // pictures the compositor delivered (it delivers only on a
                 // change), including those superseded while the loop was busy.
@@ -524,7 +526,11 @@ pub fn run(
                 plan.fps,
                 control.idr_pending(),
                 cursor.token(),
-                encoder.take_stats().line(canvas_on, state),
+                // The encode loop's working time: the governor's proof that
+                // the CPU encoder, not the compositor's cadence, kept the
+                // rate down.
+                crate::busy_ms(&[loop_stats.tick_ms_sum]),
+                loop_stats.line(canvas_on, state),
             ));
             superseded_seen = superseded;
             total_emitted += emitted;

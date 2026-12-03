@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! Pure NVIDIA Xorg output discovery parsing and ranking.
+//! Pure NVIDIA Xorg output discovery parsing and ranking, and the driver's
+//! own map from a head's type-based name to its `RandR` output name.
 //!
 //! Linux Piers collect the raw facts from an NVIDIA Xorg log; this module owns
 //! the portable interpretation: find `DFP-N` outputs, remember connection
 //! state and maximum pixel clock, then choose the highest-clocked heads for a
-//! multi-display session.
+//! multi-display session. A Pier that verifies what an X server it started
+//! applied matches `RandR` outputs to those heads only through
+//! [`NvidiaRandrNames`], built from the names the driver reports.
 
 use std::collections::BTreeMap;
 
@@ -121,6 +124,144 @@ pub fn choose_nvidia_xorg_heads(log: &str, limit: usize) -> Vec<String> {
     rank_nvidia_xorg_heads(&parse_nvidia_xorg_outputs(log), limit)
 }
 
+/// Longest display device name the driver's names are accepted at: a
+/// `DisplayPort` 1.2 branch adds a port address (`DP-2.1.1`), never more.
+pub const MAX_NVIDIA_DISPLAY_NAME_BYTES: usize = 64;
+
+/// One NVIDIA display device as the driver itself names it: the type-based
+/// name an Xorg configuration uses (`DFP-2`) and the `RandR` output name the
+/// driver gives the same device (`DP-2`, `HDMI-0`, `DVI-D-2`).
+///
+/// The driver chooses both names. The type-based index follows the
+/// connector and protocol (a dual-mode `DisplayPort` connector has a DP and
+/// a TMDS device); the `RandR` name follows the connector type and its own
+/// index.
+/// Neither can be derived from the other, so a Pier reads both from the
+/// driver (NV-CONTROL's `NV_CTRL_STRING_DISPLAY_NAME_TYPE_ID` and
+/// `NV_CTRL_STRING_DISPLAY_NAME_RANDR`) and never guesses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvidiaDisplayDevice {
+    pub type_name: String,
+    pub randr_output: String,
+}
+
+/// Why the driver's display device names cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NvidiaDisplayNamesError {
+    /// The driver named no display device.
+    Empty,
+    /// A name is empty, too long, or not printable ASCII without spaces.
+    MalformedName(String),
+    /// Two devices share a type-based name.
+    DuplicateTypeName(String),
+    /// Two devices share a `RandR` output name.
+    DuplicateRandrOutput(String),
+}
+
+impl core::fmt::Display for NvidiaDisplayNamesError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("the NVIDIA driver named no display device"),
+            Self::MalformedName(name) => {
+                write!(
+                    formatter,
+                    "the NVIDIA driver gave a malformed display name {name:?}"
+                )
+            }
+            Self::DuplicateTypeName(name) => write!(
+                formatter,
+                "the NVIDIA driver gave two display devices the type-based name {name:?}"
+            ),
+            Self::DuplicateRandrOutput(name) => write!(
+                formatter,
+                "the NVIDIA driver gave two display devices the RandR output name {name:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NvidiaDisplayNamesError {}
+
+/// The driver's own map from each display device's type-based name to its
+/// `RandR` output name, one to one.
+///
+/// This is how a `RandR` output is matched to a head a Pier planned by its
+/// type-based name: only the name the driver gives that head counts, and a
+/// head or output the driver did not name matches nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvidiaRandrNames {
+    by_type_name: BTreeMap<String, String>,
+}
+
+impl NvidiaRandrNames {
+    /// Takes the driver's devices, refusing an answer that is not a one to
+    /// one map of well-formed names.
+    ///
+    /// # Errors
+    ///
+    /// [`NvidiaDisplayNamesError`] when no device is named, a name is
+    /// malformed, or a type-based or `RandR` name is given twice.
+    pub fn from_driver(
+        devices: impl IntoIterator<Item = NvidiaDisplayDevice>,
+    ) -> Result<Self, NvidiaDisplayNamesError> {
+        let mut by_type_name = BTreeMap::new();
+        let mut outputs = std::collections::BTreeSet::new();
+        for device in devices {
+            for name in [&device.type_name, &device.randr_output] {
+                if !well_formed_display_name(name) {
+                    return Err(NvidiaDisplayNamesError::MalformedName(name.clone()));
+                }
+            }
+            if !outputs.insert(device.randr_output.clone()) {
+                return Err(NvidiaDisplayNamesError::DuplicateRandrOutput(
+                    device.randr_output,
+                ));
+            }
+            if by_type_name.contains_key(&device.type_name) {
+                return Err(NvidiaDisplayNamesError::DuplicateTypeName(device.type_name));
+            }
+            by_type_name.insert(device.type_name, device.randr_output);
+        }
+        if by_type_name.is_empty() {
+            return Err(NvidiaDisplayNamesError::Empty);
+        }
+        Ok(Self { by_type_name })
+    }
+
+    /// The `RandR` output name the driver gives `head` (`DFP-N`), if it
+    /// named that head at all.
+    #[must_use]
+    pub fn randr_output(&self, head: &str) -> Option<&str> {
+        self.by_type_name.get(head).map(String::as_str)
+    }
+
+    /// Whether `RandR` output `output` is the display device the driver
+    /// calls `head`.
+    #[must_use]
+    pub fn is_head(&self, head: &str, output: &str) -> bool {
+        self.randr_output(head) == Some(output)
+    }
+}
+
+impl core::fmt::Display for NvidiaRandrNames {
+    /// `DFP-0=DP-0, DFP-1=DP-1`, for logs.
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (index, (head, output)) in self.by_type_name.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str(", ")?;
+            }
+            write!(formatter, "{head}={output}")?;
+        }
+        Ok(())
+    }
+}
+
+fn well_formed_display_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NVIDIA_DISPLAY_NAME_BYTES
+        && name.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 fn extract_dfp_token(line: &str) -> Option<(String, usize)> {
     let start = line.find("DFP-")?;
     let digit_start = start + "DFP-".len();
@@ -234,6 +375,56 @@ mod tests {
             [ 1.0] (--) NVIDIA(GPU-0): DFP-1: 165.0 MHz maximum pixel clock
         ";
         assert_eq!(choose_nvidia_xorg_heads(excerpt, 4), ["DFP-1"]);
+    }
+
+    #[test]
+    fn the_drivers_display_names_map_one_to_one_or_not_at_all() {
+        let device = |type_name: &str, randr_output: &str| NvidiaDisplayDevice {
+            type_name: type_name.to_owned(),
+            randr_output: randr_output.to_owned(),
+        };
+        // A board whose HDMI connector is the third DFP: its index says
+        // nothing about its RandR name, only the driver does.
+        let names = NvidiaRandrNames::from_driver([
+            device("DFP-0", "DP-0"),
+            device("DFP-1", "DP-1"),
+            device("DFP-2", "HDMI-0"),
+        ])
+        .expect("names");
+        assert!(names.is_head("DFP-2", "HDMI-0"));
+        assert!(!names.is_head("DFP-2", "DP-2"));
+        assert!(!names.is_head("DFP-3", "DP-3"));
+        assert_eq!(names.randr_output("DFP-9"), None);
+        assert_eq!(names.to_string(), "DFP-0=DP-0, DFP-1=DP-1, DFP-2=HDMI-0");
+
+        assert_eq!(
+            NvidiaRandrNames::from_driver([]),
+            Err(NvidiaDisplayNamesError::Empty)
+        );
+        assert_eq!(
+            NvidiaRandrNames::from_driver([device("DFP-0", "DP-0"), device("DFP-1", "DP-0")]),
+            Err(NvidiaDisplayNamesError::DuplicateRandrOutput(
+                "DP-0".to_owned()
+            ))
+        );
+        assert_eq!(
+            NvidiaRandrNames::from_driver([device("DFP-0", "DP-0"), device("DFP-0", "DP-1")]),
+            Err(NvidiaDisplayNamesError::DuplicateTypeName(
+                "DFP-0".to_owned()
+            ))
+        );
+        for bad in [
+            "",
+            "DP 0",
+            "DP-0\n",
+            &"D".repeat(MAX_NVIDIA_DISPLAY_NAME_BYTES + 1),
+        ] {
+            assert_eq!(
+                NvidiaRandrNames::from_driver([device("DFP-0", bad)]),
+                Err(NvidiaDisplayNamesError::MalformedName(bad.to_owned())),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

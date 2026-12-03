@@ -62,6 +62,25 @@ pub const fn windows_ccd_mode_plan(
     }
 }
 
+/// The desktop source a native target timing of `target_width` by
+/// `target_height` shows, the inverse of [`windows_ccd_mode_plan`]: a
+/// physical panel turned a quarter shows its landscape timing as a portrait
+/// source.
+#[must_use]
+pub const fn windows_ccd_source_of_target(
+    target_width: u32,
+    target_height: u32,
+    rotation: Rotation,
+    output_kind: WindowsCcdOutputKind,
+) -> (u32, u32) {
+    match (output_kind, rotation) {
+        (WindowsCcdOutputKind::PhysicalPanel, Rotation::Degrees90 | Rotation::Degrees270) => {
+            (target_height, target_width)
+        }
+        _ => (target_width, target_height),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AdminHeadlessMode {
     #[default]

@@ -58,6 +58,42 @@ arcen_gui_uids() {
   ps -axo uid=,comm= | awk '$2 ~ /\/loginwindow$|^loginwindow$/ { print $1 }' | sort -un
 }
 
+# The login window is a launchd session of its own, and it is not `gui/0`:
+# launchd names that domain `loginwindow` (`launchctl procinfo` on its agent
+# reads `domain = loginwindow/<pid of loginwindow>`, and `launchctl print
+# loginwindow/<label>` reaches the job; macOS 26.7). The agent's
+# `LimitLoadToSessionType LoginWindow` puts it there, with `KeepAlive`. Booting
+# out only `gui/<uid>` left that job loaded, so killing its process made launchd
+# start it again from the deleted bundle and the uninstaller reported it as
+# still running (#518).
+ARCEN_LOGINWINDOW_DOMAIN="loginwindow"
+
+# Whether launchd has a login-window session: nobody signed in at the console,
+# or the login window shown over Fast User Switching. Needs root.
+arcen_loginwindow_session() {
+  launchctl print "$ARCEN_LOGINWINDOW_DOMAIN" >/dev/null 2>&1
+}
+
+# Whether root itself is signed in at the GUI (the root account enabled and
+# used). Its session is `gui/0`; the login window's session never is, so at the
+# login window this domain does not exist.
+arcen_root_gui_session() {
+  launchctl print gui/0 >/dev/null 2>&1
+}
+
+# Whether nobody is signed in at all: the console belongs to the login window,
+# no graphical session is anybody's, and root has none either. Only then is
+# restarting the login window harmless; with a session behind it, it is never
+# done.
+arcen_nobody_signed_in() {
+  local uid
+  [ "$(stat -f%Su /dev/console 2>/dev/null)" = "root" ] || return 1
+  for uid in $(arcen_gui_uids); do
+    [ "$uid" -eq 0 ] || return 1
+  done
+  ! arcen_root_gui_session
+}
+
 # Stops a job and never disables it. `launchctl disable` persists in launchd's
 # own database, outlives the plist and the uninstall, and makes the next
 # install's bootstrap fail with an error that names neither.
@@ -65,14 +101,78 @@ arcen_bootout() {
   launchctl bootout "$1" >/dev/null 2>&1 || true
 }
 
+# Every launchd target an Arcen job, current or legacy, can be loaded as.
+arcen_job_targets() {
+  local uid label
+  for uid in $(arcen_gui_uids); do
+    # Root's loginwindow is normally the login window's session, which has no
+    # gui/0; it is root's own only when root is signed in.
+    [ "$uid" -eq 0 ] && ! arcen_root_gui_session && continue
+    for label in "$ARCEN_AGENT_LABEL" "$ARCEN_LEGACY_AGENT_LABEL"; do
+      echo "gui/$uid/$label"
+    done
+  done
+  for label in "$ARCEN_AGENT_LABEL" "$ARCEN_LEGACY_AGENT_LABEL"; do
+    echo "$ARCEN_LOGINWINDOW_DOMAIN/$label"
+  done
+  for label in "$ARCEN_SERVICE_LABEL" "$ARCEN_LEGACY_SERVICE_LABEL" "$ARCEN_LEGACY_TZ_HELPER_LABEL"; do
+    echo "system/$label"
+  done
+}
+
+# Every Arcen job launchd still has loaded, in any domain. Empty when none is.
+#
+# Asked twice: by the targets above, and from launchd's own dump of every
+# domain, which needs no way to address a domain. A job left in the login
+# window's session by a launchctl that cannot name it, or waiting to respawn
+# a program that is gone, appears there as `loginwindow/<pid>/<label>`.
+arcen_loaded_jobs() {
+  local target
+  {
+    while IFS= read -r target; do
+      launchctl print "$target" >/dev/null 2>&1 && echo "$target"
+    done < <(arcen_job_targets)
+    launchctl dumpstate 2>/dev/null | awk -v labels="$ARCEN_AGENT_LABEL $ARCEN_LEGACY_AGENT_LABEL \
+$ARCEN_SERVICE_LABEL $ARCEN_LEGACY_SERVICE_LABEL $ARCEN_LEGACY_TZ_HELPER_LABEL" '
+      BEGIN { split(labels, list, " "); for (i in list) arcen[list[i]] = 1 }
+      /^[^ \t]+ = \{$/ { n = split($1, part, "/"); if (n > 1 && (part[n] in arcen)) print $1 }'
+  } | sort -u
+  return 0
+}
+
 arcen_stop_service_and_agents() {
   local uid
   for uid in $(arcen_gui_uids); do
+    [ "$uid" -eq 0 ] && ! arcen_root_gui_session && continue
     arcen_bootout "gui/$uid/$ARCEN_AGENT_LABEL"
     arcen_bootout "gui/$uid/$ARCEN_LEGACY_AGENT_LABEL"
   done
+  arcen_bootout "$ARCEN_LOGINWINDOW_DOMAIN/$ARCEN_AGENT_LABEL"
+  arcen_bootout "$ARCEN_LOGINWINDOW_DOMAIN/$ARCEN_LEGACY_AGENT_LABEL"
   arcen_bootout "system/$ARCEN_SERVICE_LABEL"
   arcen_bootout "system/$ARCEN_LEGACY_SERVICE_LABEL"
+}
+
+# Restarts the login window, which ends its launchd session and every job in
+# it; the new session loads whatever /Library/LaunchAgents then holds. Only
+# when nobody is signed in: there is nothing to lose then, and never otherwise.
+# Only root's loginwindow is signalled (a signed-in user's runs as that user),
+# and the question is asked again just before the signal, so a sign-in in
+# between is not ended. Returns once the old loginwindow is gone (at most 10 s).
+arcen_restart_login_window() {
+  local old pid _
+  arcen_nobody_signed_in || return 1
+  old="$(pgrep -U 0 -x loginwindow 2>/dev/null | tr '\n' ' ')"
+  [ -n "$old" ] || return 1
+  arcen_nobody_signed_in || return 1
+  for pid in $old; do kill "$pid" 2>/dev/null || true; done
+  for pid in $old; do
+    for _ in $(seq 1 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+  done
+  return 0
 }
 
 # Stops every Arcen job in every domain, current and legacy.
