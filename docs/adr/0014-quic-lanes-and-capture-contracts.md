@@ -934,6 +934,11 @@ Recorded with the per-desktop X11 depth; written down at release.
    with Grading or HDR, or have the host pinned to depth 30.
 3. **Compatibility.** Additive; absent from every older host, and an older
    Deck ignores it.
+4. **Later use (2026-12-03).** The Linux Pier also sends `SDR_DESKTOP_DETAIL`
+   with `reason = sdr_source` when an HDR request is served as Grading on an
+   SDR Xorg desktop (shared `DesktopPlan::hdr_withheld`), and a Wayland
+   record's reason without a detail when it serves Grading or HDR as another
+   preset (#532).
 
 ## Amendment 16 (2026-10-20): desktop admission requires polkit to treat the session as remote
 

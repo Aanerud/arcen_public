@@ -127,6 +127,20 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   more (`drift_response`), and proves the colour state held by adapter LUID
   and target id, since `\\.\DISPLAYn` names can change. Never start input or
   capture on a desktop the plan does not describe.
+- The agent samples the desktop Windows composed (`composed_desktop.rs`,
+  GDI sample of each monitor; shared `arcen_outputs::composed_desktop`,
+  #553) just before the session changes a display (`PendingBaseline`, read
+  before an earlier session's journal is replayed, since that replay is a
+  display change too) and again once the displays are set, before capture
+  starts. Black means at least 99 % of samples at zero on every monitor,
+  never merely dark. Only a desktop lit before and black for the whole
+  `BLACK_SETTLE` after, with Explorer running, gets `WM_DISPLAYCHANGE` to
+  every top-level window and an `error` the field log keeps; one already
+  black before (a black wallpaper, a black full-screen app) is never acted
+  on. A lit desktop costs one monitor's sample on each side. Never loosen
+  "black" to dark, never act without a lit baseline, never restart Explorer
+  from the Pier (it holds the user's file operations), and keep the watch
+  inside `AGENT_SETUP`.
 - Keep pre-provision NVIDIA EDID recovery armed for the complete display lease
   and restore it after normal attachment teardown. A remote request must not
   leave persistent display identity or HDR state behind.
@@ -156,6 +170,12 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   finds its session locked unlocks it through the Credential Provider with
   its own credential (`settle_taken_over_session`), as a sign-in to a
   locked session does; it is refused only when the session changed hands.
+  A sign-in that binds the account's session unlocked while a secure
+  desktop has its input (Ctrl+Alt+Del, UAC, sign-in UI; shared
+  `DepartureScreen::locks_before_join`, read with `read_departure_screen`
+  once the display permit is held) locks it first and enters it at the lock
+  screen the same way (`enter_off_secure_desktop`, #543); it never starts an
+  agent on a secure desktop, where Windows refuses its displays.
   A first-login or unlock that fails after its credential was dispatched to
   the Credential Provider (`first_login_may_still_complete`: an
   unacknowledged push, `SessionTimeout`, `SessionProbe`; never a refusal
@@ -196,7 +216,8 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   its journals armed (`leave_to_service`; its watchdog likewise,
   `RestoreOutcome::LeftToService`) without a `DISPLAY_RESTORE_FAILED`. On a
   secure desktop over the unlocked session (shared `DeskExit::LockThenLeave`)
-  it first locks the session itself, holding the dark desk and its hooks
+  it first locks the session itself (`leave_desk`: lock, displays, then the
+  desk, #545), holding the dark desk and its hooks
   (`DESK_EXIT_LOCK_BUDGET`), and so does the watchdog. A hand-back that finds
   a journal while the session reads off its own desktop locks first and
   replays it behind the lock, without the journal wait (#529). The service
@@ -208,7 +229,13 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   `hold_desk_until_locked` (`windows_session::lock_own_session`, shared
   `lock_wait`) before it restores the desk or shuts the hooks; and a hand-back
   whose agent had already gone keeps asking under `required`
-  (`keep_locking_required`).
+  (`keep_locking_required`). The agent keeps its broker channel through
+  that exit (`hold_desk_reporting`): it reports
+  `AgentAttachmentState::HoldsDesk` and answers the detach, so the broker
+  holds and locks as for any lock-first hand-back. Under `required` the
+  broker never ends an agent that did not confirm the desk before the
+  session locks (shared `lock_wait::agent_end`, `lock_before_ending_agent`);
+  only a stop or a shutdown ends it first (#585).
 - A lost transport's hold (`relay_resumable_client_and_agent`) runs the shared
   `held_lock::HOLD_STEPS`: detach the agent, lock the session, then watch it
   with `observe_held` (locked or not, still the Deck's). A resume of a locked
@@ -216,6 +243,15 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   and the hold continues for the password sign-in, which unlocks through the
   credential provider and takes the hold over. A held agent skips the hook
   canary while its own session is locked (`held_lock::DeskInputProof`).
+  The broker's detach can reach the agent before the Deck's `client_hello`
+  or `quality_settings` (the Deck left during the handshake, and its hello
+  will never come). The agent's handshake reader
+  (`recv_attachment_handshake`) therefore applies it at once: the
+  attachment ends held, exactly as a detach while streaming does. It passes
+  over the lane relay's own `key_reset_modifiers` and `request_full_frame`
+  (shared `arcen_transport::quic::moot_before_streaming`), which a lane
+  that ends before the hello sends. Never let a broker or relay record fail
+  the handshake, and never keep it waiting for a hello.
 - A broker that dies while attached (ADR 0025 §4, shared
   `console_session::owner_death`): `owner_guard::OwnerGuard` is armed for
   every attachment and released only after `hand_back_session`. It starts

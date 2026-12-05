@@ -146,6 +146,17 @@ pub enum ServiceMessage {
         #[serde(default)]
         session: u64,
     },
+    /// Sent to a *parked* agent of the account a Deck signed in through the
+    /// streamed sign-in screen (`console_session::streamed_sign_in`): hold
+    /// that sign-in as a hand-over, which a Deck of the account takes over
+    /// and which locks the session after `time_left_ms` (at once for 0),
+    /// answer with [`AgentMessage::SignInHeld`] and park again. An agent
+    /// already serving a Deck leaves the session to that attachment. Old
+    /// agents end the parking connection on it.
+    HoldSignIn {
+        /// What is left of the hand-over's guard, in milliseconds.
+        time_left_ms: u64,
+    },
     /// The registration was refused; the service closes the connection.
     Refused {
         /// Why, in words an operator can act on.
@@ -166,12 +177,13 @@ pub enum ServiceMessage {
 
 impl ServiceMessage {
     /// Every `type` this enum is tagged with.
-    pub const TYPES: [&'static str; 7] = [
+    pub const TYPES: [&'static str; 8] = [
         "registered",
         "attach",
         "path_signal",
         "video_released",
         "sign_out",
+        "hold_sign_in",
         "refused",
         "incumbent_proof",
     ];
@@ -214,6 +226,13 @@ pub enum AgentMessage {
     SignOutRequested {
         /// The native status of the request.
         status: i32,
+    },
+    /// The answer to [`ServiceMessage::HoldSignIn`]: whether the agent holds
+    /// the hand-over (`false`: a Deck it already serves keeps the session,
+    /// or this agent serves no signed-in account).
+    SignInHeld {
+        /// The hand-over is held.
+        held: bool,
     },
     /// Sent on an attached Deck's stream before its `auth_result`, to the
     /// service only: the Deck authenticated as the account whose Deck holds
@@ -413,6 +432,9 @@ mod tests {
                 released: 2,
             },
             ServiceMessage::SignOut { session: 7 },
+            ServiceMessage::HoldSignIn {
+                time_left_ms: 18_000,
+            },
             ServiceMessage::Refused {
                 reason: "no".to_string(),
             },

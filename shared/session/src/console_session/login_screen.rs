@@ -26,6 +26,15 @@
 //! seat — Arcen never switches anybody away. The Linux Pier gathers the
 //! facts (logind sessions, the login screen session's processes) and asks
 //! logind to activate the session.
+//!
+//! A login screen GDM has finished can also be kept by a process that
+//! outlived its X server (an `ibus-daemon`): logind keeps a finished
+//! session's processes while it is not told to kill them, so the session
+//! stays `closing` and the display manager's account manager runs on. GDM
+//! leaves it so after a sign-in at the desk as after Arcen's (#569).
+//! [`lingering_login_screens`] finds those login screens, and the Pier
+//! signals each one's own scope ([`LEFTOVER_SIGNALS`]); logind ignores
+//! `TerminateSession` for a session that is already closing.
 
 use std::time::{Duration, Instant};
 
@@ -184,6 +193,115 @@ impl StalledLoginScreens {
 #[must_use]
 pub fn finished_but_lingering(fact: &ConsoleSessionFact, leader_alive: bool) -> bool {
     fact.seat == CONSOLE_SEAT && fact.class == "greeter" && fact.state == "closing" && !leader_alive
+}
+
+/// The login screens on the console seat that are finished but kept by
+/// processes they left behind ([`finished_but_lingering`]), whichever
+/// sign-in finished them: GDM finishes a login screen the same way after a
+/// sign-in at the desk as after Arcen's, and logind keeps any process that
+/// outlives the login screen's X server in its scope while it does not
+/// kill a finished session's processes (`KillUserProcesses=no`, the
+/// default) (#569). `leader_running` says whether a session's leader
+/// process still runs (a zombie does not).
+#[must_use]
+pub fn lingering_login_screens(
+    sessions: &[ConsoleSessionFact],
+    leader_running: impl Fn(u32) -> bool,
+) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|fact| {
+            finished_but_lingering(fact, fact.leader != 0 && leader_running(fact.leader))
+        })
+        .map(|fact| fact.id.clone())
+        .collect()
+}
+
+/// How the processes a finished login screen left behind are ended: the
+/// login screen session's own scope is signalled (logind's `KillSession`),
+/// politely first. Never logind's `TerminateSession`: logind ignores it for
+/// a session that is already closing (systemd's `session_stop` returns
+/// early while the session is stopping), so the leftovers stayed (#569).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftoverSignal {
+    /// Asked to end.
+    Terminate,
+    /// Still running after [`LEFTOVER_GRACE`]: killed.
+    Kill,
+}
+
+impl LeftoverSignal {
+    /// The signal's name, as `loginctl kill-session --signal=` takes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Terminate => "SIGTERM",
+            Self::Kill => "SIGKILL",
+        }
+    }
+}
+
+/// The signals, in order, that end a finished login screen's leftovers.
+pub const LEFTOVER_SIGNALS: [LeftoverSignal; 2] = [LeftoverSignal::Terminate, LeftoverSignal::Kill];
+
+/// How long leftovers asked to end may take before the next signal.
+pub const LEFTOVER_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a login screen stays finished with processes left in it before
+/// the Pier's watch ends them: GDM's own teardown takes well under a
+/// second, so only processes that outlived it are touched.
+pub const LINGER_GRACE: Duration = Duration::from_secs(6);
+
+/// How often the Pier's watch tries again to end the leftovers of one
+/// finished login screen, and how many times at most.
+pub const LINGER_RETRY_AFTER: Duration = Duration::from_secs(30);
+const LINGER_ATTEMPTS: u32 = 3;
+
+#[derive(Debug)]
+struct Lingering {
+    id: String,
+    since: Instant,
+    attempts: u32,
+    last_attempt: Option<Instant>,
+}
+
+/// The Pier's memory of finished login screens kept by leftovers, between
+/// its looks at the console: each is ended once it has lingered for
+/// [`LINGER_GRACE`], and tried again at most a few times.
+#[derive(Debug, Default)]
+pub struct LingeringLoginScreens {
+    seen: Vec<Lingering>,
+}
+
+impl LingeringLoginScreens {
+    /// One look, with the ids [`lingering_login_screens`] gave now: the
+    /// login screens whose leftovers are to be ended now.
+    pub fn observe(&mut self, lingering: &[String], now: Instant) -> Vec<String> {
+        self.seen.retain(|seen| lingering.contains(&seen.id));
+        for id in lingering {
+            if !self.seen.iter().any(|seen| &seen.id == id) {
+                self.seen.push(Lingering {
+                    id: id.clone(),
+                    since: now,
+                    attempts: 0,
+                    last_attempt: None,
+                });
+            }
+        }
+        let mut due = Vec::new();
+        for seen in &mut self.seen {
+            let ripe = now.saturating_duration_since(seen.since) >= LINGER_GRACE;
+            let retry = seen
+                .last_attempt
+                .is_none_or(|last| now.saturating_duration_since(last) >= LINGER_RETRY_AFTER);
+            if ripe && retry && seen.attempts < LINGER_ATTEMPTS {
+                seen.attempts += 1;
+                seen.last_attempt = Some(now);
+                due.push(seen.id.clone());
+            }
+        }
+        due
+    }
 }
 
 #[cfg(test)]
@@ -373,5 +491,78 @@ mod tests {
             &session("12", "user", "closing", false),
             false
         ));
+    }
+
+    /// #569: whichever sign-in finished it (at the desk or Arcen's), a
+    /// closing login screen whose worker has exited is lingering; a user's
+    /// closing session, a login screen still running, or one whose worker
+    /// still runs (GDM is still finishing it) never is.
+    #[test]
+    fn every_finished_login_screen_with_leftovers_is_found_and_nothing_else() {
+        let mut worker_running = session("c4", "greeter", "closing", false);
+        worker_running.leader = 41;
+        let mut finished = session("c5", "greeter", "closing", false);
+        finished.leader = 51;
+        let mut no_leader = session("c6", "greeter", "closing", false);
+        no_leader.leader = 0;
+        let mut user_closing = session("12", "user", "closing", false);
+        user_closing.leader = 61;
+        let mut remote = session("c7", "greeter", "closing", false);
+        remote.leader = 71;
+        remote.seat = String::new();
+        let sessions = [
+            worker_running,
+            finished,
+            no_leader,
+            user_closing,
+            remote,
+            session("c8", "greeter", "active", true),
+        ];
+        assert_eq!(
+            lingering_login_screens(&sessions, |pid| pid == 41),
+            vec!["c5".to_owned(), "c6".to_owned()]
+        );
+    }
+
+    #[test]
+    fn leftovers_are_asked_to_end_before_they_are_killed() {
+        assert_eq!(
+            LEFTOVER_SIGNALS.map(LeftoverSignal::name),
+            ["SIGTERM", "SIGKILL"]
+        );
+    }
+
+    #[test]
+    fn the_watch_ends_leftovers_only_after_the_grace_and_retries_a_few_times() {
+        let start = Instant::now();
+        let mut watch = LingeringLoginScreens::default();
+        let lingering = vec!["c4".to_owned()];
+        // GDM's own teardown is not raced.
+        assert!(watch.observe(&lingering, start).is_empty());
+        assert!(
+            watch
+                .observe(&lingering, start + LINGER_GRACE / 2)
+                .is_empty()
+        );
+        assert_eq!(watch.observe(&lingering, start + LINGER_GRACE), lingering);
+        assert!(
+            watch
+                .observe(&lingering, start + LINGER_GRACE * 2)
+                .is_empty()
+        );
+        let mut at = start + LINGER_GRACE;
+        for _ in 1..LINGER_ATTEMPTS {
+            at += LINGER_RETRY_AFTER;
+            assert_eq!(watch.observe(&lingering, at), lingering);
+        }
+        assert!(
+            watch
+                .observe(&lingering, at + LINGER_RETRY_AFTER)
+                .is_empty()
+        );
+        // One that finished meanwhile is forgotten; seen again, it starts over.
+        assert!(watch.observe(&[], at).is_empty());
+        assert!(watch.observe(&lingering, at).is_empty());
+        assert_eq!(watch.observe(&lingering, at + LINGER_GRACE), lingering);
     }
 }

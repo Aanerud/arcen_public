@@ -284,6 +284,18 @@ pub enum CompositorColour {
     ForcedHdr,
 }
 
+impl CompositorColour {
+    /// The colour state a desktop started in this way composes in.
+    #[must_use]
+    pub const fn composition(self) -> arcen_media::video::compositor_fidelity::DesktopComposition {
+        use arcen_media::video::compositor_fidelity::DesktopComposition;
+        match self {
+            Self::Default => DesktopComposition::Sdr,
+            Self::ForcedHdr => DesktopComposition::Wide,
+        }
+    }
+}
+
 impl HeadlessStack {
     /// Creates the private runtime directory and starts the bus,
     /// `PipeWire`, `WirePlumber` and the compositor with exactly `outputs`,

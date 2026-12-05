@@ -51,6 +51,14 @@ pub struct LinuxSessionConfig {
     /// starts for an account that never chose one; absent: the account's
     /// template value (ADR 0025).
     pub default_desktop: Option<String>,
+    /// The configuration file of another remote-desktop product's agent:
+    /// without `default_desktop`, accounts without a choice get the desktop
+    /// that agent starts (ADR 0025 parity).
+    pub default_desktop_from: Option<String>,
+    /// The X display (`:N`) Arcen's own login sessions take when it is
+    /// free, so site scripts that pin `DISPLAY` find the desktop (#581);
+    /// absent: the lowest free number.
+    pub login_display: Option<String>,
     pub display: Option<String>,
     pub gpu_head: Option<String>,
     pub xorg_bin: Option<String>,

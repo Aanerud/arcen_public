@@ -617,36 +617,104 @@ impl ResumeHoldEnd {
 /// the Deck's resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalAttachmentEnd {
-    /// The Deck closed the connection (an explicit disconnect).
+    /// The Deck closed the connection (an explicit disconnect: the user
+    /// quit the Deck).
     ClientClosed,
     /// The host's capture or encode could not continue (a failed capture
     /// replacement, a resize that could not be served): nothing the user
     /// chose, and no evidence the desktop itself is gone.
     HostMediaFailure,
-    /// Anything else: a protocol violation, the Pier stopping, a resume
-    /// authority failure, lost input, another product taking a console.
+    /// The Pier is stopping; its desktops end with it.
+    PierStopping,
+    /// Anything else: a protocol violation, a resume authority failure,
+    /// lost input, another product taking a console, a lost transport the
+    /// Pier could not hold for the resume.
     Other,
 }
 
 /// What becomes of a desktop the Pier created for the account when such an
-/// attachment ends.
+/// attachment, or the hold for its resume, ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreatedDesktopAfterEnd {
     /// The desktop ends with the attachment.
     End,
-    /// The desktop is kept, disconnected, for the account's next sign-in
-    /// (ADR 0025: a session is never ended by a host-side failure).
+    /// The desktop is kept, locked and disconnected, for the account's next
+    /// sign-in (ADR 0025 §4: a Deck's departure locks the session and never
+    /// ends it).
     KeepForSignIn,
 }
 
 /// The fate of a created desktop after a terminal attachment end.
+///
+/// A Deck's departure never ends the desktop, however it left: opting into
+/// resume only adds a hold for the same Deck, so a Deck that did and then
+/// quits leaves the desktop exactly as one that did not (#594). Only the Pier
+/// stopping ends it.
 #[must_use]
 pub const fn created_desktop_after_end(end: TerminalAttachmentEnd) -> CreatedDesktopAfterEnd {
     match end {
-        TerminalAttachmentEnd::HostMediaFailure => CreatedDesktopAfterEnd::KeepForSignIn,
-        TerminalAttachmentEnd::ClientClosed | TerminalAttachmentEnd::Other => {
+        TerminalAttachmentEnd::PierStopping => CreatedDesktopAfterEnd::End,
+        TerminalAttachmentEnd::ClientClosed
+        | TerminalAttachmentEnd::HostMediaFailure
+        | TerminalAttachmentEnd::Other => CreatedDesktopAfterEnd::KeepForSignIn,
+    }
+}
+
+/// The fate of a created desktop whose hold for its Deck's resume ended
+/// without a resume.
+///
+/// The hold only ever adds time for the same Deck to come back: when it ends
+/// (the window ran out, the resume was refused, a fresh sign-in or another
+/// Deck of the account took over) the desktop stays, locked, for the next
+/// sign-in, as it would have without the hold (#594). It ends only when its
+/// session already has, or the Pier stops.
+#[must_use]
+pub const fn created_desktop_after_hold(end: ResumeHoldEnd) -> CreatedDesktopAfterEnd {
+    match end {
+        ResumeHoldEnd::NativeSessionEnded | ResumeHoldEnd::PierStopping => {
             CreatedDesktopAfterEnd::End
         }
+        ResumeHoldEnd::WindowExpired
+        | ResumeHoldEnd::ResumeRefused
+        | ResumeHoldEnd::SameUserReattached
+        | ResumeHoldEnd::FreshSignIn
+        | ResumeHoldEnd::OwnerFailed
+        | ResumeHoldEnd::Console(_) => CreatedDesktopAfterEnd::KeepForSignIn,
+    }
+}
+
+/// How a resumable attachment over a created desktop finally let go of it:
+/// its last attachment ended without a hold, or the hold for its resume
+/// ended without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatedDesktopDeparture {
+    /// The last attachment ended and was not held.
+    Attachment(TerminalAttachmentEnd),
+    /// The hold for the Deck's resume ended unresumed.
+    Hold(ResumeHoldEnd),
+}
+
+/// The fate of a created desktop when its resumable attachment lets go of
+/// it: the one decision a Pier acts on.
+///
+/// `committed_plan_unservable` is the host's proof that the display plan the
+/// desktop committed to cannot be served (on Linux, a freshly committed Xorg
+/// multi-monitor plan whose only attachments never became usable); such a
+/// desktop ends however the attachment left, a hold included, because every
+/// later sign-in would rejoin the same plan and fail the same way. Otherwise
+/// the departure decides ([`created_desktop_after_end`],
+/// [`created_desktop_after_hold`]).
+#[must_use]
+pub const fn created_desktop_after(
+    departure: CreatedDesktopDeparture,
+    committed_plan_unservable: bool,
+) -> CreatedDesktopAfterEnd {
+    if committed_plan_unservable {
+        return CreatedDesktopAfterEnd::End;
+    }
+    match departure {
+        CreatedDesktopDeparture::Attachment(end) => created_desktop_after_end(end),
+        CreatedDesktopDeparture::Hold(end) => created_desktop_after_hold(end),
     }
 }
 
@@ -990,13 +1058,87 @@ mod tests {
             created_desktop_after_end(TerminalAttachmentEnd::HostMediaFailure),
             CreatedDesktopAfterEnd::KeepForSignIn
         );
+    }
+
+    #[test]
+    fn a_resume_deck_that_quits_keeps_the_created_desktop() {
+        // #594: a Deck that opted into resume and then quit ended the
+        // desktop it had signed in to; a Deck without the opt-in kept it.
+        for end in [
+            TerminalAttachmentEnd::ClientClosed,
+            TerminalAttachmentEnd::Other,
+        ] {
+            assert_eq!(
+                created_desktop_after_end(end),
+                CreatedDesktopAfterEnd::KeepForSignIn,
+                "{end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_stopping_pier_ends_the_created_desktop_after_an_attachment() {
         assert_eq!(
-            created_desktop_after_end(TerminalAttachmentEnd::ClientClosed),
+            created_desktop_after_end(TerminalAttachmentEnd::PierStopping),
             CreatedDesktopAfterEnd::End
         );
-        assert_eq!(
-            created_desktop_after_end(TerminalAttachmentEnd::Other),
-            CreatedDesktopAfterEnd::End
-        );
+    }
+
+    #[test]
+    fn a_resume_hold_that_ends_without_a_resume_keeps_the_created_desktop() {
+        // #594: the end of the hold (the window ran out, the resume was
+        // refused) ended the desktop the hold was keeping for the Deck.
+        for end in [
+            ResumeHoldEnd::WindowExpired,
+            ResumeHoldEnd::ResumeRefused,
+            ResumeHoldEnd::SameUserReattached,
+            ResumeHoldEnd::FreshSignIn,
+            ResumeHoldEnd::OwnerFailed,
+            ResumeHoldEnd::Console(crate::console_session::detached_hold::HoldEnd::DeskTookOver),
+        ] {
+            assert_eq!(
+                created_desktop_after_hold(end),
+                CreatedDesktopAfterEnd::KeepForSignIn,
+                "{end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resume_hold_ends_the_created_desktop_only_with_its_session_or_the_pier() {
+        for end in [
+            ResumeHoldEnd::NativeSessionEnded,
+            ResumeHoldEnd::PierStopping,
+        ] {
+            assert_eq!(
+                created_desktop_after_hold(end),
+                CreatedDesktopAfterEnd::End,
+                "{end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unservable_committed_plan_ends_the_created_desktop_however_it_is_left() {
+        // A plan that never served would be rejoined, and fail, on every
+        // sign-in; a resume hold that ran out must not keep it either.
+        for departure in [
+            CreatedDesktopDeparture::Hold(ResumeHoldEnd::WindowExpired),
+            CreatedDesktopDeparture::Hold(ResumeHoldEnd::ResumeRefused),
+            CreatedDesktopDeparture::Hold(ResumeHoldEnd::OwnerFailed),
+            CreatedDesktopDeparture::Attachment(TerminalAttachmentEnd::ClientClosed),
+            CreatedDesktopDeparture::Attachment(TerminalAttachmentEnd::HostMediaFailure),
+        ] {
+            assert_eq!(
+                created_desktop_after(departure, true),
+                CreatedDesktopAfterEnd::End,
+                "{departure:?}"
+            );
+            assert_eq!(
+                created_desktop_after(departure, false),
+                CreatedDesktopAfterEnd::KeepForSignIn,
+                "{departure:?}"
+            );
+        }
     }
 }

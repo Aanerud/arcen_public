@@ -3,13 +3,14 @@
 //! Naming the other remote-desktop service that holds a workstation.
 //!
 //! When a console is held through a session the display manager did not
-//! start, the refusal names what holds it, as the host reports it at run
-//! time: the PAM service that opened the session, and the system service
-//! (or process) that started it. Arcen never carries a product name of its
-//! own for this; the words come from the host. A product that runs the
-//! workstation's sign-in ([`ConsoleRefusal::SignInOtherProduct`]) is named
-//! by its display-manager unit's own description, where it has a plain one.
-//! Every part is checked
+//! start (another account's, or the account's own desktop while that
+//! product's client uses it), the refusal names what holds it, as the host
+//! reports it at run time: the PAM service that opened the session, and the
+//! system service (or process) that started it. Arcen never carries a
+//! product name of its own for this; the words come from the host. A
+//! product that runs the workstation's sign-in
+//! ([`ConsoleRefusal::SignInOtherProduct`]) is named by its display-manager
+//! unit's own description, where it has a plain one. Every part is checked
 //! before it reaches a log line or a Deck: only a short identifier is
 //! kept, so a hostile or malformed name cannot put text in front of the
 //! user.
@@ -216,17 +217,13 @@ impl From<ConsoleRefusal> for ConsoleNotice {
 
 impl ConsoleNotice {
     /// A refusal naming the service; the name is kept only for the refusals
-    /// it explains (another remote-desktop service holds the workstation, or
-    /// runs its sign-in: then its unit is the display manager's).
+    /// it explains ([`ConsoleRefusal::names_service`]: another
+    /// remote-desktop service holds the workstation, uses the account's own
+    /// desktop, or runs its sign-in: then its unit is the display
+    /// manager's).
     #[must_use]
     pub fn naming(refusal: ConsoleRefusal, service: Option<ForeignService>) -> Self {
-        let service = service.filter(|service| {
-            service.is_known()
-                && matches!(
-                    refusal,
-                    ConsoleRefusal::OtherUserOtherProduct | ConsoleRefusal::SignInOtherProduct
-                )
-        });
+        let service = service.filter(|service| service.is_known() && refusal.names_service());
         Self { refusal, service }
     }
 
@@ -280,7 +277,11 @@ impl ConsoleNotice {
         }
         if let Some(service) = &self.service {
             let head = format!("{}: another remote-desktop service (", self.refusal.token());
-            let tail = ") uses this workstation.";
+            let tail = if self.refusal == ConsoleRefusal::InUseOtherProduct {
+                ") is using your desktop."
+            } else {
+                ") uses this workstation."
+            };
             let budget = DECK_REASON_MAX.saturating_sub(head.len() + tail.len());
             if let Some(label) = service.label_within(budget) {
                 return format!("{head}{label}{tail}");
@@ -439,8 +440,99 @@ mod tests {
     }
 
     #[test]
+    fn your_own_desktop_in_use_through_another_product_names_it() {
+        let notice = ConsoleNotice::naming(
+            ConsoleRefusal::InUseOtherProduct,
+            Some(ForeignService::new(
+                "labrdp-session",
+                Some("labrdp.service"),
+                None,
+            )),
+        );
+        assert_eq!(
+            notice.service().and_then(ForeignService::pam_service),
+            Some("labrdp-session")
+        );
+        assert_eq!(
+            notice.deck_reason(),
+            "console_in_use_other_product: another remote-desktop service (labrdp-session, labrdp.service) is using your desktop."
+        );
+        // The code leads, followed by `:`, as every Deck reads it.
+        assert!(
+            notice
+                .deck_reason()
+                .starts_with(&format!("{}: ", notice.token()))
+        );
+        // As Windows reports the session's listener and protocol.
+        let notice = ConsoleNotice::naming(
+            ConsoleRefusal::InUseOtherProduct,
+            Some(ForeignService::windows_station("RDP-Tcp#3", Some(2))),
+        );
+        assert_eq!(
+            notice.deck_reason(),
+            "console_in_use_other_product: another remote-desktop service (RDP-Tcp, rdp) is using your desktop."
+        );
+        // The same length budget: a long unit loses its suffix, then one
+        // part, then the plain sentence.
+        let notice = ConsoleNotice::naming(
+            ConsoleRefusal::InUseOtherProduct,
+            Some(ForeignService::new(
+                "labrdp-sess",
+                Some("labrdp-desktop.service"),
+                None,
+            )),
+        );
+        assert!(
+            notice
+                .deck_reason()
+                .contains("(labrdp-sess, labrdp-desktop)"),
+            "{}",
+            notice.deck_reason()
+        );
+        let long = "x".repeat(SERVICE_PART_MAX);
+        let notice = ConsoleNotice::naming(
+            ConsoleRefusal::InUseOtherProduct,
+            Some(ForeignService::new(&long, Some(&long), None)),
+        );
+        assert!(notice.deck_reason().len() <= DECK_REASON_MAX);
+        assert!(notice.deck_reason().starts_with(notice.token()));
+        // Hostile or unknown names name nothing.
+        let notice = ConsoleNotice::naming(
+            ConsoleRefusal::InUseOtherProduct,
+            Some(ForeignService::new("a b", Some("x\u{1b}[2J"), None)),
+        );
+        assert_eq!(notice.service(), None);
+        assert_eq!(
+            notice.deck_reason(),
+            ConsoleRefusal::InUseOtherProduct.deck_reason()
+        );
+        // The name survives the launcher's status.
+        let service = ForeignService::new("labrdp-session", None, None);
+        assert_eq!(
+            ConsoleNotice::from_status("console_in_use_other_product", Some(service.clone()))
+                .and_then(|notice| notice.service().cloned()),
+            Some(service)
+        );
+    }
+
+    #[test]
     fn a_name_is_kept_only_for_the_refusal_it_explains() {
         let service = ForeignService::new("labrdp-session", None, None);
+        for refusal in ConsoleRefusal::ALL {
+            let named = matches!(
+                refusal,
+                ConsoleRefusal::OtherUserOtherProduct
+                    | ConsoleRefusal::InUseOtherProduct
+                    | ConsoleRefusal::SignInOtherProduct
+            );
+            assert_eq!(
+                ConsoleNotice::naming(refusal, Some(service.clone()))
+                    .service()
+                    .is_some(),
+                named,
+                "{refusal:?}"
+            );
+        }
         let notice = ConsoleNotice::naming(ConsoleRefusal::OtherUser, Some(service.clone()));
         assert_eq!(notice.service(), None);
         assert_eq!(

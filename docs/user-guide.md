@@ -379,8 +379,8 @@ colour itself is not what you asked for; amber means something else
 changed, such as the pipeline or the codec. The part in brackets is the host's reason, and it is often
 followed by what you can do. Common cases:
 
-- **HDR served as Grading on a Linux host using X11.** Expected: X11 cannot
-  report HDR. You are still getting real ten-bit SDR.
+- **HDR served as Grading on a Linux host using X11** (`sdr_source`).
+  Expected: X11 cannot report HDR. You are still getting real ten-bit SDR.
 - **Grading served as Auto on a Linux host** (`eight_bit_source`). The
   desktop was started for Auto or Speed and keeps that depth until you sign
   out of it. Sign out from the remote desktop, then connect again with

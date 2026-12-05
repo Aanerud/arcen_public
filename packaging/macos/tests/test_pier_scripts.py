@@ -118,5 +118,56 @@ class PierScriptTests(unittest.TestCase):
         self.assertEqual(self.restart(**{**NOBODY, "CONSOLE_SEQ": "root alice"}), ("rc=1", []))
 
 
+@unittest.skipUnless(shutil.which("bash") and shutil.which("shasum"), "needs bash and shasum")
+class PayloadManifestTests(unittest.TestCase):
+    """postinstall fails when Installer kept files other than the package's (#544)."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = pathlib.Path(scratch.name, "root")
+        app = self.root / "Applications" / "Arcen Pier.app" / "Contents"
+        (app / "MacOS").mkdir(parents=True)
+        (app / "MacOS" / "arcen-pier-macos").write_bytes(b"pier 0.23.1")
+        (app / "Info.plist").write_text("0.23.1")
+        self.manifest = pathlib.Path(scratch.name, "payload.sha256")
+        # As build-pier-pkg.sh writes it.
+        listed = subprocess.run(
+            ["bash", "-c", "find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256"],
+            cwd=self.root, capture_output=True, text=True, check=True,
+        ).stdout
+        self.manifest.write_text(listed)
+
+    def check(self, manifest=None):
+        result = subprocess.run(
+            ["bash", "-c", f'. "{COMMON}"\narcen_payload_mismatches "$1" "$2"\necho "rc=$?"',
+             "_", str(manifest or self.manifest), str(self.root)],
+            capture_output=True, text=True, check=True,
+            env={"PATH": os.environ.get("PATH", "")},
+        )
+        lines = result.stdout.splitlines()
+        return lines[-1], lines[:-1]
+
+    def test_the_files_the_package_carries(self):
+        self.assertEqual(self.check(), ("rc=0", []))
+
+    def test_a_kept_newer_binary_is_named(self):
+        binary = self.root / "Applications" / "Arcen Pier.app" / "Contents" / "MacOS" / "arcen-pier-macos"
+        binary.write_bytes(b"pier 0.23.2")
+        self.assertEqual(
+            self.check(),
+            ("rc=1", ["/Applications/Arcen Pier.app/Contents/MacOS/arcen-pier-macos"]),
+        )
+
+    def test_a_missing_file_is_named(self):
+        (self.root / "Applications" / "Arcen Pier.app" / "Contents" / "Info.plist").unlink()
+        self.assertEqual(self.check(), ("rc=1", ["/Applications/Arcen Pier.app/Contents/Info.plist"]))
+
+    def test_no_manifest_is_a_failure(self):
+        rc, lines = self.check(self.manifest.with_name("absent"))
+        self.assertEqual(rc, "rc=1")
+        self.assertIn("missing", lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()

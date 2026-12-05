@@ -304,6 +304,7 @@ mod tests {
             x11: None,
             cursor_mode: StreamCursorMode::Embedded,
             clipboard: None,
+            composition: None,
         };
         let live = current_live(&ready, nix::unistd::getuid().as_raw(), std::process::id())
             .await

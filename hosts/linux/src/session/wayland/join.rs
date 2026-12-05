@@ -371,6 +371,7 @@ impl JoinedSession {
                 interface: CLIPBOARD_INTERFACE.to_owned(),
                 dedicated_session: true,
             }),
+            composition: None,
         };
         // The session's own logind id (the launcher checks the ready
         // message's against it), and the system bus to lock it through.

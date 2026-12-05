@@ -1501,6 +1501,134 @@ async fn probe_native(config: &CapencConfig) -> Result<Option<String>, CapencSta
     result
 }
 
+/// The codecs NVENC lists on the GPU a capture of a session would open
+/// ([`nvenc_codecs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvencCodecs {
+    /// The PCI address capenc's CUDA reported for the GPU, when it did.
+    pub gpu: Option<String>,
+    /// What its `NvEncGetEncodeGUIDs` lists, H.264 before HEVC before AV1.
+    pub codecs: Vec<VideoCodec>,
+    /// Whether this answer was proved earlier in this Pier process.
+    pub cached: bool,
+}
+
+/// The GPU a capture of `config` opens when its environment names one: the
+/// desktop's encoder GPU by PCI address (a dedicated Xorg's GPU, or a
+/// Wayland hand-off's), else the operator's CUDA ordinal. `None` leaves it
+/// to CUDA's first device.
+#[must_use]
+pub fn named_capture_gpu(config: &CapencConfig) -> Option<String> {
+    // A child in a session's identity gets that session's environment
+    // only; one without inherits the Pier's.
+    let value = |name: &str| {
+        match config.execution.as_ref() {
+            Some(execution) => execution.environment.get(name).map(str::to_string),
+            None => std::env::var(name).ok(),
+        }
+        .filter(|value| !value.is_empty())
+    };
+    match (
+        value(arcen_capenc::CAPTURE_GPU_PCI_ENV),
+        value(arcen_capenc::CUDA_DEVICE_ENV),
+    ) {
+        (Some(pci), _) => Some(format!("pci={}", pci.to_ascii_lowercase())),
+        (None, Some(ordinal)) => Some(format!("cuda={ordinal}")),
+        (None, None) => None,
+    }
+}
+
+/// Which GPU a capture of `config` opens ([`named_capture_gpu`], else
+/// CUDA's first device): the key [`nvenc_codecs`] remembers an answer by.
+fn capture_gpu_key(config: &CapencConfig) -> String {
+    named_capture_gpu(config).unwrap_or_else(|| "cuda=default".to_string())
+}
+
+/// The codecs NVENC lists on the GPU a capture of `config` would open, so a
+/// session chooses among them before it starts an encoder (#555): a GPU
+/// before Ada lists no AV1. capenc answers in the session's own identity and
+/// environment ([`arcen_capenc::NVENC_CODECS_ARG`]); the Pier never opens
+/// CUDA itself. Proved once per GPU in this process; a failure is not
+/// remembered.
+///
+/// # Errors
+///
+/// capenc could not be started, gave no answer within
+/// [`CAPENC_PROBE_TIMEOUT`], or CUDA or NVENC did not open on that GPU.
+pub async fn nvenc_codecs(config: &CapencConfig) -> Result<NvencCodecs, String> {
+    /// Per capture GPU key: the PCI address capenc reported, and its codecs.
+    type Proved = std::collections::BTreeMap<String, (Option<String>, Vec<VideoCodec>)>;
+    static PROVED: std::sync::Mutex<Proved> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let key = capture_gpu_key(config);
+    let cached = PROVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some((gpu, codecs)) = cached {
+        return Ok(NvencCodecs {
+            gpu,
+            codecs,
+            cached: true,
+        });
+    }
+    let mut command = crate::command_for_helper(&config.binary, "capenc");
+    command
+        .arg(arcen_capenc::NVENC_CODECS_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_child_environment(&mut command, config).map_err(|error| error.to_string())?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("spawn capenc: {error}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("the NVENC codec probe has no stderr pipe")?;
+    let answer = tokio::time::timeout(CAPENC_PROBE_TIMEOUT, async {
+        let mut reader = crate::bounded_io::BoundedLineReader::new(BufReader::new(stderr));
+        let mut last = String::new();
+        while let Some(bounded) = reader
+            .next_bounded_line()
+            .await
+            .map_err(|error| format!("read the NVENC codec probe: {error}"))?
+        {
+            if let Some(answer) = arcen_capenc::NvencCodecsLine::parse(&bounded.text) {
+                return Ok(answer);
+            }
+            forward_capenc_line(&bounded.text);
+            last = bounded.text;
+        }
+        Err(format!("capenc gave no NVENC codec answer: {last}"))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "capenc gave no NVENC codec answer within {CAPENC_PROBE_TIMEOUT:?}"
+        ))
+    });
+    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    let answer = answer?;
+    PROVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (answer.gpu.clone(), answer.codecs.clone()));
+    Ok(NvencCodecs {
+        gpu: answer.gpu,
+        codecs: answer.codecs,
+        cached: false,
+    })
+}
+
 /// The portable OpenH264 contract, read from the shared capability table
 /// rather than restated here.
 ///
@@ -2818,6 +2946,44 @@ mod tests {
     }
 
     #[test]
+    fn the_nvenc_codec_answer_is_kept_per_capture_gpu() {
+        let identity = crate::session::identity::UserIdentity {
+            username: "artist".into(),
+            uid: 1001,
+            gid: 100,
+            supplementary_groups: vec![100],
+            home: "/home/artist".into(),
+            shell: "/bin/bash".into(),
+        };
+        let on = |pci: &str| CapencConfig {
+            execution: Some(UserExecution::new(
+                identity.clone(),
+                crate::session::identity::SessionEnvironment::build(
+                    &identity,
+                    ":7",
+                    None,
+                    "gnome",
+                    None,
+                    [(
+                        arcen_capenc::CAPTURE_GPU_PCI_ENV.to_string(),
+                        pci.to_string(),
+                    )],
+                ),
+            )),
+            ..native_config()
+        };
+        assert_eq!(capture_gpu_key(&on("0000:00:10.0")), "pci=0000:00:10.0");
+        assert_eq!(
+            capture_gpu_key(&on("0000:00:10.0")),
+            capture_gpu_key(&on("0000:00:10.0".to_ascii_uppercase().as_str()))
+        );
+        assert_ne!(
+            capture_gpu_key(&on("0000:00:10.0")),
+            capture_gpu_key(&on("0000:00:11.0"))
+        );
+    }
+
+    #[test]
     fn argv_omits_yuv444_for_420() {
         let cfg = CapencConfig {
             binary: PathBuf::from("arcen-capenc"),
@@ -3471,6 +3637,7 @@ mod tests {
             x11: None,
             cursor_mode: Default::default(),
             clipboard: None,
+            composition: None,
         };
         let handoff = PipeWireCaptureHandoff::new(
             36,

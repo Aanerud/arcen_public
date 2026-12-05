@@ -451,6 +451,37 @@ pub fn resolve_host_initial_video(
     resolve_host_initial_video_with_supported_codecs(request, policy, codecs)
 }
 
+/// Apply host policy on a host whose hardware encoder listed the codecs it
+/// can encode at all (`hardware_codecs`; `None` when it was not measured):
+/// an unpinned request resolves among those, so Auto on a GPU without an
+/// AV1 encoder takes HEVC straight away instead of failing an AV1 encoder
+/// first. A measurement only narrows the host's own choice: a pin, or a
+/// Deck's exact (Custom) request, is kept exactly (the encoder refuses it
+/// itself), and a measurement that leaves nothing the Deck decodes is set
+/// aside, so the encoder's fallback serves the session as it would without
+/// one.
+///
+/// # Errors
+///
+/// As [`resolve_host_initial_video`].
+pub fn resolve_host_initial_video_on_hardware(
+    request: ResolvedClientVideoRequest,
+    policy: HostInitialVideoPolicy,
+    hardware_codecs: Option<CodecSet>,
+) -> Result<ResolvedHostInitialVideo, HostInitialVideoError> {
+    match hardware_codecs {
+        Some(codecs)
+            if !policy.codec_pinned
+                && !policy.variant_pinned
+                && request.selection != VideoSelectionIntent::Exact =>
+        {
+            resolve_host_initial_video_with_supported_codecs(request, policy, codecs)
+                .or_else(|_| resolve_host_initial_video(request, policy))
+        }
+        _ => resolve_host_initial_video(request, policy),
+    }
+}
+
 /// Apply host policy while intersecting the measured host codecs with the client.
 ///
 /// # Errors
@@ -663,6 +694,97 @@ mod tests {
 
         assert_eq!(resolved.video.codec, VideoCodec::H264);
         assert_eq!(resolved.video.chroma, ChromaSubsampling::Yuv420);
+    }
+
+    fn auto_request_from_an_av1_deck() -> ResolvedClientVideoRequest {
+        ResolvedClientVideoRequest {
+            selection: VideoSelectionIntent::AdaptivePerformance,
+            video: video(VideoCodec::Av1),
+            encode_intent: EncodeIntent::Interactive,
+            motion_priority: crate::video::MotionPriority::Motion,
+            pipeline: Some(crate::video::PipelineId::Auto),
+            max_fps: 60,
+            capabilities: arcen_protocol::messages::ClientVideoCapabilitiesMsg {
+                h264: true,
+                h265: true,
+                av1: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn unpinned_policy() -> HostInitialVideoPolicy {
+        HostInitialVideoPolicy {
+            current: video(VideoCodec::H264),
+            color_policy: ColorPolicy::DefaultOff,
+            codec_pinned: false,
+            variant_pinned: false,
+            administrator_max_fps: None,
+            display_refresh_hz: Some(60),
+        }
+    }
+
+    #[test]
+    fn auto_on_a_gpu_without_an_av1_encoder_takes_hevc_first() {
+        let before_ada = CodecSet::from_slice(&[VideoCodec::H264, VideoCodec::H265]);
+        let resolved = resolve_host_initial_video_on_hardware(
+            auto_request_from_an_av1_deck(),
+            unpinned_policy(),
+            Some(before_ada),
+        )
+        .expect("resolves");
+        assert_eq!(resolved.video.codec, VideoCodec::H265);
+        assert_eq!(
+            resolved.selection,
+            VideoSelectionIntent::AdaptivePerformance
+        );
+
+        let ada = CodecSet::from_slice(&[VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1]);
+        for measured in [Some(ada), None] {
+            let resolved = resolve_host_initial_video_on_hardware(
+                auto_request_from_an_av1_deck(),
+                unpinned_policy(),
+                measured,
+            )
+            .expect("resolves");
+            assert_eq!(resolved.video.codec, VideoCodec::Av1, "{measured:?}");
+        }
+    }
+
+    #[test]
+    fn a_hardware_measurement_never_moves_a_pin_or_an_exact_request_nor_refuses_a_session() {
+        let before_ada = CodecSet::from_slice(&[VideoCodec::H264, VideoCodec::H265]);
+        let pinned = HostInitialVideoPolicy {
+            current: video(VideoCodec::Av1),
+            codec_pinned: true,
+            ..unpinned_policy()
+        };
+        let resolved = resolve_host_initial_video_on_hardware(
+            auto_request_from_an_av1_deck(),
+            pinned,
+            Some(before_ada),
+        )
+        .expect("a pin is the encoder's to refuse");
+        assert_eq!(resolved.video.codec, VideoCodec::Av1);
+
+        let exact = ResolvedClientVideoRequest {
+            selection: VideoSelectionIntent::Exact,
+            pipeline: None,
+            ..auto_request_from_an_av1_deck()
+        };
+        let resolved =
+            resolve_host_initial_video_on_hardware(exact, unpinned_policy(), Some(before_ada))
+                .expect("an exact request is the encoder's to refuse");
+        assert_eq!(resolved.video.codec, VideoCodec::Av1);
+
+        // A measurement that leaves nothing the Deck decodes is set aside.
+        let resolved = resolve_host_initial_video_on_hardware(
+            auto_request_from_an_av1_deck(),
+            unpinned_policy(),
+            Some(CodecSet::from_slice(&[])),
+        )
+        .expect("resolves as unmeasured");
+        assert_eq!(resolved.video.codec, VideoCodec::Av1);
     }
 
     #[test]

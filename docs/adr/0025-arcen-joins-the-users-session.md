@@ -1,6 +1,6 @@
 # ADR 0025: Arcen joins the user's session
 
-**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor); amended 2026-12-02 (§8: Arcen's own login session beside the product, active before its X server listens, is waited for, not refused; §8 again: another product's desktop is not laid out while that product is still leaving it, #496); amended 2026-12-03 (§10: the login session's X screen follows each Deck's layout, so a later Deck's larger or rotated layout fits, #531). Product-wide; the Linux Pier is its main
+**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor); amended 2026-12-02 (§8: Arcen's own login session beside the product, active before its X server listens, is waited for, not refused; §8 again: another product's desktop is not laid out while that product is still leaving it, #496); amended 2026-12-03 (§10: the login session's X screen follows each Deck's layout, so a later Deck's larger or rotated layout fits, #531; the hand-back restores the layout the session was created with, #540; §10 again: the desk's monitors, recorded before Arcen's own login session takes the GPU, stay off while a Deck is attached and are set back on the lock screen when it leaves, #520; §4: under `required` a Windows agent whose attachment ended on an error keeps the desk until the session locks, and the broker never ends it before, #585); amended 2026-12-04 (§10: a desktop the Linux Pier created is kept, locked, when a Deck that opted into resume quits or its hold ends unresumed, #594; §15: a sign-in typed through the macOS Pier's streamed login window is held as a hand-over by the signed-in account's agent and locked when no Deck takes it over, #595). Product-wide; the Linux Pier is its main
 part. Builds on [ADR 0005](0005-direct-transport-resume-authority.md)
 (resume), [ADR 0008](0008-virtual-display-for-windows-hosts.md) and
 [ADR 0014](0014-quic-lanes-and-capture-contracts.md); changes the Linux
@@ -446,9 +446,27 @@ asking too. Ctrl+Alt+Delete still reaches Windows, so a person at a dark
 desk locks the session there (Lock) and signs in again as usual. A Pier that
 stops, or a Windows that shuts down, asks once and does not wait (the
 shutdown budget); the session guard then locks after the displays come
-back. An agent that has failed cannot hold the desk: its watchdog restores
-the displays and the session is locked after, as before. `"on"` and
-`"off"` keep the outputs-first order (PD-033).
+back. *Amended 2026-12-03 (#585):* until 0.23.0 an agent whose attachment
+ended on an error held the desk but no longer answered the broker. After
+15 s the broker took it for a failed agent and ended it about 10 s later.
+Its display watchdog then gave the desk back unlocked while the lock was
+still refused. Now the agent tells the broker that it holds the desk and
+answers its detach, so the hand-back is a held one. The broker never ends
+an agent that has not confirmed it released the desk before the session
+locks (`lock_wait::agent_end`, `AgentEnd::AfterLock`): it asks for the lock
+itself on the same schedule, and ends the agent only once the session
+locks, the console leaves the account, or the Pier stops or Windows shuts
+down. Only an agent whose process has really gone leaves the desk to its
+display watchdog; the session is then locked after, as before.
+`"on"` and `"off"` keep the outputs-first order (PD-033).
+
+(Amended 2026-12-03, #543.) A sign-in that finds the account's session
+unlocked while a secure desktop has its input (`DepartureScreen::SecureDesktop`,
+`locks_before_join`) locks the session before its attachment begins and enters
+it at the lock screen with its own credential: the session's processes cannot
+change its displays on a secure desktop, so joining it as it is fails late and
+leaves it unlocked meanwhile. The session is joined, not replaced: the lock
+and the unlock keep it, its applications and its windows.
 
 ### 5. Privacy while a Deck is attached
 
@@ -1420,6 +1438,105 @@ capture that cannot start (shared `console_layout::plan_screen`,
 keeps the template's `Virtual`, raised to the Deck display; a later
 one-display Deck larger than that is refused cleanly by the same proof.
 
+*Amended 2026-12-03 (#540):* the session's own layout, which the hand-back
+puts back on the lock screen, is the one it was created with. The launcher
+read it as the session showed it just before the Deck's layout, and by then
+the desktop had laid the monitors out itself: GNOME Shell on X11 arranges a
+new account's monitors as it starts (it has no stored layout for them) and
+switched the rotated head off, so a session created with a rotated monitor (2560x1440 + 1080x1920 portrait,
+physical RTX A6000) read back with that head off and showed one monitor
+after the Deck left. Arcen's login session now records its layout once its
+X server proved it and before the desktop starts
+(`/run/arcen/console-layout-created.json`), and the layout of the sign-in
+that created it restores that record (shared
+`connect_layout::own_layout`, `OwnLayout::AsCreated`). Every later
+sign-in, and every other console, restores the layout it finds, which is
+the session's own or what the account arranged at the desk.
+
+*Amended 2026-12-03 (#520, the desk's monitors):* the session's X server
+was created with the Deck's heads only. NVIDIA detects no display a
+`ConnectedMonitor` list does not name, so a monitor plugged into the
+workstation stayed dark for the whole session, also on the lock screen
+after the Deck left (measured on the field workstation: its only monitor on
+`DFP-7`, TMDS on a DisplayPort++ connector, outside the X screen of a
+session on `DFP-0` and `DFP-2`). That broke this ADR's principle, "the
+desk gets its monitors and input back on the lock screen". The owner's
+rule, decided 2026-12-03, is applied: **"always set things back after a
+connection, and take precedence while we own a connection."**
+
+- *Recorded before Arcen takes over.* Before the session's X server takes
+  the GPU (no X server runs on this route), `login-session` starts the
+  packaged template once on the session's own terminal and display with no
+  output forced, and reads what the driver lights: for each monitor with an
+  EDID, its `DFP-N` head (NV-CONTROL's name for the `RandR` output), mode,
+  place, rotation and the primary (shared
+  `desk_layout::DeskLayout::from_probe`). The record is written before the
+  X server starts (`/run/arcen/desk-before-<session>.json`, root's, as the
+  console journals are) and each launcher's layout journal carries it.
+  Nothing is guessed afterwards.
+- *Arcen takes precedence while a Deck is attached.* The desk's heads join
+  the X server's `ConnectedMonitor` list after the Deck's, with the
+  monitors' own EDIDs, but the `MetaModes` does not name them, so they
+  start off; `nvidiaXineramaInfoOrder` keeps the Deck's primary the `RandR`
+  primary. The Deck's heads avoid the desk's (shared
+  `login_session_heads_beside_desk`); a Deck that needs every head the GPU
+  has takes a desk monitor's head, and that monitor is not set back. The
+  Deck's layout never takes a desk output (`desk_layout::without_outputs`,
+  also for the offer), so the desk's monitors stay off while it is
+  attached, and desk privacy (§5) applies unchanged. NvFBC enumerates only
+  outputs that show a picture, so a desk head that is connected and off
+  moves no capture ordinal (measured on the field workstation's RTX A6000,
+  driver 580); the start's proof admits a connected head without a picture
+  only when it is one of the desk's.
+- *Set back when the Deck leaves.* For the sign-in that created the
+  session (`OwnLayout::AsCreated`, #540), after the session is locked (§4)
+  the hand-back lays the desk as recorded instead of the layout the
+  session was created with: its monitors at their recorded modes and
+  places, the recorded primary primary, the Deck's heads off, the X screen
+  exactly the desk's, proved like any layout (`DeskLayout::plan`). Then
+  the monitors get their own ramps back, so the lock screen is shown at the
+  desk and can be unlocked there. A Pier recovery after a launcher that
+  died does the same once the session is secured, also when no layout
+  journal is pending (the Deck's layout failed and was put back, or the
+  launcher or the Pier died before any layout): `login-session` journals
+  the desk as owed (`/run/arcen/desk-hand-back.json`, root's, bound to the
+  session and its own display) as soon as its X server runs with the
+  desk's heads off, and the launcher of the sign-in that created the
+  session removes it only once its own hand-back is done. That hand-back
+  sets the desk back whether or not the Deck asked for a layout (shared
+  `connect_layout::layout_hand_back`, #570), and keeps the Deck's heads
+  through a resume hold as a held layout does; only a desk it could not
+  lay is left owed to the recovery. A layout that fails or is
+  not proved while the Deck is attached puts the session's layout as
+  created back, never the desk's. A desk that cannot be laid leaves the
+  layout as created, logged at error level; a session with no desk
+  monitor restores the layout as created (#540).
+- *The next connection takes precedence again:* its layout is laid on the
+  Deck's heads (#377, #387, #539 rules) and the desk's heads go off. What
+  it sets back is what the desk showed as it attached (§6): the desk as set
+  back, or as the account arranged it at the desk since.
+- One monitor keeps its single head; a session beside the desk is created
+  without a configured `Virtual` too, so the desk's arrangement fits when it
+  is set back.
+- *Every screen size asked of `RandR` covers the modes shown* (shared
+  `plan_screen`, `ScreenFacts::reach`, `ConsoleLayoutPlan::mode_reach`):
+  the X server's `SetScreenSize` refuses (`BadMatch`) a screen smaller than
+  any active CRTC's mode, whatever the head scales, while NVIDIA itself
+  sizes the screen to a `MetaMode`'s viewports. Measured on the field
+  workstation: a one-display Deck of 1800x1130 shown scaled on a head whose
+  mode is 2560x1440 left a screen of 1800x1130 that no `RandR` resize could
+  leave, so the #531 rule (grow, then settle to exactly the layout) failed
+  both to lay that Deck and to restore anything after it. The grow now
+  covers what the screen shows, and the settle is skipped when a head of the
+  layout is scaled.
+
+The probe runs on every login session Arcen creates. On a host without a
+display manager nothing locks the session when the Deck leaves, so it stays
+private and the desk's monitors stay dark there, as above. A monitor
+plugged in after the session started is not known to it. GDM's sessions
+and another product's desktops are not changed: only `login-session`
+records a desk, and only Arcen's own login session reads it.
+
 Known limits: without a display manager nobody can use the session at the
 desk (there is no lock screen to unlock, see above), so it is resumed only
 by an Arcen sign-in of its owner.
@@ -1446,24 +1563,36 @@ The dedicated path is fixed where it stays:
 **The headless Wayland provider** (ADR 0015, `linux-wayland-provider.md`,
 hosts without an Xorg server such as Enterprise Linux 10) still creates
 one desktop per sign-in for an account with no session at the workstation
-(never beside one, §9). How long it lives depends on how its attachment
-ends (corrected 2026-11-23: this paragraph said the desktop lives for the
-reconnect window, which holds only for the first case):
+(never beside one, §9). How long it lives no longer depends on how its
+attachment ends (corrected 2026-11-23; amended 2026-12-04, #594):
 
-- An attachment that negotiated resume (the Deck app) and lost its
-  connection holds the desktop for the reconnect window
+- An attachment that negotiated resume (every Deck app) and lost its
+  connection holds the desktop, locked, for the reconnect window
   (`auth.reconnect_window_secs`, 180 s by default); a resume or the same
-  account's next sign-in rejoins it, and unresumed it is ended when the
-  window closes. An explicit disconnect ends it at once.
-- A failure on the host's side (capture or encode could not continue, a
-  resize that could not be served) never ends it: the attachment ends, its
-  display and the Pier's session slot are given back, and the desktop is
-  kept, disconnected, for the account's next sign-in (amended 2026-11-23,
-  `arcen_session::direct_reconnect::created_desktop_after_end`).
+  account's next sign-in rejoins it. Unresumed when the window closes, or
+  when the resume is refused, the desktop is kept, locked and
+  disconnected, for the account's next sign-in
+  (`arcen_session::direct_reconnect::created_desktop_after_hold`).
+- Any other end of such an attachment, an explicit disconnect (the user
+  quitting the Deck) included, and a failure on the host's side (capture
+  or encode could not continue, a resize that could not be served) never
+  end it either: the attachment ends, its display and the Pier's session
+  slot are given back, and the desktop is kept, locked and disconnected,
+  for the account's next sign-in (amended 2026-11-23 for host failures and
+  2026-12-04 for every other end,
+  `arcen_session::direct_reconnect::created_desktop_after_end`). Until
+  0.23.1 a Deck that opted into resume ended the desktop, its applications
+  with it, when it quit or when the window closed, although a Deck without
+  the opt-in kept it: the opt-in only ever adds a hold for the same Deck.
 - An attachment that did not negotiate resume (the Deck CLI, older Decks)
   keeps the desktop, disconnected, however it ends; this was already so.
 
-A desktop kept disconnected, in the last two cases, has no time limit of
+A created desktop ends with an attachment only when the Pier is stopping,
+when its session has already ended, or when its committed display plan is
+proved unservable (on Linux, a freshly committed Xorg multi-monitor plan
+whose attachments never became usable), held for a resume or not
+(`arcen_session::direct_reconnect::created_desktop_after`). A desktop kept disconnected has no
+time limit of
 its own, exactly like an Xorg desktop: it ends when its logind session
 ends (logout, `loginctl terminate-session`, its compositor exiting) or the
 Pier stops; a dead one is cleared at the next sign-in; and only when the
@@ -1502,6 +1631,42 @@ on detach, joined by the next sign-in), but on a host without Xorg it
 needs Mutter's headless session to outlive its launcher and the console
 join over Mutter's ScreenCast/RemoteDesktop on the user's bus
 (`console-wayland`, GAP-042), which do not exist yet.
+
+*Amended 2026-12-03 (#581), parity:* the session's X server took the
+lowest free display number (`login_session::choose_display`), usually `:1`.
+Another remote-access product may run its sessions on a fixed number
+(`:100`), and site scripts written for it pin `DISPLAY` to it, so an
+application that starts under that product failed in an Arcen session (the
+experience must match with and without the product). The administrator's
+`platform.session.login_display` now names the number the session takes
+when it is free (shared `choose_login_display`: no listening server,
+socket or lock, and not the Pier's own `platform.session.display`);
+otherwise the lowest free number, logged with the reason
+(`preferred_display_in_use`, `preferred_display_reserved`). Unset, the
+choice is unchanged. The Linux installer reads the host's conventions
+(X server logs, sockets and locks, display-manager settings, units and
+processes that start an X server on a fixed `:N`, files that pin
+`DISPLAY`), read-only and bounded, and the shared
+`display_convention::recommend` decides: one number from `:10` up that
+every finding agrees on and a lasting finding names is set when the value
+is unset; different numbers change nothing and are reported. No product is
+named or detected by name. Joined sessions and a login screen's sessions
+keep the number they have; the Windows and macOS Piers have no X display
+numbers.
+
+*Amended 2026-12-04 (#600, #598):* the installer no longer writes the
+number into `pier.json`. A 0.23.0 Pier parses `pier.json` with unknown keys
+refused, so a value the installer set there left a Pier that would not
+start after a rollback. The installer records the number in its own file,
+`/var/lib/arcen/login-display` (shared `InstallerLoginDisplay`), which no
+earlier Pier reads; the Pier takes `platform.session.login_display` first,
+then that record (shared `effective_login_display`), and logs which. The
+administrator declines the convention with the installer's
+`--no-login-display-convention`, recorded in the same file and kept by
+upgrades and by `--uninstall`, as `pier.json` is (an opt-out once lost on
+uninstall and reinstall, #598); `--purge` forgets it. A value the 0.23.1
+preview installer wrote into `pier.json` moves into the record (shared
+`preview_migration`). The packaged `pier.json` names no key 0.23.0 refuses.
 
 ### 11. Every failure is recorded at every profile
 
@@ -1915,6 +2080,37 @@ window (shared `console_session::lock_screen_sign_in`):
    one typed at the desk: an unlock at the desk while a Deck watches the
    lock screen also ends that attachment, and the session is locked again
    if no Deck comes back.
+5. **A sign-in at the streamed login window is a hand-over too.**
+   *Amended 2026-12-04.* A Deck that signs an account in at the streamed
+   login window was not covered by points 2 and 3: the login window's
+   session and its agent end with the sign-in, and the account's desktop
+   is another session served by another agent, which knew nothing of the
+   Deck. A Deck that closed or lost its network before it came back left
+   the signed-in desktop unlocked with nobody attached, for as long as
+   anyone watched. So the network service, which relays every Deck,
+   follows the sign-in (shared `console_session::streamed_sign_in`): when
+   the lanes of a Deck's attachment to the login window had been granted,
+   the console's move to an account within `SIGN_IN_ATTRIBUTION` (30 s)
+   of that attachment's end is the Deck's sign-in. The first parked agent
+   of that account is handed `HoldSignIn` with what is left of
+   `HANDOVER_GUARD`, counted from the attachment's end, and holds it as
+   the lock screen's hand-over is held (point 3), its lock guard armed: a
+   Deck of the account that attaches takes it over, and the session is
+   locked (`Departure::ReconnectWindowEnded`) when the guard runs out, at
+   once for an agent that came after it (a new account's first sign-in
+   starts its agent late, about 90 s on the lab). Only an agent whose
+   attachment already streams answers that it holds nothing: every ending
+   of a committed attachment locks the session. An attachment still being
+   set up may yet end without streaming and without a lock, so the
+   hand-over is held anyway, and that attachment takes it over when it
+   commits, unless its expiry is already locking the session. The two
+   guards then stand on the account's one attachment record, which only
+   the last of them removes (shared `owner_death::RecordHolders`). An agent
+   that never comes
+   within `HOLD_DELIVERY` (300 s) is logged as an error; the service runs
+   as `_arcen` and cannot lock another account's session itself. As at
+   the lock screen, the Pier cannot tell a sign-in typed through the Deck
+   from one typed at the desk in that window, and fails closed.
 
 ### 16. A secure prompt in a joined session
 

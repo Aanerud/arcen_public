@@ -107,7 +107,7 @@ pub enum HandoverVerdict {
 /// monotonic time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandoverHold {
-    started: Duration,
+    deadline: Duration,
     over: bool,
 }
 
@@ -115,8 +115,18 @@ impl HandoverHold {
     /// A hand-over that started at `now`.
     #[must_use]
     pub const fn started(now: Duration) -> Self {
+        Self::with_time_left(now, HANDOVER_GUARD)
+    }
+
+    /// A hand-over that started earlier, with `left` of its
+    /// [`HANDOVER_GUARD`] remaining at `now`: a sign-in typed through the
+    /// streamed sign-in screen, handed to the account's desktop agent once
+    /// it is there (`streamed_sign_in`). Nothing left locks at the first
+    /// poll.
+    #[must_use]
+    pub const fn with_time_left(now: Duration, left: Duration) -> Self {
         Self {
-            started: now,
+            deadline: now.saturating_add(left),
             over: false,
         }
     }
@@ -133,8 +143,7 @@ impl HandoverHold {
         if self.over {
             return HandoverVerdict::Done;
         }
-        let deadline = self.started.saturating_add(HANDOVER_GUARD);
-        match deadline.checked_sub(now) {
+        match self.deadline.checked_sub(now) {
             Some(left) if !left.is_zero() => HandoverVerdict::Wait(left),
             _ => {
                 self.over = true;
@@ -190,6 +199,16 @@ mod tests {
         assert_eq!(hold.poll(at(60_000)), HandoverVerdict::Done);
         // A Deck that attaches after the lock takes nothing over.
         assert!(!hold.reattached());
+    }
+
+    #[test]
+    fn a_hand_over_handed_on_late_keeps_only_the_time_it_has_left() {
+        let mut hold = HandoverHold::with_time_left(at(90_000), at(4_000));
+        assert_eq!(hold.poll(at(90_000)), HandoverVerdict::Wait(at(4_000)));
+        assert_eq!(hold.poll(at(94_000)), HandoverVerdict::Lock);
+        // Handed on after its guard ran out: locked at once.
+        let mut late = HandoverHold::with_time_left(at(90_000), Duration::ZERO);
+        assert_eq!(late.poll(at(90_000)), HandoverVerdict::Lock);
     }
 
     #[test]

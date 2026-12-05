@@ -410,7 +410,15 @@ def check_platform_config(root: Path, ledger: dict, report: Report) -> None:
         if not path.is_file():
             continue
         platform = json.loads(path.read_text()).get("platform", {})
-        for leaf in _leaves(platform, "platform"):
+        leaves = _leaves(platform, "platform")
+        omitted = ledger.get("template_omitted", {}).get(product, [])
+        for leaf in omitted:
+            if leaf in leaves:
+                report.failures.append(
+                    f"platform config {template} `{leaf}` is in the template although "
+                    f"{LEDGER_PATH} [template_omitted] leaves it out"
+                )
+        for leaf in [*leaves, *(leaf for leaf in omitted if leaf not in leaves)]:
             keys += 1
             name = f"{product}:{leaf}"
             matched = [pattern for pattern, _ in patterns if fnmatch.fnmatchcase(name, pattern)]

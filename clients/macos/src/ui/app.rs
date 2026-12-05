@@ -86,7 +86,8 @@ use arcen_deck_core::screens::statistics::{client_video_health_rows, host_path_r
 use arcen_deck_core::screens::statistics::{
     exact_status_line, health_overlay_text, paint_health_overlay, paint_lossless_tiles,
     paint_negotiated_truth_panel, paint_presentation_warning, paint_stream_stats,
-    paint_truth_badge, stream_pipeline_label, DecodeTruth, HealthOverlayFacts,
+    paint_truth_badge, stream_pipeline_label, truth_badge_overflow, DecodeTruth,
+    HealthOverlayFacts,
 };
 use arcen_deck_core::sign_in::{SignInFailure, SignInStage, SignInState};
 use arcen_input::deck_pen::ImageRect;
@@ -10157,9 +10158,10 @@ impl ArcenApp {
 
         // w5-negotiated-truth: degradation is never gated behind the detail
         // panel, but exact sessions do not need a permanent on-video badge.
-        self.paint_negotiated_truth_badge(ui, rect);
-        self.paint_wide_presentation_warning(ui, rect, dedicated_presentation);
-        self.paint_eight_bit_presentation_warning(ui, rect, eight_bit_presentation);
+        let badge = self.paint_negotiated_truth_badge(ui, rect);
+        let warnings_shift = truth_badge_overflow(rect, badge);
+        self.paint_wide_presentation_warning(ui, rect, warnings_shift, dedicated_presentation);
+        self.paint_eight_bit_presentation_warning(ui, rect, warnings_shift, eight_bit_presentation);
         if self.negotiated_truth_panel_open {
             self.paint_negotiated_truth_panel(ui, rect);
         }
@@ -10711,11 +10713,14 @@ impl ArcenApp {
 
     /// Always-on, non-toggleable warning for a negotiated downgrade. Exact
     /// sessions remain inspectable through the detail panel, but do not keep
-    /// a permanent "healthy" badge over the video.
-    fn paint_negotiated_truth_badge(&self, ui: &mut egui::Ui, rect: egui::Rect) {
-        if let Some(truth) = &self.negotiated_truth {
-            paint_truth_badge(ui, rect, truth, self.decoder_hardware_accelerated);
-        }
+    /// a permanent "healthy" badge over the video. Returns the badge's box.
+    fn paint_negotiated_truth_badge(
+        &self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+    ) -> Option<egui::Rect> {
+        let truth = self.negotiated_truth.as_ref()?;
+        paint_truth_badge(ui, rect, truth, self.decoder_hardware_accelerated)
     }
 
     fn wants_dedicated_ten_bit_layer(&self) -> bool {
@@ -10990,6 +10995,21 @@ impl ArcenApp {
         self.note_dedicated_presentations(eight_bit);
     }
 
+    /// Frames both dedicated presenters hold whose outcome is not known yet.
+    fn dedicated_frames_in_flight(&self) -> u64 {
+        let ten_bit = self
+            .dedicated_video_presenter
+            .lock()
+            .expect("10-bit presenter poisoned")
+            .frames_in_flight();
+        let eight_bit = self
+            .dedicated_eight_bit_video_presenter
+            .lock()
+            .expect("8-bit presenter poisoned")
+            .frames_in_flight();
+        ten_bit.saturating_add(eight_bit)
+    }
+
     fn note_dedicated_presentations(&mut self, presentations: DedicatedPresentations) {
         let DedicatedPresentations {
             frames_confirmed,
@@ -11010,7 +11030,12 @@ impl ArcenApp {
             }
         }
         self.dedicated_presented_time_reported |= frames_confirmed > 0;
+        let in_flight = self.dedicated_frames_in_flight();
         if let Some(telemetry) = &self.session_telemetry {
+            // Pictures still on their way to the glass (up to three with a
+            // composed display, `arcen_media::NewestPresentDepth`) count in
+            // the window that learns their outcome, not as unpresented here.
+            telemetry.note_frames_in_flight(in_flight);
             telemetry.record_presenter_frames(
                 frames_confirmed,
                 presented_time_unconfirmed,
@@ -11313,6 +11338,7 @@ impl ArcenApp {
         &self,
         ui: &mut egui::Ui,
         rect: egui::Rect,
+        below_badge: f32,
         presentation: DedicatedPresentationStatus,
     ) {
         if !presentation.is_eight_bit_fallback() {
@@ -11324,7 +11350,7 @@ impl ArcenApp {
         paint_presentation_warning(
             ui,
             rect,
-            40.0,
+            40.0 + below_badge,
             640.0,
             format!(
                 "Wide-colour warning: RGB10A2Unorm unavailable; rendering 8-bit fallback \
@@ -11337,6 +11363,7 @@ impl ArcenApp {
         &self,
         ui: &mut egui::Ui,
         rect: egui::Rect,
+        below_badge: f32,
         presentation: DedicatedEightBitPresentationStatus,
     ) {
         if !presentation.is_fallback() {
@@ -11348,7 +11375,7 @@ impl ArcenApp {
         paint_presentation_warning(
             ui,
             rect,
-            70.0,
+            70.0 + below_badge,
             660.0,
             format!(
                 "8-bit video layer unavailable; rendering through egui upload fallback \

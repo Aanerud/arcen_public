@@ -95,7 +95,7 @@ The eight-bit layer (`BGRA8Unorm`, Auto and Speed) and the ten-bit layer
 | Timing | Eight-bit layer |
 | --- | --- |
 | `Vsync` | rendered on a `CVDisplayLink` tick from a FIFO pacer (up to three frames), `displaySyncEnabled` on, `present(_:afterMinimumDuration:)` half a refresh, two drawables in flight |
-| `Newest` | rendered the moment the frame arrives; the pacer keeps only the newest; `displaySyncEnabled` on; one drawable in flight where a picture reaches the glass within a refresh, two where the system composes the layer and it measurably takes longer (`arcen_media::NewestPresentDepth`, below); a frame that finds the slots busy is rendered the moment a drawable's presented handler frees one (the presenter's slot thread), the display-link tick stays the retry path |
+| `Newest` | rendered the moment the frame arrives; the pacer keeps only the newest; `displaySyncEnabled` on; one drawable in flight where a picture reaches the glass within a refresh, two where the system composes the layer and it measurably takes longer, three past two refreshes (`arcen_media::NewestPresentDepth`, below); a frame that finds the slots busy is rendered the moment a drawable's presented handler frees one (the presenter's slot thread), the display-link tick stays the retry path |
 
 `displaySyncEnabled` stays on for every timing: "If false, the layer
 presents new content more quickly, but possibly with brief visual
@@ -116,14 +116,40 @@ system needs more time, such as for windowed modes on macOS"
 ([CAMetalDisplayLink.preferredFrameLatency](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframelatency)).
 One picture in flight then shows every second or third refresh: the owner's
 5K-scaled 60 Hz display showed 20 of 40-48 frames a second. The presenter
-measures the round trip of pictures submitted while none other was in
-flight and keeps a second one in flight once its median exceeds a refresh
-(withdrawn below three quarters of one); the shared rule is
-`arcen_media::NewestPresentDepth`. Two in flight with a three-drawable pool
-leaves one drawable for the picture on the glass, so `nextDrawable` never
-waits. Log: `eight-bit video layer pictures in flight follow the display
-path`, and `submit_to_glass_p50_us`/`max_in_flight` in the per-second
-`dedicated presenter pipeline` line. The ten-bit layer is unchanged:
+measures the round trip of every picture nothing held back (submitted
+after the picture before it reached the glass, or shown more than a
+refresh after it; one shown in the refresh right after its predecessor
+may have waited for it) and keeps one more in flight while the median
+exceeds the refreshes the pictures in flight cover: a second past one
+refresh, a third past two. Each is withdrawn a quarter refresh below what
+one fewer covers. The shared rule is `arcen_media::NewestPresentDepth`.
+
+The third picture (#497): a full-screen layer on a scaled 60 Hz display
+takes two refreshes or a little more. With two in flight, a picture that
+takes the third refresh holds its slot for it, the next frame finds both
+slots busy, and the one after replaces it: 56 of 59 fps shown in the lab
+(below), 7-11 % of a 60 fps stream replaced unseen in the field. Replayed
+from real arrivals of a Linux X11 Pier through the shared rule on a
+modelled display whose composition crosses the second refresh, two in
+flight lose 7.6-9.4 % (55 fps shown) and three lose 0.4-0.5 % (59.6 fps);
+in a window whose round trip is three refreshes, 40 fps become 59.5. The
+cost is the display's queue: a frame shown after a slow one waits up to a
+refresh behind it instead of replacing it: 1-6 ms more on average from
+frame to glass full screen (where two in flight lost 8-9 %, the 99th
+percentile is 2-6 ms lower), and in a window 9-11 ms less on average.
+This is modelled, not yet measured on a scaled 60 Hz display. A composed layer's drawable returns
+to the three-drawable pool once the system has composed the next one, so
+three in flight fit the pool; a `nextDrawable` wait longer than a quarter
+refresh with three in flight proves otherwise, and the layer keeps two
+from then on. A stream faster than the display (frames more than an eighth
+of a refresh closer together) keeps two: every slot would stay full and a
+third picture would only wait. These pictures in flight, and a frame
+waiting in the pacer, are reported to session health as in flight
+(`ClientTelemetry::note_frames_in_flight`), as on the Windows Deck, so a
+window counts them once their outcome is known. Log: `eight-bit video
+layer pictures in flight follow the display path`, `eight-bit video layer
+waited for a drawable`, and `submit_to_glass_p50_us`/`max_in_flight` in
+the per-second `dedicated presenter pipeline` line. The ten-bit layer is unchanged:
 `CVDisplayLink` pacing, display sync on, EDR and the PQ colour space only
 when the host returns PQ.
 

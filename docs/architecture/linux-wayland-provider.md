@@ -192,8 +192,11 @@ GDM. So the agent assembles the same login itself, with the decisions in
   idle inhibitor of its own (`arcen_session::desktop_session::manager::DeckAttachedInhibit`,
   app id `arcen`, flag 8), released when that connection ends, so an
   attached Deck without input never reaches the idle lock; a manual
-  lock still locks. When the Deck leaves and the desktop stays (kept for
-  the next sign-in or held for a resume), the Pier locks it at once
+  lock still locks. When the Deck leaves, the desktop stays (kept for
+  the next sign-in or held for a resume; a Deck's departure never ends it,
+  whether or not the Deck opted into resume, and neither does the end of a
+  resume hold: shared `direct_reconnect::created_desktop_after_end` and
+  `created_desktop_after_hold`, #594), and the Pier locks it at once
   through logind and confirms `LockedHint` (shared
   `desktop_session::lock::DetachLock::on_detach`, ADR 0025 §10); a resume
   unlocks it, as a sign-in does. A failed lock is logged at error level. On a desktop whose compositor runs on its own seat
@@ -1976,11 +1979,12 @@ facts:
   Pier waits for `ADMISSION` and `READY`; the hello's `active_pipeline`
   comes from the admitted plan, so a Speed request served as Auto is
   announced as Auto. A Grading or HDR request the record does not prove is
-  resolved before capenc starts (`Config::wayland_fidelity_fallback`): HDR
+  resolved before capenc starts (`Config::wayland_fidelity_downgrade`): HDR
   to Grading when only Grading is proven, otherwise to Auto, with the
   record's gap as the reason (`eight_bit_source` and
   `hdr_on_eight_bit_source` when the record has none), logged with the
-  requested and served variants; a later quality request outside what was
+  requested and served variants and sent to the Deck as the
+  `served_pipeline` reason right after the hello; a later quality request outside what was
   admitted keeps the admitted plan instead of respawning into a refusal.
   A proven preset is served on its route; see
   [Wayland Grading and HDR](#wayland-grading-and-hdr).
@@ -2194,7 +2198,12 @@ Grading and HDR are not admitted on several outputs either: the record's
 wide-composition proof (`facts.fidelity`) is a single-output one, so a
 multi-monitor sign-in that asks for either is resolved as Auto, eight-bit
 and without the wide composition route, before its desktop or encoders
-exist (`fidelity_multi_output_unqualified`).
+exist (`fidelity_multi_output_unqualified`, a shared `AdmissionReason`).
+The Deck is told the reason twice: in `served_pipeline` after the hello,
+and on every display's applied media plan in the hello itself
+(`degraded`, `degradation_reason`; the shared
+`arcen_media::session_degradation`, which the Linux and Windows Piers use, puts a plan-time
+downgrade before an encoder frame-rate step-down).
 
 A monitor's capture that ends on its own ends the attachment, as on Xorg
 (the mux tears every monitor down together); the Deck's resume reattaches.
@@ -3016,6 +3025,21 @@ session's compositor with `MUTTER_DEBUG_FORCE_HDR=1`:
 - An output colour-mode route (`colour-mode`) replaces this once a
   compositor offers BT.2100 on virtual monitors. The decision already models
   it.
+
+**A desktop keeps the colour state it started in.** Only a sign-in
+resolved to Grading or HDR on one output starts its compositor on the
+route; an Auto or Speed sign-in, or one with several outputs, starts it in
+SDR, and the colour state cannot change while the user's applications run.
+The agent reports it in its ready message (`WaylandAgentReady.composition`,
+`sdr` or `wide`), and every attachment, fresh or reattached, is served from
+it by the shared
+`arcen_media::video::compositor_fidelity::serve_on_composition`: a
+ten-bit plan on an SDR-composed desktop is resolved again before any
+capture and served visibly as Auto (`desktop_composed_sdr`, with
+`SDR_COMPOSED_DESKTOP_DETAIL` telling the Deck to sign out and reconnect
+with Grading or HDR on one display). The desktop is never restarted for it,
+and a wide capture is never started on a desktop that has no wide format
+to give (#582).
 
 The agent then records each output of the current generation again with
 `RecordMonitor`:

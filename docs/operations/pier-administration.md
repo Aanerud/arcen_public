@@ -554,6 +554,26 @@ workstation; one of them serves the console at a time.
 | The product is the running display manager and keeps GDM's login screen off the console; nobody is signed in | starts the account's real login session when the seat, the GPU and GDM are free for it and the product's client is not connected (see [Joining the user's session](#joining-the-users-session-console-mode)); otherwise refuses `console_sign_in_other_product`, naming the product as its system service describes itself (else by its unit) |
 | The same, and the joined desktop does not lock when the Deck leaves | keeps the desk private (monitors blank, its input disabled) and retries the lock; it never asks GDM for a login screen there |
 
+**The workstation's own monitors beside Arcen's login session.** Arcen
+follows one rule here: it sets things back after a connection and takes
+precedence while it owns one. Before the login session's X server takes
+the GPU, `login-session` reads which monitors are plugged into the
+workstation (a short X server on the session's terminal with no output
+forced) and records them in `/run/arcen/desk-before-<session>.json`: each
+monitor's head, mode, place, rotation and the primary. Those heads join the
+session's X server with the monitors' own EDIDs, switched off. While a Deck is
+attached, its layout uses only the Deck's heads, and desk privacy
+(`privacy.desk`) applies as on any console. When the Deck leaves and the
+session is locked, the desk's monitors are switched back on as recorded and
+the Deck's heads are switched off, so the lock screen is shown and can be
+unlocked at the desk. The Pier logs "the desk's monitors are set back". The
+next Deck takes precedence again, and when it leaves the desk gets back what
+it showed as that Deck attached. A monitor plugged in after the session
+started is not known to it. When a Deck needs every head the GPU has, it
+takes the head of a desk monitor, and that monitor is not set back. On a
+host without a display manager the session stays private when the Deck
+leaves, so its monitors stay dark (above).
+
 GNOME runs one graphical session per account: two desktops of the same
 account (Arcen's login session and the product's) share the account's
 systemd user manager and its GNOME services. When measured, the account's
@@ -617,15 +637,147 @@ Joining an existing session never changes anything. On a host without a
 display manager, Arcen's own login session starts the account's choice,
 else this setting, else `platform.session.desktop`.
 
+On a workstation where another remote-desktop product is installed, a
+sign-in from Arcen should start the same desktop that product starts. Name
+that product's agent configuration file, and leave `default_desktop` unset:
+
+```json
+"platform": { "session": { "default_desktop_from": "/etc/<agent>/<agent>.conf" } }
+```
+
+Arcen ships no other product's name or file locations, so the path comes
+from you. At each sign-in the Pier reads the file and takes the desktop that
+agent starts: the entry its `desktop_session` setting names (the key alone
+or after a prefix, such as `agent.desktop_session`; `gnome-classic`,
+`gnome-classic.desktop` or the full path in `/usr/share/xsessions`), or,
+when that setting is empty or absent, the default such an agent documents:
+`kde-plasma` if installed, otherwise the first entry in `/usr/share/xsessions`
+by file name. On Rocky 9 with GNOME Classic installed, that is
+`gnome-classic-xorg`, GNOME Classic on X11. The desktop is used only when it
+is an installed entry, and is applied exactly as `default_desktop` would be:
+only to accounts with no choice of their own. If the file does not exist,
+or names a desktop that is not installed, nothing changes. Setting
+`default_desktop` always wins. The Pier logs the desktop it found at start.
+
 Every joined session's Pier log line `joined the user's console session`
 names the desktop it runs (`desktop=gnome-classic`, from logind or the
 session's own environment) and what the setting did for a sign-in that
-started it (`default_desktop=` `default_applied`, `account_choice`,
+started it (`default_desktop=` `default_applied`, `other_product_default`
+when the desktop came from `default_desktop_from`, `account_choice`,
 `already_default`, `default_desktop_not_installed`, `no_default_desktop`, or
 `default_not_applied` when AccountsService refused or did not answer within
-5 seconds; `not_applicable` for a session that already existed). A name that is not installed is logged once at start.
+5 seconds; `not_applicable` for a session that already existed). The
+launcher's `default desktop for this sign-in` line names the default desktop
+(`default_desktop=gnome-classic-xorg`) and where it came from
+(`default_source=setting`, `other_product` or `none`) and what the agent's
+setting says (`other_product_desktop_session=`, empty when unset, or
+`not_configured`, `not_installed`, `not_read`). A name that is not installed is logged once at start.
 Uninstalling removes the records; a user's AccountsService setting stays, as
 the user's own setting.
+
+#### Matching the site's X display number
+
+When Arcen starts the account's login session itself (a host without a
+display manager, or beside a product that keeps GDM's login screen off),
+its X server takes the lowest free display number, usually `:1`. Another
+remote-access product may run its sessions on a fixed number instead, such
+as `:100`, and site scripts and application launchers written for it may
+pin `DISPLAY` to that number (`DISPLAY=:100` in an environment file read at
+start). In an Arcen session on `:1`, such an application finds no X server
+and fails at start (for a Qt application, "no Qt platform plugin could be
+initialized"). Arcen's login sessions can take the same number. The
+installer usually finds it and records it for you (below); to choose it
+yourself, set it in `/etc/arcen/pier.json`, which comes first:
+
+```json
+"platform": { "session": { "login_display": ":100" } }
+```
+
+The value is `:N`, with N from 1 to 9999. A new login session takes it when
+nothing holds it: no X server listening on it, no `/tmp/.X11-unix/XN`
+socket and no `/tmp/.XN-lock` file, and it is not the Pier's own
+`platform.session.display`. Otherwise the session takes the lowest free
+number, as without the setting, and the Pier logs an error at every log
+level naming the reason (`display_choice=preferred_display_in_use` or
+`preferred_display_reserved`, `login_display=:100`, `x_display=:1`). The
+Pier's `joined the user's console session` line (Info level) names the
+display every session runs on (`display=:100`). Unset, nothing changes. Joining a session that already exists never changes
+its display, and a sign-in through GDM's login screen takes the number GDM
+chooses. If the other product starts its own X server on the same number
+while Arcen's session holds it, that product finds the number taken; sign
+out of the Arcen session before starting a session in that product, as in
+[Switching between Arcen and another remote-desktop product](#switching-between-arcen-and-another-remote-desktop-product).
+
+The installer looks for such a number before it starts the Pier, read-only
+and without running anything: X server logs (`/var/log/Xorg.N.log`, and
+`~/.local/share/xorg/Xorg.N.log` in home directories), X sockets and lock
+files, display-manager settings (LightDM's `minimum-display-number` and
+`xserver-command`; GDM's XDMCP is reported), service units and running
+processes that start an X server on a fixed `:N`, and files that pin
+`DISPLAY`: `/etc/environment`, `/etc/security/pam_env.conf`, the shell
+start-up files, `/etc/profile.d`, `/etc/X11/xinit`, and configuration
+directories under `/opt` (a `cfg`, `conf`, `config`, `etc` or `env`
+directory up to four levels deep, such as `/opt/<vendor>/cfg/env.cfg`).
+It never follows a symbolic link, reads at most 256 KiB of any file and
+stops after 20 seconds. Numbers below `:10` are ordinary console and
+session displays and are not taken as a convention, nor is the Pier's own
+display, nor `:97`, which the Pier's NVIDIA head discovery holds for a few
+seconds when it starts. It prints what it found, appends it to
+`/var/log/arcen/install.log`, and:
+
+- when every finding names the same number and at least one lasting
+  finding names it (a log, a display-manager setting, a unit or a pinned
+  `DISPLAY`; a socket, lock or running server alone is not enough), on an
+  X11 host, and nothing names a login display yet, it records that number
+  in its own file, `/var/lib/arcen/login-display`
+  (`login_display=:100`). It never writes the number into
+  `/etc/arcen/pier.json`;
+- when findings name different numbers, it records nothing and prints a
+  warning naming each file; choose the number the site's scripts expect
+  and set `login_display` yourself;
+- it never changes a value you set in `pier.json`, and an upgrade keeps the
+  number it recorded. `install-arcen-pier --check` shows the same findings
+  without writing anything, and the login display the Pier uses now and
+  where it comes from.
+
+The Pier uses `platform.session.login_display` from `pier.json` first; when
+that is absent or `null`, it uses the installer's record. Its start-up log
+(`effective operator settings`, `login_display=` and
+`login_display_source=configured`, `installer`, `declined` or `unset`) and
+`arcen-pier validate-config` (`effective login display:`) name the value
+and its source. A record it cannot read is ignored with a warning; it never
+stops the Pier.
+
+To stop using the number the installer found (for example because the
+other product needs it free), run the installer with
+`--no-login-display-convention`. The record then says `declined`, and every
+later install, upgrade, `--uninstall` and reinstall keeps it; `--purge`
+forgets it. `--login-display-convention` takes it back. A value in
+`pier.json` comes first either way. `--force` replaces the configuration
+with the packaged one and forgets the record, so the installer decides
+again.
+
+`--uninstall` removes a number the installer recorded and keeps a decline,
+as it keeps `pier.json`. A running Pier reads both when it starts.
+
+The 0.23.1 preview installer wrote the number into `pier.json` itself and
+recorded that in `/var/lib/arcen/installer-set-login-display`. The next
+install or `--uninstall` moves a value it set out of `pier.json` (the
+member is removed) into `/var/lib/arcen/login-display`; a value you
+changed since stays yours; and a value you took out after it set one
+(`null`, or no member: the preview's opt-out) becomes a decline. It then
+removes the preview's record. While `pier.json` does not parse, the
+installer reads and changes nothing about the login display, says so, and
+keeps the preview's record for the next install or `--uninstall`. A `"login_display": null` you wrote into
+`pier.json` stays there, and means no value.
+
+**Before rolling back to 0.23.0**, remove `login_display` (even `null`) and
+`default_desktop_from` from `platform.session` in `/etc/arcen/pier.json` if
+you set them yourself: a 0.23.0 Pier refuses any key it does not know and
+does not start. Installers from 0.23.1 never write either key there; a
+`pier.json` that the 0.23.1 preview installed fresh holds both as `null`,
+so remove them on such a host too. The installer's record is never read by
+0.23.0 and can stay.
 
 #### Which desktop a Linux Pier serves
 
@@ -1566,7 +1718,9 @@ a Deck is attached the X screen is the served size. A multi-head desktop's
 screen is sized to its layout. Arcen's own login session with one head per
 Deck monitor is started without the template's `Virtual`: NVIDIA clamps every
 MetaMode to a configured `Virtual`, and this screen follows each later Deck's
-layout instead (#531).
+layout instead (#531). When the Deck that created it leaves, the session gets
+back the layout it was created with, every head as created, on its lock
+screen, even when GNOME rearranged the monitors as it started (#540).
 
 Packaged Piers leave `video.codec` and `video.chroma` absent so this automatic
 policy is active. Advanced administrators may set:
@@ -2010,6 +2164,13 @@ sudo systemctl start arcen-pier
 
 Rollback by stopping the service, restoring the previous binary set and config, validating, and starting. Preserve TLS material, logs, and support bundles unless decommissioning.
 
+A Pier refuses a `pier.json` key it does not know. Before going back to an
+earlier release, remove the keys you added that it does not know; for
+0.23.0 those are `platform.session.login_display` and
+`platform.session.default_desktop_from` (see
+[Matching the site's X display number](#matching-the-sites-x-display-number)),
+then run `arcen-pier validate-config` with the earlier binary.
+
 **Host speakers go silent by default after this upgrade.** Earlier Linux
 Piers ignored `audio.local_playback`. From this release the Linux Pier
 honours it, and its default is `muted`, including in an existing
@@ -2086,6 +2247,34 @@ Deck leaves for good, the Pier now locks the session it joined instead of
 leaving it unlocked at the desk; the session itself keeps running (see
 [Windows console policy](../architecture/windows-console-policy.md#when-the-deck-leaves)).
 
+### macOS (preview)
+
+Upgrade and roll back by installing the other version's package
+(`ArcenPier-<version>.pkg`) with Installer.app, or from Terminal as in
+[Installation](../install.md). The package stops the running Pier first and
+keeps `/Library/Application Support/Arcen` (`pier.json` and the host
+identity), the logs and the privacy approvals.
+
+From 0.23.1 a package installs its own version over a newer one too, and an
+install that could not lay down its own files fails, naming them, instead of
+reporting success. Packages up to and including 0.23.0 skip every component
+when a newer Pier is installed: the installer exits 0 and the receipt names
+the older version, but the newer Pier keeps running. To go back to one of
+those, remove the newer Pier first (without `--purge`, which would also
+delete the identity Decks have pinned), then install the older package:
+
+```sh
+sudo "/Applications/Arcen Pier.app/Contents/Resources/uninstall.sh"
+sudo ARCEN_ALLOW_COMMAND_LINE_INSTALL=1 installer -pkg ArcenPier-0.23.0.pkg -target /
+```
+
+Confirm the version on disk, not only the receipt:
+
+```sh
+pkgutil --pkg-info pier.arcen.tech | grep version
+defaults read "/Applications/Arcen Pier.app/Contents/Info" CFBundleShortVersionString
+```
+
 ## 9. Security posture for admins
 
 | Area | Current posture |
@@ -2098,7 +2287,7 @@ leaving it unlocked at the desk; the session itself keeps running (see
 | Credential Provider | Additive provider for remote first login and unlock. It must be signed for production. It does not disable Microsoft's password provider. Autologon must remain disabled. |
 | Session agent | Runs in the authenticated user session. It handles clipboard APIs and per-session capture/control IPC. LocalSystem brokers TLS/auth and relays bounded frames. |
 | TLS keys | Operator-managed PEM. Windows refuses private keys without restrictive DACL. Linux requires root-owned restrictive files. Self-signed certificates issued by either installer are valid for 825 days; ordinary installer upgrades reissue only positively classified unmarked legacy-Arcen pairs over the existing key, preserving SANs, and leave operator self-signed or CA-issued material alone. Same-key renewal uses the host-cert helpers (`new-host-cert.ps1 -Renew`, `arcen-pier new-host-cert --renew`, or `arcen-new-host-cert --renew`); installer `--force` is a trust-changing key replacement. |
-| Password attempts | Every Pier (Linux, Windows, macOS) applies the shared `arcen_session::auth_throttle` back-off: three free failures per source address (IPv6 by /64) and per account name (case- and `DOMAIN\`/`@realm`-insensitive), then a refusal without checking the password, with a wait doubling from 2 s to 5 min; a success clears the address's count, an account's failures expire after 15 min without another; at most two checks in flight per address or account; state is per Pier process and in memory (up to 65,536 keys; a key that is backing off is never dropped to make room, so a flood that fills the table delays new sign-ins instead). Only a credential or account the OS refused counts (PAM `authenticate`/`acct_mgmt`, `LogonUserW`); a verifier timeout or outage does not. The Deck is told "too many failed sign-ins; wait a few minutes before trying again", and the Pier logs `SESSION_AUTH_FAIL` with `reason_class=too_many_attempts`. The back-off also lets anyone who can reach the port delay one account's sign-in by failing on purpose; it is not a lockout. Configure `pam_faillock` (Linux) or the account-lockout policy (Windows) for one. The Deck has 15 s to send each handshake message and 60 s to answer the sign-in prompt on every Pier (10 min when a disclaimer is shown); the OS has 30 s to check the password, after which the attempt fails without counting against anyone. At most 16 connections wait at the prompt at once on Linux and Windows (on macOS, one per agent sign-in slot, three), and at most two of them from one source address (IPv6 by /64); a third connection from that address is refused before TLS. On macOS the TLS handshakes themselves take those limits (16 at once, two per address, side by side) before a Deck reaches one of the three slots. Because a UDP source address can be forged, every Pier first sends a QUIC Retry (one extra round trip, which a forger cannot answer) to a connection from an address that already holds a place, and to every new connection once half the places are held. |
+| Password attempts | Every Pier (Linux, Windows, macOS) applies the shared `arcen_session::auth_throttle` back-off: three free failures per source address (IPv6 by /64) and per account name (case- and `DOMAIN\`/`@realm`-insensitive), then a refusal without checking the password, with a wait doubling from 2 s to 5 min; a success clears the address's count, an account's failures expire after 15 min without another; at most two checks in flight per address or account; state is per Pier process and in memory (up to 65,536 keys; a key that is backing off is never dropped to make room, so a flood that fills the table delays new sign-ins instead). Only a credential or account the OS refused counts (PAM `authenticate`/`acct_mgmt`, `LogonUserW`); a verifier timeout or outage does not, and the Deck is told that the host could not check the password and that it may be right (the shared `arcen_session::credential_check` words), never that it was wrong. The Deck is told "too many failed sign-ins; wait a few minutes before trying again", and the Pier logs `SESSION_AUTH_FAIL` with `reason_class=too_many_attempts`. The back-off also lets anyone who can reach the port delay one account's sign-in by failing on purpose; it is not a lockout. Configure `pam_faillock` (Linux) or the account-lockout policy (Windows) for one. The Deck has 15 s to send each handshake message and 60 s to answer the sign-in prompt on every Pier (10 min when a disclaimer is shown); the OS has 30 s to check the password, after which the attempt fails without counting against anyone. At most 16 connections wait at the prompt at once on Linux and Windows (on macOS, one per agent sign-in slot, three), and at most two of them from one source address (IPv6 by /64); a third connection from that address is refused before TLS. On macOS the TLS handshakes themselves take those limits (16 at once, two per address, side by side) before a Deck reaches one of the three slots. Because a UDP source address can be forged, every Pier first sends a QUIC Retry (one extra round trip, which a forger cannot answer) to a connection from an address that already holds a place, and to every new connection once half the places are held. |
 | Logs and support bundles | Sensitive operational data. Bundles pseudonymize selected identities but are not anonymous. Protect them in storage and transit. |
 | Known gaps | SEC-364 arbitrary live resize still depends on a retarget-capable display backend; Windows headless multi-monitor requires display paths supplied by hardware, the hypervisor, or a separately installed signed virtual-display driver; Linux Wayland serves Speed, Grading and HDR only where qualification proves them (see [Which desktop a Linux Pier serves](#which-desktop-a-linux-pier-serves)). |
 

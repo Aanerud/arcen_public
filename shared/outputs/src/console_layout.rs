@@ -1199,7 +1199,29 @@ impl ConsoleLayoutPlan {
         screen: ScreenFacts,
         sizing: ScreenSizing,
     ) -> Result<ScreenPlan, ConsoleLayoutError> {
-        plan_screen(self.screen_size(), screen, sizing)
+        plan_screen(self.screen_size(), self.mode_reach(), screen, sizing)
+    }
+
+    /// How far the heads' modes reach in the X screen (each head's mode,
+    /// not its viewport, from its place): `RandR` takes no screen smaller
+    /// than that (the X server's `SetScreenSize` checks every active CRTC's
+    /// mode, whatever it scales). Larger than [`Self::screen_size`] only
+    /// where a head shows its Deck monitor scaled (`ViewPortIn`).
+    #[must_use]
+    pub fn mode_reach(&self) -> (u32, u32) {
+        self.heads.iter().fold((0, 0), |(width, height), head| {
+            let (mode_width, mode_height) = match head.rotation {
+                Rotation::Degrees90 | Rotation::Degrees270 => (head.mode.height, head.mode.width),
+                Rotation::Degrees0 | Rotation::Degrees180 => (head.mode.width, head.mode.height),
+            };
+            let right = u32::try_from(head.x.max(0))
+                .unwrap_or(0)
+                .saturating_add(mode_width);
+            let bottom = u32::try_from(head.y.max(0))
+                .unwrap_or(0)
+                .saturating_add(mode_height);
+            (width.max(right), height.max(bottom))
+        })
     }
 
     /// Proves, after the layout was applied, that the X screen holds every
@@ -1248,6 +1270,9 @@ pub struct ScreenFacts {
     /// NVIDIA's maximum for the GPU: 32767x32767 on a physical RTX board,
     /// 30720x17280 on a GRID vGPU).
     pub max: (u32, u32),
+    /// How far the active CRTCs' modes reach now ([`ConsoleLayoutPlan::mode_reach`]
+    /// of what the screen shows): `RandR` takes no screen smaller.
+    pub reach: (u32, u32),
 }
 
 /// The X screen around one layout.
@@ -1258,11 +1283,17 @@ pub struct ScreenPlan {
     pub grow_to: Option<(u32, u32)>,
     /// The size the screen is set to once the layout is applied: exactly
     /// the layout's, so the desktop and its captures see no dead area.
+    /// `None` also when a head of the layout shows its monitor scaled:
+    /// `RandR` takes no screen smaller than that head's mode, and NVIDIA
+    /// sizes the screen to the `MetaMode` itself.
     pub settle_to: Option<(u32, u32)>,
 }
 
 /// How the X screen is sized for a layout of `needed` (its bounding box,
-/// rotation included) on a screen of `screen`.
+/// rotation included) whose modes reach `reach` ([`ConsoleLayoutPlan::mode_reach`])
+/// on a screen of `screen`. Every size asked of `RandR` covers the modes
+/// shown when it is asked: the grow covers what the screen shows now, the
+/// settle the layout's own modes.
 ///
 /// # Errors
 ///
@@ -1271,6 +1302,7 @@ pub struct ScreenPlan {
 /// refused before anything changes and offered Primary Display Only.
 pub fn plan_screen(
     needed: (u32, u32),
+    reach: (u32, u32),
     screen: ScreenFacts,
     sizing: ScreenSizing,
 ) -> Result<ScreenPlan, ConsoleLayoutError> {
@@ -1286,12 +1318,13 @@ pub fn plan_screen(
         return Ok(ScreenPlan::default());
     }
     let grown = (
-        screen.current.0.max(needed.0),
-        screen.current.1.max(needed.1),
+        screen.current.0.max(needed.0).max(screen.reach.0),
+        screen.current.1.max(needed.1).max(screen.reach.1),
     );
+    let settles = needed.0 >= reach.0 && needed.1 >= reach.1;
     Ok(ScreenPlan {
         grow_to: (grown != screen.current).then_some(grown),
-        settle_to: (grown != needed).then_some(needed),
+        settle_to: (grown != needed && settles).then_some(needed),
     })
 }
 
@@ -1355,6 +1388,7 @@ mod screen_sizing_tests {
         let screen = ScreenFacts {
             current: first().screen_size(),
             max: RTX,
+            reach: first().mode_reach(),
         };
         assert_eq!(screen.current, (4480, 1440));
         assert_eq!(
@@ -1378,6 +1412,7 @@ mod screen_sizing_tests {
         let after_rotated = ScreenFacts {
             current: (3640, 1920),
             max: RTX,
+            reach: (3640, 1920),
         };
         assert_eq!(
             first().screen_plan(after_rotated, ScreenSizing::FollowLayout),
@@ -1392,11 +1427,60 @@ mod screen_sizing_tests {
         );
     }
 
+    /// Measured on the field workstation (#520): a one-display Deck of
+    /// 1800x1130 is shown on a head whose EDID's mode is 2560x1440, scaled;
+    /// `RandR` then refuses any screen smaller than 2560x1440
+    /// (`SetScreenSize` `BadMatch`), while NVIDIA sized the screen to
+    /// 1800x1130 itself.
+    #[test]
+    fn a_scaled_head_is_never_asked_for_a_screen_smaller_than_its_mode() {
+        let mut scaled = head("DP-0", (1800, 1130), 0, 0, Rotation::Degrees0);
+        scaled.mode = OutputMode {
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 60_000,
+        };
+        scaled.scaled = true;
+        let one = layout(vec![scaled]);
+        assert_eq!(one.screen_size(), (1800, 1130));
+        assert_eq!(one.mode_reach(), (2560, 1440));
+        let desk = layout(vec![head("DP-7", (1920, 1080), 0, 0, Rotation::Degrees0)]);
+        let on_desk = ScreenFacts {
+            current: (1920, 1080),
+            max: RTX,
+            reach: (1920, 1080),
+        };
+        // Laid on the desk's screen: grown to hold it, never settled below
+        // the scaled head's mode.
+        assert_eq!(
+            one.screen_plan(on_desk, ScreenSizing::FollowLayout),
+            Ok(ScreenPlan {
+                grow_to: Some((1920, 1130)),
+                settle_to: None,
+            })
+        );
+        // And back: the grow covers the scaled head's mode (1920x1130 was
+        // refused), then the screen is the desk's exactly.
+        let shown_scaled = ScreenFacts {
+            current: (1800, 1130),
+            max: RTX,
+            reach: (2560, 1440),
+        };
+        assert_eq!(
+            desk.screen_plan(shown_scaled, ScreenSizing::FollowLayout),
+            Ok(ScreenPlan {
+                grow_to: Some((2560, 1440)),
+                settle_to: Some((1920, 1080)),
+            })
+        );
+    }
+
     #[test]
     fn a_layout_larger_than_the_largest_screen_is_refused_whatever_the_sizing() {
         let screen = ScreenFacts {
             current: (4480, 1440),
             max: (30_720, 17_280),
+            reach: (4480, 1440),
         };
         let huge = layout(vec![
             head("DVI-D-0", (7680, 4320), 0, 0, Rotation::Degrees90),
@@ -1424,6 +1508,7 @@ mod screen_sizing_tests {
         let screen = ScreenFacts {
             current: (4480, 1440),
             max: RTX,
+            reach: (4480, 1440),
         };
         for plan in [first(), wider(), rotated()] {
             assert_eq!(

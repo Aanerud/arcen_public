@@ -115,10 +115,16 @@ rate is the smaller of the target and that changed-content rate, reported as
 
 - macOS: captured, shed and superseded frames, less those Keel skipped as
   unchanged, and only in a window with positive evidence that the screen did
-  not change — `ScreenCaptureKit` buffers marked `SCFrameStatus::Idle`, or a
-  frame Keel skipped as unchanged. A capture wait that merely timed out is
-  never evidence: `ScreenCaptureKit` falling behind a busy screen just
-  delivers fewer frames. Every frame a Detail stream skipped to hold its
+  not change — `ScreenCaptureKit` buffers marked `SCFrameStatus::Idle`, a
+  frame Keel skipped as unchanged, or nothing delivered at all since the
+  source's last buffer said the screen was still (`ScreenCaptureKit` reports
+  `Idle` once when the screen stops changing, then goes quiet until it
+  changes again; shared `DamageSourceIdle`). A capture wait that merely timed
+  out is never evidence: `ScreenCaptureKit` falling behind a busy screen just
+  delivers fewer frames, and one that stops in the middle of motion left
+  changed content as its last word. Each display is proven on its own, and
+  a multi-display session owes each display's proven content or, unproven,
+  its whole rate. Every frame a Detail stream skipped to hold its
   interval (paced from the previous sent frame's arrival, with half a frame
   of margin) counts as content that was not sent.
 - Linux: every capenc stats second in the window classified

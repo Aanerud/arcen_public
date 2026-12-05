@@ -1223,6 +1223,7 @@ mod tests {
             x11: None,
             cursor_mode: crate::session::wayland::StreamCursorMode::Embedded,
             runtime_dir,
+            composition: None,
         });
         metadata
     }

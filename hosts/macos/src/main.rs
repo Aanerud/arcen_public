@@ -1868,6 +1868,9 @@ async fn relay_one(
         )
         .await;
         registry.end_session(session);
+        // A Deck that may have signed an account in at the login window:
+        // the service follows the sign-in to that account's agent (#595).
+        registry.login_window_detached(session);
         let relayed = match relayed {
             arcen_pier_macos::relay::RelayOutcome::SignIn {
                 deck: continuing,
@@ -2221,6 +2224,28 @@ impl Drop for ActiveSession {
     }
 }
 
+/// Attachments that committed: set up and streaming, their every ending
+/// going through `end_attachment`, which locks.
+static STREAMING_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts one committed attachment ([`HandoverTakeover::commit`]) until its
+/// hand-back is done.
+#[must_use = "the attachment counts as streaming only while this is held"]
+struct StreamingSession;
+
+impl StreamingSession {
+    fn begin() -> Self {
+        STREAMING_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for StreamingSession {
+    fn drop(&mut self) {
+        STREAMING_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Exits with 75, so launchd starts a fresh agent, once no session is being
 /// served: this process's Core Audio connection is stale, and only a new
 /// process gets a working one. A session in another slot runs to its end.
@@ -2293,6 +2318,19 @@ async fn agent_slot(
             // A confirmed change of account asked for this session's logout
             // through this parked slot: park again at once.
             Err(arcen_pier_macos::relay::RelayError::SignOutRequested(_)) => {}
+            // A Deck signed this account in through the streamed login
+            // window: hold its hand-over (#595), answer, and park again.
+            Err(arcen_pier_macos::relay::RelayError::SignInHold(request)) => {
+                let held = hold_streamed_sign_in(&session_policy, request.time_left).await;
+                if let Err(error) = request.answer(held).await {
+                    tracing::warn!(
+                        target: arcen_telemetry::names::target::SESSION,
+                        %error,
+                        held,
+                        "the service was not told about the streamed sign-in's hand-over"
+                    );
+                }
+            }
             Err(error) => {
                 // Said once per outage, not once per retry or per slot: the
                 // service being down for a restart is ordinary, and a line
@@ -2342,6 +2380,9 @@ struct SessionAudio {
     delivers: bool,
     /// An abandoned startup whose tap mutes the Mac for this session.
     _startup_mute: Option<StartupMuteCell>,
+    /// Names the System Audio Recording prompt on the Deck while this
+    /// session goes without sound for it.
+    _prompt_notice: Option<arcen_pier_macos::audio::PermissionPromptNotice>,
 }
 
 impl SessionAudio {
@@ -2351,6 +2392,61 @@ impl SessionAudio {
             lease: None,
             delivers: false,
             _startup_mute: None,
+            _prompt_notice: None,
+        }
+    }
+
+    /// No sound of its own, muted by a startup that is waiting on the System
+    /// Audio Recording prompt; the prompt is named on the Deck when it is on
+    /// the desktop the session shows.
+    fn muted_by_waiting_startup(startup: StartupMuteCell, prompt_on_screen: bool) -> Self {
+        Self {
+            lease: None,
+            delivers: false,
+            _startup_mute: Some(startup),
+            _prompt_notice: prompt_on_screen
+                .then(arcen_pier_macos::audio::PermissionPromptNotice::begin),
+        }
+    }
+}
+
+/// A lease whose release may block for a minute or more, released on a
+/// thread of its own.
+///
+/// Core Audio holds a capture's teardown (`AudioDeviceStop`,
+/// `AudioDeviceDestroyIOProcID`) for as long as the System Audio Recording
+/// prompt its start raised is unanswered: measured on a lab Mac, 35 s and
+/// 55 s. Released on the thread that dropped it, that froze every session of
+/// the agent (the service then reported no agent running), or held the
+/// audio startup slot and refused the next session as busy (#534).
+struct ReleasedOffThread<L: AudioRelease = SessionAudioLease>(Option<L>);
+
+/// A lease that gives the Mac's sound back when released.
+trait AudioRelease: Send + 'static {
+    fn release(self);
+}
+
+impl AudioRelease for SessionAudioLease {
+    fn release(self) {
+        release_audio(Some(self));
+    }
+}
+
+/// The thread [`ReleasedOffThread`] releases on.
+const AUDIO_RELEASE_THREAD: &str = "arcen-macos-audio-release";
+
+impl<L: AudioRelease> Drop for ReleasedOffThread<L> {
+    fn drop(&mut self) {
+        let Some(lease) = self.0.take() else {
+            return;
+        };
+        let released = std::thread::Builder::new()
+            .name(AUDIO_RELEASE_THREAD.to_owned())
+            .spawn(move || lease.release());
+        if let Err(error) = released {
+            // The closure, and the lease with it, is dropped here: released
+            // on this thread after all, which is slow, not unsafe.
+            eprintln!("audio release thread could not start, releasing in place: {error}");
         }
     }
 }
@@ -2398,7 +2494,7 @@ fn start_capture_with_mute_lease(
     startup: &StartupMuteCell,
 ) -> Result<Option<SessionAudioLease>, arcen_pier_macos::audio::AudioError> {
     let tap = arcen_pier_macos::audio::SystemAudioTap::create(local_playback)?;
-    *lock_startup_mute(startup) = StartupMute::Held(tap.mute_evidence());
+    note_tap_held(startup, tap.mute_evidence());
     match arcen_pier_macos::audio::AudioCaptureSession::start_with_tap(tap) {
         Ok(session) => Ok(Some(SessionAudioLease::Capture(session))),
         Err(error) => {
@@ -2410,19 +2506,22 @@ fn start_capture_with_mute_lease(
 
 /// Where an audio startup's mute stands, shared between its worker and the
 /// sessions waiting for it or admitted on it.
-enum StartupMute {
+enum StartupMute<L: AudioRelease = SessionAudioLease> {
     /// No tap yet.
     Pending,
     /// The worker holds a tap; this is what it proved.
     Held(arcen_pier_macos::audio::MuteEvidence),
     /// A session stopped waiting while the worker held this tap.
     Abandoned(arcen_pier_macos::audio::MuteEvidence),
+    /// A session stopped waiting before the worker held a tap: nobody is
+    /// admitted on it, and whatever it returns is released.
+    Unwaited,
     /// The worker of an abandoned startup returned: its lease stays here,
     /// muting the Mac, until the last session admitted on it ends and drops
-    /// the cell.
+    /// the cell, and is then released off the agent's threads.
     Kept {
         evidence: arcen_pier_macos::audio::MuteEvidence,
-        _lease: SessionAudioLease,
+        _lease: ReleasedOffThread<L>,
     },
     /// The worker returned to the session that waited for it.
     Finished,
@@ -2438,31 +2537,45 @@ static ABANDONED_AUDIO_STARTUP: std::sync::Mutex<
     Option<std::sync::Weak<std::sync::Mutex<StartupMute>>>,
 > = std::sync::Mutex::new(None);
 
-fn lock_startup_mute(cell: &StartupMuteCell) -> std::sync::MutexGuard<'_, StartupMute> {
+fn lock_startup_mute<L: AudioRelease>(
+    cell: &std::sync::Arc<std::sync::Mutex<StartupMute<L>>>,
+) -> std::sync::MutexGuard<'_, StartupMute<L>> {
     cell.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What the worker returns: an abandoned startup's lease is kept in the cell
 /// instead of being dropped with the channel nobody reads any more, which
-/// would unmute the Mac under the sessions admitted on it.
-fn hand_over_startup(
-    startup: &StartupMuteCell,
-    result: Result<Option<SessionAudioLease>, arcen_pier_macos::audio::AudioError>,
-) -> Result<Option<SessionAudioLease>, arcen_pier_macos::audio::AudioError> {
+/// would unmute the Mac under the sessions admitted on it, and one nobody
+/// waited for is released. Neither is released on the worker: it holds the
+/// audio startup slot until it returns (see [`ReleasedOffThread`]).
+fn hand_over_startup<L: AudioRelease, E>(
+    startup: &std::sync::Arc<std::sync::Mutex<StartupMute<L>>>,
+    result: Result<Option<L>, E>,
+) -> Result<Option<L>, E> {
     let mut state = lock_startup_mute(startup);
-    if let (StartupMute::Abandoned(evidence), Ok(Some(_))) = (&*state, &result) {
-        let evidence = *evidence;
-        if let Ok(Some(lease)) = result {
+    match (&*state, result) {
+        (StartupMute::Abandoned(evidence), Ok(Some(lease))) => {
             *state = StartupMute::Kept {
-                evidence,
-                _lease: lease,
+                evidence: *evidence,
+                _lease: ReleasedOffThread(Some(lease)),
             };
+            Ok(None)
         }
-        return Ok(None);
+        (StartupMute::Unwaited, Ok(Some(lease))) => {
+            *state = StartupMute::Finished;
+            drop(ReleasedOffThread(Some(lease)));
+            Ok(None)
+        }
+        (StartupMute::Abandoned(_) | StartupMute::Unwaited, result) => {
+            *state = StartupMute::Finished;
+            result.map(|_| None)
+        }
+        (_, result) => {
+            *state = StartupMute::Finished;
+            result
+        }
     }
-    *state = StartupMute::Finished;
-    result
 }
 
 /// Ends a startup whose worker did not return normally (a panic dropped its
@@ -2474,7 +2587,10 @@ impl Drop for StartupUnwound {
         let mut state = lock_startup_mute(&self.0);
         if matches!(
             *state,
-            StartupMute::Pending | StartupMute::Held(_) | StartupMute::Abandoned(_)
+            StartupMute::Pending
+                | StartupMute::Held(_)
+                | StartupMute::Abandoned(_)
+                | StartupMute::Unwaited
         ) {
             *state = StartupMute::Finished;
         }
@@ -2485,19 +2601,77 @@ impl Drop for StartupUnwound {
 fn abandon_audio_startup(
     startup: &StartupMuteCell,
 ) -> Option<arcen_pier_macos::audio::MuteEvidence> {
-    let evidence = {
-        let mut state = lock_startup_mute(startup);
-        let StartupMute::Held(evidence) = *state else {
-            return None;
-        };
-        *state = StartupMute::Abandoned(evidence);
-        evidence
-    };
+    let evidence = stop_waiting_for_startup(startup)?;
+    publish_abandoned_startup(startup);
+    Some(evidence)
+}
+
+/// Makes `startup` the one later sessions are admitted on while it mutes the
+/// Mac ([`mute_held_by_abandoned_startup`]).
+fn publish_abandoned_startup(startup: &StartupMuteCell) {
     *ABANDONED_AUDIO_STARTUP
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some(std::sync::Arc::downgrade(startup));
-    Some(evidence)
+}
+
+/// Records that the worker of `startup` now holds a tap muting the Mac as
+/// `evidence` says, whatever its session did meanwhile.
+///
+/// A session still waiting finds it `Held`. A session whose budget ran out
+/// before the tap existed (a slow tap create, such as a `coreaudiod` that
+/// is still starting after an install) left the startup `Unwaited`; marking
+/// it `Held` then handed the worker's late lease back to nobody, so the
+/// worker tore it down inside the startup slot, and later sessions found
+/// nothing to be admitted on and were refused as busy. It is abandoned with
+/// this mute and published instead: later sessions are admitted on it while
+/// the prompt waits, and its lease is released off the agent's threads.
+fn note_tap_held(startup: &StartupMuteCell, evidence: arcen_pier_macos::audio::MuteEvidence) {
+    if hold_startup_tap(startup, evidence) {
+        publish_abandoned_startup(startup);
+    }
+}
+
+/// The state change of [`note_tap_held`]: whether the startup was abandoned
+/// with this mute (and must be published).
+fn hold_startup_tap<L: AudioRelease>(
+    startup: &std::sync::Arc<std::sync::Mutex<StartupMute<L>>>,
+    evidence: arcen_pier_macos::audio::MuteEvidence,
+) -> bool {
+    let mut state = lock_startup_mute(startup);
+    match *state {
+        StartupMute::Pending => {
+            *state = StartupMute::Held(evidence);
+            false
+        }
+        StartupMute::Unwaited => {
+            *state = StartupMute::Abandoned(evidence);
+            true
+        }
+        StartupMute::Held(_)
+        | StartupMute::Abandoned(_)
+        | StartupMute::Kept { .. }
+        | StartupMute::Finished => false,
+    }
+}
+
+/// Marks `startup` as no longer waited for, returning the mute its worker
+/// holds if it holds one; a worker without one yet is told nobody waits.
+fn stop_waiting_for_startup<L: AudioRelease>(
+    startup: &std::sync::Arc<std::sync::Mutex<StartupMute<L>>>,
+) -> Option<arcen_pier_macos::audio::MuteEvidence> {
+    let mut state = lock_startup_mute(startup);
+    match *state {
+        StartupMute::Held(evidence) => {
+            *state = StartupMute::Abandoned(evidence);
+            Some(evidence)
+        }
+        StartupMute::Pending => {
+            *state = StartupMute::Unwaited;
+            None
+        }
+        _ => None,
+    }
 }
 
 /// The mute an abandoned startup still holds, and the cell a session admitted
@@ -2511,7 +2685,10 @@ fn mute_held_by_abandoned_startup()
         .upgrade()?;
     let evidence = match &*lock_startup_mute(&abandoned) {
         StartupMute::Abandoned(evidence) | StartupMute::Kept { evidence, .. } => *evidence,
-        StartupMute::Pending | StartupMute::Held(_) | StartupMute::Finished => return None,
+        StartupMute::Pending
+        | StartupMute::Held(_)
+        | StartupMute::Unwaited
+        | StartupMute::Finished => return None,
     };
     Some((evidence, abandoned))
 }
@@ -2527,11 +2704,15 @@ fn mute_held_by_abandoned_startup()
 /// without audio" and serves the desktop; so does this one. That includes a
 /// capture start blocked on the System Audio Recording prompt once its tap
 /// has proved the mute: the session is served without sound (so whoever
-/// signed in can see and answer the prompt), and the waiting worker keeps the
-/// Mac muted until it returns.
+/// signed in can see and answer the prompt, named on the Deck when
+/// `prompt_on_screen`), and the waiting worker keeps the Mac muted until it
+/// returns. Every session that arrives while the prompt waits is served the
+/// same way: one finding the startup slot taken waits for the startup that
+/// holds it, never refuses for it (#534).
 async fn start_session_audio(
     handshake: &arcen_pier_macos::session::Handshake,
     local_playback: arcen_session::pier_config::LocalPlayback,
+    prompt_on_screen: bool,
 ) -> Result<SessionAudio, String> {
     let kind = audio_startup_kind(handshake.audio, local_playback);
     if handshake.audio.is_enabled()
@@ -2547,19 +2728,73 @@ async fn start_session_audio(
     if kind == AudioStartupKind::None {
         return Ok(SessionAudio::silent());
     }
-    if let Some((evidence, startup_mute)) = mute_held_by_abandoned_startup() {
-        mute_policy_allows_session(local_playback, Some(evidence))?;
-        eprintln!(
-            "host audio is still waiting on the System Audio Recording prompt from an earlier \
-             session; serving without sound, and that startup keeps local playback muted"
-        );
-        return Ok(SessionAudio {
-            lease: None,
-            delivers: false,
-            _startup_mute: Some(startup_mute),
-        });
-    }
+    through_busy_slot(
+        || {
+            let (evidence, startup_mute) = mute_held_by_abandoned_startup()?;
+            Some(
+                mute_policy_allows_session(local_playback, Some(evidence)).map(|()| {
+                    eprintln!(
+                        "host audio is still waiting on the System Audio Recording prompt from \
+                         an earlier session; serving without sound, and that startup keeps \
+                         local playback muted"
+                    );
+                    SessionAudio::muted_by_waiting_startup(startup_mute, prompt_on_screen)
+                }),
+            )
+        },
+        || start_audio_once(kind, local_playback, prompt_on_screen),
+        AUDIO_STARTUP_BUSY_WAIT,
+    )
+    .await
+}
 
+/// Admits a session on a startup already waiting on the prompt (`waiting`)
+/// or on its own `attempt`; an attempt that finds the slot taken by another
+/// session's startup looks again for up to `wait`, since that startup is
+/// decided within its own budget, and is refused only past it.
+async fn through_busy_slot<T, A, F>(
+    mut waiting: impl FnMut() -> Option<Result<T, String>>,
+    mut attempt: A,
+    wait: std::time::Duration,
+) -> Result<T, String>
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = Result<T, StartAttempt>>,
+{
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if let Some(admitted) = waiting() {
+            return admitted;
+        }
+        match attempt().await {
+            Err(StartAttempt::Busy) if tokio::time::Instant::now() < until => {
+                tokio::time::sleep(AUDIO_STARTUP_BUSY_POLL).await;
+            }
+            Err(StartAttempt::Busy) => {
+                return Err(audio_startup_failure(
+                    arcen_pier_macos::blocking::ExclusiveFailure::Busy,
+                ));
+            }
+            Err(StartAttempt::Refused(reason)) => return Err(reason),
+            Ok(admitted) => return Ok(admitted),
+        }
+    }
+}
+
+/// Why one attempt at [`start_audio_once`] did not produce a session's audio.
+enum StartAttempt {
+    /// Another startup holds the slot.
+    Busy,
+    /// The session is refused for this reason.
+    Refused(String),
+}
+
+/// One attempt to start a session's audio in the exclusive startup slot.
+async fn start_audio_once(
+    kind: AudioStartupKind,
+    local_playback: arcen_session::pier_config::LocalPlayback,
+    prompt_on_screen: bool,
+) -> Result<SessionAudio, StartAttempt> {
     let startup: StartupMuteCell = std::sync::Arc::new(std::sync::Mutex::new(StartupMute::Pending));
     let worker_startup = std::sync::Arc::clone(&startup);
     let result = tokio::time::timeout(
@@ -2567,7 +2802,7 @@ async fn start_session_audio(
         arcen_pier_macos::blocking::run_exclusive(
             "arcen-macos-audio-startup",
             &AUDIO_STARTUP_SLOT,
-            audio_startup_failure,
+            |failure| failure,
             move || {
                 let _unwound = StartupUnwound(std::sync::Arc::clone(&worker_startup));
                 let result = match kind {
@@ -2589,39 +2824,47 @@ async fn start_session_audio(
 
     let result = match result {
         Ok(Ok(result)) => Some(result),
-        Ok(Err(error)) => return Err(error),
+        Ok(Err(arcen_pier_macos::blocking::ExclusiveFailure::Busy)) => {
+            return Err(StartAttempt::Busy);
+        }
+        Ok(Err(failure)) => return Err(StartAttempt::Refused(audio_startup_failure(failure))),
         Err(_) => None,
     };
+    let refused = StartAttempt::Refused;
     match result {
         Some(Ok(Some(SessionAudioLease::Capture(session)))) => {
-            mute_policy_allows_session(local_playback, Some(session.mute_evidence()))?;
+            mute_policy_allows_session(local_playback, Some(session.mute_evidence()))
+                .map_err(refused)?;
             let delivers = confirm_audio_delivers(&session).await;
             Ok(SessionAudio {
                 lease: Some(SessionAudioLease::Capture(session)),
                 delivers,
                 _startup_mute: None,
+                _prompt_notice: None,
             })
         }
         Some(Ok(Some(SessionAudioLease::Mute(tap)))) => {
-            mute_policy_allows_session(local_playback, Some(tap.mute_evidence()))?;
+            mute_policy_allows_session(local_playback, Some(tap.mute_evidence()))
+                .map_err(refused)?;
             Ok(SessionAudio {
                 lease: Some(SessionAudioLease::Mute(tap)),
                 delivers: false,
                 _startup_mute: None,
+                _prompt_notice: None,
             })
         }
         Some(Ok(None)) => Ok(SessionAudio::silent()),
         Some(Err(error)) => {
             if local_playback.requires_mute() {
-                Err(format!(
+                Err(refused(format!(
                     "local playback mute could not be established: {error}"
-                ))
+                )))
             } else {
                 eprintln!("host audio unavailable, continuing without it: {error}");
                 Ok(SessionAudio::silent())
             }
         }
-        None => audio_start_timed_out(local_playback, startup),
+        None => audio_start_timed_out(local_playback, startup, prompt_on_screen).map_err(refused),
     }
 }
 
@@ -2631,6 +2874,7 @@ async fn start_session_audio(
 fn audio_start_timed_out(
     local_playback: arcen_session::pier_config::LocalPlayback,
     startup: StartupMuteCell,
+    prompt_on_screen: bool,
 ) -> Result<SessionAudio, String> {
     let message = format!(
         "host audio did not start within {} ms. If this host has never been granted system \
@@ -2645,11 +2889,10 @@ fn audio_start_timed_out(
             "{message} Serving without sound meanwhile; the waiting startup keeps local playback \
              muted for as long as a session admitted on it runs."
         );
-        return Ok(SessionAudio {
-            lease: None,
-            delivers: false,
-            _startup_mute: Some(startup),
-        });
+        return Ok(SessionAudio::muted_by_waiting_startup(
+            startup,
+            prompt_on_screen,
+        ));
     }
     if local_playback.requires_mute() {
         Err(format!(
@@ -2744,26 +2987,30 @@ async fn ask_for_permissions_in_turn(ask_audio: bool) {
 /// What the Deck is told when audio refuses a session.
 ///
 /// A close frame holds about 120 bytes, so the full explanation stays in the
-/// agent log and the Deck gets the part its user can act on.
+/// agent log and the Deck gets the part its user can act on. A System Audio
+/// Recording prompt waiting for an answer never refuses a session (it is
+/// served without sound, and the prompt is named on the Deck, which shows
+/// it), so no reason here sends anyone to the host to answer it (#534).
 fn deck_reason_for_audio_refusal(reason: &str) -> &'static str {
     if arcen_pier_macos::audio::core_audio_connection_stale() {
         "The host's sound system restarted; reconnect in a few seconds."
-    } else if reason.contains("System Audio Recording") {
-        "At the host, allow System Audio Recording for Arcen Agent Helper, then reconnect."
+    } else if reason.starts_with(AUDIO_STARTUP_BUSY) {
+        "The host's sound is still starting; reconnect in a few seconds."
     } else {
         arcen_session::local_playback::DECK_REASON_NOT_MUTED
     }
 }
 
+/// How [`audio_startup_failure`] begins for a startup slot that stayed busy.
+const AUDIO_STARTUP_BUSY: &str = "host audio is still starting";
+
 fn audio_startup_failure(failure: arcen_pier_macos::blocking::ExclusiveFailure) -> String {
     match failure {
-        arcen_pier_macos::blocking::ExclusiveFailure::Busy => {
-            "host audio is still starting, usually because the System Audio Recording prompt on \
-             the host has not been answered. Someone at the host must choose Allow for \"Arcen \
-             Agent Helper\" (System Settings > Privacy & Security > System Audio Recording). \
-             Until then the host cannot mute its own speakers, so it refuses the session."
-                .to_owned()
-        }
+        arcen_pier_macos::blocking::ExclusiveFailure::Busy => format!(
+            "{AUDIO_STARTUP_BUSY}: another audio startup held the slot for {} ms without proving \
+             the mute, so the host cannot mute its own speakers for this session and refuses it",
+            AUDIO_STARTUP_BUSY_WAIT.as_millis()
+        ),
         arcen_pier_macos::blocking::ExclusiveFailure::Spawn(error) => {
             format!("start audio startup worker: {error}")
         }
@@ -2995,6 +3242,15 @@ const AUDIO_DELIVERY_BUDGET: std::time::Duration = std::time::Duration::from_mil
 /// blocks inside Apple's call, and a picture now is worth more than sound that
 /// may never be permitted.
 const AUDIO_START_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// How long a session waits for another session's audio startup that holds
+/// the slot: that startup is decided within its own [`AUDIO_START_BUDGET`]
+/// (started, or abandoned to the prompt with the Mac muted), so twice the
+/// budget and a margin covers one that began just before this one.
+const AUDIO_STARTUP_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How often a session waiting for the startup slot looks again.
+const AUDIO_STARTUP_BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Records a handshake or authentication failure.
 ///
@@ -3329,20 +3585,25 @@ async fn serve_one(
                 .as_mut()
                 .and_then(arcen_pier_macos::desk_privacy::DeskPrivacy::take_updates);
 
-            let mut session_audio = match start_session_audio(&handshake, local_playback).await {
-                Ok(audio) => audio,
-                Err(reason) => {
-                    eprintln!("refusing the session: {reason}");
-                    // Without this the Deck sees only a reset connection.
-                    let _ = arcen_pier_macos::net::refuse_with_reason(
-                        socket,
-                        deck_reason_for_audio_refusal(&reason),
-                    )
-                    .await;
-                    takeover.abandon().await;
-                    return SessionOutcome::Refused;
-                }
-            };
+            // A user's agent shows its own desktop, prompts included; the
+            // login window's has no prompt to show.
+            let prompt_on_screen =
+                !session_policy.login_window && session_policy.serving_uid.is_some();
+            let mut session_audio =
+                match start_session_audio(&handshake, local_playback, prompt_on_screen).await {
+                    Ok(audio) => audio,
+                    Err(reason) => {
+                        eprintln!("refusing the session: {reason}");
+                        // Without this the Deck sees only a reset connection.
+                        let _ = arcen_pier_macos::net::refuse_with_reason(
+                            socket,
+                            deck_reason_for_audio_refusal(&reason),
+                        )
+                        .await;
+                        takeover.abandon().await;
+                        return SessionOutcome::Refused;
+                    }
+                };
 
             // The Deck is told what it is actually getting, not what was
             // negotiated. A client that negotiated audio and is never told
@@ -3474,8 +3735,9 @@ async fn serve_one(
 
             // Set up, its own guard and desk armed: the stream owns the
             // session now, and every ending from here goes through
-            // `end_attachment`, which locks.
-            takeover.commit(desk_privacy.is_some());
+            // `end_attachment`, which locks. A streamed sign-in's hand-over
+            // held while this attachment was set up is taken over too.
+            let _streaming = takeover.commit(desk_privacy.is_some());
             let privacy_lost = desk_privacy
                 .as_ref()
                 .map(arcen_pier_macos::desk_privacy::DeskPrivacy::lost);
@@ -3643,11 +3905,119 @@ async fn serve_one(
                 SessionOutcome::Served
             }
         }
+        Err(arcen_pier_macos::session::HandshakeError::LeftBeforeHello {
+            admission,
+            passed_over,
+        }) => {
+            println!(
+                "the Deck left before its hello ({passed_over} relay record(s) passed over); \
+                 its departure locks the session"
+            );
+            end_before_hello(session_policy.serving_uid, admission, &session_id).await;
+            SessionOutcome::Left
+        }
         Err(error) => {
             report_handshake_failure(telemetry, &error, &session_id, peer);
             SessionOutcome::Refused
         }
     }
+}
+
+/// The Deck proved its account and left before its `client_hello` reached
+/// this agent: it was closed, or lost its connection, while the session was
+/// set up (#589). Not a failed handshake, and the session is never ended.
+/// This Pier has no resume hold, so the departure is final and the session
+/// is locked first, as when a Deck leaves its stream (ADR 0025 §4, shared
+/// `Departure::DeckLeft`), in the shared order [`end_attachment`] takes. A
+/// Deck of the account back after a lock-screen hand-over took it; it ended
+/// before it streamed, so the hand-over is abandoned, which locks first.
+/// Nothing of the session was armed or shown yet. The agent then parks for
+/// the next Deck.
+async fn end_before_hello(
+    serving_uid: Option<u32>,
+    admission: Option<arcen_pier_macos::session::AdmissionGuard>,
+    session_id: &arcen_telemetry::CorrelationId,
+) {
+    tracing::info!(
+        target: arcen_telemetry::names::target::SESSION,
+        sid = %session_id,
+        "the Deck left before its hello reached the session; the attachment ends as the Deck's \
+         departure, the session locked first"
+    );
+    // A newcomer waits for this hand-back instead of being told the Mac is
+    // busy.
+    if let Some(admission) = admission.as_ref() {
+        admission.departed();
+    }
+    finish_before_hello(
+        take_over_handover().await,
+        &mut PreHelloEnd {
+            serving_uid,
+            admission,
+        },
+        HandoverTakeover::abandon,
+    )
+    .await;
+}
+
+/// [`end_before_hello`]'s hand-back: a taken hand-over is `abandon`ed (it
+/// locks first), any other attachment is ended by `host` as a lost
+/// transport, which locks first too.
+async fn finish_before_hello<A, F>(
+    takeover: HandoverTakeover,
+    host: &mut impl AttachmentEnd,
+    abandon: A,
+) -> LockOutcome
+where
+    A: FnOnce(HandoverTakeover) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if takeover.pending.is_some() {
+        abandon(takeover).await;
+        return LockOutcome::NotOurs;
+    }
+    end_attachment(host, Some(StreamEnd::TransportLost)).await
+}
+
+/// The hand-back of an attachment whose Deck left before its hello
+/// ([`end_before_hello`]): only the lock, and its wait, have anything to do.
+/// The Deck is gone, and no desk privacy, sound, display or lock guard was
+/// armed yet; the handshake's displays went with it.
+struct PreHelloEnd {
+    serving_uid: Option<u32>,
+    admission: Option<arcen_pier_macos::session::AdmissionGuard>,
+}
+
+impl AttachmentEnd for PreHelloEnd {
+    async fn tell_deck(&mut self, _reason: &str) {}
+
+    async fn lock(&mut self, departure: arcen_session::console_session::Departure) -> LockOutcome {
+        lock_on_departure(self.serving_uid, departure, false).await
+    }
+
+    async fn await_lock_screen(
+        &mut self,
+        locked: LockOutcome,
+        departure: arcen_session::console_session::Departure,
+    ) {
+        await_departure_lock(
+            locked,
+            departure,
+            self.serving_uid,
+            false,
+            None,
+            self.admission.as_ref(),
+        )
+        .await;
+    }
+
+    fn restore_outputs(&mut self) {}
+
+    fn restore_audio(&mut self) {}
+
+    fn release_input(&mut self) {}
+
+    fn release_guard(&mut self) {}
 }
 
 /// Wakes sleeping displays before the handshake reads the inventory: a
@@ -3921,12 +4291,30 @@ fn hold_handover(
     desk_plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
     lock_guard: Option<arcen_pier_macos::lock_guard::LockGuard>,
 ) {
-    use arcen_session::console_session::lock_screen_sign_in::{HANDOVER_GUARD, HandoverHold};
+    hold_handover_for(
+        uid,
+        desk_privacy,
+        desk_plan,
+        lock_guard,
+        arcen_session::console_session::lock_screen_sign_in::HANDOVER_GUARD,
+    );
+}
+
+/// Holds a hand-over that locks the session after `time_left` unless a Deck
+/// of the account takes it, and starts its timer.
+fn hold_handover_for(
+    uid: u32,
+    desk_privacy: Option<arcen_pier_macos::desk_privacy::DeskPrivacy>,
+    desk_plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+    lock_guard: Option<arcen_pier_macos::lock_guard::LockGuard>,
+    time_left: Duration,
+) -> u64 {
+    use arcen_session::console_session::lock_screen_sign_in::HandoverHold;
     let generation = HANDOVER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let private = desk_privacy.is_some();
     let previous = pending_handover().replace(PendingHandover {
         generation,
-        hold: HandoverHold::started(handover_now()),
+        hold: HandoverHold::with_time_left(handover_now(), time_left),
         uid,
         desk_privacy,
         desk_plan,
@@ -3943,11 +4331,71 @@ fn hold_handover(
     tracing::info!(
         target: arcen_telemetry::names::target::SESSION,
         desk_private = private,
-        guard_secs = HANDOVER_GUARD.as_secs(),
-        "holding the lock-screen hand-over: the session is locked if no Deck of this account \
-         attaches in time"
+        time_left_ms = u64::try_from(time_left.as_millis()).unwrap_or(u64::MAX),
+        "holding the hand-over: the session is locked if no Deck of this account attaches in \
+         time"
     );
     tokio::spawn(expire_handover(generation));
+    generation
+}
+
+/// The service handed this agent the hand-over of a sign-in a Deck typed
+/// through the streamed login window (#595, shared
+/// `console_session::streamed_sign_in`): it is held as a lock-screen
+/// hand-over is, its lock guard armed, with what is left of its guard, so a
+/// Deck of the account that attaches takes it over and the session is
+/// locked if none does. Only an attachment that is already streaming keeps
+/// the session without it (every ending of a committed attachment locks).
+/// One still being set up does not: it may yet end without streaming and
+/// without a lock, so the hand-over is held, and that attachment takes it
+/// over when it commits ([`HandoverTakeover::commit`]) or leaves it to lock
+/// the session. Returns whether the hand-over is held.
+async fn hold_streamed_sign_in(
+    policy: &arcen_pier_macos::session::SessionPolicy,
+    time_left: Duration,
+) -> bool {
+    hold_streamed_sign_in_with(policy, time_left, || arm_lock_guard(policy, None)).await
+}
+
+/// [`hold_streamed_sign_in`], arming the lock guard with `arm`.
+async fn hold_streamed_sign_in_with<A, F>(
+    policy: &arcen_pier_macos::session::SessionPolicy,
+    time_left: Duration,
+    arm: A,
+) -> bool
+where
+    A: FnOnce() -> F,
+    F: std::future::Future<Output = Option<arcen_pier_macos::lock_guard::LockGuard>>,
+{
+    let Some(uid) = policy.serving_uid.filter(|_| !policy.login_window) else {
+        return false;
+    };
+    let lock_guard = if streaming_a_deck() {
+        None
+    } else {
+        arm().await
+    };
+    // Read after the guard is armed, with no await before the hold: an
+    // attachment that committed has its own lock on every ending; one that
+    // commits after this takes the hold over in its commit.
+    if streaming_a_deck() {
+        if let Some(guard) = lock_guard {
+            guard.stand_down();
+        }
+        tracing::info!(
+            target: arcen_telemetry::names::target::SESSION,
+            "a streamed sign-in's hand-over is not held: a Deck this agent streams to owns the \
+             session, and its end locks it"
+        );
+        return false;
+    }
+    hold_handover_for(uid, None, None, lock_guard, time_left);
+    true
+}
+
+/// Whether an attachment of this agent has committed and is streaming.
+fn streaming_a_deck() -> bool {
+    STREAMING_SESSIONS.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 /// A pending hand-over a re-attaching Deck took ([`take_over_handover`]),
@@ -3978,11 +4426,32 @@ impl HandoverTakeover {
     /// The new attachment owns the session (`successor_private`: it keeps
     /// the desk private): the hand-over's guard stands down leaving the
     /// record the new guard wrote, and its desk stands down without
-    /// lighting the displays when the new one keeps them dark.
-    fn commit(mut self, successor_private: bool) {
+    /// lighting the displays when the new one keeps them dark. A hand-over
+    /// held after this attachment looked for one (a streamed sign-in's,
+    /// #595) is taken over the same way, unless its expiry is already
+    /// locking the session. From here the attachment counts as streaming
+    /// for as long as the returned guard is held.
+    fn commit(mut self, successor_private: bool) -> StreamingSession {
         if let Some(pending) = self.pending.take() {
             stand_down_for_successor(pending, successor_private);
         }
+        let late = {
+            let mut slot = pending_handover();
+            match slot.as_ref() {
+                Some(pending) if !pending.expiring && !pending.superseded => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some(mut late) = late {
+            late.hold.reattached();
+            tracing::info!(
+                target: arcen_telemetry::names::target::SESSION,
+                "the attachment that now streams takes over the hand-over held while it was \
+                 set up"
+            );
+            stand_down_for_successor(late, successor_private);
+        }
+        StreamingSession::begin()
     }
 
     /// The new attachment ended before it streamed: the session is locked,
@@ -4474,39 +4943,18 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
         locked: LockOutcome,
         departure: arcen_session::console_session::Departure,
     ) {
-        use arcen_session::console_session::lock_wait::{WaitingDesk, waits_for_lock};
-        let private = self.desk_privacy.is_some();
-        if self.handover || !waits_for_lock(private, locked) {
+        if self.handover {
             return;
         }
-        let desk = WaitingDesk::new(private, self.handshake.desk_privacy);
-        // A desk that was not private shows the session anyway: it gives
-        // the host's slot up to an authenticated Deck rather than holding it
-        // for the grace. A private desk keeps it until it locks.
-        let admission = self.handshake.admission.as_ref();
-        let offered = !private && admission.is_some_and(|admission| admission.offer_yield(true));
-        let serving_uid = self.serving_uid;
-        let _ = await_lock_screen(
+        await_departure_lock(
             locked,
-            serving_uid,
             departure,
-            desk,
-            |held| lock_on_departure(serving_uid, departure, held),
-            || {
-                offered
-                    && admission
-                        .is_some_and(arcen_pier_macos::session::AdmissionGuard::yield_requested)
-            },
-            |held| {
-                if let Some(admission) = admission {
-                    admission.set_lock_refused(held);
-                }
-            },
+            self.serving_uid,
+            self.desk_privacy.is_some(),
+            self.handshake.desk_privacy,
+            self.handshake.admission.as_ref(),
         )
         .await;
-        if offered && let Some(admission) = admission {
-            let _ = admission.offer_yield(false);
-        }
     }
 
     fn restore_outputs(&mut self) {
@@ -4550,6 +4998,47 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
         if let Some(guard) = self.lock_guard.take() {
             guard.release();
         }
+    }
+}
+
+/// Keeps asking a session that refused to lock as its Deck left, while the
+/// shared wait says to (`lock_wait`): a desk that was made `private` holds
+/// the session slot until it locks; one that was not shows the session
+/// anyway, so it offers the slot to an authenticated Deck rather than holding
+/// it for the grace.
+async fn await_departure_lock(
+    locked: LockOutcome,
+    departure: arcen_session::console_session::Departure,
+    serving_uid: Option<u32>,
+    private: bool,
+    plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
+    admission: Option<&arcen_pier_macos::session::AdmissionGuard>,
+) {
+    use arcen_session::console_session::lock_wait::{WaitingDesk, waits_for_lock};
+    if !waits_for_lock(private, locked) {
+        return;
+    }
+    let desk = WaitingDesk::new(private, plan);
+    let offered = !private && admission.is_some_and(|admission| admission.offer_yield(true));
+    let _ = await_lock_screen(
+        locked,
+        serving_uid,
+        departure,
+        desk,
+        |held| lock_on_departure(serving_uid, departure, held),
+        || {
+            offered
+                && admission.is_some_and(arcen_pier_macos::session::AdmissionGuard::yield_requested)
+        },
+        |held| {
+            if let Some(admission) = admission {
+                admission.set_lock_refused(held);
+            }
+        },
+    )
+    .await;
+    if offered && let Some(admission) = admission {
+        let _ = admission.offer_yield(false);
     }
 }
 
@@ -4653,6 +5142,9 @@ enum SessionOutcome {
     Failed,
     /// The connection was refused before streaming and the loop should retry.
     Refused,
+    /// The Deck left before its hello: nothing failed here, and nothing
+    /// was served.
+    Left,
 }
 
 /// Asks for capture, input and audio consent, and says which are missing.
@@ -4866,7 +5358,7 @@ async fn serve_loop(
         match outcome {
             SessionOutcome::Served => {}
             SessionOutcome::Failed => stream_failed = true,
-            SessionOutcome::Refused => {
+            SessionOutcome::Refused | SessionOutcome::Left => {
                 stream_failed = true;
                 if once {
                     listener.close();
@@ -5455,11 +5947,18 @@ mod tests {
         assert!(held.is_empty());
     }
 
+    /// Serialises the tests that publish an abandoned startup: there is one
+    /// per process.
+    static ABANDONED_STARTUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_startup_waiting_on_the_prompt_keeps_admitting_on_its_proven_mute() {
         use super::{
             StartupMute, abandon_audio_startup, hand_over_startup, mute_held_by_abandoned_startup,
         };
+        let _published = ABANDONED_STARTUP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let muted = arcen_session::local_playback::MuteEvidence::observed(true, Some(true));
         let startup = std::sync::Arc::new(std::sync::Mutex::new(StartupMute::Pending));
         // Nothing to hold before the tap exists.
@@ -5476,7 +5975,10 @@ mod tests {
             .is_ok()
         );
         // A worker that returned without a tap proves nothing more.
-        assert!(matches!(hand_over_startup(&startup, Ok(None)), Ok(None)));
+        assert!(matches!(
+            hand_over_startup(&startup, Ok::<_, arcen_pier_macos::audio::AudioError>(None)),
+            Ok(None)
+        ));
         assert!(mute_held_by_abandoned_startup().is_none());
         // Nobody holds the startup: it is gone, not muting.
         drop((startup, admitted));
@@ -5679,7 +6181,7 @@ mod tests {
         assert!(matches!(super::poll_handover(generation), Ok(None)));
         let mut takeover = takeover;
         takeover.lock_now = |uid| LOCKED.store(uid, std::sync::atomic::Ordering::Release);
-        takeover.commit(true);
+        drop(takeover.commit(true));
         assert_eq!(LOCKED.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
@@ -5732,6 +6234,54 @@ mod tests {
             !span.contains(")?") && !span.contains("await?"),
             "no early exit by `?`"
         );
+    }
+
+    #[tokio::test]
+    async fn a_deck_that_leaves_before_its_hello_ends_with_the_lock_first() {
+        // #589: the Deck left while the agent set its session up. Not a
+        // failed handshake: the session is locked first, as for any Deck
+        // that leaves.
+        let _turn = HANDOVER_TESTS.lock().await;
+        let abandoned = std::sync::Mutex::new(None);
+        let mut host = RecordedEnd {
+            lock: super::LockOutcome::Locked,
+            steps: Vec::new(),
+        };
+        let locked =
+            super::finish_before_hello(super::take_over_handover().await, &mut host, |_| async {
+                *abandoned.lock().expect("lock") = Some(());
+            })
+            .await;
+        assert_eq!(locked, super::LockOutcome::Locked);
+        assert_eq!(abandoned.lock().expect("lock").take(), None);
+        assert_eq!(
+            host.steps.first().map(String::as_str),
+            Some("lock:deck_left"),
+            "the lock comes first, and the departed Deck is told nothing"
+        );
+
+        // A Deck of the account back after a lock-screen hand-over took it,
+        // and left before it streamed: the hand-over is abandoned, which
+        // locks the session and gives the desk back.
+        let generation = hold_for_test();
+        let mut host = RecordedEnd {
+            lock: super::LockOutcome::Locked,
+            steps: Vec::new(),
+        };
+        let takeover = super::take_over_handover().await;
+        super::finish_before_hello(takeover, &mut host, |takeover| async {
+            takeover
+                .abandon_with(|uid, _, _| {
+                    *abandoned.lock().expect("lock") = Some(());
+                    assert_eq!(uid, NOBODY);
+                    async {}
+                })
+                .await;
+        })
+        .await;
+        assert_eq!(abandoned.lock().expect("lock").take(), Some(()));
+        assert!(host.steps.is_empty());
+        assert!(matches!(super::poll_handover(generation), Ok(None)));
     }
 
     #[tokio::test]
@@ -5848,12 +6398,396 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_streamed_sign_in_handed_on_after_its_guard_is_locked_at_once() {
+        let _turn = HANDOVER_TESTS.lock().await;
+        // #595: the account's agent came after the guard had run out (a
+        // first sign-in starts it late): the expiry locks at its first poll.
+        let generation = super::hold_handover_for(NOBODY, None, None, None, Duration::ZERO);
+        assert!(matches!(
+            super::poll_handover_at(generation, super::handover_now()),
+            Ok(Some((NOBODY, false, None)))
+        ));
+        super::finish_expiry(generation);
+        // With time left, a Deck of the account that attaches takes it over.
+        let generation =
+            super::hold_handover_for(NOBODY, None, None, None, Duration::from_secs(15));
+        assert!(matches!(
+            super::poll_handover_at(generation, super::handover_now()),
+            Err(left) if left <= Duration::from_secs(15)
+        ));
+        let takeover = super::take_over_handover().await;
+        assert!(takeover.holds());
+        drop(takeover.commit(false));
+        assert!(matches!(super::poll_handover(generation), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_sign_in_is_held_unless_a_deck_already_streams() {
+        let _turn = HANDOVER_TESTS.lock().await;
+        let policy = arcen_pier_macos::session::SessionPolicy {
+            serving_uid: Some(NOBODY),
+            ..arcen_pier_macos::session::SessionPolicy::default()
+        };
+        let no_guard = || async { None };
+        let generation = || super::HANDOVER_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+
+        // A committed attachment owns the session: its every ending locks.
+        let streaming = super::StreamingSession::begin();
+        let before = generation();
+        assert!(
+            !super::hold_streamed_sign_in_with(&policy, Duration::from_secs(15), no_guard).await
+        );
+        assert_eq!(generation(), before);
+        drop(streaming);
+
+        // Review of #602: the returning Deck passed its handshake and looked
+        // for a hand-over before `HoldSignIn` arrived, then fails its set-up
+        // (a refused required desk, a lost audio result): it neither commits
+        // nor locks, so the hold must be there to lock the session.
+        let counted = super::ActiveSession::begin();
+        let takeover = super::take_over_handover().await;
+        assert!(!takeover.holds());
+        assert!(
+            super::hold_streamed_sign_in_with(&policy, Duration::from_secs(15), no_guard).await
+        );
+        let held = generation();
+        takeover
+            .abandon_with(|_, _, _| async { panic!("nothing was taken over") })
+            .await;
+        drop(counted);
+        assert!(matches!(
+            super::poll_handover_at(held, Duration::from_secs(1_000_000)),
+            Ok(Some((NOBODY, false, None)))
+        ));
+        super::finish_expiry(held);
+
+        // The same attachment set up to the stream takes the hold over: no
+        // expiry locks the session it streams, and a later hold is declined.
+        let counted = super::ActiveSession::begin();
+        let takeover = super::take_over_handover().await;
+        assert!(
+            super::hold_streamed_sign_in_with(&policy, Duration::from_secs(15), no_guard).await
+        );
+        let held = generation();
+        let streaming = takeover.commit(false);
+        assert!(matches!(super::poll_handover(held), Ok(None)));
+        assert!(
+            !super::hold_streamed_sign_in_with(&policy, Duration::from_secs(15), no_guard).await
+        );
+        drop(streaming);
+        drop(counted);
+
+        // The login window's agent and a hand run hold nothing.
+        let login_window = arcen_pier_macos::session::SessionPolicy {
+            login_window: true,
+            ..policy.clone()
+        };
+        assert!(
+            !super::hold_streamed_sign_in_with(&login_window, Duration::from_secs(15), no_guard)
+                .await
+        );
+        assert!(
+            !super::hold_streamed_sign_in_with(
+                &arcen_pier_macos::session::SessionPolicy::default(),
+                Duration::from_secs(15),
+                no_guard
+            )
+            .await
+        );
+    }
+
+    /// An attachment record beside the test binary: its directory, path
+    /// and contents. The caller removes the directory.
+    fn record_scratch(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        arcen_session::console_session::owner_death::AttachmentRecord,
+    ) {
+        let directory = std::env::current_exe()
+            .expect("test binary")
+            .parent()
+            .expect("binary directory")
+            .join(format!(
+                "arcen-handover-record-{name}-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("scratch created");
+        let path = directory.join("deck-attachment");
+        let record = arcen_session::console_session::owner_death::AttachmentRecord::new(
+            "100017",
+            "6F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0",
+            501,
+        )
+        .expect("record");
+        (directory, path, record)
+    }
+
+    #[tokio::test]
+    async fn an_attachment_that_commits_as_the_hold_expires_keeps_its_record() {
+        use arcen_pier_macos::lock_guard::LockGuard;
+        let _turn = HANDOVER_TESTS.lock().await;
+        let (directory, path, record) = record_scratch("expiring");
+        let policy = arcen_pier_macos::session::SessionPolicy {
+            serving_uid: Some(NOBODY),
+            ..arcen_pier_macos::session::SessionPolicy::default()
+        };
+        // A returning Deck is set up, its own guard armed, when the
+        // streamed sign-in's hold arrives with nothing left of its guard.
+        let counted = super::ActiveSession::begin();
+        let attachment = LockGuard::record_only(path.clone(), &record).expect("attachment");
+        let takeover = super::take_over_handover().await;
+        let hold_guard = LockGuard::record_only(path.clone(), &record).expect("hold");
+        assert!(
+            super::hold_streamed_sign_in_with(&policy, Duration::ZERO, || async {
+                Some(hold_guard)
+            })
+            .await
+        );
+        let held = super::HANDOVER_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        // Its expiry locks the session at the first poll.
+        assert!(matches!(
+            super::poll_handover_at(held, super::handover_now()),
+            Ok(Some((NOBODY, false, None)))
+        ));
+        // The attachment commits meanwhile and leaves that expiry alone; the
+        // expiry then gives its guard back.
+        let streaming = takeover.commit(false);
+        super::finish_expiry(held);
+        assert!(
+            path.exists(),
+            "the streaming attachment's record outlives the expired hold's guard"
+        );
+        drop(streaming);
+        attachment.release();
+        drop(counted);
+        assert!(!path.exists(), "its own hand-back removes it");
+        std::fs::remove_dir_all(&directory).expect("scratch removed");
+    }
+
+    #[tokio::test]
+    async fn an_attachment_that_fails_set_up_leaves_the_record_to_the_hold() {
+        use arcen_pier_macos::lock_guard::LockGuard;
+        let _turn = HANDOVER_TESTS.lock().await;
+        let (directory, path, record) = record_scratch("setup-failed");
+        let policy = arcen_pier_macos::session::SessionPolicy {
+            serving_uid: Some(NOBODY),
+            ..arcen_pier_macos::session::SessionPolicy::default()
+        };
+        let counted = super::ActiveSession::begin();
+        let attachment = LockGuard::record_only(path.clone(), &record).expect("attachment");
+        let takeover = super::take_over_handover().await;
+        let hold_guard = LockGuard::record_only(path.clone(), &record).expect("hold");
+        assert!(
+            super::hold_streamed_sign_in_with(&policy, Duration::from_secs(15), || async {
+                Some(hold_guard)
+            })
+            .await
+        );
+        let held = super::HANDOVER_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        // The attachment fails its set-up: nothing taken over to abandon,
+        // and its guard released by the early return.
+        takeover
+            .abandon_with(|_, _, _| async { panic!("nothing was taken over") })
+            .await;
+        drop(attachment);
+        drop(counted);
+        assert!(
+            path.exists(),
+            "the hold still stands on the record until it locks the session"
+        );
+        assert!(matches!(
+            super::poll_handover_at(held, Duration::from_secs(1_000_000)),
+            Ok(Some((NOBODY, false, None)))
+        ));
+        super::finish_expiry(held);
+        assert!(
+            !path.exists(),
+            "the hold's give-back, after its lock, removes it"
+        );
+        std::fs::remove_dir_all(&directory).expect("scratch removed");
+    }
+
+    #[tokio::test]
     async fn configured_loopback_bind_stays_on_loopback() {
         let address = resolve_bind_addr_for_test("127.0.0.1", 18444)
             .await
             .expect("loopback resolves");
         assert_eq!(address.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
         assert_eq!(address.port(), 18444);
+    }
+
+    /// A lease whose release takes as long as a capture's teardown does
+    /// while the System Audio Recording prompt is unanswered (scaled down),
+    /// and says which thread released it.
+    struct SlowLease(std::sync::mpsc::Sender<Option<String>>);
+
+    impl super::AudioRelease for SlowLease {
+        fn release(self) {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = self
+                .0
+                .send(std::thread::current().name().map(str::to_owned));
+        }
+    }
+
+    fn muted() -> arcen_pier_macos::audio::MuteEvidence {
+        arcen_pier_macos::audio::MuteEvidence {
+            requested: true,
+            observed_muted: Some(true),
+            honoured: true,
+        }
+    }
+
+    /// #534: the lease a startup returns after its session stopped waiting
+    /// (the prompt held its capture start for ~90 s) used to be torn down by
+    /// the worker, holding the startup slot (the next sessions were refused
+    /// as busy), or by the agent's session thread when a session held it
+    /// last (every session froze). Its release blocks for as long as the
+    /// prompt waits, so it happens on a thread of its own.
+    #[test]
+    fn a_startups_late_lease_is_released_on_a_thread_of_its_own() {
+        use super::{StartupMute, hand_over_startup, stop_waiting_for_startup};
+        let fast = std::time::Duration::from_millis(150);
+        for held in [true, false] {
+            let (sent, released) = std::sync::mpsc::channel();
+            let startup = std::sync::Arc::new(std::sync::Mutex::new(if held {
+                StartupMute::<SlowLease>::Held(muted())
+            } else {
+                StartupMute::<SlowLease>::Pending
+            }));
+            // The session's budget runs out.
+            assert_eq!(stop_waiting_for_startup(&startup).is_some(), held);
+            // The worker returns late, with a lease, and must not release it.
+            let returned = std::time::Instant::now();
+            let handed = hand_over_startup(&startup, Ok::<_, ()>(Some(SlowLease(sent))));
+            assert!(
+                matches!(handed, Ok(None)),
+                "nobody reads the worker's result"
+            );
+            assert!(returned.elapsed() < fast, "the worker returns at once");
+            // The last holder (a session ending, or the worker) lets go.
+            let dropped = std::time::Instant::now();
+            drop(startup);
+            assert!(dropped.elapsed() < fast, "dropping it does not wait");
+            assert_eq!(
+                released
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("released"),
+                Some(super::AUDIO_RELEASE_THREAD.to_owned()),
+                "held: {held}"
+            );
+        }
+    }
+
+    /// #534 review: a tap created after its session's budget ran out (the
+    /// real order: `Pending`, the session stops waiting, then the worker's
+    /// tap exists) is not mistaken for one a session waits on. Later
+    /// sessions are admitted on its mute, and its late lease is released
+    /// off the worker, which holds the startup slot.
+    #[test]
+    fn a_tap_created_after_its_session_stopped_waiting_admits_later_sessions() {
+        use super::{
+            StartupMute, abandon_audio_startup, hand_over_startup, hold_startup_tap,
+            mute_held_by_abandoned_startup, note_tap_held, stop_waiting_for_startup,
+        };
+        let fast = std::time::Duration::from_millis(150);
+        // What `start_capture_with_mute_lease` does, in the order a slow tap
+        // create runs it, on the cell the agent publishes.
+        {
+            let _published = ABANDONED_STARTUP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let startup = std::sync::Arc::new(std::sync::Mutex::new(StartupMute::Pending));
+            assert!(abandon_audio_startup(&startup).is_none(), "no tap yet");
+            note_tap_held(&startup, muted());
+            let (evidence, admitted) =
+                mute_held_by_abandoned_startup().expect("later sessions are admitted on it");
+            assert_eq!(evidence, muted());
+            drop((startup, admitted));
+        }
+        // The worker's late lease, on the same order: released off the
+        // worker, at once.
+        let (sent, released) = std::sync::mpsc::channel();
+        let startup = std::sync::Arc::new(std::sync::Mutex::new(StartupMute::<SlowLease>::Pending));
+        assert!(stop_waiting_for_startup(&startup).is_none());
+        assert!(
+            hold_startup_tap(&startup, muted()),
+            "abandoned with its mute"
+        );
+        let returned = std::time::Instant::now();
+        let handed = hand_over_startup(&startup, Ok::<_, ()>(Some(SlowLease(sent))));
+        assert!(
+            matches!(handed, Ok(None)),
+            "the lease is not handed to nobody"
+        );
+        assert!(returned.elapsed() < fast, "the worker returns at once");
+        drop(startup);
+        assert_eq!(
+            released
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("released"),
+            Some(super::AUDIO_RELEASE_THREAD.to_owned())
+        );
+        // A session still waiting gets the lease, as before.
+        let (sent, _released) = std::sync::mpsc::channel();
+        let startup = std::sync::Arc::new(std::sync::Mutex::new(StartupMute::<SlowLease>::Pending));
+        assert!(!hold_startup_tap(&startup, muted()));
+        assert!(matches!(
+            hand_over_startup(&startup, Ok::<_, ()>(Some(SlowLease(sent)))),
+            Ok(Some(_))
+        ));
+    }
+
+    /// #534: a session that finds the startup slot taken by another
+    /// session's startup waits for it (here, until that startup is
+    /// abandoned to the prompt with the Mac muted) instead of being refused.
+    #[tokio::test]
+    async fn a_busy_startup_slot_is_waited_for_not_a_refusal() {
+        use super::{StartAttempt, through_busy_slot};
+        let attempts = std::cell::Cell::new(0_u32);
+        let admitted = through_busy_slot(
+            || (attempts.get() >= 3).then_some(Ok("muted by the waiting startup")),
+            || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<&str, _>(StartAttempt::Busy))
+            },
+            std::time::Duration::from_secs(4),
+        )
+        .await;
+        assert_eq!(admitted, Ok("muted by the waiting startup"));
+        // A slot that stays taken past the wait is refused, with a reason
+        // that does not send the Deck to the host.
+        let refused = through_busy_slot(
+            || None,
+            || std::future::ready(Err::<(), _>(StartAttempt::Busy)),
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .expect_err("refused");
+        assert!(!super::deck_reason_for_audio_refusal(&refused).contains("At the host"));
+    }
+
+    /// #534: no audio refusal sends the person at the Deck to the host to
+    /// answer the prompt; a prompt waiting for an answer is served (and
+    /// named) instead.
+    #[test]
+    fn no_audio_refusal_sends_the_deck_to_the_host() {
+        let timed_out = "local playback mute could not be established: host audio did not start \
+            within 1500 ms. If this host has never been granted system audio recording, approve \
+            \"Arcen Agent Helper\" under System Settings > Privacy & Security > System Audio \
+            Recording; the prompt blocks capture until it is answered.";
+        for reason in [
+            timed_out,
+            &super::audio_startup_failure(arcen_pier_macos::blocking::ExclusiveFailure::Busy),
+        ] {
+            assert!(
+                !super::deck_reason_for_audio_refusal(reason).contains("At the host"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

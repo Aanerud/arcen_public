@@ -1543,22 +1543,93 @@ unsafe fn encoder_enumerates_codec(
     enc: *mut c_void,
     codec_guid: GUID,
 ) -> bool {
-    let Some(get_count) = fl.nvEncGetEncodeGUIDCount else {
-        return false;
-    };
+    encoder_codec_guids(fl, enc).is_some_and(|guids| guids.contains(&codec_guid))
+}
+
+/// Every codec GUID this encode session's GPU lists
+/// (`NvEncGetEncodeGUIDs`); `None` when the driver would not say.
+unsafe fn encoder_codec_guids(
+    fl: &NV_ENCODE_API_FUNCTION_LIST,
+    enc: *mut c_void,
+) -> Option<Vec<GUID>> {
+    let get_count = fl.nvEncGetEncodeGUIDCount?;
     let mut count: u32 = 0;
-    if get_count(enc, &mut count) != NV_ENC_SUCCESS || count == 0 {
-        return false;
+    if get_count(enc, &mut count) != NV_ENC_SUCCESS {
+        return None;
     }
-    let Some(get_guids) = fl.nvEncGetEncodeGUIDs else {
-        return false;
-    };
+    let get_guids = fl.nvEncGetEncodeGUIDs?;
     let mut guids: Vec<GUID> = vec![GUID::default(); count as usize];
     let mut returned: u32 = 0;
-    if get_guids(enc, guids.as_mut_ptr(), count, &mut returned) != NV_ENC_SUCCESS {
-        return false;
+    if count > 0 && get_guids(enc, guids.as_mut_ptr(), count, &mut returned) != NV_ENC_SUCCESS {
+        return None;
     }
-    guids[..(returned as usize).min(guids.len())].contains(&codec_guid)
+    guids.truncate((returned as usize).min(guids.len()));
+    Some(guids)
+}
+
+/// The codecs NVENC on `adapter` can encode at all, as its
+/// `NvEncGetEncodeGUIDs` lists them: what a host may choose among before it
+/// starts an encoder (an AV1 encoder needs Ada or newer, and a GPU before it
+/// lists no AV1 GUID). Opens one DirectX encode session on a device of its
+/// own and closes it again; no picture is captured or encoded.
+pub(crate) unsafe fn adapter_encode_codecs(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter,
+) -> Result<Vec<arcen_media::VideoCodec>, String> {
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, D3D11_SDK_VERSION};
+
+    let mut device = None;
+    D3D11CreateDevice(
+        adapter,
+        D3D_DRIVER_TYPE_UNKNOWN,
+        None,
+        crate::win::CAPTURE_DEVICE_FLAGS,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        None,
+    )
+    .map_err(|error| format!("D3D11CreateDevice on the adapter: {error}"))?;
+    let device: ID3D11Device = device.ok_or("D3D11CreateDevice returned no device")?;
+    let lib = load_nvenc_runtime()
+        .map_err(|error| format!("load SYSTEM32 nvEncodeAPI64.dll: {error:?}"))?;
+    let _library = NvencLibrary::new(lib);
+    let proc = GetProcAddress(lib, PCSTR(c"NvEncodeAPICreateInstance".as_ptr().cast()))
+        .ok_or("NvEncodeAPICreateInstance not found")?;
+    let create: CreateInstanceFn = std::mem::transmute(proc);
+    let mut fl: NV_ENCODE_API_FUNCTION_LIST = zeroed();
+    fl.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+    let status = create(&mut fl);
+    if status != NV_ENC_SUCCESS {
+        return Err(format!(
+            "NvEncodeAPICreateInstance -> NVENC status {status:?}"
+        ));
+    }
+    let open_session = fl
+        .nvEncOpenEncodeSessionEx
+        .ok_or("missing nvEncOpenEncodeSessionEx")?;
+    let mut sp: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = zeroed();
+    sp.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+    sp.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+    sp.device = device.as_raw();
+    sp.apiVersion = NVENCAPI_VERSION;
+    let mut enc: *mut c_void = std::ptr::null_mut();
+    let status = open_session(&mut sp, &mut enc);
+    if status != NV_ENC_SUCCESS {
+        destroy_encoder(&fl, &mut enc);
+        return Err(format!(
+            "{OPEN_SESSION_OPERATION} -> NVENC status {status:?}"
+        ));
+    }
+    let guids = encoder_codec_guids(&fl, enc);
+    destroy_encoder(&fl, &mut enc);
+    let guids = guids.ok_or("NvEncGetEncodeGUIDs failed")?;
+    Ok([NvencCodec::H264, NvencCodec::Hevc, NvencCodec::Av1]
+        .into_iter()
+        .filter(|codec| guids.contains(&codec.codec_guid()))
+        .map(NvencCodec::media_codec)
+        .collect())
 }
 
 /// The three codec strings `Encoder::new`'s caller (`win.rs`, ultimately

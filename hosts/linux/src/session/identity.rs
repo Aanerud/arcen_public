@@ -631,6 +631,7 @@ mod tests {
             x11: None,
             cursor_mode: Default::default(),
             clipboard: None,
+            composition: None,
         };
         let handoff = arcen_media::video::capture_handoff::PipeWireCaptureHandoff::new(
             44,

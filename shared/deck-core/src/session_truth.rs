@@ -531,6 +531,11 @@ mod tests {
         );
         stats.host_notice = Some("secure_prompt".to_owned());
         assert!(host_notice_note(Some(&stats)).is_some_and(|note| note.contains("answer it here")));
+        stats.host_notice = Some("audio_permission_prompt".to_owned());
+        assert!(
+            host_notice_note(Some(&stats))
+                .is_some_and(|note| note.contains("prompt on this screen"))
+        );
         stats.host_notice = Some("from_a_newer_host".to_owned());
         assert_eq!(host_notice_note(Some(&stats)), None);
     }

@@ -373,16 +373,95 @@ pub fn paint_health_overlay(ui: &egui::Ui, rect: egui::Rect, text: String) {
     );
 }
 
+/// Space between the truth badge and the edges of the picture.
+const TRUTH_BADGE_MARGIN: f32 = 8.0;
+/// Space between the truth badge's text and its box.
+const TRUTH_BADGE_PADDING: egui::Vec2 = egui::vec2(10.0, 4.0);
+/// The widest the truth badge grows on a large picture, so a long reason
+/// wraps instead of covering the whole top of the desktop.
+const TRUTH_BADGE_MAX_WIDTH: f32 = 640.0;
+/// The most lines the truth badge shows; anything longer, which only a very
+/// small picture needs, ends in "…" (the support bundle keeps the whole
+/// text). The host's reason comes first in the text, so it always shows.
+const TRUTH_BADGE_MAX_ROWS: usize = 4;
+/// Bottom of a one-line truth badge below the top of the picture, where the
+/// presentation warnings below it were placed.
+const TRUTH_BADGE_ONE_LINE_BOTTOM: f32 = 32.0;
+
+/// How the truth badge's text may be laid out on a picture: the wrap width
+/// and the number of lines that fit inside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TruthBadgeLimits {
+    pub wrap_width: f32,
+    pub max_rows: usize,
+}
+
+/// [`TruthBadgeLimits`] for a picture `picture` and text rows `row_height`
+/// points tall: wrapped to the picture's width less margins and padding,
+/// capped at [`TRUTH_BADGE_MAX_WIDTH`], and no more lines than fit.
+#[must_use]
+pub fn truth_badge_limits(picture: egui::Rect, row_height: f32) -> TruthBadgeLimits {
+    let inset = 2.0 * (egui::Vec2::splat(TRUTH_BADGE_MARGIN) + TRUTH_BADGE_PADDING);
+    let wrap_width = (picture
+        .width()
+        .min(TRUTH_BADGE_MAX_WIDTH + 2.0 * TRUTH_BADGE_MARGIN)
+        - inset.x)
+        .max(1.0);
+    let max_rows = if row_height > 0.0 {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a whole number of rows, at least one; `as` saturates"
+        )]
+        let fitting = ((picture.height() - inset.y) / row_height).floor().max(1.0) as usize;
+        fitting.min(TRUTH_BADGE_MAX_ROWS)
+    } else {
+        // No row height to measure against: wrap, and keep the usual cap.
+        TRUTH_BADGE_MAX_ROWS
+    };
+    TruthBadgeLimits {
+        wrap_width,
+        max_rows,
+    }
+}
+
+/// The truth badge's box for laid-out text `text_size`: the text plus
+/// padding, centred at the top of `picture` and never outside it.
+#[must_use]
+pub fn truth_badge_rect(picture: egui::Rect, text_size: egui::Vec2) -> egui::Rect {
+    let room = (picture.size() - egui::Vec2::splat(2.0 * TRUTH_BADGE_MARGIN)).max(egui::Vec2::ZERO);
+    let size = (text_size + 2.0 * TRUTH_BADGE_PADDING).min(room);
+    egui::Rect::from_min_size(
+        egui::pos2(
+            picture.center().x - size.x / 2.0,
+            picture.top() + TRUTH_BADGE_MARGIN,
+        ),
+        size,
+    )
+}
+
+/// How far the presentation warnings under a truth badge `badge` must move
+/// down so they do not sit on it: nothing for a one-line badge, whose place
+/// they were laid out around.
+#[must_use]
+pub fn truth_badge_overflow(picture: egui::Rect, badge: Option<egui::Rect>) -> f32 {
+    badge.map_or(0.0, |badge| {
+        (badge.bottom() - (picture.top() + TRUTH_BADGE_ONE_LINE_BOTTOM)).max(0.0)
+    })
+}
+
 /// The on-video badge that says a session is degraded (w5-negotiated-truth):
 /// never behind the detail panel, but not shown for an exact session.
+/// Returns the badge's box when one was painted.
+#[must_use = "a taller badge pushes the warnings below it down"]
 pub fn paint_truth_badge(
     ui: &egui::Ui,
     rect: egui::Rect,
     truth: &crate::session_truth::NegotiatedTruth,
     decoder_hardware: Option<bool>,
-) {
+) -> Option<egui::Rect> {
     if !crate::session_truth::should_show_truth_badge(truth) {
-        return;
+        return None;
     }
     let color = if truth.degradation.colour_degraded() {
         super::theme::DANGER
@@ -390,19 +469,19 @@ pub fn paint_truth_badge(
         super::theme::WARNING
     };
     let text = crate::session_truth::truth_badge_text(truth, decoder_hardware);
-    let badge = egui::Rect::from_min_size(
-        egui::pos2(rect.center().x - 280.0, rect.top() + 8.0),
-        egui::vec2(560.0, 24.0),
-    );
-    ui.painter()
-        .rect_filled(badge, 6.0, egui::Color32::from_black_alpha(190));
-    ui.painter().text(
-        badge.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(13.0),
-        color,
-    );
+    let font = egui::FontId::proportional(13.0);
+    let painter = ui.painter();
+    let limits = truth_badge_limits(rect, painter.fonts_mut(|fonts| fonts.row_height(&font)));
+    let mut job = egui::text::LayoutJob::simple(text, font, color, limits.wrap_width);
+    job.wrap.max_rows = limits.max_rows;
+    job.halign = egui::Align::Center;
+    let galley = painter.layout_job(job);
+    let badge = truth_badge_rect(rect, galley.size());
+    painter.rect_filled(badge, 6.0, egui::Color32::from_black_alpha(190));
+    let text_top = badge.center_top() + egui::vec2(0.0, TRUTH_BADGE_PADDING.y);
+    let origin = text_top - galley.rect.center_top().to_vec2();
+    painter.with_clip_rect(badge).galley(origin, galley, color);
+    Some(badge)
 }
 
 /// A persistent presentation warning (a fidelity layer fell back), centred
@@ -689,6 +768,136 @@ pub fn paint_tablet_monitor_panel(ui: &egui::Ui, rect: egui::Rect, facts: &Table
 mod tests {
     use super::*;
     use arcen_protocol::messages::{ServerHelloMsg, StreamRateMsg};
+
+    /// The badge's box and the one text shape `paint_truth_badge` painted on
+    /// `picture`. This crate builds egui without its bundled fonts, so the
+    /// text has no size here: the macOS Deck's tests measure real glyphs.
+    fn painted_truth_badge(
+        picture: egui::Rect,
+        pipeline_degradation: String,
+    ) -> (egui::Rect, egui::Rect, std::sync::Arc<egui::Galley>) {
+        let mut truth = crate::session_truth::NegotiatedTruth::from_hello_with_selection(
+            &hello(None),
+            arcen_media::VideoConfiguration::grading_reference(),
+            arcen_protocol::messages::VideoSelectionIntent::Exact,
+            None,
+        );
+        truth.pipeline_degradation = Some(pipeline_degradation);
+        let ctx = egui::Context::default();
+        let mut badge = None;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            badge = paint_truth_badge(ui, picture, &truth, Some(true));
+        });
+        let texts: Vec<_> = output
+            .shapes
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    text.galley.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let [(text, galley)] = texts.as_slice() else {
+            panic!("one text shape, got {}", texts.len());
+        };
+        (
+            badge.expect("a degraded session shows the badge"),
+            *text,
+            galley.clone(),
+        )
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    fn hdr_served_as_grading() -> String {
+        let served = arcen_protocol::messages::ServedPipelineMsg::new(
+            arcen_protocol::messages::ServedStreamPipeline::Grading,
+            "hardware",
+            Some("hdr_display_unsupported".to_string()),
+        )
+        .with_detail(arcen_protocol::messages::HDR_DISPLAY_UNSUPPORTED_DETAIL);
+        crate::session_truth::served_pipeline_degradation_summary(
+            Some(&arcen_protocol::messages::StreamPipeline::Hdr),
+            Some(&served),
+        )
+        .expect("a downgrade")
+    }
+
+    #[test]
+    fn the_badge_text_wraps_to_the_picture_and_keeps_the_reason() {
+        for (picture, wrap_width) in [
+            (
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0)),
+                TRUTH_BADGE_MAX_WIDTH - 2.0 * TRUTH_BADGE_PADDING.x,
+            ),
+            (
+                egui::Rect::from_min_size(egui::pos2(40.0, 30.0), egui::vec2(320.0, 240.0)),
+                320.0 - 2.0 * (TRUTH_BADGE_MARGIN + TRUTH_BADGE_PADDING.x),
+            ),
+        ] {
+            let (badge, text, galley) = painted_truth_badge(picture, hdr_served_as_grading());
+            assert!(
+                close(galley.job.wrap.max_width, wrap_width),
+                "{picture:?}: {}",
+                galley.job.wrap.max_width
+            );
+            assert_eq!(galley.job.wrap.max_rows, TRUTH_BADGE_MAX_ROWS);
+            assert!(galley.job.text.contains("(hdr_display_unsupported)"));
+            assert!(badge.contains_rect(text), "{text:?} outside {badge:?}");
+            assert!(
+                picture.contains_rect(badge),
+                "{badge:?} outside {picture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_badge_box_fits_its_text_inside_the_picture() {
+        let picture = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let one_line = truth_badge_rect(picture, egui::vec2(300.0, 16.0));
+        assert_eq!(one_line.size(), egui::vec2(320.0, 24.0));
+        assert!(close(one_line.center().x, picture.center().x));
+        assert!(close(one_line.top(), picture.top() + TRUTH_BADGE_MARGIN));
+        assert!(close(truth_badge_overflow(picture, Some(one_line)), 0.0));
+        assert!(close(truth_badge_overflow(picture, None), 0.0));
+
+        let four_lines = truth_badge_rect(picture, egui::vec2(600.0, 64.0));
+        assert_eq!(four_lines.size(), egui::vec2(620.0, 72.0));
+        assert!(close(truth_badge_overflow(picture, Some(four_lines)), 48.0));
+
+        let small = egui::Rect::from_min_size(egui::pos2(50.0, 60.0), egui::vec2(200.0, 30.0));
+        assert!(small.contains_rect(truth_badge_rect(small, egui::vec2(600.0, 64.0))));
+    }
+
+    #[test]
+    fn the_badge_limits_follow_the_picture() {
+        let row = 16.0;
+        let wide = truth_badge_limits(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3840.0, 2160.0)),
+            row,
+        );
+        assert!(close(
+            wide.wrap_width,
+            TRUTH_BADGE_MAX_WIDTH - 2.0 * TRUTH_BADGE_PADDING.x
+        ));
+        assert_eq!(wide.max_rows, TRUTH_BADGE_MAX_ROWS);
+        let small = truth_badge_limits(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 40.0)),
+            row,
+        );
+        assert!(close(
+            small.wrap_width,
+            300.0 - 2.0 * (TRUTH_BADGE_MARGIN + TRUTH_BADGE_PADDING.x)
+        ));
+        assert_eq!(small.max_rows, 1);
+        let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0));
+        assert!(close(truth_badge_limits(tiny, row).wrap_width, 1.0));
+        assert!(tiny.contains_rect(truth_badge_rect(tiny, egui::vec2(600.0, 64.0))));
+    }
 
     fn hello(rate: Option<StreamRateMsg>) -> ServerHelloMsg {
         let mut hello: ServerHelloMsg =

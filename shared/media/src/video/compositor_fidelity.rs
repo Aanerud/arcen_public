@@ -30,7 +30,11 @@
 
 use std::fmt::{Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use super::capture_surface::SamplePrecision;
+use super::{AdmissionReason, FixedDepthOutcome, ResolvedHostInitialVideo};
+use crate::BitDepth;
 
 /// First Mutter major version whose `ScreenCast` streams advertise ten-bit and
 /// half-float formats tagged BT.2020 / PQ for a monitor in an HDR colour
@@ -273,6 +277,72 @@ pub fn fidelity_route(facts: CompositorColourFacts) -> Result<FidelityRoute, Fid
     }
 }
 
+/// The colour state a running desktop's compositor composes in. It is
+/// decided when the desktop starts (a wide route only for a Grading or HDR
+/// sign-in the host's record proves) and cannot change while the user's
+/// applications run, like an Xorg desktop's depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopComposition {
+    /// The compositor's default SDR colour state: its screencast offers
+    /// eight-bit formats only.
+    Sdr,
+    /// A wide (BT.2100) colour state reached through a proven
+    /// [`FidelityRoute`]: its screencast offers the ten-bit and half-float
+    /// formats Grading and HDR capture.
+    Wide,
+}
+
+impl DesktopComposition {
+    pub const ALL: &'static [Self] = &[Self::Sdr, Self::Wide];
+
+    /// Stable token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Sdr => "sdr",
+            Self::Wide => "wide",
+        }
+    }
+
+    /// Parses [`Self::token`].
+    #[must_use]
+    pub fn from_token(value: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|composition| composition.token() == value)
+    }
+
+    /// The deepest component depth the composition's screencast supplies.
+    #[must_use]
+    pub const fn max_bit_depth(self) -> BitDepth {
+        match self {
+            Self::Sdr => BitDepth::Eight,
+            Self::Wide => BitDepth::Ten,
+        }
+    }
+}
+
+/// Serves `resolved` from a running desktop composed in `composition`.
+///
+/// A wide composition serves every plan its host's record admitted. An SDR
+/// composition serves every eight-bit plan and turns a deeper one (Grading,
+/// HDR, or custom ten-bit axes) into Auto with
+/// [`AdmissionReason::DesktopComposedSdr`], keeping the codec it resolved:
+/// a wide capture there finds no wide format and would fail the session,
+/// and the desktop is never restarted to change its colour state.
+#[must_use]
+pub fn serve_on_composition(
+    composition: DesktopComposition,
+    resolved: ResolvedHostInitialVideo,
+) -> FixedDepthOutcome {
+    if resolved.video.bit_depth <= composition.max_bit_depth() {
+        return FixedDepthOutcome::Served(resolved);
+    }
+    super::desktop_depth::served_as_auto(resolved, AdmissionReason::DesktopComposedSdr)
+}
+
 /// Smallest share of a ramp's codes, in percent, a capture must return for
 /// its samples to count as natively wide. Measured on stock Mutter 50.6 with
 /// a forced HDR colour state: a ten-bit PQ ramp came back through a ten-bit
@@ -403,6 +473,97 @@ mod tests {
             colour_management: true,
             outputs_offer_bt2100: bt2100,
         }
+    }
+
+    fn resolved(pipeline: crate::video::PipelineId) -> ResolvedHostInitialVideo {
+        let contract = crate::video::pipeline_contract(pipeline);
+        ResolvedHostInitialVideo {
+            video: crate::VideoConfiguration {
+                codec: crate::VideoCodec::H265,
+                ..contract.colour
+            },
+            selection: contract.selection,
+            pipeline: Some(pipeline),
+            encode_intent: contract.intent,
+            max_fps: contract.max_fps,
+            frame_rate: crate::video::SessionFrameRate {
+                fps: contract.max_fps,
+                display_refresh_hz: None,
+                basis: crate::video::FrameRateBasis::Contract,
+            },
+        }
+    }
+
+    #[test]
+    fn an_sdr_composed_desktop_serves_a_wide_request_visibly_as_auto() {
+        use crate::video::PipelineId;
+        for composition in DesktopComposition::ALL {
+            assert_eq!(
+                DesktopComposition::from_token(composition.token()),
+                Some(*composition)
+            );
+        }
+        assert_eq!(DesktopComposition::from_token("hdr"), None);
+        for wide in [PipelineId::Grading, PipelineId::Hdr] {
+            let asked = resolved(wide);
+            // A desktop that composes wide serves the plan as it is.
+            assert_eq!(
+                serve_on_composition(DesktopComposition::Wide, asked),
+                FixedDepthOutcome::Served(asked)
+            );
+            // An SDR composition has no wide format: Auto, the reason named,
+            // the codec kept, never a failed session.
+            match serve_on_composition(DesktopComposition::Sdr, asked) {
+                FixedDepthOutcome::Downgraded {
+                    served,
+                    requested,
+                    reason,
+                } => {
+                    assert_eq!(requested, Some(wide));
+                    assert_eq!(reason, AdmissionReason::DesktopComposedSdr);
+                    assert_eq!(reason.token(), "desktop_composed_sdr");
+                    assert_eq!(served.pipeline, Some(PipelineId::Auto));
+                    assert_eq!(served.video.bit_depth, BitDepth::Eight);
+                    assert_eq!(served.video.codec, crate::VideoCodec::H265);
+                    let auto = crate::video::pipeline_contract(PipelineId::Auto);
+                    assert_eq!(served.video.transfer, auto.colour.transfer);
+                    assert_eq!(served.video.chroma, auto.colour.chroma);
+                    assert!(served.max_fps <= auto.fps_ceiling());
+                }
+                FixedDepthOutcome::Served(_) => panic!("{wide:?} served ten-bit from SDR"),
+            }
+        }
+        // Eight-bit plans are served from either colour state.
+        for composition in DesktopComposition::ALL {
+            for eight in [PipelineId::Auto, PipelineId::Speed] {
+                assert_eq!(
+                    serve_on_composition(*composition, resolved(eight)),
+                    FixedDepthOutcome::Served(resolved(eight))
+                );
+            }
+        }
+        // Custom ten-bit axes, no preset, are as deep as Grading.
+        let custom = ResolvedHostInitialVideo {
+            pipeline: None,
+            ..resolved(PipelineId::Grading)
+        };
+        assert!(matches!(
+            serve_on_composition(DesktopComposition::Sdr, custom),
+            FixedDepthOutcome::Downgraded {
+                requested: None,
+                reason: AdmissionReason::DesktopComposedSdr,
+                ..
+            }
+        ));
+        // The agent's ready message carries the token.
+        assert_eq!(
+            serde_json::to_string(&DesktopComposition::Sdr).unwrap(),
+            "\"sdr\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DesktopComposition>("\"wide\"").unwrap(),
+            DesktopComposition::Wide
+        );
     }
 
     #[test]

@@ -69,7 +69,11 @@ pub struct ParsedRandrOutput {
 pub struct ParsedRandrState {
     pub screen_width: u32,
     pub screen_height: u32,
+    /// Connected outputs that show a picture.
     pub outputs: Vec<ParsedRandrOutput>,
+    /// Connected outputs that show none (no geometry on their line): the
+    /// desk's heads a login session starts with off (#520).
+    pub off: Vec<String>,
 }
 
 /// Typed rejection parsing or verifying `xrandr --query` text.
@@ -185,11 +189,20 @@ fn parse_screen_line(line: &str) -> Result<(u32, u32), RandrVerifyError> {
     }
 }
 
+/// One parsed output header line.
+enum OutputLine {
+    Shown(ParsedRandrOutput),
+    /// Connected, showing nothing (`DP-7 connected (normal left ...)`).
+    Off(String),
+    Disconnected,
+}
+
 /// Parses one un-indented output header line (e.g.
-/// `"DFP-0 connected primary 1920x1080+0+0 (normal ...) 521mm x 293mm"`), or
-/// returns `None` for a `disconnected` output (never planned against, so this
-/// parser has nothing useful to check on it).
-fn parse_output_line(line: &str) -> Result<Option<ParsedRandrOutput>, RandrVerifyError> {
+/// `"DFP-0 connected primary 1920x1080+0+0 (normal ...) 521mm x 293mm"`):
+/// a `disconnected` output is never planned against, so this parser has
+/// nothing useful to check on it; a connected one without a geometry shows
+/// nothing.
+fn parse_output_line(line: &str) -> Result<OutputLine, RandrVerifyError> {
     let mut tokens = line.split_whitespace();
     let Some(name) = tokens.next() else {
         return Err(RandrVerifyError::UnparsableOutputLine(line.to_owned()));
@@ -198,7 +211,7 @@ fn parse_output_line(line: &str) -> Result<Option<ParsedRandrOutput>, RandrVerif
         return Err(RandrVerifyError::UnparsableOutputLine(line.to_owned()));
     };
     if state == "disconnected" {
-        return Ok(None);
+        return Ok(OutputLine::Disconnected);
     }
     if state != "connected" {
         return Err(RandrVerifyError::UnparsableOutputLine(line.to_owned()));
@@ -212,6 +225,9 @@ fn parse_output_line(line: &str) -> Result<Option<ParsedRandrOutput>, RandrVerif
             .next()
             .ok_or_else(|| RandrVerifyError::UnparsableOutputLine(line.to_owned()))?;
     }
+    if next.starts_with('(') {
+        return Ok(OutputLine::Off(name.to_owned()));
+    }
     let (x, y, width, height) = parse_geometry_token(next)
         .ok_or_else(|| RandrVerifyError::UnparsableOutputLine(line.to_owned()))?;
     // The current-rotation word, when present, is the very next token and is
@@ -222,7 +238,7 @@ fn parse_output_line(line: &str) -> Result<Option<ParsedRandrOutput>, RandrVerif
             .ok_or_else(|| RandrVerifyError::UnparsableOutputLine(line.to_owned()))?,
         _ => Rotation::Degrees0,
     };
-    Ok(Some(ParsedRandrOutput {
+    Ok(OutputLine::Shown(ParsedRandrOutput {
         name: name.to_owned(),
         connected: true,
         primary,
@@ -249,19 +265,23 @@ pub fn parse_xrandr_query(text: &str) -> Result<ParsedRandrState, RandrVerifyErr
     }
     let (screen_width, screen_height) = parse_screen_line(screen_line)?;
     let mut outputs = Vec::new();
+    let mut off = Vec::new();
     for line in lines {
         // Mode lines are always indented; output header lines never are.
         if line.is_empty() || line.starts_with(char::is_whitespace) {
             continue;
         }
-        if let Some(output) = parse_output_line(line)? {
-            outputs.push(output);
+        match parse_output_line(line)? {
+            OutputLine::Shown(output) => outputs.push(output),
+            OutputLine::Off(name) => off.push(name),
+            OutputLine::Disconnected => {}
         }
     }
     Ok(ParsedRandrState {
         screen_width,
         screen_height,
         outputs,
+        off,
     })
 }
 
@@ -293,11 +313,17 @@ pub fn parse_xrandr_query(text: &str) -> Result<ParsedRandrState, RandrVerifyErr
 /// 3. **Per-head applied state**: each planned monitor's geometry,
 ///    rotation, and primary flag.
 ///
+/// A connected output that shows nothing must be one of `off_heads` (the
+/// desk's heads a login session Arcen creates starts with off, #520):
+/// NvFBC enumerates only outputs that show a picture, so it moves no
+/// monitor's capture ordinal (measured on a physical RTX A6000, driver 580),
+/// and any other is refused as an extra head.
+///
 /// # Errors
 ///
 /// Returns [`RandrVerifyError`] the moment any planned monitor's assigned
 /// head is not named by the driver or is missing/disconnected, any extra
-/// head is connected beyond the plan, RandR's connected-output order does
+/// head is connected beyond the plan and the desk's, RandR's connected-output order does
 /// not match the plan's order,
 /// any planned head's applied geometry, rotation, or primary flag differs
 /// from the plan, or the overall applied screen bounds differ from
@@ -307,8 +333,16 @@ pub fn verify_applied_topology(
     xrandr_query_output: &str,
     plan: &LinuxTopologyPlan,
     driver_names: &NvidiaRandrNames,
+    off_heads: &[String],
 ) -> Result<(), RandrVerifyError> {
     let state = parse_xrandr_query(xrandr_query_output)?;
+    if let Some(extra) = state.off.iter().find(|output| {
+        !off_heads
+            .iter()
+            .any(|head| driver_names.is_head(head, output))
+    }) {
+        return Err(RandrVerifyError::UnexpectedConnectedHead(extra.clone()));
+    }
     if let Some(monitor) = plan
         .monitors
         .iter()
@@ -621,8 +655,43 @@ mod tests {
             ["DFP-0", "DFP-2"]
         );
         assert_eq!(
-            verify_applied_topology(A6000_TWO_HEAD, &plan, &driver_names(&A6000_DRIVER_NAMES)),
+            verify_applied_topology(
+                A6000_TWO_HEAD,
+                &plan,
+                &driver_names(&A6000_DRIVER_NAMES),
+                &[]
+            ),
             Ok(())
+        );
+    }
+
+    /// #520: the desk's monitor on `DFP-7` joins a login session's X server
+    /// connected and off; only a head the session was told is the desk's
+    /// may be.
+    #[test]
+    fn only_the_desks_heads_may_be_connected_and_off() {
+        let plan = a6000_plan();
+        let desk_off =
+            A6000_TWO_HEAD.replace("DP-7 disconnected (normal", "DP-7 connected (normal");
+        let mut names = A6000_DRIVER_NAMES.to_vec();
+        names.push(("DFP-7", "DP-7"));
+        let names = driver_names(&names);
+        assert_eq!(
+            verify_applied_topology(&desk_off, &plan, &names, &["DFP-7".to_owned()]),
+            Ok(())
+        );
+        assert_eq!(
+            verify_applied_topology(&desk_off, &plan, &names, &[]),
+            Err(RandrVerifyError::UnexpectedConnectedHead("DP-7".to_owned()))
+        );
+        // A desk head the session lit is an extra head like any other.
+        let desk_lit = A6000_TWO_HEAD.replace(
+            "DP-7 disconnected (normal left inverted right x axis y axis)\n",
+            "DP-7 connected 1920x1080+4480+0 (normal left inverted right x axis y axis) 527mm x 296mm\n",
+        );
+        assert_eq!(
+            verify_applied_topology(&desk_lit, &plan, &names, &["DFP-7".to_owned()]),
+            Err(RandrVerifyError::UnexpectedConnectedHead("DP-7".to_owned()))
         );
     }
 
@@ -634,7 +703,7 @@ mod tests {
             "DP-4 connected 1920x1080+4480+0 (normal left inverted right x axis y axis) 527mm x 296mm\n   1920x1080     60.00*+\n",
         );
         assert_eq!(
-            verify_applied_topology(&extra, &plan, &driver_names(&A6000_DRIVER_NAMES)),
+            verify_applied_topology(&extra, &plan, &driver_names(&A6000_DRIVER_NAMES), &[]),
             Err(RandrVerifyError::UnexpectedConnectedHead("DP-4".to_owned()))
         );
     }
@@ -646,12 +715,17 @@ mod tests {
         // however well its index lines up.
         let hdmi = driver_names(&[("DFP-0", "DP-0"), ("DFP-2", "HDMI-0")]);
         assert_eq!(
-            verify_applied_topology(A6000_TWO_HEAD, &plan, &hdmi),
+            verify_applied_topology(A6000_TWO_HEAD, &plan, &hdmi, &[]),
             Err(RandrVerifyError::UnexpectedConnectedHead("DP-2".to_owned()))
         );
         // A planned head the driver did not name at all.
         assert_eq!(
-            verify_applied_topology(A6000_TWO_HEAD, &plan, &driver_names(&[("DFP-0", "DP-0")])),
+            verify_applied_topology(
+                A6000_TWO_HEAD,
+                &plan,
+                &driver_names(&[("DFP-0", "DP-0")]),
+                &[]
+            ),
             Err(RandrVerifyError::HeadNotNamedByDriver("DFP-2".to_owned()))
         );
         // RandR names the GRID driver gives are not this driver's.
@@ -659,7 +733,8 @@ mod tests {
             verify_applied_topology(
                 A6000_TWO_HEAD,
                 &plan,
-                &driver_names(&[("DFP-0", "DVI-D-0"), ("DFP-2", "DVI-D-2")])
+                &driver_names(&[("DFP-0", "DVI-D-0"), ("DFP-2", "DVI-D-2")]),
+                &[]
             ),
             Err(RandrVerifyError::UnexpectedConnectedHead("DP-0".to_owned()))
         );
@@ -673,7 +748,8 @@ mod tests {
             verify_applied_topology(
                 &hdmi_board,
                 &plan,
-                &driver_names(&[("DFP-0", "DP-0"), ("DFP-1", "DP-1"), ("DFP-2", "HDMI-0")])
+                &driver_names(&[("DFP-0", "DP-0"), ("DFP-1", "DP-1"), ("DFP-2", "HDMI-0")]),
+                &[]
             ),
             Ok(())
         );
@@ -690,13 +766,13 @@ mod tests {
         );
         let grid = driver_names(&GRID_DRIVER_NAMES);
         assert_eq!(
-            verify_applied_topology(TWO_HEAD_RANDR_DVI_ALIASES, &plan, &grid),
+            verify_applied_topology(TWO_HEAD_RANDR_DVI_ALIASES, &plan, &grid, &[]),
             Ok(())
         );
         // The same RandR state under a map that swaps the two heads.
         let swapped = driver_names(&[("DFP-0", "DVI-D-1"), ("DFP-1", "DVI-D-0")]);
         assert!(matches!(
-            verify_applied_topology(TWO_HEAD_RANDR_DVI_ALIASES, &plan, &swapped),
+            verify_applied_topology(TWO_HEAD_RANDR_DVI_ALIASES, &plan, &swapped, &[]),
             Err(RandrVerifyError::OutputOrderMismatch { position: 0, .. })
         ));
     }
@@ -737,7 +813,7 @@ mod tests {
             1,
         );
         assert_eq!(
-            verify_applied_topology(ONE_HEAD, &plan, &type_named()),
+            verify_applied_topology(ONE_HEAD, &plan, &type_named(), &[]),
             Ok(())
         );
     }
@@ -752,7 +828,7 @@ mod tests {
             2,
         );
         assert_eq!(
-            verify_applied_topology(TWO_HEAD, &plan, &type_named()),
+            verify_applied_topology(TWO_HEAD, &plan, &type_named(), &[]),
             Ok(())
         );
     }
@@ -772,7 +848,7 @@ mod tests {
             1,
         );
         assert_eq!(
-            verify_applied_topology(ROTATED_HEAD, &plan, &type_named()),
+            verify_applied_topology(ROTATED_HEAD, &plan, &type_named(), &[]),
             Ok(())
         );
     }
@@ -793,7 +869,7 @@ mod tests {
         );
         let wrong_bounds = ONE_HEAD.replace("current 1920 x 1080", "current 1920 x 1200");
         assert_eq!(
-            verify_applied_topology(&wrong_bounds, &plan, &type_named()),
+            verify_applied_topology(&wrong_bounds, &plan, &type_named(), &[]),
             Err(RandrVerifyError::ScreenBoundsMismatch {
                 expected_width: 1920,
                 expected_height: 1080,
@@ -821,7 +897,7 @@ mod tests {
             "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 8192 x 8192\n\
 DFP-0 disconnected (normal left inverted right x axis y axis)\n";
         assert_eq!(
-            verify_applied_topology(disconnected, &plan, &type_named()),
+            verify_applied_topology(disconnected, &plan, &type_named(), &[]),
             Err(RandrVerifyError::HeadNotConnected("DFP-0".to_owned()))
         );
     }
@@ -845,7 +921,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             1,
         );
         assert_eq!(
-            verify_applied_topology(ONE_HEAD_PLUS_UNPLANNED_EXTRA, &plan, &type_named()),
+            verify_applied_topology(ONE_HEAD_PLUS_UNPLANNED_EXTRA, &plan, &type_named(), &[]),
             Err(RandrVerifyError::UnexpectedConnectedHead(
                 "DFP-1".to_owned()
             ))
@@ -870,7 +946,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             2,
         );
         assert_eq!(
-            verify_applied_topology(TWO_HEAD_REORDERED, &plan, &type_named()),
+            verify_applied_topology(TWO_HEAD_REORDERED, &plan, &type_named(), &[]),
             Err(RandrVerifyError::OutputOrderMismatch {
                 position: 0,
                 expected_head: "DFP-0".to_owned(),
@@ -891,7 +967,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
         // DFP-1 applied at +1921+0 instead of the planned +1920+0.
         let shifted = TWO_HEAD.replace("1280x720+1920+0", "1280x720+1921+0");
         assert!(matches!(
-            verify_applied_topology(&shifted, &plan, &type_named()),
+            verify_applied_topology(&shifted, &plan, &type_named(), &[]),
             Err(RandrVerifyError::GeometryMismatch { head, .. }) if head == "DFP-1"
         ));
     }
@@ -915,7 +991,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             "primary 1920x1080+0+0 inverted (normal",
         );
         assert_eq!(
-            verify_applied_topology(&inverted, &plan, &type_named()),
+            verify_applied_topology(&inverted, &plan, &type_named(), &[]),
             Err(RandrVerifyError::RotationMismatch {
                 head: "DFP-0".to_owned(),
                 expected: Rotation::Degrees0,
@@ -938,7 +1014,7 @@ DFP-0 disconnected (normal left inverted right x axis y axis)\n";
             .replace("DFP-0 connected primary", "DFP-0 connected")
             .replace("DFP-1 connected", "DFP-1 connected primary");
         assert!(matches!(
-            verify_applied_topology(&swapped, &plan, &type_named()),
+            verify_applied_topology(&swapped, &plan, &type_named(), &[]),
             Err(RandrVerifyError::PrimaryMismatch { head, .. }) if head == "DFP-0"
         ));
     }

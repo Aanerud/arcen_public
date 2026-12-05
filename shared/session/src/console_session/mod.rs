@@ -21,6 +21,7 @@ pub mod account_desktop;
 pub mod connect_layout;
 pub mod desk_privacy;
 pub mod detached_hold;
+pub mod display_convention;
 pub mod domain_logon;
 pub mod foreign_service;
 pub mod greeter_token;
@@ -37,6 +38,7 @@ pub mod owner_death;
 pub mod secure_prompt;
 pub mod session_watch;
 pub mod stream_end;
+pub mod streamed_sign_in;
 pub mod wayland_attach;
 pub mod wayland_join;
 
@@ -782,6 +784,19 @@ impl ConsoleRefusal {
         )
     }
 
+    /// Whether this refusal names the other remote-desktop product's
+    /// service as the host reports it (ADR 0025 §2,
+    /// [`ConsoleNotice::naming`]), wherever it is decided: another account
+    /// holds the workstation through it, the account's own desktop is in
+    /// use through it, or it runs the sign-in.
+    #[must_use]
+    pub const fn names_service(self) -> bool {
+        matches!(
+            self,
+            Self::OtherUserOtherProduct | Self::InUseOtherProduct | Self::SignInOtherProduct
+        )
+    }
+
     /// The refusal for another account's session of `origin`.
     #[must_use]
     pub const fn other_user(origin: ConsoleOrigin) -> Self {
@@ -1384,6 +1399,22 @@ impl DepartureScreen {
     #[must_use]
     pub const fn session_restores_outputs(self) -> bool {
         matches!(self, Self::Desktop)
+    }
+
+    /// Whether a sign-in that binds the account's session unlocked, read
+    /// as this screen just before its attachment begins, locks the session
+    /// first and enters it at the lock screen with its own credential
+    /// (#543). A secure desktop has the input: Windows refuses the
+    /// session's processes the display changes an attachment begins with,
+    /// and the desk is one Cancel away from the unlocked desktop, so
+    /// joining as it is fails late and leaves the session unlocked
+    /// meanwhile. The lock dismisses the secure desktop, and the sign-in at
+    /// the lock screen reaches the session's own desktop. A session on its
+    /// own desktop is joined as it is; a locked one is entered at the lock
+    /// screen anyway.
+    #[must_use]
+    pub const fn locks_before_join(self) -> bool {
+        matches!(self, Self::SecureDesktop)
     }
 }
 
@@ -2851,6 +2882,26 @@ mod tests {
             DeskExit::RestoreOutputs
         );
         assert!(DESK_EXIT_LOCK_BUDGET <= std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_sign_in_to_a_session_on_a_secure_desktop_locks_it_before_it_joins() {
+        use secure_prompt::PromptPhase;
+        // Ctrl+Alt+Del's security options, a consent prompt or the sign-in
+        // UI over the unlocked session, as the service reads it (#543).
+        assert!(DepartureScreen::read(false, true).locks_before_join());
+        for phase in [
+            PromptPhase::SecurePrompt,
+            PromptPhase::WindowsSecurity,
+            PromptPhase::SignIn,
+        ] {
+            assert!(
+                DepartureScreen::from_prompt_phase(phase, false).locks_before_join(),
+                "{phase:?}"
+            );
+        }
+        assert!(!DepartureScreen::read(false, false).locks_before_join());
+        assert!(!DepartureScreen::read(true, true).locks_before_join());
     }
 
     #[test]

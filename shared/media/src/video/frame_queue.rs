@@ -58,6 +58,12 @@ pub enum VideoQueuePush<T> {
         recovery_started: bool,
         /// Whether the host adapter should request an IDR/keyframe now.
         idr_request: bool,
+        /// Whether the writer had taken any AU from this queue. Until it
+        /// has, the stream has not begun: no receiver holds a prediction
+        /// chain this drop could break, and the stream starts at the
+        /// keyframe the recovery asks for. Only a drop after the stream
+        /// began is a lost AU.
+        stream_started: bool,
     },
     /// The queue is closed; the adapter gets the AU back.
     Closed(T),
@@ -589,6 +595,7 @@ pub struct SharedVideoQueue<T> {
     last_keyframe_request_at: Option<Instant>,
     paused: bool,
     closed: bool,
+    stream_started: bool,
     frames_sent: u64,
     frames_dropped: u64,
     bytes_sent: u64,
@@ -623,6 +630,7 @@ impl<T> SharedVideoQueue<T> {
             last_keyframe_request_at: None,
             paused: false,
             closed: false,
+            stream_started: false,
             frames_sent: 0,
             frames_dropped: 0,
             bytes_sent: 0,
@@ -695,6 +703,7 @@ impl<T> SharedVideoQueue<T> {
                     count: 1,
                     recovery_started: false,
                     idr_request,
+                    stream_started: self.stream_started(),
                 }
             }
         } else if self.paused && self.generation_chain {
@@ -717,6 +726,7 @@ impl<T> SharedVideoQueue<T> {
                     count,
                     recovery_started: true,
                     idr_request,
+                    stream_started: self.stream_started(),
                 }
             }
         } else if self.paused && self.generation_recovery.is_some() {
@@ -725,6 +735,7 @@ impl<T> SharedVideoQueue<T> {
                 count: 1,
                 recovery_started: false,
                 idr_request: false,
+                stream_started: self.stream_started(),
             }
         } else if self.protected_front {
             if self.deque.len() < self.capacity {
@@ -757,6 +768,7 @@ impl<T> SharedVideoQueue<T> {
                         count,
                         recovery_started: true,
                         idr_request,
+                        stream_started: self.stream_started(),
                     }
                 }
             }
@@ -778,6 +790,7 @@ impl<T> SharedVideoQueue<T> {
                 count: 1,
                 recovery_started: false,
                 idr_request,
+                stream_started: self.stream_started(),
             }
         } else if self.deque.len() < self.capacity {
             self.deque
@@ -794,6 +807,7 @@ impl<T> SharedVideoQueue<T> {
                 count,
                 recovery_started: true,
                 idr_request,
+                stream_started: self.stream_started(),
             }
         }
     }
@@ -874,6 +888,7 @@ impl<T> SharedVideoQueue<T> {
         self.wait_max = self.wait_max.max(wait);
         self.wait_frames = self.wait_frames.saturating_add(1);
         self.frames_sent = self.frames_sent.saturating_add(1);
+        self.stream_started = true;
         let size = bytes(&queued.item) as u64;
         self.bytes_sent = self.bytes_sent.saturating_add(size);
         if queued.keyframe {
@@ -885,6 +900,17 @@ impl<T> SharedVideoQueue<T> {
     /// Pops the next item without adding byte accounting.
     pub fn pop_front(&mut self) -> Option<T> {
         self.pop_front_with_bytes(|_| 0)
+    }
+
+    /// Pops the frame a host takes to prove its encoder started (its
+    /// startup keyframe), before any writer exists. The host holds that
+    /// frame for the stream, which has not begun: a later drop is no lost
+    /// AU until the writer takes a frame ([`Self::stream_started`]).
+    pub fn pop_startup_frame(&mut self) -> Option<T> {
+        let started = self.stream_started;
+        let item = self.pop_front();
+        self.stream_started = started;
+        item
     }
 
     /// Returns whether the writer should wait for ordinary queue capacity.
@@ -1025,6 +1051,13 @@ impl<T> SharedVideoQueue<T> {
     #[must_use]
     pub const fn frames_sent(&self) -> u64 {
         self.frames_sent
+    }
+
+    /// Whether the writer has taken any frame: the stream has begun, and a
+    /// receiver may hold a prediction chain a drop would break.
+    #[must_use]
+    pub const fn stream_started(&self) -> bool {
+        self.stream_started
     }
 
     /// Frames discarded because of recovery, barrier or suppression decisions.
@@ -1239,12 +1272,61 @@ mod tests {
                 count: CAPACITY + 1,
                 recovery_started: true,
                 idr_request: true,
+                stream_started: false,
             }
         );
         assert!(q.awaiting_keyframe());
         assert_eq!(q.frames_dropped(), (CAPACITY + 1) as u64);
         q.close();
         assert!(q.pop_front().is_none());
+    }
+
+    #[test]
+    fn only_a_drop_after_the_writer_took_a_frame_is_a_lost_au() {
+        let mut q = queue();
+        let now = Instant::now();
+        // Before the writer exists the producer may fill the queue (a
+        // multi-display Pier starts its monitors one after another): the
+        // drop still recovers at a keyframe, but no receiver lost an AU.
+        for i in 0..CAPACITY {
+            assert!(push_p(&mut q, byte(i), now).enqueued());
+        }
+        assert!(matches!(
+            push_p(&mut q, 0xFF, now),
+            VideoQueuePush::Dropped {
+                recovery_started: true,
+                stream_started: false,
+                ..
+            }
+        ));
+        // A host that takes the startup keyframe to prove its encoder
+        // holds it for the stream, which has still not begun.
+        assert!(push_key(&mut q, 0xAA, now).enqueued());
+        assert_eq!(q.pop_startup_frame(), Some(vec![0xAA]));
+        for i in 0..CAPACITY {
+            assert!(push_p(&mut q, byte(i), now).enqueued());
+        }
+        assert!(matches!(
+            push_p(&mut q, 0xFD, now),
+            VideoQueuePush::Dropped {
+                recovery_started: true,
+                stream_started: false,
+                ..
+            }
+        ));
+        assert!(push_key(&mut q, 0xAB, now).enqueued());
+        assert_eq!(q.pop_front(), Some(vec![0xAB]));
+        for i in 0..CAPACITY {
+            assert!(push_p(&mut q, byte(i), now).enqueued());
+        }
+        assert!(matches!(
+            push_p(&mut q, 0xFE, now),
+            VideoQueuePush::Dropped {
+                recovery_started: true,
+                stream_started: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1277,6 +1359,7 @@ mod tests {
                 count: 1,
                 recovery_started: false,
                 idr_request: false,
+                stream_started: false,
             }
         );
         assert_eq!(q.frames_dropped(), (CAPACITY + 2) as u64);
@@ -1438,6 +1521,7 @@ mod tests {
                 count: 1,
                 recovery_started: false,
                 idr_request: false,
+                stream_started: false,
             }
         );
         assert!(push_classified(&mut q, 5, true, true, now).enqueued());

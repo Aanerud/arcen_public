@@ -6,6 +6,287 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.23.1] — 2026-12-04
+
+A fix release. A Pier that cannot check a password no longer tells the Deck
+that it is wrong. A Deck that leaves during sign-in is handled as a Deck
+that left on the macOS and Windows Piers. When a host serves less than you
+asked for, every display says why, and the macOS Deck's badge wraps its
+text. On a Linux Pier, quitting a Deck app locks a GNOME (Wayland) desktop
+instead of ending it, a remote-first sign-in keeps a rotated monitor,
+gives the desk its monitors back with the lock screen, and can use another
+product's desktop and display number, and going back to 0.23.0 works. On a
+Windows Pier, signing in works while Ctrl+Alt+Del or a User Account Control
+prompt is up. A macOS Pier locks a session signed in from a Deck that left
+before reaching it, keeps a still desktop healthy, serves a new account
+while its sound prompt waits, and changes Space on a trackpad swipe. Auto
+starts at once on NVIDIA GPUs without AV1. The macOS Deck loses fewer
+frames on scaled displays.
+
+### Windows Pier
+
+- Signing in from a Deck while the Ctrl+Alt+Del screen, a User Account
+  Control prompt or Windows' sign-in screen is up on your unlocked session
+  no longer fails after a long wait with the session left unlocked. The
+  Pier locks the session at once, which closes that screen, and then
+  unlocks it with your password, so the Deck reaches your own desktop. If
+  the session cannot be locked, the sign-in is refused and the Deck says
+  why. (#543)
+- A test now proves the order the session agent follows when a Deck's
+  session ends on the Ctrl+Alt+Del screen or a User Account Control prompt:
+  it locks the session first, then hands the displays to the Pier service,
+  and only then gives the desk its keyboard and mouse back; a lock that
+  fails is logged before anything is released. No change in behaviour.
+  (#545)
+- On an NVIDIA GPU without an AV1 encoder (anything before the RTX 40
+  series, such as an RTX A6000 or a V100), an Auto session from a Deck that
+  decodes AV1 now starts with H.265 straight away. The Pier asks the GPU
+  which codecs it can encode before it picks one, once per GPU, instead of
+  first failing to start AV1 and retrying. This saves about 4.5 seconds on
+  every connect. GPUs that can encode AV1 still get it. (#533)
+- A session on several displays no longer writes a desk privacy warning
+  as it ends: the Pier stops proving the desk dark once the Deck has gone,
+  before it gives the desk its own displays back. It also no longer logs
+  "lost AU" warnings while it starts the displays one after another:
+  frames that wait before the stream has begun are not lost, and the
+  stream starts at a fresh keyframe. Both warnings still appear when a
+  desk lights up, or a frame is lost, while a Deck is watching. (#542)
+- When a Deck connects, the Pier now checks that Windows actually shows the
+  desktop once it has set up the displays. If a desktop that showed before
+  the change turns black and stays black while Explorer is running, the Pier
+  tells Windows' shell that the displays changed and writes an error to its
+  log, even at the default log level, saying whether that brought the
+  desktop back. A desktop that is dark or black by choice (a black
+  wallpaper, a hidden or vertical taskbar, a dark full-screen app, on one
+  monitor or several) is left alone and adds no wait. This was seen once
+  after a Deck quit and another connected straight away: the desktop stayed
+  black, remotely and at the desk, until Explorer was restarted. The cause
+  is not known yet. (#553)
+- A Deck that leaves while its session is still being set up, before the
+  session has heard from it, no longer ends the session with "session
+  agent failed: expected client_hello during handshake, received
+  arcen_private_agent_attachment" (or "received key_reset_modifiers").
+  For example, a Deck that reconnects and drops again at once, or one that
+  is closed under `privacy.desk = "required"`. The Pier now handles that
+  departure as it handles a Deck that leaves while streaming: the session
+  is held for the Deck's return, or locked, as the Pier's settings say.
+  (#578)
+- With `privacy.desk = "required"`, a session that will not lock (its
+  lock screen turned off by policy) no longer gets its desk back unlocked
+  after about 25 seconds when the session's attachment ends on an error.
+  Before, the Pier waited 15 seconds for the session agent, which was
+  keeping the desk dark, to answer, then ended it, and the desk's
+  monitors came back on the unlocked desktop. The agent now tells the Pier
+  that it is holding the desk. The Pier keeps it and keeps asking for the
+  lock, every 5 seconds and then every 30 seconds. It lets the desk go only
+  once the session locks or the console leaves the account; a Pier that
+  stops or a Windows that shuts down locks the session after the monitors
+  come back, as before. (#585)
+- A session on several displays that asks for HDR on displays that offer
+  none now names the downgrade on each display, as the Linux Pier does.
+  The hello's media plan for every display says degraded, with
+  `hdr_display_unsupported`. Before, only the `served_pipeline` notice
+  after the hello said so, and each display read not degraded. The order
+  is the one the Linux and Windows Piers now share: the session's served
+  downgrade first, then a lowered frame rate. (#583)
+
+### Linux Pier
+
+- When you sign in with Arcen first from a Deck with a rotated monitor,
+  the desktop now keeps all of its monitors after the Deck leaves.
+  Before, only one monitor stayed on, because GNOME rearranged the new
+  desktop's monitors as it started and could not keep the rotated one;
+  the Pier now restores the layout the desktop was created with. (#540)
+- An HDR request on an X11 desktop is served as Grading, as before, and
+  the Deck now says why: "requested hdr, host served grading
+  (sdr_source)", with what an administrator can do about it. The same
+  reason reaches the Deck when a GNOME (Wayland) desktop serves Grading or
+  HDR as another preset. The Pier logs the HDR downgrade once. (#532)
+- A sign-in refused because another account's desktop is in use through
+  another remote-desktop product names that product's service again, on
+  the Deck and in the Pier's log. A sign-in refused because another Deck is
+  attached is now recorded at every log level (`SESSION_HANDOVER`
+  `remote_busy` and `SESSION_AUTH_FAIL` `session_busy`). (#536)
+- On an NVIDIA GPU without an AV1 encoder (anything before the RTX 40
+  series, such as an RTX A6000 or a V100), an Auto session from a Deck that
+  decodes AV1 now starts with H.265 straight away. Once the desktop is
+  chosen, the Pier asks the GPU that captures it which codecs it can
+  encode, once per GPU. Before, it started AV1 first and logged "trying
+  another hardware codec". A multi-display session no longer fails an AV1
+  probe either. If the GPU does not answer, the Pier behaves as before.
+  GPUs that can encode AV1 still get it. (#555)
+- When you sign in with Arcen first on a workstation where another
+  remote-desktop product keeps the login screen off, the monitors plugged
+  into the workstation now come back on with the lock screen when the Deck
+  leaves, as they were before you signed in. Before, they stayed dark for
+  the whole session. While a Deck is connected they stay off and desk
+  privacy applies as before. A Deck with one display whose size the
+  session's monitor does not list is now laid out and put back again;
+  before, neither worked. (#520)
+- On a workstation where another remote-desktop product is installed,
+  signing in with Arcen first can now start the same desktop that product
+  starts, such as GNOME Classic, for an account that never chose one.
+  Name that product's agent configuration file in the new
+  `platform.session.default_desktop_from` setting. The Pier then uses the
+  desktop set there, or the one that product starts by default, but only
+  when that desktop is installed. `platform.session.default_desktop` and
+  the account's own choice still win. (#565)
+- A login screen that a process outlives after a sign-in is now ended.
+  GDM leaves such a process (an `ibus-daemon` of the login screen) running
+  after a sign-in at the desk as well as after Arcen's, and one left over
+  keeps every later login screen's input method from starting, so each
+  later sign-in left one more. The Pier tried to end them already, but its
+  request was one that logind ignores for a session that is closing. It
+  now signals that login screen's own processes, and only those, and its
+  watch between sign-ins does the same for one any sign-in left. (#569)
+- When you sign in with Arcen first and the Deck asks for no layout of
+  its own, the Deck's departure now gives the workstation's monitors back
+  itself, after the session is locked. Before, the Pier's recovery did it
+  after the launcher had left, and logged a launcher that did not hand the
+  session back. A launcher that really crashes is still recovered.
+  (#570)
+- A multi-display session served as another preset now says so on every
+  display too. When Grading or HDR is asked for across several displays
+  of a GNOME (Wayland) desktop, the Pier serves Auto, and each display's
+  media plan in the hello now reads degraded, with the reason
+  `fidelity_multi_output_unqualified`; before, each display read not
+  degraded, with no reason, and only the later `served_pipeline` message
+  named it. X11 multi-display sessions served as Auto (`eight_bit_source`)
+  or as Grading (`sdr_source`) name their reason per display the same
+  way. (#577)
+- Signing in with Grading or HDR to a GNOME (Wayland) desktop you left
+  running no longer fails during setup with "capture/encoder initialization
+  failed" when that desktop was started for 8-bit presets: by an Auto or
+  Speed sign-in, or by a sign-in with several displays. Its colour cannot
+  change while it runs, so the Pier now serves it as Auto, keeps your
+  desktop and applications, and tells the Deck why
+  (`desktop_composed_sdr`) and how to get a 10-bit desktop: sign out and
+  reconnect with Grading or HDR on one display. A desktop started for
+  Grading or HDR still serves them. (#582)
+- When you sign in with Arcen first on a workstation whose scripts and
+  application launchers expect another remote-access product's fixed X
+  display number, such as `:100`, Arcen's session can now use that number,
+  so those applications start instead of failing to find a display. Set it
+  with the new `platform.session.login_display` setting. The installer
+  looks for such a number on the host, uses it when it finds exactly one,
+  warns when it finds several, and never changes a value you set. If the number is in use, the session
+  takes the lowest free one, as before, and the Pier logs why. (#581)
+- Quitting a Deck app no longer signs you out of a GNOME (Wayland) desktop
+  the Pier started for you. The desktop is locked and kept, with your
+  applications, and your next sign-in returns to it, as it already did for
+  a Deck that does not offer to resume. The same holds when a Deck that
+  lost its connection does not come back before the reconnect window
+  closes: the desktop stays locked instead of ending. Only stopping the
+  Pier, or signing out inside the desktop, ends it. (#594)
+- Going back to 0.23.0 after installing 0.23.1 no longer leaves a Pier that
+  will not start. The installer used to write the X display number it found
+  for Arcen's login sessions (such as `:100`) into
+  `/etc/arcen/pier.json`, and 0.23.0 refuses that setting. The installer now
+  keeps the number in its own file, `/var/lib/arcen/login-display`, which
+  0.23.0 never reads, and leaves `pier.json` as it is. A number the 0.23.1
+  preview wrote into `pier.json` is moved there by the next install. A
+  `platform.session.login_display` you set in `pier.json` yourself still
+  comes first; **remove it** (and `default_desktop_from`, if you set it)
+  before you roll back to 0.23.0. A freshly installed `pier.json` no longer
+  names either setting. (#600)
+- To stop using the number the installer found, run it with
+  `--no-login-display-convention`. That choice is now kept by upgrades and by
+  an uninstall and reinstall, which once set the number again; `--purge`
+  forgets it and `--login-display-convention` takes it back. (#598)
+
+### macOS Pier
+
+- Installing an older macOS Pier package over a newer one now really
+  installs the older version. If the installer ever keeps another version's
+  files, it now fails and says so, instead of reporting success. Packages up
+  to 0.23.0 still need `uninstall.sh` run first to go back to them. (#544)
+- A new account whose System Audio Recording prompt is still waiting for an
+  answer is no longer refused about four times in ten, and the agent no
+  longer stops answering for a minute and a half (the Deck read "no Arcen
+  agent running yet"). Every session while the prompt waits is served
+  without sound, and the Deck says the host is asking for permission to
+  record its sound and that the prompt can be answered on the streamed
+  screen, instead of sending the user to the host. A refused unlock no
+  longer leaves the session locked for this reason. (#534)
+- A still desktop no longer reports `HEALTH_CRITICAL` (fps) about once a
+  minute, and a still display beside a moving one no longer keeps a
+  multi-monitor session critical. `ScreenCaptureKit` says once that the
+  screen stopped changing and then goes quiet; the Pier now keeps that proof
+  until the screen changes again, and judges each display on its own
+  content, as the Linux and Windows Piers do. A window with no keepalive, a
+  capture that stops in the middle of motion and a display that falls
+  behind its changes are still critical. (#541)
+- A trackpad swipe from a Deck now changes Space and opens Mission Control
+  as the keyboard's Control + arrow does. The Pier posted the swipe's
+  Control + arrow without the Fn and numeric-pad flags a Mac keyboard puts
+  on its arrow keys, so macOS did not match it to its own Spaces and
+  Mission Control shortcuts. (#574)
+- A Deck that is quit, cancelled or loses its connection after it has
+  signed in but before its session has started is now treated as a Deck
+  that left, not as a failed sign-in: the session is locked, as whenever a
+  Deck leaves, and the next Deck is served as usual. Before, the agent
+  logged a failed sign-in, whichever it met first of the service's own
+  "release held keys" message ("expected client_hello, received
+  'key_reset_modifiers'"), the closed connection ("the client closed before
+  replying") or a greeting it could no longer send (a broken pipe), and
+  left a session that was unlocked unlocked. The same as the Windows Pier
+  fix for #578. (#589)
+- When you sign in at a Mac's login window from a Deck, and that Deck
+  closes or loses its connection before it reaches your desktop, the Pier
+  now locks the session, about 20 seconds after the sign-in or as soon as
+  a new account's first desktop is ready, instead of leaving it unlocked
+  with nobody attached. (#595)
+
+### Every Pier
+
+- When the host's sign-in service cannot check a password, the Deck is no
+  longer told the user name or password is wrong. A Linux Pier whose
+  directory service (such as SSSD) is unreachable or hangs, a Windows Pier
+  that finds no logon server, and a macOS Pier whose directory fails now
+  say that the host could not check the password, that it may be right,
+  and to try again in a minute or ask the host's administrator. Such an
+  attempt no longer counts towards the sign-in back-off. A wrong password
+  or an unknown account still reads as wrong, and still never says which.
+  (#562)
+- When your own desktop is refused, or your Arcen session ends, because
+  another remote-desktop product's client is using that desktop, the Deck
+  now names that product's service as the host reports it (for example
+  `another remote-desktop service (RDP-Tcp, rdp) is using your desktop.`),
+  as it already did when another account's desktop was in use. The code
+  `console_in_use_other_product` still comes first, so older Decks read
+  it as before. This applies to the Linux and Windows Piers; the macOS
+  Pier never gives this refusal. (#567)
+
+### macOS Deck
+
+- Auto and Speed on a scaled or windowed 60 Hz display no longer drop up
+  to one frame in ten unseen. A full-screen picture there takes two
+  refreshes or a little more to reach the screen, and with two pictures on
+  their way, one that took a third refresh made the next frame be replaced
+  (Linux Pier health: `unpresented`, 7-11 %). The Deck now keeps a third
+  picture on its way once a picture measurably takes more than two
+  refreshes: replayed from a Linux Pier's real frame timing, 55 of 60 fps
+  shown become 59.6, and a window's 40 fps become 59.5. A frame can wait up
+  to a refresh behind a slow one instead of replacing it (1-6 ms more on
+  average full screen; where frames were being lost, the slowest 1 % arrive
+  2-6 ms sooner). The Deck goes back to
+  two if the drawable pool makes it wait, or when the stream is faster
+  than the display, and it now reports pictures still on their way to
+  session health, as the Windows Deck does. (#497)
+
+- The badge at the top of the picture that says the host served less than
+  you asked for (for example HDR shown as Grading because the host's
+  displays offer no HDR) now wraps its text inside its box, instead of
+  running far past both sides of it. The badge grows to fit, stays inside
+  the picture and always shows the host's reason; only on a very small
+  window is the rest of a long explanation shortened to "…". (#575)
+
+### macOS Deck and Windows Deck
+
+- When the host could not check your password, the Deck now says so, that
+  your password may be right, and to try again in a minute or ask the
+  host's administrator, instead of saying the password is wrong. (#562)
+
 ## [0.23.0] — 2026-12-03
 
 Multi-monitor and log settings are now the same keys on every Pier, and
@@ -2190,7 +2471,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.23.1...HEAD
+[0.23.1]: https://github.com/Aanerud/arcen_public/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/Aanerud/arcen_public/compare/v0.22.3...v0.23.0
 [0.22.3]: https://github.com/Aanerud/arcen_public/compare/v0.22.2...v0.22.3
 [0.22.2]: https://github.com/Aanerud/arcen_public/compare/v0.22.1...v0.22.2

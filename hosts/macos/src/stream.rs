@@ -137,12 +137,15 @@ pub struct StreamStats {
     /// unchanged, plus image-less buffers `ScreenCaptureKit` marked
     /// `SCFrameStatus::Idle`. Never a capture wait that merely timed out — a
     /// capture falling behind a busy screen waits too. Only a health window
-    /// with at least one proves the source set the pace.
+    /// with at least one, or a window in which `ScreenCaptureKit` delivered
+    /// nothing after its last buffer said the screen was still
+    /// ([`Self::source_reports`]), proves the source set the pace.
     pub frames_unchanged: u64,
-    /// [`Self::frames_unchanged`] per display, in display order: a window
-    /// proves the content rate only when every display showed evidence.
+    /// Each display's source reports, in display order, with
+    /// [`Self::frames_unchanged`] split among them: a window proves the
+    /// content rate only when every display showed evidence.
     #[serde(skip)]
-    pub unchanged_per_display: Vec<u64>,
+    pub source_reports: Vec<arcen_telemetry::DamageSourceReports>,
     /// Frames carrying changed content each display's capture handed over
     /// (captured or shed), in display order; multi-display sessions only.
     #[serde(skip)]
@@ -1320,21 +1323,21 @@ struct CaptureHealthCounters {
     detail_skipped: std::sync::atomic::AtomicU64,
     /// Frames Keel skipped because nothing changed.
     keel_unchanged: std::sync::atomic::AtomicU64,
-    /// Each display's live `SCFrameStatus::Idle` counter, registered once the
-    /// capture starts and incremented by `ScreenCaptureKit`'s callback, so
-    /// each health window reads the evidence as it arrived.
-    source_unchanged: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>>,
+    /// Each display's live source reports, registered once the capture
+    /// starts and kept by `ScreenCaptureKit`'s callback, so each health
+    /// window reads the evidence as it arrived.
+    sources: std::sync::Mutex<Vec<std::sync::Arc<crate::capture::SourceReports>>>,
     /// Each display's offered frames (see [`StreamStats::offered_per_display`]),
     /// published by the multi-display loop.
     display_offered: std::sync::Mutex<Vec<u64>>,
 }
 
 impl CaptureHealthCounters {
-    fn register_sources(&self, counters: Vec<std::sync::Arc<std::sync::atomic::AtomicU64>>) {
+    fn register_sources(&self, sources: Vec<std::sync::Arc<crate::capture::SourceReports>>) {
         *self
-            .source_unchanged
+            .sources
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = counters;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sources;
     }
 
     fn publish_offered(&self, display: usize, offered: u64) {
@@ -1355,24 +1358,28 @@ impl CaptureHealthCounters {
             .clone()
     }
 
-    /// Unchanged-frame evidence per display. A single display's evidence is
+    /// Source reports per display. A single display's unchanged evidence is
     /// its `Idle` buffers plus Keel's unchanged skips; the multi-display loop
     /// has no Keel, so each display's is its own `Idle` buffers.
-    fn unchanged_per_display(&self) -> Vec<u64> {
+    fn reports_per_display(&self) -> Vec<arcen_telemetry::DamageSourceReports> {
         let keel = self
             .keel_unchanged
             .load(std::sync::atomic::Ordering::Relaxed);
         let sources = self
-            .source_unchanged
+            .sources
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut per_display: Vec<u64> = sources
-            .iter()
-            .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
-            .collect();
+        let mut per_display: Vec<arcen_telemetry::DamageSourceReports> =
+            sources.iter().map(|source| source.report()).collect();
         match per_display.as_mut_slice() {
-            [] => vec![keel],
-            [only] => vec![only.saturating_add(keel)],
+            [] => vec![arcen_telemetry::DamageSourceReports {
+                unchanged: keel,
+                ..arcen_telemetry::DamageSourceReports::default()
+            }],
+            [only] => {
+                only.unchanged = only.unchanged.saturating_add(keel);
+                per_display
+            }
             _ => per_display,
         }
     }
@@ -1392,12 +1399,11 @@ fn load_capture_counters(
     stats.frames_detail_skipped = health
         .detail_skipped
         .load(std::sync::atomic::Ordering::Relaxed);
-    stats.unchanged_per_display = health.unchanged_per_display();
+    stats.source_reports = health.reports_per_display();
     stats.offered_per_display = health.offered_per_display();
-    stats.frames_unchanged = stats
-        .unchanged_per_display
-        .iter()
-        .fold(0_u64, |total, display| total.saturating_add(*display));
+    stats.frames_unchanged = stats.source_reports.iter().fold(0_u64, |total, display| {
+        total.saturating_add(display.unchanged)
+    });
 }
 
 /// The counters a producer publishes and the requests it reads.
@@ -1742,33 +1748,39 @@ fn frames_offered(stats: &StreamStats) -> u64 {
         .saturating_sub(stats.frames_suppressed)
 }
 
-/// Whether the encode loop found the screen still at least once in a health
-/// window.
+/// Whether a health window proved the screen still, on every display.
 ///
 /// `ScreenCaptureKit` falling behind a busy screen is invisible in the
 /// capture counts — it simply delivers fewer frames, and the encode loop's
 /// waits time out just as they do on a still screen — so the offered rate
 /// proves the content rate only in a window with positive evidence that the
-/// screen did not change ([`StreamStats::unchanged_per_display`]) — from
-/// every display, because one still display says nothing about another that
-/// is falling behind. Any other window reports no content rate and is judged
-/// against the target, as the Linux and Windows Piers do with their capture
-/// loops' idle polls.
+/// screen did not change ([`StreamStats::source_reports`], judged by the
+/// shared `arcen_telemetry::DamageSourceIdle`: a still report in the window,
+/// or nothing delivered since the last one) — from every display, because
+/// one still display says nothing about another that is falling behind. Any
+/// other window reports no content rate and is judged against the target, as
+/// the Linux and Windows Piers do with their capture loops' idle polls.
 #[derive(Debug, Default, Clone)]
 struct IdleEvidence {
-    at_last: Vec<u64>,
+    displays: Vec<arcen_telemetry::DamageSourceIdle>,
 }
 
 impl IdleEvidence {
-    /// Consumes one window, given the running per-display counts.
-    fn proven(&mut self, per_display: &[u64]) -> bool {
-        let proven = !per_display.is_empty()
-            && per_display
-                .iter()
-                .enumerate()
-                .all(|(display, count)| *count > self.at_last.get(display).copied().unwrap_or(0));
-        self.at_last = per_display.to_vec();
-        proven
+    /// Consumes one window, given each display's reports so far.
+    fn proven(&mut self, per_display: &[arcen_telemetry::DamageSourceReports]) -> bool {
+        self.displays.resize_with(
+            per_display.len(),
+            arcen_telemetry::DamageSourceIdle::default,
+        );
+        // Every display consumes its window, proven or not.
+        let proven = self
+            .displays
+            .iter_mut()
+            .zip(per_display)
+            .fold(true, |all, (display, reports)| {
+                display.proven(*reports) && all
+            });
+        !per_display.is_empty() && proven
     }
 }
 
@@ -1809,16 +1821,20 @@ struct HealthStatsReporter {
 ///
 /// A display's content rate is proven only in a window where that display's
 /// capture showed positive evidence the screen did not change (an `Idle`
-/// buffer): `ScreenCaptureKit` falling behind a busy screen simply delivers
-/// fewer frames, so any other window owes the display's served rate.
+/// buffer, or nothing delivered since one: `arcen_telemetry::DamageSourceIdle`):
+/// `ScreenCaptureKit` falling behind a busy screen simply delivers fewer
+/// frames, so any other window owes the display's served rate.
 #[derive(Debug)]
 struct DisplayRates {
     /// Session monitor id and served rate, in display (capture) order.
     displays: Vec<(arcen_media::SessionMonitorId, u32)>,
     rates: arcen_observability::MonitorRates,
     offered_at: Vec<u64>,
-    unchanged_at: Vec<u64>,
+    idle: Vec<arcen_telemetry::DamageSourceIdle>,
     window_started_ms: Option<u64>,
+    /// The last window's evidence across every display, each judged on its
+    /// own target and content (`arcen_telemetry::outputs_content`).
+    content: arcen_telemetry::OutputsContent,
 }
 
 impl DisplayRates {
@@ -1827,8 +1843,9 @@ impl DisplayRates {
             displays,
             rates: arcen_observability::MonitorRates::default(),
             offered_at: Vec::new(),
-            unchanged_at: Vec::new(),
+            idle: Vec::new(),
             window_started_ms: None,
+            content: arcen_telemetry::OutputsContent::default(),
         }
     }
 
@@ -1850,14 +1867,24 @@ impl DisplayRates {
             .max(1);
         self.window_started_ms = Some(elapsed_ms);
         let at = |counts: &[u64], display: usize| counts.get(display).copied().unwrap_or(0);
+        self.idle.resize_with(
+            self.displays.len(),
+            arcen_telemetry::DamageSourceIdle::default,
+        );
+        let idle = &mut self.idle;
         let counters: Vec<arcen_observability::MonitorCounters> = self
             .displays
             .iter()
             .enumerate()
             .map(|(display, (monitor, fps_target))| {
                 let offered = at(&stats.offered_per_display, display);
-                let still =
-                    at(&stats.unchanged_per_display, display) > at(&self.unchanged_at, display);
+                let still = idle[display].proven(
+                    stats
+                        .source_reports
+                        .get(display)
+                        .copied()
+                        .unwrap_or_default(),
+                );
                 let content_fps = still.then(|| {
                     let changed = offered.saturating_sub(at(&self.offered_at, display));
                     u32::try_from(
@@ -1873,8 +1900,12 @@ impl DisplayRates {
                 }
             })
             .collect();
+        self.content = arcen_telemetry::outputs_content(
+            counters
+                .iter()
+                .map(|display| (display.fps_target, display.content_fps)),
+        );
         self.offered_at.clone_from(&stats.offered_per_display);
-        self.unchanged_at.clone_from(&stats.unchanged_per_display);
         self.rates.observe(elapsed_ms, &counters, targets)
     }
 }
@@ -1972,7 +2003,7 @@ impl HealthStatsReporter {
             input_events: stats.input.applied,
             content: arcen_observability::ContentEvidence::Offered {
                 total: frames_offered(stats),
-                proven: self.idle.proven(&stats.unchanged_per_display),
+                proven: self.idle.proven(&stats.source_reports),
             },
             outputs: self.outputs,
             outputs_fps_target: self.outputs_fps_target,
@@ -1987,6 +2018,12 @@ impl HealthStatsReporter {
                 arcen_observability::log_monitor_rate_change(change);
             }
             monitors = lines;
+            // Each display owes its own content, as on the Linux and Windows
+            // Piers: one still display proves nothing about a busy one, and
+            // a busy one no longer makes a still one owe its whole rate.
+            counters.content =
+                arcen_observability::ContentEvidence::Rate(displays.content.fps_content);
+            counters.outputs_fps_target = displays.content.fps_target;
             counters.stalled_outputs = displays.rates.stalled_outputs();
             counters.stalled_stream = displays.rates.stalled_stream();
         }
@@ -2013,6 +2050,11 @@ impl HealthStatsReporter {
         if self.displays.is_some() {
             message.monitors = monitors;
         }
+        message.host_notice = crate::audio::permission_prompt_pending().then(|| {
+            arcen_session::console_session::secure_prompt::HostNotice::AudioPermissionPrompt
+                .token()
+                .to_owned()
+        });
         HealthReport {
             message,
             transition: observation.transition,
@@ -2847,7 +2889,7 @@ pub async fn stream(
                     ) {
                         let fps_content =
                             snapshot_idle
-                                .proven(&stats.unchanged_per_display)
+                                .proven(&stats.source_reports)
                                 .then_some(rates.offered_fps);
                         // Refreshed here rather than only at the end, so a pen
                         // that stops arriving mid-session is visible while the
@@ -3688,7 +3730,7 @@ pub async fn stream_multi(
                     ) {
                         let fps_content =
                             snapshot_idle
-                                .proven(&stats.unchanged_per_display)
+                                .proven(&stats.source_reports)
                                 .then_some(rates.offered_fps);
                         // Refreshed here rather than only at the end, so a pen
                         // that stops arriving mid-session is visible while the
@@ -4274,7 +4316,7 @@ fn produce(
         detail_fps,
     } = signals;
     let session = CaptureSession::start(capture).map_err(StreamError::Capture)?;
-    health.register_sources(vec![session.unchanged_counter()]);
+    health.register_sources(vec![session.source_reports()]);
 
     let latest = LatestFrame::new();
     let outcome = std::thread::scope(|scope| {
@@ -5769,7 +5811,7 @@ fn produce_multi(
         monitors.iter().map(|monitor| monitor.capture).collect(),
     )
     .map_err(|error| StreamError::Capture(CaptureError::StartFailed(error.to_string())))?;
-    health.register_sources(capture.unchanged_counters());
+    health.register_sources(capture.source_reports());
     let mut encoders =
         make_region_encoders(&monitors, codec, motion_priority, served_pipeline.as_ref())?;
     let served_pipeline_update = served_pipeline_msg_for_region_encoders(
@@ -5976,7 +6018,7 @@ mod tests {
             stats.frames_sent = window * 340;
             stats.sent_per_display = vec![window * 120, window * 100];
             stats.offered_per_display = stats.sent_per_display.clone();
-            stats.unchanged_per_display = vec![0, 0];
+            stats.source_reports = unchanged(&[0, 0]);
             let report = reporter.report(std::time::Duration::from_secs(window * 2), &stats, None);
             let monitors = &report.message.monitors;
             assert_eq!(monitors.len(), 2);
@@ -5997,7 +6039,7 @@ mod tests {
         for window in 9..=10_u64 {
             stats.sent_per_display = vec![window * 120, window * 100];
             stats.offered_per_display = stats.sent_per_display.clone();
-            stats.unchanged_per_display = vec![0, window];
+            stats.source_reports = unchanged(&[0, window]);
             let report = reporter.report(std::time::Duration::from_secs(window * 2), &stats, None);
             assert!(report.message.monitors[1].limited_by.is_none());
         }
@@ -6027,7 +6069,7 @@ mod tests {
             stats.offered_per_display = stats.sent_per_display.clone();
             stats.frames_sent = window * 4;
             stats.frames_captured = stats.frames_sent;
-            stats.unchanged_per_display = vec![window * 20, window * 20];
+            stats.source_reports = unchanged(&[window * 20, window * 20]);
             reporter.report(std::time::Duration::from_secs(window * 2), &stats, None);
             if window >= 7 {
                 assert_eq!(
@@ -6045,7 +6087,7 @@ mod tests {
             stats.offered_per_display[1] += 12;
             stats.frames_sent += 2;
             stats.frames_captured += 14;
-            stats.unchanged_per_display[0] += 20;
+            stats.source_reports[0].unchanged += 20;
             reporter.report(std::time::Duration::from_secs(window * 2), &stats, None);
             assert_eq!(
                 reporter.committed().window,
@@ -6124,8 +6166,8 @@ mod tests {
         // A still desktop past the warm-up: two keepalive frames, nothing
         // captured, and the encode loop waited on a still screen. Not a fault.
         stats.frames_sent += 2;
-        stats.unchanged_per_display =
-            vec![stats.unchanged_per_display.first().copied().unwrap_or(0) + 20];
+        stats.source_reports = unchanged(&[stats.frames_unchanged + 20]);
+        stats.frames_unchanged += 20;
         let still = reporter
             .report(std::time::Duration::from_secs(22), &stats, None)
             .message;
@@ -6145,8 +6187,8 @@ mod tests {
         assert_eq!(late.health_state, Some(HealthStateMsg::Critical));
         // Sending again: back to judging what the desktop offered.
         stats.frames_sent += 2;
-        stats.unchanged_per_display =
-            vec![stats.unchanged_per_display.first().copied().unwrap_or(0) + 20];
+        stats.source_reports = unchanged(&[stats.frames_unchanged + 20]);
+        stats.frames_unchanged += 20;
         let resumed = reporter
             .report(std::time::Duration::from_millis(28_001), &stats, None)
             .message;
@@ -7096,7 +7138,7 @@ mod tests {
             )
             .expect("window due");
         let fps_content = idle
-            .proven(&stats.unchanged_per_display)
+            .proven(&stats.source_reports)
             .then_some(rates.offered_fps);
         health_verdict(rates, fps_content, fps_target)
     }
@@ -7142,14 +7184,41 @@ mod tests {
         );
     }
 
+    /// Each display's reports when it said still `counts` times and nothing
+    /// else: old evidence only, no latch (the last buffer was not still).
+    pub(super) fn unchanged(counts: &[u64]) -> Vec<arcen_telemetry::DamageSourceReports> {
+        counts
+            .iter()
+            .map(|count| arcen_telemetry::DamageSourceReports {
+                delivered: *count,
+                unchanged: *count,
+                last_still: false,
+            })
+            .collect()
+    }
+
+    /// A source that delivered `changed` frames, then `idle` `Idle` buffers.
+    fn source(changed: u64, idle: u64) -> std::sync::Arc<crate::capture::SourceReports> {
+        let source = std::sync::Arc::new(crate::capture::SourceReports::default());
+        feed(&source, changed, idle);
+        source
+    }
+
+    fn feed(source: &crate::capture::SourceReports, changed: u64, idle: u64) {
+        for _ in 0..changed {
+            source.record(false, false);
+        }
+        for _ in 0..idle {
+            source.record(true, true);
+        }
+    }
+
     /// The truly still desktop: `ScreenCaptureKit` hands over only
     /// `SCFrameStatus::Idle` buffers, and the host sends its keepalives.
     #[test]
     fn an_idle_desktop_of_idle_status_buffers_is_ok() {
         let health = CaptureHealthCounters::default();
-        health.register_sources(vec![std::sync::Arc::new(
-            std::sync::atomic::AtomicU64::new(150),
-        )]);
+        health.register_sources(vec![source(0, 150)]);
         let mut stats = StreamStats {
             frames_sent: 5,
             ..StreamStats::default()
@@ -7168,17 +7237,25 @@ mod tests {
     /// showed unchanged evidence in it.
     #[test]
     fn every_display_must_show_idle_evidence() {
-        let still = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let busy = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let still = source(0, 0);
+        let busy = source(0, 0);
         let health = CaptureHealthCounters::default();
         health.register_sources(vec![
             std::sync::Arc::clone(&still),
             std::sync::Arc::clone(&busy),
         ]);
         let mut idle = IdleEvidence::default();
-        still.store(30, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(health.unchanged_per_display(), vec![30, 0]);
-        assert!(!idle.proven(&health.unchanged_per_display()));
+        feed(&still, 0, 30);
+        feed(&busy, 40, 0);
+        let unchanged = |health: &CaptureHealthCounters| {
+            health
+                .reports_per_display()
+                .iter()
+                .map(|display| display.unchanged)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unchanged(&health), vec![30, 0]);
+        assert!(!idle.proven(&health.reports_per_display()));
         // A busy two-display session where only the first display is still:
         // judged against the target, so the second display's shortfall shows.
         let mut stats = StreamStats {
@@ -7187,20 +7264,144 @@ mod tests {
             ..StreamStats::default()
         };
         let counter = std::sync::atomic::AtomicU64::new(0);
-        still.store(60, std::sync::atomic::Ordering::Relaxed);
+        feed(&still, 0, 30);
+        feed(&busy, 40, 0);
         load_capture_counters(&mut stats, &counter, &counter, &counter, &health);
         assert_eq!(window_verdict(&stats, &mut idle.clone(), 60), "critical");
         // Both displays still in the next window: proven.
-        still.store(90, std::sync::atomic::Ordering::Relaxed);
-        busy.store(5, std::sync::atomic::Ordering::Relaxed);
-        assert!(idle.proven(&health.unchanged_per_display()));
+        feed(&still, 0, 30);
+        feed(&busy, 0, 5);
+        assert!(idle.proven(&health.reports_per_display()));
         // Keel's skips only count for the single-display loop.
         health
             .keel_unchanged
             .store(7, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(health.unchanged_per_display(), vec![90, 5]);
+        assert_eq!(unchanged(&health), vec![90, 5]);
         health.register_sources(vec![std::sync::Arc::clone(&still)]);
-        assert_eq!(health.unchanged_per_display(), vec![97]);
+        assert_eq!(unchanged(&health), vec![97]);
+    }
+
+    /// #541: `ScreenCaptureKit` reports `Idle` once after the screen stops
+    /// changing and then delivers nothing until it changes again (seen live
+    /// on a still macOS desktop: a proven window about once a minute, when
+    /// the menu-bar clock changed). Every window of that silence is a still
+    /// desktop sending its keepalives, and is ok; a capture that goes silent
+    /// in the middle of motion, or a window with no keepalive, is not.
+    #[test]
+    fn a_still_desktop_stays_ok_after_its_one_idle_report() {
+        use arcen_protocol::messages::HealthStateMsg;
+        let capture = source(0, 0);
+        let health = CaptureHealthCounters::default();
+        health.register_sources(vec![std::sync::Arc::clone(&capture)]);
+        let mut reporter = super::HealthStatsReporter::new(
+            super::EncoderCodec::Hevc,
+            arcen_media::ChromaSubsampling::Yuv420,
+            1920,
+            1080,
+            60,
+            1,
+        );
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let mut stats = StreamStats::default();
+        let mut window = 0_u64;
+        let mut next = |stats: &mut StreamStats, sent: u64, captured: u64| {
+            window += 1;
+            stats.frames_sent += sent;
+            stats.frames_captured += captured;
+            load_capture_counters(stats, &counter, &counter, &counter, &health);
+            reporter
+                .report(Duration::from_secs(window * 2), stats, None)
+                .message
+                .health_state
+        };
+        // Motion past the warm-up: SCK at the full rate, every frame sent.
+        for _ in 0..6 {
+            feed(&capture, 120, 0);
+            next(&mut stats, 120, 120);
+        }
+        // The screen stops: one `Idle` buffer, then silence for a minute.
+        feed(&capture, 0, 1);
+        for _ in 0..30 {
+            assert_eq!(next(&mut stats, 2, 0), Some(HealthStateMsg::Ok));
+        }
+        // A window with no keepalive at all is a stall, however still.
+        assert_eq!(next(&mut stats, 0, 0), Some(HealthStateMsg::Critical));
+        assert_eq!(next(&mut stats, 2, 0), Some(HealthStateMsg::Ok));
+        // Motion again, and then the capture stops delivering mid-motion:
+        // its last word was changed content, so the keepalives owe the
+        // target.
+        feed(&capture, 120, 0);
+        next(&mut stats, 120, 120);
+        next(&mut stats, 2, 0);
+        assert_eq!(next(&mut stats, 2, 0), Some(HealthStateMsg::Critical));
+    }
+
+    /// #541 with two displays: one moving (no `Idle` evidence, sending
+    /// nearly its whole rate) beside a still one on its keepalive. Each owes
+    /// its own content, so the pair is ok; before, the still display made
+    /// the whole session owe 120 and read 59 of it as critical.
+    #[test]
+    fn a_still_display_beside_a_moving_one_owes_only_its_keepalive() {
+        use arcen_protocol::messages::HealthStateMsg;
+        let first = arcen_media::SessionMonitorId::new(1).expect("id");
+        let second = arcen_media::SessionMonitorId::new(2).expect("id");
+        let moving = source(0, 0);
+        let still = source(30, 1);
+        let health = CaptureHealthCounters::default();
+        health.register_sources(vec![
+            std::sync::Arc::clone(&moving),
+            std::sync::Arc::clone(&still),
+        ]);
+        let mut reporter = super::HealthStatsReporter::new(
+            super::EncoderCodec::Hevc,
+            arcen_media::ChromaSubsampling::Yuv420,
+            1920,
+            1080,
+            60,
+            2,
+        )
+        .with_outputs_fps_target(120)
+        .with_display_rates(vec![(first, 60), (second, 60)]);
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let mut stats = StreamStats::default();
+        let mut offered = [0_u64, 30];
+        let mut sent = [0_u64, 30];
+        for window in 1..=10_u64 {
+            feed(&moving, 114, 0);
+            offered[0] += 114;
+            sent[0] += 114;
+            sent[1] += 2;
+            health.publish_offered(0, offered[0]);
+            health.publish_offered(1, offered[1]);
+            stats.sent_per_display = sent.to_vec();
+            stats.frames_sent = sent.iter().sum();
+            stats.frames_captured = offered.iter().sum();
+            load_capture_counters(&mut stats, &counter, &counter, &counter, &health);
+            let verdict = reporter
+                .report(Duration::from_secs(window * 2), &stats, None)
+                .message
+                .health_state;
+            if window >= 7 {
+                assert_eq!(verdict, Some(HealthStateMsg::Ok), "window {window}");
+            }
+        }
+        // The moving display stalls: SCK keeps delivering its changes, it
+        // sends nothing. Critical, whatever the still one does.
+        for window in 11..=12_u64 {
+            feed(&moving, 114, 0);
+            offered[0] += 114;
+            sent[1] += 2;
+            health.publish_offered(0, offered[0]);
+            stats.sent_per_display = sent.to_vec();
+            stats.frames_sent = sent.iter().sum();
+            stats.frames_captured = offered.iter().sum();
+            load_capture_counters(&mut stats, &counter, &counter, &counter, &health);
+            let verdict = reporter
+                .report(Duration::from_secs(window * 2), &stats, None)
+                .message
+                .health_state;
+            assert_eq!(verdict, Some(HealthStateMsg::Critical), "window {window}");
+        }
     }
 
     /// Back-pressure: the writer took ten frames a second while the screen
@@ -7217,7 +7418,7 @@ mod tests {
             frames_captured: 50,
             raw_frames_superseded: 100,
             frames_sent: 50,
-            unchanged_per_display: vec![2],
+            source_reports: unchanged(&[2]),
             ..StreamStats::default()
         };
         let verdict = window_verdict(&stats, &mut IdleEvidence::default(), 30);
@@ -7238,7 +7439,7 @@ mod tests {
         let stats = StreamStats {
             frames_captured: 150,
             frames_sent: 150,
-            unchanged_per_display: vec![1],
+            source_reports: unchanged(&[1]),
             ..StreamStats::default()
         };
         assert_eq!(
@@ -7276,7 +7477,7 @@ mod tests {
             frames_suppressed: 2,
             frames_detail_skipped: 30,
             frames_sent: 120,
-            unchanged_per_display: vec![2],
+            source_reports: unchanged(&[2]),
             ..StreamStats::default()
         };
         assert_eq!(

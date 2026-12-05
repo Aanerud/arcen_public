@@ -21,6 +21,14 @@
 //!   Arcen applied the default, is the account's own choice and is never
 //!   changed.
 //!
+//! Without that setting, on a workstation where another remote-desktop
+//! product's agent is installed and the administrator names its
+//! configuration (`platform.session.default_desktop_from`), the default is
+//! the desktop that product starts ([`OtherProductAgent`]), so a sign-in
+//! from a Deck looks the same as one through that product. Arcen carries
+//! no product's name or file locations of its own; the administrator's
+//! setting and the account's own choice always win.
+//!
 //! The same decision gives the desktop of Arcen's own login session on a
 //! host without a display manager. This module holds what needs no
 //! operating system: the setting, the record and template readers and the
@@ -127,6 +135,172 @@ pub fn record_session(text: &str) -> Option<String> {
     session.or(x_session)
 }
 
+/// The setting in an agent's configuration that names the desktop it
+/// starts: `desktop_session`, alone or after a prefix
+/// (`<prefix>.desktop_session`); its value is an entry in
+/// [`XSESSIONS_DIR`].
+pub const AGENT_DESKTOP_KEY: &str = "desktop_session";
+
+/// The desktop such an agent prefers when [`AGENT_DESKTOP_KEY`] is empty, if
+/// installed; otherwise it starts the first entry in [`XSESSIONS_DIR`] in
+/// alphabetical order (its published configuration guide).
+pub const AGENT_PREFERRED_DESKTOP: &str = "kde-plasma";
+
+/// An agent's configuration file is a few kilobytes; anything larger is not
+/// one.
+pub const AGENT_CONF_MAX_BYTES: u64 = 256 * 1024;
+
+/// Longest `platform.session.default_desktop_from` path accepted.
+pub const AGENT_CONF_PATH_MAX: usize = 4096;
+
+/// Whether `path` can name an agent's configuration file
+/// (`platform.session.default_desktop_from`): absolute, without `..`
+/// components or control characters.
+#[must_use]
+pub fn valid_agent_conf_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= AGENT_CONF_PATH_MAX
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|component| component == "..")
+}
+
+fn is_agent_desktop_key(key: &str) -> bool {
+    key == AGENT_DESKTOP_KEY
+        || key
+            .strip_suffix(AGENT_DESKTOP_KEY)
+            .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+}
+
+/// Another remote-desktop product's installed agent, as far as the desktop
+/// it starts for a user who has none running.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OtherProductAgent {
+    /// [`AGENT_DESKTOP_KEY`]'s value; `None` when absent or empty.
+    desktop_session: Option<String>,
+}
+
+impl OtherProductAgent {
+    /// The agent whose configuration file reads `text`: `key = value`
+    /// lines, `#` and `;` comments; the last value of the key counts.
+    #[must_use]
+    pub fn from_conf(text: &str) -> Self {
+        let mut desktop_session = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with(['#', ';']) {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if !is_agent_desktop_key(key.trim()) {
+                continue;
+            }
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+                .or_else(|| {
+                    value
+                        .strip_prefix('\'')
+                        .and_then(|inner| inner.strip_suffix('\''))
+                })
+                .unwrap_or(value)
+                .trim();
+            desktop_session = (!value.is_empty()).then(|| value.to_owned());
+        }
+        Self { desktop_session }
+    }
+
+    /// The configured desktop session, as written; `None` when unset.
+    #[must_use]
+    pub fn desktop_session(&self) -> Option<&str> {
+        self.desktop_session.as_deref()
+    }
+
+    /// The desktop the agent starts, when it is an installed X session
+    /// entry: the configured one (`gnome-classic`, `gnome-classic.desktop`
+    /// or its path in [`XSESSIONS_DIR`]), else
+    /// [`AGENT_PREFERRED_DESKTOP`], else the installed entry whose
+    /// file name comes first in byte order. `None` when the configured one is not a plain
+    /// installed entry: what the agent then starts is not known.
+    #[must_use]
+    pub fn desktop(&self, installed: &[String]) -> Option<DesktopId> {
+        let is_installed = |id: &str| installed.iter().any(|entry| entry == id);
+        if let Some(configured) = &self.desktop_session {
+            let name = configured
+                .strip_prefix(XSESSIONS_DIR)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(configured);
+            let name = name.strip_suffix(".desktop").unwrap_or(name);
+            return DesktopId::parse(name).filter(|id| is_installed(id.as_str()));
+        }
+        if is_installed(AGENT_PREFERRED_DESKTOP) {
+            return DesktopId::parse(AGENT_PREFERRED_DESKTOP);
+        }
+        // By file name: `gnome-classic-xorg.desktop` comes before
+        // `gnome.desktop` (`-` before `.`).
+        installed
+            .iter()
+            .filter_map(|entry| DesktopId::parse(entry))
+            .min_by_key(|id| format!("{id}.desktop"))
+    }
+}
+
+/// Where a sign-in's default desktop comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultSource {
+    /// `platform.session.default_desktop`.
+    Setting,
+    /// The desktop another remote-desktop product's agent starts.
+    OtherProduct,
+}
+
+impl DefaultSource {
+    /// Stable token for logs.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Setting => "setting",
+            Self::OtherProduct => "other_product",
+        }
+    }
+}
+
+/// The default desktop for accounts without a choice of their own, and
+/// where it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultDesktop {
+    pub desktop: DesktopId,
+    pub source: DefaultSource,
+}
+
+/// The default desktop: the administrator's setting whenever there is one
+/// (installed or not; [`decide`] keeps the account's desktop when it is
+/// not), else the desktop another remote-desktop product's installed agent
+/// (`platform.session.default_desktop_from`) starts, when that is an
+/// installed entry; else none (the display manager's or
+/// `platform.session.desktop`).
+#[must_use]
+pub fn default_desktop(
+    setting: Option<&DesktopId>,
+    other_product: Option<&OtherProductAgent>,
+    installed: &[String],
+) -> Option<DefaultDesktop> {
+    if let Some(setting) = setting {
+        return Some(DefaultDesktop {
+            desktop: setting.clone(),
+            source: DefaultSource::Setting,
+        });
+    }
+    other_product
+        .and_then(|agent| agent.desktop(installed))
+        .map(|desktop| DefaultDesktop {
+            desktop,
+            source: DefaultSource::OtherProduct,
+        })
+}
+
 /// What the account's settings say about its desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountChoice {
@@ -161,7 +335,8 @@ pub fn account_choice(
 /// Why the account's desktop is left as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepReason {
-    /// `platform.session.default_desktop` is not set.
+    /// `platform.session.default_desktop` is not set and no other
+    /// remote-desktop product's desktop applies.
     NoSetting,
     /// The account chose its desktop.
     AccountChoice,
@@ -188,7 +363,7 @@ impl KeepReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultDesktopDecision {
     /// Record this desktop in the account's settings.
-    Apply(DesktopId),
+    Apply(DefaultDesktop),
     Keep(KeepReason),
 }
 
@@ -197,25 +372,33 @@ impl DefaultDesktopDecision {
     #[must_use]
     pub const fn token(&self) -> &'static str {
         match self {
-            Self::Apply(_) => "default_applied",
+            Self::Apply(DefaultDesktop {
+                source: DefaultSource::Setting,
+                ..
+            }) => "default_applied",
+            Self::Apply(DefaultDesktop {
+                source: DefaultSource::OtherProduct,
+                ..
+            }) => "other_product_default",
             Self::Keep(reason) => reason.token(),
         }
     }
 }
 
-/// The decision for one account. `installed` are the desktop ids
-/// [`installed_desktops`] found.
+/// The decision for one account. `default` is [`default_desktop`]'s;
+/// `installed` are the desktop ids [`installed_desktops`] found.
 #[must_use]
 pub fn decide(
-    setting: Option<&DesktopId>,
+    default: Option<&DefaultDesktop>,
     choice: &AccountChoice,
     current: Option<&str>,
     installed: &[String],
 ) -> DefaultDesktopDecision {
     use DefaultDesktopDecision::{Apply, Keep};
-    let Some(setting) = setting else {
+    let Some(default) = default else {
         return Keep(KeepReason::NoSetting);
     };
+    let setting = &default.desktop;
     match choice {
         AccountChoice::Chosen(_) => return Keep(KeepReason::AccountChoice),
         AccountChoice::AppliedByArcen(applied) if applied == setting.as_str() => {
@@ -229,7 +412,7 @@ pub fn decide(
     if *choice == AccountChoice::None && current == Some(setting.as_str()) {
         return Keep(KeepReason::AlreadyDefault);
     }
-    Apply(setting.clone())
+    Apply(default.clone())
 }
 
 /// The desktop Arcen's own login session starts (a host without a display
@@ -240,7 +423,7 @@ pub fn decide(
 pub fn login_session_desktop(
     choice: &AccountChoice,
     decision: &DefaultDesktopDecision,
-    setting: Option<&DesktopId>,
+    default: Option<&DefaultDesktop>,
     configured: &str,
 ) -> String {
     match (choice, decision) {
@@ -248,10 +431,11 @@ pub fn login_session_desktop(
         | (AccountChoice::AppliedByArcen(desktop), DefaultDesktopDecision::Keep(_)) => {
             desktop.clone()
         }
-        (_, DefaultDesktopDecision::Apply(desktop)) => desktop.as_str().to_owned(),
-        (_, DefaultDesktopDecision::Keep(KeepReason::AlreadyDefault)) => {
-            setting.map_or_else(|| configured.to_owned(), |id| id.as_str().to_owned())
-        }
+        (_, DefaultDesktopDecision::Apply(default)) => default.desktop.as_str().to_owned(),
+        (_, DefaultDesktopDecision::Keep(KeepReason::AlreadyDefault)) => default.map_or_else(
+            || configured.to_owned(),
+            |default| default.desktop.as_str().to_owned(),
+        ),
         _ => configured.to_owned(),
     }
 }
@@ -273,6 +457,25 @@ mod tests {
 
     fn id(text: &str) -> DesktopId {
         DesktopId::parse(text).expect("id")
+    }
+
+    fn setting(text: &str) -> DefaultDesktop {
+        DefaultDesktop {
+            desktop: id(text),
+            source: DefaultSource::Setting,
+        }
+    }
+
+    /// `/usr/share/xsessions` on Rocky 9 with GNOME Classic installed.
+    fn rocky9() -> Vec<String> {
+        installed_desktops(&[
+            "xinit-compat.desktop",
+            "gnome.desktop",
+            "gnome-xorg.desktop",
+            "gnome-custom-session.desktop",
+            "gnome-classic-xorg.desktop",
+            "gnome-classic.desktop",
+        ])
     }
 
     #[test]
@@ -313,7 +516,7 @@ mod tests {
     fn only_an_account_without_a_choice_of_its_own_gets_the_default() {
         let templates = ["gnome".to_owned()];
         let installed = ["gnome".to_owned(), "gnome-classic".to_owned()];
-        let classic = id("gnome-classic");
+        let classic = setting("gnome-classic");
         let decide_for = |record: Option<&str>, applied: Option<&str>| {
             let choice = account_choice(record, &templates, applied);
             let current = record.and_then(record_session);
@@ -374,7 +577,7 @@ mod tests {
         );
         assert_eq!(
             decide(
-                Some(&id("gnome-classic")),
+                Some(&setting("gnome-classic")),
                 &AccountChoice::None,
                 None,
                 &installed
@@ -383,7 +586,7 @@ mod tests {
         );
         assert_eq!(
             decide(
-                Some(&id("gnome")),
+                Some(&setting("gnome")),
                 &AccountChoice::None,
                 Some("gnome"),
                 &installed
@@ -391,7 +594,7 @@ mod tests {
             DefaultDesktopDecision::Keep(KeepReason::AlreadyDefault)
         );
         assert_eq!(
-            DefaultDesktopDecision::Apply(id("gnome")).token(),
+            DefaultDesktopDecision::Apply(setting("gnome")).token(),
             "default_applied"
         );
         assert_eq!(KeepReason::AccountChoice.token(), "account_choice");
@@ -399,7 +602,7 @@ mod tests {
 
     #[test]
     fn the_login_session_starts_the_choice_then_the_default_then_the_configured_desktop() {
-        let classic = id("gnome-classic");
+        let classic = setting("gnome-classic");
         let keep = |reason| DefaultDesktopDecision::Keep(reason);
         assert_eq!(
             login_session_desktop(
@@ -444,6 +647,227 @@ mod tests {
                 "gnome"
             );
         }
+    }
+
+    /// The field host's configuration: the key present, its value empty.
+    const AGENT_CONF_EMPTY: &str =
+        "# agent settings\nagent.desktop_session = \nagent.event_filter_mode = 2\n";
+
+    fn agent(conf: &str) -> OtherProductAgent {
+        OtherProductAgent::from_conf(conf)
+    }
+
+    #[test]
+    fn the_other_products_configuration_names_its_desktop_session() {
+        assert_eq!(agent(AGENT_CONF_EMPTY).desktop_session(), None);
+        assert_eq!(agent("").desktop_session(), None);
+        assert_eq!(
+            agent("agent.desktop_session=gnome-classic\n").desktop_session(),
+            Some("gnome-classic")
+        );
+        assert_eq!(
+            agent("  agent.desktop_session = \"gnome\"  \n").desktop_session(),
+            Some("gnome")
+        );
+        assert_eq!(
+            agent("# agent.desktop_session = gnome\n; agent.desktop_session = x\n")
+                .desktop_session(),
+            None
+        );
+        assert_eq!(
+            agent("agent.desktop_session = gnome\nagent.desktop_session = gnome-xorg\n")
+                .desktop_session(),
+            Some("gnome-xorg"),
+            "the last value counts"
+        );
+        assert_eq!(
+            agent("desktop_session = gnome-classic\n").desktop_session(),
+            Some("gnome-classic")
+        );
+        for other in [
+            "agent.desktop_session_extra = gnome\n",
+            "agentdesktop_session = gnome\n",
+            ".desktop_session = gnome\n",
+            "[desktop_session]\n",
+        ] {
+            assert_eq!(agent(other).desktop_session(), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_configuration_is_named_by_an_absolute_plain_path() {
+        assert!(valid_agent_conf_path("/etc/agent/agent.conf"));
+        for bad in [
+            "",
+            "etc/agent.conf",
+            "/etc/../root/x",
+            "/etc/a\nb",
+            &format!("/{}", "a".repeat(AGENT_CONF_PATH_MAX)),
+        ] {
+            assert!(!valid_agent_conf_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_other_product_starts_its_configured_desktop_else_its_default() {
+        let installed = rocky9();
+        // Empty: the first entry by file name, GNOME Classic on X11 on
+        // Rocky 9 (the field host's "GNOME_SHELL_SESSION_MODE=classic").
+        assert_eq!(
+            agent(AGENT_CONF_EMPTY).desktop(&installed),
+            Some(id("gnome-classic-xorg"))
+        );
+        assert_eq!(
+            agent(AGENT_CONF_EMPTY).desktop(&installed_desktops(&[
+                "gnome.desktop",
+                "gnome-xorg.desktop"
+            ])),
+            Some(id("gnome-xorg"))
+        );
+        // KDE Plasma is preferred when it is installed.
+        let mut with_plasma = installed.clone();
+        with_plasma.push("kde-plasma".into());
+        assert_eq!(
+            agent(AGENT_CONF_EMPTY).desktop(&with_plasma),
+            Some(id("kde-plasma"))
+        );
+        for configured in [
+            "gnome-classic",
+            "gnome-classic.desktop",
+            "/usr/share/xsessions/gnome-classic.desktop",
+        ] {
+            assert_eq!(
+                agent(&format!("agent.desktop_session = {configured}\n")).desktop(&installed),
+                Some(id("gnome-classic")),
+                "{configured}"
+            );
+        }
+        assert_eq!(
+            agent("agent.desktop_session = gnome\n").desktop(&installed),
+            Some(id("gnome"))
+        );
+        // A configured desktop that is not an installed entry: what the
+        // product starts is not known, so it gives no default.
+        for configured in ["xfce", "/opt/x/gnome.desktop", "../gnome", "a b"] {
+            assert_eq!(
+                agent(&format!("agent.desktop_session = {configured}\n")).desktop(&installed),
+                None,
+                "{configured}"
+            );
+        }
+        assert_eq!(agent(AGENT_CONF_EMPTY).desktop(&[]), None);
+    }
+
+    #[test]
+    fn the_setting_wins_over_the_other_products_desktop() {
+        let installed = rocky9();
+        let classic = DefaultDesktop {
+            desktop: id("gnome-classic-xorg"),
+            source: DefaultSource::OtherProduct,
+        };
+        // Not installed: today's behaviour.
+        assert_eq!(default_desktop(None, None, &installed), None);
+        assert_eq!(
+            default_desktop(None, Some(&agent(AGENT_CONF_EMPTY)), &installed),
+            Some(classic.clone())
+        );
+        assert_eq!(
+            default_desktop(
+                None,
+                Some(&agent("agent.desktop_session = gnome\n")),
+                &installed
+            ),
+            Some(DefaultDesktop {
+                desktop: id("gnome"),
+                source: DefaultSource::OtherProduct,
+            })
+        );
+        // Its entry missing: today's behaviour.
+        assert_eq!(
+            default_desktop(
+                None,
+                Some(&agent("agent.desktop_session = gnome-classic\n")),
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            default_desktop(
+                None,
+                Some(&agent("agent.desktop_session = gnome-classic\n")),
+                &installed_desktops(&["gnome.desktop", "gnome-xorg.desktop"])
+            ),
+            None
+        );
+        // The administrator's setting wins, installed or not.
+        assert_eq!(
+            default_desktop(
+                Some(&id("gnome-xorg")),
+                Some(&agent(AGENT_CONF_EMPTY)),
+                &installed
+            ),
+            Some(setting("gnome-xorg"))
+        );
+        assert_eq!(
+            default_desktop(
+                Some(&id("xfce")),
+                Some(&agent(AGENT_CONF_EMPTY)),
+                &installed
+            ),
+            Some(setting("xfce"))
+        );
+    }
+
+    #[test]
+    fn an_account_without_a_choice_gets_the_other_products_desktop() {
+        let templates = ["gnome".to_owned()];
+        let installed = rocky9();
+        let default = default_desktop(None, Some(&agent(AGENT_CONF_EMPTY)), &installed);
+        // The field case: no AccountsService record.
+        let choice = account_choice(None, &templates, None);
+        let decision = decide(default.as_ref(), &choice, None, &installed);
+        assert_eq!(decision.token(), "other_product_default");
+        assert_eq!(
+            login_session_desktop(&choice, &decision, default.as_ref(), "gnome"),
+            "gnome-classic-xorg"
+        );
+        // The template's value is no choice either.
+        let choice = account_choice(Some(RECORD), &templates, None);
+        assert_eq!(
+            decide(default.as_ref(), &choice, Some("gnome"), &installed).token(),
+            "other_product_default"
+        );
+        // The account's own choice wins.
+        let choice = account_choice(Some("[User]\nSession=gnome-xorg\n"), &templates, None);
+        let decision = decide(default.as_ref(), &choice, Some("gnome-xorg"), &installed);
+        assert_eq!(
+            decision,
+            DefaultDesktopDecision::Keep(KeepReason::AccountChoice)
+        );
+        assert_eq!(
+            login_session_desktop(&choice, &decision, default.as_ref(), "gnome"),
+            "gnome-xorg"
+        );
+        // The administrator's setting wins over the other product's desktop.
+        let setting_default = default_desktop(
+            Some(&id("gnome-xorg")),
+            Some(&agent(AGENT_CONF_EMPTY)),
+            &installed,
+        );
+        let choice = account_choice(None, &templates, None);
+        let decision = decide(setting_default.as_ref(), &choice, None, &installed);
+        assert_eq!(decision.token(), "default_applied");
+        assert_eq!(
+            login_session_desktop(&choice, &decision, setting_default.as_ref(), "gnome"),
+            "gnome-xorg"
+        );
+        // Without the other product: today's behaviour.
+        let decision = decide(None, &choice, None, &installed);
+        assert_eq!(decision.token(), "no_default_desktop");
+        assert_eq!(
+            login_session_desktop(&choice, &decision, None, "gnome"),
+            "gnome"
+        );
     }
 
     #[test]

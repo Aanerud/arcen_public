@@ -558,21 +558,21 @@ impl MultiCapencSupervisor {
                     let result = async {
                         let qp_map = pipeline.config.qp_map;
                         let (capenc, frames, plan) = Capenc::spawn(pipeline.config).await?;
-                        let initial_frame =
-                            tokio::time::timeout(std::time::Duration::from_secs(10), frames.pop())
-                                .await
-                                .map_err(|_| {
-                                    CapencStartError::Fatal(
-                                        "capenc produced no startup IDR within 10 seconds"
-                                            .to_string(),
-                                    )
-                                })?
-                                .ok_or_else(|| {
-                                    CapencStartError::Fatal(
-                                        "capenc frame queue closed before the startup IDR"
-                                            .to_string(),
-                                    )
-                                })?;
+                        let initial_frame = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            frames.pop_startup(),
+                        )
+                        .await
+                        .map_err(|_| {
+                            CapencStartError::Fatal(
+                                "capenc produced no startup IDR within 10 seconds".to_string(),
+                            )
+                        })?
+                        .ok_or_else(|| {
+                            CapencStartError::Fatal(
+                                "capenc frame queue closed before the startup IDR".to_string(),
+                            )
+                        })?;
                         if !initial_frame.keyframe {
                             return Err(CapencStartError::Fatal(
                                 "capenc startup frame was not an IDR".to_string(),

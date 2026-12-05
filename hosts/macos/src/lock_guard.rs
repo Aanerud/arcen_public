@@ -28,7 +28,10 @@
 //!   the security session (`SessionGetInfo`, the audit session every
 //!   process of the login session shares), the boot
 //!   (`kern.bootsessionuuid`) and the account,
-//!   and the agent removes it after its own hand-back. An agent that starts
+//!   and the agent removes it after its own hand-back; while guards
+//!   overlap (a streamed sign-in's hand-over beside an attachment still
+//!   being set up) only the last of them removes it (shared
+//!   `RecordHolders`). An agent that starts
 //!   and finds its own session's record locks the session before it serves
 //!   anything. This covers a guard that was killed together with the agent
 //!   (an installer stopping every Arcen process) or never started. It fails
@@ -52,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use arcen_session::console_session::owner_death::{
     AttachmentRecord, GUARD_ARMED, GUARD_READ_LIMIT, GUARD_RELEASE, GuardEnd, OwnerGoneHost,
-    OwnerGoneOutcome, StartupRecovery, guard_end, lock_after_owner, recover_record,
+    OwnerGoneOutcome, RecordHolders, StartupRecovery, guard_end, lock_after_owner, recover_record,
 };
 
 /// The agent's subcommand that runs a lock guard.
@@ -108,6 +111,47 @@ pub(crate) fn boot_session() -> Option<String> {
     }
 }
 
+/// The guards of this process standing on each attachment record (shared
+/// `RecordHolders`): a record is removed only by its last holder, so a
+/// streamed sign-in's hand-over and an attachment still being set up never
+/// remove each other's record (#595).
+static RECORD_HOLDERS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, RecordHolders>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn record_holders()
+-> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, RecordHolders>> {
+    RECORD_HOLDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Writes the record at `path` and counts one more holder of it.
+fn claim_record(path: PathBuf, record: &AttachmentRecord) -> Result<PathBuf, String> {
+    let mut holders = record_holders();
+    let path = write_record(path, record)?;
+    holders.entry(path.clone()).or_default().claim();
+    Ok(path)
+}
+
+/// A holder of the record at `path` lets go: removed only when it was the
+/// last (`stand_down`: never removed by it).
+fn let_go_of_record(path: &std::path::Path, stand_down: bool) {
+    let mut holders = record_holders();
+    let holder = holders.entry(path.to_path_buf()).or_default();
+    let remove = if stand_down {
+        holder.stand_down();
+        false
+    } else {
+        holder.release()
+    };
+    if !holder.held() {
+        holders.remove(path);
+    }
+    if remove {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Writes the record at `path`, readable only by the account, replacing
 /// any.
 fn write_record(path: PathBuf, record: &AttachmentRecord) -> Result<PathBuf, String> {
@@ -149,7 +193,7 @@ impl LockGuard {
         let record = if let Some(session) = this_session(uid) {
             match record_path()
                 .ok_or_else(|| "no home directory".to_owned())
-                .and_then(|path| write_record(path, &session))
+                .and_then(|path| claim_record(path, &session))
             {
                 Ok(path) => Some(path),
                 Err(error) => {
@@ -209,16 +253,34 @@ impl LockGuard {
     /// at the same path: this guard exits without acting and leaves that
     /// record in place.
     pub fn stand_down(mut self) {
-        self.record.take();
+        if let Some(path) = self.record.take() {
+            let_go_of_record(&path, true);
+        }
         self.release_now();
+    }
+
+    /// A guard that only holds the record at `path` (no guard process), for
+    /// tests of how guards that overlap share it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the record could not be written.
+    #[doc(hidden)]
+    pub fn record_only(path: PathBuf, record: &AttachmentRecord) -> Result<Self, String> {
+        Ok(Self {
+            child: None,
+            pipe: None,
+            record: Some(claim_record(path, record)?),
+        })
     }
 
     fn release_now(&mut self) {
         if let Some(mut pipe) = self.pipe.take() {
             let _ = pipe.write_all(GUARD_RELEASE).and_then(|()| pipe.flush());
         }
+        // Removed only when no other guard of this process stands on it.
         if let Some(path) = self.record.take() {
-            let _ = std::fs::remove_file(path);
+            let_go_of_record(&path, false);
         }
         if let Some(child) = self.child.take() {
             reap(child);
@@ -230,9 +292,13 @@ impl Drop for LockGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
             // The pipe closes without a release and the guard locks; the
-            // record stays for a restarted agent.
+            // record stays for a restarted agent. The agent outlives a
+            // panicking session, so this holder still lets go of it, or the
+            // record would never be removed by a later hand-back.
             self.pipe.take();
-            self.record.take();
+            if let Some(path) = self.record.take() {
+                let_go_of_record(&path, true);
+            }
             return;
         }
         self.release_now();
@@ -597,6 +663,57 @@ mod tests {
         assert_eq!(done.recovery, StartupRecovery::LockFirst);
         assert!(!done.removed);
         assert!(std::fs::symlink_metadata(&looped).is_ok());
+        std::fs::remove_dir_all(&directory).expect("scratch removed");
+    }
+
+    #[test]
+    fn overlapping_guards_leave_the_record_to_the_last_of_them() {
+        let directory = scratch("overlap");
+        let path = directory.join("deck-attachment");
+        let record = AttachmentRecord::new("100017", "6F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0", 501)
+            .expect("record");
+        // An attachment being set up, and a streamed sign-in's hand-over
+        // held beside it (#595).
+        let attachment = LockGuard::record_only(path.clone(), &record).expect("attachment");
+        let held = LockGuard::record_only(path.clone(), &record).expect("hand-over");
+        held.release();
+        assert!(path.exists(), "the attachment still stands on the record");
+        drop(attachment);
+        assert!(!path.exists(), "the last holder removes it");
+
+        // A hand-over standing down for its successor leaves the record.
+        let successor = LockGuard::record_only(path.clone(), &record).expect("successor");
+        let taken = LockGuard::record_only(path.clone(), &record).expect("taken");
+        taken.stand_down();
+        assert!(path.exists());
+        successor.release();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&directory).expect("scratch removed");
+    }
+
+    #[test]
+    fn a_session_that_panicked_leaves_later_hand_backs_their_record() {
+        let directory = scratch("panicked");
+        let path = directory.join("deck-attachment");
+        let record = AttachmentRecord::new("100017", "6F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0", 501)
+            .expect("record");
+        let guard = LockGuard::record_only(path.clone(), &record).expect("panicking session");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("a session panicked");
+        }));
+        assert!(panicked.is_err());
+        assert!(path.exists(), "a panicking session leaves its record");
+        // The guard process locks the session and removes the record.
+        std::fs::remove_file(&path).expect("record removed by the guard process");
+
+        // The agent goes on: the next Deck's own hand-back removes its record.
+        let next = LockGuard::record_only(path.clone(), &record).expect("next session");
+        next.release();
+        assert!(
+            !path.exists(),
+            "no holder left behind by the panicked session"
+        );
         std::fs::remove_dir_all(&directory).expect("scratch removed");
     }
 

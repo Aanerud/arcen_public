@@ -657,6 +657,17 @@ pub enum HandshakeError {
     PeerClosed,
     /// The Deck sent something that was not a `client_hello`.
     UnexpectedMessage(String),
+    /// The Deck proved its account and left before its `client_hello`
+    /// reached this session: it was closed, or lost its connection, while
+    /// the session was set up (#589). Not a failure: the attachment ends as
+    /// any Deck's departure does, and `admission` is this session's slot,
+    /// held until that hand-back is done.
+    LeftBeforeHello {
+        /// The session slot the Deck was admitted to.
+        admission: Option<AdmissionGuard>,
+        /// How many of the relay's own records were passed over first.
+        passed_over: usize,
+    },
     /// The client did not answer the credential prompt in time.
     AuthTimeout,
     /// The client did not complete the application handshake in time.
@@ -680,6 +691,9 @@ impl std::fmt::Display for HandshakeError {
             Self::PeerClosed => formatter.write_str("the client closed before replying"),
             Self::UnexpectedMessage(kind) => {
                 write!(formatter, "expected client_hello, received '{kind}'")
+            }
+            Self::LeftBeforeHello { .. } => {
+                formatter.write_str("the Deck left before its client_hello")
             }
             Self::AuthTimeout => formatter.write_str("the client did not authenticate in time"),
             Self::ApplicationHandshakeTimeout => {
@@ -1850,7 +1864,7 @@ async fn perform_application_handshake(
         "{}",
         arcen_telemetry::names::refine::PLAN
     );
-    net::send_json(
+    let greeted = exchange_hellos(
         socket,
         server_hello_json_for_multi(
             &advertised,
@@ -1864,29 +1878,16 @@ async fn perform_application_handshake(
             Some(stream_rate.wire()),
         ),
     )
-    .await
-    .map_err(HandshakeError::Transport)?;
-
-    let reply = net::receive_json(socket)
-        .await
-        .map_err(HandshakeError::Transport)?
-        .ok_or(HandshakeError::PeerClosed)?;
-
-    // The reply is checked for shape before the session continues, so a peer
-    // speaking a different protocol is refused here rather than part-way
-    // through streaming.
-    let kind = serde_json::from_str::<serde_json::Value>(&reply)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "unparseable".to_owned());
-    if kind != arcen_protocol::messages::CLIENT_HELLO {
-        return Err(HandshakeError::UnexpectedMessage(kind));
-    }
+    .await?;
+    let reply = match greeted {
+        HelloRead::Hello(reply) => reply,
+        HelloRead::Left { passed_over } => {
+            return Err(HandshakeError::LeftBeforeHello {
+                admission,
+                passed_over,
+            });
+        }
+    };
 
     // The account the Deck proved, not the account the service happens to run
     // as: those differ, and the session belongs to the former.
@@ -1982,6 +1983,91 @@ async fn perform_application_handshake(
         refine,
         desk_privacy: policy.desk_privacy_plan(deck_desk_privacy),
     })
+}
+
+/// What the read of the Deck's `client_hello` found.
+#[derive(Debug, PartialEq, Eq)]
+enum HelloRead {
+    /// The raw `client_hello`.
+    Hello(String),
+    /// The Deck left first: its relayed stream closed before the hello,
+    /// after `passed_over` of the relay's own records.
+    Left { passed_over: usize },
+}
+
+/// How long a `server_hello` that could not be sent waits to read why: the
+/// relay's close is already there when the Deck left.
+const DEPARTURE_READ: Duration = Duration::from_secs(1);
+
+/// Greets the Deck with `server_hello` and reads its answer
+/// ([`receive_client_hello`]).
+///
+/// A Deck that quits or is cancelled while the session is set up makes the
+/// network service close the relayed stream at once, so the greeting can
+/// fail before the hello is ever read (a broken pipe; #589 review). The
+/// relay's close is still there to read: a send that failed is followed by
+/// one bounded read, and only a departure read back
+/// ([`HelloRead::Left`]) turns the failure into one. Anything else (no close,
+/// a broken stream, a stray message) keeps the send's own transport error.
+async fn exchange_hellos(
+    socket: &mut PierSocket,
+    server_hello: String,
+) -> Result<HelloRead, HandshakeError> {
+    if let Err(error) = net::send_json(socket, server_hello).await {
+        return match tokio::time::timeout(DEPARTURE_READ, receive_client_hello(socket)).await {
+            Ok(Ok(left @ HelloRead::Left { .. })) => Ok(left),
+            _ => Err(HandshakeError::Transport(error)),
+        };
+    }
+    receive_client_hello(socket).await
+}
+
+/// Reads the Deck's answer to `server_hello`.
+///
+/// The Deck's lanes are granted at `auth_result`, so the network service's
+/// lane relay can speak for the session before the hello arrives: an input
+/// lane that ends is followed by the relay's own `key_reset_modifiers`, a
+/// reopened video lane by its `request_full_frame`. Neither means anything
+/// before the session streams (no input is held yet, the first frame is a
+/// keyframe: shared `arcen_transport::quic::moot_before_streaming`), so both
+/// are passed over. A close before the hello is the Deck leaving while the
+/// session was set up ([`HelloRead::Left`]). Through 0.23.0 either failed the
+/// handshake as a protocol error (#589: "expected `client_hello`, received
+/// '`key_reset_modifiers`'"). Anything else is still refused here, so a
+/// peer speaking a different protocol is refused rather than part-way
+/// through streaming.
+async fn receive_client_hello(socket: &mut PierSocket) -> Result<HelloRead, HandshakeError> {
+    let mut passed_over = 0;
+    loop {
+        let Some(reply) = net::receive_json(socket)
+            .await
+            .map_err(HandshakeError::Transport)?
+        else {
+            return Ok(HelloRead::Left { passed_over });
+        };
+        let kind = serde_json::from_str::<serde_json::Value>(&reply)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "unparseable".to_owned());
+        if kind == arcen_protocol::messages::CLIENT_HELLO {
+            return Ok(HelloRead::Hello(reply));
+        }
+        if arcen_transport::quic::moot_before_streaming(&kind) {
+            tracing::debug!(
+                target: arcen_telemetry::names::target::SESSION,
+                kind = %kind,
+                "passed over the relay's own record before the Deck's client_hello"
+            );
+            passed_over += 1;
+            continue;
+        }
+        return Err(HandshakeError::UnexpectedMessage(kind));
+    }
 }
 
 /// Whether a session tells the Deck its keyboard layout: the host types
@@ -3175,6 +3261,124 @@ async fn authenticate(
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A framed session socket and the relay's end of it.
+    async fn relayed_pair() -> (
+        PierSocket,
+        tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    ) {
+        let (pier_end, relay_end) = tokio::net::UnixStream::pair().expect("socket pair");
+        let pier = net::framed(net::PierStream::Relayed(pier_end)).await;
+        let relay = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            relay_end,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        (pier, relay)
+    }
+
+    #[tokio::test]
+    async fn the_relays_own_records_before_the_hello_are_passed_over() {
+        // #589: the Deck's input lane ended before its hello was relayed
+        // (a lane replaced while the agent set the session up), and the
+        // relay released held input as it does for every ended lane. The
+        // hello that follows is the Deck's answer.
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut pier, mut relay) = relayed_pair().await;
+        for record in [
+            r#"{"type":"key_reset_modifiers","reason":"input_lane_recovery"}"#,
+            r#"{"type":"request_full_frame"}"#,
+            r#"{"type":"client_hello","version":"1"}"#,
+        ] {
+            relay.send(Message::Text(record.into())).await.unwrap();
+        }
+        assert_eq!(
+            receive_client_hello(&mut pier).await.unwrap(),
+            HelloRead::Hello(r#"{"type":"client_hello","version":"1"}"#.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deck_that_leaves_before_its_hello_is_a_departure_not_a_protocol_error() {
+        // The 0.23.0 failure: the Deck is closed during the agent's setup;
+        // its lanes end, the relay releases input and closes the session.
+        // Through 0.23.0 that ended as "expected client_hello, received
+        // 'key_reset_modifiers'".
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut pier, mut relay) = relayed_pair().await;
+        relay
+            .send(Message::Text(
+                r#"{"type":"key_reset_modifiers","reason":"input_lane_recovery"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        relay.close(None).await.unwrap();
+        assert_eq!(
+            receive_client_hello(&mut pier).await.unwrap(),
+            HelloRead::Left { passed_over: 1 }
+        );
+
+        // A close with nothing before it is the same departure.
+        let (mut pier, mut relay) = relayed_pair().await;
+        relay.close(None).await.unwrap();
+        assert_eq!(
+            receive_client_hello(&mut pier).await.unwrap(),
+            HelloRead::Left { passed_over: 0 }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deck_gone_before_the_server_hello_is_a_departure_not_a_failed_send() {
+        // Review of #592: a Deck that quits or is cancelled while the agent
+        // sets its session up makes the relay close the agent's stream at
+        // once, before the agent greets it. The greeting then fails (a
+        // broken pipe); the close is still there to read, after the relay's
+        // own release of held input.
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut pier, mut relay) = relayed_pair().await;
+        relay
+            .send(Message::Text(
+                r#"{"type":"key_reset_modifiers","reason":"input_lane_recovery"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        relay.close(None).await.unwrap();
+        drop(relay);
+        assert_eq!(
+            exchange_hellos(&mut pier, r#"{"type":"server_hello"}"#.to_owned())
+                .await
+                .unwrap(),
+            HelloRead::Left { passed_over: 1 }
+        );
+
+        // A stream that broke without the relay's close is still a transport
+        // failure, not a departure.
+        let (mut pier, relay) = relayed_pair().await;
+        drop(relay);
+        assert!(matches!(
+            exchange_hellos(&mut pier, r#"{"type":"server_hello"}"#.to_owned()).await,
+            Err(HandshakeError::Transport(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn anything_else_before_the_hello_still_fails_the_handshake() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut pier, mut relay) = relayed_pair().await;
+        relay
+            .send(Message::Text(r#"{"type":"key_event","code":4}"#.into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            receive_client_hello(&mut pier).await,
+            Err(HandshakeError::UnexpectedMessage(kind)) if kind == "key_event"
+        ));
+    }
 
     #[test]
     fn a_holder_is_compared_by_its_account_id_and_proofs_are_read_only_for_its_carrier() {

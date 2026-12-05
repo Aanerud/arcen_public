@@ -67,6 +67,31 @@ pub enum RelayError {
     /// The service asked this parked agent to sign its session out, and the
     /// request was made (`status`); the agent parks again.
     SignOutRequested(i32),
+    /// The service asked this parked agent to hold the hand-over of a
+    /// sign-in a Deck typed through the streamed login window
+    /// ([`ServiceMessage::HoldSignIn`]): the agent holds it, answers
+    /// ([`SignInHoldRequest::answer`]) and parks again.
+    SignInHold(SignInHoldRequest),
+}
+
+/// A parked agent's [`ServiceMessage::HoldSignIn`], to be answered once the
+/// agent has decided.
+#[derive(Debug)]
+pub struct SignInHoldRequest {
+    /// What is left of the hand-over's guard.
+    pub time_left: Duration,
+    stream: UnixStream,
+}
+
+impl SignInHoldRequest {
+    /// Tells the service whether the hand-over is held.
+    ///
+    /// # Errors
+    ///
+    /// Returns the socket error.
+    pub async fn answer(mut self, held: bool) -> Result<(), RelayError> {
+        write_line(&mut self.stream, &AgentMessage::SignInHeld { held }).await
+    }
 }
 
 impl std::fmt::Display for RelayError {
@@ -85,6 +110,11 @@ impl std::fmt::Display for RelayError {
                     "asked for this session's logout (status {status})"
                 )
             }
+            Self::SignInHold(request) => write!(
+                formatter,
+                "asked to hold a streamed sign-in's hand-over ({} ms left)",
+                request.time_left.as_millis()
+            ),
         }
     }
 }
@@ -177,6 +207,10 @@ pub struct AgentRegistry {
     handover: Arc<crate::handover::HandoverDesk>,
     /// Where `SESSION_HANDOVER` records go, once the service has a sink.
     telemetry: std::sync::OnceLock<crate::observability::HostTelemetry>,
+    /// Relayed sessions to the login window's agent whose lanes were
+    /// granted: a Deck that proved an account and could sign one in there
+    /// ([`Self::login_window_detached`]).
+    login_window_attachments: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl std::fmt::Debug for AgentRegistry {
@@ -208,6 +242,7 @@ impl AgentRegistry {
             expected_program,
             handover: Arc::new(crate::handover::HandoverDesk::new()),
             telemetry: std::sync::OnceLock::new(),
+            login_window_attachments: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -275,14 +310,7 @@ impl AgentRegistry {
     ///
     /// Returns why no agent of that account could be asked.
     pub async fn request_sign_out(&self, uid: u32, session: u64) -> Result<i32, String> {
-        let taken = self.parked.lock().ok().and_then(|mut parked| {
-            parked.retain(|entry| still_connected(&entry.stream));
-            let index = parked.iter().position(|entry| {
-                entry.agent.uid == uid && entry.agent.kind == DesktopSessionKind::User
-            })?;
-            Some(parked.swap_remove(index))
-        });
-        let Some(mut entry) = taken else {
+        let Some(mut entry) = self.take_parked_user(uid) else {
             return Err(format!(
                 "no parked agent of uid {uid} to sign its session out"
             ));
@@ -301,6 +329,136 @@ impl AgentRegistry {
                 "unexpected answer to the sign-out request: {other:?}"
             )),
             Err(error) => Err(format!("sign-out answer: {error}")),
+        }
+    }
+
+    /// Takes a parked agent of `uid`'s own session, to ask it something
+    /// while it is parked; it parks again afterwards.
+    fn take_parked_user(&self, uid: u32) -> Option<Parked> {
+        self.parked.lock().ok().and_then(|mut parked| {
+            parked.retain(|entry| still_connected(&entry.stream));
+            let index = parked.iter().position(|entry| {
+                entry.agent.uid == uid && entry.agent.kind == DesktopSessionKind::User
+            })?;
+            Some(parked.swap_remove(index))
+        })
+    }
+
+    /// The lanes of relayed session `session`, to the login window's agent,
+    /// were granted: its Deck proved an account and can sign one in.
+    fn login_window_attached(&self, session: u64) {
+        if let Ok(mut attachments) = self.login_window_attachments.lock() {
+            attachments.insert(session);
+        }
+    }
+
+    /// Relayed session `session` ended. When it was a Deck attached to the
+    /// login window, the account the console moves to was signed in by
+    /// that Deck, which may never come back for it (#595): the service
+    /// follows the sign-in and hands the account's desktop agent its
+    /// hand-over, which locks the session unless a Deck of the account
+    /// takes it over ([`Self::follow_streamed_sign_in`], shared
+    /// `console_session::streamed_sign_in`).
+    pub fn login_window_detached(self: &Arc<Self>, session: u64) {
+        let granted = self
+            .login_window_attachments
+            .lock()
+            .is_ok_and(|mut attachments| attachments.remove(&session));
+        if !granted {
+            return;
+        }
+        let registry = Arc::clone(self);
+        tokio::spawn(async move {
+            registry
+                .follow_streamed_sign_in(crate::console::console_holder)
+                .await;
+        });
+    }
+
+    /// Follows a Deck's attachment to the login window that just ended,
+    /// reading the console with `console`: when an account signs in within
+    /// the shared attribution window, the first parked agent of that
+    /// account is handed the hand-over with what is left of its guard.
+    /// Returns the account and whether its agent holds the hand-over, once
+    /// one was asked; `None` when nobody signed in, or the account's agent
+    /// never came.
+    pub async fn follow_streamed_sign_in(
+        &self,
+        console: impl Fn() -> ConsoleHolder,
+    ) -> Option<(u32, bool)> {
+        use arcen_session::console_session::streamed_sign_in::{
+            HOLD_DELIVERY, SIGN_IN_POLL, SignInStep, StreamedSignIn,
+        };
+        let started = tokio::time::Instant::now();
+        let mut sign_in = StreamedSignIn::ended(Duration::ZERO);
+        loop {
+            match sign_in.step(started.elapsed(), console()) {
+                SignInStep::Wait(wait) => tokio::time::sleep(wait).await,
+                SignInStep::Hold { uid, time_left } => {
+                    let Some(held) = self.hand_sign_in_hold(uid, time_left).await else {
+                        tokio::time::sleep(SIGN_IN_POLL).await;
+                        continue;
+                    };
+                    sign_in.handed_over();
+                    tracing::info!(
+                        target: arcen_telemetry::names::target::SESSION,
+                        uid,
+                        held,
+                        time_left_ms = u64::try_from(time_left.as_millis()).unwrap_or(u64::MAX),
+                        "an account was signed in through the streamed login window: its \
+                         desktop agent holds the hand-over, locked unless a Deck of the \
+                         account takes it over"
+                    );
+                    return Some((uid, held));
+                }
+                SignInStep::Done => return None,
+                SignInStep::Undelivered { uid } => {
+                    tracing::error!(
+                        target: arcen_telemetry::names::target::SESSION,
+                        uid,
+                        waited_secs = HOLD_DELIVERY.as_secs(),
+                        "an account signed in through the streamed login window, and its \
+                         desktop agent never came to hold the hand-over; the session may stay \
+                         unlocked"
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Asks a parked agent of `uid` to hold a streamed sign-in's hand-over
+    /// ([`ServiceMessage::HoldSignIn`]). Returns its answer, or `None` when
+    /// no agent of that account is parked or it did not answer.
+    async fn hand_sign_in_hold(&self, uid: u32, time_left: Duration) -> Option<bool> {
+        let mut entry = self.take_parked_user(uid)?;
+        let message = ServiceMessage::HoldSignIn {
+            time_left_ms: u64::try_from(time_left.as_millis()).unwrap_or(u64::MAX),
+        };
+        if let Err(error) = write_line(&mut entry.stream, &message).await {
+            tracing::warn!(target: "arcen::relay", uid, %error, "the sign-in hand-over was not delivered");
+            return None;
+        }
+        let answer = tokio::time::timeout(ATTACH_TIMEOUT, read_line(&mut entry.stream)).await;
+        let Ok(Ok(Some(line))) = answer else {
+            tracing::warn!(
+                target: "arcen::relay",
+                uid,
+                "the agent did not answer the sign-in hand-over"
+            );
+            return None;
+        };
+        match serde_json::from_str::<AgentMessage>(&line) {
+            Ok(AgentMessage::SignInHeld { held }) => Some(held),
+            other => {
+                tracing::warn!(
+                    target: "arcen::relay",
+                    uid,
+                    ?other,
+                    "unexpected answer to the sign-in hand-over"
+                );
+                None
+            }
         }
     }
 
@@ -1448,6 +1606,9 @@ fn attached_to_desktop(handover: Option<&HandoverRelay>, session: u64) {
     let Some(handover) = handover else {
         return;
     };
+    if handover.agent_uid.is_none() {
+        handover.registry.login_window_attached(session);
+    }
     if let Some(returned) = handover.registry.handover().attached(session)
         && returned != arcen_session::session_handover::consent::ClientReturn::NoOffer
     {
@@ -1528,6 +1689,7 @@ fn switch_candidate(text: &str) -> Option<(u32, String, bool)> {
         } => Some((uid, user, logout_route)),
         AgentMessage::Attached
         | AgentMessage::SignOutRequested { .. }
+        | AgentMessage::SignInHeld { .. }
         | AgentMessage::IncumbentCheck { .. } => None,
     }
 }
@@ -2187,7 +2349,9 @@ pub async fn park(
         | ServiceMessage::VideoReleased { .. }
         | ServiceMessage::IncumbentProof { .. } => {}
         ServiceMessage::Refused { reason } => return Err(RelayError::Refused(reason)),
-        ServiceMessage::Attach { .. } | ServiceMessage::SignOut { .. } => {
+        ServiceMessage::Attach { .. }
+        | ServiceMessage::SignOut { .. }
+        | ServiceMessage::HoldSignIn { .. } => {
             return Err(RelayError::Protocol(
                 "offered a Deck before registering".to_owned(),
             ));
@@ -2210,6 +2374,12 @@ pub async fn park(
             );
             write_line(&mut stream, &AgentMessage::SignOutRequested { status }).await?;
             Err(RelayError::SignOutRequested(status))
+        }
+        ServiceMessage::HoldSignIn { time_left_ms } => {
+            Err(RelayError::SignInHold(SignInHoldRequest {
+                time_left: Duration::from_millis(time_left_ms),
+                stream,
+            }))
         }
         ServiceMessage::Refused { reason } => Err(RelayError::Refused(reason)),
         ServiceMessage::PathSignal { .. } => Err(RelayError::Protocol(
@@ -2271,9 +2441,11 @@ pub async fn open_audio_channel(
         | ServiceMessage::VideoReleased { .. }
         | ServiceMessage::IncumbentProof { .. } => Ok(stream),
         ServiceMessage::Refused { reason } => Err(RelayError::Refused(reason)),
-        ServiceMessage::Attach { .. } | ServiceMessage::SignOut { .. } => Err(
-            RelayError::Protocol("offered a Deck on an audio channel".to_owned()),
-        ),
+        ServiceMessage::Attach { .. }
+        | ServiceMessage::SignOut { .. }
+        | ServiceMessage::HoldSignIn { .. } => Err(RelayError::Protocol(
+            "offered a Deck on an audio channel".to_owned(),
+        )),
     }
 }
 
@@ -2496,6 +2668,7 @@ mod tests {
         }
         for not_counted in [
             AuthFailure::PolicyUnavailable,
+            AuthFailure::SignInServiceUnavailable,
             AuthFailure::NotConsoleOwner,
             AuthFailure::HostBusy,
             AuthFailure::HostLockRefused,
@@ -3133,6 +3306,54 @@ mod tests {
             agent.await.expect("agent"),
             Err(RelayError::SignOutRequested(status)) if status == expected
         ));
+        // The slot was used up; the agent parks a new one.
+        assert!(!registry.has_parked_user_agent(uid));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn an_account_signed_in_at_the_streamed_login_window_has_its_agent_hold_the_hand_over() {
+        use arcen_session::console_session::lock_screen_sign_in::HANDOVER_GUARD;
+        let path = scratch_socket("signin-hold");
+        let listener = AgentRegistry::bind(&path).expect("bind");
+        let own = crate::auth::resolve_account(
+            &std::env::var("USER").unwrap_or_else(|_| "root".to_owned()),
+        )
+        .map(|account| account.uid);
+        let registry = AgentRegistry::new(None, None);
+        tokio::spawn(std::sync::Arc::clone(&registry).run(listener));
+        let uid = own.expect("own uid");
+
+        let agent_path = path.clone();
+        let agent = tokio::spawn(async move {
+            match park(&agent_path, DesktopSessionKind::User, own).await {
+                Err(RelayError::SignInHold(request)) => {
+                    let time_left = request.time_left;
+                    request.answer(true).await.expect("answer");
+                    Some(time_left)
+                }
+                _ => None,
+            }
+        });
+        // The login window is on the console for a moment after the Deck's
+        // attachment ended, then the account it signed in.
+        let readings = std::sync::atomic::AtomicUsize::new(0);
+        let console = || {
+            if readings.fetch_add(1, Ordering::Relaxed) < 2 {
+                ConsoleHolder::LoginWindow
+            } else {
+                ConsoleHolder::User(uid)
+            }
+        };
+        let followed = tokio::time::timeout(
+            Duration::from_secs(10),
+            registry.follow_streamed_sign_in(console),
+        )
+        .await
+        .expect("followed in time");
+        assert_eq!(followed, Some((uid, true)));
+        let time_left = agent.await.expect("agent").expect("asked to hold");
+        assert!(!time_left.is_zero() && time_left < HANDOVER_GUARD);
         // The slot was used up; the agent parks a new one.
         assert!(!registry.has_parked_user_agent(uid));
         let _ = std::fs::remove_file(&path);

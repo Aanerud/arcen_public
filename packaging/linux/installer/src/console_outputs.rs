@@ -332,6 +332,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: choice,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         }
     }

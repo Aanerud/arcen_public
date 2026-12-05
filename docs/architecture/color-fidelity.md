@@ -243,6 +243,8 @@ native HDR viewers to macOS and Windows. The Xorg provider therefore **does
 not grant PQ or HLG**: an HDR request is resolved to the same HEVC 4:4:4
 10-bit full-range BT.709 contract as Grading Reference, and the Deck reports
 the changed matrix, primaries, and transfer as a permanent colour degradation.
+The Pier tells it why right after the hello: `served_pipeline` Grading with
+reason `sdr_source` (`DesktopPlan::hdr_withheld`) and `SDR_DESKTOP_DETAIL`.
 It must not enter EDR for that session.
 
 Depth 30 alone is not HDR proof, but an application can make it HDR. A

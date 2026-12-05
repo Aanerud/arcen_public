@@ -1630,6 +1630,12 @@ pub struct WaylandAgentReady {
     /// The compositor clipboard the agent proved at start, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard: Option<WaylandClipboardReady>,
+    /// The colour state the agent started its compositor in, fixed for the
+    /// desktop's life: every attachment is served from it
+    /// (`arcen_media::video::compositor_fidelity::serve_on_composition`).
+    /// `None` for a joined session, whose compositor Arcen did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<arcen_media::video::compositor_fidelity::DesktopComposition>,
 }
 
 /// What the joined session proved, reported beside its ready message.
@@ -2883,6 +2889,7 @@ mod tests {
             x11: None,
             cursor_mode: Default::default(),
             clipboard: None,
+            composition: None,
         }
     }
 

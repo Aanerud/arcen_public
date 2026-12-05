@@ -176,14 +176,22 @@ impl FrameQueue {
             VideoQueuePush::Dropped {
                 idr_request,
                 recovery_started,
+                stream_started,
                 ..
             } => {
-                if recovery_started {
+                if recovery_started && stream_started {
                     tracing::warn!(
                         target: target::MEDIA,
                         drops = self.drops_since_keyframe(),
                         idr_request,
                         "send queue lost AU — cleared prediction chain, awaiting IDR"
+                    );
+                } else if recovery_started {
+                    tracing::debug!(
+                        target: target::MEDIA,
+                        drops = self.drops_since_keyframe(),
+                        idr_request,
+                        "send queue full before the stream began: queued AUs superseded, the stream starts at an IDR"
                     );
                 } else {
                     tracing::debug!(

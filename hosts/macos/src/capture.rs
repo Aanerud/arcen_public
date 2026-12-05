@@ -1019,11 +1019,56 @@ struct FrameSink {
     /// lock or an allocation would stall the compositor for every application
     /// on the machine.
     dropped: Arc<AtomicU64>,
-    /// Image-less sample buffers `ScreenCaptureKit` marked `SCFrameStatus::Idle`:
-    /// positive evidence that nothing on screen changed.
-    unchanged: Arc<AtomicU64>,
+    /// What `ScreenCaptureKit` said about the screen, for health.
+    reports: Arc<SourceReports>,
     /// Whether the first frame's colour attachments have been reported.
     colour_reported: std::sync::atomic::AtomicBool,
+}
+
+/// What `ScreenCaptureKit` has said about the screen, kept by its delivery
+/// callback for health (`arcen_telemetry::DamageSourceReports`).
+///
+/// `ScreenCaptureKit` reports `Idle` once after the screen stops changing and
+/// then delivers nothing at all until it changes again, so a count of `Idle`
+/// buffers alone proves a still desktop only in the window it arrived in;
+/// what the source said last carries that proof across the silence.
+#[derive(Debug, Default)]
+pub struct SourceReports {
+    /// Image-less buffers marked `SCFrameStatus::Idle`: positive evidence
+    /// that nothing on screen changed.
+    unchanged: AtomicU64,
+    /// Buffers delivered, shifted left one bit, with the low bit set when the
+    /// last of them said the screen was still: one word, so a reader never
+    /// pairs a count with another buffer's status.
+    last: AtomicU64,
+}
+
+impl SourceReports {
+    /// Records one delivered buffer: `still` when it said nothing changed (an
+    /// `Idle` buffer, or a frame whose damage is positively empty), `idle`
+    /// when it was an `Idle` buffer. Lock-free: this runs on the capture
+    /// callback.
+    pub(crate) fn record(&self, still: bool, idle: bool) {
+        if idle {
+            self.unchanged.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = self
+            .last
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some((((last >> 1) + 1) << 1) | u64::from(still))
+            });
+    }
+
+    /// The reports so far.
+    #[must_use]
+    pub fn report(&self) -> arcen_telemetry::DamageSourceReports {
+        let last = self.last.load(Ordering::Relaxed);
+        arcen_telemetry::DamageSourceReports {
+            delivered: last >> 1,
+            unchanged: self.unchanged.load(Ordering::Relaxed),
+            last_still: last & 1 == 1,
+        }
+    }
 }
 
 define_class!(
@@ -1081,12 +1126,14 @@ define_class!(
                 // not change: that is the evidence health uses to tell a
                 // still desktop from a capture that is falling behind.
                 // SAFETY: the buffer is live for this callback.
-                if unsafe { read_frame_status(sample_buffer) } == Some(SCFrameStatus::Idle) {
-                    self.ivars().unchanged.fetch_add(1, Ordering::Relaxed);
-                }
+                let idle = unsafe { read_frame_status(sample_buffer) } == Some(SCFrameStatus::Idle);
+                self.ivars().reports.record(idle, idle);
                 self.ivars().cadence.record_work(started.elapsed());
                 return;
             };
+            self.ivars()
+                .reports
+                .record(frame.damage.is_known_clean(), false);
             if !self.ivars().colour_reported.swap(true, Ordering::Relaxed) {
                 // SAFETY: the buffer is live for this callback.
                 unsafe { report_surface_colour(sample_buffer, &frame) };
@@ -1350,7 +1397,7 @@ pub struct CaptureSession {
     source: FrameSource,
     config: CaptureConfig,
     dropped: Arc<AtomicU64>,
-    unchanged: Arc<AtomicU64>,
+    reports: Arc<SourceReports>,
     cadence: Arc<SourceCadence>,
     stop_requested: std::sync::atomic::AtomicBool,
 }
@@ -1379,15 +1426,15 @@ impl CaptureSession {
     /// it looked and nothing had changed.
     #[must_use]
     pub fn unchanged_frames(&self) -> u64 {
-        self.unchanged.load(Ordering::Relaxed)
+        self.reports.report().unchanged
     }
 
-    /// The live counter behind [`Self::unchanged_frames`], incremented by the
-    /// delivery callback itself, so a reader sees every `Idle` buffer as it
-    /// arrives rather than when a capture loop next wakes.
+    /// The live reports behind [`Self::unchanged_frames`], kept by the
+    /// delivery callback itself, so a reader sees every buffer as it arrives
+    /// rather than when a capture loop next wakes.
     #[must_use]
-    pub fn unchanged_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.unchanged)
+    pub fn source_reports(&self) -> Arc<SourceReports> {
+        Arc::clone(&self.reports)
     }
 
     /// How often `ScreenCaptureKit` handed this session a frame.
@@ -1508,14 +1555,14 @@ impl CaptureSession {
         let (sender, frames) = sync_channel(FRAME_QUEUE_DEPTH);
         let (stopped_sender, stopped) = sync_channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
-        let unchanged = Arc::new(AtomicU64::new(0));
+        let reports = Arc::new(SourceReports::default());
         let cadence = Arc::new(SourceCadence::default());
         let output = StreamOutput::alloc().set_ivars(FrameSink {
             frames: sender,
             stopped: stopped_sender,
             cadence: Arc::clone(&cadence),
             dropped: Arc::clone(&dropped),
-            unchanged: Arc::clone(&unchanged),
+            reports: Arc::clone(&reports),
             colour_reported: std::sync::atomic::AtomicBool::new(false),
         });
         let output: Retained<StreamOutput> = unsafe { objc2::msg_send![super(output), init] };
@@ -1580,7 +1627,7 @@ impl CaptureSession {
             },
             config,
             dropped,
-            unchanged,
+            reports,
             cadence,
             stop_requested: std::sync::atomic::AtomicBool::new(false),
         })

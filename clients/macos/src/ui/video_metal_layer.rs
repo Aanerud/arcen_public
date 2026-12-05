@@ -648,7 +648,8 @@ pub struct DedicatedLayerFrame {
     pub contract: VideoColorContract,
     /// Frame arrival time in CoreVideo/Metal host-clock time.
     pub arrival_host_time: Duration,
-    /// Negotiated source cadence used only for underrun accounting.
+    /// Negotiated source cadence, for underrun accounting (and, on the
+    /// eight-bit layer, the in-flight limit).
     pub source_fps: Option<u32>,
     /// Exact still image: the refinement fence this frame's access unit
     /// carried. `None` (no fence, or no refinement) never shows tiles.
@@ -1368,6 +1369,7 @@ impl DedicatedVideoLayer {
         {
             return Err(DedicatedLayerOutcome::NoDrawableAvailable);
         }
+        telemetry.note_submitted_in_flight();
         self.refine_composed = false;
         let result = autoreleasepool(|_| {
             self.render_inner(
@@ -1375,7 +1377,7 @@ impl DedicatedVideoLayer {
                 Arc::clone(&in_flight),
                 target_host_time,
                 refresh_period,
-                telemetry,
+                Arc::clone(&telemetry),
             )
         });
         if result.is_err() {
@@ -1383,6 +1385,7 @@ impl DedicatedVideoLayer {
                 .lock()
                 .expect("in-flight gate poisoned")
                 .completed();
+            telemetry.note_completed_in_flight();
             if let Some(tag) = frame.refine.as_ref().filter(|_| self.refine_composed) {
                 tag.hub
                     .decoder_reset(tag.monitor_id, "overlay_frame_failed");
@@ -1799,12 +1802,6 @@ impl LayerInFlightGate {
         }
     }
 
-    /// Nothing is in flight: a picture submitted now measures the display
-    /// path alone.
-    pub(crate) const fn is_idle(self) -> bool {
-        self.in_flight == 0
-    }
-
     pub(crate) const fn can_submit(self) -> bool {
         self.in_flight < self.max_in_flight
     }
@@ -1857,8 +1854,8 @@ pub struct DedicatedEightBitVideoLayer {
 /// older drawable (Core Animation shows display-synced drawables in order,
 /// each for a refresh); where the system composes the layer and a picture
 /// measurably takes longer than a refresh to reach the glass, it keeps a
-/// second one ([`NewestPresentDepth`]), or it would show only every second
-/// or third refresh.
+/// second one, and a third past two refreshes ([`NewestPresentDepth`]), or
+/// it would show only every second or third refresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EightBitLayerTiming {
     pub(crate) max_in_flight: u8,
@@ -1962,19 +1959,19 @@ impl DedicatedEightBitVideoLayer {
         }
         let plan = EightBitLayerTiming::for_timing(timing);
         let follows_depth = timing == PresentTiming::Newest;
-        let max_in_flight = if follows_depth {
-            self.newest_depth
-                .lock()
-                .expect("present depth poisoned")
-                .in_flight()
-        } else {
-            plan.max_in_flight
-        };
-        {
+        // Depth, then gate, as in `change_depth`: the limit written is the
+        // tracker's while both are held.
+        let max_in_flight = {
+            let depth = self.newest_depth.lock().expect("present depth poisoned");
             let mut gate = self.in_flight.lock().expect("in-flight gate poisoned");
-            gate.max_in_flight = max_in_flight;
             gate.follows_depth = follows_depth;
-        }
+            gate.max_in_flight = if follows_depth {
+                depth.in_flight()
+            } else {
+                plan.max_in_flight
+            };
+            gate.max_in_flight
+        };
         self.timing = timing;
         tracing::info!(
             target: crate::logging::target::VIDEO,
@@ -2046,23 +2043,27 @@ impl DedicatedEightBitVideoLayer {
             return Err(DedicatedLayerOutcome::PlaneTextureCreationFailed);
         }
         self.apply_timing(frame.timing);
+        if self.timing == PresentTiming::Newest {
+            change_depth(&self.newest_depth, &self.in_flight, |depth| {
+                depth.set_source_fps(frame.source_fps)
+            });
+        }
         let in_flight = Arc::clone(&self.in_flight);
-        let submitted_alone = {
-            let mut gate = in_flight.lock().expect("in-flight gate poisoned");
-            let alone = gate.is_idle();
-            if !gate.submitted() {
-                return Err(DedicatedLayerOutcome::NoDrawableAvailable);
-            }
-            alone
-        };
+        if !in_flight
+            .lock()
+            .expect("in-flight gate poisoned")
+            .submitted()
+        {
+            return Err(DedicatedLayerOutcome::NoDrawableAvailable);
+        }
+        telemetry.note_submitted_in_flight();
         let result = autoreleasepool(|_| {
             self.render_inner(
                 frame,
                 Arc::clone(&in_flight),
                 target_host_time,
                 refresh_period,
-                telemetry,
-                submitted_alone,
+                Arc::clone(&telemetry),
             )
         });
         if result.is_err() {
@@ -2070,6 +2071,7 @@ impl DedicatedEightBitVideoLayer {
                 .lock()
                 .expect("in-flight gate poisoned")
                 .completed();
+            telemetry.note_completed_in_flight();
         }
         result
     }
@@ -2081,14 +2083,12 @@ impl DedicatedEightBitVideoLayer {
         target_host_time: Duration,
         refresh_period: Duration,
         telemetry: Arc<DedicatedPresenterTelemetry>,
-        submitted_alone: bool,
     ) -> Result<(), DedicatedLayerOutcome> {
         let submission = EightBitSubmission {
             in_flight,
             target_host_time,
             refresh_period,
             telemetry,
-            submitted_alone,
             arrival_host_time: frame.arrival_host_time,
         };
         match &frame.source {
@@ -2134,7 +2134,7 @@ impl DedicatedEightBitVideoLayer {
         ) else {
             return Err(DedicatedLayerOutcome::PlaneTextureCreationFailed);
         };
-        let drawable = self.next_bgra8_drawable()?;
+        let drawable = self.next_bgra8_drawable(&submission)?;
         let drawable_texture = drawable.texture();
 
         let uniform = MetalVideoUniform::from_contract(
@@ -2221,7 +2221,7 @@ impl DedicatedEightBitVideoLayer {
             source_drawable_size(canvas.width() as usize, canvas.height() as usize),
             &mut self.applied_scaling,
         );
-        let drawable = self.next_bgra8_drawable()?;
+        let drawable = self.next_bgra8_drawable(&submission)?;
         let drawable_texture = drawable.texture();
         let retained = Arc::clone(canvas);
         canvas
@@ -2252,10 +2252,31 @@ impl DedicatedEightBitVideoLayer {
             .unwrap_or(Err(DedicatedLayerOutcome::NoDrawableAvailable))
     }
 
+    /// The next drawable. Under `Newest`, a wait for it with a third picture
+    /// in flight means the pool holds no third here: the layer keeps two
+    /// from then on ([`NewestPresentDepth::drawable_waited`]).
     fn next_bgra8_drawable(
         &self,
+        submission: &EightBitSubmission,
     ) -> Result<Retained<ProtocolObject<dyn CAMetalDrawable>>, DedicatedLayerOutcome> {
-        let Some(drawable) = self.layer.nextDrawable() else {
+        let asked = std::time::Instant::now();
+        let drawable = self.layer.nextDrawable();
+        if self.timing == PresentTiming::Newest {
+            let wait = asked.elapsed();
+            let limited = change_depth(&self.newest_depth, &self.in_flight, |depth| {
+                depth.drawable_waited(wait, submission.refresh_period)
+            });
+            if let Some(next) = limited {
+                tracing::info!(
+                    target: crate::logging::target::VIDEO,
+                    max_in_flight = next,
+                    drawable_wait_us = duration_micros(wait),
+                    refresh_period_us = duration_micros(submission.refresh_period),
+                    "eight-bit video layer waited for a drawable: two pictures in flight at most",
+                );
+            }
+        }
+        let Some(drawable) = drawable else {
             return Err(DedicatedLayerOutcome::NoDrawableAvailable);
         };
         if self.layer.pixelFormat() != MTLPixelFormat::BGRA8Unorm
@@ -2281,7 +2302,6 @@ impl DedicatedEightBitVideoLayer {
             target_host_time,
             refresh_period,
             telemetry,
-            submitted_alone,
             arrival_host_time,
         } = submission;
         let drawable_for_present: &ProtocolObject<dyn MTLDrawable> =
@@ -2291,12 +2311,11 @@ impl DedicatedEightBitVideoLayer {
             present_minimum_duration_s(refresh_period),
         );
         telemetry.record_submitted(target_host_time, arrival_host_time, refresh_period);
-        let measure =
-            (submitted_alone && self.timing == PresentTiming::Newest).then(|| DepthMeasure {
-                depth: Arc::clone(&self.newest_depth),
-                submitted_host_time: current_host_time(),
-                refresh_period,
-            });
+        let measure = (self.timing == PresentTiming::Newest).then(|| DepthMeasure {
+            depth: Arc::clone(&self.newest_depth),
+            submitted_host_time: current_host_time(),
+            refresh_period,
+        });
         install_presented_handler(
             drawable_for_present,
             telemetry,
@@ -2330,7 +2349,6 @@ struct EightBitSubmission {
     target_host_time: Duration,
     refresh_period: Duration,
     telemetry: Arc<DedicatedPresenterTelemetry>,
-    submitted_alone: bool,
     arrival_host_time: Duration,
 }
 
@@ -2575,13 +2593,28 @@ struct DedicatedPresenterTelemetry {
     last_submitted_host_time_us: AtomicU64,
     last_refresh_period_us: AtomicU64,
     latest_refresh_period_us: AtomicU64,
-    /// Submission to `presentedTime` of pictures submitted alone.
+    /// Submission to `presentedTime` of every picture under `Newest`.
     submit_to_glass_us: Mutex<Vec<u64>>,
     /// The in-flight limit after the last presented picture.
     max_in_flight: AtomicU64,
+    /// Pictures submitted whose presented handler has not run yet, across
+    /// this presenter's layers (a replaced layer's handlers still count down).
+    frames_in_flight: AtomicU64,
 }
 
 impl DedicatedPresenterTelemetry {
+    fn note_submitted_in_flight(&self) {
+        self.frames_in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_completed_in_flight(&self) {
+        let _ =
+            self.frames_in_flight
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |frames| {
+                    Some(frames.saturating_sub(1))
+                });
+    }
+
     fn reset_presentation_baseline(&self) {
         self.last_submitted_host_time_us.store(0, Ordering::Relaxed);
         self.last_refresh_period_us.store(0, Ordering::Relaxed);
@@ -2848,8 +2881,9 @@ impl SlotFreed {
     }
 }
 
-/// A submission-to-glass measurement for [`NewestPresentDepth`]: a picture
-/// submitted while none other was in flight.
+/// A submission-to-glass measurement for [`NewestPresentDepth`], taken for
+/// every picture under `Newest`; the shared rule keeps only those nothing
+/// held back ([`NewestPresentDepth::presented`]).
 struct DepthMeasure {
     depth: Arc<Mutex<NewestPresentDepth>>,
     submitted_host_time: Duration,
@@ -2861,6 +2895,29 @@ struct DepthMeasure {
 struct PresentedFollowUp {
     measure: Option<DepthMeasure>,
     slot_freed: Option<SlotFreed>,
+}
+
+/// Runs `change` on a layer's [`NewestPresentDepth`] and leaves the
+/// in-flight gate, while it follows the depth, at the tracker's limit as it
+/// is after the change. Both locks are held for the write, depth first and
+/// then gate, wherever the two are held together: a limit computed under
+/// the depth lock and written after its release could overwrite a newer
+/// one (a presented handler's raise to three landing after the presenter's
+/// pool fallback to two, which would never be sent again).
+fn change_depth<R>(
+    depth: &Mutex<NewestPresentDepth>,
+    gate: &Mutex<LayerInFlightGate>,
+    change: impl FnOnce(&mut NewestPresentDepth) -> R,
+) -> R {
+    let mut depth = depth.lock().expect("present depth poisoned");
+    let result = change(&mut depth);
+    #[cfg(test)]
+    tests::after_depth_change();
+    let mut gate = gate.lock().expect("in-flight gate poisoned");
+    if gate.follows_depth {
+        gate.max_in_flight = depth.in_flight();
+    }
+    result
 }
 
 fn install_presented_handler(
@@ -2886,21 +2943,23 @@ fn install_presented_handler(
             .as_ref()
             .filter(|_| !presented.is_zero())
             .and_then(|measure| {
-                let depth = presented.saturating_sub(measure.submitted_host_time);
-                telemetry.record_submit_to_glass(depth);
-                let mut tracker = measure.depth.lock().expect("present depth poisoned");
-                tracker
-                    .record(depth, measure.refresh_period)
-                    .map(|next| (next, tracker.median(), measure.refresh_period))
+                change_depth(&measure.depth, &in_flight, |tracker| {
+                    tracker
+                        .presented(
+                            measure.submitted_host_time,
+                            presented,
+                            measure.refresh_period,
+                        )
+                        .map(|next| (next, tracker.median(), measure.refresh_period))
+                })
             });
+        if let Some(measure) = follow_up.measure.as_ref().filter(|_| !presented.is_zero()) {
+            telemetry.record_submit_to_glass(presented.saturating_sub(measure.submitted_host_time));
+        }
         {
             let mut gate = in_flight.lock().expect("in-flight gate poisoned");
             gate.completed();
-            if let Some((next, _, _)) = changed_in_flight {
-                if gate.follows_depth {
-                    gate.max_in_flight = next;
-                }
-            }
+            telemetry.note_completed_in_flight();
             telemetry
                 .max_in_flight
                 .store(u64::from(gate.max_in_flight), Ordering::Relaxed);
@@ -3761,6 +3820,23 @@ where
         self.telemetry.take_presentations()
     }
 
+    /// Frames whose outcome is not known yet: pictures submitted and not yet
+    /// presented, and a frame waiting in the pacer. Session health counts
+    /// them in the window that learns their outcome.
+    fn frames_in_flight(&self) -> u64 {
+        let waiting = self
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pacer
+            .queue_depth();
+        self.telemetry
+            .frames_in_flight
+            .load(Ordering::Relaxed)
+            .saturating_add(u64::try_from(waiting).unwrap_or(u64::MAX))
+    }
+
     fn has_layer(&self) -> bool {
         self.shared
             .0
@@ -4064,6 +4140,11 @@ impl DedicatedEightBitVideoPresenter {
         self.thread.take_presentations()
     }
 
+    /// Frames this presenter holds whose outcome is not known yet.
+    pub(crate) fn frames_in_flight(&self) -> u64 {
+        self.thread.frames_in_flight()
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_async_status_for_test(
         &mut self,
@@ -4265,6 +4346,11 @@ impl DedicatedVideoPresenter {
 
     pub(crate) fn take_presentations(&self) -> DedicatedPresentations {
         self.thread.take_presentations()
+    }
+
+    /// Frames this presenter holds whose outcome is not known yet.
+    pub(crate) fn frames_in_flight(&self) -> u64 {
+        self.thread.frames_in_flight()
     }
 
     #[cfg(test)]
@@ -4693,6 +4779,124 @@ mod tests {
         let counters = thread.pacer_counters_for_test();
         assert_eq!(counters.dropped_overflow, 1);
         assert_eq!(counters.frames_presented, 2);
+    }
+
+    thread_local! {
+        /// Runs in `change_depth` between a depth change and the gate write,
+        /// on the thread that set it.
+        static AFTER_DEPTH_CHANGE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_depth_change() {
+        AFTER_DEPTH_CHANGE.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+
+    /// #497 review: the presented handler (Core Animation's thread) and the
+    /// presenter (`nextDrawable`) both change the depth. A handler's raise
+    /// to three must never be written to the gate after the presenter's
+    /// pool fallback to two: three would stay in flight for good, and the
+    /// fallback is never sent again. The handler here pauses between its
+    /// change and its gate write while the presenter falls back; the gate
+    /// must still end at the tracker's limit.
+    #[test]
+    fn a_depth_change_and_its_gate_write_are_one_step_for_another_thread() {
+        let refresh = Duration::from_micros(16_667);
+        let depth = Arc::new(Mutex::new(NewestPresentDepth::default()));
+        let gate = Arc::new(Mutex::new(LayerInFlightGate::new(1)));
+        gate.lock().expect("gate").follows_depth = true;
+        // Five pictures reaching the glass in 40 ms, each after the one
+        // before: the sixth raises the depth to three.
+        let mut glass = Duration::ZERO;
+        for _ in 0..5 {
+            let submitted = glass + Duration::from_millis(1);
+            glass = submitted + Duration::from_millis(40);
+            assert_eq!(
+                change_depth(&depth, &gate, |tracker| {
+                    tracker.presented(submitted, glass, refresh)
+                }),
+                None
+            );
+        }
+        let (computed_tx, computed_rx) = std::sync::mpsc::channel::<()>();
+        let (fell_back_tx, fell_back_rx) = std::sync::mpsc::channel::<()>();
+        let handler = std::thread::spawn({
+            let (depth, gate) = (Arc::clone(&depth), Arc::clone(&gate));
+            move || {
+                AFTER_DEPTH_CHANGE.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        let _ = computed_tx.send(());
+                        // Every chance for the presenter to run in between.
+                        let _ = fell_back_rx.recv_timeout(Duration::from_millis(300));
+                    }));
+                });
+                let submitted = glass + Duration::from_millis(1);
+                change_depth(&depth, &gate, |tracker| {
+                    tracker.presented(submitted, submitted + Duration::from_millis(40), refresh)
+                })
+            }
+        });
+        computed_rx.recv().expect("the handler computed its change");
+        let presenter = std::thread::spawn({
+            let (depth, gate) = (Arc::clone(&depth), Arc::clone(&gate));
+            move || {
+                let fallback = change_depth(&depth, &gate, |tracker| {
+                    tracker.drawable_waited(Duration::from_millis(9), refresh)
+                });
+                let _ = fell_back_tx.send(());
+                fallback
+            }
+        });
+        assert_eq!(handler.join().expect("handler"), Some(3));
+        assert_eq!(presenter.join().expect("presenter"), Some(2));
+        let tracker = depth.lock().expect("depth").in_flight();
+        assert_eq!(tracker, 2);
+        assert_eq!(
+            gate.lock().expect("gate").max_in_flight,
+            tracker,
+            "the gate follows the tracker's limit, not a stale raise"
+        );
+    }
+
+    #[test]
+    fn a_gate_that_does_not_follow_the_depth_is_left_alone() {
+        let depth = Mutex::new(NewestPresentDepth::default());
+        let gate = Mutex::new(LayerInFlightGate::new(2));
+        change_depth(&depth, &gate, |tracker| tracker.set_source_fps(Some(120)));
+        assert_eq!(gate.lock().expect("gate").max_in_flight, 2);
+    }
+
+    #[test]
+    fn frames_in_flight_count_waiting_frames_and_pictures_not_yet_presented() {
+        let thread: DedicatedPresenterThread<FakeGeometryLayer, u32, DedicatedPresentationStatus> =
+            DedicatedPresenterThread::default();
+        {
+            let (lock, _cvar) = &*thread.shared;
+            let mut state = lock.lock().expect("state");
+            state.layer_installed = true;
+            state.visible = true;
+            state.layer = Some(FakeGeometryLayer::default());
+        }
+        assert_eq!(thread.frames_in_flight(), 0);
+        assert!(thread.submit(1, Duration::from_millis(1)));
+        assert!(thread.submit(2, Duration::from_millis(17)));
+        assert_eq!(thread.frames_in_flight(), 2, "two frames wait in the pacer");
+
+        // Three pictures submitted (a composed display's depth), one shown.
+        for _ in 0..3 {
+            thread.telemetry.note_submitted_in_flight();
+        }
+        thread.telemetry.note_completed_in_flight();
+        assert_eq!(thread.frames_in_flight(), 4);
+        // A replaced layer's late handlers never take the count below zero.
+        for _ in 0..4 {
+            thread.telemetry.note_completed_in_flight();
+        }
+        assert_eq!(thread.frames_in_flight(), 2);
     }
 
     #[test]

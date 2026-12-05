@@ -750,6 +750,8 @@ mod harness {
             agent_binary: pier,
             desktop: "gnome".into(),
             default_desktop: None,
+            default_desktop_from: None,
+            login_display: None,
             deskside: Default::default(),
             desk_privacy: Default::default(),
             provider: DesktopProvider::Wayland,

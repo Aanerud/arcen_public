@@ -204,6 +204,143 @@ pub fn choose_display(taken: &[u32], reserved: &[u32]) -> Option<u32> {
     (1..=63).find(|n| !taken.contains(n) && !reserved.contains(n))
 }
 
+/// The highest display number `platform.session.login_display` accepts:
+/// four digits, as [`super::local_display_number`] reads them.
+pub const LOGIN_DISPLAY_MAX: u32 = 9999;
+
+/// The X display the administrator wants Arcen's login sessions on
+/// (`platform.session.login_display`, `:N` with N from 1 to
+/// [`LOGIN_DISPLAY_MAX`]): the number the site's own scripts and
+/// application launchers expect, often one another remote-desktop product
+/// runs its sessions on (#581).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LoginDisplay(u32);
+
+impl LoginDisplay {
+    /// A display number in range; `None` for 0 (the console's own) or
+    /// above [`LOGIN_DISPLAY_MAX`].
+    #[must_use]
+    pub const fn new(number: u32) -> Option<Self> {
+        if matches!(number, 1..=LOGIN_DISPLAY_MAX) {
+            Some(Self(number))
+        } else {
+            None
+        }
+    }
+
+    /// Reads `:N` exactly: no host, no screen, no leading zero, no spaces.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix(':')?;
+        if digits.is_empty()
+            || digits.len() > 4
+            || digits.starts_with('0')
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Self::new(digits.parse().ok()?)
+    }
+
+    /// The display number.
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for LoginDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, ":{}", self.0)
+    }
+}
+
+/// Why the administrator's display was not used for a login session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferredDisplayUnavailable {
+    /// An X server holds it, or its socket or lock file exists.
+    InUse,
+    /// It is the Pier's own desktop display (`platform.session.display`).
+    Reserved,
+}
+
+impl PreferredDisplayUnavailable {
+    /// Stable log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::InUse => "preferred_display_in_use",
+            Self::Reserved => "preferred_display_reserved",
+        }
+    }
+}
+
+/// The display a new login session takes, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginDisplayChoice {
+    /// The administrator's `platform.session.login_display`, free.
+    Preferred(LoginDisplay),
+    /// The first free number from 1 ([`choose_display`]); `instead_of`
+    /// names the administrator's display and why it was not free, when one
+    /// is configured.
+    LowestFree {
+        number: u32,
+        instead_of: Option<(LoginDisplay, PreferredDisplayUnavailable)>,
+    },
+}
+
+impl LoginDisplayChoice {
+    /// The display number the session's X server listens on.
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        match self {
+            Self::Preferred(display) => display.number(),
+            Self::LowestFree { number, .. } => number,
+        }
+    }
+
+    /// Stable log token for how the number was chosen.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Preferred(_) => "login_display",
+            Self::LowestFree {
+                instead_of: None, ..
+            } => "lowest_free",
+            Self::LowestFree {
+                instead_of: Some((_, why)),
+                ..
+            } => why.token(),
+        }
+    }
+}
+
+/// The display for a new login session: the administrator's `preferred`
+/// one when nothing holds it (`taken`: sockets, locks and listening
+/// servers that exist) and it is not `reserved`; otherwise
+/// [`choose_display`]'s, with the reason the preferred one was passed
+/// over. Without a preference this is exactly [`choose_display`]. `None`
+/// when no number is free.
+#[must_use]
+pub fn choose_login_display(
+    preferred: Option<LoginDisplay>,
+    taken: &[u32],
+    reserved: &[u32],
+) -> Option<LoginDisplayChoice> {
+    let instead_of = match preferred {
+        None => None,
+        Some(display) if reserved.contains(&display.number()) => {
+            Some((display, PreferredDisplayUnavailable::Reserved))
+        }
+        Some(display) if taken.contains(&display.number()) => {
+            Some((display, PreferredDisplayUnavailable::InUse))
+        }
+        Some(display) => return Some(LoginDisplayChoice::Preferred(display)),
+    };
+    choose_display(taken, reserved)
+        .map(|number| LoginDisplayChoice::LowestFree { number, instead_of })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +398,91 @@ mod tests {
         assert_eq!(choose_vt(&(1..=12).collect::<Vec<_>>()), None);
         assert_eq!(choose_display(&[0, 1], &[10]), Some(2));
         assert_eq!(choose_display(&(1..=63).collect::<Vec<_>>(), &[]), None);
+    }
+
+    #[test]
+    fn only_a_plain_local_display_is_a_login_display() {
+        assert_eq!(
+            LoginDisplay::parse(":100").map(LoginDisplay::number),
+            Some(100)
+        );
+        assert_eq!(LoginDisplay::parse(":1").map(LoginDisplay::number), Some(1));
+        assert_eq!(
+            LoginDisplay::parse(":9999").map(LoginDisplay::number),
+            Some(9999)
+        );
+        for bad in [
+            "", ":", ":0", "100", ":100.0", "host:100", ":010", ": 100", ":10000", ":-1", ":1a",
+        ] {
+            assert_eq!(LoginDisplay::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            LoginDisplay::new(100).map(|d| d.to_string()).as_deref(),
+            Some(":100")
+        );
+    }
+
+    #[test]
+    fn the_administrators_display_is_taken_when_free() {
+        let preferred = LoginDisplay::parse(":100");
+        let choice = choose_login_display(preferred, &[0, 1], &[11]).expect("free");
+        assert_eq!(
+            choice,
+            LoginDisplayChoice::Preferred(preferred.expect("valid"))
+        );
+        assert_eq!((choice.number(), choice.token()), (100, "login_display"));
+        // Beyond choose_display's range, and with every low number taken.
+        let all_low: Vec<u32> = (1..=63).collect();
+        assert_eq!(
+            choose_login_display(preferred, &all_low, &[]).map(LoginDisplayChoice::number),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn a_held_or_reserved_preference_falls_back_with_its_reason() {
+        let preferred = LoginDisplay::parse(":100").expect("valid");
+        let held = choose_login_display(Some(preferred), &[0, 100], &[11]).expect("free");
+        assert_eq!(
+            held,
+            LoginDisplayChoice::LowestFree {
+                number: 1,
+                instead_of: Some((preferred, PreferredDisplayUnavailable::InUse)),
+            }
+        );
+        assert_eq!(held.token(), "preferred_display_in_use");
+        let eleven = LoginDisplay::parse(":11").expect("valid");
+        let reserved = choose_login_display(Some(eleven), &[], &[11]).expect("free");
+        assert_eq!(reserved.number(), 1);
+        assert_eq!(reserved.token(), "preferred_display_reserved");
+        let all_low: Vec<u32> = (1..=63).collect();
+        assert_eq!(
+            choose_login_display(Some(preferred), &[100], &[]).map(LoginDisplayChoice::number),
+            Some(1)
+        );
+        assert_eq!(
+            choose_login_display(Some(preferred), &[all_low.as_slice(), &[100]].concat(), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn without_a_preference_the_choice_is_unchanged() {
+        for (taken, reserved) in [
+            (vec![], vec![]),
+            (vec![0, 1], vec![10]),
+            (vec![1, 2, 3], vec![4]),
+            ((1..=63).collect::<Vec<_>>(), vec![]),
+        ] {
+            assert_eq!(
+                choose_login_display(None, &taken, &reserved).map(LoginDisplayChoice::number),
+                choose_display(&taken, &reserved)
+            );
+        }
+        assert_eq!(
+            choose_login_display(None, &[], &[]).map(LoginDisplayChoice::token),
+            Some("lowest_free")
+        );
     }
 
     #[test]

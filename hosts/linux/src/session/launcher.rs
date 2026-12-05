@@ -71,6 +71,9 @@ const AGENT_EXIT_GRACE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_AUTH_REQUEST_BYTES: usize = 64 * 1024;
+/// The launcher's answer when `pam_authenticate` could not check the
+/// credential ([`LauncherError::AuthUnavailable`]).
+const AUTH_UNAVAILABLE_STATUS: &str = "auth_unavailable";
 const MAX_OPEN_REQUEST_BYTES: usize = 32 * 1024;
 #[cfg(target_os = "linux")]
 const LOGIND_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -81,6 +84,11 @@ pub enum LauncherError {
     BinaryUnavailable,
     #[error("session launcher rejected authentication")]
     Rejected,
+    /// PAM could not check the credential: its stack or the account data
+    /// behind it failed (`arcen_session::credential_check`), so nothing was
+    /// learned about the password.
+    #[error("PAM could not check the credential (its sign-in service failed)")]
+    AuthUnavailable,
     #[error("session launcher protocol failed")]
     Protocol,
     #[error("session launcher timed out")]
@@ -153,6 +161,10 @@ pub struct LauncherConfig {
     pub desktop: String,
     /// `platform.session.default_desktop` for console sign-ins.
     pub default_desktop: Option<arcen_session::console_session::account_desktop::DesktopId>,
+    /// `platform.session.default_desktop_from` for console sign-ins.
+    pub default_desktop_from: Option<PathBuf>,
+    /// `platform.session.login_display` for Arcen's own login sessions.
+    pub login_display: Option<arcen_session::console_session::login_session::LoginDisplay>,
     pub deskside: crate::deskside::LinuxDesksideConfig,
     /// `privacy.desk`: a joined console's desk is private while a Deck is
     /// attached unless the administrator turned it off.
@@ -761,8 +773,9 @@ struct LauncherResponse {
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     console_shown: Option<super::console_layout::GuestLayout>,
-    /// What `platform.session.default_desktop` did for a sign-in that
-    /// started the account's session (`default_applied`,
+    /// What `platform.session.default_desktop` (or, without it, another
+    /// remote-desktop product's desktop) did for a sign-in that started the
+    /// account's session (`default_applied`, `other_product_default`,
     /// `account_choice`…); absent for a joined session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     console_default_desktop: Option<String>,
@@ -1220,6 +1233,26 @@ impl AuthenticatedLauncher {
                     .into_iter()
                     .flatten(),
             )
+            .args(
+                config
+                    .default_desktop_from
+                    .as_ref()
+                    .map(|path| {
+                        [
+                            std::ffi::OsStr::new("--default-desktop-from"),
+                            path.as_os_str(),
+                        ]
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
+            .args(
+                config
+                    .login_display
+                    .map(|display| [LOGIN_DISPLAY_FLAG.to_owned(), display.to_string()])
+                    .into_iter()
+                    .flatten(),
+            )
             .arg("--desktop-provider")
             .arg(config.provider.token())
             .args(config.x11_apps.then_some(super::wayland::LAUNCHER_X11_FLAG))
@@ -1308,6 +1341,7 @@ impl AuthenticatedLauncher {
                 match_layout: false,
             }),
             "rejected" => Err(LauncherError::Rejected),
+            AUTH_UNAVAILABLE_STATUS => Err(LauncherError::AuthUnavailable),
             status => arcen_session::console_session::ConsoleNotice::from_status(status, None)
                 .map_or(Err(LauncherError::Protocol), |notice| {
                     Err(LauncherError::Console(notice))
@@ -2923,6 +2957,29 @@ pub fn find_launcher_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+/// Linux-PAM's result by its name, for the shared credential-check rule.
+#[cfg(target_os = "linux")]
+const fn pam_status(code: pam_client2::ErrorCode) -> arcen_session::credential_check::PamStatus {
+    use arcen_session::credential_check::PamStatus;
+    use pam_client2::ErrorCode;
+    match code {
+        ErrorCode::AUTH_ERR => PamStatus::AuthErr,
+        ErrorCode::USER_UNKNOWN => PamStatus::UserUnknown,
+        ErrorCode::MAXTRIES => PamStatus::MaxTries,
+        ErrorCode::CRED_INSUFFICIENT => PamStatus::CredInsufficient,
+        ErrorCode::PERM_DENIED => PamStatus::PermDenied,
+        ErrorCode::AUTHINFO_UNAVAIL => PamStatus::AuthinfoUnavail,
+        ErrorCode::SYSTEM_ERR => PamStatus::SystemErr,
+        ErrorCode::BUF_ERR => PamStatus::BufErr,
+        ErrorCode::CONV_ERR => PamStatus::ConvErr,
+        ErrorCode::ABORT => PamStatus::Abort,
+        ErrorCode::SERVICE_ERR => PamStatus::ServiceErr,
+        ErrorCode::OPEN_ERR => PamStatus::OpenErr,
+        ErrorCode::SYMBOL_ERR => PamStatus::SymbolErr,
+        _ => PamStatus::Other,
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
     use pam_client2::{Context, ConversationHandler, ErrorCode, Flag};
@@ -2944,6 +3001,22 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
         None => None,
         Some(id) => Some(
             arcen_session::console_session::account_desktop::DesktopId::parse(&id)
+                .ok_or(LauncherError::Protocol)?,
+        ),
+    };
+    let default_desktop_from = match argument_value(args, "--default-desktop-from") {
+        None => None,
+        Some(path)
+            if arcen_session::console_session::account_desktop::valid_agent_conf_path(&path) =>
+        {
+            Some(PathBuf::from(path))
+        }
+        Some(_) => return Err(LauncherError::Protocol),
+    };
+    let login_display = match argument_value(args, LOGIN_DISPLAY_FLAG) {
+        None => None,
+        Some(display) => Some(
+            arcen_session::console_session::login_session::LoginDisplay::parse(&display)
                 .ok_or(LauncherError::Protocol)?,
         ),
     };
@@ -3073,7 +3146,20 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
             .and_then(|()| context.putenv("XDG_VTNR=1"))
             .map_err(|_| LauncherError::PamInitialization)?;
     }
-    if context.authenticate(Flag::NONE).is_err() {
+    if let Err(error) = context.authenticate(Flag::NONE) {
+        use arcen_session::credential_check::{pam_authenticate_failure, CheckFailure};
+        let failure = pam_authenticate_failure(pam_status(error.code()));
+        tracing::warn!(
+            target: target::SESSION,
+            pam_service = %pam_service,
+            pam_error = %error,
+            refused = failure == CheckFailure::Refused,
+            "PAM did not authenticate this sign-in"
+        );
+        if failure == CheckFailure::Unavailable {
+            write_response(&LauncherResponse::error(AUTH_UNAVAILABLE_STATUS))?;
+            return Err(LauncherError::AuthUnavailable);
+        }
         write_response(&LauncherResponse::error("rejected"))?;
         return Err(LauncherError::Rejected);
     }
@@ -3126,6 +3212,8 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
             reserved_display: display.clone(),
             desktop: desktop.clone(),
             default_desktop: default_desktop.clone(),
+            default_desktop_from: default_desktop_from.clone(),
+            login_display,
             depth: x11_desktop_depth.map(arcen_media::video::DesktopDepth::x11_depth),
             display: open.display.clone(),
             multi_head: open.multi_monitor.clone(),
@@ -3614,8 +3702,9 @@ async fn run_console(
     }
     let mut privacy = console::ConsolePrivacy::for_attachment(open.desk_live, open.desk_required);
     let mut signed_in_through: Option<String> = None;
-    // What `platform.session.default_desktop` did for a sign-in that
-    // starts the account's session (ADR 0025); none for a joined session.
+    // What `platform.session.default_desktop` (or another remote-desktop
+    // product's desktop) did for a sign-in that starts the account's
+    // session (ADR 0025); none for a joined session.
     let mut default_desktop: Option<&'static str> = None;
     // A login session this launcher started that cannot be made private is
     // ended: nobody has seen it, and nothing could cover it at the desk.
@@ -3658,6 +3747,7 @@ async fn run_console(
                     &identity.username,
                     identity.uid,
                     launch.default_desktop.as_ref(),
+                    launch.default_desktop_from.as_deref(),
                 )
                 .await
                 .token(),
@@ -3691,6 +3781,7 @@ async fn run_console(
                 &identity.username,
                 identity.uid,
                 launch.default_desktop.as_ref(),
+                launch.default_desktop_from.as_deref(),
             )
             .await;
             default_desktop = Some(prepared.token());
@@ -3698,7 +3789,7 @@ async fn run_console(
             let chosen = arcen_session::console_session::account_desktop::login_session_desktop(
                 &prepared.choice,
                 &prepared.decision,
-                launch.default_desktop.as_ref(),
+                prepared.default.as_ref(),
                 &launch.desktop,
             );
             if chosen != launch.desktop {
@@ -3804,6 +3895,13 @@ async fn run_console(
         }
         return Err(refuse(ConsoleRefusal::SessionUnreachable.into()));
     };
+    // The sign-in that created Arcen's own login session owes the desk from
+    // here on, on every way out: whatever layout is laid, or none (#570).
+    if arcen_session::console_session::connect_layout::own_layout(origin, started_login_session)
+        == arcen_session::console_session::connect_layout::OwnLayout::AsCreated
+    {
+        privacy.restore_layout_as_created(&session_display, &session_id);
+    }
     if let Err(refusal) = privacy.arm(&session_display, &session_id) {
         if started_login_session {
             end_unseen_login_session(&mut privacy, Some(&session_display), &session_id).await;
@@ -3941,6 +4039,11 @@ async fn run_console(
         ),
         None => None,
     };
+    // The record of the login session as created serves only the layout
+    // just laid (or none, when it was not laid out).
+    if started_login_session {
+        super::console_layout::forget_created_layout();
+    }
     // Only now, with the desk private, may a locked session open.
     if let Err(error) = unlock_logind_session_id(&session_id).await {
         tracing::warn!(target: target::SESSION, %error, "the joined console session could not be unlocked; the Deck sees its lock screen");
@@ -4659,6 +4762,8 @@ async fn end_unseen_login_session(
             session_id,
             "the new login session could not be made private; it was ended before anyone saw it"
         );
+        // Its X server ends with it: the desk owes it nothing.
+        super::console_layout::forget_desk_owed_by(session_id);
         privacy.release_input();
     } else {
         tracing::error!(
@@ -5279,12 +5384,21 @@ pub(super) fn session_xorg_config(
     edids: &[(&str, &Path)],
     seat: XorgSeat,
     x_display: &str,
+    desk: &[String],
 ) -> Result<String, LauncherError> {
     let config_text = match plan {
         Some(plan) => super::xorg_multihead::render_multi_head_xorg_config(template_text, plan)
             .map_err(|_| LauncherError::XorgConfig)?,
         None => render_xorg_config(template_text, gpu_head)?,
     };
+    // The desk's monitors beside a login session Arcen creates (ADR 0025
+    // §10, #520): their heads join the X server, off, so the hand-back can
+    // light them; the session's primary stays the RandR primary.
+    let primary = plan
+        .and_then(|plan| plan.monitors.iter().find(|monitor| monitor.primary))
+        .map_or(gpu_head, |monitor| monitor.head.as_str());
+    let config_text = arcen_outputs::desk_layout::with_desk_heads(&config_text, desk, primary)
+        .ok_or(LauncherError::XorgConfig)?;
     let config_text = if edids.is_empty() {
         config_text
     } else {
@@ -5298,8 +5412,10 @@ pub(super) fn session_xorg_config(
     // 0025 §10, #531): NVIDIA clamps a MetaMode to a configured `Virtual`
     // whatever RandR does, and sizes the screen to the MetaModes without
     // one.
-    let config_text = match (seat, plan) {
-        (XorgSeat::Console { .. }, Some(_)) => {
+    // So does one beside the desk's monitors: the hand-back lays the
+    // desk's own arrangement, whatever its size.
+    let config_text = match (seat, plan.is_some() || !desk.is_empty()) {
+        (XorgSeat::Console { .. }, true) => {
             arcen_outputs::without_virtual(&config_text).unwrap_or(config_text)
         }
         _ => config_text,
@@ -5364,10 +5480,21 @@ pub(super) struct DedicatedXorgProvider<'a> {
     /// The desktop's depth and the single-head screen size.
     screen: arcen_outputs::SessionScreen,
     seat: XorgSeat,
+    /// The desk's monitors beside a login session Arcen creates (ADR 0025
+    /// §10, #520): each head with its monitor's own EDID, read before the
+    /// session took the GPU. Their heads start off.
+    desk: &'a [(String, Vec<u8>)],
 }
 
 #[cfg(target_os = "linux")]
 impl<'a> DedicatedXorgProvider<'a> {
+    /// The desk's monitors join this X server's heads, off
+    /// ([`Self::desk`]).
+    pub(super) fn with_desk(mut self, desk: &'a [(String, Vec<u8>)]) -> Self {
+        self.desk = desk;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)] // Dedicated Xorg's existing launch context.
     pub(super) fn new(
         binary: &'a Path,
@@ -5392,6 +5519,7 @@ impl<'a> DedicatedXorgProvider<'a> {
             edid,
             screen,
             seat,
+            desk: &[],
         }
     }
 }
@@ -5423,7 +5551,7 @@ impl arcen_outputs::OutputProvider for DedicatedXorgProvider<'_> {
         plan: &Self::Plan,
         context: &arcen_outputs::OutputContext,
     ) -> Result<Self::Prepared, Self::Error> {
-        let display_number = parse_dedicated_display(self.x_display)?;
+        let display_number = parse_server_display(self.x_display, self.seat)?;
         if plan.is_none() {
             validate_gpu_head(self.gpu_head)?;
         }
@@ -5450,6 +5578,7 @@ impl arcen_outputs::OutputProvider for DedicatedXorgProvider<'_> {
                 .collect(),
         };
         let session_dir = self.runtime_root.join(self.session_id);
+        let desk_heads: Vec<String> = self.desk.iter().map(|(head, _)| head.clone()).collect();
         let edid_files: Vec<(&str, PathBuf)> = head_edids
             .iter()
             .map(|(head, _)| {
@@ -5458,6 +5587,11 @@ impl arcen_outputs::OutputProvider for DedicatedXorgProvider<'_> {
                     session_dir.join(head_edid_file(plan.is_some(), head)),
                 )
             })
+            .chain(
+                self.desk
+                    .iter()
+                    .map(|(head, _)| (head.as_str(), session_dir.join(desk_edid_file(head)))),
+            )
             .collect();
         let config_text = session_xorg_config(
             &template_text,
@@ -5469,10 +5603,16 @@ impl arcen_outputs::OutputProvider for DedicatedXorgProvider<'_> {
                 .collect::<Vec<_>>(),
             self.seat,
             self.x_display,
+            &desk_heads,
         )?;
         let edids = head_edids
             .iter()
             .map(|(head, edid)| (head_edid_file(plan.is_some(), head), edid.to_vec()))
+            .chain(
+                self.desk
+                    .iter()
+                    .map(|(head, edid)| (desk_edid_file(head), edid.clone())),
+            )
             .collect();
         // A multi-head plan already sized its own `Virtual`.
         // A single head's `Virtual` is raised to the served display if the
@@ -5552,12 +5692,17 @@ impl arcen_outputs::OutputProvider for DedicatedXorgProvider<'_> {
     }
 
     async fn verify(&mut self, binding: &mut Self::Binding) -> Result<(), Self::Error> {
-        let mut result = binding.output.wait_ready(self.x_display).await;
+        let display_number = parse_server_display(self.x_display, self.seat)?;
+        let mut result = binding
+            .output
+            .wait_ready(self.x_display, display_number)
+            .await;
         if result.is_ok() {
             if let Some(plan) = binding.plan.as_ref() {
+                let desk: Vec<String> = self.desk.iter().map(|(head, _)| head.clone()).collect();
                 result = binding
                     .output
-                    .verify_applied_topology(self.x_display, plan)
+                    .verify_applied_topology(self.x_display, plan, &desk)
                     .await;
             }
         }
@@ -5888,7 +6033,11 @@ impl DedicatedXorg {
             .expect("session runtime paths must be UTF-8")
     }
 
-    async fn wait_ready(&mut self, display: &str) -> Result<(), LauncherError> {
+    async fn wait_ready(
+        &mut self,
+        display: &str,
+        display_number: u16,
+    ) -> Result<(), LauncherError> {
         // Bounded as a whole, and every probe on its own: an X server that
         // hangs (the field case beside another product's Xorg on the same
         // GPU) must fail here, with its log kept, before the broker's open
@@ -5914,7 +6063,6 @@ impl DedicatedXorg {
                 // every socket of its display (a local user's server could
                 // hold the display's abstract name, which clients try
                 // first, without a file in /tmp).
-                let display_number = parse_dedicated_display(display)?;
                 if self.child.try_wait()?.is_some()
                     || !x_sockets_belong_to(display_number, self.child.id())
                 {
@@ -5957,6 +6105,7 @@ impl DedicatedXorg {
         &self,
         x_display: &str,
         plan: &crate::display::topology::LinuxTopologyPlan,
+        desk: &[String],
     ) -> Result<(), LauncherError> {
         let output = Command::new("/usr/bin/xrandr")
             .args(["-display", x_display, "--query"])
@@ -5996,7 +6145,7 @@ impl DedicatedXorg {
             }
         };
         if let Err(error) =
-            super::randr_verify::verify_applied_topology(&stdout, plan, &driver_names)
+            super::randr_verify::verify_applied_topology(&stdout, plan, &driver_names, desk)
         {
             tracing::error!(
                 target: target::SESSION,
@@ -6231,6 +6380,8 @@ const SESSION_EDID_FILE: &str = "edid.bin";
 /// The GPU's own heads, comma-separated, in discovery order (launcher and
 /// `login-session` arguments).
 pub(crate) const GPU_HEADS_FLAG: &str = "--gpu-heads";
+/// The launcher argument carrying `platform.session.login_display`.
+pub(crate) const LOGIN_DISPLAY_FLAG: &str = "--login-display";
 
 /// The heads of [`GPU_HEADS_FLAG`]: none when absent, refused unless every
 /// one is a distinct NVIDIA `DFP-N` token (shared
@@ -6246,6 +6397,12 @@ pub(crate) fn parse_gpu_heads(value: Option<&str>) -> Result<Vec<String>, Launch
     arcen_outputs::console_layout::gpu_heads(&heads)
         .map(<[String]>::to_vec)
         .ok_or(LauncherError::Protocol)
+}
+
+/// A desk monitor's own EDID's file name in the session directory (#520).
+#[cfg(target_os = "linux")]
+pub(super) fn desk_edid_file(head: &str) -> String {
+    format!("desk-edid-{head}.bin")
 }
 
 /// The EDID file name of `head` in the session directory: the single head's
@@ -6462,6 +6619,22 @@ fn parse_root_depth(xdpyinfo: &str) -> Option<u8> {
             .parse()
             .ok()
     })
+}
+
+/// The display number of an X server the launcher starts: a dedicated
+/// desktop's is `:1` to `:99` (its devices' isolation names carry two
+/// digits); a login session's may be any `platform.session.login_display`
+/// (`:1` to `:9999`), as a display manager's X server may.
+#[cfg(any(target_os = "linux", test))]
+fn parse_server_display(display: &str, seat: XorgSeat) -> Result<u16, LauncherError> {
+    match seat {
+        XorgSeat::Dedicated => parse_dedicated_display(display),
+        XorgSeat::Console { .. } => {
+            arcen_session::console_session::login_session::LoginDisplay::parse(display)
+                .and_then(|display| u16::try_from(display.number()).ok())
+                .ok_or(LauncherError::XorgConfig)
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -8482,6 +8655,22 @@ mod tests {
         assert!(parse_dedicated_display(":0").is_err());
         assert!(parse_dedicated_display("10").is_err());
         assert!(parse_dedicated_display(":100").is_err());
+        // A login session may take the administrator's display (#581).
+        assert_eq!(
+            parse_server_display(":100", XorgSeat::Console { vt: 7 }).unwrap(),
+            100
+        );
+        assert!(parse_server_display(":100", XorgSeat::Dedicated).is_err());
+        assert_eq!(
+            parse_server_display(":10", XorgSeat::Dedicated).unwrap(),
+            10
+        );
+        for bad in [":0", "100", ":100.0", ":10000"] {
+            assert!(
+                parse_server_display(bad, XorgSeat::Console { vt: 7 }).is_err(),
+                "{bad}"
+            );
+        }
         assert!(validate_gpu_head("DFP-0").is_ok());
         assert!(validate_gpu_head("DFP-3").is_ok());
         assert!(validate_gpu_head("DFP-4").is_ok());

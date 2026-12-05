@@ -118,9 +118,155 @@ pub const fn resizes_screen(origin: ConsoleOrigin) -> bool {
     matches!(origin, ConsoleOrigin::Arcen)
 }
 
+/// Which layout of a joined console is its own: what a Deck's hand-back
+/// puts back on the lock screen (ADR 0025 §6, §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OwnLayout {
+    /// What the console shows as the Deck is laid out.
+    #[default]
+    AsShown,
+    /// What Arcen's own login session was created with, recorded once its
+    /// X server proved it and before its desktop started (#540). The
+    /// desktop lays a new account's monitors out itself as it starts
+    /// (GNOME Shell on X11 switched a rotated head off), which is not the
+    /// session's own layout.
+    AsCreated,
+}
+
+impl OwnLayout {
+    /// Stable token for logs.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::AsShown => "as_shown",
+            Self::AsCreated => "as_created",
+        }
+    }
+}
+
+/// The console's own layout for the sign-in that joins it. Only the sign-in
+/// that created Arcen's own login session (§10) restores the layout it was
+/// created with: no later one finds the desktop starting, and whatever the
+/// account arranged at the desk since is its own.
+#[must_use]
+pub const fn own_layout(origin: ConsoleOrigin, created_by_this_sign_in: bool) -> OwnLayout {
+    match origin {
+        ConsoleOrigin::Arcen if created_by_this_sign_in => OwnLayout::AsCreated,
+        _ => OwnLayout::AsShown,
+    }
+}
+
+/// What a Deck's hand-back does with the console's layout, once the session
+/// is locked (ADR 0025 §6, §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutHandBack {
+    /// Nothing yet: the Deck is held for its resume, and the layout it was
+    /// laid out to (on Arcen's own login session, the desk kept dark beside
+    /// the Deck's heads) stays until the hold ends, so the resumed capture
+    /// finds its outputs.
+    Hold,
+    /// The Deck's layout departs: the console's own comes back (on Arcen's
+    /// own login session, the desk with it), or it stays on another
+    /// product's desktop.
+    Depart,
+    /// No layout of the Deck's is held (none was asked for, or it failed
+    /// and was put back), but the sign-in that created Arcen's own login
+    /// session owes the desk the monitors it had before the session took
+    /// the GPU (#520): the hand-back sets them back itself (#570).
+    SetBackDesk,
+    /// Nothing to put back.
+    Nothing,
+}
+
+impl LayoutHandBack {
+    /// Stable token for logs.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Depart => "depart",
+            Self::SetBackDesk => "set_back_desk",
+            Self::Nothing => "nothing",
+        }
+    }
+}
+
+/// What the hand-back of a Deck whose console's own layout is `own` does:
+/// `laid` when a layout of the Deck's is held on the console,
+/// `held_for_resume` while the Deck is held for its resume. The desk is
+/// owed from the moment Arcen's own login session runs (its X server starts
+/// with the desk's heads off), whether or not a layout was ever laid, so
+/// every hand-back of the creating sign-in that is not a resume hold gives
+/// it back.
+#[must_use]
+pub const fn layout_hand_back(own: OwnLayout, laid: bool, held_for_resume: bool) -> LayoutHandBack {
+    let owes_desk = matches!(own, OwnLayout::AsCreated);
+    if held_for_resume && (laid || owes_desk) {
+        LayoutHandBack::Hold
+    } else if laid {
+        LayoutHandBack::Depart
+    } else if owes_desk {
+        LayoutHandBack::SetBackDesk
+    } else {
+        LayoutHandBack::Nothing
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_creating_sign_in_sets_the_desk_back_with_or_without_a_layout() {
+        // #570: no layout asked for (or one that failed) still owes the desk.
+        assert_eq!(
+            layout_hand_back(OwnLayout::AsCreated, false, false),
+            LayoutHandBack::SetBackDesk
+        );
+        // A laid layout carries the desk itself as it departs.
+        assert_eq!(
+            layout_hand_back(OwnLayout::AsCreated, true, false),
+            LayoutHandBack::Depart
+        );
+        // A resume hold keeps the Deck's heads, laid out or not.
+        for laid in [false, true] {
+            assert_eq!(
+                layout_hand_back(OwnLayout::AsCreated, laid, true),
+                LayoutHandBack::Hold
+            );
+        }
+    }
+
+    #[test]
+    fn a_console_arcen_did_not_create_owes_no_desk() {
+        assert_eq!(
+            layout_hand_back(OwnLayout::AsShown, false, false),
+            LayoutHandBack::Nothing
+        );
+        assert_eq!(
+            layout_hand_back(OwnLayout::AsShown, false, true),
+            LayoutHandBack::Nothing
+        );
+        assert_eq!(
+            layout_hand_back(OwnLayout::AsShown, true, false),
+            LayoutHandBack::Depart
+        );
+        assert_eq!(
+            layout_hand_back(OwnLayout::AsShown, true, true),
+            LayoutHandBack::Hold
+        );
+    }
+
+    #[test]
+    fn only_the_sign_in_that_created_arcens_login_session_restores_it_as_created() {
+        assert_eq!(own_layout(ConsoleOrigin::Arcen, true), OwnLayout::AsCreated);
+        assert_eq!(own_layout(ConsoleOrigin::Arcen, false), OwnLayout::AsShown);
+        for origin in [ConsoleOrigin::DisplayManager, ConsoleOrigin::OtherProduct] {
+            for created in [false, true] {
+                assert_eq!(own_layout(origin, created), OwnLayout::AsShown);
+            }
+        }
+    }
 
     #[test]
     fn only_arcens_own_login_session_has_its_screen_resized() {

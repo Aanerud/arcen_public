@@ -281,6 +281,55 @@ requirement. It cannot pre-approve Screen Recording: Apple allows only
 `AllowStandardUserToSetSystemService`, which lets a standard user approve it
 without an administrator. That consent always involves a person.
 
+## Upgrading and rolling back
+
+Install the other version's package the same way as the first one. From
+0.23.1 a Pier package lays down its own files whether the Pier on disk is
+older or newer, so installing the previous package is a rollback.
+
+Packages up to and including 0.23.0 do not. Installer skipped every bundle
+in them when a newer copy was on disk, exited 0, and wrote the older receipt,
+so the newer Pier kept running while `pkgutil` named the older one;
+`/var/log/install.log` said `PackageKit: Skipping component "pier.arcen.tech"
+(…) because the version … is already installed`. Those packages are
+published and cannot change. To go back to one of them, remove the newer Pier
+first; without `--purge` the uninstaller keeps the host identity Decks have
+pinned, `pier.json`, the logs, the `_arcen` account and the privacy
+approvals:
+
+```sh
+sudo "/Applications/Arcen Pier.app/Contents/Resources/uninstall.sh"
+# then open the older package in Finder, or from Terminal (see above):
+sudo ARCEN_ALLOW_COMMAND_LINE_INSTALL=1 installer -pkg ArcenPier-0.23.0.pkg -target /
+```
+
+Check that the files, not only the receipt, are the version you installed:
+
+```sh
+pkgutil --pkg-info pier.arcen.tech | grep version
+defaults read "/Applications/Arcen Pier.app/Contents/Info" CFBundleShortVersionString
+defaults read "/Library/PrivilegedHelperTools/Arcen Agent Helper.app/Contents/Info" CFBundleShortVersionString
+```
+
+Why it works now, and how a package proves it:
+- `pkgbuild --analyze` marks every bundle version-checked
+  (`BundleIsVersionChecked`, "Don't install bundle if newer version on disk?"
+  in `pkgbuild(1)`) and relocatable. `installer_bundles.py pin` turns both off
+  and sets `BundleOverwriteAction` to `upgrade`, which `pkgbuild(1)`
+  documents as "the bundle in the package atomically replaces any version on
+  disk", with no version checking. `installer_bundles.py check` then reads the
+  finished package's `PackageInfo` and fails the build unless every bundle
+  is under `upgrade-bundle` and none under `bundle-version` or `relocate`.
+- The package carries the SHA-256 of every payload file
+  (`payload.sha256` in its scripts). `postinstall` checks them before it
+  changes anything, still starts whatever is installed so the host stays
+  reachable, and then fails the install, naming the files and the
+  `uninstall.sh` route, if Installer kept anything else. An install that
+  reports success has the package's own files on disk.
+- The microphone driver's `Info.plist` is a source file; the build refuses it
+  unless its version is the workspace's, so the receipt never lists two
+  versions.
+
 ## Uninstalling, and verifying it
 
 Check **paths**, never counts. `ls dir_a dir_b | grep -ci arcen` returning

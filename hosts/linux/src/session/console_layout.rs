@@ -12,7 +12,12 @@
 //! and proves the result. Before it changes anything it journals the
 //! console's own MetaMode, primary and output visibility in
 //! `/run/arcen/console-layout.json`; the hand-back restores exactly that,
-//! and so does the Pier's recovery after a launcher that did not. The
+//! and so does the Pier's recovery after a launcher that did not. For the
+//! sign-in that created Arcen's own login session, the console's own is
+//! the layout its X server proved before the desktop started
+//! (`/run/arcen/console-layout-created.json`, shared
+//! `connect_layout::OwnLayout::AsCreated`, #540), not what the desktop's
+//! start-up made of it. The
 //! journal also holds the session's windows before the layout and once it
 //! settled, and the restore moves back the windows the layout moved
 //! (`console_windows`, GAP-046).
@@ -39,10 +44,12 @@ use arcen_outputs::console_layout::{
     ConsoleLayoutError, ConsoleLayoutPlan, ConsoleOutput, HeadScaling, ModeTiming, NativeModeNeed,
     OutputMode, ScreenFacts, ScreenSizing, ShownLayoutMatch, ShownOutput,
 };
+use arcen_outputs::desk_layout::{without_outputs, DeskLayout, DeskMonitor};
 use arcen_outputs::display_truth::{
     restore_differences, ColourMode, DisplayTruth, DisplayTruthReason, ModeTruth, OutputTruth,
     RestoreDifference,
 };
+use arcen_session::console_session::connect_layout::OwnLayout;
 use arcen_session::console_session::guest_layout::LayoutDeparture;
 use serde::{Deserialize, Serialize};
 use x11rb::connection::Connection as _;
@@ -59,6 +66,11 @@ const LAYOUT_JOURNAL: &str = "/run/arcen/console-layout.json";
 /// stayed when the Deck left: a record for the administrator, never
 /// restored.
 const LEFT_LAYOUT_RECORD: &str = "/run/arcen/console-layout-before-deck.json";
+
+/// The layout Arcen's own login session was created with (shared
+/// `connect_layout::OwnLayout::AsCreated`), recorded before its desktop
+/// started and taken by the first layout of the sign-in that created it.
+const CREATED_LAYOUT_RECORD: &str = "/run/arcen/console-layout-created.json";
 
 /// The installer's forced virtual outputs (a headless console): their
 /// presence means the console's connected heads are Arcen's, so unused
@@ -109,6 +121,229 @@ struct LayoutJournal {
     /// restore puts it back with the console's own layout.
     #[serde(default)]
     screen_before: Option<(u32, u32)>,
+    /// The desk's monitors, recorded before Arcen's own login session took
+    /// the GPU (#520): when the Deck leaves, the desk is set back as
+    /// recorded (its monitors lit, the Deck's heads off) instead of the
+    /// session's own layout. Empty for every other console.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    desk: Vec<DeskMonitorRecord>,
+}
+
+/// One desk monitor as [`LayoutJournal::desk`] and the desk record store
+/// the shared `DeskMonitor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeskMonitorRecord {
+    head: String,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    x: i32,
+    y: i32,
+    rotation_degrees: u16,
+    primary: bool,
+}
+
+impl DeskMonitorRecord {
+    fn of(monitor: &DeskMonitor) -> Self {
+        Self {
+            head: monitor.head.clone(),
+            width: monitor.width,
+            height: monitor.height,
+            refresh_mhz: monitor.refresh_mhz,
+            x: monitor.x,
+            y: monitor.y,
+            rotation_degrees: degrees(monitor.rotation),
+            primary: monitor.primary,
+        }
+    }
+
+    fn monitor(&self) -> DeskMonitor {
+        DeskMonitor {
+            head: self.head.clone(),
+            width: self.width,
+            height: self.height,
+            refresh_mhz: self.refresh_mhz,
+            x: self.x,
+            y: self.y,
+            rotation: rotation_of(self.rotation_degrees),
+            primary: self.primary,
+        }
+    }
+}
+
+fn desk_records(desk: &DeskLayout) -> Vec<DeskMonitorRecord> {
+    desk.monitors().iter().map(DeskMonitorRecord::of).collect()
+}
+
+/// The desk the records hold, `None` unless they are one the shared
+/// `DeskLayout::recorded` accepts (empty for none).
+fn desk_of(records: &[DeskMonitorRecord]) -> Option<DeskLayout> {
+    DeskLayout::recorded(records.iter().map(DeskMonitorRecord::monitor).collect())
+        .filter(|desk| !desk.is_empty())
+}
+
+const fn degrees(rotation: Rotation) -> u16 {
+    match rotation {
+        Rotation::Degrees0 => 0,
+        Rotation::Degrees90 => 90,
+        Rotation::Degrees180 => 180,
+        Rotation::Degrees270 => 270,
+    }
+}
+
+const fn rotation_of(degrees: u16) -> Rotation {
+    match degrees {
+        90 => Rotation::Degrees90,
+        180 => Rotation::Degrees180,
+        270 => Rotation::Degrees270,
+        _ => Rotation::Degrees0,
+    }
+}
+
+/// What the desk showed before Arcen's own login session took the GPU
+/// (#520), written by `login-session` before its X server starts and read by
+/// every launcher that joins the session: `/run/arcen/desk-before-<id>.json`,
+/// root's, as the console journals are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DeskRecord {
+    session_id: String,
+    monitors: Vec<DeskMonitorRecord>,
+}
+
+fn desk_record_path(session_id: &str) -> Option<std::path::PathBuf> {
+    super::console::safe_session_id(session_id)
+        .then(|| std::path::PathBuf::from(format!("/run/arcen/desk-before-{session_id}.json")))
+}
+
+/// Records the desk of login session `session_id` before its X server
+/// takes the GPU.
+///
+/// # Errors
+///
+/// When the record cannot be written: the session then starts without the
+/// desk's monitors.
+pub(crate) fn record_desk(session_id: &str, desk: &DeskLayout) -> Result<(), String> {
+    let path = desk_record_path(session_id).ok_or("not a session id")?;
+    let record = DeskRecord {
+        session_id: session_id.to_owned(),
+        monitors: desk_records(desk),
+    };
+    let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+    write_root_journal(&path, &text).map_err(|error| format!("desk record: {error}"))
+}
+
+/// The desk recorded for `session_id`, when its login session recorded one.
+pub(crate) fn recorded_desk(session_id: &str) -> Option<DeskLayout> {
+    let record: DeskRecord =
+        serde_json::from_slice(&read_root_journal(&desk_record_path(session_id)?)?).ok()?;
+    (record.session_id == session_id)
+        .then(|| desk_of(&record.monitors))
+        .flatten()
+}
+
+/// Forgets the desk record of a login session when it ends, however
+/// `login-session` leaves.
+pub(crate) struct DeskRecordGuard(String);
+
+impl DeskRecordGuard {
+    pub(crate) fn new(session_id: &str) -> Self {
+        Self(session_id.to_owned())
+    }
+}
+
+impl Drop for DeskRecordGuard {
+    fn drop(&mut self) {
+        if let Some(path) = desk_record_path(&self.0) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The `RandR` names the session's X server gives the desk's heads, by the
+/// names its driver gives each display device (NV-CONTROL).
+fn desk_outputs(connection: &RustConnection, desk: &DeskLayout) -> Result<Vec<String>, String> {
+    let names = desk_names(connection)?;
+    desk.heads()
+        .iter()
+        .map(|head| {
+            names
+                .randr_output(head)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("the driver names no output for desk head {head}"))
+        })
+        .collect()
+}
+
+fn desk_names(connection: &RustConnection) -> Result<arcen_outputs::NvidiaRandrNames, String> {
+    nv_control::display_devices(connection, 0)
+        .map_err(|error| error.to_string())
+        .and_then(|devices| {
+            arcen_outputs::NvidiaRandrNames::from_driver(devices).map_err(|error| error.to_string())
+        })
+}
+
+/// [`CREATED_LAYOUT_RECORD`]: Arcen's own login session as its X server
+/// proved it, before the desktop's own start-up changed anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CreatedLayout {
+    session_id: String,
+    display_number: u32,
+    metamode: String,
+    primary: Option<String>,
+    before: Vec<OutputRecord>,
+    screen: (u32, u32),
+}
+
+impl CreatedLayout {
+    /// The record for `session_id` on `display`, which only one layout
+    /// takes: it is removed whatever it holds.
+    fn take(session_id: &str, display: &SessionDisplay) -> Option<Self> {
+        let record: Option<Self> =
+            serde_json::from_slice(&read_root_journal(Path::new(CREATED_LAYOUT_RECORD))?).ok();
+        forget_created_layout();
+        record.filter(|record| {
+            record.session_id == session_id && record.display_number == display.number
+        })
+    }
+}
+
+/// Records the layout Arcen's own login session `session_id` was created
+/// with, read from its X server once it proved its heads and before the
+/// desktop starts: the hand-back of the sign-in that created it puts this
+/// back, not what the desktop's start-up made of it (#540).
+pub(crate) async fn record_created_layout(
+    display: &SessionDisplay,
+    session_id: &str,
+) -> Result<(), String> {
+    let metamode = nv_snapshot(display).await?;
+    let connection = connect(display)?;
+    let root = root_of(&connection)?;
+    let (_, facts) = read_outputs(&connection, root)?;
+    let record = CreatedLayout {
+        session_id: session_id.to_owned(),
+        display_number: display.number,
+        metamode,
+        primary: primary_name(&connection, root, &facts),
+        before: records(&read_truth(&connection, root)?),
+        screen: screen_now(&connection, root)?,
+    };
+    let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+    write_root_journal(Path::new(CREATED_LAYOUT_RECORD), &text)
+        .map_err(|error| format!("created layout record: {error}"))?;
+    tracing::info!(
+        target: target::SESSION,
+        session_id,
+        metamode = %record.metamode,
+        screen = ?record.screen,
+        "the login session's own layout, as created, is recorded"
+    );
+    Ok(())
+}
+
+/// Drops the record of a login session's layout as created, once the
+/// sign-in that created it no longer needs it.
+pub(crate) fn forget_created_layout() {
+    let _ = std::fs::remove_file(CREATED_LAYOUT_RECORD);
 }
 
 /// One output of [`LayoutJournal::before`]: the shared `OutputTruth` as the
@@ -252,7 +487,8 @@ impl AppliedLayout {
 
     /// Restores the journalled layout; `false` leaves the journal for the
     /// Pier's recovery. Puts the console back whatever its departure says:
-    /// for a layout that failed or could not be proved.
+    /// for a layout that failed or could not be proved, while the Deck is
+    /// still attached, so never the desk's monitors (#520).
     pub(crate) async fn restore(mut self) -> bool {
         // A restore that fails keeps the journal for the Pier's recovery,
         // which must then put it back too, not leave it.
@@ -261,7 +497,7 @@ impl AppliedLayout {
                 tracing::warn!(target: target::SESSION, %error, "the console layout journal could not be marked for restore");
             }
         }
-        restore_journal(&self.journal).await
+        restore_journal(&self.journal, SetBack::OwnLayout).await
     }
 
     /// The layout is proved and settled: from now on the journal says what
@@ -289,7 +525,7 @@ impl AppliedLayout {
             leave_journal(&self.journal);
             return true;
         }
-        restore_journal(&self.journal).await
+        restore_journal(&self.journal, SetBack::Desk).await
     }
 
     /// Journals the session's windows as the settled layout left them: a
@@ -446,7 +682,10 @@ const TRUTH_SOURCE: &str = "xorg-randr";
 /// mode and refresh, rotation, primary, EDID, and the screen's bits per
 /// channel. Xorg composes SDR only, so an active output reads `sdr` and no
 /// output has an HDR switch.
-fn read_truth(connection: &RustConnection, root: xproto::Window) -> Result<DisplayTruth, String> {
+pub(crate) fn read_truth(
+    connection: &RustConnection,
+    root: xproto::Window,
+) -> Result<DisplayTruth, String> {
     let resources = connection
         .randr_get_screen_resources_current(root)
         .map_err(|error| format!("request RandR resources: {error}"))?
@@ -564,7 +803,7 @@ async fn restore_left(
 /// that does not answer is no answer.
 async fn read_live<T: Send + 'static>(
     display: &SessionDisplay,
-    read: fn(&RustConnection, xproto::Window) -> Result<T, String>,
+    read: impl FnOnce(&RustConnection, xproto::Window) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     on_display(display, LIVE_READ_TIMEOUT, read)
         .await
@@ -1026,8 +1265,17 @@ pub(crate) async fn live_console() -> Result<LiveConsole, String> {
                 )
             })
         } else {
-            read_live(&display, |connection, root| {
-                read_outputs(connection, root).map(|(outputs, _)| outputs)
+            // Arcen's own login session offers the Deck's heads, never the
+            // desk's monitors beside them (#520).
+            let desk = (origin == ConsoleOrigin::Arcen)
+                .then(|| recorded_desk(&fact.id))
+                .flatten();
+            read_live(&display, move |connection, root| {
+                let (outputs, _) = read_outputs(connection, root)?;
+                match desk.as_ref() {
+                    Some(desk) => Ok(without_outputs(&outputs, &desk_outputs(connection, desk)?)),
+                    None => Ok(outputs),
+                }
             })
             .await
             .map(|outputs| {
@@ -1119,7 +1367,7 @@ fn guest_offer(shown: usize) -> usize {
     }
 }
 
-fn root_of(connection: &RustConnection) -> Result<xproto::Window, String> {
+pub(crate) fn root_of(connection: &RustConnection) -> Result<xproto::Window, String> {
     connection
         .setup()
         .roots
@@ -1217,7 +1465,62 @@ fn screen_facts(connection: &RustConnection, root: xproto::Window) -> Result<Scr
     Ok(ScreenFacts {
         current: screen_now(connection, root)?,
         max: (u32::from(range.max_width), u32::from(range.max_height)),
+        reach: mode_reach_now(connection, root)?,
     })
+}
+
+/// How far the active CRTCs' modes reach in the X screen now: `RandR`
+/// takes no screen smaller, whatever a head scales (#520).
+fn mode_reach_now(connection: &RustConnection, root: xproto::Window) -> Result<(u32, u32), String> {
+    let resources = connection
+        .randr_get_screen_resources_current(root)
+        .map_err(|error| format!("request RandR resources: {error}"))?
+        .reply()
+        .map_err(|error| format!("RandR resources: {error}"))?;
+    let mut reach = (0_u32, 0_u32);
+    for crtc in &resources.crtcs {
+        let info = connection
+            .randr_get_crtc_info(*crtc, resources.config_timestamp)
+            .map_err(|error| format!("request RandR CRTC: {error}"))?
+            .reply()
+            .map_err(|error| format!("RandR CRTC: {error}"))?;
+        let Some(mode) = resources.modes.iter().find(|mode| mode.id == info.mode) else {
+            continue;
+        };
+        let quarter = info
+            .rotation
+            .intersects(randr::Rotation::ROTATE90 | randr::Rotation::ROTATE270);
+        let (width, height) = if quarter {
+            (u32::from(mode.height), u32::from(mode.width))
+        } else {
+            (u32::from(mode.width), u32::from(mode.height))
+        };
+        let right = u32::try_from(info.x.max(0)).unwrap_or(0) + width;
+        let bottom = u32::try_from(info.y.max(0)).unwrap_or(0) + height;
+        reach = (reach.0.max(right), reach.1.max(bottom));
+    }
+    Ok(reach)
+}
+
+/// How far the modes of a journalled layout reach (`before`), for its
+/// restore; `None` when nothing active was journalled.
+fn records_reach(records: &[OutputRecord]) -> Option<(u32, u32)> {
+    records
+        .iter()
+        .filter(|record| record.active)
+        .filter_map(|record| {
+            let (width, height, _) = record.mode?;
+            let (width, height) = if matches!(record.rotation_degrees, 90 | 270) {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            Some((
+                u32::try_from(record.x.max(0)).unwrap_or(0) + width,
+                u32::try_from(record.y.max(0)).unwrap_or(0) + height,
+            ))
+        })
+        .reduce(|left, right| (left.0.max(right.0), left.1.max(right.1)))
 }
 
 fn screen_now(connection: &RustConnection, root: xproto::Window) -> Result<(u32, u32), String> {
@@ -1280,11 +1583,12 @@ async fn assign_sized(
     root: xproto::Window,
     metamode: &str,
     needed: (u32, u32),
+    reach: (u32, u32),
     sizing: ScreenSizing,
 ) -> Result<(), LayoutFailure> {
     let facts = screen_facts(connection, root)
         .map_err(|error| LayoutFailure::new("console_randr_failed", error))?;
-    let sized = arcen_outputs::console_layout::plan_screen(needed, facts, sizing)
+    let sized = arcen_outputs::console_layout::plan_screen(needed, reach, facts, sizing)
         .map_err(|error| LayoutFailure::new(error.token(), error.to_string()))?;
     let resize = |size: (u32, u32)| {
         set_screen_size(connection, root, size)
@@ -1598,9 +1902,12 @@ fn plan_on(
     root: xproto::Window,
     requests: &[ConsoleHeadRequest],
     scaling: HeadScaling,
+    desk: &[String],
 ) -> Result<(ConsoleLayoutPlan, Vec<OutputFacts>), LayoutFailure> {
+    // The desk's outputs never take a Deck monitor (#520).
     let read = || {
         read_outputs(connection, root)
+            .map(|(outputs, facts)| (without_outputs(&outputs, desk), facts))
             .map_err(|error| LayoutFailure::new("console_randr_failed", error))
     };
     let (outputs, facts) = read()?;
@@ -1643,12 +1950,49 @@ pub(crate) async fn apply(
     requests: &[ConsoleHeadRequest],
     departure: LayoutDeparture,
     sizing: ScreenSizing,
+    own: OwnLayout,
 ) -> Result<AppliedLayout, LayoutFailure> {
     let connection = connect(display)
         .map_err(|error| LayoutFailure::new("console_display_unreachable", error))?;
     let root = root_of(&connection)
         .map_err(|error| LayoutFailure::new("console_display_unreachable", error))?;
-    let (plan, facts) = plan_on(&connection, root, requests, head_scaling(departure))?;
+    // Arcen's own login session (its screen follows the layout) knows the
+    // desk's monitors (#520): they stay off while a Deck is attached. The
+    // sign-in that created the session sets them back as recorded before it
+    // took the GPU (`OwnLayout::AsCreated`); a later one restores what the
+    // desk showed as it attached, which is its own.
+    let desk = if sizing == ScreenSizing::FollowLayout {
+        recorded_desk(session_id).and_then(|desk| match desk_outputs(&connection, &desk) {
+            Ok(outputs) => Some((desk, outputs)),
+            Err(error) => {
+                tracing::error!(
+                    target: target::SESSION,
+                    session_id,
+                    %error,
+                    "the desk's monitors cannot be told apart in the login session; the desk is not set back when the Deck leaves"
+                );
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let desk_outputs = desk
+        .as_ref()
+        .map(|(_, outputs)| outputs.clone())
+        .unwrap_or_default();
+    let desk_monitors = desk
+        .as_ref()
+        .filter(|_| own == OwnLayout::AsCreated)
+        .map(|(desk, _)| desk_records(desk))
+        .unwrap_or_default();
+    let (plan, facts) = plan_on(
+        &connection,
+        root,
+        requests,
+        head_scaling(departure),
+        &desk_outputs,
+    )?;
     // Refused before anything changes when no screen this server takes
     // holds the layout.
     let screen = screen_facts(&connection, root)
@@ -1681,35 +2025,66 @@ pub(crate) async fn apply(
                 ..journal
             }
         }
-        _ => LayoutJournal {
-            session_id: session_id.to_owned(),
-            display: display.clone(),
-            metamode: nv_snapshot(display)
-                .await
-                .map_err(|error| LayoutFailure::new("console_layout_unavailable", error))?,
-            primary: primary_name(&connection, root, &facts),
-            hidden: Vec::new(),
-            windows_before: read_windows(&connection, root, session_id),
-            windows_after: None,
-            departure: LayoutDeparture::RestoreOwn,
-            before: read_truth(&connection, root).map_or_else(
-                |error| {
-                    tracing::warn!(
-                        target: target::SESSION,
-                        %error,
-                        "the console's outputs could not be read before the layout; its restore cannot be proved"
-                    );
-                    Vec::new()
-                },
-                |truth| {
-                    for output in truth.to_text().lines().skip(1) {
-                        tracing::info!(target: target::SESSION, output, "the console's outputs before the layout");
-                    }
-                    records(&truth)
-                },
-            ),
-            restore_incomplete: None,
-            screen_before: (sizing == ScreenSizing::FollowLayout).then_some(screen.current),
+        _ => match (own == OwnLayout::AsCreated)
+            .then(|| CreatedLayout::take(session_id, display))
+            .flatten()
+        {
+            // The session's own layout is the one it was created with; its
+            // desktop's start-up may have laid the heads out otherwise.
+            Some(created) => {
+                tracing::info!(
+                    target: target::SESSION,
+                    session_id,
+                    created = %created.metamode,
+                    "the login session's own layout is the one it was created with; the Deck's hand-back restores it"
+                );
+                LayoutJournal {
+                    session_id: session_id.to_owned(),
+                    display: display.clone(),
+                    metamode: created.metamode,
+                    primary: created.primary,
+                    hidden: Vec::new(),
+                    windows_before: read_windows(&connection, root, session_id),
+                    windows_after: None,
+                    departure: LayoutDeparture::RestoreOwn,
+                    before: created.before,
+                    restore_incomplete: None,
+                    screen_before: (sizing == ScreenSizing::FollowLayout)
+                        .then_some(created.screen),
+                    desk: desk_monitors,
+                }
+            }
+            None => LayoutJournal {
+                session_id: session_id.to_owned(),
+                display: display.clone(),
+                metamode: nv_snapshot(display)
+                    .await
+                    .map_err(|error| LayoutFailure::new("console_layout_unavailable", error))?,
+                primary: primary_name(&connection, root, &facts),
+                hidden: Vec::new(),
+                windows_before: read_windows(&connection, root, session_id),
+                windows_after: None,
+                departure: LayoutDeparture::RestoreOwn,
+                before: read_truth(&connection, root).map_or_else(
+                    |error| {
+                        tracing::warn!(
+                            target: target::SESSION,
+                            %error,
+                            "the console's outputs could not be read before the layout; its restore cannot be proved"
+                        );
+                        Vec::new()
+                    },
+                    |truth| {
+                        for output in truth.to_text().lines().skip(1) {
+                            tracing::info!(target: target::SESSION, output, "the console's outputs before the layout");
+                        }
+                        records(&truth)
+                    },
+                ),
+                restore_incomplete: None,
+                screen_before: (sizing == ScreenSizing::FollowLayout).then_some(screen.current),
+                desk: desk_monitors,
+            },
         },
     };
     journal
@@ -1722,16 +2097,17 @@ pub(crate) async fn apply(
         root,
         &metamode,
         plan.screen_size(),
+        plan.mode_reach(),
         sizing,
     )
     .await
     {
-        restore_journal(&journal).await;
+        restore_journal(&journal, SetBack::OwnLayout).await;
         return Err(failure);
     }
     let outcome = finish_apply(&connection, root, &plan, &mut journal);
     if let Err(error) = outcome {
-        restore_journal(&journal).await;
+        restore_journal(&journal, SetBack::OwnLayout).await;
         return Err(LayoutFailure::new("console_layout_unproven", error));
     }
     tracing::info!(
@@ -1744,6 +2120,7 @@ pub(crate) async fn apply(
         scaled = plan.heads.iter().filter(|head| head.scaled).count(),
         before = %journal.metamode,
         departure = ?departure,
+        desk = ?desk_outputs,
         "the console takes the Deck's layout"
     );
     Ok(AppliedLayout {
@@ -1812,9 +2189,90 @@ fn leave_journal(journal: &LayoutJournal) {
     );
 }
 
+/// What a restore puts back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetBack {
+    /// The Deck has left (the session is locked): the desk recorded before
+    /// Arcen's own login session took the GPU, when the journal holds one
+    /// (#520); otherwise the console's own layout.
+    Desk,
+    /// The Deck is still attached (its layout failed or was not proved):
+    /// the console's own layout, never the desk's monitors.
+    OwnLayout,
+}
+
+/// Lays the desk out as recorded on the session's outputs: its monitors at
+/// their own modes and places, the recorded primary primary, the Deck's
+/// heads off, the screen exactly the desk's; proved like any layout.
+async fn lay_desk(
+    display: &SessionDisplay,
+    connection: &RustConnection,
+    root: xproto::Window,
+    desk: &DeskLayout,
+) -> Result<ConsoleLayoutPlan, String> {
+    let names = desk_names(connection)?;
+    let (outputs, _) = read_outputs(connection, root)?;
+    let plan = desk
+        .plan(&outputs, |head| names.randr_output(head))
+        .map_err(|error| format!("{} ({})", error, error.token()))?;
+    assign_sized(
+        display,
+        connection,
+        root,
+        &plan.nvidia_metamode(),
+        plan.screen_size(),
+        plan.mode_reach(),
+        ScreenSizing::FollowLayout,
+    )
+    .await
+    .map_err(|failure| failure.detail)?;
+    let (_, facts) = read_outputs(connection, root)?;
+    if let Some(primary) = plan.primary_output() {
+        set_primary(connection, root, &facts, primary)?;
+    }
+    connection.flush().map_err(|error| error.to_string())?;
+    verify(connection, root, &plan)?;
+    Ok(plan)
+}
+
+/// Sets the desk back on Arcen's own login session `session_id` when the
+/// Deck left with no layout held (its layout had failed and was put back
+/// while it was attached): the desk recorded before the session took the
+/// GPU, if any (#520). `false` when there was one and it could not be laid.
+pub(crate) async fn set_back_desk(display: &SessionDisplay, session_id: &str) -> bool {
+    let Some(desk) = recorded_desk(session_id) else {
+        return true;
+    };
+    let laid = async {
+        let connection = connect(display)?;
+        let root = root_of(&connection)?;
+        lay_desk(display, &connection, root, &desk).await
+    };
+    match laid.await {
+        Ok(plan) => {
+            tracing::info!(
+                target: target::SESSION,
+                session_id,
+                metamode = %plan.nvidia_metamode(),
+                "the desk's monitors are set back as they were before the login session"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::error!(
+                target: target::SESSION,
+                session_id,
+                %error,
+                "the desk's monitors could not be set back; they stay dark"
+            );
+            false
+        }
+    }
+}
+
 /// Puts the console back as `journal` recorded it, then forgets the
 /// journal. `false` keeps it for the next try.
-async fn restore_journal(journal: &LayoutJournal) -> bool {
+async fn restore_journal(journal: &LayoutJournal, set_back: SetBack) -> bool {
     // Off the active VT NVIDIA applies nothing: keep the journal for the
     // Pier's recovery, which restores once the session is on screen.
     if super::console::session_fact(&journal.session_id)
@@ -1859,6 +2317,40 @@ async fn restore_journal(journal: &LayoutJournal) -> bool {
             }
         }
     }
+    // The Deck has left Arcen's own login session: the desk is set back as
+    // it was before the session took the GPU (#520). A desk that cannot be
+    // laid leaves the session's own layout, as before.
+    if let Some(desk) = desk_of(&journal.desk).filter(|_| set_back == SetBack::Desk) {
+        match lay_desk(&journal.display, &connection, root, &desk).await {
+            Ok(plan) => {
+                let _ = connection.flush();
+                super::console_windows::restore(
+                    &connection,
+                    root,
+                    &journal.session_id,
+                    &journal.windows_before,
+                    journal.windows_after.as_deref(),
+                    &departing,
+                )
+                .await;
+                LayoutJournal::remove();
+                tracing::info!(
+                    target: target::SESSION,
+                    session_id = %journal.session_id,
+                    metamode = %plan.nvidia_metamode(),
+                    primary = plan.primary_output().unwrap_or(""),
+                    "the desk's monitors are set back as they were before the login session; the Deck's heads are off"
+                );
+                return true;
+            }
+            Err(error) => tracing::error!(
+                target: target::SESSION,
+                session_id = %journal.session_id,
+                %error,
+                "the desk's monitors could not be set back; the session's own layout is restored and they stay dark"
+            ),
+        }
+    }
     let restored = match journal.screen_before {
         Some(size) => assign_sized(
             &journal.display,
@@ -1866,6 +2358,7 @@ async fn restore_journal(journal: &LayoutJournal) -> bool {
             root,
             &journal.metamode,
             size,
+            records_reach(&journal.before).unwrap_or(size),
             ScreenSizing::FollowLayout,
         )
         .await
@@ -2090,6 +2583,7 @@ impl SettleDesk for LiveSettleDesk<'_> {
             root,
             &self.layout.plan.nvidia_metamode(),
             self.layout.plan.screen_size(),
+            self.layout.plan.mode_reach(),
             self.layout.sizing,
         )
         .await?;
@@ -2119,12 +2613,192 @@ impl AppliedLayout {
     }
 }
 
-/// The session a layout journal left by a launcher that did not restore it
-/// belongs to.
+/// The desk a launcher of the sign-in that created Arcen's own login session
+/// owes the desk when its Deck leaves (#520): written before that launcher
+/// lays the Deck's layout out (or waits for the desktop to settle), removed
+/// once its hand-back is done. A launcher that died leaves it, and the
+/// Pier's recovery sets the desk back once the session is secured, also
+/// when no layout journal is pending (the Deck's layout failed and was put
+/// back, or was never laid).
+const DESK_HAND_BACK: &str = "/run/arcen/desk-hand-back.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DeskHandBack {
+    session_id: String,
+    display: SessionDisplay,
+}
+
+impl DeskHandBack {
+    fn read() -> Option<Self> {
+        serde_json::from_slice(&read_root_journal(Path::new(DESK_HAND_BACK))?).ok()
+    }
+}
+
+/// Journals that the desk recorded for `session_id` is owed when the Deck
+/// leaves; nothing when that session recorded no desk. One that cannot be
+/// written is logged: the launcher's own hand-back still sets it back.
+pub(crate) fn note_desk_hand_back(display: &SessionDisplay, session_id: &str) {
+    owe_desk(&DeskHandBack {
+        session_id: session_id.to_owned(),
+        display: display.clone(),
+    });
+}
+
+/// What login session `session_id` owes its desk from the moment its X
+/// server runs (the desk's heads join it off): its own display and
+/// authority, bound to its account. `None` for a display that is not
+/// local or a session id that is not one.
+fn owed_desk(
+    session_id: &str,
+    x_display: &str,
+    xauthority: &Path,
+    uid: u32,
+) -> Option<DeskHandBack> {
+    if !super::console::safe_session_id(session_id) {
+        return None;
+    }
+    Some(DeskHandBack {
+        session_id: session_id.to_owned(),
+        display: SessionDisplay {
+            display: x_display.to_owned(),
+            number: arcen_session::console_session::local_display_number(x_display)?,
+            xauthority: xauthority.to_path_buf(),
+            uid: Some(uid),
+        },
+    })
+}
+
+/// `login-session`, as soon as its X server runs with the desk's heads off:
+/// the desk is owed from now on, so a launcher or Pier that dies before any
+/// layout is laid (waiting for the session's display, making the desk
+/// private, letting the desktop settle) leaves it to the Pier's recovery,
+/// which secures the session and then sets the desk back (#520).
+pub(crate) fn owe_desk_from_start(session_id: &str, x_display: &str, xauthority: &Path, uid: u32) {
+    match owed_desk(session_id, x_display, xauthority, uid) {
+        Some(owed) => owe_desk(&owed),
+        None => tracing::warn!(
+            target: target::SESSION,
+            session_id,
+            x_display,
+            "the desk owed by the login session could not be journalled"
+        ),
+    }
+}
+
+/// Journals `owed`, when its session recorded a desk.
+fn owe_desk(owed: &DeskHandBack) {
+    if recorded_desk(&owed.session_id).is_none() {
+        return;
+    }
+    let written = serde_json::to_vec(owed)
+        .map_err(|error| error.to_string())
+        .and_then(|text| write_root_journal(Path::new(DESK_HAND_BACK), &text));
+    if let Err(error) = written {
+        tracing::warn!(target: target::SESSION, session_id = %owed.session_id, %error, "the desk owed when the Deck leaves could not be journalled; a recovery after this launcher would not set it back");
+    }
+}
+
+/// The launcher's hand-back is done: nothing more is owed to the desk.
+pub(crate) fn forget_desk_hand_back() {
+    let _ = std::fs::remove_file(DESK_HAND_BACK);
+}
+
+/// Login session `session_id` ended before anyone saw it: its X server, and
+/// with it what it owed the desk, is gone.
+pub(crate) fn forget_desk_owed_by(session_id: &str) {
+    if DeskHandBack::read().is_some_and(|owed| owed.session_id == session_id) {
+        forget_desk_hand_back();
+    }
+}
+
+/// What a recovery after a launcher that did not hand the console back
+/// restores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryTarget {
+    /// The pending layout journal (which sets the desk back itself when it
+    /// carries one).
+    Layout,
+    /// No layout is pending, but the desk is owed (#520).
+    Desk,
+    Nothing,
+}
+
+const fn recovery_target(layout_pending: bool, desk_owed: bool) -> RecoveryTarget {
+    if layout_pending {
+        RecoveryTarget::Layout
+    } else if desk_owed {
+        RecoveryTarget::Desk
+    } else {
+        RecoveryTarget::Nothing
+    }
+}
+
+/// Whether a recovery still has something to restore.
+fn restore_pending() -> bool {
+    recovery_target(
+        LayoutJournal::read().is_some_and(|journal| journal.pending()),
+        DeskHandBack::read().is_some(),
+    ) != RecoveryTarget::Nothing
+}
+
+/// The session a layout journal (or an owed desk) left by a launcher that
+/// did not restore it belongs to.
 pub(crate) fn journalled_session() -> Option<String> {
-    LayoutJournal::read()
-        .filter(LayoutJournal::pending)
-        .map(|journal| journal.session_id)
+    pending_session(
+        LayoutJournal::read()
+            .filter(LayoutJournal::pending)
+            .as_ref(),
+        DeskHandBack::read().as_ref(),
+    )
+}
+
+/// The session a recovery secures first: a pending layout journal's, else
+/// the one that owes its desk.
+fn pending_session(layout: Option<&LayoutJournal>, owed: Option<&DeskHandBack>) -> Option<String> {
+    layout
+        .map(|journal| journal.session_id.clone())
+        .or_else(|| owed.map(|owed| owed.session_id.clone()))
+}
+
+/// Sets the owed desk back after a launcher that did not (#520), the
+/// session secured already: `false` while the session is not on screen
+/// (NVIDIA applies no mode then), so it is tried again when it is.
+async fn recover_desk(announce: bool) -> bool {
+    let Some(owed) = DeskHandBack::read() else {
+        return true;
+    };
+    match super::console::session_fact(&owed.session_id).await {
+        Some(fact) if fact.state != "closing" && fact.active => {}
+        Some(fact) if fact.state != "closing" => {
+            if announce {
+                tracing::info!(
+                    target: target::SESSION,
+                    session_id = %owed.session_id,
+                    "the console session is not on screen; the desk's monitors are set back when it is"
+                );
+            }
+            return false;
+        }
+        Some(_) => {
+            forget_desk_hand_back();
+            return true;
+        }
+        None => {}
+    }
+    // The session ended and took its desk record with it (`login-session`
+    // forgets it as it leaves): nothing is left to set back.
+    if recorded_desk(&owed.session_id).is_none() {
+        forget_desk_hand_back();
+        return true;
+    }
+    tracing::warn!(
+        target: target::SESSION,
+        session_id = %owed.session_id,
+        "a launcher that did not hand the login session back owed the desk its monitors; setting them back"
+    );
+    set_back_desk(&owed.display, &owed.session_id).await;
+    forget_desk_hand_back();
+    true
 }
 
 /// Restores a layout a launcher left applied (it died, or was killed):
@@ -2142,7 +2816,13 @@ pub(crate) async fn recover() -> bool {
 /// in front of the session, as after a killed launcher), so a session that
 /// is not on screen keeps its journal and is restored when it is again.
 async fn try_recover(announce: bool) -> bool {
-    let Some(journal) = LayoutJournal::read().filter(LayoutJournal::pending) else {
+    let layout = LayoutJournal::read().filter(LayoutJournal::pending);
+    match recovery_target(layout.is_some(), DeskHandBack::read().is_some()) {
+        RecoveryTarget::Nothing => return true,
+        RecoveryTarget::Desk => return recover_desk(announce).await,
+        RecoveryTarget::Layout => {}
+    }
+    let Some(journal) = layout else {
         return true;
     };
     // A launcher that died leaves a proved Deck layout as any departure
@@ -2181,7 +2861,12 @@ async fn try_recover(announce: bool) -> bool {
         session_id = %journal.session_id,
         "a console was left in a Deck's layout by a launcher that did not restore it; restoring its own"
     );
-    restore_journal(&journal).await
+    let restored = restore_journal(&journal, SetBack::Desk).await;
+    // The journal carried the desk (or could not): nothing else is owed.
+    if restored && DeskHandBack::read().is_some_and(|owed| owed.session_id == journal.session_id) {
+        forget_desk_hand_back();
+    }
+    restored
 }
 
 /// Bumped by every console attachment (Pier side).
@@ -2214,7 +2899,7 @@ fn restore_when_shown() {
     runtime.spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            if !LayoutJournal::read().is_some_and(|journal| journal.pending()) {
+            if !restore_pending() {
                 break;
             }
             if ATTACHMENTS.load(Ordering::SeqCst) != RESTORE_ARMED_AT.load(Ordering::SeqCst) {
@@ -2226,7 +2911,7 @@ fn restore_when_shown() {
         }
         RESTORE_WAITING.store(false, Ordering::SeqCst);
         // A restore asked for while this one was finishing found it busy.
-        if LayoutJournal::read().is_some_and(|journal| journal.pending())
+        if restore_pending()
             && ATTACHMENTS.load(Ordering::SeqCst) == RESTORE_ARMED_AT.load(Ordering::SeqCst)
         {
             restore_when_shown();
@@ -2432,6 +3117,81 @@ mod tests {
             settle(&mut refused).expect_err("refused").token,
             "console_layout_refused"
         );
+    }
+
+    /// #520: a restore asks `RandR` for no screen smaller than the modes it
+    /// puts back reach, a rotated one's turned; inactive outputs count for
+    /// nothing.
+    #[test]
+    fn a_journalled_layouts_modes_bound_its_restore() {
+        let record = |active: bool, x: i32, mode: (u32, u32), rotation_degrees: u16| OutputRecord {
+            id: "DP-0".to_owned(),
+            active,
+            primary: false,
+            x,
+            y: 0,
+            mode: Some((mode.0, mode.1, 60_000)),
+            rotation_degrees,
+            edid: None,
+            bits_per_channel: None,
+        };
+        assert_eq!(records_reach(&[]), None);
+        assert_eq!(
+            records_reach(&[
+                record(true, 0, (2560, 1440), 0),
+                record(true, 2560, (1920, 1080), 90),
+                record(false, 0, (3840, 2160), 0),
+            ]),
+            Some((3640, 1920))
+        );
+    }
+
+    /// #520 review: a launcher that died with no layout journal pending
+    /// (the Deck's layout failed and was put back, or the first sign-in's
+    /// launcher died while the desktop settled) still owes the desk its
+    /// monitors; a pending layout journal goes first and carries the desk
+    /// itself.
+    #[test]
+    fn a_recovery_with_no_layout_journal_still_sets_an_owed_desk_back() {
+        assert_eq!(recovery_target(false, true), RecoveryTarget::Desk);
+        assert_eq!(recovery_target(true, true), RecoveryTarget::Layout);
+        assert_eq!(recovery_target(true, false), RecoveryTarget::Layout);
+        assert_eq!(recovery_target(false, false), RecoveryTarget::Nothing);
+        let owed: DeskHandBack = serde_json::from_str(
+            r#"{"session_id":"436","display":{"display":":1","number":1,"xauthority":"/run/arcen/sessions/436/Xauthority","uid":1520}}"#,
+        )
+        .expect("owed desk");
+        assert_eq!(owed.session_id, "436");
+        assert_eq!(owed.display.number, 1);
+    }
+
+    /// #520 re-review: the desk goes dark when the login session's X
+    /// server starts, so it is owed from then, before any layout, privacy
+    /// or launcher state exists: a recovery after a launcher that died
+    /// waiting for the session's display finds the session to secure and
+    /// the desk to set back, bound to that session's own display.
+    #[test]
+    fn a_login_session_owes_its_desk_from_its_start_before_any_layout() {
+        let xauthority = Path::new("/run/arcen/sessions/530/Xauthority");
+        let owed = owed_desk("530", ":1", xauthority, 1520).expect("owed from the start");
+        assert_eq!(owed.session_id, "530");
+        assert_eq!(
+            owed.display,
+            SessionDisplay {
+                display: ":1".to_owned(),
+                number: 1,
+                xauthority: xauthority.to_path_buf(),
+                uid: Some(1520),
+            }
+        );
+        // No layout journal, no privacy journal: the owed desk alone names
+        // the session to secure, and the desk is what is set back.
+        assert_eq!(pending_session(None, Some(&owed)).as_deref(), Some("530"));
+        assert_eq!(pending_session(None, None), None);
+        assert_eq!(recovery_target(false, true), RecoveryTarget::Desk);
+        // Only a local display and a session id.
+        assert!(owed_desk("530", "203.0.113.7:1", xauthority, 1520).is_none());
+        assert!(owed_desk("../530", ":1", xauthority, 1520).is_none());
     }
 
     #[test]

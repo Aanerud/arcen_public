@@ -2022,6 +2022,7 @@ mod tests {
                 x11: None,
                 cursor_mode: Default::default(),
                 clipboard: None,
+                composition: None,
             }),
             audio: None,
             joined: Some(super::super::wayland::JoinedReady {

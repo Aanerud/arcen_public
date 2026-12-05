@@ -106,9 +106,11 @@ use arcen_protocol::messages::{
 };
 use arcen_protocol::{decode_clipboard_chunk, decode_microphone_frame, AudioCodec, FrameType};
 use arcen_session::auth_throttle::{AttemptOutcome, HostAuthThrottle, THROTTLED_MESSAGE};
+use arcen_session::credential_check::{CheckFailure, SIGN_IN_SERVICE_UNAVAILABLE};
 use arcen_session::direct_reconnect::{
-    created_desktop_after_end, CreatedDesktopAfterEnd, DirectReconnect, MonotonicMillis,
-    ReconnectEvent, ReconnectPolicy, ReconnectState, ResumeHoldEnd, TerminalAttachmentEnd,
+    created_desktop_after, CreatedDesktopAfterEnd, CreatedDesktopDeparture, DirectReconnect,
+    MonotonicMillis, ReconnectEvent, ReconnectPolicy, ReconnectState, ResumeHoldEnd,
+    TerminalAttachmentEnd,
 };
 use arcen_session::restore_lease::IanaTimeZone;
 use arcen_session::session_admission::{
@@ -362,19 +364,38 @@ const CRITICAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 static AUTH_THROTTLE: std::sync::LazyLock<HostAuthThrottle> =
     std::sync::LazyLock::new(HostAuthThrottle::default);
 
-/// What the throttle learns from the launcher's answer. Only PAM refusing
-/// the credential or the account (`pam_authenticate`/`pam_acct_mgmt`)
-/// counts; a launcher that failed or timed out has learned nothing about
-/// the person asking.
+/// What the launcher's answer to a credential check means when it did not
+/// prove the account (`None`: no answer in time). Only PAM refusing the
+/// credential or the account (`pam_authenticate`/`pam_acct_mgmt`) is a
+/// refusal; a launcher that failed, timed out, or found PAM unable to check
+/// (`LauncherError::AuthUnavailable`) has learned nothing about the person
+/// asking or the password (#562).
+const fn launcher_check_failure(error: Option<&LauncherError>) -> CheckFailure {
+    match error {
+        // A right password the account policy refuses still counts against
+        // the source and reads like a wrong one, so the refusal is no
+        // cheaper oracle than a wrong password.
+        Some(LauncherError::Rejected | LauncherError::Console(_)) => CheckFailure::Refused,
+        Some(_) | None => CheckFailure::Unavailable,
+    }
+}
+
+/// What a Deck is told when the launcher did not prove the account
+/// ([`launcher_check_failure`]): the wrong-password words for a refusal,
+/// the shared sign-in-service words otherwise.
+fn launcher_failure_reason(error: Option<&LauncherError>) -> &'static str {
+    launcher_check_failure(error).deck_reason(AUTH_FAILED_REASON)
+}
+
+/// What the throttle learns from the launcher's answer
+/// ([`launcher_check_failure`]).
 const fn throttle_outcome<T>(
     result: &Result<Result<T, LauncherError>, tokio::time::error::Elapsed>,
 ) -> AttemptOutcome {
     match result {
         Ok(Ok(_)) => AttemptOutcome::Accepted,
-        // A right password the account policy refuses still counts against
-        // the source, so the refusal is no cheaper oracle than a wrong one.
-        Ok(Err(LauncherError::Rejected | LauncherError::Console(_))) => AttemptOutcome::Refused,
-        Ok(Err(_)) | Err(_) => AttemptOutcome::Undecided,
+        Ok(Err(error)) => launcher_check_failure(Some(error)).throttle_outcome(),
+        Err(_) => launcher_check_failure(None).throttle_outcome(),
     }
 }
 
@@ -1909,6 +1930,120 @@ fn config_with_initial_video_request_as(
     Ok(resolved)
 }
 
+/// Once the desktop is chosen, asks capenc which codecs NVENC lists on its
+/// capture GPU (`capenc::nvenc_codecs`, once per GPU in this process) and
+/// moves this sign-in to the codec its request resolves to among them, so
+/// Auto on a GPU without an AV1 encoder starts with HEVC instead of failing
+/// AV1 first (#555). `base` is the configuration the request was first
+/// resolved against. Without an answer nothing changes: the encoder's own
+/// fallback decides, as before.
+async fn measure_capture_gpu_codecs(
+    base: &Config,
+    response: &AuthResponse,
+    lease: &crate::session::lifecycle::SessionLease,
+    session_log_id: &CorrelationId,
+    session: &mut Config,
+) {
+    let Some(request) = response.initial_video.as_ref() else {
+        return;
+    };
+    if session.session_encoder() == EncoderRequest::SoftwareH264
+        || session.codec_pinned
+        || session.variant_pinned
+    {
+        return;
+    }
+    let Some(binary) = session.resolve_capenc_binary() else {
+        return;
+    };
+    let Some(probe) = nvenc_probe_config(
+        session,
+        binary,
+        &lease.execution,
+        lease.metadata.wayland.as_ref(),
+        session_log_id,
+    ) else {
+        info!(
+            target: CAPENC,
+            "the Wayland hand-off names no encoder GPU; the NVENC codec probe is skipped and the encoder's own fallback decides"
+        );
+        return;
+    };
+    let started = std::time::Instant::now();
+    let found = match capenc::nvenc_codecs(&probe).await {
+        Ok(found) => found,
+        Err(error) => {
+            info!(
+                target: CAPENC,
+                %error,
+                took_ms = started.elapsed().as_millis(),
+                "NVENC codec probe did not answer; the encoder's own fallback decides"
+            );
+            return;
+        }
+    };
+    info!(
+        target: CAPENC,
+        gpu = found.gpu.as_deref().unwrap_or("unknown"),
+        codecs = %found
+            .codecs
+            .iter()
+            .map(|codec| codec.token())
+            .collect::<Vec<_>>()
+            .join(","),
+        cached = found.cached,
+        took_ms = started.elapsed().as_millis(),
+        "NVENC encoder codecs on the capture GPU"
+    );
+    let Some((unmeasured, codec, chroma)) =
+        base.hardware_codec_choice(request, arcen_media::CodecSet::from_slice(&found.codecs))
+    else {
+        return;
+    };
+    // Only the host's own first choice moves; a codec another rule already
+    // changed for this session stays.
+    if session.codec == unmeasured.token() {
+        info!(
+            target: CAPENC,
+            requested_codec = %session.codec,
+            selected_codec = codec.token(),
+            "the capture GPU's NVENC does not list the requested codec; starting with the next codec instead"
+        );
+        session.codec = codec.token().to_string();
+        session.chroma = chroma.token().to_string();
+    }
+}
+
+/// The capenc configuration the NVENC codec probe of a desktop runs with:
+/// the session's own `execution` context with the hand-off its capture is
+/// given (`wayland`, for a Wayland desktop), so the probe opens exactly the GPU the capture will. A Wayland
+/// session's encoder GPU arrives only with its capture hand-off
+/// ([`follow_wayland_outputs`]); when that hand-off names none (and no
+/// operator CUDA device does), which GPU capture will use is not known, so
+/// there is no probe (`None`).
+fn nvenc_probe_config(
+    session: &Config,
+    binary: std::path::PathBuf,
+    execution: &crate::session::identity::UserExecution,
+    wayland: Option<&crate::session::wayland::WaylandAgentReady>,
+    session_log_id: &CorrelationId,
+) -> Option<capenc::CapencConfig> {
+    let mut execution = execution.clone();
+    if let Some(ready) = wayland {
+        follow_wayland_outputs(&mut execution, ready, None);
+    }
+    let probe = session.capenc_config(
+        binary,
+        Some(execution),
+        session_log_id.clone(),
+        arcen_protocol::messages::CursorMode::Local,
+    );
+    if wayland.is_some() && capenc::named_capture_gpu(&probe).is_none() {
+        return None;
+    }
+    Some(probe)
+}
+
 /// The session configuration of a sign-in attached to a dedicated Xorg
 /// desktop of `depth`, resolved again from its request: a plan deeper than
 /// the desktop is served visibly as Auto.
@@ -1920,6 +2055,20 @@ fn config_on_attached_desktop(
 ) -> Result<Config, String> {
     let mut attached = config.clone();
     attached.attached_desktop_depth = Some(depth);
+    config_with_initial_video_request_as(&attached, response, multi_monitor)
+}
+
+/// The session configuration of a sign-in attached to a headless Wayland
+/// desktop composed in `composition`, resolved again from its request: a
+/// ten-bit plan on an SDR-composed desktop is served visibly as Auto.
+fn config_on_attached_wayland_desktop(
+    config: &Config,
+    response: &AuthResponse,
+    composition: arcen_media::video::compositor_fidelity::DesktopComposition,
+    multi_monitor: bool,
+) -> Result<Config, String> {
+    let mut attached = config.clone();
+    attached.attached_wayland_composition = Some(composition);
     config_with_initial_video_request_as(&attached, response, multi_monitor)
 }
 
@@ -2187,6 +2336,7 @@ fn launcher_error_reason_class(error: &LauncherError) -> &'static str {
     match error {
         LauncherError::BinaryUnavailable => "binary_unavailable",
         LauncherError::Rejected => "rejected",
+        LauncherError::AuthUnavailable => "auth_unavailable",
         LauncherError::Protocol => "protocol_error",
         LauncherError::Timeout => "timeout",
         LauncherError::Io(_) => "io_error",
@@ -2228,7 +2378,7 @@ fn record_desktop_failure(
     error: &LifecycleError,
 ) {
     let reason_class = match error {
-        LifecycleError::Busy => "desktop_busy",
+        LifecycleError::Busy => DesktopBusyRefusal::PersistentSessionOwned.reason_class(),
         LifecycleError::Launcher(error) => launcher_error_reason_class(error),
         LifecycleError::TimezoneLease => "timezone_lease_failed",
         LifecycleError::ResumeAuthority => "resume_authority_failed",
@@ -2244,6 +2394,69 @@ fn record_desktop_failure(
         }
         _ => None,
     };
+    record_desktop_refusal(
+        emitter,
+        session_log_id,
+        remote_host,
+        username,
+        reason_class,
+        service,
+    );
+}
+
+/// Records a sign-in refused because another Deck holds the session slot,
+/// at every profile (ADR 0025 §11): `SESSION_HANDOVER` (`remote_busy`, an
+/// Arcen client attached) for the authenticated account, and the desktop
+/// failure (`session_busy`). A connection to a Pier that authenticates
+/// nobody (`auth_mode` none, `authenticated` is `None`) is no sign-in: it
+/// gets the error line only, never `SESSION_AUTH_FAIL`.
+fn record_session_busy(
+    emitter: &LifecycleEmitter,
+    session_log_id: &CorrelationId,
+    remote_host: &str,
+    authenticated: Option<(&crate::session::identity::UserIdentity, bool)>,
+) {
+    use arcen_session::session_handover::{HandoverRefusal, RemoteClient};
+    let refusal = HandoverRefusal::Busy(RemoteClient::Arcen);
+    if let Some((identity, deck_switch)) = authenticated {
+        super::account_switch::Requester {
+            identity,
+            session_log_id,
+            remote_host,
+            emitter,
+            deck_switch,
+        }
+        .record(refusal.reason(), Some(RemoteClient::Arcen));
+    }
+    let reason_class = DesktopBusyRefusal::AnotherDeckAttached.reason_class();
+    match authenticated {
+        Some((identity, _)) => record_desktop_refusal(
+            emitter,
+            session_log_id.clone(),
+            remote_host,
+            identity.username.as_str(),
+            reason_class,
+            None,
+        ),
+        None => error!(
+            target: SESSION,
+            reason_class,
+            "a connection without authentication got no desktop"
+        ),
+    }
+}
+
+/// The record of a sign-in that got no desktop: an error line and
+/// `SESSION_AUTH_FAIL` (stage `desktop`) with the reason class, and the
+/// other remote-desktop service the refusal names, if any.
+fn record_desktop_refusal(
+    emitter: &LifecycleEmitter,
+    session_log_id: CorrelationId,
+    remote_host: &str,
+    username: &str,
+    reason_class: &'static str,
+    service: Option<&arcen_session::console_session::ForeignService>,
+) {
     error!(
         target: SESSION,
         %username,
@@ -2547,7 +2760,7 @@ where
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) => {
             warn!(target: AUTH, "PAM operation semaphore closed");
-            send_auth_result(sink, false, "Authentication failed").await;
+            send_auth_result(sink, false, SIGN_IN_SERVICE_UNAVAILABLE).await;
             emit_session_auth_fail(
                 emitter,
                 session_log_id,
@@ -2558,8 +2771,10 @@ where
             return Err(());
         }
         Err(_) => {
+            // Every PAM slot is held by a check that has not finished: the
+            // sign-in service is not answering (#562).
             warn!(target: AUTH, "PAM operation capacity exhausted");
-            send_auth_result(sink, false, "Authentication failed").await;
+            send_auth_result(sink, false, SIGN_IN_SERVICE_UNAVAILABLE).await;
             emit_session_auth_fail(
                 emitter,
                 session_log_id,
@@ -2574,7 +2789,7 @@ where
         Some(binary) => binary,
         None => {
             warn!(target: AUTH, "privileged session-launcher binary is unavailable");
-            send_auth_result(sink, false, "Authentication failed").await;
+            send_auth_result(sink, false, SIGN_IN_SERVICE_UNAVAILABLE).await;
             emit_session_auth_fail(
                 emitter,
                 session_log_id,
@@ -2589,7 +2804,7 @@ where
         Some(binary) => binary,
         None => {
             warn!(target: AUTH, "session-agent binary is unavailable");
-            send_auth_result(sink, false, "Authentication failed").await;
+            send_auth_result(sink, false, SIGN_IN_SERVICE_UNAVAILABLE).await;
             emit_session_auth_fail(
                 emitter,
                 session_log_id,
@@ -2612,6 +2827,8 @@ where
         agent_binary,
         desktop: cfg.desktop_session.clone(),
         default_desktop: cfg.default_desktop.clone(),
+        default_desktop_from: cfg.default_desktop_from.clone(),
+        login_display: cfg.effective_login_display().display,
         deskside: cfg.deskside.clone(),
         desk_privacy: cfg.desk_privacy,
         provider: cfg.desktop_provider,
@@ -2640,7 +2857,7 @@ where
     match launcher_result {
         Err(_) => {
             warn!(target: AUTH, %username, service = %cfg.pam_service, "PAM authentication timed out");
-            send_auth_result(sink, false, "Authentication failed").await;
+            send_auth_result(sink, false, launcher_failure_reason(None)).await;
             emit_session_auth_fail(
                 emitter,
                 session_log_id,
@@ -2842,7 +3059,7 @@ where
         }
         Ok(Err(error)) => {
             warn!(target: AUTH, %username, service = %cfg.pam_service, %error, "PAM authentication error");
-            send_auth_result(sink, false, "Authentication failed").await;
+            send_auth_result(sink, false, launcher_failure_reason(Some(&error))).await;
             emit_session_auth_fail(
                 emitter,
                 session_log_id,
@@ -3024,23 +3241,25 @@ fn served_stream_pipeline_for_backend(
     )
 }
 
-/// What the Deck is told when its ten-bit request reattached to an
-/// eight-bit Xorg desktop: Auto, the stable `eight_bit_source` token, and
-/// the two things the user can do about it.
-fn desktop_depth_served_pipeline(
+/// What the Deck is told, right after the hello, when this sign-in's plan
+/// served less than it asked for before any capture started: the served
+/// pipeline with the stable reason and, when someone can act on it, the
+/// remedy (`eight_bit_source` on a desktop started at eight bits,
+/// `sdr_source` for HDR on an SDR Xorg desktop, a Wayland record's gap).
+fn served_downgrade_message(
     cfg: &Config,
+    served: &arcen_protocol::messages::ServedStreamPipeline,
+    backend: Option<arcen_media::video::AcceleratorClass>,
 ) -> Option<arcen_protocol::messages::ServedPipelineMsg> {
-    cfg.desktop_depth_downgraded.then(|| {
-        arcen_protocol::messages::ServedPipelineMsg::new(
-            arcen_protocol::messages::ServedStreamPipeline::Auto,
-            "hardware",
-            Some(
-                arcen_media::video::AdmissionReason::EightBitSource
-                    .token()
-                    .to_owned(),
-            ),
-        )
-        .with_detail(arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL)
+    let downgrade = cfg.served_downgrade.as_ref()?;
+    let message = arcen_protocol::messages::ServedPipelineMsg::new(
+        served.clone(),
+        backend.map_or("unknown", arcen_media::video::AcceleratorClass::token),
+        Some(downgrade.reason.clone()),
+    );
+    Some(match downgrade.detail {
+        Some(detail) => message.with_detail(detail),
+        None => message,
     })
 }
 
@@ -4630,7 +4849,17 @@ async fn run_ws(
     {
         Some(permit) => Some(permit),
         None => {
-            warn!(target: SESSION, "rejecting authenticated client: shared display is busy");
+            record_session_busy(
+                &emitter,
+                &session_log_id,
+                &remote_host,
+                authenticated.as_ref().map(|authenticated| {
+                    (
+                        &authenticated.launcher.identity,
+                        authenticated.response.account_switch_v1,
+                    )
+                }),
+            );
             send_critical_control(
                 &mut ws,
                 close_with_reason(SESSION_BUSY_REASON),
@@ -5156,6 +5385,52 @@ async fn run_ws(
                         }
                     }
                 }
+                // A headless Wayland desktop's colour state is fixed by the
+                // sign-in that started it: a ten-bit request on a desktop
+                // composed in SDR (started by Auto, or by several displays)
+                // is resolved again and served visibly as Auto, never handed
+                // to a wide capture that finds no wide format.
+                authenticated_config.attached_wayland_composition = lease
+                    .metadata
+                    .wayland
+                    .as_ref()
+                    .and_then(|ready| ready.composition);
+                if let Some(composition) = authenticated_config.attached_wayland_composition {
+                    info!(
+                        target: SESSION,
+                        username = %response.username,
+                        session_id = %lease.metadata.session_id,
+                        reconnected = lease.metadata.reconnected,
+                        desktop_composition = composition.token(),
+                        "attached to a headless Wayland desktop"
+                    );
+                    if authenticated_config.exceeds_desktop_composition(composition) {
+                        match config_on_attached_wayland_desktop(
+                            &cfg,
+                            &response,
+                            composition,
+                            lease.metadata.multi_monitor_plan.is_some(),
+                        ) {
+                            Ok(config) => {
+                                let caps = authenticated_config.capture_refresh_caps.clone();
+                                authenticated_config = config.with_capture_refresh_caps(caps);
+                            }
+                            Err(error) => {
+                                warn!(
+                                    target: AUTH,
+                                    %error,
+                                    "the video request could not be resolved for this SDR-composed Wayland desktop"
+                                );
+                                send_session_setup_refusal(
+                                    &mut ws,
+                                    &SetupRefusal::video_request(error),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
                 // A joined console is unlocked by its launcher, only once the
                 // desk is private again (ADR 0025): never before.
                 let unlocked = if lease.metadata.console {
@@ -5192,6 +5467,14 @@ async fn run_ws(
                     "authenticated",
                     LIFECYCLES.authenticated(&lease.metadata.session_id),
                 );
+                measure_capture_gpu_codecs(
+                    &cfg,
+                    &response,
+                    &lease,
+                    &session_log_id,
+                    &mut authenticated_config,
+                )
+                .await;
                 session_config = authenticated_config;
                 (Some(response), Some(lease))
             }
@@ -5452,12 +5735,13 @@ async fn run_ws(
                     ResumeErrorCode::InternalFailure,
                 )
                 .await;
-                if let Some(resources) = display_resources.as_mut() {
-                    resources.restore().await;
-                }
-                if let Some(lease) = session_lease.take() {
-                    lease.terminate().await;
-                }
+                let pier_stopping = *shutdown.borrow();
+                leave_created_desktop_before_attachment(
+                    session_lease.take(),
+                    display_resources.as_mut(),
+                    pier_stopping,
+                )
+                .await;
                 return;
             }
         }
@@ -5481,27 +5765,31 @@ async fn run_ws(
         {
             if let Some(lease) = session_lease.take() {
                 if resume_setup.is_some() {
-                    if let Ok(active) = active_session_id(&lease.metadata) {
-                        if let Err(error) = session_registry.resume().begin_drain(&active) {
+                    let active = active_session_id(&lease.metadata).ok();
+                    if let Some(active) = &active {
+                        if let Err(error) = session_registry.resume().begin_drain(active) {
                             tracing::error!(
                                 target: SESSION,
                                 ?error,
                                 "initial resume slot drain failed"
                             );
                         }
-                        if let Some(resources) = display_resources.as_mut() {
-                            resources.restore().await;
-                        }
-                        lease.terminate().await;
-                        if let Err(error) = session_registry.resume().complete_drain(&active) {
+                    }
+                    let pier_stopping = *shutdown.borrow();
+                    leave_created_desktop_before_attachment(
+                        Some(lease),
+                        display_resources.as_mut(),
+                        pier_stopping,
+                    )
+                    .await;
+                    if let Some(active) = &active {
+                        if let Err(error) = session_registry.resume().complete_drain(active) {
                             tracing::error!(
                                 target: SESSION,
                                 ?error,
                                 "initial resume slot drain completion failed"
                             );
                         }
-                    } else {
-                        lease.terminate().await;
                     }
                 } else {
                     if let Some(resources) = display_resources.as_mut() {
@@ -5720,8 +6008,12 @@ fn multi_monitor_attachment_must_terminate_desktop(
         })
 }
 
-/// The shared class of a terminal (not resume-held) attachment end.
-fn terminal_attachment_end(reason: SessionEndReason) -> TerminalAttachmentEnd {
+/// The shared class of a terminal (not resume-held) attachment end. A Pier
+/// that is stopping ends its desktops, whatever ended the attachment.
+fn terminal_attachment_end(reason: SessionEndReason, pier_stopping: bool) -> TerminalAttachmentEnd {
+    if pier_stopping {
+        return TerminalAttachmentEnd::PierStopping;
+    }
     match reason {
         SessionEndReason::ClientClosed => TerminalAttachmentEnd::ClientClosed,
         SessionEndReason::MediaEnded => TerminalAttachmentEnd::HostMediaFailure,
@@ -5729,22 +6021,93 @@ fn terminal_attachment_end(reason: SessionEndReason) -> TerminalAttachmentEnd {
     }
 }
 
-/// Whether a desktop created for a resumable attachment outlives its
-/// terminal end (shared `created_desktop_after_end`), unless the end proves
-/// a freshly committed multi-monitor plan cannot be served
-/// ([`multi_monitor_attachment_must_terminate_desktop`]).
-fn created_desktop_kept_after(
-    end: AttachmentEnd,
-    ever_usable: bool,
-    committed_multi_monitor_plan: Option<&LinuxTopologyPlan>,
-) -> bool {
-    created_desktop_after_end(terminal_attachment_end(end.reason))
-        == CreatedDesktopAfterEnd::KeepForSignIn
-        && !multi_monitor_attachment_must_terminate_desktop(
-            end.reached_usable,
-            ever_usable,
-            committed_multi_monitor_plan,
-        )
+/// What a resumable session has learned about letting go of the desktop it
+/// created; the decision itself is the shared `created_desktop_after`.
+///
+/// Every attachment end records whether the committed plan proved
+/// unservable ([`multi_monitor_attachment_must_terminate_desktop`]) and the
+/// departure so far; a hold that ends unresumed replaces only the departure,
+/// so it can never undo that proof (a pre-usable loss on a fresh Xorg
+/// multi-monitor plan still ends the desktop when its hold runs out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CreatedDesktopFate {
+    departure: CreatedDesktopDeparture,
+    reason_class: &'static str,
+    committed_plan_unservable: bool,
+}
+
+impl CreatedDesktopFate {
+    /// After an attachment ended (terminal, or a loss held or not).
+    fn after_attachment(
+        end: AttachmentEnd,
+        ever_usable: bool,
+        committed_multi_monitor_plan: Option<&LinuxTopologyPlan>,
+        pier_stopping: bool,
+    ) -> Self {
+        Self {
+            departure: CreatedDesktopDeparture::Attachment(terminal_attachment_end(
+                end.reason,
+                pier_stopping,
+            )),
+            reason_class: end.reason.reason_class(),
+            committed_plan_unservable: multi_monitor_attachment_must_terminate_desktop(
+                end.reached_usable,
+                ever_usable,
+                committed_multi_monitor_plan,
+            ),
+        }
+    }
+
+    /// The hold for the Deck's resume ended unresumed.
+    fn hold_ended(&mut self, end: ResumeHoldEnd) {
+        self.departure = CreatedDesktopDeparture::Hold(end);
+        self.reason_class = end.token();
+    }
+
+    fn keeps_desktop(self) -> bool {
+        created_desktop_after(self.departure, self.committed_plan_unservable)
+            == CreatedDesktopAfterEnd::KeepForSignIn
+    }
+}
+
+/// Leaves the desktop of a resumable sign-in that ends before its
+/// attachment starts (the grant could not be issued, or the Deck went before
+/// it heard the result): locked and kept for the next sign-in, as without
+/// the resume opt-in, unless the Pier is stopping (shared
+/// `created_desktop_after_end`). The lock comes before the display (and the
+/// session slot) is given back.
+async fn leave_created_desktop_before_attachment(
+    lease: Option<SessionLease>,
+    display: Option<&mut HeldDisplayResources>,
+    pier_stopping: bool,
+) {
+    let kept = created_desktop_after(
+        CreatedDesktopDeparture::Attachment(if pier_stopping {
+            TerminalAttachmentEnd::PierStopping
+        } else {
+            TerminalAttachmentEnd::Other
+        }),
+        false,
+    ) == CreatedDesktopAfterEnd::KeepForSignIn;
+    if kept {
+        if let Some(lease) = lease.as_ref() {
+            lock_created_desktop(
+                lease,
+                arcen_session::desktop_session::lock::CreatedDetach::KeptForSignIn,
+            )
+            .await;
+        }
+    }
+    if let Some(resources) = display {
+        resources.restore().await;
+    }
+    if let Some(lease) = lease {
+        if kept {
+            lease.disconnect();
+        } else {
+            lease.terminate().await;
+        }
+    }
 }
 
 /// How a non-resumable attachment left a desktop the Pier created: taken
@@ -5970,8 +6333,9 @@ async fn run_resumable_session(
     // the hold ends if it ends without a resume (`RESUME_HOLD_ENDED`).
     let mut held_since: Option<std::time::Instant> = None;
     let mut hold_end = ResumeHoldEnd::OwnerFailed;
-    // Whether the desktop outlives a terminal end (a host media failure).
-    let mut keep_desktop = false;
+    // What the desktop's fate rests on once the session lets go of it
+    // (shared `created_desktop_after`).
+    let mut fate;
     'session: loop {
         let end = run_attachment(
             ws,
@@ -6044,14 +6408,27 @@ async fn run_resumable_session(
             if end.reached_usable {
                 lease.mark_multi_monitor_ever_usable();
             }
-            keep_desktop = created_desktop_kept_after(
+            fate = CreatedDesktopFate::after_attachment(
                 end,
                 lease.multi_monitor_ever_usable(),
                 lease.metadata.multi_monitor_plan.as_ref(),
+                *shutdown.borrow(),
             );
             break;
         }
 
+        // A loss the Pier cannot hold for the resume ends like any other
+        // attachment; one it holds keeps what this attachment proved about
+        // the committed plan for when the hold ends.
+        if end.reached_usable {
+            lease.mark_multi_monitor_ever_usable();
+        }
+        fate = CreatedDesktopFate::after_attachment(
+            end,
+            lease.multi_monitor_ever_usable(),
+            lease.metadata.multi_monitor_plan.as_ref(),
+            *shutdown.borrow(),
+        );
         let loss_observed_at = end
             .transport_loss_observed_at
             .expect("resumable transport loss records its observation time");
@@ -6449,7 +6826,9 @@ async fn run_resumable_session(
             &lease.metadata.username,
             remote_host,
         );
+        fate.hold_ended(hold_end);
     }
+    let keep_desktop = fate.keeps_desktop();
     log_lifecycle(
         &lease.metadata.session_id,
         "ended",
@@ -6485,7 +6864,8 @@ async fn run_resumable_session(
     if keep_desktop {
         tracing::info!(
             target: SESSION,
-            "the attachment ended on a host media failure; the desktop is kept for the next sign-in"
+            reason_class = fate.reason_class,
+            "the attachment ended; the desktop is kept, locked, for the next sign-in"
         );
         lease.disconnect();
     } else {
@@ -7124,7 +7504,10 @@ async fn run_attachment(
                 carrier,
                 &media_for_capability,
                 &negotiated_media,
-                fps_stepdown.map(|step| step.reason),
+                multi_monitor::session_degradation(
+                    cfg.served_downgrade.as_ref(),
+                    fps_stepdown.as_ref(),
+                ),
             ) {
                 Ok(capability) => capability,
                 Err(error) => {
@@ -9236,14 +9619,16 @@ async fn run_attachment(
         clipboard_queue.close();
     }
     let (ctrl_tx, ctrl_rx) = ControlSender::channel(CONTROL_CHANNEL_CAPACITY);
-    if let Some(message) = desktop_depth_served_pipeline(&cfg) {
+    if let Some(message) =
+        served_downgrade_message(&cfg, &active_served_pipeline, active_aggregate_backend)
+    {
         match serde_json::to_string(&message) {
             Ok(text) => {
                 if !ctrl_tx
                     .send_required(Message::Text(text), "served_pipeline")
                     .await
                 {
-                    warn!(target: MEDIA, "the Deck could not be told this desktop serves eight bits only");
+                    warn!(target: MEDIA, reason = message.reason.as_deref().unwrap_or_default(), "the Deck could not be told why its preset was served as another");
                 }
             }
             Err(error) => warn!(target: MEDIA, %error, "served_pipeline could not be encoded"),
@@ -11011,17 +11396,32 @@ async fn run_attachment(
                 }
             }
             _ = guest_check.tick(), if console_joined.is_some() => {
-                use arcen_session::console_session::{other_product_started, ConsoleRefusal};
-                let refusal = if console_guest {
+                use arcen_session::console_session::{
+                    other_product_started, ConsoleNotice, ConsoleRefusal,
+                };
+                let notice: ConsoleNotice = if console_guest {
                     let Some(device) = crate::session::console::another_products_client().await else {
                         continue;
                     };
+                    // Named as the launcher's own refusals of this desktop
+                    // name it (#567).
+                    let service = match console_joined.as_deref() {
+                        Some(joined) => crate::session::console::session_fact(joined)
+                            .await
+                            .map(|fact| crate::session::console::foreign_service(&fact)),
+                        None => None,
+                    };
+                    let notice = ConsoleNotice::naming(ConsoleRefusal::InUseOtherProduct, service);
+                    let service = notice.service();
                     error!(
                         target: SESSION,
                         %device,
+                        pam_service = service.and_then(|s| s.pam_service()).unwrap_or("unknown"),
+                        unit = service.and_then(|s| s.unit()).unwrap_or("unknown"),
+                        process = service.and_then(|s| s.process()).unwrap_or("unknown"),
                         "another remote-desktop product's client connected to this desktop; the attachment ends"
                     );
-                    ConsoleRefusal::InUseOtherProduct
+                    notice
                 } else {
                     // An unreadable logind concludes nothing.
                     let Ok(sessions) = crate::session::console::read_sessions().await else {
@@ -11039,11 +11439,11 @@ async fn run_attachment(
                         target: SESSION,
                         "another remote-desktop product started its own desktop on the console; the attachment ends and the session is kept"
                     );
-                    ConsoleRefusal::OtherProductStarted
+                    ConsoleRefusal::OtherProductStarted.into()
                 };
-                let reason = refusal.deck_reason();
+                let reason = notice.deck_reason();
                 if ctrl_tx
-                    .send_required(close_with_reason(reason), "console_taken_over_close")
+                    .send_required(close_with_reason(&reason), "console_taken_over_close")
                     .await
                 {
                     let _ = ctrl_tx.barrier().await;
@@ -14239,22 +14639,45 @@ mod tests {
     }
 
     #[test]
-    fn only_a_depth_downgrade_tells_the_deck_how_to_get_a_ten_bit_desktop() {
-        assert!(desktop_depth_served_pipeline(&Config::default()).is_none());
-        let downgraded = Config {
-            desktop_depth_downgraded: true,
+    fn only_a_plan_downgrade_tells_the_deck_why_after_the_hello() {
+        use arcen_protocol::messages::{ServedStreamPipeline, SDR_DESKTOP_DETAIL};
+        let hardware = Some(arcen_media::video::AcceleratorClass::Hardware);
+        assert!(served_downgrade_message(
+            &Config::default(),
+            &ServedStreamPipeline::Grading,
+            hardware
+        )
+        .is_none());
+        let sdr_desktop = Config {
+            served_downgrade: Some(crate::cli::ServedDowngrade {
+                reason: "sdr_source".to_owned(),
+                detail: Some(SDR_DESKTOP_DETAIL),
+            }),
             ..Config::default()
         };
-        let message = desktop_depth_served_pipeline(&downgraded).expect("the Deck is told");
+        let message =
+            served_downgrade_message(&sdr_desktop, &ServedStreamPipeline::Grading, hardware)
+                .expect("the Deck is told");
+        assert_eq!(message.served, ServedStreamPipeline::Grading);
+        assert_eq!(message.backend, "hardware");
+        assert_eq!(message.reason.as_deref(), Some("sdr_source"));
+        assert_eq!(message.detail.as_deref(), Some(SDR_DESKTOP_DETAIL));
+
+        let wayland_gap = Config {
+            served_downgrade: Some(crate::cli::ServedDowngrade {
+                reason: "compositor_lacks_hdr_screencast".to_owned(),
+                detail: None,
+            }),
+            ..Config::default()
+        };
+        let message = served_downgrade_message(&wayland_gap, &ServedStreamPipeline::Auto, None)
+            .expect("the Deck is told");
+        assert_eq!(message.backend, "unknown");
         assert_eq!(
-            message.served,
-            arcen_protocol::messages::ServedStreamPipeline::Auto
+            message.reason.as_deref(),
+            Some("compositor_lacks_hdr_screencast")
         );
-        assert_eq!(message.reason.as_deref(), Some("eight_bit_source"));
-        assert_eq!(
-            message.detail.as_deref(),
-            Some(arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL)
-        );
+        assert_eq!(message.detail, None);
     }
 
     #[test]
@@ -16001,6 +16424,34 @@ mod tests {
         ));
     }
 
+    fn kept_after(
+        end: AttachmentEnd,
+        ever_usable: bool,
+        plan: Option<&LinuxTopologyPlan>,
+        pier_stopping: bool,
+    ) -> bool {
+        CreatedDesktopFate::after_attachment(end, ever_usable, plan, pier_stopping).keeps_desktop()
+    }
+
+    fn kept_after_hold(
+        end: AttachmentEnd,
+        ever_usable: bool,
+        plan: Option<&LinuxTopologyPlan>,
+        hold_end: ResumeHoldEnd,
+    ) -> bool {
+        let mut fate = CreatedDesktopFate::after_attachment(end, ever_usable, plan, false);
+        fate.hold_ended(hold_end);
+        fate.keeps_desktop()
+    }
+
+    fn held_loss(reached_usable: bool) -> AttachmentEnd {
+        AttachmentEnd {
+            reason: SessionEndReason::TransportError,
+            transport_loss_observed_at: Some(MonotonicMillis::new(1_000)),
+            reached_usable,
+        }
+    }
+
     #[test]
     fn a_resumable_attachment_ended_by_media_keeps_its_created_desktop() {
         let usable = |reason| AttachmentEnd {
@@ -16010,29 +16461,101 @@ mod tests {
         };
         // A resize or capture replacement that could not continue ended the
         // GNOME session with it (e2e8-wayland-windowed-resize); it is kept.
-        assert!(created_desktop_kept_after(
+        assert!(kept_after(
             usable(SessionEndReason::MediaEnded),
             true,
-            None
-        ));
-        // An explicit disconnect still ends a created desktop, as documented.
-        assert!(!created_desktop_kept_after(
-            usable(SessionEndReason::ClientClosed),
-            true,
-            None
-        ));
-        assert!(!created_desktop_kept_after(
-            usable(SessionEndReason::ProtocolError),
-            true,
-            None
+            None,
+            false
         ));
         // A freshly committed Xorg multi-monitor plan that never served is
         // still not kept: it would fail the same way on every sign-in.
         let plan = three_head_topology_plan();
-        assert!(!created_desktop_kept_after(
+        assert!(!kept_after(
             AttachmentEnd::terminal(SessionEndReason::MediaEnded),
             false,
-            Some(&plan)
+            Some(&plan),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_resume_deck_that_quits_keeps_its_created_desktop() {
+        let usable = |reason| AttachmentEnd {
+            reason,
+            transport_loss_observed_at: None,
+            reached_usable: true,
+        };
+        // #594: a Deck app (resume opted in) that quit ended the GNOME
+        // (Wayland) desktop it had signed in to, its applications with it.
+        for reason in [
+            SessionEndReason::ClientClosed,
+            SessionEndReason::ProtocolError,
+            SessionEndReason::InputLost,
+            SessionEndReason::TransportError,
+            SessionEndReason::HostShutdown,
+        ] {
+            assert!(kept_after(usable(reason), true, None, false), "{reason:?}");
+        }
+        // A Pier that stops ends its desktops, whatever ended the attachment.
+        assert!(!kept_after(
+            usable(SessionEndReason::ClientClosed),
+            true,
+            None,
+            true
+        ));
+    }
+
+    #[test]
+    fn a_resume_hold_that_ends_unresumed_keeps_its_created_desktop() {
+        // #594: the reconnect window running out ended the desktop the hold
+        // had locked for its Deck.
+        for hold_end in [
+            ResumeHoldEnd::WindowExpired,
+            ResumeHoldEnd::ResumeRefused,
+            ResumeHoldEnd::OwnerFailed,
+        ] {
+            assert!(
+                kept_after_hold(held_loss(true), true, None, hold_end),
+                "{hold_end:?}"
+            );
+        }
+        for hold_end in [
+            ResumeHoldEnd::NativeSessionEnded,
+            ResumeHoldEnd::PierStopping,
+        ] {
+            assert!(
+                !kept_after_hold(held_loss(true), true, None, hold_end),
+                "{hold_end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hold_that_runs_out_never_keeps_a_committed_plan_that_never_served() {
+        // A transport loss before a fresh DedicatedXorg multi-monitor plan
+        // ever served is held for the resume; when the hold ends unresumed
+        // the desktop must still end, or every reconnect rejoins the broken
+        // plan (`multi_monitor_attachment_must_terminate_desktop`).
+        let plan = three_head_topology_plan();
+        for hold_end in [
+            ResumeHoldEnd::WindowExpired,
+            ResumeHoldEnd::ResumeRefused,
+            ResumeHoldEnd::OwnerFailed,
+            ResumeHoldEnd::Console(
+                arcen_session::console_session::detached_hold::HoldEnd::DeskTookOver,
+            ),
+        ] {
+            assert!(
+                !kept_after_hold(held_loss(false), false, Some(&plan), hold_end),
+                "{hold_end:?}"
+            );
+        }
+        // The same plan, once it has served, is kept like any other desktop.
+        assert!(kept_after_hold(
+            held_loss(false),
+            true,
+            Some(&plan),
+            ResumeHoldEnd::WindowExpired
         ));
     }
 
@@ -19046,6 +19569,7 @@ mod tests {
         let samples = [
             LauncherError::BinaryUnavailable,
             LauncherError::Rejected,
+            LauncherError::AuthUnavailable,
             LauncherError::Protocol,
             LauncherError::Timeout,
             LauncherError::PamInitialization,
@@ -19083,6 +19607,44 @@ mod tests {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
         }
+    }
+
+    #[test]
+    fn only_a_refused_credential_or_account_tells_the_deck_its_password_was_wrong() {
+        for error in [
+            LauncherError::Rejected,
+            LauncherError::Console(
+                arcen_session::console_session::ConsoleRefusal::AccountDenied.into(),
+            ),
+        ] {
+            assert_eq!(launcher_failure_reason(Some(&error)), AUTH_FAILED_REASON);
+            assert_eq!(
+                throttle_outcome::<()>(&Ok(Err(error))),
+                AttemptOutcome::Refused
+            );
+        }
+        // A sign-in service that hung (the launcher's own deadline, or the
+        // Pier's), or that could not check, says so and is not counted
+        // (#562).
+        for error in [
+            LauncherError::AuthUnavailable,
+            LauncherError::Timeout,
+            LauncherError::Protocol,
+            LauncherError::PamInitialization,
+            LauncherError::BinaryUnavailable,
+            LauncherError::Io(std::io::Error::other("launcher exited")),
+        ] {
+            assert_eq!(
+                launcher_failure_reason(Some(&error)),
+                SIGN_IN_SERVICE_UNAVAILABLE,
+                "{error}"
+            );
+            assert_eq!(
+                throttle_outcome::<()>(&Ok(Err(error))),
+                AttemptOutcome::Undecided
+            );
+        }
+        assert_eq!(launcher_failure_reason(None), SIGN_IN_SERVICE_UNAVAILABLE);
     }
 
     fn prepared_disclaimer() -> Arc<PreparedDisclaimer> {
@@ -19435,6 +19997,102 @@ mod tests {
         );
     }
 
+    /// A second Deck refused while another holds the session slot is in a
+    /// `logging.level` 0 log (#536): who was refused, and why.
+    #[test]
+    fn a_busy_refusal_is_recorded_at_the_critical_profile() {
+        let buffer: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let runtime = arcen_observability::ObservabilityBuilder::new(
+            arcen_telemetry::TelemetryRole::Host,
+            arcen_telemetry::TelemetryComponent::new("pier").expect("valid component"),
+            arcen_telemetry::TelemetryPlatform::Linux,
+            arcen_telemetry::OperationalProfile::Critical,
+        )
+        .canonical_writer("test", SharedBufferWriter(Arc::clone(&buffer)))
+        .arcen_log(None::<String>)
+        .build()
+        .expect("test observability runtime");
+        let runtime = Arc::new(runtime);
+        let emitter = LifecycleEmitter::new(runtime.handle(), Some("test-host".to_string()));
+        let identity = crate::session::identity::UserIdentity {
+            username: "alice".to_string(),
+            uid: 1002,
+            gid: 1002,
+            supplementary_groups: Vec::new(),
+            home: std::path::PathBuf::from("/home/alice"),
+            shell: std::path::PathBuf::from("/bin/bash"),
+        };
+        record_session_busy(
+            &emitter,
+            &eventlog::random_correlation_id(),
+            "203.0.113.7",
+            Some((&identity, true)),
+        );
+        runtime
+            .handle()
+            .flush(Duration::from_secs(1))
+            .expect("flush sinks");
+        let text = String::from_utf8(buffer.lock().expect("buffer lock").clone())
+            .expect("utf8 canonical output");
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid JSON line"))
+            .collect();
+        let event = |name: &str| {
+            events
+                .iter()
+                .find(|event| event.to_string().contains(name))
+                .unwrap_or_else(|| panic!("{name} at level 0: {text}"))
+                .clone()
+        };
+        let handover = event("SESSION_HANDOVER");
+        assert!(handover.to_string().contains("remote_busy"), "{handover}");
+        assert!(handover.to_string().contains("arcen"), "{handover}");
+        let failed = event("SESSION_AUTH_FAIL");
+        assert!(failed.to_string().contains("session_busy"), "{failed}");
+        assert!(failed.to_string().contains("\"desktop\""), "{failed}");
+    }
+
+    /// With nothing authenticated (`auth_mode` none) a busy refusal is no
+    /// failed sign-in: its error line is kept, `SESSION_AUTH_FAIL` is not.
+    #[test]
+    fn a_busy_refusal_without_authentication_is_no_failed_sign_in() {
+        let buffer: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let runtime = arcen_observability::ObservabilityBuilder::new(
+            arcen_telemetry::TelemetryRole::Host,
+            arcen_telemetry::TelemetryComponent::new("pier").expect("valid component"),
+            arcen_telemetry::TelemetryPlatform::Linux,
+            arcen_telemetry::OperationalProfile::Critical,
+        )
+        .canonical_writer("test", SharedBufferWriter(Arc::clone(&buffer)))
+        .arcen_log(None::<String>)
+        .build()
+        .expect("test observability runtime");
+        let runtime = Arc::new(runtime);
+        let emitter = LifecycleEmitter::new(runtime.handle(), Some("test-host".to_string()));
+        let dispatch = runtime.dispatch();
+        tracing::dispatcher::with_default(&dispatch, || {
+            record_session_busy(
+                &emitter,
+                &eventlog::random_correlation_id(),
+                "203.0.113.7",
+                None,
+            );
+        });
+        runtime
+            .handle()
+            .flush(Duration::from_secs(1))
+            .expect("flush sinks");
+        let text = String::from_utf8(buffer.lock().expect("buffer lock").clone())
+            .expect("utf8 canonical output");
+        assert!(!text.contains("SESSION_AUTH_FAIL"), "{text}");
+        assert!(!text.contains("SESSION_HANDOVER"), "{text}");
+        assert!(
+            text.contains("session_busy"),
+            "the error line is kept: {text}"
+        );
+    }
+
     /// Finding #3 (this round): `unreported_loss_error`'s pure
     /// zero/nonzero decision — the last step of the orderly shutdown
     /// drain — must return `Ok` for a fully-reported drain and an
@@ -19663,7 +20321,56 @@ mod software_resize_tests {
             x11: None,
             cursor_mode: crate::session::wayland::StreamCursorMode::Embedded,
             clipboard: None,
+            composition: None,
         }
+    }
+
+    #[test]
+    fn the_nvenc_probe_of_a_wayland_desktop_opens_the_gpu_its_capture_hand_off_names() {
+        let identity = crate::session::identity::UserIdentity {
+            username: "artist".into(),
+            uid: 1001,
+            gid: 100,
+            supplementary_groups: vec![100],
+            home: "/home/artist".into(),
+            shell: "/bin/bash".into(),
+        };
+        let execution = crate::session::identity::UserExecution::new(
+            identity.clone(),
+            crate::session::identity::SessionEnvironment::build_wayland(
+                &identity,
+                "gnome",
+                None,
+                Vec::<(String, String)>::new(),
+            ),
+        );
+        let sid =
+            CorrelationId::parse_uuid("0f3c3b0e-8a1d-4c55-9e1f-2b7a7d1c5e01".to_string()).unwrap();
+        let probe = |wayland: Option<&WaylandAgentReady>| {
+            nvenc_probe_config(
+                &Config::default(),
+                "arcen-pier".into(),
+                &execution,
+                wayland,
+                &sid,
+            )
+        };
+        // The compositor (and so the encoder) is the second NVIDIA card,
+        // not CUDA's first device.
+        let mut on_second_gpu = ready(1920, 1080, false);
+        on_second_gpu.compositor_gpu_pci = Some("0000:02:00.0".into());
+        on_second_gpu.compositor_gpu_vendor =
+            Some(arcen_media::video::capture_handoff::NVIDIA_PCI_VENDOR);
+        let measured = probe(Some(&on_second_gpu)).expect("the hand-off names the encoder GPU");
+        assert_eq!(
+            capenc::named_capture_gpu(&measured).as_deref(),
+            Some("pci=0000:02:00.0")
+        );
+        // A hand-off that names no encoder GPU leaves capture to CUDA's
+        // choice: nothing is measured, and nothing changes.
+        assert!(probe(Some(&ready(1920, 1080, false))).is_none());
+        // An Xorg desktop is measured with the session's own environment.
+        assert!(probe(None).is_some());
     }
 
     #[test]

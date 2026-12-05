@@ -346,6 +346,56 @@ pub(crate) unsafe fn resolve_output(
     }
 }
 
+/// [`crate::nvenc_output_codecs`]: the codecs NVENC lists on the adapter
+/// that owns the named desktop output, probed once per adapter (its LUID)
+/// in this process. A failed probe is not remembered.
+#[cfg(feature = "nvenc")]
+pub(crate) fn nvenc_output_codecs(
+    adapter_name: &str,
+    adapter_output_index: u32,
+    device_name: &str,
+) -> Result<crate::NvencAdapterCodecs, String> {
+    static PROVED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<arcen_media::VideoCodec>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let selector = OutputSelector {
+        global_output_index: 0,
+        adapter_hint: Some(adapter_name),
+        adapter_output_index: Some(adapter_output_index),
+        device_name: Some(device_name),
+    };
+    unsafe {
+        let resolved = resolve_output(&selector).map_err(|error| error.message())?;
+        let desc = resolved
+            .adapter
+            .GetDesc()
+            .map_err(|error| format!("adapter GetDesc: {error}"))?;
+        let adapter_luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+            | u64::from(desc.AdapterLuid.LowPart);
+        let cached = PROVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&adapter_luid)
+            .cloned();
+        if let Some(codecs) = cached {
+            return Ok(crate::NvencAdapterCodecs {
+                adapter_luid,
+                codecs,
+                cached: true,
+            });
+        }
+        let codecs = crate::nvenc::adapter_encode_codecs(&resolved.adapter)?;
+        PROVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(adapter_luid, codecs.clone());
+        Ok(crate::NvencAdapterCodecs {
+            adapter_luid,
+            codecs,
+            cached: false,
+        })
+    }
+}
+
 /// Result of [`Capture::find_output_device`]: the resolved DXGI output plus
 /// the D3D11 device/context created on the SAME adapter (required for
 /// `DuplicateOutput`), and enough resolved identity (`adapter_name`,

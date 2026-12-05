@@ -50,7 +50,10 @@ from the shared media worker;
 The eight-bit Metal layer renders an Auto frame the moment it arrives
 (display sync on, the pacer keeps only the newest; one drawable in flight,
 two where the measured submission-to-glass time exceeds a refresh because
-the system composes the layer, `arcen_media::NewestPresentDepth`; a frame
+the system composes the layer, three past two refreshes unless the stream
+outruns the display or `nextDrawable` waited, `arcen_media::NewestPresentDepth`;
+pictures in flight and a waiting frame are reported to session health as
+in flight; a frame
 waiting for a slot goes the moment a presented handler frees one, from the
 presenter's slot thread, and the `CVDisplayLink` tick is the retry path),
 and no preset tears: Speed

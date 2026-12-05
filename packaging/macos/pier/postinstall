@@ -17,6 +17,11 @@ fail() {
   arcen_log "$*" >&2
 }
 
+# Checked first, before anything here touches a file, and reported last, so a
+# host whose files are not this package's is still started and reachable but
+# the install fails instead of claiming a version it did not lay down.
+PAYLOAD_MISMATCHES="$(arcen_payload_mismatches "$(dirname "$0")/$ARCEN_PAYLOAD_MANIFEST")"
+
 GROUP_ADMIN="admin"
 
 # --- Configuration: the machine's, not a person's --------------------------
@@ -165,6 +170,16 @@ if [ "$(stat -f%Su /dev/console 2>/dev/null)" = "root" ]; then
   fi
 elif [ -z "$AGENT_UIDS" ]; then
   arcen_log "nobody is logged in; each user's desktop agent starts when they log in"
+fi
+
+# Before the note: a host whose files are not this package's is not "installed".
+if [ -n "$PAYLOAD_MISMATCHES" ]; then
+  fail "the installed files are not the ones this package carries:"
+  printf '%s\n' "$PAYLOAD_MISMATCHES" | head -10 | sed 's/^/    /' >&2
+  fail "another version's files were kept. Remove Arcen Pier first, keeping its" \
+    "configuration and host identity, then install this package again:"
+  fail "  sudo \"$ARCEN_PIER_APP/Contents/Resources/uninstall.sh\""
+  exit 1
 fi
 
 cat <<'NOTE'

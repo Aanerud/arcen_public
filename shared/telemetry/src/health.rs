@@ -805,8 +805,11 @@ fn assess_drop(
 /// Decoded frames are counted up to the client's last look at its
 /// presenters ([`QosSample::frames_decoded`]), but at that look a frame
 /// just decoded is still on its way to the presenter, and a presenter on a
-/// composed display keeps a second picture in flight
-/// (`arcen_media::presentation::NewestPresentDepth`). On a busy stream those
+/// composed display keeps a second or third picture in flight
+/// (`arcen_media::presentation::NewestPresentDepth`). Both Decks report
+/// the frames their presenters hold, so those count in the window that
+/// learns their outcome; this allowance covers the hand-over to the
+/// presenter. On a busy stream those
 /// frames are noise; on a still desktop sending three frames a window one of
 /// them read as a third of the stream lost, and raised a critical
 /// presentation alarm on sessions that presented every frame.
@@ -1086,6 +1089,54 @@ impl ContentWindow {
     }
 }
 
+/// What a damage-driven capture source has reported so far, cumulative
+/// since it started: a source that delivers a buffer only when the screen
+/// changed, and now and then one that says it did not (macOS
+/// `ScreenCaptureKit`'s `SCFrameStatus::Idle`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DamageSourceReports {
+    /// Buffers the source delivered, of any kind.
+    pub delivered: u64,
+    /// Positive reports that nothing changed: buffers the source marked
+    /// unchanged, and frames the pipeline compared and found unchanged.
+    pub unchanged: u64,
+    /// Whether the last buffer the source delivered said the screen was
+    /// still. Any other buffer (changed content, a blank or suspended
+    /// stream) clears it.
+    pub last_still: bool,
+}
+
+/// Proves, one health window at a time, that a damage-driven capture source
+/// set its own pace, for [`QosSample::fps_content`].
+///
+/// A window is proven when the source said the screen was still in it, or
+/// when it delivered nothing at all and the last thing it said was that the
+/// screen was still. The second case is a still desktop: `ScreenCaptureKit`
+/// reports `Idle` once after the screen stops changing and then delivers
+/// nothing until it changes again, so a window of a still desktop holds no
+/// buffer at all. Judged as unproven, such a window owed the full target and
+/// a desktop sending its keepalive read as a stall, and went critical about
+/// once a minute.
+///
+/// A source that falls behind a busy screen still delivers changed frames,
+/// which clear the latch until it reports still again; one that stops
+/// delivering in the middle of motion left changed content as its last word,
+/// and stays unproven, so both are still judged against the target.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DamageSourceIdle {
+    last: DamageSourceReports,
+}
+
+impl DamageSourceIdle {
+    /// Consumes one window, given the source's reports so far.
+    pub fn proven(&mut self, now: DamageSourceReports) -> bool {
+        let reported_still = now.unchanged > self.last.unchanged;
+        let quiet_since_still = now.delivered == self.last.delivered && now.last_still;
+        self.last = now;
+        reported_still || quiet_since_still
+    }
+}
+
 /// What a window owes across every output a host captures, each output
 /// judged against its own target ([`outputs_content`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1230,6 +1281,68 @@ mod tests {
         // Taking starts the next window.
         window.record(Some(4));
         assert_eq!(window.take_fps(), Some(4));
+    }
+
+    #[test]
+    fn a_damage_source_quiet_since_it_said_still_proves_a_still_desktop() {
+        let judged = |content: Option<u32>, sent: u64| {
+            let sample = QosSample {
+                // One keepalive a second over a two-second window.
+                fps_actual: u32::try_from(sent / 2).ok(),
+                fps_target: Some(60),
+                fps_content: content,
+                frames_sent: Some(sent),
+                frames_dropped: Some(0),
+                ..QosSample::default()
+            };
+            assess_health(&sample, &QosTargets::default())
+                .host_delivery
+                .state
+        };
+        let mut idle = DamageSourceIdle::default();
+        let mut source = DamageSourceReports::default();
+        assert!(!idle.proven(source), "nothing reported yet");
+        // Motion: changed frames only, then the source says still once.
+        source.delivered += 60;
+        assert!(!idle.proven(source), "busy: no proof");
+        source.delivered += 1;
+        source.unchanged += 1;
+        source.last_still = true;
+        assert!(idle.proven(source));
+        // The still desktop as `ScreenCaptureKit` serves it (seen live on a
+        // macOS Pier): nothing more for minutes. Each window is proven, owes
+        // the content that changed (none) and is ok on its keepalives.
+        for _ in 0..30 {
+            let proven = idle.proven(source);
+            assert!(proven);
+            assert_eq!(judged(proven.then_some(0), 2), Some(HealthState::Ok));
+        }
+        // Before the latch, the same windows owed the target and went
+        // critical.
+        assert_eq!(judged(None, 2), Some(HealthState::Critical));
+        // A still window that sent nothing at all is still a stall.
+        assert_eq!(judged(Some(0), 0), Some(HealthState::Critical));
+        // The screen changes again: the changed frames clear the latch...
+        source.delivered += 3;
+        source.last_still = false;
+        assert!(!idle.proven(source));
+        // ...and a source that stops delivering in the middle of motion
+        // stays unproven, judged against the target.
+        assert!(!idle.proven(source));
+        assert_eq!(judged(None, 2), Some(HealthState::Critical));
+        // A source falling behind a busy screen keeps delivering changed
+        // frames and proves nothing either.
+        source.delivered += 16;
+        assert!(!idle.proven(source));
+        // A blank or suspended buffer after the still report clears it too.
+        source.delivered += 1;
+        source.unchanged += 1;
+        source.last_still = true;
+        assert!(idle.proven(source));
+        source.delivered += 1;
+        source.last_still = false;
+        assert!(!idle.proven(source));
+        assert!(!idle.proven(source));
     }
 
     #[test]

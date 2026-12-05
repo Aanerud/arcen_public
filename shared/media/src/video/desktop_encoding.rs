@@ -22,7 +22,7 @@
 //! are sRGB (IEC 61966-2-1). [`sdr_desktop_transfer`] is the one rule every
 //! host follows to say so on the wire, for the clients that can present it.
 
-use super::Rgb10Signal;
+use super::{AdmissionReason, Rgb10Signal};
 use crate::{BitDepth, ColorMatrix, ColorPrimaries, TransferCharacteristics, VideoConfiguration};
 
 /// The signal encoding of the desktop a host captures.
@@ -185,6 +185,33 @@ impl DesktopPlan {
     }
 }
 
+impl DesktopPlan {
+    /// Why this plan serves a request without the HDR it asked for, as the
+    /// stable reason the Deck is told: an SDR desktop has no HDR
+    /// composition, so a PQ or HLG request is served as SDR Grading
+    /// ([`AdmissionReason::SdrSource`]). `None` when `requested` is SDR or
+    /// the plan keeps its transfer.
+    #[must_use]
+    pub const fn hdr_withheld(
+        &self,
+        requested: TransferCharacteristics,
+    ) -> Option<AdmissionReason> {
+        let requested_hdr = matches!(
+            requested,
+            TransferCharacteristics::Pq | TransferCharacteristics::Hlg
+        );
+        let served_hdr = matches!(
+            self.video.transfer,
+            TransferCharacteristics::Pq | TransferCharacteristics::Hlg
+        );
+        if requested_hdr && !served_hdr {
+            Some(AdmissionReason::SdrSource)
+        } else {
+            None
+        }
+    }
+}
+
 /// Resolve a video contract against what the desktop truthfully holds.
 ///
 /// * An SDR desktop has no HDR composition space: PQ and HLG requests become
@@ -328,6 +355,35 @@ mod tests {
         assert_eq!(resolved.video.bit_depth, BitDepth::Ten);
         assert_eq!(resolved.video.chroma, ChromaSubsampling::Yuv444);
         assert_eq!(resolved.conversion, Rgb10Signal::Direct);
+    }
+
+    #[test]
+    fn only_hdr_withheld_by_an_sdr_desktop_has_a_reason() {
+        let mut hlg = hdr_request();
+        hlg.transfer = TransferCharacteristics::Hlg;
+        for request in [hdr_request(), hlg] {
+            let sdr = plan(request, DesktopSignalEncoding::Sdr);
+            assert_eq!(
+                sdr.hdr_withheld(request.transfer),
+                Some(AdmissionReason::SdrSource)
+            );
+            assert_eq!(
+                sdr.serving_sdr_desktop(true, false)
+                    .hdr_withheld(request.transfer),
+                Some(AdmissionReason::SdrSource),
+                "the sRGB tag is still not HDR"
+            );
+        }
+        let pq = plan(hdr_request(), DesktopSignalEncoding::Rec2100Pq);
+        assert_eq!(pq.hdr_withheld(TransferCharacteristics::Pq), None);
+        let grading = VideoConfiguration::grading_reference();
+        for source in DesktopSignalEncoding::ALL {
+            assert_eq!(
+                plan(grading, *source).hdr_withheld(grading.transfer),
+                None,
+                "an SDR request lost nothing"
+            );
+        }
     }
 
     #[test]

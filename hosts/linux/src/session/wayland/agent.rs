@@ -745,6 +745,7 @@ async fn serve(
                     dedicated_session: true,
                 }),
                 x11,
+                composition: Some(arguments.colour.composition()),
             }),
             audio: Some(audio.ready()),
             joined: None,
