@@ -140,6 +140,8 @@ pub(super) async fn qualify_multi_output(
         agent_binary: config.resolve_session_agent_binary()?,
         desktop: config.desktop_session.clone(),
         default_desktop: None,
+        default_desktop_from: None,
+        login_display: None,
         deskside: crate::deskside::LinuxDesksideConfig::default(),
         desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default(),
         provider: DesktopProvider::Wayland,

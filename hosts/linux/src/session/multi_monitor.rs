@@ -700,6 +700,9 @@ pub enum AppliedCapabilityError {
 /// itself, its order, and the "publish the negotiated budget verbatim" rule
 /// are [`arcen_outputs::applied`]'s.
 ///
+/// `degradation_reason` is the session's degradation, which every display's
+/// media plan names (`degraded` with that reason).
+///
 /// # Errors
 ///
 /// See [`AppliedCapabilityError`].
@@ -709,7 +712,7 @@ pub fn build_applied_capability(
     carrier: MultiMonitorCarrierMsg,
     media: &[(SessionMonitorId, ResolvedMediaPlan)],
     negotiated: &RegionMediaRoster,
-    degradation_reason: Option<&'static str>,
+    degradation_reason: Option<&str>,
 ) -> Result<ServerMultiMonitorMsg, AppliedCapabilityError> {
     let (max_monitors, supported_rotations) = gate
         .advertised()
@@ -792,18 +795,33 @@ fn applied_bounds(plan: &LinuxTopologyPlan) -> (i32, i32, u32, u32) {
     (left, top, extent(left, right), extent(top, bottom))
 }
 
+/// The degradation every display's applied media plan names: this
+/// sign-in's plan-time downgrade first, else the encoder set's frame-rate
+/// step-down (the shared precedence, [`arcen_media::session_degradation`]).
+#[must_use]
+pub fn session_degradation<'a>(
+    served_downgrade: Option<&'a crate::cli::ServedDowngrade>,
+    fps_stepdown: Option<&arcen_media::EncoderFpsStepdown>,
+) -> Option<&'a str> {
+    arcen_media::session_degradation(
+        served_downgrade.map(|downgrade| downgrade.reason.as_str()),
+        fps_stepdown,
+    )
+}
+
 /// This host's implementation of the shared applied-region join.
 ///
 /// Everything here is wire glue this crate owns: the protocol descriptor
 /// shape, the `client_display_id` re-validation, and this host's own
 /// `refresh_hz` placeholder. The join order and the budget rule are
 /// [`assemble_applied_regions`]'s.
-struct LinuxAppliedRegions {
-    degradation_reason: Option<&'static str>,
+struct LinuxAppliedRegions<'a> {
+    /// The session's degradation, published on every display.
+    degradation_reason: Option<&'a str>,
     backend: LinuxTopologyBackend,
 }
 
-impl AppliedRegionAssembler for LinuxAppliedRegions {
+impl AppliedRegionAssembler for LinuxAppliedRegions<'_> {
     type Region = LinuxMonitorPlan;
     type Resolved = ResolvedMediaPlan;
     type Descriptor = AppliedMonitorDescriptorMsg;
@@ -2181,6 +2199,80 @@ mod tests {
             .monitors()
             .iter()
             .all(|monitor| monitor.media_plan.stream_epoch == plan.generation.get()));
+    }
+
+    #[test]
+    fn every_display_names_the_sessions_plan_downgrade_before_a_rate_stepdown() {
+        use arcen_media::video::AdmissionReason;
+        let gate = enabled_gate(2);
+        let offer = sample_offer(2);
+        let request = sample_request(vec![
+            descriptor("a", 1, (0, 0), (1920, 1080), true, RotationMsg::Degrees0),
+            descriptor("b", 2, (1920, 0), (1280, 720), false, RotationMsg::Degrees0),
+        ]);
+        let (plan, carrier) =
+            admit_request(&gate, Some(&offer), &request).expect("request must be admitted");
+        let media: Vec<(SessionMonitorId, ResolvedMediaPlan)> = plan
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.session_monitor_id,
+                    resolved_plan(monitor.width, monitor.height, 60),
+                )
+            })
+            .collect();
+        let negotiated = negotiated_roster(&plan);
+        // Grading asked for on two Wayland outputs, served as Auto.
+        let multi_output = crate::cli::ServedDowngrade {
+            reason: AdmissionReason::FidelityMultiOutputUnqualified
+                .token()
+                .to_owned(),
+            detail: None,
+        };
+        let stepdown = arcen_media::EncoderFpsStepdown {
+            requested_fps: 60,
+            admitted_fps: 30,
+            reason: arcen_media::ENCODER_CAPACITY_FPS_DEGRADATION_REASON,
+        };
+        let published =
+            |downgrade: Option<&crate::cli::ServedDowngrade>,
+             stepdown: Option<&arcen_media::EncoderFpsStepdown>| {
+                build_applied_capability(
+                    &gate,
+                    &plan,
+                    carrier,
+                    &media,
+                    &negotiated,
+                    session_degradation(downgrade, stepdown),
+                )
+                .expect("applied capability must build")
+                .applied_topology()
+                .expect("applied topology")
+                .monitors()
+                .iter()
+                .map(|monitor| {
+                    (
+                        monitor.media_plan.degraded,
+                        monitor.media_plan.degradation_reason.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+            };
+        let downgraded = (true, "fidelity_multi_output_unqualified".to_owned());
+        assert_eq!(
+            published(Some(&multi_output), None),
+            [downgraded.clone(), downgraded.clone()]
+        );
+        assert_eq!(
+            published(Some(&multi_output), Some(&stepdown)),
+            [downgraded.clone(), downgraded],
+            "the served contract changed; the step-down shows in each plan's fps"
+        );
+        let stepped = (true, stepdown.reason.to_owned());
+        assert_eq!(published(None, Some(&stepdown)), [stepped.clone(), stepped]);
+        let clean = (false, String::new());
+        assert_eq!(published(None, None), [clean.clone(), clean]);
     }
 
     #[test]

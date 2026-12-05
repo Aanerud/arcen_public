@@ -241,6 +241,16 @@ impl NvidiaRandrNames {
     pub fn is_head(&self, head: &str, output: &str) -> bool {
         self.randr_output(head) == Some(output)
     }
+
+    /// The type-based name (`DFP-N`) of the display device the driver
+    /// shows as `RandR` output `output`, if it named one.
+    #[must_use]
+    pub fn head_of(&self, output: &str) -> Option<&str> {
+        self.by_type_name
+            .iter()
+            .find(|(_, randr)| randr.as_str() == output)
+            .map(|(head, _)| head.as_str())
+    }
 }
 
 impl core::fmt::Display for NvidiaRandrNames {

@@ -84,6 +84,7 @@
         "auth_throttle",
         "compositor_prefix",
         "console_session",
+        "credential_check",
         "deskside",
         "desktop_provider",
         "desktop_session",
@@ -110,6 +111,36 @@
           "gate": 4,
           "symbol": "SessionLifecycles",
           "reason": "Each Pier reports its session steps to the shared lifecycle, which enforces ordering and readiness evidence the same way on every host."
+        },
+        {
+          "id": "linux-finished-login-screen-leftovers",
+          "gate": 4,
+          "symbol": "lingering_login_screens",
+          "reason": "A login screen GDM finished (after a sign-in at the desk or Arcen's) but a process it left keeps closing is ended through the shared rule (console seat, greeter class, closing, leader gone, after a grace) by signalling that login screen's own scope, never with logind's TerminateSession, which logind ignores for a closing session, and never a user's processes (#569)."
+        },
+        {
+          "id": "linux-login-session-desk-hand-back",
+          "gate": 4,
+          "symbol": "layout_hand_back",
+          "reason": "The sign-in that created Arcen's own login session sets the desk recorded before the session took the GPU back on its own hand-back, after the session is locked, whether or not the Deck asked for a layout, and keeps the Deck's heads through a resume hold, through the shared decision, so the Pier's recovery acts only after a real crash (#570)."
+        },
+        {
+          "id": "linux-default-desktop-beside-product",
+          "gate": 4,
+          "symbol": "OtherProductAgent",
+          "reason": "Without platform.session.default_desktop, a remote-first sign-in on a Linux workstation whose administrator names another remote-desktop product's agent configuration (platform.session.default_desktop_from) gives an account without a desktop choice the desktop that agent starts, through the shared reading of its configuration and the shared default and decision, so the experience matches with or without the product and the administrator's setting and the account's choice still win."
+        },
+        {
+          "id": "linux-login-session-display",
+          "gate": 4,
+          "symbol": "choose_login_display",
+          "reason": "The X display Arcen's own login session takes is the shared choice: the administrator's platform.session.login_display when nothing holds it and it is not the Pier's own display, otherwise the lowest free number with the reason logged, so site scripts that pin another product's fixed DISPLAY find the session and an unset value changes nothing (#581)."
+        },
+        {
+          "id": "linux-login-display-source",
+          "gate": 4,
+          "symbol": "effective_login_display",
+          "reason": "The login display the Linux Pier passes to its login sessions is the shared precedence: the administrator's platform.session.login_display in pier.json first, then the installer's own record outside pier.json, which a Pier before 0.23.1 never reads, so a rollback never meets a key it refuses; the start-up log and validate-config name the value and its source (#600)."
         },
         {
           "id": "linux-login-session-beside-product",
@@ -513,6 +544,12 @@
           "gate": 4,
           "symbol": "plan_install_provider",
           "reason": "The Linux installer chooses X11 or Wayland with the shared plan that mirrors the Pier's start-up selection, so an install never promises a desktop the Pier would refuse."
+        },
+        {
+          "id": "install-login-display-convention",
+          "gate": 4,
+          "symbol": "login_display_plan",
+          "reason": "The Linux installer records a login display only through the shared decision on the display numbers it found read-only (one number from :10 up that every finding agrees on and a lasting finding names, never over the administrator's value, an earlier record or a decline), in its own record and never in pier.json, and moves a value the 0.23.1 preview put into pier.json out through the shared preview_migration, so a rollback to a Pier that refuses the key still starts (#581, #600)."
         }
       ],
       "paths": [
@@ -520,7 +557,8 @@
           "id": "linux-installer",
           "entry_points": [
             "packaging/linux/installer/src/main.rs",
-            "packaging/linux/installer/src/desktop.rs"
+            "packaging/linux/installer/src/desktop.rs",
+            "packaging/linux/installer/src/display_convention.rs"
           ],
           "build_profiles": [
             "linux-pier-installer"
@@ -539,6 +577,7 @@
         "agent_relay",
         "auth_throttle",
         "console_session",
+        "credential_check",
         "desktop_provider",
         "direct_reconnect",
         "host_lifecycle",
@@ -677,6 +716,7 @@
         "agent_relay",
         "auth_throttle",
         "console_session",
+        "credential_check",
         "deskside",
         "desktop_provider",
         "direct_reconnect",
@@ -739,6 +779,12 @@
           "gate": 4,
           "symbol": "hand_back_order",
           "reason": "With privacy.desk required, a session already locked, or a secure desktop holding the session's input as the Deck leaves (DepartureScreen, #529), the hand-back locks before the desk gets its displays and input back, and a refused lock is asked again through the shared lock wait without giving the desk back (ADR 0025 §4)."
+        },
+        {
+          "id": "windows-join-off-secure-desktop",
+          "gate": 4,
+          "symbol": "locks_before_join",
+          "reason": "A sign-in that binds the account's unlocked session while a secure desktop has its input (Ctrl+Alt+Del, a consent prompt, the sign-in UI) locks it before its attachment begins and enters it at the lock screen with its own credential, instead of starting an agent Windows refuses its displays (#543)."
         },
         {
           "id": "windows-console-notice",

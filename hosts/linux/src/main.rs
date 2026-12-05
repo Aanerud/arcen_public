@@ -130,6 +130,13 @@ fn main() -> ExitCode {
                 println!("Pier configuration is valid.");
                 println!("effective {}", config.multi_monitor_policy.summary());
                 println!("effective {}", config.log_policy.summary());
+                println!(
+                    "effective login display: {}",
+                    config.effective_login_display().summary()
+                );
+                if let Some(problem) = &config.login_display_record_problem {
+                    println!("warning: {problem}");
+                }
                 print_legacy_keys(&config.multi_monitor_policy, &config.log_policy);
                 arcen_pier_linux::usb_bridge::configure_native_tablet(config.native_tablet);
                 if let Some(line) = arcen_pier_linux::usb_bridge::native_tablet_status() {
@@ -202,8 +209,13 @@ fn main() -> ExitCode {
         target: target::NET,
         multi_monitor = %config.multi_monitor_policy.summary(),
         logging = %config.log_policy.summary(),
+        login_display = %config.effective_login_display().summary(),
+        login_display_source = config.effective_login_display().source.token(),
         "effective operator settings"
     );
+    if let Some(problem) = &config.login_display_record_problem {
+        tracing::warn!(target: target::NET, problem = %problem, "installer's login display ignored");
+    }
     let legacy_keys: Vec<&str> = config
         .multi_monitor_policy
         .legacy_keys
@@ -331,7 +343,10 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     arcen_pier_linux::session::polkit_remote::ensure_at_start();
     #[cfg(target_os = "linux")]
-    arcen_pier_linux::session::account_desktop::check_at_start(config.default_desktop.as_ref());
+    arcen_pier_linux::session::account_desktop::check_at_start(
+        config.default_desktop.as_ref(),
+        config.default_desktop_from.as_deref(),
+    );
     let mut config = config;
     // Set when start-up re-qualified the host after an update: the X11
     // trigger below then waits for the next start.
@@ -542,6 +557,13 @@ fn flush_logging_before_exit(log_controller: &logging::LogController) {
 
 fn resolve_startup(args: &[String]) -> Result<(cli::Config, logging::LoggingOptions), String> {
     let mut config = cli::parse(args)?;
+    // The installer's login display (#600) belongs to the installed Pier,
+    // which runs with a configuration file.
+    if config.config_path.is_some() {
+        config.read_login_display_record(std::path::Path::new(
+            arcen_session::console_session::display_convention::INSTALLER_RECORD_PATH,
+        ));
+    }
     let logging = logging::LoggingOptions::from_config(&config, args)?;
     // `--managed-log` outranks the configuration; report it as such.
     if logging.managed_log != config.log_policy.managed_log.value {

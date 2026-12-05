@@ -321,6 +321,13 @@ pub(crate) struct LoginLaunch {
     /// `platform.session.default_desktop` (ADR 0025): for an account
     /// without a choice of its own.
     pub(crate) default_desktop: Option<arcen_session::console_session::account_desktop::DesktopId>,
+    /// `platform.session.default_desktop_from`: another remote-desktop
+    /// product's agent configuration, used without `default_desktop`.
+    pub(crate) default_desktop_from: Option<std::path::PathBuf>,
+    /// The login display (`platform.session.login_display`, else the
+    /// installer's record): the X display the session takes when nothing
+    /// holds it (shared `choose_login_display`).
+    pub(crate) login_display: Option<policy::LoginDisplay>,
     /// The depth the session's X server is created at
     /// (`video.x11_desktop_depth`, decided for the first sign-in).
     pub(crate) depth: Option<u8>,
@@ -450,6 +457,45 @@ async fn bounded(mut command: Command) -> Option<std::process::Output> {
     }
 }
 
+/// Says which X display the login session takes and, when the login
+/// display (`platform.session.login_display` or the installer's record)
+/// was passed over, why:
+/// that is recorded at every profile (the launcher runs at the critical
+/// one), because applications that expect the display will not find it.
+fn log_display_choice(choice: policy::LoginDisplayChoice) {
+    match choice {
+        policy::LoginDisplayChoice::Preferred(preferred) => tracing::info!(
+            target: target::SESSION,
+            x_display = %preferred,
+            display_choice = choice.token(),
+            "the login session takes its login display"
+        ),
+        policy::LoginDisplayChoice::LowestFree {
+            number,
+            instead_of: Some((preferred, why)),
+        } => tracing::error!(
+            target: target::SESSION,
+            x_display = %format!(":{number}"),
+            login_display = %preferred,
+            display_choice = choice.token(),
+            "the login display is not free ({}); the login session takes the lowest free display, and applications that expect {preferred} will not find it",
+            match why {
+                policy::PreferredDisplayUnavailable::InUse => "an X server, socket or lock holds it",
+                policy::PreferredDisplayUnavailable::Reserved => "it is the Pier's own platform.session.display",
+            }
+        ),
+        policy::LoginDisplayChoice::LowestFree {
+            number,
+            instead_of: None,
+        } => tracing::info!(
+            target: target::SESSION,
+            x_display = %format!(":{number}"),
+            display_choice = choice.token(),
+            "the login session takes the lowest free X display"
+        ),
+    }
+}
+
 /// The systemd unit a login session of `uid` runs in while it starts.
 fn unit_name(uid: u32) -> String {
     format!("arcen-login-{uid}.service")
@@ -478,10 +524,14 @@ pub(crate) async fn start(
     let reserved: Vec<u32> = model::local_display_number(&launch.reserved_display)
         .into_iter()
         .collect();
-    let Some(display_number) = policy::choose_display(&taken_displays(), &reserved) else {
+    let Some(choice) =
+        policy::choose_login_display(launch.login_display, &taken_displays(), &reserved)
+    else {
         tracing::error!(target: target::SESSION, "no X display number is free for a login session");
         return Err(ConsoleRefusal::SignInFailed);
     };
+    log_display_choice(choice);
+    let display_number = choice.number();
     let Ok(exe) = std::env::current_exe() else {
         return Err(ConsoleRefusal::SignInFailed);
     };
@@ -890,12 +940,45 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
         Err(_) => None,
     };
     let served = display_facts(args)?;
-    let plan = multi_head_plan(args)?;
+    let mut plan = multi_head_plan(args)?;
     let identity = UserIdentity::resolve(&username)?;
     if identity.uid != uid || identity.uid == 0 {
         return Err(LauncherError::Protocol);
     }
     let (command, desktop_names) = session_command(&desktop)?;
+    // The desk as it is, before the session takes the GPU (#520): the
+    // monitors plugged into the workstation join the session's X server,
+    // off, and are set back when a Deck leaves. Read while no X server
+    // runs, before logind has a session to make active.
+    let gpu_heads = super::launcher::parse_gpu_heads(
+        argument(args, super::launcher::GPU_HEADS_FLAG)
+            .ok()
+            .as_deref(),
+    )?;
+    // Nothing else runs in this helper yet: the probe blocks it for at most
+    // a few seconds.
+    let desk = super::desk_probe::probe(&xorg_binary, &template, &runtime_root, &x_display, vt);
+    let desk = desk.unwrap_or_else(|error| {
+        tracing::warn!(
+            target: target::SESSION,
+            %error,
+            "the desk's monitors could not be read; the login session starts without them and the desk stays dark"
+        );
+        super::desk_probe::DeskProbe::default()
+    });
+    let (heads, desk_layout) = arcen_outputs::desk_layout::login_session_heads_beside_desk(
+        plan.as_ref().map_or(0, |plan| plan.monitors.len()),
+        &gpu_heads,
+        &gpu_head,
+        &desk.layout,
+    );
+    if let (Some(plan), arcen_outputs::console_layout::LoginSessionHeads::PerMonitor(heads)) =
+        (plan.as_mut(), &heads)
+    {
+        for (monitor, head) in plan.monitors.iter_mut().zip(heads) {
+            monitor.head.clone_from(head);
+        }
+    }
 
     let mut context = Context::new(policy::PAM_SERVICE, Some(&username), NoConversation)
         .map_err(|_| LauncherError::PamInitialization)?;
@@ -943,6 +1026,34 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
         .ok_or(LauncherError::LogindSession)?;
     tracing::info!(target: target::SESSION, session_id, username, vt, x_display = %x_display, "login session opened");
 
+    // Recorded before the X server takes the GPU: what the hand-back sets
+    // back. A desk that cannot be recorded is not joined either.
+    let _desk_record = super::console_layout::DeskRecordGuard::new(&session_id);
+    let desk_edids: Vec<(String, Vec<u8>)> = if desk_layout.is_empty() {
+        Vec::new()
+    } else {
+        match super::console_layout::record_desk(&session_id, &desk_layout) {
+            Ok(()) => {
+                let heads = desk_layout.heads();
+                tracing::info!(
+                    target: target::SESSION,
+                    session_id,
+                    desk = ?desk_layout.monitors(),
+                    "the desk's monitors are recorded; they join the session's X server off and are set back when a Deck leaves"
+                );
+                desk.edids
+                    .iter()
+                    .filter(|(head, _)| heads.contains(head))
+                    .cloned()
+                    .collect()
+            }
+            Err(error) => {
+                tracing::error!(target: target::SESSION, session_id, %error, "the desk's monitors could not be recorded; the session starts without them");
+                Vec::new()
+            }
+        }
+    };
+
     // As a dedicated desktop's: a display the generator refuses keeps the
     // template's EDID-less head; several heads take the plan's modes.
     let served = served.filter(|_| plan.is_none());
@@ -969,7 +1080,8 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
                 .map(super::launcher::SessionDisplayMsg::size),
         },
         XorgSeat::Console { vt },
-    );
+    )
+    .with_desk(&desk_edids);
     if let Some(plan) = plan.as_ref() {
         tracing::info!(
             target: target::SESSION,
@@ -999,6 +1111,16 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
         .map_err(|_| LauncherError::XorgStart)?
         .into_parts();
     let mut xorg = binding.into_output();
+    // The desk's monitors are dark from now on (their heads joined off):
+    // owed to the desk before anything else can fail (#520).
+    if !desk_edids.is_empty() {
+        super::console_layout::owe_desk_from_start(
+            &session_id,
+            &x_display,
+            Path::new(xorg.xauthority()),
+            identity.uid,
+        );
+    }
     let environment = SessionEnvironment::build(
         &identity,
         &x_display,
@@ -1011,6 +1133,22 @@ async fn run(args: &[String]) -> Result<(), LauncherError> {
     .with_exec_context(exec_context);
     if let Err(error) = super::launcher::activate_logind_session(&environment).await {
         tracing::warn!(target: target::SESSION, %error, "the login session is not active on seat0 yet");
+    }
+    // The session's own layout is the one its X server just proved: the
+    // desktop lays a new account's monitors out again as it starts (#540).
+    let created = super::console::SessionDisplay {
+        display: x_display.clone(),
+        number: model::local_display_number(&x_display).ok_or(LauncherError::Protocol)?,
+        xauthority: PathBuf::from(xorg.xauthority()),
+        uid: None,
+    };
+    if let Err(error) = super::console_layout::record_created_layout(&created, &session_id).await {
+        tracing::error!(
+            target: target::SESSION,
+            session_id,
+            %error,
+            "the login session's own layout could not be recorded; the Deck's hand-back restores what its desktop shows"
+        );
     }
     let wrapper = policy::XSESSION_WRAPPERS
         .iter()
@@ -1139,6 +1277,8 @@ mod tests {
             reserved_display: ":11".to_owned(),
             desktop: "gnome".to_owned(),
             default_desktop: None,
+            default_desktop_from: None,
+            login_display: None,
             depth: Some(24),
             display: Some(super::super::launcher::SessionDisplayMsg::served(
                 &monitor, 2560, 1600,
@@ -1219,6 +1359,69 @@ mod tests {
         }
     }
 
+    /// #520: the desk's monitor (`DFP-7` on the field board) joins the
+    /// login session's X server after the Deck's heads, with its own EDID,
+    /// off; the Deck's primary stays primary, and a one-head session drops
+    /// its `Virtual` so the desk's arrangement fits when it is set back.
+    #[test]
+    fn the_desks_monitor_joins_the_login_session_off_with_its_own_edid() {
+        use super::super::launcher::session_xorg_config;
+        let plan = field_plan();
+        let desk = vec!["DFP-7".to_owned()];
+        let edids = [
+            ("DFP-0", Path::new("/run/arcen/sessions/9/edid-DFP-0.bin")),
+            ("DFP-2", Path::new("/run/arcen/sessions/9/edid-DFP-2.bin")),
+            (
+                "DFP-7",
+                Path::new("/run/arcen/sessions/9/desk-edid-DFP-7.bin"),
+            ),
+        ];
+        let config = session_xorg_config(
+            TEMPLATE,
+            "DFP-0",
+            Some(&plan),
+            &edids,
+            XorgSeat::Console { vt: 8 },
+            ":2",
+            &desk,
+        )
+        .expect("config");
+        assert!(config.contains("\"ConnectedMonitor\" \"DFP-0, DFP-2, DFP-7\""));
+        assert!(config.contains("DFP-7:/run/arcen/sessions/9/desk-edid-DFP-7.bin"));
+        assert!(config.contains("\"nvidiaXineramaInfoOrder\" \"DFP-0\""));
+        let metamodes = config
+            .lines()
+            .find(|line| line.contains("\"MetaModes\""))
+            .expect("MetaModes");
+        assert!(!metamodes.contains("DFP-7"), "the desk's head starts off");
+
+        let one = session_xorg_config(
+            TEMPLATE,
+            "DFP-0",
+            None,
+            &edids[2..],
+            XorgSeat::Console { vt: 8 },
+            ":2",
+            &desk,
+        )
+        .expect("config");
+        assert!(one.contains("\"ConnectedMonitor\" \"DFP-0, DFP-7\""));
+        assert!(!one
+            .lines()
+            .any(|line| line.trim_start().starts_with("Virtual")));
+        // A desk on the session's own head is refused rather than merged.
+        assert!(session_xorg_config(
+            TEMPLATE,
+            "DFP-0",
+            None,
+            &[],
+            XorgSeat::Console { vt: 8 },
+            ":2",
+            &["DFP-0".to_owned()],
+        )
+        .is_err());
+    }
+
     /// The field board's discovery is `DFP-0, DFP-2, DFP-4, DFP-6`. A plan
     /// built while a console X server answered numbers its heads `DFP-0`,
     /// `DFP-1`; if that server is gone by the sign-in, the login session is
@@ -1246,6 +1449,7 @@ mod tests {
             &[],
             XorgSeat::Console { vt: 8 },
             ":2",
+            &[],
         )
         .expect("config");
         assert!(config.contains("Option         \"ConnectedMonitor\" \"DFP-0, DFP-2\""));
@@ -1266,6 +1470,7 @@ mod tests {
             &[],
             XorgSeat::Dedicated,
             ":2",
+            &[],
         )
         .expect("config");
         assert_eq!(screen_lines(&dedicated), 1);
@@ -1432,6 +1637,7 @@ mod tests {
                 &entries,
                 XorgSeat::Console { vt: 8 },
                 ":2",
+                &[],
             )
             .expect("config");
             let connected = if monitors.len() == 1 {
@@ -1488,6 +1694,7 @@ mod tests {
                     &entries,
                     XorgSeat::Dedicated,
                     ":11",
+                    &[],
                 )
                 .expect("config");
                 assert!(config.contains(&format!("\"ConnectedMonitor\" \"{connected}\"")));

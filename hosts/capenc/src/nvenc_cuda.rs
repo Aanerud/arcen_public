@@ -407,22 +407,74 @@ unsafe fn encoder_enumerates_codec(
     enc: *mut c_void,
     codec_guid: GUID,
 ) -> bool {
-    let Some(get_count) = fl.nvEncGetEncodeGUIDCount else {
-        return false;
-    };
+    encoder_codec_guids(fl, enc).is_some_and(|guids| guids.contains(&codec_guid))
+}
+
+/// Every codec GUID this encode session's GPU lists
+/// (`NvEncGetEncodeGUIDs`); `None` when the driver would not say. Mirrors
+/// nvenc.rs's.
+unsafe fn encoder_codec_guids(
+    fl: &NV_ENCODE_API_FUNCTION_LIST,
+    enc: *mut c_void,
+) -> Option<Vec<GUID>> {
+    let get_count = fl.nvEncGetEncodeGUIDCount?;
     let mut count: u32 = 0;
-    if get_count(enc, &mut count) != NV_ENC_SUCCESS || count == 0 {
-        return false;
+    if get_count(enc, &mut count) != NV_ENC_SUCCESS {
+        return None;
     }
-    let Some(get_guids) = fl.nvEncGetEncodeGUIDs else {
-        return false;
-    };
+    let get_guids = fl.nvEncGetEncodeGUIDs?;
     let mut guids: Vec<GUID> = vec![GUID::default(); count as usize];
     let mut returned: u32 = 0;
-    if get_guids(enc, guids.as_mut_ptr(), count, &mut returned) != NV_ENC_SUCCESS {
-        return false;
+    if count > 0 && get_guids(enc, guids.as_mut_ptr(), count, &mut returned) != NV_ENC_SUCCESS {
+        return None;
     }
-    guids[..(returned as usize).min(guids.len())].contains(&codec_guid)
+    guids.truncate((returned as usize).min(guids.len()));
+    Some(guids)
+}
+
+/// The codecs NVENC on `cuctx`'s GPU can encode at all, as its
+/// `NvEncGetEncodeGUIDs` lists them: what a host may choose among before it
+/// starts an encoder (an AV1 encoder needs Ada or newer). Opens one CUDA
+/// encode session and closes it again; nothing is captured or encoded.
+/// Mirrors nvenc.rs's `adapter_encode_codecs`.
+pub(crate) unsafe fn device_encode_codecs(
+    cuctx: *mut c_void,
+) -> Result<Vec<arcen_media::VideoCodec>, String> {
+    let lib = dl::open("libnvidia-encode.so.1")?;
+    let _library = NvencLibrary::new(lib);
+    let create: CreateInstanceFn = std::mem::transmute(dl::sym(lib, "NvEncodeAPICreateInstance")?);
+    let mut fl: NV_ENCODE_API_FUNCTION_LIST = zeroed();
+    fl.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+    let status = create(&mut fl);
+    if status != NV_ENC_SUCCESS {
+        return Err(format!(
+            "NvEncodeAPICreateInstance -> NVENC status {status:?}"
+        ));
+    }
+    let open_session = fl
+        .nvEncOpenEncodeSessionEx
+        .ok_or("missing nvEncOpenEncodeSessionEx")?;
+    let mut sp: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = zeroed();
+    sp.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+    sp.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
+    sp.device = cuctx;
+    sp.apiVersion = NVENCAPI_VERSION;
+    let mut enc: *mut c_void = std::ptr::null_mut();
+    let status = open_session(&mut sp, &mut enc);
+    if status != NV_ENC_SUCCESS {
+        destroy_encoder(&fl, &mut enc);
+        return Err(format!(
+            "OpenEncodeSessionEx(CUDA) -> NVENC status {status:?}"
+        ));
+    }
+    let guids = encoder_codec_guids(&fl, enc);
+    destroy_encoder(&fl, &mut enc);
+    let guids = guids.ok_or("NvEncGetEncodeGUIDs failed")?;
+    Ok([NvencCodec::H264, NvencCodec::Hevc, NvencCodec::Av1]
+        .into_iter()
+        .filter(|codec| guids.contains(&codec.codec_guid()))
+        .map(NvencCodec::media_codec)
+        .collect())
 }
 
 /// The three codec strings `Encoder::new`'s caller ever passes, parsed once

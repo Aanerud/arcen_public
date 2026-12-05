@@ -434,7 +434,6 @@ pub mod cuda {
         raw: CUcontext,
         _lib: *mut c_void,
         /// PCI bus id CUDA reported for the opened device, lowercase.
-        #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
         pci: Option<String>,
     }
 
@@ -444,7 +443,6 @@ pub mod cuda {
         }
 
         /// PCI bus id of the device this context runs on, as CUDA reports it.
-        #[cfg(feature = "wayland")]
         pub fn device_pci(&self) -> Option<&str> {
             self.pci.as_deref()
         }
@@ -3301,6 +3299,37 @@ pub fn run_with_args(args: Vec<String>, requested_encoder: RequestedEncoder) -> 
             }
         };
         std::process::exit(code);
+    }
+}
+
+/// `capenc nvenc-codecs-v1` ([`crate::NVENC_CODECS_ARG`]): opens CUDA on
+/// the device this child's environment names, exactly as a capture would,
+/// and logs the codecs NVENC lists there as one [`crate::NvencCodecsLine`].
+/// Exit 0 with the line, 3 without it.
+pub(crate) fn nvenc_codecs_with_args() -> i32 {
+    // SAFETY: `cuda::init_from_env` validates every dynamically loaded entry
+    // point and owns the returned context; nothing else is opened.
+    let context = match unsafe { cuda::init_from_env() } {
+        Ok(context) => context,
+        Err(error) => {
+            log(&format!("NVENC codecs: CUDA unavailable: {error}"));
+            return 3;
+        }
+    };
+    // SAFETY: the context is current on this thread and outlives the call.
+    match unsafe { crate::nvenc_cuda::device_encode_codecs(context.as_raw()) } {
+        Ok(codecs) => {
+            log(&crate::NvencCodecsLine {
+                gpu: context.device_pci().map(str::to_string),
+                codecs,
+            }
+            .format());
+            0
+        }
+        Err(error) => {
+            log(&format!("NVENC codecs: {error}"));
+            3
+        }
     }
 }
 

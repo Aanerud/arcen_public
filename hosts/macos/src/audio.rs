@@ -121,6 +121,39 @@ pub fn core_audio_connection_stale() -> bool {
     CORE_AUDIO_CONNECTION_STALE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+static PERMISSION_PROMPT_SESSIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A session served without sound while the System Audio Recording prompt it
+/// raised waits, on the desktop the Deck shows, for an answer. While one
+/// lives, the session's `health_stats` name it
+/// (`HostNotice::AudioPermissionPrompt`), so the person at the Deck knows
+/// they can answer the prompt there rather than at the host.
+#[derive(Debug)]
+pub struct PermissionPromptNotice(());
+
+impl PermissionPromptNotice {
+    /// Names the prompt until the returned value is dropped.
+    #[must_use]
+    pub fn begin() -> Self {
+        PERMISSION_PROMPT_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Drop for PermissionPromptNotice {
+    fn drop(&mut self) {
+        PERMISSION_PROMPT_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a session of this process is served without sound while the
+/// System Audio Recording prompt waits on its screen.
+#[must_use]
+pub fn permission_prompt_pending() -> bool {
+    PERMISSION_PROMPT_SESSIONS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
 /// Records a property read of an object this process just created.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn note_object_status(status: i32) {

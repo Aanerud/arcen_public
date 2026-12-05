@@ -216,6 +216,28 @@ arcen_port_in_use() {
   /usr/sbin/lsof -nP -iUDP:"$ARCEN_PORT" >/dev/null 2>&1
 }
 
+# The SHA-256 of every file the package lays down, relative to /. The package
+# build writes it into the scripts beside this file.
+ARCEN_PAYLOAD_MANIFEST="payload.sha256"
+
+# Prints every file of the payload that is not on disk as the package carries
+# it, and fails if there is one. Installer's own word is not enough: it skips
+# a bundle it is told to version-check when the copy on disk is newer, exits 0
+# and writes this package's receipt anyway, so an older Pier installed over a
+# newer one used to leave the newer one running and say it had rolled back.
+arcen_payload_mismatches() {
+  local manifest="$1" root="${2:-/}" out
+  if [ ! -f "$manifest" ]; then
+    echo "$manifest (the list of what this package installs) is missing"
+    return 1
+  fi
+  out="$(cd "$root" && shasum -a 256 -c "$manifest" 2>/dev/null)" && return 0
+  out="$(printf '%s\n' "$out" | sed -n 's|^\./|/|; s|: FAILED.*$||p')"
+  [ -n "$out" ] || out="$manifest could not be checked"
+  printf '%s\n' "$out"
+  return 1
+}
+
 
 arcen_plutil_raw() {
   local key="$1"

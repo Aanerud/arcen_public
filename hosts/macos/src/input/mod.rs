@@ -440,6 +440,20 @@ pub const fn key_own_flags(code: u16) -> u64 {
     }
 }
 
+/// The ⌃ + arrow chord a trackpad swipe becomes (Spaces and Mission
+/// Control), with the arrow's own flags so it matches the system shortcut
+/// as a keyboard's ⌃ + arrow does.
+#[must_use]
+pub const fn swipe_shortcut(direction: SwipeDirectionMsg) -> (u16, u64) {
+    let key = match direction {
+        SwipeDirectionMsg::Left => 0x7B,
+        SwipeDirectionMsg::Right => 0x7C,
+        SwipeDirectionMsg::Up => 0x7E,
+        SwipeDirectionMsg::Down => 0x7D,
+    };
+    (key, K_CG_EVENT_FLAG_MASK_CONTROL | key_own_flags(key))
+}
+
 /// Maps a shared pointer button to a `CoreGraphics` button number.
 ///
 /// Buttons 1..=3 are the physical left, middle and right. Anything above that
@@ -1733,13 +1747,8 @@ impl InputController {
         message
             .validate()
             .map_err(|_| InputError::InvalidGesture("swipe"))?;
-        let key = match message.direction {
-            SwipeDirectionMsg::Left => 0x7B,
-            SwipeDirectionMsg::Right => 0x7C,
-            SwipeDirectionMsg::Up => 0x7E,
-            SwipeDirectionMsg::Down => 0x7D,
-        };
-        self.post_shortcut(key, K_CG_EVENT_FLAG_MASK_CONTROL)
+        let (key, flags) = swipe_shortcut(message.direction);
+        self.post_shortcut(key, flags)
     }
 
     fn post_control_scroll(&mut self, vertical: i32) -> Result<(), InputError> {
@@ -2433,6 +2442,28 @@ mod tests {
         // Letters, Return and the modifier keys themselves carry nothing.
         for plain in [0x00, 0x08, 0x24, 0x31, 0x38, 0x3B, 0x37] {
             assert_eq!(key_own_flags(plain), 0, "{plain:#x}");
+        }
+    }
+
+    #[test]
+    fn a_swipe_posts_the_chord_a_keyboard_control_arrow_posts() {
+        for (direction, arrow) in [
+            (SwipeDirectionMsg::Left, 0x7B),
+            (SwipeDirectionMsg::Right, 0x7C),
+            (SwipeDirectionMsg::Down, 0x7D),
+            (SwipeDirectionMsg::Up, 0x7E),
+        ] {
+            let keyboard = modifier_flags(keymap::MOD_CTRL, None) | key_own_flags(arrow);
+            assert_eq!(
+                swipe_shortcut(direction),
+                (arrow, keyboard),
+                "{direction:?}"
+            );
+            assert_ne!(
+                swipe_shortcut(direction).1 & K_CG_EVENT_FLAG_MASK_SECONDARY_FN,
+                0,
+                "{direction:?}"
+            );
         }
     }
 

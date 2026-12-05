@@ -40,6 +40,9 @@ mod console_outputs;
 /// Desktop-provider facts, the embedded Pier's runtime check, the Wayland
 /// qualification run and the install log.
 mod desktop;
+/// The X display numbers this host uses by convention, and
+/// `platform.session.login_display` (#581).
+mod display_convention;
 /// The display manager beside native Wayland desktops: explained, and
 /// disabled only on request (`--disable-gdm`, undone by `--restore-gdm`).
 mod display_manager;
@@ -233,6 +236,11 @@ struct Options {
     /// `--console-outputs` / `--no-console-outputs`: force virtual outputs
     /// on a headless console, or remove Arcen's; `None` keeps what is there.
     console_outputs: Option<console_outputs::Choice>,
+    /// `--login-display-convention` / `--no-login-display-convention`: use
+    /// or decline the host's X display-number convention for Arcen's own
+    /// login sessions; `None` keeps the earlier choice.
+    login_display_convention:
+        Option<arcen_session::console_session::display_convention::ConventionChoice>,
     /// Extra names or addresses to place in the generated TLS certificate.
     ///
     /// The certificate is otherwise built from what the machine can see of
@@ -291,6 +299,7 @@ fn parse_args() -> Result<Options, String> {
         no_native_tablet_modules: false,
         native_tablet: None,
         console_outputs: None,
+        login_display_convention: None,
         extra_sans: Vec::new(),
     };
     let mut args = env::args().skip(1);
@@ -312,6 +321,25 @@ fn parse_args() -> Result<Options, String> {
             "--disable-gdm" => options.disable_gdm = true,
             "--restore-gdm" => options.restore_gdm = true,
             "--no-native-tablet-modules" => options.no_native_tablet_modules = true,
+            "--login-display-convention" | "--no-login-display-convention" => {
+                use arcen_session::console_session::display_convention::ConventionChoice;
+                let choice = if arg == "--login-display-convention" {
+                    ConventionChoice::Use
+                } else {
+                    ConventionChoice::Decline
+                };
+                if options
+                    .login_display_convention
+                    .is_some_and(|chosen| chosen != choice)
+                {
+                    return Err(
+                        "--login-display-convention and --no-login-display-convention \
+                                exclude each other"
+                            .to_string(),
+                    );
+                }
+                options.login_display_convention = Some(choice);
+            }
             "--native-tablet" | "--no-native-tablet" => {
                 let choice = if arg == "--native-tablet" {
                     native_tablet::Choice::Enable
@@ -387,6 +415,7 @@ fn parse_args() -> Result<Options, String> {
                      \x20                        [--native-tablet | --no-native-tablet]\n\
                      \x20                        [--no-native-tablet-modules]\n\
                      \x20                        [--console-outputs N|HEADS | --no-console-outputs]\n\
+                     \x20                        [--login-display-convention | --no-login-display-convention]\n\
                      \n\
                      The installer chooses the desktop from what this host has: an\n\
                      installed Xorg server serves X11 (joining the session a user holds\n\
@@ -436,6 +465,14 @@ fn parse_args() -> Result<Options, String> {
                      \x20            (reboot, or restart the display manager with nobody signed in).\n\
                      --no-console-outputs  Remove that file (--uninstall does too, and\n\
                      \x20            remembers its heads for the next install; --purge forgets).\n\
+                     \n\
+                     --no-login-display-convention  Do not give Arcen's own X11 login\n\
+                     \x20            sessions the X display number this host uses by convention\n\
+                     \x20            (such as :100); they take the lowest free number unless\n\
+                     \x20            platform.session.login_display in pier.json names one.\n\
+                     \x20            Remembered in /var/lib/arcen/login-display by upgrades and\n\
+                     \x20            --uninstall; --purge forgets.\n\
+                     --login-display-convention  Take that back: use the convention again.\n\
                      \n\
                      --extra-san  Add a DNS name or IP address to the generated TLS\n\
                      \x20            certificate. Repeatable, or comma-separated. Use this when\n\
@@ -650,6 +687,7 @@ fn check(options: &Options) -> Result<(), String> {
         println!("missing (recommended): {absent}");
     }
     native_tablet::describe(options.native_tablet, options.no_native_tablet_modules);
+    display_convention::describe(matches!(plan, Some(InstallPlan::Xorg { .. })), &mut log);
     println!();
     match plan {
         Some(InstallPlan::Xorg { .. }) => println!(
@@ -1213,6 +1251,7 @@ fn install_logged(options: &Options, log: &mut desktop::InstallLog) -> Result<()
     if native_tablet::apply_choice(options, options.native_tablet, log)? {
         native_tablet::ensure(options, options.no_native_tablet_modules, log);
     }
+    display_convention::install(options, matches!(plan, Some(InstallPlan::Xorg { .. })), log)?;
     if options.dry_run {
         println!("dry-run: would run systemctl daemon-reload when installing to /");
     } else if is_root_prefix(&options.prefix) {
@@ -2607,7 +2646,9 @@ fn uninstall(options: &Options) -> Result<(), String> {
     remove_bridge_seat_rules(options)?;
     remove_xorg_bridge_ignore(options)?;
     console_outputs::remove(options)?;
-    // Before --purge removes /var/lib/arcen, which holds the record.
+    // Before --purge removes /var/lib/arcen (which holds the records) and
+    // preserves the configuration.
+    display_convention::remove(options)?;
     native_tablet::remove(options);
     remove_file(options, PIER_PATH)?;
     remove_symlink_if_ours(options);
@@ -3878,6 +3919,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
         let dir = prefix.join("etc/sssd/conf.d");
@@ -3935,6 +3977,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
         install_selinux_module(&options).expect("stage the module");
@@ -3968,6 +4011,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
         };
         let production = QualificationTarget::production();
         let state = [
@@ -4012,6 +4056,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
         };
         let ours = map_path(&prefix, RULE_PATH);
         let legacy = map_path(&prefix, LEGACY_RULE_PATHS[0]);
@@ -4058,6 +4103,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
         };
         let dir = map_path(&prefix, RULE_DIRECTORY);
         fs::create_dir_all(&dir).expect("rules dir");
@@ -4106,6 +4152,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
         };
         let path = map_path(&prefix, XORG_BRIDGE_IGNORE_PATH);
         let mut log = desktop::InstallLog::default();
@@ -4214,6 +4261,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
 
@@ -4258,6 +4306,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
 
@@ -4295,6 +4344,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
 
@@ -4336,6 +4386,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
         let state = inspect_tls(&tls_paths(&options)).expect("inspect");
@@ -4375,6 +4426,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
         let state = inspect_tls(&tls_paths(&options)).expect("inspect");
@@ -4414,6 +4466,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: vec!["alias.example.internal".to_string()],
         };
 
@@ -4467,6 +4520,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
 
@@ -4496,6 +4550,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         }
     }
@@ -4691,6 +4746,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
 
@@ -4724,6 +4780,7 @@ mod tests {
             no_native_tablet_modules: false,
             native_tablet: None,
             console_outputs: None,
+            login_display_convention: None,
             extra_sans: Vec::new(),
         };
         let paths = tls_paths(&options);

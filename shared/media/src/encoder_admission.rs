@@ -517,6 +517,23 @@ pub struct EncoderFpsStepdown {
     pub reason: &'static str,
 }
 
+/// The degradation every display's applied media plan names in a
+/// multi-display hello (`AppliedMonitorMediaPlanMsg.degraded` /
+/// `degradation_reason`), on the Linux and Windows Piers.
+///
+/// The session's plan-time downgrade (`plan_downgrade`) comes first: the
+/// served pipeline is not the one the Deck asked for, for example HDR served
+/// as Grading on displays that offer none ([`crate::video::AdmissionReason`]
+/// token), and `served_pipeline` carries the same reason. Otherwise it is the
+/// encoder set's frame-rate step-down, which each plan's `fps` also shows.
+#[must_use]
+pub fn session_degradation<'a>(
+    plan_downgrade: Option<&'a str>,
+    fps_stepdown: Option<&EncoderFpsStepdown>,
+) -> Option<&'a str> {
+    plan_downgrade.or_else(|| fps_stepdown.map(|step| step.reason))
+}
+
 /// Measured threshold violation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EncoderThresholdViolation {
@@ -1506,6 +1523,27 @@ mod tests {
     use crate::{MediaStreamEpoch, VideoCodec, VideoConfiguration};
 
     use super::*;
+
+    #[test]
+    fn a_sessions_plan_downgrade_comes_before_the_rate_stepdown_on_every_display() {
+        let hdr = crate::video::AdmissionReason::HdrDisplayUnsupported.token();
+        let stepdown = EncoderFpsStepdown {
+            requested_fps: 60,
+            admitted_fps: 30,
+            reason: ENCODER_CAPACITY_FPS_DEGRADATION_REASON,
+        };
+        assert_eq!(session_degradation(Some(hdr), None), Some(hdr));
+        assert_eq!(
+            session_degradation(Some(hdr), Some(&stepdown)),
+            Some(hdr),
+            "the served contract changed; the step-down shows in each plan's fps"
+        );
+        assert_eq!(
+            session_degradation(None, Some(&stepdown)),
+            Some(ENCODER_CAPACITY_FPS_DEGRADATION_REASON)
+        );
+        assert_eq!(session_degradation(None, None), None);
+    }
 
     #[derive(Clone, Copy)]
     enum Behavior {

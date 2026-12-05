@@ -337,6 +337,7 @@ impl AgentConfig {
             font_smoothing: self.font_smoothing,
             media_foundation_hardware: self.media_foundation_hardware,
             media_foundation_codecs: Vec::new(),
+            nvenc_codecs: None,
             reconnect_window_secs: 0,
             qos_targets: self.qos_targets,
             debug_diagnostics: self.debug_diagnostics,
@@ -631,6 +632,12 @@ impl AgentAttachmentCommand {
 pub enum AgentAttachmentState {
     Detached,
     Validated,
+    /// Sent by the agent unasked, under a lock-first desk
+    /// (`privacy.desk = "required"`), when its attachment ended on an error
+    /// with the session unlocked: it stopped streaming and keeps the desk
+    /// dark with its input held until the session locks. It answers a
+    /// detach with `Detached` meanwhile.
+    HoldsDesk,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -648,6 +655,14 @@ impl AgentAttachmentStatus {
         Self {
             msg_type: Self::TYPE.to_string(),
             state: AgentAttachmentState::Detached,
+            success: true,
+        }
+    }
+
+    pub fn holds_desk() -> Self {
+        Self {
+            msg_type: Self::TYPE.to_string(),
+            state: AgentAttachmentState::HoldsDesk,
             success: true,
         }
     }

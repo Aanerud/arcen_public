@@ -221,6 +221,29 @@ class LedgerTest(unittest.TestCase):
         self.tree.write("packaging/linux/arcen-pier.json", '{"platform": {}}')
         self.assertFailure("matches no platform key", self.tree.check().failures)
 
+    def test_a_key_left_out_of_the_template_still_needs_a_row_and_must_stay_out(self):
+        omitted = LEDGER.replace(
+            "schema_version = 1\n",
+            'schema_version = 1\n\n[template_omitted]\n"hosts/linux" = ["platform.session.login_display"]\n',
+        )
+        self.tree.write(ledger.LEDGER_PATH, omitted)
+        self.assertFailure(
+            "`platform.session.login_display` is named by no", self.tree.check().failures
+        )
+        self.tree.write(
+            ledger.LEDGER_PATH,
+            omitted.replace(
+                'config = ["hosts/linux:platform.auth.*"]',
+                'config = ["hosts/linux:platform.auth.*", "hosts/linux:platform.session.*"]',
+            ),
+        )
+        self.assertEqual(self.tree.check().failures, [])
+        self.tree.write(
+            "packaging/linux/arcen-pier.json",
+            '{"platform": {"auth": {"mode": "pam"}, "session": {"login_display": null}}}',
+        )
+        self.assertFailure("is in the template although", self.tree.check().failures)
+
     def test_clone_growth_fails_and_shrinking_is_a_note(self):
         self.tree.write("hosts/linux/src/a.rs", f"fn a() {{\n{BLOCK}}}\n")
         self.tree.write("hosts/windows/src/a.rs", f"fn b() {{\n{BLOCK}}}\n")

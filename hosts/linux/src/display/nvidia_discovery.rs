@@ -30,7 +30,6 @@ use thiserror::Error;
 
 use crate::cli::Config;
 
-const PROBE_DISPLAY: &str = ":97";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the probe may take to close after `SIGTERM` (restoring its
 /// terminal's text mode and keyboard) before it is killed.
@@ -236,7 +235,10 @@ fn run_xorg_probe(
     let vt_before = super::console_vt::foreground();
     let probe_vt = super::console_vt::free();
     let mut probe = Command::new(&config.xorg_bin);
-    probe.arg(PROBE_DISPLAY);
+    probe.arg(format!(
+        ":{}",
+        arcen_session::console_session::display_convention::PIER_DISCOVERY_DISPLAY
+    ));
     if let Some(vt) = probe_vt {
         probe.arg(format!("vt{vt}"));
     }
@@ -344,7 +346,7 @@ fn restore_foreground_vt(before: Option<u32>, probe_vt: Option<u32>) {
 /// Reads the template the probe's root Xorg will load, under the launcher's
 /// rule: not through a symlink, a regular root-owned file, not group- or
 /// other-writable.
-fn read_trusted_template(path: &Path) -> Result<String, DiscoveryError> {
+pub(crate) fn read_trusted_template(path: &Path) -> Result<String, DiscoveryError> {
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
 

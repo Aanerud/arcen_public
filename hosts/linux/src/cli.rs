@@ -7,7 +7,7 @@
 //! resolution ingest, and native display control arrive in later stages.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -102,6 +102,24 @@ pub enum AudioUserMode {
 }
 
 pub use arcen_media::video::ColorPolicy;
+
+/// A downgrade a sign-in's plan made before capture started: the stable
+/// reason the Deck is told beside the served pipeline, and the sentence it
+/// shows when the user or an administrator can do something about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedDowngrade {
+    pub reason: String,
+    pub detail: Option<&'static str>,
+}
+
+impl ServedDowngrade {
+    fn new(reason: impl Into<String>, detail: Option<&'static str>) -> Self {
+        Self {
+            reason: reason.into(),
+            detail,
+        }
+    }
+}
 
 /// Lab lever, default off: the named pipe a colour-managed compositor
 /// capture helper writes PQ / BT.2020 ten-bit frames into.
@@ -209,6 +227,16 @@ pub struct Config {
     /// served visibly as Auto (`eight_bit_source`); the Deck is told how to
     /// get a ten-bit desktop.
     pub desktop_depth_downgraded: bool,
+    /// The colour state the headless Wayland desktop this sign-in attached
+    /// to composes in, once known (its agent's ready message): a ten-bit
+    /// request on an SDR-composed desktop is served visibly as Auto.
+    /// `None` before attachment, for a joined session and for Xorg.
+    pub attached_wayland_composition:
+        Option<arcen_media::video::compositor_fidelity::DesktopComposition>,
+    /// Why this sign-in's plan serves less than it asked for, decided before
+    /// any capture started: the Deck is told with the hello, like every
+    /// other degradation. `None` when the request is served as asked.
+    pub served_downgrade: Option<ServedDowngrade>,
     pub active_pipeline: Option<arcen_protocol::messages::ServedStreamPipeline>,
     pub fps: u32,
     /// The administrator's frame-rate ceiling (`video.fps`, `--fps`), when
@@ -267,6 +295,22 @@ pub struct Config {
     /// `platform.session.default_desktop`: the desktop a remote-first
     /// sign-in starts for an account without a choice of its own.
     pub default_desktop: Option<arcen_session::console_session::account_desktop::DesktopId>,
+    /// `platform.session.default_desktop_from`: another remote-desktop
+    /// product's agent configuration, whose desktop accounts without a
+    /// choice get when `default_desktop` is absent.
+    pub default_desktop_from: Option<PathBuf>,
+    /// `platform.session.login_display`: the X display Arcen's own login
+    /// sessions take when it is free. Comes before
+    /// [`Self::login_display_record`] ([`Self::effective_login_display`]).
+    pub login_display: Option<arcen_session::console_session::login_session::LoginDisplay>,
+    /// The installer's record of the login display
+    /// (`/var/lib/arcen/login-display`, #600), read at start when a
+    /// configuration file is in use.
+    pub login_display_record:
+        Option<arcen_session::console_session::display_convention::InstallerLoginDisplay>,
+    /// Why the installer's record was ignored, for the start-up log and
+    /// `validate-config`.
+    pub login_display_record_problem: Option<String>,
     /// `capture.provider`: `auto` (from host facts) unless an operator
     /// override names a provider.
     pub provider_preference: arcen_session::desktop_provider::ProviderPreference,
@@ -363,6 +407,45 @@ pub struct Config {
 }
 
 impl Config {
+    /// The login display Arcen's own login sessions take: the
+    /// administrator's `platform.session.login_display` first, then the
+    /// installer's record (#600).
+    #[must_use]
+    pub fn effective_login_display(
+        &self,
+    ) -> arcen_session::console_session::display_convention::EffectiveLoginDisplay {
+        arcen_session::console_session::display_convention::effective_login_display(
+            self.login_display,
+            self.login_display_record,
+        )
+    }
+
+    /// Takes the installer's record of the login display, read from
+    /// `path`. A missing record is no record; one that cannot be read or
+    /// is not a record is ignored, never a reason to refuse to start, and
+    /// the reason is kept for the start-up log.
+    pub fn read_login_display_record(&mut self, path: &Path) {
+        use arcen_session::console_session::display_convention::InstallerLoginDisplay;
+        self.login_display_record = None;
+        self.login_display_record_problem = match std::fs::read_to_string(path) {
+            Ok(text) => match InstallerLoginDisplay::parse(&text) {
+                Some(record) => {
+                    self.login_display_record = Some(record);
+                    None
+                }
+                None => Some(format!(
+                    "{} is not a login display record; it is ignored (run the installer again)",
+                    path.display()
+                )),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(format!(
+                "{}: {error}; the installer's login display is ignored",
+                path.display()
+            )),
+        };
+    }
+
     pub(crate) fn effective_qp_map_policy(&self) -> Option<arcen_media::video::QpMapPolicy> {
         let config = self.qp_map_config.as_ref()?;
         let served_pipeline;
@@ -1020,7 +1103,7 @@ impl Config {
             PipelineId::Hdr => facts.hdr,
             _ => return None,
         };
-        // `requested_pipeline` is what `wayland_fidelity_fallback` left: an
+        // `requested_pipeline` is what `wayland_fidelity_downgrade` left: an
         // eight-bit pin was already served as Auto there.
         (proven == CapabilityFact::Available)
             .then(|| self.wayland_fidelity_proof()?.route.as_deref())
@@ -1063,15 +1146,19 @@ impl Config {
     /// the best proven contract, visibly — HDR as Grading when only Grading
     /// is proven, else Auto — with the record's reason (for example
     /// `compositor_lacks_hdr_screencast` on Mutter 49, which has no HDR
-    /// screen sharing), never failing the session.
-    fn wayland_fidelity_fallback(
+    /// screen sharing), never failing the session. The reason is returned
+    /// for the Deck too.
+    fn wayland_fidelity_downgrade(
         &self,
         resolved: arcen_media::video::ResolvedHostInitialVideo,
-    ) -> arcen_media::video::ResolvedHostInitialVideo {
-        use arcen_media::video::{pipeline_contract, PipelineId};
+    ) -> (
+        arcen_media::video::ResolvedHostInitialVideo,
+        Option<ServedDowngrade>,
+    ) {
+        use arcen_media::video::{pipeline_contract, AdmissionReason, PipelineId};
         use arcen_session::desktop_provider::{CapabilityFact, DesktopProvider};
         if self.desktop_provider != DesktopProvider::Wayland {
-            return resolved;
+            return (resolved, None);
         }
         // An administrator's pinned eight-bit variant cannot be served as a
         // ten-bit contract: no wide route, no PQ desktop, the pin kept and
@@ -1086,14 +1173,20 @@ impl Config {
                 requested = resolved.pipeline.map_or("none", PipelineId::token),
                 served = PipelineId::Auto.token(),
                 decision = "downgrade",
-                reason = "variant_pinned_eight_bit",
+                reason = AdmissionReason::VariantPinnedEightBit.token(),
                 pinned_variant = %arcen_media::video::VideoVariant::new(resolved.video).id(),
                 "the administrator's pinned eight-bit variant keeps this Wayland session out of the ten-bit Grading and HDR contracts; served visibly as Auto"
             );
-            return arcen_media::video::ResolvedHostInitialVideo {
-                pipeline: Some(PipelineId::Auto),
-                ..resolved
-            };
+            return (
+                arcen_media::video::ResolvedHostInitialVideo {
+                    pipeline: Some(PipelineId::Auto),
+                    ..resolved
+                },
+                Some(ServedDowngrade::new(
+                    AdmissionReason::VariantPinnedEightBit.token(),
+                    None,
+                )),
+            );
         }
         let facts = self
             .wayland_qualification
@@ -1117,30 +1210,34 @@ impl Config {
                 (
                     pipeline,
                     PipelineId::Auto,
-                    "fidelity_multi_output_unqualified".to_owned(),
+                    AdmissionReason::FidelityMultiOutputUnqualified
+                        .token()
+                        .to_owned(),
                 )
             }
             Some(PipelineId::Grading) if !proven(facts.map(|facts| facts.grading)) => (
                 PipelineId::Grading,
                 PipelineId::Auto,
-                gap.unwrap_or_else(|| "eight_bit_source".to_owned()),
+                gap.unwrap_or_else(|| AdmissionReason::EightBitSource.token().to_owned()),
             ),
             Some(PipelineId::Hdr) if !proven(facts.map(|facts| facts.hdr)) => {
                 if proven(facts.map(|facts| facts.grading)) {
                     (
                         PipelineId::Hdr,
                         PipelineId::Grading,
-                        "hdr_output_not_proven".to_owned(),
+                        AdmissionReason::HdrOutputNotProven.token().to_owned(),
                     )
                 } else {
                     (
                         PipelineId::Hdr,
                         PipelineId::Auto,
-                        gap.unwrap_or_else(|| "hdr_on_eight_bit_source".to_owned()),
+                        gap.unwrap_or_else(|| {
+                            AdmissionReason::HdrOnEightBitSource.token().to_owned()
+                        }),
                     )
                 }
             }
-            _ => return resolved,
+            _ => return (resolved, None),
         };
         let contract = pipeline_contract(served_pipeline);
         let served = arcen_media::video::ResolvedHostInitialVideo {
@@ -1169,7 +1266,7 @@ impl Config {
             fps = served.max_fps,
             "the headless Wayland session cannot serve the requested preset; served visibly as another"
         );
-        served
+        (served, Some(ServedDowngrade::new(reason, None)))
     }
 
     /// A ten-bit plan on an attached eight-bit Xorg desktop is served
@@ -1206,6 +1303,70 @@ impl Config {
         }
     }
 
+    /// A ten-bit plan on an attached Wayland desktop whose compositor runs
+    /// in its SDR colour state is served visibly as Auto (shared
+    /// `serve_on_composition`): the colour state is fixed when the desktop
+    /// starts, a wide capture there finds no wide format, and the desktop
+    /// is never restarted to change it.
+    fn fixed_composition_fallback(
+        &self,
+        resolved: arcen_media::video::ResolvedHostInitialVideo,
+    ) -> (
+        arcen_media::video::ResolvedHostInitialVideo,
+        Option<ServedDowngrade>,
+    ) {
+        let Some(composition) = self.attached_wayland_composition else {
+            return (resolved, None);
+        };
+        match arcen_media::video::compositor_fidelity::serve_on_composition(composition, resolved) {
+            arcen_media::video::FixedDepthOutcome::Served(resolved) => (resolved, None),
+            arcen_media::video::FixedDepthOutcome::Downgraded {
+                served,
+                requested,
+                reason,
+            } => {
+                tracing::warn!(
+                    target: crate::logging::target::MEDIA,
+                    requested = requested.map_or("custom", arcen_media::video::PipelineId::token),
+                    served = arcen_media::video::PipelineId::Auto.token(),
+                    decision = "downgrade",
+                    reason = reason.token(),
+                    desktop_composition = composition.token(),
+                    requested_variant = %arcen_media::video::VideoVariant::new(resolved.video).id(),
+                    served_variant = %arcen_media::video::VideoVariant::new(served.video).id(),
+                    remedy = "sign out of the remote desktop and reconnect with Grading or HDR on one display",
+                    "this Wayland desktop's compositor was started in its SDR colour state and cannot serve a ten-bit preset; served visibly as Auto"
+                );
+                (
+                    served,
+                    Some(ServedDowngrade::new(
+                        reason.token(),
+                        Some(arcen_protocol::messages::SDR_COMPOSED_DESKTOP_DETAIL),
+                    )),
+                )
+            }
+        }
+    }
+
+    /// Whether this sign-in, attached to a Wayland desktop composed in
+    /// `composition`, resolved a plan that desktop cannot serve.
+    #[must_use]
+    pub fn exceeds_desktop_composition(
+        &self,
+        composition: arcen_media::video::compositor_fidelity::DesktopComposition,
+    ) -> bool {
+        self.session_bit_depth() > composition.max_bit_depth()
+    }
+
+    /// [`Self::wayland_fidelity_downgrade`]'s plan alone.
+    #[cfg(test)]
+    fn wayland_fidelity_fallback(
+        &self,
+        resolved: arcen_media::video::ResolvedHostInitialVideo,
+    ) -> arcen_media::video::ResolvedHostInitialVideo {
+        self.wayland_fidelity_downgrade(resolved).0
+    }
+
     /// The depth a new Xorg desktop created by this sign-in starts at, from
     /// the plan it resolved (`apply_initial_video_request` first).
     #[must_use]
@@ -1230,14 +1391,9 @@ impl Config {
         self.color_policy.resolve_bit_depth(self.bit_depth, None)
     }
 
-    /// Resolve the Deck's auth-time video intent before display mutation or
-    /// encoder creation, so the first `ServerHello` describes the final plan.
-    pub fn apply_initial_video_request(
-        &mut self,
-        request: &InitialVideoRequestMsg,
-    ) -> Result<(), String> {
-        let client = arcen_media::video::resolve_client_video_request(request)
-            .map_err(|error| error.to_string())?;
+    /// The host policy a Deck's request is resolved against: this
+    /// configuration's axes, colour policy, pins and frame-rate ceiling.
+    fn initial_video_policy(&self) -> Result<arcen_media::video::HostInitialVideoPolicy, String> {
         let current = arcen_media::VideoConfiguration {
             codec: arcen_media::VideoCodec::from_token(&self.codec)
                 .ok_or_else(|| format!("configured codec {:?} is invalid", self.codec))?,
@@ -1249,18 +1405,60 @@ impl Config {
             primaries: self.color_primaries,
             transfer: self.transfer,
         };
-        let resolved = arcen_media::video::resolve_host_initial_video(
+        Ok(arcen_media::video::HostInitialVideoPolicy {
+            current,
+            color_policy: self.color_policy,
+            codec_pinned: self.codec_pinned,
+            variant_pinned: self.variant_pinned,
+            administrator_max_fps: self.fps_ceiling,
+            display_refresh_hz: self.deck_display_refresh_hz,
+        })
+    }
+
+    /// The codec `request` resolved to without a measurement, and the codec
+    /// and chroma it resolves to among the codecs NVENC lists on the
+    /// session's capture GPU (shared `resolve_host_initial_video_on_hardware`),
+    /// when the codec differs; `None` otherwise (#555).
+    /// `self` is the Pier's configuration the request was first resolved
+    /// against. Only the host's own choice moves: pins and exact requests
+    /// stay as they are, and a measurement never refuses a session.
+    #[must_use]
+    pub fn hardware_codec_choice(
+        &self,
+        request: &InitialVideoRequestMsg,
+        hardware_codecs: arcen_media::CodecSet,
+    ) -> Option<(
+        arcen_media::VideoCodec,
+        arcen_media::VideoCodec,
+        arcen_media::ChromaSubsampling,
+    )> {
+        let client = arcen_media::video::resolve_client_video_request(request).ok()?;
+        let policy = self.initial_video_policy().ok()?;
+        let unmeasured = arcen_media::video::resolve_host_initial_video(client, policy).ok()?;
+        let measured = arcen_media::video::resolve_host_initial_video_on_hardware(
             client,
-            arcen_media::video::HostInitialVideoPolicy {
-                current,
-                color_policy: self.color_policy,
-                codec_pinned: self.codec_pinned,
-                variant_pinned: self.variant_pinned,
-                administrator_max_fps: self.fps_ceiling,
-                display_refresh_hz: self.deck_display_refresh_hz,
-            },
+            policy,
+            Some(hardware_codecs),
         )
-        .map_err(|error| error.to_string())?;
+        .ok()?;
+        (measured.video.codec != unmeasured.video.codec).then_some((
+            unmeasured.video.codec,
+            measured.video.codec,
+            measured.video.chroma,
+        ))
+    }
+
+    /// Resolve the Deck's auth-time video intent before display mutation or
+    /// encoder creation, so the first `ServerHello` describes the final plan.
+    pub fn apply_initial_video_request(
+        &mut self,
+        request: &InitialVideoRequestMsg,
+    ) -> Result<(), String> {
+        let client = arcen_media::video::resolve_client_video_request(request)
+            .map_err(|error| error.to_string())?;
+        let resolved =
+            arcen_media::video::resolve_host_initial_video(client, self.initial_video_policy()?)
+                .map_err(|error| error.to_string())?;
         // What the host's encoder can sustain: the software encoder's rate
         // limit is known before any capture starts.
         let resolved = if self.session_encoder() == EncoderSelection::SoftwareH264 {
@@ -1273,9 +1471,21 @@ impl Config {
         } else {
             resolved
         };
-        let resolved = self.wayland_fidelity_fallback(resolved);
+        let (resolved, wayland_downgrade) = self.wayland_fidelity_downgrade(resolved);
         let (resolved, desktop_depth_downgraded) = self.fixed_desktop_depth_fallback(resolved);
         self.desktop_depth_downgraded = desktop_depth_downgraded;
+        // The attached desktop's colour state decides last, so its reason
+        // names what is finally served (HDR held to Grading by the record,
+        // then Grading to Auto by an SDR desktop, is `desktop_composed_sdr`).
+        let (resolved, composition_downgrade) = self.fixed_composition_fallback(resolved);
+        let mut served_downgrade = composition_downgrade.or(wayland_downgrade).or_else(|| {
+            desktop_depth_downgraded.then(|| {
+                ServedDowngrade::new(
+                    arcen_media::video::AdmissionReason::EightBitSource.token(),
+                    Some(arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL),
+                )
+            })
+        });
         self.auth_video_request = Some(request.clone());
         self.requested_pipeline = resolved.pipeline;
         // The lab pipe carries compositor-tagged PQ, so it vouches for itself,
@@ -1310,6 +1520,32 @@ impl Config {
                     || self.requested_pipeline.is_none(),
             },
         ));
+        // Xorg reports no HDR: an HDR request on a desktop nobody declared
+        // Rec.2100 PQ is served as Grading, and the Deck is told why.
+        if let Some(reason) = plan.hdr_withheld(resolved.video.transfer) {
+            tracing::info!(
+                target: crate::logging::target::MEDIA,
+                requested = self
+                    .requested_pipeline
+                    .map_or("custom", arcen_media::video::PipelineId::token),
+                served = self
+                    .active_pipeline
+                    .as_ref()
+                    .map_or("custom", arcen_protocol::messages::ServedStreamPipeline::token),
+                decision = "downgrade",
+                reason = reason.token(),
+                desktop_encoding = plan.source.token(),
+                remedy = "set video.desktop_encoding to rec2100-pq only if an application on this host draws Rec.2100 PQ",
+                "this desktop is SDR and cannot carry HDR; served visibly as Grading"
+            );
+            served_downgrade.get_or_insert_with(|| {
+                ServedDowngrade::new(
+                    reason.token(),
+                    Some(arcen_protocol::messages::SDR_DESKTOP_DETAIL),
+                )
+            });
+        }
+        self.served_downgrade = served_downgrade;
         if let Some(curve) = plan.conversion.sdr_transfer() {
             tracing::info!(
                 target: crate::logging::target::MEDIA,
@@ -1444,6 +1680,8 @@ impl Default for Config {
             x11_desktop_depth: arcen_media::video::DesktopDepthPolicy::default(),
             attached_desktop_depth: None,
             desktop_depth_downgraded: false,
+            attached_wayland_composition: None,
+            served_downgrade: None,
             active_pipeline: None,
             fps: 60,
             fps_ceiling: None,
@@ -1470,6 +1708,10 @@ impl Default for Config {
             session_launcher_bin: None,
             desktop_session: "gnome".to_string(),
             default_desktop: None,
+            default_desktop_from: None,
+            login_display: None,
+            login_display_record: None,
+            login_display_record_problem: None,
             provider_preference: arcen_session::desktop_provider::ProviderPreference::Auto,
             desktop_provider: arcen_session::desktop_provider::DesktopProvider::Xorg,
             wayland_qualification_target:
@@ -2354,6 +2596,25 @@ fn apply_file_config(cfg: &mut Config, file: crate::config::PierFileConfig) -> R
             )?,
         );
     }
+    if let Some(value) = platform.session.default_desktop_from {
+        if !arcen_session::console_session::account_desktop::valid_agent_conf_path(&value) {
+            return Err(format!(
+                "invalid platform.session.default_desktop_from: {value:?} (the absolute path of another remote-desktop product's agent configuration file)"
+            ));
+        }
+        cfg.default_desktop_from = Some(PathBuf::from(value));
+    }
+    if let Some(value) = platform.session.login_display {
+        cfg.login_display = Some(
+            arcen_session::console_session::login_session::LoginDisplay::parse(&value).ok_or_else(
+                || {
+                    format!(
+                        "invalid platform.session.login_display: {value:?} (an X display number such as \":100\", from :1 through :9999)"
+                    )
+                },
+            )?,
+        );
+    }
     if let Some(value) = platform.session.display {
         validate_session_display(&value)?;
         cfg.session_display = value;
@@ -3119,6 +3380,7 @@ mod tests {
 
     #[test]
     fn a_qualified_wayland_host_serves_grading_and_hdr_on_its_route() {
+        use arcen_media::video::compositor_fidelity::DesktopComposition;
         use arcen_media::video::{pipeline_contract, PipelineId, ResolvedHostInitialVideo};
         use arcen_session::desktop_provider::{CapabilityFact, DesktopProvider};
         use arcen_session::wayland_qualification::{
@@ -3290,6 +3552,7 @@ mod tests {
                 Some("force-hdr"),
                 "{case}"
             );
+            assert_eq!(wayland.served_downgrade, None, "{case}: served as asked");
             assert_eq!(wayland.transfer, transfer, "{case}");
             let argv = wayland
                 .capenc_config(
@@ -3306,6 +3569,97 @@ mod tests {
                 "{case}: {argv:?}"
             );
         }
+        // #582: a reattachment is served from the colour state its desktop
+        // started in. A desktop composed wide serves Grading and HDR; one an
+        // Auto or a multi-display sign-in started in SDR serves them as
+        // Auto, eight-bit, with the reason and the remedy for the Deck,
+        // instead of a wide capture that finds no wide format.
+        for pipeline in [PipelineId::Grading, PipelineId::Hdr] {
+            let mut request = initial_video(
+                VideoSelectionIntent::ColorFidelity,
+                "h265",
+                "yuv444",
+                "10",
+                "full",
+            );
+            request.pipeline = Some(arcen_protocol::messages::StreamPipeline::Grading);
+            if pipeline == PipelineId::Hdr {
+                request.pipeline = Some(arcen_protocol::messages::StreamPipeline::Hdr);
+                request.quality.color_matrix = "bt2020ncl".to_string();
+                request.quality.color_primaries = "bt2020".to_string();
+                request.quality.transfer = "pq".to_string();
+                request.quality.max_fps = 30;
+            }
+            let attached = |composition| Config {
+                bit_depth: arcen_media::BitDepth::Ten,
+                color_range: arcen_media::ColorRange::Full,
+                chroma: "yuv444".to_string(),
+                attached_wayland_composition: Some(composition),
+                ..session(proven.clone(), pipeline)
+            };
+            let mut wide = attached(DesktopComposition::Wide);
+            wide.apply_initial_video_request(&request).unwrap();
+            assert_eq!(wide.requested_pipeline, Some(pipeline), "{pipeline:?}");
+            assert_eq!(wide.bit_depth, arcen_media::BitDepth::Ten);
+            assert_eq!(wide.served_downgrade, None, "{pipeline:?}");
+            assert!(!wide.exceeds_desktop_composition(DesktopComposition::Wide));
+            assert!(wide.exceeds_desktop_composition(DesktopComposition::Sdr));
+
+            let mut sdr = attached(DesktopComposition::Sdr);
+            sdr.apply_initial_video_request(&request).unwrap();
+            assert_eq!(
+                sdr.requested_pipeline,
+                Some(PipelineId::Auto),
+                "{pipeline:?}"
+            );
+            assert_eq!(sdr.bit_depth, arcen_media::BitDepth::Eight, "{pipeline:?}");
+            assert_eq!(
+                sdr.active_pipeline,
+                Some(arcen_protocol::messages::ServedStreamPipeline::Auto)
+            );
+            assert_eq!(sdr.wayland_fidelity_route(), None, "{pipeline:?}");
+            assert_eq!(
+                sdr.served_downgrade,
+                Some(ServedDowngrade {
+                    reason: "desktop_composed_sdr".to_owned(),
+                    detail: Some(arcen_protocol::messages::SDR_COMPOSED_DESKTOP_DETAIL),
+                }),
+                "{pipeline:?}"
+            );
+            assert!(!sdr.exceeds_desktop_composition(DesktopComposition::Sdr));
+        }
+        // HDR the record holds to Grading, then Grading the desktop holds
+        // to Auto: the Deck is told the reason for what is served.
+        let grading_only = record(
+            CapabilityFact::Available,
+            CapabilityFact::Missing,
+            Some(proof.clone()),
+        );
+        let mut hdr = initial_video(
+            VideoSelectionIntent::ColorFidelity,
+            "h265",
+            "yuv444",
+            "10",
+            "full",
+        );
+        hdr.pipeline = Some(arcen_protocol::messages::StreamPipeline::Hdr);
+        hdr.quality.color_matrix = "bt2020ncl".to_string();
+        hdr.quality.color_primaries = "bt2020".to_string();
+        hdr.quality.transfer = "pq".to_string();
+        hdr.quality.max_fps = 30;
+        let mut held = Config {
+            bit_depth: arcen_media::BitDepth::Ten,
+            color_range: arcen_media::ColorRange::Full,
+            chroma: "yuv444".to_string(),
+            attached_wayland_composition: Some(DesktopComposition::Sdr),
+            ..session(grading_only, PipelineId::Hdr)
+        };
+        held.apply_initial_video_request(&hdr).unwrap();
+        assert_eq!(held.requested_pipeline, Some(PipelineId::Auto));
+        assert_eq!(
+            held.served_downgrade.map(|downgrade| downgrade.reason),
+            Some("desktop_composed_sdr".to_owned())
+        );
         // Auto and Speed sessions keep the compositor's default colour state.
         for pipeline in [PipelineId::Auto, PipelineId::Speed] {
             assert_eq!(
@@ -3320,8 +3674,13 @@ mod tests {
                 wayland_multi_output: true,
                 ..session(proven.clone(), pipeline)
             };
-            let served = multi.wayland_fidelity_fallback(requested(pipeline));
+            let (served, downgrade) = multi.wayland_fidelity_downgrade(requested(pipeline));
             assert_eq!(served.pipeline, Some(PipelineId::Auto), "{pipeline:?}");
+            assert_eq!(
+                downgrade.map(|downgrade| downgrade.reason),
+                Some("fidelity_multi_output_unqualified".to_owned()),
+                "{pipeline:?}: the Deck is told why"
+            );
             assert_eq!(
                 served.video.bit_depth,
                 pipeline_contract(PipelineId::Auto).colour.bit_depth
@@ -3368,6 +3727,11 @@ mod tests {
                 .apply_initial_video_request(&request)
                 .expect("an eight-bit pin does not refuse the session");
             assert_eq!(pinned.requested_pipeline, Some(PipelineId::Auto));
+            assert_eq!(
+                pinned.served_downgrade.as_ref().map(|d| d.reason.as_str()),
+                Some("variant_pinned_eight_bit"),
+                "the Deck is told why"
+            );
             assert_eq!(pinned.wayland_fidelity_route(), None);
             assert_eq!(pinned.bit_depth, arcen_media::BitDepth::Eight);
             assert_eq!(
@@ -3499,6 +3863,42 @@ mod tests {
     }
 
     #[test]
+    fn auto_on_a_capture_gpu_without_an_av1_encoder_moves_to_hevc() {
+        let request = initial_video(
+            VideoSelectionIntent::AdaptivePerformance,
+            "h264",
+            "yuv420",
+            "8",
+            "limited",
+        );
+        let pier = Config::default();
+        let before_ada = arcen_media::CodecSet::from_slice(&[
+            arcen_media::VideoCodec::H264,
+            arcen_media::VideoCodec::H265,
+        ]);
+        assert_eq!(
+            pier.hardware_codec_choice(&request, before_ada),
+            Some((
+                arcen_media::VideoCodec::Av1,
+                arcen_media::VideoCodec::H265,
+                arcen_media::ChromaSubsampling::Yuv420
+            ))
+        );
+        let ada = arcen_media::CodecSet::from_slice(&[
+            arcen_media::VideoCodec::H264,
+            arcen_media::VideoCodec::H265,
+            arcen_media::VideoCodec::Av1,
+        ]);
+        assert_eq!(pier.hardware_codec_choice(&request, ada), None);
+        let pinned = Config {
+            codec: "av1".to_string(),
+            codec_pinned: true,
+            ..Config::default()
+        };
+        assert_eq!(pinned.hardware_codec_choice(&request, before_ada), None);
+    }
+
+    #[test]
     fn speed_pipeline_contract_drives_motion_priority() {
         let mut request = initial_video(
             VideoSelectionIntent::AdaptivePerformance,
@@ -3622,6 +4022,7 @@ mod tests {
         assert_eq!(on_ten.requested_pipeline, Some(PipelineId::Grading));
         assert_eq!(on_ten.bit_depth, arcen_media::BitDepth::Ten);
         assert!(!on_ten.desktop_depth_downgraded);
+        assert_eq!(on_ten.served_downgrade, None);
 
         // Reattaching to an eight-bit desktop: Auto, eight bits, flagged.
         let mut on_eight = Config {
@@ -3636,6 +4037,13 @@ mod tests {
             Some(arcen_protocol::messages::ServedStreamPipeline::Auto)
         );
         assert!(on_eight.desktop_depth_downgraded);
+        assert_eq!(
+            on_eight.served_downgrade,
+            Some(ServedDowngrade {
+                reason: "eight_bit_source".to_owned(),
+                detail: Some(arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL),
+            })
+        );
         assert!(!on_eight.exceeds_desktop_depth(DesktopDepth::Eight));
 
         // An eight-bit request is never touched by the desktop's depth.
@@ -3720,13 +4128,14 @@ mod tests {
         hdr.quality.color_primaries = "bt2020".to_string();
         hdr.quality.transfer = "pq".to_string();
         hdr.quality.max_fps = 30;
-        let mut config = Config {
+        let host = Config {
             bit_depth: arcen_media::BitDepth::Ten,
             color_range: arcen_media::ColorRange::Full,
             color_matrix: arcen_media::ColorMatrix::Bt2020Ncl,
             chroma: "yuv444".to_string(),
             ..Config::default()
         };
+        let mut config = host.clone();
         config.apply_initial_video_request(&hdr).unwrap();
 
         assert_eq!(config.bit_depth, arcen_media::BitDepth::Ten);
@@ -3748,6 +4157,34 @@ mod tests {
             "pq",
             "the original request stays available for degradation telemetry"
         );
+        assert_eq!(
+            config.served_downgrade,
+            Some(ServedDowngrade {
+                reason: "sdr_source".to_owned(),
+                detail: Some(arcen_protocol::messages::SDR_DESKTOP_DETAIL),
+            }),
+            "the Deck is told why its HDR request is Grading"
+        );
+
+        // Grading asked for nothing this desktop lacks; a declared PQ
+        // desktop keeps HDR.
+        let mut grading = hdr.clone();
+        grading.quality.color_matrix = "bt709".to_string();
+        grading.quality.color_primaries = "bt709".to_string();
+        grading.quality.transfer = "bt709".to_string();
+        let mut sdr = config.clone();
+        sdr.apply_initial_video_request(&grading).unwrap();
+        assert_eq!(sdr.served_downgrade, None, "a later sign-in starts clean");
+        let mut pq = Config {
+            desktop_encoding: arcen_media::video::DesktopSignalEncoding::Rec2100Pq,
+            ..host
+        };
+        pq.apply_initial_video_request(&hdr).unwrap();
+        assert_eq!(
+            pq.active_pipeline,
+            Some(arcen_protocol::messages::ServedStreamPipeline::Hdr)
+        );
+        assert_eq!(pq.served_downgrade, None);
     }
 
     /// An Xorg desktop holds sRGB code values: a ten-bit session for a Deck
@@ -4061,6 +4498,83 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn the_login_display_is_read_and_a_value_that_is_not_a_display_refuses_the_config() {
+        let file_with = |session: &str| {
+            serde_json::from_str::<crate::config::PierFileConfig>(&format!(
+                r#"{{
+                    "audio":{{"enabled":true,"compressed":false}},
+                    "microphone_input":{{"enabled":false}},
+                    "platform":{{"session":{session}}}
+                }}"#
+            ))
+            .expect("config")
+        };
+        let mut cfg = Config::default();
+        apply_file_config(&mut cfg, file_with(r#"{"login_display":null}"#)).expect("apply");
+        assert_eq!(cfg.login_display, None);
+        apply_file_config(&mut cfg, file_with(r#"{"login_display":":100"}"#)).expect("apply");
+        assert_eq!(cfg.login_display.map(|d| d.number()), Some(100));
+        for bad in ["100", ":0", ":100.0", "localhost:100", ":10000"] {
+            let mut cfg = Config::default();
+            let error = apply_file_config(
+                &mut cfg,
+                file_with(&format!(r#"{{"login_display":"{bad}"}}"#)),
+            )
+            .expect_err(bad);
+            assert!(error.contains("platform.session.login_display"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_installers_login_display_applies_only_when_pier_json_sets_none() {
+        use arcen_session::console_session::display_convention::LoginDisplaySource;
+        let dir = std::env::temp_dir().join(format!("arcen-login-display-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let record = dir.join("login-display");
+        let file_with = |session: &str| {
+            serde_json::from_str::<crate::config::PierFileConfig>(&format!(
+                r#"{{"audio":{{"enabled":true,"compressed":false}},"microphone_input":{{"enabled":false}},"platform":{{"session":{session}}}}}"#
+            ))
+            .expect("config")
+        };
+        std::fs::write(&record, "# by the installer\nlogin_display=:100\n").expect("record");
+        let mut cfg = Config::default();
+        apply_file_config(&mut cfg, file_with("{}")).expect("apply");
+        cfg.read_login_display_record(&record);
+        let effective = cfg.effective_login_display();
+        assert_eq!(effective.display.map(|d| d.number()), Some(100));
+        assert_eq!(effective.source, LoginDisplaySource::Installer);
+        // The administrator's value comes first.
+        let mut cfg = Config::default();
+        apply_file_config(&mut cfg, file_with(r#"{"login_display":":120"}"#)).expect("apply");
+        cfg.read_login_display_record(&record);
+        assert_eq!(
+            cfg.effective_login_display().display.map(|d| d.number()),
+            Some(120)
+        );
+        // A decline, a missing record and one that is not a record: no
+        // display, and only the last is reported.
+        std::fs::write(&record, "login_display=declined\n").expect("record");
+        cfg = Config::default();
+        cfg.read_login_display_record(&record);
+        assert_eq!(
+            cfg.effective_login_display().source,
+            LoginDisplaySource::Declined
+        );
+        std::fs::write(&record, "display=:100\nprior=absent\n").expect("record");
+        cfg.read_login_display_record(&record);
+        assert_eq!(cfg.effective_login_display().display, None);
+        assert!(cfg.login_display_record_problem.is_some());
+        std::fs::remove_dir_all(&dir).expect("clean");
+        cfg.read_login_display_record(&record);
+        assert_eq!(
+            cfg.effective_login_display().source,
+            LoginDisplaySource::Unset
+        );
+        assert_eq!(cfg.login_display_record_problem, None);
     }
 
     #[test]

@@ -34,7 +34,20 @@ pub const PAM_SERVICE: &str = "arcen";
 const PAM_SUCCESS: c_int = 0;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
-const PAM_CONV_ERR: c_int = 19;
+// OpenPAM's numbering (`security/pam_constants.h`), not Linux-PAM's.
+const PAM_OPEN_ERR: c_int = 1;
+const PAM_SYMBOL_ERR: c_int = 2;
+const PAM_SERVICE_ERR: c_int = 3;
+const PAM_SYSTEM_ERR: c_int = 4;
+const PAM_BUF_ERR: c_int = 5;
+const PAM_CONV_ERR: c_int = 6;
+const PAM_PERM_DENIED: c_int = 7;
+const PAM_MAXTRIES: c_int = 8;
+const PAM_AUTH_ERR: c_int = 9;
+const PAM_CRED_INSUFFICIENT: c_int = 11;
+const PAM_AUTHINFO_UNAVAIL: c_int = 12;
+const PAM_USER_UNKNOWN: c_int = 13;
+const PAM_ABORT: c_int = 26;
 /// `pam_get_item` selector for the account PAM settled on.
 const PAM_USER: c_int = 2;
 /// Refuse accounts with no password rather than treating blank as valid.
@@ -240,6 +253,10 @@ pub enum AuthFailure {
     MalformedInput,
     /// PAM itself failed to start.
     PolicyUnavailable,
+    /// PAM could not check the password (Open Directory or another module
+    /// failed: the shared `credential_check` rule), or did not answer in
+    /// time. Says nothing about the password.
+    SignInServiceUnavailable,
     /// The account is valid, but this Mac's screen belongs to another one.
     ///
     /// Only said after the password was proved, so it reveals nothing an
@@ -284,6 +301,7 @@ impl AuthFailure {
             Self::AccountNotPermitted => "account_not_permitted",
             Self::MalformedInput => "malformed_input",
             Self::PolicyUnavailable => "policy_unavailable",
+            Self::SignInServiceUnavailable => "sign_in_service_unavailable",
             Self::NotConsoleOwner => "not_console_owner",
             Self::TooManyAttempts => "too_many_attempts",
             Self::HostBusy => "host_busy",
@@ -301,6 +319,9 @@ impl std::fmt::Display for AuthFailure {
             Self::AccountNotPermitted => "this account may not sign in here",
             Self::MalformedInput => "the username or password is not valid text",
             Self::PolicyUnavailable => "authentication policy is unavailable on this host",
+            Self::SignInServiceUnavailable => {
+                arcen_session::credential_check::SIGN_IN_SERVICE_UNAVAILABLE
+            }
             Self::NotConsoleOwner => {
                 "this Mac's screen belongs to another account; sign in as the person at the \
                  console, or switch to your account at the machine first"
@@ -331,6 +352,37 @@ pub struct Authenticated {
     pub user: String,
     /// Its numeric identity, when the directory could resolve one.
     pub uid: Option<u32>,
+}
+
+/// Open PAM's result by its name, for the shared credential-check rule.
+const fn pam_status(code: c_int) -> arcen_session::credential_check::PamStatus {
+    use arcen_session::credential_check::PamStatus;
+    match code {
+        PAM_AUTH_ERR => PamStatus::AuthErr,
+        PAM_USER_UNKNOWN => PamStatus::UserUnknown,
+        PAM_MAXTRIES => PamStatus::MaxTries,
+        PAM_CRED_INSUFFICIENT => PamStatus::CredInsufficient,
+        PAM_PERM_DENIED => PamStatus::PermDenied,
+        PAM_AUTHINFO_UNAVAIL => PamStatus::AuthinfoUnavail,
+        PAM_SYSTEM_ERR => PamStatus::SystemErr,
+        PAM_BUF_ERR => PamStatus::BufErr,
+        PAM_CONV_ERR => PamStatus::ConvErr,
+        PAM_ABORT => PamStatus::Abort,
+        PAM_SERVICE_ERR => PamStatus::ServiceErr,
+        PAM_OPEN_ERR => PamStatus::OpenErr,
+        PAM_SYMBOL_ERR => PamStatus::SymbolErr,
+        _ => PamStatus::Other,
+    }
+}
+
+/// What a `pam_authenticate` that did not succeed tells the Deck: a wrong
+/// password only when PAM refused the credential (#562).
+const fn authenticate_failure(code: c_int) -> AuthFailure {
+    use arcen_session::credential_check::{CheckFailure, pam_authenticate_failure};
+    match pam_authenticate_failure(pam_status(code)) {
+        CheckFailure::Refused => AuthFailure::InvalidCredentials,
+        CheckFailure::Unavailable => AuthFailure::SignInServiceUnavailable,
+    }
 }
 
 /// Authenticates `user` with `password` against the local account database.
@@ -404,7 +456,7 @@ pub fn authenticate(user: &str, password: &str) -> Result<Authenticated, AuthFai
     drop(secret);
 
     if authenticated != PAM_SUCCESS {
-        return Err(AuthFailure::InvalidCredentials);
+        return Err(authenticate_failure(authenticated));
     }
     if account != PAM_SUCCESS {
         return Err(AuthFailure::AccountNotPermitted);
@@ -470,6 +522,42 @@ mod tests {
     }
 
     #[test]
+    fn only_pam_refusing_the_password_reads_as_a_wrong_one() {
+        for refused in [
+            PAM_AUTH_ERR,
+            PAM_USER_UNKNOWN,
+            PAM_MAXTRIES,
+            PAM_PERM_DENIED,
+            1024,
+        ] {
+            assert_eq!(
+                authenticate_failure(refused),
+                AuthFailure::InvalidCredentials,
+                "{refused}"
+            );
+        }
+        // Open Directory unreachable, a broken stack, a failed conversation
+        // (#562).
+        for unavailable in [
+            PAM_AUTHINFO_UNAVAIL,
+            PAM_SYSTEM_ERR,
+            PAM_CONV_ERR,
+            PAM_ABORT,
+        ] {
+            let failure = authenticate_failure(unavailable);
+            assert_eq!(
+                failure,
+                AuthFailure::SignInServiceUnavailable,
+                "{unavailable}"
+            );
+            assert_eq!(
+                failure.to_string(),
+                arcen_session::credential_check::SIGN_IN_SERVICE_UNAVAILABLE
+            );
+        }
+    }
+
+    #[test]
     fn an_alias_resolves_to_the_short_name_and_uid() {
         let root = resolve_account("root").expect("root exists on every Mac");
         assert_eq!(root.uid, 0);
@@ -506,6 +594,7 @@ mod tests {
             AuthFailure::AccountNotPermitted,
             AuthFailure::MalformedInput,
             AuthFailure::PolicyUnavailable,
+            AuthFailure::SignInServiceUnavailable,
             AuthFailure::NotConsoleOwner,
             AuthFailure::TooManyAttempts,
             AuthFailure::HostBusy,

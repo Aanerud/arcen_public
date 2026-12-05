@@ -114,6 +114,9 @@ pub enum VideoPushResult<T> {
         count: usize,
         recovery_started: bool,
         idr_request: bool,
+        /// The consumer had taken a frame: only then is a drop a lost AU
+        /// (`arcen_media::video::VideoQueuePush::Dropped`).
+        stream_started: bool,
     },
     Closed(T),
 }
@@ -238,10 +241,12 @@ impl<T> VideoQueue<T> {
                 count,
                 recovery_started,
                 idr_request,
+                stream_started,
             } => VideoPushResult::Dropped {
                 count,
                 recovery_started,
                 idr_request,
+                stream_started,
             },
             arcen_media::video::VideoQueuePush::Closed(item) => VideoPushResult::Closed(item),
         }
@@ -263,11 +268,27 @@ impl<T> VideoQueue<T> {
     }
 
     pub async fn pop(&self) -> Option<T> {
+        self.pop_with(arcen_media::video::SharedVideoQueue::pop_front)
+            .await
+    }
+
+    /// [`Self::pop`] for the startup keyframe a pipeline start takes to
+    /// prove its encoder, before the stream begins
+    /// (`SharedVideoQueue::pop_startup_frame`).
+    pub async fn pop_startup(&self) -> Option<T> {
+        self.pop_with(arcen_media::video::SharedVideoQueue::pop_startup_frame)
+            .await
+    }
+
+    async fn pop_with(
+        &self,
+        take: fn(&mut arcen_media::video::SharedVideoQueue<T>) -> Option<T>,
+    ) -> Option<T> {
         loop {
             let notified = self.notify.notified();
             {
                 let mut state = self.state.lock().expect("video queue lock poisoned");
-                if let Some(item) = state.pop_front() {
+                if let Some(item) = take(&mut state) {
                     drop(state);
                     self.room.notify_waiters();
                     return Some(item);
@@ -445,6 +466,33 @@ mod tests {
             VideoPushResult::Dropped {
                 recovery_started: false,
                 idr_request: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_startup_pop_leaves_the_stream_unstarted_until_the_writer_takes() {
+        let queue = VideoQueue::new(1);
+        assert!(queue.push(1, true).enqueued());
+        assert_eq!(queue.pop_startup().await, Some(1));
+        assert!(queue.push(2, false).enqueued());
+        assert!(matches!(
+            queue.push(3, false),
+            VideoPushResult::Dropped {
+                recovery_started: true,
+                stream_started: false,
+                ..
+            }
+        ));
+        assert!(queue.push(4, true).enqueued());
+        assert_eq!(queue.pop().await, Some(4));
+        assert!(queue.push(5, false).enqueued());
+        assert!(matches!(
+            queue.push(6, false),
+            VideoPushResult::Dropped {
+                recovery_started: true,
+                stream_started: true,
                 ..
             }
         ));

@@ -111,6 +111,15 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
 cp "$TARGET_DIR/release/libarcen_microphone_driver.dylib" "$DRIVER_DST/Contents/MacOS/ArcenMicrophone"
 chmod 755 "$DRIVER_DST/Contents/MacOS/ArcenMicrophone"
 chmod 644 "$DRIVER_DST/Contents/Info.plist"
+# The driver's Info.plist is a source file, not generated like the two apps'.
+# A version that lags the package's would put two versions in one receipt.
+for key in CFBundleShortVersionString CFBundleVersion; do
+  DRIVER_VERSION="$(plutil -extract "$key" raw "$DRIVER_DST/Contents/Info.plist")"
+  [[ "$DRIVER_VERSION" == "$VERSION" ]] || {
+    echo "error: $DRIVER_SRC/Contents/Info.plist has $key $DRIVER_VERSION, the workspace is $VERSION" >&2
+    exit 1
+  }
+done
 
 cp "$HERE/pam/arcen" "$ROOT/private/etc/pam.d/arcen"
 chmod 644 "$ROOT/private/etc/pam.d/arcen"
@@ -216,19 +225,24 @@ rm -f "$PKG"
 
 find "$ROOT" -name '.DS_Store' -delete
 
-# Bundles are relocatable by default: Installer looks for an existing copy
-# with the same identifier anywhere on the disk and "upgrades" that instead.
-# A renamed backup such as "Arcen Pier.app.prev" is exactly such a copy, and a
-# package that updates it leaves /Applications stale while reporting success.
+# How Installer treats each bundle. By default it is relocatable: Installer
+# looks for an existing copy with the same identifier anywhere on the disk and
+# "upgrades" that instead, and a renamed backup such as "Arcen Pier.app.prev"
+# is exactly such a copy. And by default it is version-checked: Installer
+# skips it when the copy on disk is newer, so an older package installed to
+# roll back exits 0, writes the older receipt, and leaves the newer Pier
+# running. Both are turned off; every bundle replaces whatever is on disk.
 COMPONENTS="$SCRIPTS.components.plist"
 pkgbuild --analyze --root "$ROOT" "$COMPONENTS" >/dev/null
-index=0
-while plutil -extract "$index" xml1 -o /dev/null "$COMPONENTS" >/dev/null 2>&1; do
-  plutil -replace "$index.BundleIsRelocatable" -bool NO "$COMPONENTS"
-  index=$((index + 1))
-done
-(( index > 0 )) || { echo "error: pkgbuild found no bundles to pin" >&2; exit 1; }
+python3 "$HERE/installer_bundles.py" pin "$COMPONENTS"
 trap 'rm -rf "$ROOT" "$SCRIPTS" "$COMPONENTS"' EXIT
+
+# What postinstall checks is on disk once Installer is done: every payload
+# file, after signing, notarization and stapling, exactly as it ships.
+( cd "$ROOT" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 ) \
+  > "$SCRIPTS/payload.sha256"
+chmod 644 "$SCRIPTS/payload.sha256"
+[[ -s "$SCRIPTS/payload.sha256" ]] || { echo "error: the payload manifest is empty" >&2; exit 1; }
 
 echo "==> building $PKG"
 PRODUCT="$SCRATCH/product"
@@ -303,6 +317,10 @@ fi
 
 python3 "$HERE/strip_appledouble.py" --check "$PKG" || {
   echo "error: $PKG has AppleDouble (._) entries" >&2
+  exit 1
+}
+python3 "$HERE/installer_bundles.py" check "$PKG" || {
+  echo "error: $PKG would keep a newer or relocated bundle instead of installing its own" >&2
   exit 1
 }
 

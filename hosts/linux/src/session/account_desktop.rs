@@ -4,8 +4,10 @@
 //! (`platform.session.default_desktop`): the Linux adapter.
 //!
 //! Every decision is `arcen_session::console_session::account_desktop`'s.
-//! This module reads the account's AccountsService record and templates and
-//! the record of what Arcen applied before, and carries out an `Apply`
+//! This module reads the account's AccountsService record and templates,
+//! the record of what Arcen applied before and, without the setting, the
+//! configuration of another remote-desktop product's agent that
+//! `platform.session.default_desktop_from` names, and carries out an `Apply`
 //! through AccountsService's own D-Bus interface (`SetXSession`,
 //! `SetSession`), as the login screen's session menu does, so the running
 //! `accounts-daemon` and GDM see it. It never edits AccountsService's files.
@@ -16,7 +18,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use arcen_session::console_session::account_desktop::{
-    self as policy, AccountChoice, DefaultDesktopDecision, DesktopId,
+    self as policy, AccountChoice, DefaultDesktop, DefaultDesktopDecision, DesktopId,
+    OtherProductAgent,
 };
 
 use crate::logging::target;
@@ -29,6 +32,8 @@ const DBUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// What [`prepare`] found and did for one sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Prepared {
+    /// The setting, else the desktop another remote-desktop product starts.
+    pub(crate) default: Option<DefaultDesktop>,
     pub(crate) choice: AccountChoice,
     pub(crate) decision: DefaultDesktopDecision,
     /// An `Apply` that AccountsService refused or that could not be asked.
@@ -74,6 +79,28 @@ pub(crate) fn installed() -> Vec<String> {
         })
         .unwrap_or_default();
     policy::installed_desktops(&names)
+}
+
+/// Another remote-desktop product's agent, when its configuration file at
+/// `path` (`platform.session.default_desktop_from`) is a readable regular
+/// file; `None` while it is not installed.
+fn other_product_agent_at(path: &Path) -> Option<OtherProductAgent> {
+    // The administrator named it, so a link the agent's package made is
+    // followed.
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > policy::AGENT_CONF_MAX_BYTES {
+        tracing::warn!(target: target::SESSION, path = %path.display(), "another remote-desktop product's agent configuration is not a small regular file; its desktop is not used");
+        return None;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Some(OtherProductAgent::from_conf(&String::from_utf8_lossy(
+            &bytes,
+        ))),
+        Err(error) => {
+            tracing::warn!(target: target::SESSION, path = %path.display(), %error, "another remote-desktop product's agent configuration could not be read; its desktop is not used");
+            None
+        }
+    }
 }
 
 fn template_sessions() -> Vec<String> {
@@ -183,10 +210,18 @@ async fn set_account_desktop(username: &str, desktop: &DesktopId) -> Result<(), 
 }
 
 /// Before a remote-first sign-in (or Arcen's own login session): gives an
-/// account without a desktop choice of its own the configured default.
-pub(crate) async fn prepare(username: &str, uid: u32, setting: Option<&DesktopId>) -> Prepared {
+/// account without a desktop choice of its own the configured default, or
+/// without one the desktop the agent configured at `agent_conf`
+/// (`platform.session.default_desktop_from`) would start.
+pub(crate) async fn prepare(
+    username: &str,
+    uid: u32,
+    setting: Option<&DesktopId>,
+    agent_conf: Option<&Path>,
+) -> Prepared {
     if !plain_name(username) {
         return Prepared {
+            default: None,
             choice: AccountChoice::None,
             decision: DefaultDesktopDecision::Keep(policy::KeepReason::NoSetting),
             failed: false,
@@ -197,12 +232,17 @@ pub(crate) async fn prepare(username: &str, uid: u32, setting: Option<&DesktopId
     let applied = applied_for(uid);
     let choice =
         policy::account_choice(record.as_deref(), &template_sessions(), applied.as_deref());
-    let decision = match setting {
-        None => DefaultDesktopDecision::Keep(policy::KeepReason::NoSetting),
-        Some(_) => policy::decide(setting, &choice, current.as_deref(), &installed()),
+    let installed = installed();
+    // The administrator's setting wins; the other product is read only
+    // without it.
+    let other_product = match (setting, agent_conf) {
+        (None, Some(path)) => other_product_agent_at(path),
+        _ => None,
     };
+    let default = policy::default_desktop(setting, other_product.as_ref(), &installed);
+    let decision = policy::decide(default.as_ref(), &choice, current.as_deref(), &installed);
     let mut failed = false;
-    if let DefaultDesktopDecision::Apply(desktop) = &decision {
+    if let DefaultDesktopDecision::Apply(DefaultDesktop { desktop, .. }) = &decision {
         match tokio::time::timeout(DBUS_TIMEOUT, set_account_desktop(username, desktop)).await {
             Ok(Ok(())) => {
                 if let Err(error) = record_applied(uid, desktop) {
@@ -219,20 +259,27 @@ pub(crate) async fn prepare(username: &str, uid: u32, setting: Option<&DesktopId
             }
         }
     }
-    let prepared = Prepared {
-        choice,
-        decision,
-        failed,
-    };
     tracing::info!(
         target: target::SESSION,
         username,
-        default_desktop = %setting.map(DesktopId::as_str).unwrap_or(""),
+        default_desktop = %default.as_ref().map_or("", |default| default.desktop.as_str()),
+        default_source = default.as_ref().map_or("none", |default| default.source.token()),
+        other_product_desktop_session = match (agent_conf, &other_product) {
+            (None, _) => "not_configured",
+            (Some(_), None) if setting.is_some() => "not_read",
+            (Some(_), None) => "not_installed",
+            (Some(_), Some(agent)) => agent.desktop_session().unwrap_or(""),
+        },
         account_desktop = current.as_deref().unwrap_or(""),
-        decision = prepared.token(),
+        decision = if failed { "default_not_applied" } else { decision.token() },
         "default desktop for this sign-in"
     );
-    prepared
+    Prepared {
+        default,
+        choice,
+        decision,
+        failed,
+    }
 }
 
 /// The desktop a session runs: what logind recorded (`DESKTOP=`), else
@@ -254,12 +301,40 @@ pub(crate) fn session_desktop(session_id: &str, uid: u32) -> Option<String> {
 }
 
 /// At Pier start: a configured default desktop that is not installed is
-/// never applied; say so once.
-pub fn check_at_start(setting: Option<&DesktopId>) {
+/// never applied; say so once. Without one, name the desktop the agent
+/// `platform.session.default_desktop_from` names would give.
+pub fn check_at_start(setting: Option<&DesktopId>, agent_conf: Option<&Path>) {
+    let installed = installed();
     let Some(setting) = setting else {
+        let Some(path) = agent_conf else {
+            return;
+        };
+        match other_product_agent_at(path).map(|agent| (agent.desktop(&installed), agent)) {
+            Some((Some(desktop), _)) => tracing::info!(
+                target: target::SESSION,
+                default_desktop = %desktop,
+                default_source = "other_product",
+                agent_conf = %path.display(),
+                "remote-first sign-ins give accounts without a desktop choice the desktop the other remote-desktop product starts"
+            ),
+            Some((None, agent)) => tracing::warn!(
+                target: target::SESSION,
+                agent_conf = %path.display(),
+                desktop_session = agent.desktop_session().unwrap_or(""),
+                installed = %installed.join(","),
+                "the desktop the other remote-desktop product starts is not an X session entry in /usr/share/xsessions; accounts keep their own desktop"
+            ),
+            None => tracing::info!(
+                target: target::SESSION,
+                agent_conf = %path.display(),
+                "platform.session.default_desktop_from names no agent configuration on this host; accounts keep their own desktop until it is installed"
+            ),
+        }
         return;
     };
-    let installed = installed();
+    if agent_conf.is_some() {
+        tracing::info!(target: target::SESSION, "platform.session.default_desktop is set, so platform.session.default_desktop_from is not used");
+    }
     if installed.iter().any(|id| id == setting.as_str()) {
         tracing::info!(target: target::SESSION, default_desktop = %setting, "remote-first sign-ins give accounts without a desktop choice this desktop");
     } else {
@@ -293,9 +368,140 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_setting_nothing_is_changed() {
-        let prepared = prepare("arcen-test-no-such-account", 4_000_000_001, None).await;
+        let missing = std::env::temp_dir().join(format!(
+            "arcen-other-product-absent-{}.conf",
+            std::process::id()
+        ));
+        let prepared = prepare(
+            "arcen-test-no-such-account",
+            4_000_000_001,
+            None,
+            Some(&missing),
+        )
+        .await;
         assert_eq!(prepared.token(), "no_default_desktop");
+        assert_eq!(prepared.default, None);
         assert_eq!(prepared.choice, AccountChoice::None);
         assert!(!prepared.failed);
+    }
+
+    struct ConfDir(std::path::PathBuf);
+
+    impl ConfDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("arcen-other-product-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("conf dir");
+            Self(dir)
+        }
+
+        fn write(&self, text: &str) -> std::path::PathBuf {
+            let path = self.0.join("agent.conf");
+            std::fs::write(&path, text).expect("conf");
+            path
+        }
+    }
+
+    impl Drop for ConfDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_other_products_configuration_is_read_only_from_a_small_file() {
+        let dir = ConfDir::new("read");
+        assert_eq!(
+            other_product_agent_at(&dir.write("agent.desktop_session = \n"))
+                .expect("installed")
+                .desktop_session(),
+            None
+        );
+        assert_eq!(
+            other_product_agent_at(&dir.write("agent.desktop_session = gnome-classic\n"))
+                .expect("installed")
+                .desktop_session(),
+            Some("gnome-classic")
+        );
+        assert_eq!(
+            other_product_agent_at(&dir.write("agent.desktop_session = gnome\n"))
+                .expect("installed")
+                .desktop_session(),
+            Some("gnome")
+        );
+        // Not installed, not a file, too large.
+        assert_eq!(other_product_agent_at(&dir.0.join("absent.conf")), None);
+        assert_eq!(other_product_agent_at(&dir.0), None);
+        let large = "#".repeat(usize::try_from(policy::AGENT_CONF_MAX_BYTES).unwrap() + 1);
+        assert_eq!(other_product_agent_at(&dir.write(&large)), None);
+    }
+
+    #[tokio::test]
+    async fn the_setting_is_used_and_the_other_product_is_not_read() {
+        let dir = ConfDir::new("setting");
+        let conf = dir.write("agent.desktop_session = gnome\n");
+        let setting = DesktopId::parse("arcen-test-not-installed").expect("id");
+        let prepared = prepare(
+            "arcen-test-no-such-account",
+            4_000_000_001,
+            Some(&setting),
+            Some(&conf),
+        )
+        .await;
+        assert_eq!(
+            prepared.default,
+            Some(DefaultDesktop {
+                desktop: setting,
+                source: policy::DefaultSource::Setting,
+            })
+        );
+        assert_eq!(prepared.token(), "default_desktop_not_installed");
+    }
+
+    /// Lab proof on a host with GNOME Classic in `/usr/share/xsessions` and
+    /// a throwaway account with no AccountsService record
+    /// (`ARCEN_DESKTOP_FROM_ACCOUNT`, `ARCEN_DESKTOP_FROM_UID`): an agent configuration with
+    /// an empty desktop session gives it the desktop that product starts,
+    /// through AccountsService. Remove the account's records afterwards.
+    #[tokio::test]
+    #[ignore = "lab only: root, AccountsService and a throwaway account; changes that account's desktop"]
+    async fn native_the_other_products_desktop_is_applied_through_accounts_service() {
+        let account =
+            std::env::var("ARCEN_DESKTOP_FROM_ACCOUNT").expect("ARCEN_DESKTOP_FROM_ACCOUNT");
+        let uid: u32 = std::env::var("ARCEN_DESKTOP_FROM_UID")
+            .expect("ARCEN_DESKTOP_FROM_UID")
+            .parse()
+            .expect("uid");
+        let conf_text = std::env::var("ARCEN_DESKTOP_FROM_CONF")
+            .unwrap_or_else(|_| "agent.desktop_session = \n".to_owned());
+        let expected =
+            std::env::var("ARCEN_DESKTOP_FROM_EXPECT").expect("ARCEN_DESKTOP_FROM_EXPECT");
+        let dir = ConfDir::new("live");
+        let conf = dir.write(&conf_text);
+        let prepared = prepare(&account, uid, None, Some(&conf)).await;
+        eprintln!(
+            "decision={} default={:?} choice={:?}",
+            prepared.token(),
+            prepared.default,
+            prepared.choice
+        );
+        assert_eq!(prepared.token(), "other_product_default");
+        let record = read_small(&Path::new(policy::ACCOUNTS_USER_DIR).join(&account))
+            .expect("AccountsService record");
+        assert_eq!(
+            policy::record_session(&record).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(applied_for(uid).as_deref(), Some(expected.as_str()));
+        let again = prepare(&account, uid, None, Some(&conf)).await;
+        assert_eq!(again.token(), "already_default");
+        let chosen = policy::login_session_desktop(
+            &again.choice,
+            &again.decision,
+            again.default.as_ref(),
+            "gnome",
+        );
+        assert_eq!(chosen, expected);
     }
 }

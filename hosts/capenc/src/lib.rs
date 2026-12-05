@@ -615,6 +615,102 @@ pub fn media_foundation_hardware_encoders() -> Result<Vec<MediaFoundationHardwar
     }
 }
 
+/// The codecs NVENC on one adapter can encode at all
+/// ([`nvenc_output_codecs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvencAdapterCodecs {
+    /// The adapter's LUID, which keys the probe in this process.
+    pub adapter_luid: u64,
+    /// What its `NvEncGetEncodeGUIDs` lists, H.264 before HEVC before AV1.
+    pub codecs: Vec<arcen_media::VideoCodec>,
+    /// Whether this answer was proved earlier in this process.
+    pub cached: bool,
+}
+
+/// The codecs NVENC lists on the adapter that owns one desktop output
+/// (`adapter_name`, its `adapter_output_index`, `device_name`), so a host
+/// chooses among them before it starts an encoder: a GPU before Ada lists
+/// no AV1. Proved once per adapter in this process (one short encode
+/// session, no picture) and then answered from memory.
+///
+/// # Errors
+///
+/// The output did not resolve, or NVENC did not open or would not say; or
+/// this build has no NVENC on Windows.
+pub fn nvenc_output_codecs(
+    adapter_name: &str,
+    adapter_output_index: u32,
+    device_name: &str,
+) -> Result<NvencAdapterCodecs, String> {
+    #[cfg(all(feature = "nvenc", windows))]
+    {
+        win::nvenc_output_codecs(adapter_name, adapter_output_index, device_name)
+    }
+    #[cfg(not(all(feature = "nvenc", windows)))]
+    {
+        let _ = (adapter_name, adapter_output_index, device_name);
+        Err("this build has no Windows NVENC".to_string())
+    }
+}
+
+/// The capenc argument that asks for [`NvencCodecsLine`] instead of a
+/// capture: the codecs NVENC lists on the GPU this child's environment
+/// names, the same CUDA device a capture would open (Linux).
+pub const NVENC_CODECS_ARG: &str = "nvenc-codecs-v1";
+
+const NVENC_CODECS_PREFIX: &str = "[capenc] NVENC-CODECS version=1 ";
+
+/// capenc's answer to [`NVENC_CODECS_ARG`], one stderr line:
+/// `[capenc] NVENC-CODECS version=1 gpu=<pci|unknown> codecs=h264,h265`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvencCodecsLine {
+    /// The PCI address CUDA reported for the GPU, when it did.
+    pub gpu: Option<String>,
+    /// What its `NvEncGetEncodeGUIDs` lists, H.264 before HEVC before AV1.
+    pub codecs: Vec<arcen_media::VideoCodec>,
+}
+
+impl NvencCodecsLine {
+    /// The line, without the `[capenc] ` log prefix [`log`] adds.
+    #[must_use]
+    pub fn format(&self) -> String {
+        format!(
+            "{}gpu={} codecs={}",
+            NVENC_CODECS_PREFIX.trim_start_matches("[capenc] "),
+            self.gpu.as_deref().unwrap_or("unknown"),
+            self.codecs
+                .iter()
+                .map(|codec| codec.token())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    /// Reads the answer from one capenc stderr line; `None` for any other
+    /// line. A codec token this build does not know is refused.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Self> {
+        let rest = line.strip_prefix(NVENC_CODECS_PREFIX)?;
+        let mut gpu = None;
+        let mut codecs = None;
+        for field in rest.split_whitespace() {
+            if let Some(value) = field.strip_prefix("gpu=") {
+                gpu = (value != "unknown").then(|| value.to_string());
+            } else if let Some(value) = field.strip_prefix("codecs=") {
+                codecs = value
+                    .split(',')
+                    .filter(|token| !token.is_empty())
+                    .map(arcen_media::VideoCodec::from_token)
+                    .collect::<Option<Vec<_>>>();
+            }
+        }
+        Some(Self {
+            gpu,
+            codecs: codecs?,
+        })
+    }
+}
+
 #[must_use]
 pub const fn compiled_backend_features() -> CompiledBackendFeatures {
     CompiledBackendFeatures {
@@ -1431,6 +1527,15 @@ pub fn run_with_args(args: Vec<String>) {
                 std::process::exit(2);
             }
         }
+        if args.iter().any(|argument| argument == NVENC_CODECS_ARG) {
+            #[cfg(feature = "nvenc")]
+            std::process::exit(linux::nvenc_codecs_with_args());
+            #[cfg(not(feature = "nvenc"))]
+            {
+                log("ERROR: nvenc-codecs-v1 requires this build to have --features nvenc");
+                std::process::exit(2);
+            }
+        }
         let requested = match linux_policy::RequestedEncoder::from_args(&args) {
             Ok(requested) => requested,
             Err(error) => {
@@ -1522,6 +1627,34 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_nvenc_codecs_line_reads_back_as_logged() {
+        let line = NvencCodecsLine {
+            gpu: Some("0000:00:10.0".to_string()),
+            codecs: vec![arcen_media::VideoCodec::H264, arcen_media::VideoCodec::H265],
+        };
+        let logged = format_log_line(&line.format(), None) + " sid=0f3c";
+        assert_eq!(NvencCodecsLine::parse(&logged), Some(line));
+        let unknown_gpu = format_log_line(
+            &NvencCodecsLine {
+                gpu: None,
+                codecs: vec![arcen_media::VideoCodec::Av1],
+            }
+            .format(),
+            None,
+        );
+        assert_eq!(
+            NvencCodecsLine::parse(&unknown_gpu).map(|line| (line.gpu, line.codecs)),
+            Some((None, vec![arcen_media::VideoCodec::Av1]))
+        );
+        assert_eq!(
+            NvencCodecsLine::parse("[capenc] NVENC-CODECS version=1 gpu=unknown codecs=h264,vvc"),
+            None,
+            "a codec this build does not know is no answer"
+        );
+        assert_eq!(NvencCodecsLine::parse("[capenc] PROBE version=1"), None);
+    }
 
     #[test]
     fn busy_ms_sums_the_loop_stages_and_ignores_unmeasured_ones() {

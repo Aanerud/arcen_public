@@ -1755,6 +1755,52 @@ mod tests {
         );
     }
 
+    /// #583: HDR served as Grading names the session's downgrade on every
+    /// display, over each display's own reasons and an encoder rate
+    /// step-down (the shared `session_degradation` precedence).
+    #[test]
+    fn every_display_names_the_sessions_served_downgrade() {
+        let (plan, carrier) = planned_two_monitor_topology();
+        let media: Vec<(SessionMonitorId, ResolvedMediaPlan)> = plan
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.session_monitor_id,
+                    resolved_plan(monitor.width, monitor.height),
+                )
+            })
+            .collect();
+        let negotiated =
+            negotiated_roster(&plan, arcen_media::BitrateBudgetKbps::NOMINAL_FLOOR_KBPS);
+        let stepdown = arcen_media::EncoderFpsStepdown {
+            requested_fps: 60,
+            admitted_fps: 30,
+            reason: arcen_media::ENCODER_CAPACITY_FPS_DEGRADATION_REASON,
+        };
+        let hdr = arcen_media::video::AdmissionReason::HdrDisplayUnsupported.token();
+        let chroma = RegionReason {
+            session_monitor_id: plan.monitors[1].session_monitor_id,
+            reason: arcen_media::DisplayChromaRefusal::OutsideFullColorContract.token(),
+            degraded: false,
+        };
+        let capability = build_applied_capability(
+            &plan,
+            carrier,
+            &media,
+            &negotiated,
+            arcen_media::session_degradation(Some(hdr), Some(&stepdown)),
+            &[chroma],
+        )
+        .expect("applied capability must build");
+        let applied = capability.applied_topology().expect("applied topology");
+        assert_eq!(applied.monitors().len(), 2);
+        for monitor in applied.monitors() {
+            assert!(monitor.media_plan.degraded);
+            assert_eq!(monitor.media_plan.degradation_reason, hdr);
+        }
+    }
+
     #[test]
     fn each_display_publishes_its_own_reason_and_only_a_degradation_is_degraded() {
         let (plan, carrier) = planned_two_monitor_topology();

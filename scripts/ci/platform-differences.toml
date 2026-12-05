@@ -20,6 +20,11 @@
 #               {path, function, count}; every such site needs a row
 #   config      packaged pier.json `platform` keys it explains,
 #               "<product>:platform.<key>" (fnmatch); every key needs a row
+# [template_omitted]  per product, `platform` keys its packaged pier.json
+#               leaves out on purpose: the release before them refuses an
+#               unknown key, even `null`, and a rollback keeps the file a fresh
+#               install wrote (#600). They count as template keys, so a row
+#               must still name each; one that is in the template fails.
 # [[gap]]       GAP-NNN, an UNEARNED difference: work with an owner. Same
 #               keys, with why_open and owner instead of earned_by/decision.
 # [[capability]] parity matrix. `status` per product is "present" or the
@@ -31,6 +36,12 @@
 #               not match production code under `paths` outside `known`.
 
 schema_version = 1
+
+[template_omitted]
+"hosts/linux" = [
+  "platform.session.default_desktop_from",
+  "platform.session.login_display",
+]
 
 # --- Earned differences ---------------------------------------------------------
 
@@ -66,6 +77,8 @@ config = [
   "hosts/linux:platform.session.mode",
   "hosts/linux:platform.session.desktop",
   "hosts/linux:platform.session.default_desktop",
+  "hosts/linux:platform.session.default_desktop_from",
+  "hosts/linux:platform.session.login_display",
   "hosts/linux:platform.session.display",
   "hosts/linux:platform.session.gpu_head",
   "hosts/linux:platform.session.xorg_bin",
@@ -79,11 +92,13 @@ id = "PD-003"
 area = "sign-in screen"
 products = ["hosts/windows", "hosts/macos"]
 difference = "Entry from the operating system's sign-in screen."
-earned_by = "Windows: an ICredentialProvider in LogonUI, reached over a SYSTEM-only named pipe, and a wait for the first console logon. macOS: the LoginWindow handover. Linux creates the session itself (PD-002) and has no sign-in screen to enter."
+earned_by = "Windows: an ICredentialProvider in LogonUI, reached over a SYSTEM-only named pipe, and a wait for the first console logon. macOS: the LoginWindow handover; the LoginWindow session and its agent end with the sign-in, so the network service follows the sign-in to the signed-in account's agent, which holds it as a hand-over and locks the session when no Deck takes it over (shared `console_session::streamed_sign_in`). Linux creates the session itself (PD-002) and has no sign-in screen to enter."
 code = [
   { path = "hosts/windows/credential-provider/src/factory.rs", symbol = "ICredentialProvider" },
   { path = "hosts/windows/src/cp_pipe.rs", symbol = "ConvertStringSecurityDescriptorToSecurityDescriptorW" },
   { path = "shared/session/src/login_window_handover.rs", symbol = "HandoverSchedule" },
+  { path = "shared/session/src/console_session/streamed_sign_in.rs", symbol = "pub struct StreamedSignIn" },
+  { path = "hosts/macos/src/relay.rs", symbol = "pub async fn follow_streamed_sign_in" },
 ]
 config = ["hosts/windows:platform.first_login_timeout_secs"]
 
@@ -695,6 +710,18 @@ code = [
   { path = "packaging/windows-deck/wix/ArcenDeck.wxs", symbol = "ARCENWINDOWSBUILD &gt;= 19045" },
 ]
 decision = "docs/adr/0024-windows-deck.md"
+
+[[difference]]
+id = "PD-050"
+area = "display lifecycle"
+products = ["hosts/windows"]
+difference = "The Windows Pier samples the desktop it composed just before it changes a session's displays and again before capture starts; a desktop lit before the change and black (99 % of samples at zero on every monitor) for the whole settle after it, while Explorer runs, is logged as an error and every top-level window is sent WM_DISPLAYCHANGE (#553). The judgement and its timing are shared (arcen_outputs::composed_desktop); the Linux and macOS Piers do not sample their desktop."
+earned_by = "Once on Windows 11 after a quick quit and reconnect, the Windows shell (explorer.exe) composed the user's whole desktop black for every later session and at the desk, while DXGI Desktop Duplication delivered black and Windows.Graphics.Capture refused the monitor; restarting DWM or the GPU did not clear it, restarting explorer.exe did. Explorer is the Windows shell and WM_DISPLAYCHANGE is how Windows tells its top-level windows that the displays changed; GNOME Shell and the macOS WindowServer have no such separate shell process."
+code = [
+  { path = "shared/outputs/src/composed_desktop.rs", symbol = "pub fn observe" },
+  { path = "hosts/windows/src/composed_desktop.rs", symbol = "pub(crate) fn watch_after_display_change" },
+  { path = "hosts/windows/src/composed_desktop.rs", symbol = "WM_DISPLAYCHANGE" },
+]
 
 # --- Open gaps (unearned) -------------------------------------------------------
 

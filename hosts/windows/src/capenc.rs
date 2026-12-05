@@ -693,7 +693,7 @@ const fn spawn_needs_full_desktop_gate(full_gate_seen: bool, input_default: bool
 }
 
 #[cfg(windows)]
-fn input_desktop_is_default() -> Result<bool, String> {
+pub(crate) fn input_desktop_is_default() -> Result<bool, String> {
     use windows::Win32::Foundation::{BOOL, HANDLE};
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
@@ -750,7 +750,7 @@ fn input_desktop_is_default() -> Result<bool, String> {
 }
 
 #[cfg(not(windows))]
-fn input_desktop_is_default() -> Result<bool, String> {
+pub(crate) fn input_desktop_is_default() -> Result<bool, String> {
     Ok(true)
 }
 
@@ -1806,6 +1806,7 @@ fn enqueue_encoded_frame(
             count,
             recovery_started,
             idr_request,
+            stream_started,
         } => {
             let reason = if recovery_started {
                 "capenc_queue_drop"
@@ -1815,12 +1816,22 @@ fn enqueue_encoded_frame(
             if idr_request {
                 frames.note_keyframe_request_handoff(idr.request(reason));
             }
-            if recovery_started {
+            if recovery_started && stream_started {
                 tracing::warn!(
                     target: CAPENC,
                     dropped = count,
                     idr_request,
                     "capenc frame queue lost AU: cleared prediction chain, awaiting IDR"
+                );
+            } else if recovery_started {
+                // Nothing was taken yet: a multi-display session starts its
+                // monitors one after another, and the first fills its queue
+                // before the stream begins. The stream starts at the IDR.
+                tracing::debug!(
+                    target: CAPENC,
+                    dropped = count,
+                    idr_request,
+                    "capenc frame queue full before the stream began: queued AUs superseded, the stream starts at an IDR"
                 );
             } else {
                 tracing::debug!(

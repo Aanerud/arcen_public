@@ -1144,6 +1144,7 @@ mod tests {
             clipboard: None,
             x11: None,
             cursor_mode: crate::session::wayland::StreamCursorMode::Embedded,
+            composition: None,
         };
         let handoff = arcen_media::video::capture_handoff::PipeWireCaptureHandoff::new(
             40 + u32::from(session_monitor_id),

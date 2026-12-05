@@ -38,6 +38,7 @@
         "admission",
         "applied",
         "atomic_start",
+        "desk_layout",
         "display_truth",
         "edid",
         "fairness",
@@ -63,6 +64,12 @@
           "gate": 8,
           "symbol": "without_virtual",
           "reason": "A login session with one head per Deck monitor drops the template's Virtual by the shared rule, so NVIDIA lets a later Deck's larger or rotated layout grow the screen (#531)."
+        },
+        {
+          "id": "linux-login-session-desk",
+          "gate": 8,
+          "symbol": "login_session_heads_beside_desk",
+          "reason": "A login session Arcen creates records the desk's monitors before it takes the GPU, keeps them off while a Deck is attached and sets them back when the Deck leaves, by the shared rule (#520)."
         },
         {
           "id": "linux-nvidia-head-discovery",
@@ -218,6 +225,7 @@
         "admission",
         "applied",
         "atomic_start",
+        "composed_desktop",
         "display_lease",
         "display_truth",
         "edid",
@@ -256,7 +264,7 @@
         },
         {
           "id": "windows-session",
-          "entry_points": ["hosts/windows/src/session.rs", "hosts/windows/src/main.rs"],
+          "entry_points": ["hosts/windows/src/session.rs", "hosts/windows/src/main.rs", "hosts/windows/src/composed_desktop.rs"],
           "build_profiles": ["windows-pier"],
           "validation": ["windows-pier-test"],
           "owner": "Windows Host"

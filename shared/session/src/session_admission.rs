@@ -996,6 +996,19 @@ impl DesktopBusyRefusal {
         }
     }
 
+    /// The stable reason class the Pier records the refusal with
+    /// (`SESSION_AUTH_FAIL`, stage `desktop`): the credentials were right,
+    /// and the sign-in got no desktop because it was busy (ADR 0025 §11).
+    #[must_use]
+    pub const fn reason_class(self) -> &'static str {
+        match self {
+            Self::AnotherDeckAttached => "session_busy",
+            Self::PersistentSessionOwned => "desktop_busy",
+            Self::WindowsDisplayOwned => "display_owned",
+            Self::WindowsSameUserAttached => "same_user_attached",
+        }
+    }
+
     /// The busy refusal a host's reason states, wherever a Deck's transport
     /// placed it in the text. `None` for any other reason.
     #[must_use]

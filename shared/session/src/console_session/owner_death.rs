@@ -381,6 +381,48 @@ pub fn recover_record(
     }
 }
 
+/// The holders, within one agent, of an account's one attachment record.
+///
+/// Every guard of an account writes and removes the same record. While two
+/// overlap (a streamed sign-in's hand-over held beside an attachment still
+/// being set up, or a take-over beside the hand-over it took), a holder
+/// that lets go must not remove a record another one still stands on: a
+/// Deck could stream with no record, and an agent restarted after a death
+/// that took the guard too would find nothing to lock. So the record goes
+/// only with its last holder.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RecordHolders {
+    holders: usize,
+}
+
+impl RecordHolders {
+    /// One more holder wrote (or re-wrote) the record.
+    pub const fn claim(&mut self) {
+        self.holders = self.holders.saturating_add(1);
+    }
+
+    /// A holder handed the session back itself. Returns whether the record
+    /// is to be removed: only when no other holder stands on it.
+    pub const fn release(&mut self) -> bool {
+        self.holders = self.holders.saturating_sub(1);
+        self.holders == 0
+    }
+
+    /// A holder stood down for a successor that wrote its own record: the
+    /// record is never removed by it, even when it was the last holder (a
+    /// successor whose record could not be written leaves the stale one,
+    /// which locks at the next start).
+    pub const fn stand_down(&mut self) {
+        self.holders = self.holders.saturating_sub(1);
+    }
+
+    /// Whether any holder stands on the record.
+    #[must_use]
+    pub const fn held(&self) -> bool {
+        self.holders > 0
+    }
+}
+
 /// What a service that runs outside its users' sessions does with the
 /// attachment record it finds at start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -530,6 +572,28 @@ pub fn lock_after_owner(host: &mut impl OwnerGoneHost, private: bool) -> OwnerGo
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_record_goes_only_with_its_last_holder() {
+        // An attachment being set up and a streamed sign-in's hand-over
+        // held beside it: either letting go first leaves the record.
+        let mut record = RecordHolders::default();
+        record.claim();
+        record.claim();
+        assert!(!record.release());
+        assert!(record.held());
+        assert!(record.release());
+        assert!(!record.held());
+
+        // A holder standing down for a successor never removes it.
+        record.claim();
+        record.stand_down();
+        assert!(!record.held());
+        record.claim();
+        record.claim();
+        record.stand_down();
+        assert!(record.release());
+    }
 
     /// Records what the hand-back did, in order.
     struct FakeHost {

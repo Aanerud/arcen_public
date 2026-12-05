@@ -163,7 +163,7 @@ pub use policy::{
     adaptive_codec_ladder_for_size, adaptive_roster_codec_ladder, cap_bit_depth_to_client,
     client_can_decode, color_contract_is_servable, resolve_client_color_request,
     resolve_client_color_request_with_matrix_caps, resolve_host_initial_video,
-    resolve_host_initial_video_with_supported_codecs,
+    resolve_host_initial_video_on_hardware, resolve_host_initial_video_with_supported_codecs,
 };
 pub use preset::{
     MotionPriority, PresetContract, StreamingPreset, contract, encoder_buffer_frames,

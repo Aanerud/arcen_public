@@ -849,11 +849,30 @@ pub const EIGHT_BIT_DESKTOP_DETAIL: &str = "This remote desktop was started for 
 Sign out of it and reconnect with Grading or HDR for a 10-bit desktop, or ask the host's \
 administrator to set video.x11_desktop_depth to 30.";
 
+/// [`ServedPipelineMsg::detail`] for a Grading or HDR request reattaching
+/// to a Wayland desktop whose compositor was started in its SDR colour
+/// state (reason `desktop_composed_sdr`): by an Auto or Speed sign-in, or
+/// one with several displays.
+///
+/// The colour state is fixed for the desktop's whole life; the host never
+/// replaces a desktop (and the user's applications) by itself.
+pub const SDR_COMPOSED_DESKTOP_DETAIL: &str = "This remote desktop was started for 8-bit \
+presets, and its colour cannot change while it runs. Sign out of it and reconnect with \
+Grading or HDR on one display for a 10-bit desktop.";
+
 /// [`ServedPipelineMsg::detail`] for an HDR request a host serves as
 /// Grading because its displays offer no HDR (reason
 /// `hdr_display_unsupported`).
 pub const HDR_DISPLAY_UNSUPPORTED_DETAIL: &str = "This host's displays do not support HDR \
 (a dummy plug, for example), so it shows Grading: 10-bit colour without HDR.";
+
+/// [`ServedPipelineMsg::detail`] for an HDR request a host serves as
+/// Grading because its desktop is SDR and cannot report HDR (reason
+/// `sdr_source`): an Xorg desktop, whose code values only an administrator
+/// can declare to be Rec.2100 PQ.
+pub const SDR_DESKTOP_DETAIL: &str = "This host's desktop is SDR, so it shows Grading: \
+10-bit colour without HDR. If an application on the host draws HDR (Rec.2100 PQ), ask the \
+host's administrator to set video.desktop_encoding to rec2100-pq.";
 
 impl StreamPipeline {
     /// Stable wire token.
@@ -4414,7 +4433,9 @@ pub struct HealthStatsMsg {
     /// A condition at the host the Deck should name while it lasts, as a
     /// stable token (`secure_prompt`: the host shows a secure prompt the
     /// Deck sees and can answer; `secure_prompt_unserved`: one the Deck
-    /// cannot see, answered only at the host). The Deck maps a token it
+    /// cannot see, answered only at the host; `audio_permission_prompt`: the
+    /// session has no sound until the host's permission prompt to record it,
+    /// on the screen the Deck shows, is answered). The Deck maps a token it
     /// knows to its own words and ignores one it does not. Absent: nothing
     /// to name (and every older host).
     #[serde(default, skip_serializing_if = "Option::is_none")]

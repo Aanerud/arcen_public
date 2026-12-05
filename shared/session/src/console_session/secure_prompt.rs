@@ -373,6 +373,11 @@ pub enum HostNotice {
     /// one that ended): the Deck keeps its last picture, its input reaches
     /// nothing, and the prompt is answered only at the host.
     SecurePromptUnserved,
+    /// The session is served without sound because the host is asking for
+    /// permission to record it (macOS System Audio Recording), and the
+    /// prompt is on the desktop the Deck shows: the person at the Deck can
+    /// answer it there, and the next connection has sound.
+    AudioPermissionPrompt,
 }
 
 impl HostNotice {
@@ -382,6 +387,7 @@ impl HostNotice {
         match self {
             Self::SecurePrompt => "secure_prompt",
             Self::SecurePromptUnserved => "secure_prompt_unserved",
+            Self::AudioPermissionPrompt => "audio_permission_prompt",
         }
     }
 
@@ -391,6 +397,7 @@ impl HostNotice {
         match token {
             "secure_prompt" => Some(Self::SecurePrompt),
             "secure_prompt_unserved" => Some(Self::SecurePromptUnserved),
+            "audio_permission_prompt" => Some(Self::AudioPermissionPrompt),
             _ => None,
         }
     }
@@ -403,6 +410,10 @@ impl HostNotice {
             Self::SecurePromptUnserved => {
                 "Windows is showing a secure prompt at the host that cannot be shown here; \
                  it can only be answered at the host, and the picture returns when it closes"
+            }
+            Self::AudioPermissionPrompt => {
+                "No sound from the host yet: it is asking for permission to record its sound. \
+                 Allow it in the prompt on this screen, then reconnect for sound"
             }
         }
     }

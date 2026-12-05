@@ -648,13 +648,38 @@ const NEWEST_DEPTH_MIN_SAMPLES: usize = 6;
 /// presented of 40-48 received per second on a 60 Hz scaled display), so a
 /// second picture is sent while the first is still on its way. It never
 /// shows a picture later: the display would not have shown the waiting one
-/// before the first anyway. The measurement only counts pictures submitted
-/// while none other was in flight, so a picture queued behind another does
-/// not lengthen it.
+/// before the first anyway.
+///
+/// The same holds one step further. Where the composed round trip is two
+/// refreshes or a little more (a full-screen layer on a scaled 60 Hz
+/// display), two in flight show a picture on most refreshes but not all: a
+/// picture that takes a third refresh holds its slot for it, the next frame
+/// finds both slots busy and the one after replaces it (measured: 56 of 59
+/// fps shown full screen, 39 of 60 in a window whose round trip is three
+/// refreshes; field reports 7-11 % of a 60 fps stream replaced unseen, #497).
+/// So a third picture is sent once the round trip exceeds two refreshes,
+/// unless the stream is faster than the display: then every slot is always
+/// full and a third picture would only wait a refresh longer behind the
+/// other two ([`Self::set_source_fps`]).
+///
+/// The measurement counts only pictures nothing held back
+/// ([`Self::presented`]): one submitted after the picture before it had
+/// reached the glass, or one that reached the glass more than a refresh
+/// after it. A picture shown in the refresh right after the one before it
+/// may have waited for it, and its time says nothing about the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewestPresentDepth {
     samples: VecDeque<Duration>,
     in_flight: u8,
+    /// When the last picture reached the glass ([`Self::presented`]).
+    last_presented: Option<Duration>,
+    /// The drawable pool did not hold a third picture
+    /// ([`Self::drawable_waited`]): two at most from then on.
+    pool_limited: bool,
+    /// The stream's frame interval ([`Self::set_source_fps`]).
+    source_period: Option<Duration>,
+    /// The display's refresh period at the last measurement.
+    refresh: Option<Duration>,
 }
 
 impl Default for NewestPresentDepth {
@@ -662,19 +687,58 @@ impl Default for NewestPresentDepth {
         Self {
             samples: VecDeque::with_capacity(NEWEST_DEPTH_WINDOW),
             in_flight: 1,
+            last_presented: None,
+            pool_limited: false,
+            source_period: None,
+            refresh: None,
         }
     }
 }
 
 impl NewestPresentDepth {
-    /// The most pictures in flight: with one on the glass this fills a
-    /// three-drawable pool.
-    pub const MAX_IN_FLIGHT: u8 = 2;
+    /// The most pictures in flight: three, for a round trip of up to three
+    /// refreshes. A composed layer's drawable returns to a three-drawable
+    /// pool once the system has composed the next one, a refresh before
+    /// that one's presented time, so three in flight still fit the pool;
+    /// where they do not, [`Self::drawable_waited`] takes the third back.
+    pub const MAX_IN_FLIGHT: u8 = 3;
 
-    /// Records the submission-to-glass time of a picture submitted while no
-    /// other was in flight, and returns the new in-flight count when it
-    /// changes. A second picture is allowed once the median exceeds one
-    /// `refresh`, and withdrawn below three quarters of one.
+    /// The most pictures in flight once the pool proved it holds no third,
+    /// or for a stream faster than the display.
+    const POOL_LIMITED_IN_FLIGHT: u8 = 2;
+
+    /// Records a picture submitted at `submitted` that reached the glass at
+    /// `presented` (one clock; pictures in the order the display showed
+    /// them), and returns the new in-flight count when it changes. Only a
+    /// picture nothing held back is measured: one submitted after the
+    /// previous picture reached the glass, or one shown more than one and a
+    /// half refreshes after it.
+    pub fn presented(
+        &mut self,
+        submitted: Duration,
+        presented: Duration,
+        refresh: Duration,
+    ) -> Option<u8> {
+        let unobstructed = self.last_presented.is_none_or(|previous| {
+            previous <= submitted || presented.saturating_sub(previous) * 2 > refresh * 3
+        });
+        self.last_presented = Some(
+            self.last_presented
+                .map_or(presented, |previous| previous.max(presented)),
+        );
+        if !unobstructed {
+            return None;
+        }
+        self.record(presented.saturating_sub(submitted), refresh)
+    }
+
+    /// Records the submission-to-glass time of a picture nothing held back,
+    /// and returns the new in-flight count when it changes. One more
+    /// picture is allowed while the median exceeds the refreshes the
+    /// pictures in flight cover (`in_flight` × `refresh`); one is withdrawn
+    /// once the median is a quarter refresh below what one fewer would
+    /// cover (three quarters of a refresh for the second picture, one and
+    /// three quarters for the third).
     pub fn record(&mut self, submit_to_glass: Duration, refresh: Duration) -> Option<u8> {
         if refresh.is_zero() {
             return None;
@@ -683,18 +747,62 @@ impl NewestPresentDepth {
             self.samples.pop_front();
         }
         self.samples.push_back(submit_to_glass);
+        self.refresh = Some(refresh);
         let median = self.median()?;
-        let next = if median > refresh {
-            Self::MAX_IN_FLIGHT
-        } else if median * 4 < refresh * 3 {
-            1
-        } else {
-            self.in_flight
-        };
+        let most = self.most_in_flight();
+        let mut next = self.in_flight.min(most);
+        while next < most && median > refresh * u32::from(next) {
+            next += 1;
+        }
+        while next > 1 && median * 4 < refresh * (4 * u32::from(next - 1) - 1) {
+            next -= 1;
+        }
         (next != self.in_flight).then(|| {
             self.in_flight = next;
             next
         })
+    }
+
+    /// Notes the stream's frame rate (`None`: not stated), and returns the
+    /// new in-flight count when it changes: a stream faster than the display
+    /// (its frames more than an eighth of a refresh closer together) keeps
+    /// two pictures in flight at most.
+    pub fn set_source_fps(&mut self, fps: Option<u32>) -> Option<u8> {
+        self.source_period = fps
+            .filter(|fps| *fps > 0)
+            .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)));
+        let most = self.most_in_flight();
+        (self.in_flight > most).then(|| {
+            self.in_flight = most;
+            most
+        })
+    }
+
+    /// The most pictures in flight the pool and the stream allow.
+    fn most_in_flight(&self) -> u8 {
+        let outruns = self
+            .source_period
+            .zip(self.refresh)
+            .is_some_and(|(source, refresh)| source * 8 < refresh * 7);
+        if self.pool_limited || outruns {
+            Self::POOL_LIMITED_IN_FLIGHT
+        } else {
+            Self::MAX_IN_FLIGHT
+        }
+    }
+
+    /// Records how long the presenter waited for a drawable, and returns
+    /// the new in-flight count when it changes: with a third picture in
+    /// flight, a wait longer than a quarter `refresh` means the pool did
+    /// not have a drawable free for it, and a presenter must never wait on
+    /// the pool. This layer keeps two at most from then on.
+    pub fn drawable_waited(&mut self, wait: Duration, refresh: Duration) -> Option<u8> {
+        if self.in_flight <= Self::POOL_LIMITED_IN_FLIGHT || wait * 4 <= refresh {
+            return None;
+        }
+        self.pool_limited = true;
+        self.in_flight = Self::POOL_LIMITED_IN_FLIGHT;
+        Some(self.in_flight)
     }
 
     /// Pictures the presenter may keep in flight now.
@@ -788,7 +896,8 @@ mod present_timing_tests {
     fn a_composed_display_gets_a_second_picture_in_flight_and_a_direct_one_keeps_one() {
         let refresh = ms(16.667);
         // Composed 60 Hz display: two to three refreshes from submission
-        // to the glass (the 5K scaled display: 20 of 40-48 fps shown).
+        // to the glass (the 5K scaled display: 20 of 40-48 fps shown). Two
+        // in flight would still show only two pictures per round trip.
         let mut composed = NewestPresentDepth::default();
         let mut changes = Vec::new();
         for sample in [35.0, 48.0, 41.0, 50.0, 38.0, 47.0, 44.0] {
@@ -796,7 +905,7 @@ mod present_timing_tests {
                 changes.push(next);
             }
         }
-        assert_eq!(changes, [2], "switches once, after enough samples");
+        assert_eq!(changes, [3], "switches once, after enough samples");
         assert_eq!(composed.in_flight(), NewestPresentDepth::MAX_IN_FLIGHT);
 
         // Direct scan-out on a 120 Hz panel: within the refresh (7.3 ms
@@ -830,6 +939,105 @@ mod present_timing_tests {
         assert_eq!(depth.in_flight(), 1);
         assert_eq!(depth.median(), None);
         assert_eq!(depth.record(ms(40.0), Duration::ZERO), None);
+    }
+
+    /// #497: a full-screen layer on a scaled 60 Hz display reaches the
+    /// glass in two refreshes or a little more. Two in flight then lose a
+    /// frame whenever a picture takes the third refresh (7-11 % of a 60 fps
+    /// stream in the field); the round trip asks for a third.
+    #[test]
+    fn a_round_trip_past_two_refreshes_gets_a_third_picture_and_gives_it_back_when_shorter() {
+        let refresh = ms(16.667);
+        let mut depth = NewestPresentDepth::default();
+        for _ in 0..8 {
+            depth.record(ms(30.0), refresh);
+        }
+        assert_eq!(depth.in_flight(), 2);
+        let mut changed = None;
+        for sample in [36.0, 38.0, 35.0, 40.0, 37.0, 36.0, 39.0, 35.0, 38.0, 36.0] {
+            changed = changed.or(depth.record(ms(sample), refresh));
+        }
+        assert_eq!(changed, Some(3));
+        // Just under two refreshes: no flapping.
+        for _ in 0..16 {
+            assert_eq!(depth.record(ms(31.0), refresh), None);
+        }
+        assert_eq!(depth.in_flight(), 3);
+        let mut changed = None;
+        for _ in 0..16 {
+            changed = changed.or(depth.record(ms(27.0), refresh));
+        }
+        assert_eq!(
+            changed,
+            Some(2),
+            "withdrawn below one and three quarter refreshes"
+        );
+    }
+
+    /// A picture shown in the refresh right after the one before it may
+    /// have waited for it in the display's queue: its submission-to-glass
+    /// time is not the path's, and must not raise the depth.
+    #[test]
+    fn only_pictures_nothing_held_back_measure_the_display_path() {
+        let refresh = ms(16.667);
+        let mut depth = NewestPresentDepth::default();
+        // Ten pictures at 60 Hz, each queued behind the one before: shown
+        // back to back, 45 ms after submission, submitted before the one
+        // ahead reached the glass.
+        let mut changes: Vec<u8> = Vec::new();
+        for picture in 0..10_u32 {
+            let submitted = ms(100.0 + 16.667 * f64::from(picture));
+            let presented = ms(145.0 + 16.667 * f64::from(picture));
+            changes.extend(depth.presented(submitted, presented, refresh));
+        }
+        assert!(changes.is_empty(), "only the first picture was measured");
+        assert_eq!(depth.median(), None);
+
+        // Pictures submitted after the one before reached the glass, and
+        // pictures shown two refreshes after it, are measured.
+        let mut depth = NewestPresentDepth::default();
+        let mut presented = ms(0.0);
+        let mut changes: Vec<u8> = Vec::new();
+        for picture in 0..8_u32 {
+            let submitted = if picture % 2 == 0 {
+                presented + ms(1.0)
+            } else {
+                presented - ms(5.0)
+            };
+            presented += ms(if picture % 2 == 0 { 40.0 } else { 33.334 });
+            changes.extend(depth.presented(submitted, presented, refresh));
+        }
+        assert_eq!(changes, [3]);
+        assert!(depth.median().is_some_and(|median| median > ms(33.4)));
+    }
+
+    #[test]
+    fn a_stream_faster_than_the_display_or_a_pool_that_waits_keeps_two_in_flight() {
+        let refresh = ms(16.667);
+        let mut depth = NewestPresentDepth::default();
+        for _ in 0..8 {
+            depth.record(ms(40.0), refresh);
+        }
+        assert_eq!(depth.in_flight(), 3);
+        // A stream at the display's own rate, or unstated, keeps three.
+        assert_eq!(depth.set_source_fps(Some(60)), None);
+        assert_eq!(depth.set_source_fps(None), None);
+        // 120 fps on 60 Hz: every slot stays full, a third only waits.
+        assert_eq!(depth.set_source_fps(Some(120)), Some(2));
+        assert_eq!(depth.record(ms(40.0), refresh), None);
+        assert_eq!(depth.in_flight(), 2);
+        assert_eq!(depth.set_source_fps(Some(60)), None);
+        assert_eq!(depth.record(ms(40.0), refresh), Some(3));
+
+        // A drawable wait of a millisecond is no proof; a quarter refresh
+        // is, and the layer keeps two from then on.
+        assert_eq!(depth.drawable_waited(ms(1.0), refresh), None);
+        assert_eq!(depth.drawable_waited(ms(6.0), refresh), Some(2));
+        for _ in 0..16 {
+            assert_eq!(depth.record(ms(45.0), refresh), None);
+        }
+        assert_eq!(depth.in_flight(), 2);
+        assert_eq!(depth.drawable_waited(ms(9.0), refresh), None);
     }
 }
 

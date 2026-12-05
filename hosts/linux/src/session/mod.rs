@@ -17,6 +17,8 @@ pub(crate) mod console_wayland;
 #[cfg(target_os = "linux")]
 pub(crate) mod console_windows;
 #[cfg(target_os = "linux")]
+pub(crate) mod desk_probe;
+#[cfg(target_os = "linux")]
 pub mod diagnose;
 #[cfg(target_os = "linux")]
 pub(crate) mod handover;

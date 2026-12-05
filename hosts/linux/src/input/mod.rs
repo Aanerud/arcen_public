@@ -596,6 +596,7 @@ mod backend_choice_tests {
                 x11: None,
                 cursor_mode: Default::default(),
                 clipboard: None,
+                composition: None,
             }),
         }
     }

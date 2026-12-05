@@ -88,13 +88,13 @@ impl MultiDisplayCapture {
             .sum()
     }
 
-    /// Each display's live `SCFrameStatus::Idle` counter, in display order:
-    /// health needs evidence from every display, not their sum.
+    /// Each display's live source reports, in display order: health needs
+    /// evidence from every display, not their sum.
     #[must_use]
-    pub fn unchanged_counters(&self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+    pub fn source_reports(&self) -> Vec<std::sync::Arc<crate::capture::SourceReports>> {
         self.monitors
             .iter()
-            .map(|monitor| monitor.session.unchanged_counter())
+            .map(|monitor| monitor.session.source_reports())
             .collect()
     }
 }

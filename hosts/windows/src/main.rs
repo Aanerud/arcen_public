@@ -99,6 +99,7 @@ mod clipboard {
         pub fn shutdown(&mut self) {}
     }
 }
+mod composed_desktop;
 mod config;
 mod console_recovery;
 mod cp_pipe;
@@ -448,6 +449,11 @@ pub struct HostConfig {
     /// Codecs this session's Media Foundation hardware admission probe
     /// proved, best first. Per session, never from config.
     pub media_foundation_codecs: Vec<arcen_media::VideoCodec>,
+    /// Codecs NVENC lists on this session's adapter
+    /// (`arcen_capenc::nvenc_output_codecs`), when the session encodes with
+    /// NVENC and the probe answered: Auto chooses among them. Per session,
+    /// never from config.
+    pub nvenc_codecs: Option<arcen_media::CodecSet>,
     pub reconnect_window_secs: u32,
     pub qos_targets: arcen_telemetry::QosTargets,
     pub debug_diagnostics: bool,
@@ -780,7 +786,7 @@ impl HostConfig {
             primaries: self.color_primaries,
             transfer: self.transfer,
         };
-        let resolved = arcen_media::video::resolve_host_initial_video(
+        let resolved = arcen_media::video::resolve_host_initial_video_on_hardware(
             client,
             arcen_media::video::HostInitialVideoPolicy {
                 current,
@@ -790,6 +796,7 @@ impl HostConfig {
                 administrator_max_fps: self.fps_ceiling,
                 display_refresh_hz: self.deck_display_refresh_hz,
             },
+            self.nvenc_codecs,
         )
         .map_err(|error| error.to_string())?;
         let mut resolved = resolved;
@@ -2323,6 +2330,7 @@ where
         font_smoothing,
         media_foundation_hardware,
         media_foundation_codecs: Vec::new(),
+        nvenc_codecs: None,
         reconnect_window_secs,
         qos_targets,
         debug_diagnostics,
@@ -5028,6 +5036,31 @@ mod tests {
         assert!(pinned.auth_video_request.is_some());
     }
 
+    #[test]
+    fn auto_on_an_nvenc_adapter_without_av1_starts_with_hevc() {
+        let request = initial_video_request(VideoSelectionIntent::AdaptivePerformance);
+        let mut volta = unpinned_config();
+        volta.nvenc_codecs = Some(arcen_media::CodecSet::from_slice(&[
+            arcen_media::VideoCodec::H264,
+            arcen_media::VideoCodec::H265,
+        ]));
+        volta.apply_initial_video_request(&request).unwrap();
+        assert_eq!(volta.codec, VideoCodec::H265);
+        assert_eq!(
+            volta.video_selection,
+            VideoSelectionIntent::AdaptivePerformance
+        );
+
+        let mut ada = unpinned_config();
+        ada.nvenc_codecs = Some(arcen_media::CodecSet::from_slice(&[
+            arcen_media::VideoCodec::H264,
+            arcen_media::VideoCodec::H265,
+            arcen_media::VideoCodec::Av1,
+        ]));
+        ada.apply_initial_video_request(&request).unwrap();
+        assert_eq!(ada.codec, VideoCodec::Av1);
+    }
+
     fn grading_request(srgb_transfer: bool) -> arcen_protocol::messages::InitialVideoRequestMsg {
         let mut request = initial_video_request(VideoSelectionIntent::ColorFidelity);
         request.quality.codec = "h265".to_string();
@@ -5103,6 +5136,29 @@ mod tests {
             crate::session::check_setup_request_echo(&config, None, Some(&grading.quality))
                 .is_err(),
             "the echo is checked against the Deck's request, not the one served"
+        );
+        // #583: every display of a multi-display hello names the downgrade,
+        // before an encoder rate step-down (whose rate each plan's fps shows).
+        let stepdown = arcen_media::EncoderFpsStepdown {
+            requested_fps: 60,
+            admitted_fps: 30,
+            reason: arcen_media::ENCODER_CAPACITY_FPS_DEGRADATION_REASON,
+        };
+        for stepdown in [None, Some(&stepdown)] {
+            assert_eq!(
+                crate::session::multi_monitor_degradation(&config, stepdown),
+                Some("hdr_display_unsupported"),
+                "{stepdown:?}"
+            );
+        }
+        let served_as_asked = unpinned_config();
+        assert_eq!(
+            crate::session::multi_monitor_degradation(&served_as_asked, Some(&stepdown)),
+            Some(arcen_media::ENCODER_CAPACITY_FPS_DEGRADATION_REASON)
+        );
+        assert_eq!(
+            crate::session::multi_monitor_degradation(&served_as_asked, None),
+            None
         );
     }
 

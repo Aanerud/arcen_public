@@ -168,7 +168,9 @@ pub fn choose_desktop_depth(
     DepthDecision { depth, reason }
 }
 
-/// What an attachment to an existing fixed-depth desktop is served.
+/// What an attachment to an existing fixed-depth desktop is served: an
+/// Xorg desktop's depth ([`serve_on_fixed_depth`]) or a Wayland desktop's
+/// composition ([`super::compositor_fidelity::serve_on_composition`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixedDepthOutcome {
     /// The desktop can supply what the session resolved.
@@ -220,6 +222,15 @@ pub fn serve_on_fixed_depth(
     if resolved.video.bit_depth <= depth.max_bit_depth() {
         return FixedDepthOutcome::Served(resolved);
     }
+    served_as_auto(resolved, AdmissionReason::EightBitSource)
+}
+
+/// `resolved` served visibly as Auto for `reason`, keeping the codec it
+/// resolved and no faster than it asked.
+pub(crate) fn served_as_auto(
+    resolved: ResolvedHostInitialVideo,
+    reason: AdmissionReason,
+) -> FixedDepthOutcome {
     let contract = pipeline_contract(PipelineId::Auto);
     let served = ResolvedHostInitialVideo {
         video: crate::VideoConfiguration {
@@ -235,7 +246,7 @@ pub fn serve_on_fixed_depth(
     FixedDepthOutcome::Downgraded {
         served,
         requested: resolved.pipeline,
-        reason: AdmissionReason::EightBitSource,
+        reason,
     }
 }
 

@@ -37,6 +37,9 @@
 //!   departure leaves exactly what was there before it attached, a display
 //!   is reused only when it already serves the request (refresh included),
 //!   and HDR is claimed only on outputs that read back HDR.
+//! - [`composed_desktop`]: whether a session's desktop is composed at all
+//!   after a display change, judged from the Pier's own sample of it, and
+//!   when a desktop that stays black is reported and the shell notified.
 //! - [`virtual_topology`]: placement of a requested topology onto virtual
 //!   outputs a compositor creates on demand (no head inventory).
 //! - [`ui_scale`]: the desktop UI scale for one virtual output, decided from
@@ -80,7 +83,9 @@
 pub mod admission;
 pub mod applied;
 pub mod atomic_start;
+pub mod composed_desktop;
 pub mod console_layout;
+pub mod desk_layout;
 pub mod display_lease;
 pub mod display_truth;
 pub mod edid;

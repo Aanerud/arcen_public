@@ -518,6 +518,25 @@ then attaches it to the signed-in user's agent, which registers within about
 two seconds. Keep the flag truthful: a signed-in desktop that claimed it would
 make the Deck keep credentials it should have dropped.
 
+**A sign-in nobody follows is locked.** The login window's agent dies with
+the sign-in, so it cannot guard what it signed in. The service does: when a
+Deck's granted attachment to the login window ends and the console moves to
+an account within the shared attribution window
+(`console_session::streamed_sign_in`), `AgentRegistry::follow_streamed_sign_in`
+hands the first parked agent of that account `ServiceMessage::HoldSignIn`
+with what is left of `HANDOVER_GUARD`. The agent holds it as a lock-screen
+hand-over (`hold_streamed_sign_in`, its lock guard armed): a Deck of the
+account takes it over, and none locks the session. Only an attachment that
+already streams (`StreamingSession`, counted from `HandoverTakeover::commit`)
+declines it; one still being set up can end without a lock, so it takes the
+hold over in its commit instead. Both guards then write the account's one
+attachment record, and only the last of them removes it (shared
+`owner_death::RecordHolders`), so neither leaves the other's Deck without a
+record. A first sign-in starts
+the account's agent late (about 90 s measured), so the service keeps asking
+for `HOLD_DELIVERY`; it runs as `_arcen` and can never lock the session
+itself.
+
 **Consent is not headless.** Screen capture at the login window raises a
 consent prompt in the root context. Until someone at the machine answers it,
 ScreenCaptureKit delivers a few frames and then stalls. TCC consent is per user,
@@ -560,6 +579,21 @@ answered while somebody is logged in.
   (`console::console_is_ours`, shared `console_still_ours`: the console
   user, or this session's own `kCGSessionOnConsoleKey`), so a failed read
   never skips the lock.
+* **A Deck that leaves before its hello has left** (#589, as the Windows
+  Pier's #578). Its lanes are granted at `auth_result`, so the network
+  service's lane relay can reach the agent before the Deck's
+  `client_hello`: an input lane that ends is followed by the relay's own
+  `key_reset_modifiers`. The handshake (`session::receive_client_hello`)
+  passes over what is moot before streaming (shared
+  `arcen_transport::quic::moot_before_streaming`), and a close before the
+  hello is `HandshakeError::LeftBeforeHello`, never a failed sign-in. That
+  includes a Deck gone before the agent greets it: the relay closes at once
+  on a clean quit, the `server_hello` send fails, and `exchange_hellos`
+  reads the close back (anything else stays a transport error):
+  `end_before_hello` locks first through the shared hand-back
+  (`StreamEnd::TransportLost`, `Departure::DeckLeft`), or abandons a taken
+  lock-screen hand-over, and the agent parks for the next Deck. Never let
+  a relay record fail the handshake.
 * **A locked session is a sign-in surface** (ADR 0025 §15, PD-045, shared
   `lock_screen_sign_in`). A `CGVirtualDisplay` made while the session is
   locked cannot be removed until that lock ends (the window server answers

@@ -36,6 +36,8 @@ mod system_shortcut_tap;
 pub mod text_input;
 pub mod theme;
 pub mod trusted_pins;
+#[cfg(test)]
+mod truth_badge_tests;
 mod video_layer_status;
 #[cfg(target_os = "macos")]
 mod video_metal_layer;

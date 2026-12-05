@@ -53,7 +53,8 @@ use arcen_session::console_session::held_lock::{
     held_resume, HeldReading, HeldResume, HoldStep, UnlockAuthority, HOLD_STEPS,
 };
 use arcen_session::console_session::lock_wait::{
-    LockAttempt, LockWait, LockWaitEnd, LockWaitVerdict, WaitingDesk, HELD_LOCK_RETRY,
+    agent_end, AgentEnd, LockAttempt, LockFirstEnd, LockWait, LockWaitEnd, LockWaitVerdict,
+    WaitingDesk, HELD_LOCK_RETRY,
 };
 use arcen_session::console_session::{ConsoleRefusal, Departure, DepartureScreen, DetachStep};
 use arcen_session::deskside::{
@@ -117,6 +118,10 @@ use arcen_session::setup_budget::AGENT_READY_TIMEOUT;
 pub(crate) static AGENT_SETUP: arcen_session::setup_budget::SetupDeadline =
     arcen_session::setup_budget::SetupDeadline::new();
 const AGENT_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Why an attachment ended when its agent reported
+/// `AgentAttachmentState::HoldsDesk`.
+const AGENT_HOLDS_DESK: &str =
+    "the session agent's attachment ended on an error; it keeps the desk dark until the session locks";
 const AUTHENTICATED_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(30);
 const PREVIOUS_TOPOLOGY_SETTLE_TIMEOUT: Duration = Duration::from_secs(12);
 const PREVIOUS_TOPOLOGY_SETTLE_INTERVAL: Duration = Duration::from_millis(500);
@@ -1618,15 +1623,24 @@ async fn run_correlated_broker(
     {
         Ok(pair) => pair,
         Err(error) => {
-            send_auth_result(&mut ws, false, "Invalid credentials").await?;
-            tracing::warn!(target: SESSION, %peer, %error, "authentication rejected");
+            // Only Windows refusing the credential reads as a wrong
+            // password; a sign-in service that could not check it says so
+            // (#562).
+            send_auth_result(&mut ws, false, error.deck_reason).await?;
+            tracing::warn!(
+                target: SESSION,
+                %peer,
+                %error,
+                reason_class = error.reason_class,
+                "authentication rejected"
+            );
             emit_session_auth_fail(
                 emitter,
                 session_log_id.clone(),
                 Some(&response.username),
                 peer,
                 "credential_verification",
-                "invalid_credentials",
+                error.reason_class,
             );
             return Ok(());
         }
@@ -1942,7 +1956,7 @@ async fn run_correlated_broker(
                     &identity,
                     &native_user_sid,
                     &account,
-                    takeover_credential.take(),
+                    &mut takeover_credential,
                     &cp_coordinator,
                     emitter,
                     &session_log_id,
@@ -2014,7 +2028,7 @@ async fn run_correlated_broker(
                 &identity,
                 &native_user_sid,
                 &account,
-                takeover_credential.take(),
+                &mut takeover_credential,
                 &cp_coordinator,
                 emitter,
                 &session_log_id,
@@ -2035,6 +2049,34 @@ async fn run_correlated_broker(
             permit
         }
     };
+    // A session joined as it is must be on its own desktop: a secure
+    // desktop over it (Ctrl+Alt+Del, a consent prompt) is locked now and the
+    // session entered at the lock screen (#543). This attachment holds the
+    // display permit, so any earlier attachment's hand-back has finished.
+    if identity_binding == "existing_session" {
+        match enter_off_secure_desktop(
+            &identity,
+            &native_user_sid,
+            &account,
+            &mut takeover_credential,
+            &cp_coordinator,
+            emitter,
+            &session_log_id,
+            &response.username,
+            peer,
+            &mut ws,
+            &paused_watches,
+        )
+        .await?
+        {
+            TakenOver::Usable => {}
+            TakenOver::Unlocked(unlocked) => {
+                (identity, selected) = *unlocked;
+                identity_binding = "cp_exact_console_unlock";
+            }
+            TakenOver::Refused => return Ok(()),
+        }
+    }
     drop(takeover_credential);
     // From here a refusal leaves the desk locked when this sign-in unlocked
     // or signed the session in, or took it over from a Deck whose broker left
@@ -2438,7 +2480,7 @@ async fn run_correlated_broker(
                         "the Deck left while a secure desktop has the session's input; the session is locked before the desk gets its displays and input back"
                     );
                 }
-                locked_first = lock_before_agent_exit(
+                locked_first = lock_first_hand_back(
                     &mut agent_ws,
                     hand_back_session_id,
                     WaitingDesk::new(true, hand_back_desk_plan),
@@ -2469,6 +2511,7 @@ async fn run_correlated_broker(
         hand_back_sid,
         &agent_lease,
         local_playback_lease,
+        &mut session_shutdown,
     )
     .await;
     drop(served_session);
@@ -2539,16 +2582,117 @@ const HELD_SESSION_LOCKED_REASON: &str =
 /// resume a locked session without the password.
 const HELD_SESSION_LOCKED_CODE: ResumeErrorCode = ResumeErrorCode::Unsupported;
 
-/// Under `privacy.desk = "required"`, a hand-back whose lock was refused
-/// after its agent had already gone keeps asking on the shared wait's
-/// schedule (`WaitingDesk::Required`) until the session locks, the console
-/// leaves the account, or the Pier stops; it never settles for one attempt.
-async fn keep_locking_required(windows_session_id: u32, user_sid: &str, departure: Departure) {
+/// The lock-first hand-back as the broker runs it (ADR 0025 §4, shared
+/// `hand_back_order`): [`lock_before_agent_exit`], and then, under
+/// `privacy.desk = "required"`, the shared `lock_wait::agent_end`. An agent
+/// that did not confirm it holds the desk (`AgentEnd::AfterLock`) may be
+/// keeping it dark for a lock it was refused. It is kept while the Pier
+/// asks for the lock itself ([`lock_before_ending_agent`]); ending it now
+/// would let the display watchdog give the desk back unlocked. Returns
+/// whether the session was locked while the agent still held the desk
+/// (`locked_first`). `lock`, `held` and `pace` as in
+/// [`lock_before_agent_exit`].
+#[allow(clippy::too_many_arguments)]
+async fn lock_first_hand_back<A, L, F>(
+    agent: &mut WebSocketStream<A>,
+    windows_session_id: u32,
+    desk: WaitingDesk,
+    departure: Departure,
+    session_shutdown: &mut watch::Receiver<bool>,
+    mut lock: L,
+    mut held: impl FnMut(bool),
+    pace: u32,
+) -> bool
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    L: FnMut() -> F,
+    F: std::future::Future<Output = Result<crate::windows_session::LockOutcome, String>>,
+{
+    let end = lock_before_agent_exit(
+        agent,
+        windows_session_id,
+        desk,
+        departure,
+        session_shutdown,
+        &mut lock,
+        &mut held,
+        pace,
+    )
+    .await;
+    if end == LockFirstEnd::Locked {
+        return true;
+    }
+    let stopping = departure == Departure::HostStopping
+        || *session_shutdown.borrow()
+        || crate::service::stop_cause().is_some();
+    if agent_end(desk, end, stopping) != AgentEnd::AfterLock {
+        return false;
+    }
+    held(true);
+    let locked =
+        lock_before_ending_agent(windows_session_id, departure, session_shutdown, lock, pace).await;
+    held(false);
+    locked
+}
+
+/// `privacy.desk = "required"`, and the session agent did not confirm that
+/// it holds the desk (shared `lock_wait::agent_end` →
+/// `AgentEnd::AfterLock`): the agent is kept, since it may be keeping the
+/// desk dark for a lock it was refused. The Pier asks for the lock itself
+/// at once, and then on the shared wait's schedule, before the agent is
+/// ended. It returns whether the session locked; `false` only when the
+/// console left the account, the Pier is stopping or Windows is shutting
+/// down, and then the agent is ended as before.
+async fn lock_before_ending_agent<L, F>(
+    windows_session_id: u32,
+    departure: Departure,
+    session_shutdown: &mut watch::Receiver<bool>,
+    mut lock: L,
+    pace: u32,
+) -> bool
+where
+    L: FnMut() -> F,
+    F: std::future::Future<Output = Result<crate::windows_session::LockOutcome, String>>,
+{
+    tracing::error!(
+        target: SESSION,
+        windows_session_id,
+        departure = departure.token(),
+        reason_class = "lock_refused_desk_held",
+        "privacy.desk is required and the session agent did not confirm that it holds the desk; the Pier keeps the agent, which keeps the desk dark, and asks for the lock before it ends the agent"
+    );
+    match lock().await {
+        Ok(outcome) if outcome.attempt() == LockAttempt::Locked => true,
+        _ => {
+            keep_locking_required(windows_session_id, departure, session_shutdown, lock, pace).await
+        }
+    }
+}
+
+/// Under `privacy.desk = "required"`, a lock that was refused is asked for
+/// again on the shared wait's schedule (`WaitingDesk::Required`) until the
+/// session locks, the console leaves the account, or the Pier stops: a
+/// requested stop (`session_shutdown`) or Windows shutting down ends the
+/// wait at once, so the service's drain is never spent asleep here. It
+/// never settles for one attempt. Returns whether the session locked.
+/// `lock` asks once; `pace` divides the pauses and multiplies the time it
+/// has refused (1 in production).
+async fn keep_locking_required<L, F>(
+    windows_session_id: u32,
+    departure: Departure,
+    session_shutdown: &mut watch::Receiver<bool>,
+    mut lock: L,
+    pace: u32,
+) -> bool
+where
+    L: FnMut() -> F,
+    F: std::future::Future<Output = Result<crate::windows_session::LockOutcome, String>>,
+{
     let mut wait = LockWait::for_desk(WaitingDesk::Required);
     let refused = Instant::now();
     let mut attempt = LockAttempt::NotLocked;
     loop {
-        let pause = match wait.next(attempt, refused.elapsed()) {
+        let pause = match wait.next(attempt, refused.elapsed().saturating_mul(pace)) {
             LockWaitVerdict::RetryAfter(pause) => pause,
             LockWaitVerdict::HoldPrivate { retry_after, first } => {
                 if first {
@@ -2562,16 +2706,30 @@ async fn keep_locking_required(windows_session_id: u32, user_sid: &str, departur
                 }
                 retry_after
             }
-            LockWaitVerdict::Done(_) => return,
+            LockWaitVerdict::Done(end) => return end == LockWaitEnd::Locked,
         };
-        if crate::service::stop_cause().is_some() {
-            return;
+        if crate::service::stop_cause().is_some() || *session_shutdown.borrow() {
+            return false;
         }
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
-            () = crate::service::host_shutdown() => return,
+        let deadline = tokio::time::Instant::now() + pause / pace;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => break,
+                () = crate::service::host_shutdown() => return false,
+                changed = session_shutdown.changed() => {
+                    if changed.is_err() || *session_shutdown.borrow() {
+                        tracing::error!(
+                            target: SESSION,
+                            windows_session_id,
+                            departure = departure.token(),
+                            "the Pier is stopping while privacy.desk is required and the session will not lock; its session guard locks it after the displays come back"
+                        );
+                        return false;
+                    }
+                }
+            }
         }
-        match lock_session_task(windows_session_id, user_sid).await {
+        match lock().await {
             Ok(outcome) if outcome.attempt() == LockAttempt::Locked => {
                 tracing::info!(
                     target: SESSION,
@@ -2580,7 +2738,7 @@ async fn keep_locking_required(windows_session_id: u32, user_sid: &str, departur
                     outcome = outcome.token(),
                     "the session is locked at last"
                 );
-                return;
+                return true;
             }
             Ok(outcome) => attempt = outcome.attempt(),
             Err(_) => attempt = LockAttempt::NotLocked,
@@ -2644,6 +2802,123 @@ where
         };
         tokio::time::sleep(pause / pace).await;
     }
+}
+
+/// [`hold_desk_until_locked`] for an agent whose attachment ended on an
+/// error while the broker's channel (`broker`) is still open. The agent
+/// tells the broker that it holds the desk (`AgentAttachmentStatus::
+/// holds_desk`) and answers its detach with `Detached`, so the broker
+/// treats it as a held detach: it keeps the agent and locks the session
+/// before it ends the agent (shared `lock_wait::agent_end`). Without the
+/// report the broker waited for a `Detached` that never came, then ended
+/// the agent, and the display watchdog gave the desk back unlocked.
+async fn hold_desk_reporting<L, F, S>(lock: L, pace: u32, broker: Option<&mut WebSocketStream<S>>)
+where
+    L: FnMut() -> F,
+    F: std::future::Future<Output = Result<bool, String>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let hold = hold_desk_until_locked(lock, pace);
+    tokio::pin!(hold);
+    let Some(broker) = broker else {
+        return hold.await;
+    };
+    if send_json(
+        broker,
+        &AgentAttachmentStatus::holds_desk(),
+        AgentAttachmentStatus::TYPE,
+    )
+    .await
+    .is_ok()
+    {
+        tracing::warn!(
+            target: SESSION,
+            "the attachment ended on an error; the agent tells the Pier service it keeps the desk dark until the session locks"
+        );
+        loop {
+            tokio::select! {
+                () = &mut hold => return,
+                message = broker.next() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let detach = AgentAttachmentCommand::decode(text.as_ref())
+                            .ok()
+                            .flatten()
+                            .is_some_and(|command| command.action == AgentAttachmentAction::Detach);
+                        if detach
+                            && send_json(
+                                broker,
+                                &AgentAttachmentStatus::detached(),
+                                AgentAttachmentStatus::TYPE,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if send_ws_with_timeout(broker, Message::Pong(payload), WS_WRITE_TIMEOUT)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    }
+    hold.await;
+}
+
+/// How the agent gives the desk back as it exits (#529, #545): it reads the
+/// session's screen (`read_screen`); on a secure input desktop over the
+/// unlocked session (shared `DeskExit::LockThenLeave`) it locks the session
+/// itself (`lock`, bounded by `lock_budget`) while the desk is still dark
+/// and its input held, logging a lock that failed or did not finish, and
+/// reads the screen again. Only then are the displays handled for the
+/// screen it ends on (`displays`) and the desk released (`release`: the
+/// dark desk, desk privacy and the input hooks), in that order.
+async fn leave_desk<Screen, Lock, LockFuture, Displays, DisplaysFuture, D, Release, R>(
+    mut read_screen: Screen,
+    lock: Lock,
+    lock_budget: Duration,
+    displays: Displays,
+    release: Release,
+) -> (D, R)
+where
+    Screen: FnMut() -> DepartureScreen,
+    Lock: FnOnce() -> LockFuture,
+    LockFuture: std::future::Future<Output = Result<bool, String>>,
+    Displays: FnOnce(DepartureScreen) -> DisplaysFuture,
+    DisplaysFuture: std::future::Future<Output = D>,
+    Release: FnOnce() -> R,
+{
+    let mut screen = read_screen();
+    if screen.desk_exit() == arcen_session::console_session::DeskExit::LockThenLeave {
+        // The service may not have seen the secure desktop (#529): the desk
+        // stays dark with its input held until the session is locked, and
+        // the service then finds it locked and restores the displays behind
+        // the lock screen.
+        tracing::info!(
+            target: SESSION,
+            screen = screen.token(),
+            "the session ends on a secure input desktop; the desk stays dark with its input held until the session is locked"
+        );
+        let locked = tokio::time::timeout(lock_budget, lock()).await;
+        if !matches!(locked, Ok(Ok(true))) {
+            tracing::error!(
+                target: SESSION,
+                ?locked,
+                "the session did not lock before the desk was released"
+            );
+        }
+        screen = read_screen();
+    }
+    let displays = displays(screen).await;
+    (displays, release())
 }
 
 /// Locks a session held for its Deck's resume as soon as the transport is
@@ -2716,12 +2991,16 @@ fn lock_session_task(
 /// (shared `lock_wait`), and the desk is never given back unlocked; the
 /// refusal is an error at every log level. Any other desk is asked once.
 ///
-/// Returns whether the session was secured with the agent still holding
-/// the desk: the caller then lets the agent exit and restores the desk's
-/// displays behind the lock screen. `false`: the agent could not hold the
-/// desk (it had failed), the console left the account, the Pier is
-/// stopping, or Windows is shutting down; the hand-back goes on in the
-/// host's own order.
+/// Returns [`LockFirstEnd::Locked`] when the session was secured with the
+/// agent still holding the desk: the caller then lets the agent exit and
+/// restores the desk's displays behind the lock screen.
+/// [`LockFirstEnd::Released`]: the console left the account, a desk that is
+/// not required was given back, the Pier is stopping, or Windows is
+/// shutting down. In that case the hand-back goes on in the host's own
+/// order. [`LockFirstEnd::AgentUnconfirmed`]: the agent did not answer, or
+/// its channel ended. An agent whose attachment ended on an error holds the
+/// desk until the session locks, so under `required` the caller keeps it
+/// and keeps asking for the lock (shared `lock_wait::agent_end`).
 ///
 /// `lock` asks for the lock once; `held` is told when the desk is held
 /// private past the grace, and when that ends; `pace` divides the shared wait's pauses
@@ -2737,7 +3016,7 @@ async fn lock_before_agent_exit<A, L, F>(
     mut lock: L,
     mut held: impl FnMut(bool),
     pace: u32,
-) -> bool
+) -> LockFirstEnd
 where
     A: AsyncRead + AsyncWrite + Unpin,
     L: FnMut() -> F,
@@ -2763,9 +3042,9 @@ where
             target: SESSION,
             windows_session_id,
             departure = departure.token(),
-            "the session agent cannot hold the desk while the session locks; the desk is handed back in the usual order"
+            "the session agent did not confirm that it holds the desk while the session locks"
         );
-        return false;
+        return LockFirstEnd::AgentUnconfirmed;
     }
     let mut wait = LockWait::for_desk(desk);
     let mut first_refusal: Option<Instant> = None;
@@ -2780,7 +3059,7 @@ where
                     departure = departure.token(),
                     "the Deck left as Windows shuts down; Windows ends the session"
                 );
-                return false;
+                return LockFirstEnd::Released;
             }
         };
         let attempt = outcome
@@ -2797,7 +3076,7 @@ where
                 outcome = outcome.as_ref().map_or("", |outcome| outcome.token()),
                 "the Deck left; the session is locked before the desk gets its displays and input back"
             );
-            return true;
+            return LockFirstEnd::Locked;
         }
         if first_refusal.is_none() && desk == WaitingDesk::Required {
             tracing::warn!(
@@ -2815,7 +3094,7 @@ where
                 departure = departure.token(),
                 "the Deck left; the console is no longer this account's, nothing to lock"
             );
-            return false;
+            return LockFirstEnd::Released;
         }
         let refused_for = first_refusal
             .get_or_insert_with(Instant::now)
@@ -2839,7 +3118,7 @@ where
                         "the Deck left but the session could not be locked"
                     );
                 }
-                return false;
+                return LockFirstEnd::Released;
             }
             (WaitingDesk::Required, LockWaitVerdict::RetryAfter(pause)) => pause,
             (WaitingDesk::Required, LockWaitVerdict::HoldPrivate { retry_after, first }) => {
@@ -2864,7 +3143,7 @@ where
                     error = %outcome.as_ref().err().map_or("", String::as_str),
                     "the Deck left but the session could not be locked"
                 );
-                return false;
+                return LockFirstEnd::Released;
             }
         };
         if departure == Departure::HostStopping || *session_shutdown.borrow() {
@@ -2874,13 +3153,13 @@ where
                 departure = departure.token(),
                 "the Pier is stopping while privacy.desk is required and the session will not lock; its session guard locks it after the displays come back"
             );
-            return false;
+            return LockFirstEnd::Released;
         }
         let deadline = tokio::time::Instant::now() + pause / pace;
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => break,
-                () = crate::service::host_shutdown() => return false,
+                () = crate::service::host_shutdown() => return LockFirstEnd::Released,
                 changed = session_shutdown.changed() => {
                     if changed.is_err() || *session_shutdown.borrow() {
                         tracing::error!(
@@ -2888,7 +3167,7 @@ where
                             windows_session_id,
                             "the Pier is stopping while privacy.desk is required and the session will not lock; its session guard locks it after the displays come back"
                         );
-                        return false;
+                        return LockFirstEnd::Released;
                     }
                 }
                 message = agent.next() => match message {
@@ -2899,9 +3178,9 @@ where
                         tracing::error!(
                             target: SESSION,
                             windows_session_id,
-                            "the session agent ended while it kept the desk private for a lock that was refused; the desk has its displays and input back unlocked"
+                            "the session agent's channel ended while it kept the desk private for a lock that was refused"
                         );
-                        return false;
+                        return LockFirstEnd::AgentUnconfirmed;
                     }
                     Some(Ok(_)) => {}
                 },
@@ -2998,6 +3277,7 @@ async fn hand_back_session(
     user_sid: String,
     agent_lease: &BrokerAgentLease,
     local_playback_lease: Option<crate::local_playback::LocalPlaybackLease>,
+    session_shutdown: &mut watch::Receiver<bool>,
 ) {
     let mut local_playback_lease = local_playback_lease;
     let departure = resolve_departure(departure, windows_session_id, &user_sid, agent_lease).await;
@@ -3090,7 +3370,14 @@ async fn hand_back_session(
                         );
                         // `required` never stops asking (shared `lock_wait`).
                         if desk == WaitingDesk::Required {
-                            keep_locking_required(windows_session_id, &user_sid, departure).await;
+                            let _ = keep_locking_required(
+                                windows_session_id,
+                                departure,
+                                session_shutdown,
+                                || lock_session_task(windows_session_id, &user_sid),
+                                1,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -3900,13 +4187,14 @@ fn unlocks_taken_over_session(
 /// journal first. A session that is now locked is unlocked through the
 /// Credential Provider with the credential this sign-in authenticated with,
 /// exactly as a sign-in that finds it locked does; anything else (signed
-/// out, another account, no credential) is refused as before.
+/// out, another account, no credential) is refused as before. The
+/// credential is taken from `credential` only to unlock.
 #[allow(clippy::too_many_arguments)]
 async fn settle_taken_over_session(
     identity: &WindowsSessionIdentity,
     user_sid: &str,
     account: &crate::auth::AuthenticatedAccount,
-    credential: Option<zeroize::Zeroizing<String>>,
+    credential: &mut Option<zeroize::Zeroizing<String>>,
     cp_coordinator: &crate::cp_pipe::CpCoordinator,
     emitter: &LifecycleEmitter,
     session_log_id: &CorrelationId,
@@ -3925,27 +4213,83 @@ async fn settle_taken_over_session(
     let Err(error) = observed else {
         return Ok(TakenOver::Usable);
     };
+    enter_at_lock_screen(
+        LockScreenEntry::TakenOver,
+        &error,
+        identity,
+        user_sid,
+        account,
+        credential,
+        cp_coordinator,
+        emitter,
+        session_log_id,
+        username,
+        peer,
+        ws,
+        paused_watches,
+    )
+    .await
+}
+
+/// Why a sign-in enters its bound session at the lock screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockScreenEntry {
+    /// The departing Deck's hand-back locked the session it took over.
+    TakenOver,
+    /// This sign-in locked it: a secure desktop had the input of the
+    /// unlocked session (#543).
+    SecureDesktop,
+}
+
+/// Enters the bound session, found locked (`observed` says how), at the
+/// lock screen through the Credential Provider with this sign-in's own
+/// credential (taken from `credential`): only the exact session this
+/// sign-in was bound to, still the account's and now locked.
+#[allow(clippy::too_many_arguments)]
+async fn enter_at_lock_screen(
+    why: LockScreenEntry,
+    observed: &str,
+    identity: &WindowsSessionIdentity,
+    user_sid: &str,
+    account: &crate::auth::AuthenticatedAccount,
+    credential: &mut Option<zeroize::Zeroizing<String>>,
+    cp_coordinator: &crate::cp_pipe::CpCoordinator,
+    emitter: &LifecycleEmitter,
+    session_log_id: &CorrelationId,
+    username: &str,
+    peer: &str,
+    ws: &mut crate::resume::DirectSessionSocket,
+    paused_watches: &CancelledSignInWatches,
+) -> Result<TakenOver, String> {
     let refusal = ConsoleRefusal::SessionChanged;
     let status = crate::windows_session::classify_bind(account).ok();
-    let Some(credential) =
-        credential.filter(|_| unlocks_taken_over_session(status.as_ref(), identity.session_id))
-    else {
+    let unlocks = unlocks_taken_over_session(status.as_ref(), identity.session_id);
+    let Some(credential) = credential.take_if(|_| unlocks) else {
         tracing::warn!(
             target: SESSION,
             reason_class = refusal.token(),
-            %error,
+            error = %observed,
+            entry = ?why,
             "the session taken over was locked or changed while it was handed over"
         );
         send_session_setup_failure(ws, refusal.deck_reason()).await?;
         return Ok(TakenOver::Refused);
     };
-    tracing::info!(
-        target: SESSION,
-        %peer,
-        windows_session_id = identity.session_id,
-        %error,
-        "the session taken over was locked as the last Deck left; unlocking it at the lock screen"
-    );
+    match why {
+        LockScreenEntry::TakenOver => tracing::info!(
+            target: SESSION,
+            %peer,
+            windows_session_id = identity.session_id,
+            error = %observed,
+            "the session taken over was locked as the last Deck left; unlocking it at the lock screen"
+        ),
+        LockScreenEntry::SecureDesktop => tracing::info!(
+            target: SESSION,
+            %peer,
+            windows_session_id = identity.session_id,
+            "the session is locked; this sign-in enters it at the lock screen"
+        ),
+    }
     let correlation_id = crate::first_login::new_correlation_id();
     let (unlocked, selected) = match cp_coordinator
         .first_login(
@@ -3965,6 +4309,7 @@ async fn settle_taken_over_session(
                 correlation_id,
                 windows_session_id = identity.session_id,
                 %error,
+                entry = ?why,
                 "remote exact-console unlock of the session taken over failed"
             );
             guard_failed_first_login(
@@ -4014,6 +4359,78 @@ async fn settle_taken_over_session(
     );
     Ok(TakenOver::Unlocked(Box::new((unlocked, selected))))
 }
+
+/// A sign-in that binds the account's session unlocked while a secure
+/// desktop has its input (Ctrl+Alt+Del's security options, a consent
+/// prompt, the sign-in UI; shared `DepartureScreen::locks_before_join`,
+/// #543) locks it before its attachment begins, and enters it at the lock
+/// screen with its own credential: the lock dismisses the secure desktop,
+/// where Windows would refuse the agent its displays, and the unlock reaches
+/// the session's own desktop. The session is never left unlocked with the
+/// secure desktop up for an attachment that cannot start: a lock that
+/// fails, or an unlock that is refused, refuses this sign-in, and the
+/// session stays as the lock left it. On its own desktop the session is
+/// joined as it is.
+#[allow(clippy::too_many_arguments)]
+async fn enter_off_secure_desktop(
+    identity: &WindowsSessionIdentity,
+    user_sid: &str,
+    account: &crate::auth::AuthenticatedAccount,
+    credential: &mut Option<zeroize::Zeroizing<String>>,
+    cp_coordinator: &crate::cp_pipe::CpCoordinator,
+    emitter: &LifecycleEmitter,
+    session_log_id: &CorrelationId,
+    username: &str,
+    peer: &str,
+    ws: &mut crate::resume::DirectSessionSocket,
+    paused_watches: &CancelledSignInWatches,
+) -> Result<TakenOver, String> {
+    let windows_session_id = identity.session_id;
+    let screen = read_departure_screen(windows_session_id, user_sid).await;
+    if !screen.locks_before_join() {
+        return Ok(TakenOver::Usable);
+    }
+    tracing::info!(
+        target: SESSION,
+        %peer,
+        windows_session_id,
+        screen = screen.token(),
+        "a secure desktop has the input of the account's unlocked session; it is locked before this sign-in joins it"
+    );
+    let locked = lock_session_task(windows_session_id, user_sid).await;
+    if !matches!(&locked, Ok(outcome) if outcome.attempt() == LockAttempt::Locked) {
+        tracing::warn!(
+            target: SESSION,
+            %peer,
+            windows_session_id,
+            outcome = ?locked,
+            reason_class = "secure_desktop_not_locked",
+            "the session on a secure desktop could not be locked; this sign-in is refused"
+        );
+        send_session_setup_failure(ws, SECURE_DESKTOP_NOT_LOCKED).await?;
+        return Ok(TakenOver::Refused);
+    }
+    enter_at_lock_screen(
+        LockScreenEntry::SecureDesktop,
+        "locked by this sign-in on a secure desktop",
+        identity,
+        user_sid,
+        account,
+        credential,
+        cp_coordinator,
+        emitter,
+        session_log_id,
+        username,
+        peer,
+        ws,
+        paused_watches,
+    )
+    .await
+}
+
+/// What a Deck is told when the session it signed in to showed a secure
+/// desktop and could not be locked to enter it at the lock screen (#543).
+const SECURE_DESKTOP_NOT_LOCKED: &str = "The remote PC is showing a Windows security screen (Ctrl+Alt+Del or an administrator prompt) and could not be locked for this sign-in. Try again.";
 
 async fn finish_agent_then_timezone<FinishAgent, AgentFuture, FinishTimezone>(
     finish_agent: FinishAgent,
@@ -4560,6 +4977,15 @@ where
     } else {
         config.encoder
     };
+    // Auto chooses among the codecs this adapter's NVENC lists, so a GPU
+    // without an AV1 encoder starts with HEVC instead of failing an AV1
+    // encoder first (#533). Pins are the encoder's to refuse.
+    if display_encoder == arcen_media::video::EncoderRequest::NativeNvenc
+        && !config.codec_pinned
+        && !config.variant_pinned
+    {
+        config.nvenc_codecs = probe_nvenc_codecs(&resolved_output).await;
+    }
     // Freeze the resolved adapter-local binding for every later display and
     // capture operation. Keeping the original positional selector here would
     // let display mutation fall back to global output 0 even after automatic
@@ -4588,6 +5014,74 @@ where
         adapter_is_nvidia,
     )
     .await
+}
+
+/// How long a session waits for [`probe_nvenc_codecs`] (about 0.3 s on a
+/// V100 vGPU) before it starts without the answer.
+const NVENC_CODEC_PROBE_BUDGET: Duration = Duration::from_secs(5);
+
+/// The codecs NVENC lists on the adapter that owns `output`
+/// (`arcen_capenc::nvenc_output_codecs`, proved once per adapter in this
+/// process); `None` when it did not answer within
+/// [`NVENC_CODEC_PROBE_BUDGET`], and the encoder's own fallback decides as
+/// before. The driver call runs on a thread of its own, so one that never
+/// returns cannot hold the session.
+async fn probe_nvenc_codecs(
+    output: &crate::display::ResolvedOutput,
+) -> Option<arcen_media::CodecSet> {
+    let adapter = output.adapter_name.clone();
+    let adapter_output = output.adapter_output_index;
+    let device = output.device_name.clone();
+    let started = std::time::Instant::now();
+    let (answer, answered) = oneshot::channel();
+    let probed = match std::thread::Builder::new()
+        .name("arcen-nvenc-codecs".to_string())
+        .spawn(move || {
+            let _ = answer.send(arcen_capenc::nvenc_output_codecs(
+                &adapter,
+                adapter_output,
+                &device,
+            ));
+        }) {
+        Ok(_) => match tokio::time::timeout(NVENC_CODEC_PROBE_BUDGET, answered).await {
+            Ok(Ok(probed)) => probed,
+            Ok(Err(_)) => Err("the NVENC codec probe ended without an answer".to_string()),
+            Err(_) => Err(format!(
+                "the NVENC codec probe did not answer within {NVENC_CODEC_PROBE_BUDGET:?}"
+            )),
+        },
+        Err(error) => Err(format!("NVENC codec probe thread: {error}")),
+    };
+    let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match probed {
+        Ok(found) => {
+            tracing::info!(
+                target: SESSION,
+                adapter = %output.adapter_name,
+                adapter_luid = format_args!("{:#x}", found.adapter_luid),
+                codecs = %found
+                    .codecs
+                    .iter()
+                    .map(|codec| codec.token())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                cached = found.cached,
+                took_ms,
+                "NVENC encoder codecs on this adapter"
+            );
+            Some(arcen_media::CodecSet::from_slice(&found.codecs))
+        }
+        Err(error) => {
+            tracing::info!(
+                target: SESSION,
+                adapter = %output.adapter_name,
+                %error,
+                took_ms,
+                "NVENC codec probe did not answer; the encoder's own fallback decides"
+            );
+            None
+        }
+    }
 }
 
 enum ActiveDisplayLease {
@@ -5060,6 +5554,15 @@ where
         other => other.cloned(),
     };
     let mut nvidia_headless_planning = None;
+    // #553: what the desktop shows before this session changes a display.
+    // A desktop black after the change is judged only when it was lit here,
+    // never when it is black by choice. Replaying an earlier session's
+    // journal is this session's first display change, so a pending journal
+    // waits for the read; otherwise it runs beside the display truth read.
+    let mut composed_baseline = crate::composed_desktop::PendingBaseline::start();
+    if crate::recovery::default_path().exists() {
+        composed_baseline.settle().await;
+    }
     // Contract part 1 (ADR 0025 §14): a journal an earlier session left is
     // applied before anything is read or changed here. One that cannot be
     // applied is set aside untouched and the Deck is told
@@ -5077,6 +5580,7 @@ where
         .await
         .ok()
         .flatten();
+    let composed_baseline = composed_baseline.settle().await;
     // What NVIDIA headless provisioning actually wrote on the session's
     // displays, never what the configuration allows (shared
     // `DisplayIdentity::of_session_display`).
@@ -6142,6 +6646,27 @@ where
             return Err(error);
         }
     }
+    // Once (#553) the shell composed the whole desktop black after a quick
+    // quit and reconnect, and capture had nothing to show. Judge the desktop
+    // this display change left before capture starts: one sample when it is
+    // composed or was already black before the change; a desktop that went
+    // from lit to black and stays black past the settle gets the shell
+    // notified and an error the field log keeps.
+    {
+        let session_log_id = session_log_id.to_string();
+        let (done, judged) = tokio::sync::oneshot::channel();
+        let watch = std::thread::Builder::new()
+            .name("composed-desktop".to_string())
+            .spawn(move || {
+                let _ = done.send(crate::composed_desktop::watch_after_display_change(
+                    &session_log_id,
+                    composed_baseline,
+                ));
+            });
+        if watch.is_ok() {
+            let _ = judged.await;
+        }
+    }
     // The negotiation may have settled on a fallback mode; never promise a
     // stream outside the OpenH264 contract.
     if display_encoder == arcen_media::video::EncoderRequest::SoftwareH264 && !display.is_multi() {
@@ -6245,6 +6770,10 @@ where
     // Every way out of the attachments, an early error included, comes back
     // here before the desk is touched: a desk the broker locks first stays
     // private until the session is locked (`hold_desk_until_locked`).
+    // The broker's channel outlives the attachments: an attachment that
+    // ends on an error under a lock-first desk tells the broker it still
+    // holds the desk (`hold_desk_reporting`).
+    let mut ipc = Some(ws);
     let attachments: Result<Result<(), String>, String> = async {
         Ok(loop {
             let prepared_media = if let Some(prepared) = initial_media.take() {
@@ -6313,7 +6842,7 @@ where
                 canvas_plan.status
             });
             let preferences = run_attachment_handshake(
-                &mut ws,
+                ipc.as_mut().ok_or_else(agent_ipc_gone)?,
                 &cfg,
                 &peer,
                 &plan,
@@ -6341,89 +6870,109 @@ where
                     return Err(error);
                 }
             };
-            tracing::info!(
-                target: INPUT,
-                sid = %attachment_session_log_id,
-                requested = ?preferences.tablet_mode_result.requested,
-                active = ?preferences.tablet_mode_result.active,
-                accepted = preferences.tablet_mode_result.accepted,
-                reason = preferences.tablet_mode_result.reason.as_str(),
-                reconnect_required = preferences.tablet_mode_result.reconnect_required,
-                "tablet mode negotiation resolved"
-            );
-            let path_signal_connection = None;
-            let attachment = stream_session(
-                ws,
-                path_signal_connection,
-                &cfg,
-                &peer,
-                &windows_session.user,
-                preferences.audio,
-                preferences.microphone,
-                preferences.cursor_mode,
-                // The Deck draws host cursor images only when it declared so at
-                // sign-in and again in this attachment's hello.
-                authoritative_cursor_images && preferences.deck_cursor_images,
-                preferences.deck_text_commit,
-                preferences.clipboard,
-                NativeTabletPlan {
-                    tablet: preferences.native_tablet,
-                    record: preferences.native_tablet_record,
-                    result: preferences.tablet_mode_result.clone(),
-                    deck_cursor_positions: preferences.deck_cursor_positions,
-                    usb_forward: preferences.usb_forward,
-                },
-                &mut display,
-                prepared_media,
-                &attachment_session_log_id,
-                log_controller.clone(),
-                initial_reopen_generation,
-                initial_applied_reopen_generation,
-                initial_qos_targets,
-                deskside_hooks
-                    .as_ref()
-                    .map(crate::deskside::InputHookGuard::proof),
-                deskside_capture_binding,
-                &emitter,
-                &lifecycle_key,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            ws = attachment.ws;
-            crate::session_end::close_attachment(attachment.sent_frames, attachment.dropped_frames);
-            match attachment_disposition(attachment.detached, attachment.result) {
-                // The Deck left: a desk the broker locks first (shared
-                // `hand_back_order`, `privacy.desk = "required"`) stays private
-                // here until the broker has locked the session and closes.
-                AttachmentDisposition::Finish(Ok(())) if desk_locks_first => {
-                    tracing::info!(
-                        target: SESSION,
-                        "the Deck left; the desk stays private until the session is locked"
-                    );
-                }
-                AttachmentDisposition::Finish(result) => break result,
-                AttachmentDisposition::Terminate(error) => {
-                    return Err(format!("fatal attachment cleanup: {error}"));
-                }
-                AttachmentDisposition::Reattach => {
-                    log_lifecycle(
-                        &lifecycle_key,
-                        "transport_lost",
-                        LIFECYCLES.transport_lost(&lifecycle_key),
-                    );
-                    if let Some(protection) = deskside_protection.as_mut() {
-                        let _ = protection.apply(DesksideEvent::TransportLost { resumable: true });
+            let held = if let Some(preferences) = preferences {
+                tracing::info!(
+                    target: INPUT,
+                    sid = %attachment_session_log_id,
+                    requested = ?preferences.tablet_mode_result.requested,
+                    active = ?preferences.tablet_mode_result.active,
+                    accepted = preferences.tablet_mode_result.accepted,
+                    reason = preferences.tablet_mode_result.reason.as_str(),
+                    reconnect_required = preferences.tablet_mode_result.reconnect_required,
+                    "tablet mode negotiation resolved"
+                );
+                let path_signal_connection = None;
+                let attachment = stream_session(
+                    ipc.take().ok_or_else(agent_ipc_gone)?,
+                    path_signal_connection,
+                    &cfg,
+                    &peer,
+                    &windows_session.user,
+                    preferences.audio,
+                    preferences.microphone,
+                    preferences.cursor_mode,
+                    // The Deck draws host cursor images only when it declared so at
+                    // sign-in and again in this attachment's hello.
+                    authoritative_cursor_images && preferences.deck_cursor_images,
+                    preferences.deck_text_commit,
+                    preferences.clipboard,
+                    NativeTabletPlan {
+                        tablet: preferences.native_tablet,
+                        record: preferences.native_tablet_record,
+                        result: preferences.tablet_mode_result.clone(),
+                        deck_cursor_positions: preferences.deck_cursor_positions,
+                        usb_forward: preferences.usb_forward,
+                    },
+                    &mut display,
+                    prepared_media,
+                    &attachment_session_log_id,
+                    log_controller.clone(),
+                    initial_reopen_generation,
+                    initial_applied_reopen_generation,
+                    initial_qos_targets,
+                    deskside_hooks
+                        .as_ref()
+                        .map(crate::deskside::InputHookGuard::proof),
+                    deskside_capture_binding,
+                    &emitter,
+                    &lifecycle_key,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                ipc = Some(attachment.ws);
+                crate::session_end::close_attachment(attachment.sent_frames, attachment.dropped_frames);
+                match attachment_disposition(attachment.detached, attachment.result) {
+                    // The Deck left: a desk the broker locks first (shared
+                    // `hand_back_order`, `privacy.desk = "required"`) stays
+                    // private here until the broker has locked the session
+                    // and closes.
+                    AttachmentDisposition::Finish(Ok(())) if desk_locks_first => {
+                        tracing::info!(
+                            target: SESSION,
+                            "the Deck left; the desk stays private until the session is locked"
+                        );
+                        false
                     }
-                    send_json(
-                        &mut ws,
-                        &AgentAttachmentStatus::detached(),
-                        AgentAttachmentStatus::TYPE,
-                    )
-                    .await?;
+                    AttachmentDisposition::Finish(result) => break result,
+                    AttachmentDisposition::Terminate(error) => {
+                        return Err(format!("fatal attachment cleanup: {error}"));
+                    }
+                    AttachmentDisposition::Reattach => {
+                        log_lifecycle(
+                            &lifecycle_key,
+                            "transport_lost",
+                            LIFECYCLES.transport_lost(&lifecycle_key),
+                        );
+                        true
+                    }
                 }
+            } else {
+                // The broker detached the agent before the Deck's hello
+                // reached it: the Deck left during the handshake. The
+                // attachment ends held, as a detach while streaming does,
+                // and the session waits for the Deck's return or the
+                // broker's close.
+                drop(prepared_media);
+                tracing::info!(
+                    target: SESSION,
+                    sid = %attachment_session_log_id,
+                    "the Deck left before its hello reached the session; the attachment is detached and the session held"
+                );
+                true
+            };
+            if held {
+                if let Some(protection) = deskside_protection.as_mut() {
+                    let _ = protection.apply(DesksideEvent::TransportLost { resumable: true });
+                }
+                send_json(
+                    ipc.as_mut().ok_or_else(agent_ipc_gone)?,
+                    &AgentAttachmentStatus::detached(),
+                    AgentAttachmentStatus::TYPE,
+                )
+                .await?;
             }
             match await_attachment_command(
-                &mut ws,
+                ipc.as_mut().ok_or_else(agent_ipc_gone)?,
                 &cfg,
                 display_encoder,
                 display.report(),
@@ -6454,8 +7003,15 @@ where
     }
     .await;
     if desk_locks_first {
-        hold_desk_until_locked(lock_own_session_task, 1).await;
+        // After the broker closed the channel (the Deck left and the
+        // session is locked or the Pier stops) there is nobody to tell.
+        let broker = match &attachments {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) | Err(_) => ipc.as_mut(),
+        };
+        hold_desk_reporting(lock_own_session_task, 1, broker).await;
     }
+    drop(ipc);
     let final_result = attachments?;
     lifecycle_end.finish();
 
@@ -6467,82 +7023,75 @@ where
             crate::recovery::DesksideRecoveryStage::Restoring,
         );
     }
+    // The last Deck has gone: the watch that proved the desk dark for it
+    // ends before the Pier itself gives the desk its displays back, which
+    // the watch would otherwise read as the desk lighting up (#542).
+    crate::deskside::hold_dark_desk(
+        None,
+        arcen_session::console_session::desk_privacy::DeskWatchOnRefusal::End,
+    );
     let final_display_report = display.report().clone();
     // Windows refuses the session's own display changes on a secure desktop
     // and behind the lock screen (#529): the displays are left, journalled,
     // to the service, which restores them behind the lock screen as
     // LocalSystem (shared `DepartureScreen::session_restores_outputs`).
-    let mut screen = crate::secure_desktop::own_screen();
-    if screen.desk_exit() == arcen_session::console_session::DeskExit::LockThenLeave {
-        // The service may not have seen the secure desktop (#529): the desk
-        // stays dark with its input held until the session is locked, and
-        // the service then finds it locked and restores the displays behind
-        // the lock screen.
-        tracing::info!(
-            target: SESSION,
-            screen = screen.token(),
-            "the session ends on a secure input desktop; the desk stays dark with its input held until the session is locked"
-        );
-        let locked = tokio::time::timeout(
-            arcen_session::console_session::DESK_EXIT_LOCK_BUDGET,
-            lock_own_session_task(),
-        )
-        .await;
-        if !matches!(locked, Ok(Ok(true))) {
-            tracing::error!(
-                target: SESSION,
-                ?locked,
-                "the session did not lock before the desk was released"
-            );
-        }
-        screen = crate::secure_desktop::own_screen();
-    }
-    let left_to_service = !screen.session_restores_outputs();
-    let restore = if left_to_service {
-        tracing::info!(
-            target: SESSION,
-            screen = screen.token(),
-            "the session is not on its own desktop, where Windows refuses its display changes; the Pier service restores the desk's displays behind the lock screen"
-        );
-        display.leave_to_service(advanced_color_guard.take());
-        Ok(())
-    } else {
-        tokio::task::spawn_blocking(move || {
-            display.restore_with_advanced_color(&mut advanced_color_guard)
-        })
-        .await
-        .map_err(|error| format!("display restore task failed: {error}"))
-        .and_then(|result| result)
-    };
-    if let Some(protection) = deskside_protection.as_mut() {
-        let display_event = if restore.is_ok() && !left_to_service {
-            DesksideEvent::RestoreSucceeded(DesksideControl::LocalDisplays)
-        } else {
-            DesksideEvent::RestoreFailed(DesksideControl::LocalDisplays)
-        };
-        let _ = protection.apply(display_event);
-    }
-    // The restore is proved by reading every display back (shared
-    // `restore_differences`), not by the active set and primary alone.
-    let restore_truth = match (&restore, display_truth_before) {
-        (Ok(()), Some(before)) if !left_to_service => {
-            tokio::task::spawn_blocking(move || crate::display_truth::verify_restored(&before))
+    // On a secure desktop over the unlocked session the agent locks it
+    // first, and only then releases the desk (`leave_desk`, #545).
+    let protection = &mut deskside_protection;
+    let hooks = &mut deskside_hooks;
+    let ((left_to_service, restore, restore_truth), input_restore) = leave_desk(
+        crate::secure_desktop::own_screen,
+        lock_own_session_task,
+        arcen_session::console_session::DESK_EXIT_LOCK_BUDGET,
+        move |screen| async move {
+            let left_to_service = !screen.session_restores_outputs();
+            let restore = if left_to_service {
+                tracing::info!(
+                    target: SESSION,
+                    screen = screen.token(),
+                    "the session is not on its own desktop, where Windows refuses its display changes; the Pier service restores the desk's displays behind the lock screen"
+                );
+                display.leave_to_service(advanced_color_guard.take());
+                Ok(())
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    display.restore_with_advanced_color(&mut advanced_color_guard)
+                })
+                .await
+                .map_err(|error| format!("display restore task failed: {error}"))
+                .and_then(|result| result)
+            };
+            if let Some(protection) = protection.as_mut() {
+                let display_event = if restore.is_ok() && !left_to_service {
+                    DesksideEvent::RestoreSucceeded(DesksideControl::LocalDisplays)
+                } else {
+                    DesksideEvent::RestoreFailed(DesksideControl::LocalDisplays)
+                };
+                let _ = protection.apply(display_event);
+            }
+            // The restore is proved by reading every display back (shared
+            // `restore_differences`), not by the active set and primary alone.
+            let restore_truth = match (&restore, display_truth_before) {
+                (Ok(()), Some(before)) if !left_to_service => tokio::task::spawn_blocking(
+                    move || crate::display_truth::verify_restored(&before),
+                )
                 .await
                 .map_err(|error| format!("display truth task failed: {error}"))
-                .and_then(|verified| verified)
-        }
-        _ => Ok(()),
-    };
-    crate::deskside::hold_dark_desk(
-        None,
-        arcen_session::console_session::desk_privacy::DeskWatchOnRefusal::End,
-    );
-    crate::deskside::begin_desk_privacy(None);
-    let input_restore = if let Some(hooks) = deskside_hooks.as_mut() {
-        hooks.shutdown()
-    } else {
-        Ok(())
-    };
+                .and_then(|verified| verified),
+                _ => Ok(()),
+            };
+            (left_to_service, restore, restore_truth)
+        },
+        move || {
+            crate::deskside::begin_desk_privacy(None);
+            if let Some(hooks) = hooks.as_mut() {
+                hooks.shutdown()
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .await;
     if let Some(protection) = deskside_protection.as_mut() {
         let input_event = if input_restore.is_ok() {
             DesksideEvent::RestoreSucceeded(DesksideControl::LocalInput)
@@ -6663,7 +7212,7 @@ async fn run_attachment_handshake<S>(
     multi_monitor_capability: Option<&ServerMultiMonitorMsg>,
     refine_status: Option<arcen_protocol::refine::LosslessRefineStatusMsg>,
     canvas_status: Option<arcen_protocol::canvas::CanvasStatusMsg>,
-) -> Result<AttachmentPreferences, String>
+) -> Result<Option<AttachmentPreferences>, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -6721,7 +7270,10 @@ where
         .with_usb_hard_devices(cfg.hid_forward.max_devices());
     send_json(ws, &hello, "server_hello").await?;
     let client_hello: ClientHelloMsg =
-        recv_typed(ws, CLIENT_HELLO, HANDSHAKE_MESSAGE_TIMEOUT).await?;
+        match recv_attachment_handshake(ws, CLIENT_HELLO, HANDSHAKE_MESSAGE_TIMEOUT).await? {
+            HandshakeRead::Message(hello) => hello,
+            HandshakeRead::Detached => return Ok(None),
+        };
     if let Some(identity) = client_hello.build_identity().ok().flatten() {
         crate::session_end::note_deck(Some(&identity.product), Some(&identity.version));
     }
@@ -6809,7 +7361,10 @@ where
         None,
     )?;
     let quality: QualitySettings =
-        recv_typed(ws, "quality_settings", HANDSHAKE_MESSAGE_TIMEOUT).await?;
+        match recv_attachment_handshake(ws, "quality_settings", HANDSHAKE_MESSAGE_TIMEOUT).await? {
+            HandshakeRead::Message(quality) => quality,
+            HandshakeRead::Detached => return Ok(None),
+        };
     check_setup_request_echo(cfg, None, Some(&quality))?;
     // Resolve the client's requested colour contract against host policy and
     // its own `client_hello` decode capability. New Decks already supplied
@@ -7185,7 +7740,7 @@ where
         }
         return Err(error);
     }
-    Ok(AttachmentPreferences {
+    Ok(Some(AttachmentPreferences {
         audio,
         microphone,
         cursor_mode: authoritative_cursor,
@@ -7216,7 +7771,7 @@ where
         native_tablet,
         deck_cursor_positions: client_hello.cursor_position_v1,
         clipboard,
-    })
+    }))
 }
 
 struct NextAttachment {
@@ -8547,19 +9102,34 @@ fn served_pipeline_message(
             .then_some("Windows encoder acceleration is unknown".to_string()),
     )
     .with_encoder(served_encoder_backend_label(primary, aggregate));
-    if cfg.hdr_served_as_grading {
+    if let Some(reason) = served_downgrade_reason(cfg) {
         ServedPipelineMsg {
-            reason: Some(
-                arcen_media::video::AdmissionReason::HdrDisplayUnsupported
-                    .token()
-                    .to_owned(),
-            ),
+            reason: Some(reason.to_owned()),
             ..message
         }
         .with_detail(arcen_protocol::messages::HDR_DISPLAY_UNSUPPORTED_DETAIL)
     } else {
         message
     }
+}
+
+/// This session's plan-time downgrade, the shared
+/// [`arcen_media::video::AdmissionReason`] token that `served_pipeline` and
+/// every display's applied media plan name: HDR served as Grading on displays
+/// that offer none (`serve_hdr_request_as_grading`).
+fn served_downgrade_reason(cfg: &HostConfig) -> Option<&'static str> {
+    cfg.hdr_served_as_grading
+        .then(|| arcen_media::video::AdmissionReason::HdrDisplayUnsupported.token())
+}
+
+/// The degradation every display of a multi-display hello names (#583):
+/// the session's plan-time downgrade before the encoder set's frame-rate
+/// step-down, by the shared precedence ([`arcen_media::session_degradation`]).
+pub(crate) fn multi_monitor_degradation(
+    cfg: &HostConfig,
+    fps_stepdown: Option<&arcen_media::EncoderFpsStepdown>,
+) -> Option<&'static str> {
+    arcen_media::session_degradation(served_downgrade_reason(cfg), fps_stepdown)
 }
 
 fn qp_map_policy_for_capenc(
@@ -8890,13 +9460,16 @@ pub(crate) fn windows_build_identity() -> arcen_protocol::messages::BuildIdentit
     arcen_protocol::build_identity::this_build("arcen-pier-windows", env!("CARGO_PKG_VERSION"))
 }
 
-async fn authenticate_with_deadline<F, T>(timeout: Duration, auth: F) -> Result<T, String>
+async fn authenticate_with_deadline<F, T>(
+    timeout: Duration,
+    auth: F,
+) -> Result<T, crate::auth::CheckError>
 where
-    F: std::future::Future<Output = Result<T, String>>,
+    F: std::future::Future<Output = Result<T, crate::auth::CheckError>>,
 {
     tokio::time::timeout(timeout, auth)
         .await
-        .map_err(|_| "Windows authentication timed out".to_string())?
+        .map_err(|_| crate::auth::CheckError::unavailable("Windows authentication timed out"))?
 }
 
 trait ManagedAudioCapture: Send {
@@ -10309,7 +10882,7 @@ async fn prepare_multi_monitor_media(
         carrier,
         &media,
         &negotiated_media,
-        fps_stepdown.map(|step| step.reason),
+        multi_monitor_degradation(cfg, fps_stepdown.as_ref()),
         &region_reasons,
     )
     .map_err(|error| format!("build applied multi-monitor capability: {error}"))?;
@@ -11494,6 +12067,7 @@ where
                         count,
                         recovery_started,
                         idr_request,
+                        ..
                     } => {
                         dropped_frames += count as u64;
                         let reason = if recovery_started {
@@ -15268,6 +15842,14 @@ where
                                     break 'session Err("session agent IPC failed while detached".to_string());
                                 }
                                 Some(Ok(message)) if held_agent_message_is_harmless(&message) => {}
+                                Some(Ok(Message::Text(text)))
+                                    if AgentAttachmentStatus::decode(text.as_ref())
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|status| status.state == AgentAttachmentState::HoldsDesk) =>
+                                {
+                                    break 'session Err(AGENT_HOLDS_DESK.to_string());
+                                }
                                 Some(Ok(_)) => {
                                     break 'session Err("session agent sent unexpected data while detached".to_string());
                                 }
@@ -15332,6 +15914,15 @@ where
     }
 }
 
+/// Whether `status` answers a wait for `expected`: an agent that reported
+/// it holds the desk (its attachment ended on an error, under a lock-first
+/// desk) has stopped streaming and stays, which is what a detach asks for.
+fn status_answers(status: &AgentAttachmentStatus, expected: &AgentAttachmentState) -> bool {
+    status.state == *expected
+        || (*expected == AgentAttachmentState::Detached
+            && status.state == AgentAttachmentState::HoldsDesk)
+}
+
 async fn await_agent_attachment_status<A>(
     agent: &mut WebSocketStream<A>,
     expected: AgentAttachmentState,
@@ -15346,7 +15937,7 @@ where
             match agent.next().await {
                 Some(Ok(Message::Text(text))) => {
                     if let Some(status) = AgentAttachmentStatus::decode(text.as_ref())? {
-                        if status.state == expected {
+                        if status_answers(&status, &expected) {
                             return Ok(status);
                         }
                         return Err(
@@ -15704,7 +16295,14 @@ where
                         }
                         continue;
                     }
-                    if AgentAttachmentStatus::decode(text.as_ref()).ok().flatten().is_some() {
+                    if let Some(status) = AgentAttachmentStatus::decode(text.as_ref()).ok().flatten() {
+                        if status.state == AgentAttachmentState::HoldsDesk {
+                            // Its attachment ended on an error; the Deck is
+                            // closed as when the agent closes, and the
+                            // hand-back finds the agent holding the desk.
+                            let _ = send_ws_with_timeout(client, Message::Close(None), write_timeout).await;
+                            return RelayOutcome::AgentFailure(AGENT_HOLDS_DESK.to_string());
+                        }
                         return RelayOutcome::AgentFailure(
                             "session agent returned an unexpected attachment status".to_string()
                         );
@@ -15794,6 +16392,12 @@ where
 /// before it answers `detached`, so none is expected; the report is dropped,
 /// not recorded, because a held session is not streaming. Anything else
 /// still ends the hold.
+/// The error when the broker's channel is gone inside the attachments: only
+/// a stream that failed before it could hand the channel back leaves it so.
+fn agent_ipc_gone() -> String {
+    "broker-agent IPC was lost with the attachment".to_string()
+}
+
 fn held_agent_message_is_harmless(message: &Message) -> bool {
     matches!(message, Message::Text(text) if AgentHealth::decode(text.as_ref()).is_some())
 }
@@ -15912,6 +16516,108 @@ where
     E: std::fmt::Display,
     T: DeserializeOwned,
 {
+    match recv_handshake(ws, expected_type, timeout, false).await? {
+        HandshakeRead::Message(message) => Ok(message),
+        HandshakeRead::Detached => Err(format!(
+            "expected {expected_type} during handshake, received {}",
+            AgentAttachmentCommand::TYPE
+        )),
+    }
+}
+
+/// The agent's handshake reader over the broker's socket: as [`recv_typed`],
+/// but the broker's own detach is honoured. The broker detaches the agent
+/// when the Deck leaves (its transport is lost and the session is held, or
+/// a lock-first hand-back begins), and that can happen before the Deck's
+/// `client_hello` or `quality_settings` ever reaches the agent: a Deck that
+/// resumes and drops again at once. The hello will then never come, so
+/// the detach cannot wait for it; it ends this attachment as held
+/// ([`HandshakeRead::Detached`]), exactly as a detach while streaming does.
+/// Through 0.23.0 it failed the handshake and ended the whole session
+/// ("expected client_hello during handshake, received
+/// arcen_private_agent_attachment").
+async fn recv_attachment_handshake<S, E, T>(
+    ws: &mut S,
+    expected_type: &str,
+    timeout: Duration,
+) -> Result<HandshakeRead<T>, String>
+where
+    S: Stream<Item = Result<Message, E>> + Unpin,
+    E: std::fmt::Display,
+    T: DeserializeOwned,
+{
+    recv_handshake(ws, expected_type, timeout, true).await
+}
+
+/// What a handshake read returned.
+#[derive(Debug, PartialEq, Eq)]
+enum HandshakeRead<T> {
+    /// The message the handshake waited for.
+    Message(T),
+    /// The broker detached the agent first: the Deck left.
+    Detached,
+}
+
+/// What a handshake reader does with one text message of type `actual`
+/// while it waits for `expected_type`. `from_broker`: the reader is the
+/// session agent's, on the broker's socket, where the broker's private
+/// attachment commands are genuine (a Deck cannot send them: the relay
+/// refuses the reserved type).
+#[derive(Debug, PartialEq, Eq)]
+enum HandshakeStep {
+    Take,
+    PassOver,
+    Detach,
+    Refuse(String),
+}
+
+fn handshake_step(
+    text: &str,
+    actual: &str,
+    expected_type: &str,
+    from_broker: bool,
+) -> HandshakeStep {
+    // The lane relay's own records (a lane that ended before the Deck's
+    // hello, 0.23.0 lab run) mean nothing before the agent streams.
+    if handshake_skips(actual)
+        || (from_broker && arcen_transport::quic::moot_before_streaming(actual))
+    {
+        return HandshakeStep::PassOver;
+    }
+    if from_broker && actual == AgentAttachmentCommand::TYPE {
+        return match AgentAttachmentCommand::decode(text) {
+            Ok(Some(command)) if command.action == AgentAttachmentAction::Detach => {
+                HandshakeStep::Detach
+            }
+            // Validate and Attach are sent only to a detached agent, after
+            // it answered `Detached`.
+            Ok(Some(command)) => HandshakeStep::Refuse(format!(
+                "attachment command {:?} is invalid during the handshake",
+                command.action
+            )),
+            Ok(None) => HandshakeStep::Refuse("malformed attachment command".to_string()),
+            Err(error) => HandshakeStep::Refuse(error),
+        };
+    }
+    if actual != expected_type {
+        return HandshakeStep::Refuse(format!(
+            "expected {expected_type} during handshake, received {actual}"
+        ));
+    }
+    HandshakeStep::Take
+}
+
+async fn recv_handshake<S, E, T>(
+    ws: &mut S,
+    expected_type: &str,
+    timeout: Duration,
+    from_broker: bool,
+) -> Result<HandshakeRead<T>, String>
+where
+    S: Stream<Item = Result<Message, E>> + Unpin,
+    E: std::fmt::Display,
+    T: DeserializeOwned,
+{
     tokio::time::timeout(timeout, async {
         loop {
             match ws.next().await {
@@ -15924,15 +16630,14 @@ where
                         .get("type")
                         .and_then(|value| value.as_str())
                         .ok_or_else(|| "handshake message missing type".to_string())?;
-                    if handshake_skips(actual) {
-                        continue;
-                    }
-                    if actual != expected_type {
-                        return Err(format!(
-                            "expected {expected_type} during handshake, received {actual}"
-                        ));
+                    match handshake_step(text.as_str(), actual, expected_type, from_broker) {
+                        HandshakeStep::PassOver => continue,
+                        HandshakeStep::Detach => return Ok(HandshakeRead::Detached),
+                        HandshakeStep::Refuse(error) => return Err(error),
+                        HandshakeStep::Take => {}
                     }
                     return serde_json::from_value(envelope)
+                        .map(HandshakeRead::Message)
                         .map_err(|error| format!("invalid {expected_type}: {error}"));
                 }
                 Some(Ok(Message::Close(_))) | None => {
@@ -15984,6 +16689,117 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    /// Steps `leave_desk` took, in order, with the lines it logged.
+    #[derive(Clone, Default)]
+    struct ExitSteps(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl ExitSteps {
+        fn push(&self, step: &str) {
+            self.0.lock().unwrap().push(step.to_string());
+        }
+
+        fn taken(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl std::io::Write for ExitSteps {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let line = String::from_utf8_lossy(bytes);
+            if line.contains("did not lock before the desk was released") {
+                self.push("logged: not locked");
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `leave_desk` over `screens` (read in turn) with a lock that
+    /// answers `lock` (`None`: never finishes), recording every step.
+    async fn leave_desk_steps(
+        screens: Vec<DepartureScreen>,
+        lock: Option<Result<bool, String>>,
+    ) -> Vec<String> {
+        let steps = ExitSteps::default();
+        let writer = steps.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _logs = tracing::subscriber::set_default(subscriber);
+        let mut screens = screens.into_iter();
+        let (locking, displaying, releasing) = (steps.clone(), steps.clone(), steps.clone());
+        let ((), ()) = super::leave_desk(
+            move || screens.next().expect("a screen to read"),
+            move || {
+                locking.push("lock");
+                async move {
+                    match lock {
+                        Some(answer) => answer,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+            Duration::from_millis(50),
+            move |screen| async move { displaying.push(&format!("displays: {}", screen.token())) },
+            move || releasing.push("release"),
+        )
+        .await;
+        steps.taken()
+    }
+
+    #[tokio::test]
+    async fn a_desk_on_a_secure_desktop_is_locked_before_it_is_released() {
+        // #545: the secure-desktop exit locks, then hands the displays to
+        // the service behind the lock, then releases the desk.
+        assert_eq!(
+            leave_desk_steps(
+                vec![DepartureScreen::SecureDesktop, DepartureScreen::Locked],
+                Some(Ok(true)),
+            )
+            .await,
+            ["lock", "displays: locked", "release"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_desk_whose_session_did_not_lock_is_logged_before_it_is_released() {
+        for lock in [Some(Ok(false)), Some(Err("refused".to_string())), None] {
+            assert_eq!(
+                leave_desk_steps(
+                    vec![
+                        DepartureScreen::SecureDesktop,
+                        DepartureScreen::SecureDesktop
+                    ],
+                    lock.clone(),
+                )
+                .await,
+                [
+                    "lock",
+                    "logged: not locked",
+                    "displays: secure_desktop",
+                    "release"
+                ],
+                "{lock:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_desk_on_its_own_desktop_is_released_without_a_lock() {
+        assert_eq!(
+            leave_desk_steps(vec![DepartureScreen::Desktop], None).await,
+            ["displays: desktop", "release"]
+        );
+        assert_eq!(
+            leave_desk_steps(vec![DepartureScreen::Locked], None).await,
+            ["displays: locked", "release"]
+        );
+    }
+
     #[tokio::test]
     async fn a_path_signal_before_client_hello_does_not_fail_the_handshake() {
         use tokio_tungstenite::tungstenite::Message;
@@ -15998,6 +16814,114 @@ mod tests {
             .await
             .expect("skips path_signal");
         assert_eq!(value["value"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_detach_before_client_hello_ends_the_attachment_held() {
+        // The field failure (0.21.3) and the 0.23.0 lab run: the Deck
+        // leaves before its hello is relayed. The lane relay releases held
+        // input as the lanes end, and the broker detaches the agent while
+        // its handshake waits for `client_hello`. That hello will never
+        // come: the release is passed over and the detach ends the
+        // attachment held, instead of either failing the session.
+        use tokio_tungstenite::tungstenite::Message;
+        let detach = serde_json::to_string(&AgentAttachmentCommand::detach()).unwrap();
+        let messages = vec![
+            Ok::<Message, String>(Message::Text(
+                r#"{"type":"path_signal","session":0,"signal":{}}"#.into(),
+            )),
+            Ok(Message::Text(
+                r#"{"type":"key_reset_modifiers","reason":"input_lane_recovery"}"#.into(),
+            )),
+            Ok(Message::Text(detach.clone().into())),
+            Ok(Message::Text(r#"{"type":"client_hello"}"#.into())),
+        ];
+        let mut stream = futures_util::stream::iter(messages);
+        let read: HandshakeRead<serde_json::Value> =
+            recv_attachment_handshake(&mut stream, CLIENT_HELLO, Duration::from_secs(1))
+                .await
+                .expect("a detach is not a handshake failure");
+        assert_eq!(read, HandshakeRead::Detached);
+        // The detach is applied at once, not passed over: the stream is
+        // left at the message after it.
+        let next: serde_json::Value = recv_typed(&mut stream, CLIENT_HELLO, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(next["type"], CLIENT_HELLO);
+
+        // The same detach while the agent waits for `quality_settings`.
+        let mut stream =
+            futures_util::stream::iter(vec![Ok::<Message, String>(Message::Text(detach.into()))]);
+        let read: HandshakeRead<serde_json::Value> =
+            recv_attachment_handshake(&mut stream, "quality_settings", Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert_eq!(read, HandshakeRead::Detached);
+    }
+
+    #[test]
+    fn only_the_brokers_detach_is_honoured_during_a_handshake() {
+        let text = |command: AgentAttachmentCommand| serde_json::to_string(&command).unwrap();
+        let sid = CorrelationId::from_uuid_v4_bytes([7; 16]);
+        let kind = AgentAttachmentCommand::TYPE;
+        assert_eq!(
+            handshake_step(
+                &text(AgentAttachmentCommand::detach()),
+                kind,
+                CLIENT_HELLO,
+                true
+            ),
+            HandshakeStep::Detach
+        );
+        // Validate and Attach go only to an agent that said it is detached.
+        for command in [
+            AgentAttachmentCommand::validate(&sid),
+            AgentAttachmentCommand::attach(&sid, arcen_protocol::CAPABILITY_TRANSPORT_QUIC),
+        ] {
+            assert!(matches!(
+                handshake_step(&text(command), kind, CLIENT_HELLO, true),
+                HandshakeStep::Refuse(_)
+            ));
+        }
+        // On a Deck's own stream the reserved type is never a command.
+        assert_eq!(
+            handshake_step(
+                &text(AgentAttachmentCommand::detach()),
+                kind,
+                CLIENT_HELLO,
+                false
+            ),
+            HandshakeStep::Refuse(format!(
+                "expected {CLIENT_HELLO} during handshake, received {kind}"
+            ))
+        );
+        assert_eq!(
+            handshake_step(
+                r#"{"type":"video_released","session":0,"released":3}"#,
+                "video_released",
+                CLIENT_HELLO,
+                true
+            ),
+            HandshakeStep::PassOver
+        );
+        // The lane relay's own release after a lane ended (the 0.23.0 lab
+        // run failed on it before the detach), and its keyframe request.
+        for kind in ["key_reset_modifiers", "request_full_frame"] {
+            assert_eq!(
+                handshake_step(&format!(r#"{{"type":"{kind}"}}"#), kind, CLIENT_HELLO, true),
+                HandshakeStep::PassOver,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            handshake_step(
+                r#"{"type":"client_hello"}"#,
+                CLIENT_HELLO,
+                CLIENT_HELLO,
+                true
+            ),
+            HandshakeStep::Take
+        );
     }
 
     #[tokio::test]
@@ -16925,6 +17849,7 @@ mod tests {
             font_smoothing: Default::default(),
             media_foundation_hardware: true,
             media_foundation_codecs: Vec::new(),
+            nvenc_codecs: None,
             reconnect_window_secs: 30,
             qos_targets: arcen_telemetry::QosTargets::default(),
             debug_diagnostics: false,
@@ -17952,6 +18877,7 @@ mod tests {
             font_smoothing: Default::default(),
             media_foundation_hardware: true,
             media_foundation_codecs: Vec::new(),
+            nvenc_codecs: None,
             reconnect_window_secs: 0,
             qos_targets: arcen_telemetry::QosTargets::default(),
             debug_diagnostics: false,
@@ -18186,6 +19112,7 @@ mod tests {
             font_smoothing: Default::default(),
             media_foundation_hardware: true,
             media_foundation_codecs: Vec::new(),
+            nvenc_codecs: None,
             reconnect_window_secs: 0,
             qos_targets: arcen_telemetry::QosTargets::default(),
             debug_diagnostics: false,
@@ -18266,6 +19193,7 @@ mod tests {
             font_smoothing: Default::default(),
             media_foundation_hardware: true,
             media_foundation_codecs: Vec::new(),
+            nvenc_codecs: None,
             reconnect_window_secs: 0,
             qos_targets: arcen_telemetry::QosTargets::default(),
             debug_diagnostics: false,
@@ -19085,6 +20013,7 @@ mod tests {
             font_smoothing: Default::default(),
             media_foundation_hardware: true,
             media_foundation_codecs: Vec::new(),
+            nvenc_codecs: None,
             reconnect_window_secs: 0,
             qos_targets: arcen_telemetry::QosTargets::default(),
             debug_diagnostics: false,
@@ -19337,6 +20266,7 @@ mod tests {
             font_smoothing: Default::default(),
             media_foundation_hardware: true,
             media_foundation_codecs: Vec::new(),
+            nvenc_codecs: None,
             reconnect_window_secs: 0,
             qos_targets: arcen_telemetry::QosTargets::default(),
             debug_diagnostics: false,
@@ -19660,10 +20590,16 @@ mod tests {
     async fn stalled_auth_has_a_hard_deadline() {
         let result = authenticate_with_deadline(
             Duration::from_millis(5),
-            std::future::pending::<Result<bool, String>>(),
+            std::future::pending::<Result<bool, crate::auth::CheckError>>(),
         )
         .await;
-        assert_eq!(result.unwrap_err(), "Windows authentication timed out");
+        // A check Windows did not finish is not a wrong password (#562).
+        let error = result.unwrap_err();
+        assert_eq!(error.detail, "Windows authentication timed out");
+        assert_eq!(
+            error.deck_reason,
+            arcen_session::credential_check::SIGN_IN_SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
@@ -21975,7 +22911,11 @@ mod lane_relay_tests {
             1_000,
         )
         .await;
-        assert!(locked, "locked while the agent held the desk");
+        assert_eq!(
+            locked,
+            LockFirstEnd::Locked,
+            "locked while the agent held the desk"
+        );
         assert_eq!(asked.load(Ordering::SeqCst), 4);
         assert_eq!(detaches.load(Ordering::SeqCst), 1);
         drop(broker);
@@ -22020,7 +22960,11 @@ mod lane_relay_tests {
             stop.send(true).unwrap();
             wait.await
         };
-        assert!(!gave_up, "a stopping Pier gives the wait up");
+        assert_eq!(
+            gave_up,
+            LockFirstEnd::Released,
+            "a stopping Pier gives the wait up"
+        );
         // The slot said why it was held, once.
         assert_eq!(*holds.lock().unwrap(), [true]);
         drop(broker);
@@ -22089,7 +23033,7 @@ mod lane_relay_tests {
             .find("let attachments: Result<Result<(), String>, String> = async {")
             .expect("attachments block");
         let hold = production[attachments..]
-            .find("hold_desk_until_locked(")
+            .find("hold_desk_reporting(")
             .expect("hold")
             + attachments;
         let restore = production[hold..]
@@ -22119,7 +23063,7 @@ mod lane_relay_tests {
             1_000,
         )
         .await;
-        assert!(!locked);
+        assert_eq!(locked, LockFirstEnd::Released);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
@@ -22144,16 +23088,18 @@ mod lane_relay_tests {
         )
         .await
         .expect("no wait while stopping");
-        assert!(!locked);
+        assert_eq!(locked, LockFirstEnd::Released);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
-    /// An agent that is gone cannot hold the desk: nothing is asked, and
-    /// the hand-back goes on in the usual order.
+    /// An agent whose channel is gone has not confirmed that it holds the
+    /// desk: nothing is asked here. Under `required` it may still hold the
+    /// desk for a lock it was refused, so it is kept until the Pier itself
+    /// has locked the session; any other desk is handed back as usual.
     #[tokio::test]
     async fn a_failed_agent_cannot_hold_the_desk_for_the_lock() {
-        let (broker_end, agent_end) = tokio::io::duplex(64 * 1024);
-        drop(agent_end);
+        let (broker_end, agent_side) = tokio::io::duplex(64 * 1024);
+        drop(agent_side);
         let mut broker = WebSocketStream::from_raw_socket(broker_end, Role::Client, None).await;
         let (_stop, mut shutdown) = watch::channel(false);
         let (asked, lock) = refused_then_locked(0);
@@ -22168,8 +23114,257 @@ mod lane_relay_tests {
             1,
         )
         .await;
-        assert!(!locked);
+        assert_eq!(locked, LockFirstEnd::AgentUnconfirmed);
         assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            agent_end(WaitingDesk::Required, locked, false),
+            AgentEnd::AfterLock
+        );
+        assert_eq!(
+            agent_end(WaitingDesk::Private, locked, false),
+            AgentEnd::Now
+        );
+    }
+
+    /// The re-review's case: `privacy.desk = "required"`, the agent's
+    /// attachment ended on an error, and both its own lock attempt and the
+    /// broker's are refused for a while (`LockWorkStation` and
+    /// `WTSDisconnectSession` both refused). The agent tells the broker that
+    /// it holds the desk and answers the detach. The broker keeps it and
+    /// keeps asking past the 15 s it used to wait for an answer, and neither
+    /// side lets the desk go before the session is locked.
+    #[tokio::test]
+    async fn a_required_agent_that_ended_on_an_error_holds_the_desk_until_the_broker_locks() {
+        let (broker_end, agent_side) = tokio::io::duplex(64 * 1024);
+        let mut agent = WebSocketStream::from_raw_socket(agent_side, Role::Server, None).await;
+        let mut broker = WebSocketStream::from_raw_socket(broker_end, Role::Client, None).await;
+        let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agent_sees = Arc::clone(&locked);
+        let agent_checks = Arc::clone(&locked);
+        let agent_asked = Arc::new(AtomicU32::new(0));
+        let agent_counter = Arc::clone(&agent_asked);
+        let released_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released = Arc::clone(&released_locked);
+        let agent_task = tokio::spawn(async move {
+            hold_desk_reporting(
+                move || {
+                    agent_counter.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(agent_sees.load(Ordering::SeqCst)))
+                },
+                1_000,
+                Some(&mut agent),
+            )
+            .await;
+            // The desk is released only after the hold returns.
+            released.store(agent_checks.load(Ordering::SeqCst), Ordering::SeqCst);
+            agent
+        });
+        let broker_asked = Arc::new(AtomicU32::new(0));
+        let broker_counter = Arc::clone(&broker_asked);
+        let broker_locks = Arc::clone(&locked);
+        let (_stop, mut shutdown) = watch::channel(false);
+        // Refused for 120 s of the schedule, past the minute's grace and far
+        // past the 15 s the broker used to wait for an answer; then locked.
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            lock_before_agent_exit(
+                &mut broker,
+                7,
+                WaitingDesk::Required,
+                Departure::AgentFailed,
+                &mut shutdown,
+                move || {
+                    let ask = broker_counter.fetch_add(1, Ordering::SeqCst);
+                    if ask >= 14 {
+                        broker_locks.store(true, Ordering::SeqCst);
+                        std::future::ready(Ok(crate::windows_session::LockOutcome::Locked))
+                    } else {
+                        std::future::ready(Err("LockWorkStation refused".to_string()))
+                    }
+                },
+                |_| {},
+                1_000,
+            ),
+        )
+        .await
+        .expect("the broker locks once the session will");
+        assert_eq!(
+            end,
+            LockFirstEnd::Locked,
+            "the agent confirmed it holds the desk"
+        );
+        assert_eq!(agent_end(WaitingDesk::Required, end, false), AgentEnd::Now);
+        assert!(broker_asked.load(Ordering::SeqCst) >= 15);
+        let mut agent = tokio::time::timeout(STEP, agent_task)
+            .await
+            .expect("the agent leaves once the session is locked")
+            .unwrap();
+        assert!(
+            released_locked.load(Ordering::SeqCst),
+            "the agent released the desk only behind the lock"
+        );
+        assert!(agent_asked.load(Ordering::SeqCst) >= 2);
+        // The broker read the report, then the answer to its detach.
+        drop(broker);
+        let _ = agent.close(None).await;
+    }
+
+    #[test]
+    fn an_agent_holding_the_desk_answers_a_detach_but_not_a_validation() {
+        let holds = AgentAttachmentStatus::holds_desk();
+        assert!(status_answers(&holds, &AgentAttachmentState::Detached));
+        assert!(!status_answers(&holds, &AgentAttachmentState::Validated));
+        assert!(status_answers(
+            &AgentAttachmentStatus::detached(),
+            &AgentAttachmentState::Detached
+        ));
+    }
+
+    /// An agent that reports it holds the desk ends the relay: the Deck is
+    /// closed, as when an agent closes, and the hand-back finds it holding.
+    #[tokio::test]
+    async fn the_relay_ends_when_the_agent_reports_it_holds_the_desk() {
+        let (deck_end, client_end) = tokio::io::duplex(64 * 1024);
+        let (broker_end, agent_end) = tokio::io::duplex(64 * 1024);
+        let mut deck = WebSocketStream::from_raw_socket(deck_end, Role::Client, None).await;
+        let mut agent = WebSocketStream::from_raw_socket(agent_end, Role::Server, None).await;
+        let relay = tokio::spawn(async move {
+            let mut client = WebSocketStream::from_raw_socket(client_end, Role::Server, None).await;
+            let mut broker = WebSocketStream::from_raw_socket(broker_end, Role::Client, None).await;
+            let (_controls_tx, mut controls) = watch::channel(AgentControl::new(
+                1,
+                arcen_telemetry::OperationalProfile::Info,
+                arcen_telemetry::QosTargets::default(),
+                false,
+                0,
+            ));
+            let (_shutdown_tx, mut shutdown) = watch::channel(false);
+            let identity = WindowsSessionIdentity {
+                session_id: 7,
+                user_sid: "S-1-5-21-1000".to_string(),
+                user: "artist".to_string(),
+                domain: "STUDIO".to_string(),
+                state: "active".to_string(),
+                launch_backend: "wts".to_string(),
+            };
+            let outcome = relay_one_attachment(
+                &mut client,
+                &mut broker,
+                &identity,
+                "S-1-5-21-1000",
+                &mut controls,
+                None,
+                &mut shutdown,
+                None,
+                None,
+                false,
+                &arcen_observability::ServiceHealth::new(),
+                std::process::id(),
+            )
+            .await;
+            matches!(outcome, RelayOutcome::AgentFailure(reason) if reason == AGENT_HOLDS_DESK)
+        });
+        let report = serde_json::to_string(&AgentAttachmentStatus::holds_desk()).unwrap();
+        agent.send(Message::Text(report.into())).await.unwrap();
+        assert!(tokio::time::timeout(STEP, relay)
+            .await
+            .expect("in time")
+            .unwrap());
+        let closed = tokio::time::timeout(STEP, deck.next())
+            .await
+            .expect("in time");
+        assert!(
+            matches!(closed, Some(Ok(Message::Close(_))) | None),
+            "{closed:?}"
+        );
+    }
+
+    /// The broker's wiring of the shared `agent_end` (#585): under
+    /// `required`, an agent that did not confirm it holds the desk (its
+    /// channel is gone) is kept while the broker itself asks for the lock,
+    /// and the hand-back counts as locked first. Any other desk, and a
+    /// stopping Pier, hand back in the usual order without asking.
+    #[tokio::test]
+    async fn an_unconfirmed_agent_under_required_is_kept_until_the_broker_locks() {
+        async fn gone_agent() -> WebSocketStream<tokio::io::DuplexStream> {
+            let (broker_end, agent_side) = tokio::io::duplex(64 * 1024);
+            drop(agent_side);
+            WebSocketStream::from_raw_socket(broker_end, Role::Client, None).await
+        }
+        let (_stop, mut shutdown) = watch::channel(false);
+        let (asked, lock) = refused_then_locked(2);
+        let holds = std::sync::Mutex::new(Vec::new());
+        let locked_first = tokio::time::timeout(
+            STEP,
+            lock_first_hand_back(
+                &mut gone_agent().await,
+                7,
+                WaitingDesk::Required,
+                Departure::AgentFailed,
+                &mut shutdown,
+                lock,
+                |held| holds.lock().unwrap().push(held),
+                1_000,
+            ),
+        )
+        .await
+        .expect("locks within the schedule");
+        assert!(
+            locked_first,
+            "the session locked before the agent was ended"
+        );
+        // Once at once, then twice on the schedule.
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(*holds.lock().unwrap(), [true, false]);
+
+        for (desk, departure) in [
+            (WaitingDesk::Private, Departure::AgentFailed),
+            (WaitingDesk::Required, Departure::HostStopping),
+        ] {
+            let (asked, lock) = refused_then_locked(0);
+            let locked_first = lock_first_hand_back(
+                &mut gone_agent().await,
+                7,
+                desk,
+                departure,
+                &mut shutdown,
+                lock,
+                |_| {},
+                1_000,
+            )
+            .await;
+            assert!(!locked_first, "{desk:?} {departure:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "{desk:?} {departure:?}");
+        }
+    }
+
+    /// A stop requested while a required lock is waited for ends the wait
+    /// at once, instead of sleeping out the pause (up to 30 s) into the
+    /// service's drain, which would abort the hand-back.
+    #[tokio::test]
+    async fn a_requested_stop_ends_the_required_lock_wait_at_once() {
+        let (stop, mut shutdown) = watch::channel(false);
+        let (asked, lock) = refused_then_locked(u32::MAX);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send(true).unwrap();
+            stop
+        });
+        let started = std::time::Instant::now();
+        let locked = tokio::time::timeout(
+            STEP,
+            keep_locking_required(7, Departure::AgentFailed, &mut shutdown, lock, 1),
+        )
+        .await
+        .expect("returns at the stop, not after the 5 s pause");
+        assert!(!locked);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "no lock is asked after the stop"
+        );
+        drop(stopper.await.unwrap());
     }
 
     /// GAP-044 option A: a lost transport's hold locks the session; a

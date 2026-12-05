@@ -17,7 +17,9 @@ use arcen_protocol::messages::{
     AccountSwitchChoiceMsg, AccountSwitchOfferMsg, AccountSwitchOutcomeMsg, AccountSwitchReplyMsg,
     AccountSwitchResultMsg, ACCOUNT_SWITCH_OFFER, ACCOUNT_SWITCH_REPLY, ACCOUNT_SWITCH_RESULT,
 };
-use arcen_session::console_session::{ConsoleNotice, ConsoleOrigin, ConsoleRefusal};
+use arcen_session::console_session::{
+    ConsoleNotice, ConsoleOrigin, ConsoleRefusal, ConsoleSessionFact,
+};
 use arcen_session::session_handover::consent::{
     ConnectionId, LedgerDecision, Opened, ReplyRejection, SwitchNonce, DEFAULT_OFFER_LIFETIME_SECS,
     SWITCH_NONCE_BYTES,
@@ -62,7 +64,7 @@ pub(super) struct Requester<'a> {
 
 impl Requester<'_> {
     /// `SESSION_HANDOVER` with `reason`.
-    fn record(&self, reason: HandoverReason, client: Option<RemoteClient>) {
+    pub(super) fn record(&self, reason: HandoverReason, client: Option<RemoteClient>) {
         tracing::info!(
             target: SESSION,
             username = %self.identity.username,
@@ -176,16 +178,7 @@ where
             }
             requester.record(refusal.reason(), client);
             let code = refusal.console_refusal(origin, requester.deck_switch);
-            if refusal == HandoverRefusal::InUseOtherProduct {
-                // The refusal the launcher gave before 0.21.5, naming the
-                // service as it did.
-                let service = reading
-                    .session
-                    .as_ref()
-                    .map(crate::session::console::foreign_service);
-                return Admission::Refused(ConsoleNotice::naming(code, service));
-            }
-            Admission::Refused(code.into())
+            Admission::Refused(naming(code, reading.session.as_ref()))
         }
         HandoverDecision::OfferSwitch(candidate) => {
             let Some(fact) = reading.session else {
@@ -196,7 +189,7 @@ where
                 .ok()
                 .and_then(|()| SwitchNonce::from_random(bytes));
             let Some(nonce) = nonce else {
-                return Admission::Refused(ConsoleRefusal::other_user(origin).into());
+                return Admission::Refused(naming(ConsoleRefusal::other_user(origin), Some(&fact)));
             };
             let opened = registry.handover().ledger.open(
                 candidate,
@@ -214,18 +207,29 @@ where
                 }
                 Err(refusal) => {
                     requester.record(refusal.reason(), None);
-                    Admission::Refused(
+                    Admission::Refused(naming(
                         refusal
                             .handover_refusal()
                             .map_or(ConsoleRefusal::other_user(origin), |refusal| {
                                 refusal.console_refusal(origin, true)
-                            })
-                            .into(),
-                    )
+                            }),
+                        Some(&fact),
+                    ))
                 }
             }
         }
     }
+}
+
+/// The refusal `code`, naming the other remote-desktop service that holds
+/// `holder` when the code is about one (ADR 0025 §2), as the host reports
+/// it now, the same way the launcher's own refusals do. The Pier's log
+/// records the name with the refusal.
+fn naming(code: ConsoleRefusal, holder: Option<&ConsoleSessionFact>) -> ConsoleNotice {
+    let service = holder
+        .filter(|_| code.names_service())
+        .map(crate::session::console::foreign_service);
+    ConsoleNotice::naming(code, service)
 }
 
 /// The account that holds the console is attaching to its own session:
@@ -567,6 +571,49 @@ mod tests {
             7
         };
         assert_eq!(while_present(&mut socket, work).await, (7, true));
+    }
+
+    /// #536: another account's desktop in another remote-desktop product
+    /// is refused naming that product's service, as the host reports it;
+    /// #567: so is the account's own desktop while that product uses it.
+    #[test]
+    fn a_refusal_about_another_product_names_it() {
+        let holder = ConsoleSessionFact {
+            id: "9".into(),
+            uid: 1003,
+            service: "labrdp-session".into(),
+            ..ConsoleSessionFact::default()
+        };
+        for refusal in [
+            HandoverRefusal::Busy(RemoteClient::Foreign),
+            HandoverRefusal::Busy(RemoteClient::OwningProduct),
+            // #567: the account's own desktop, in use through the product.
+            HandoverRefusal::InUseOtherProduct,
+        ] {
+            let code = refusal.console_refusal(ConsoleOrigin::OtherProduct, true);
+            let notice = naming(code, Some(&holder));
+            assert_eq!(
+                notice.service().and_then(|service| service.pam_service()),
+                Some("labrdp-session"),
+                "{refusal:?}"
+            );
+            assert!(
+                notice.deck_reason().contains("labrdp-session"),
+                "{refusal:?}"
+            );
+        }
+        // A switch the Deck cannot confirm, on the product's session.
+        let notice = naming(
+            ConsoleRefusal::other_user(ConsoleOrigin::OtherProduct),
+            Some(&holder),
+        );
+        assert!(notice.deck_reason().contains("labrdp-session"));
+        // The display manager's session names nothing.
+        let notice = naming(
+            ConsoleRefusal::other_user(ConsoleOrigin::DisplayManager),
+            Some(&holder),
+        );
+        assert_eq!(notice.service(), None);
     }
 
     #[test]

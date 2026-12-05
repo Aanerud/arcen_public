@@ -79,6 +79,11 @@ pub enum SignInFailure {
     /// The host cannot take a sign-in right now (its authentication or
     /// remote sign-in is unavailable).
     SignInUnavailable,
+    /// The host's sign-in service could not check the password: it did not
+    /// answer, or said it could not (its directory is unreachable). The
+    /// password may be right
+    /// ([`arcen_session::credential_check::SIGN_IN_SERVICE_UNAVAILABLE`]).
+    PasswordCheckUnavailable,
     /// The host's notice before signing in was declined.
     NoticeDeclined,
     /// The host has a notice to accept, and this connection could not show
@@ -221,6 +226,7 @@ impl SignInFailure {
             | Self::AccountSwitch(_)
             | Self::HostBusy
             | Self::SignInUnavailable
+            | Self::PasswordCheckUnavailable
             | Self::HostClosedConnection
             | Self::HostEndedSession
             | Self::HostRestarted
@@ -287,7 +293,8 @@ impl SignInFailure {
             | Self::SessionNotStarted
             | Self::ConnectionFailed
             | Self::HostBusy
-            | Self::SignInUnavailable => false,
+            | Self::SignInUnavailable
+            | Self::PasswordCheckUnavailable => false,
         }
     }
 
@@ -315,6 +322,11 @@ impl SignInFailure {
             Self::SignInUnavailable => {
                 format!("{host} can\u{2019}t take a sign-in right now. Try again later.")
             }
+            Self::PasswordCheckUnavailable => format!(
+                "{host} couldn\u{2019}t check your password: its sign-in service didn\u{2019}t \
+                 answer. Your password may be right. Try again in a minute, or ask {host}\u{2019}s \
+                 administrator."
+            ),
             Self::NoticeDeclined => {
                 format!("You declined {host}\u{2019}s notice, so Arcen didn\u{2019}t sign in.")
             }
@@ -685,6 +697,9 @@ fn sign_in_refusal(reason: &str) -> Option<SignInFailure> {
     let reason = reason.trim().to_ascii_lowercase();
     if reason.contains(arcen_session::auth_throttle::THROTTLED_MESSAGE) {
         return Some(SignInFailure::TooManyAttempts);
+    }
+    if reason.starts_with(arcen_session::credential_check::SIGN_IN_SERVICE_UNAVAILABLE_PREFIX) {
+        return Some(SignInFailure::PasswordCheckUnavailable);
     }
     // Linux ("Authentication failed…"), Windows ("Invalid credentials"),
     // macOS ("the username or password is…"), and a host that said
@@ -1193,6 +1208,62 @@ mod tests {
 
     #[cfg(feature = "runtime")]
     #[test]
+    fn your_desktop_in_use_through_another_product_is_read_with_its_name() {
+        use arcen_session::console_session::{ConsoleNotice, ForeignService};
+        // #567: the Pier names the product's service after the code; every
+        // Deck still reads the code, and the name stays in the host's words.
+        let reason = ConsoleNotice::naming(
+            ConsoleRefusal::InUseOtherProduct,
+            Some(ForeignService::new(
+                "labrdp-session",
+                Some("labrdp.service"),
+                None,
+            )),
+        )
+        .deck_reason();
+        assert!(reason.contains("labrdp-session"), "{reason}");
+        let arrivals = [
+            (refused(&reason), SignInStage::Attempt, false),
+            (
+                crate::runtime::session::SessionEnd {
+                    reason: crate::runtime::session::DisconnectReason::Terminal(
+                        crate::runtime::session::TerminalDisconnect::GracefulHostClose,
+                    ),
+                    message: format!("Host closed the session: {reason}"),
+                    observed_at: std::time::Instant::now(),
+                },
+                SignInStage::Session,
+                true,
+            ),
+        ];
+        for (end, stage, ended) in arrivals {
+            assert_eq!(
+                HostRefusal::from_reason(&end.message),
+                Some(HostRefusal::Console(ConsoleRefusal::InUseOtherProduct)),
+                "never an occupied seat: {}",
+                end.message
+            );
+            let failure = SignInFailure::from_end(&end, stage).unwrap();
+            assert_eq!(
+                failure,
+                SignInFailure::ConsoleRefused {
+                    refusal: ConsoleRefusal::InUseOtherProduct,
+                    ended
+                }
+            );
+            assert!(
+                failure.message_with("studio", Some(&end.message)).contains(
+                    "Your desktop on studio is in use through another remote-desktop app."
+                ),
+                "{}",
+                end.message
+            );
+            assert!(end.message.contains("(labrdp-session, labrdp.service)"));
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
     fn a_host_whose_sign_in_another_product_runs_says_which_to_use() {
         use arcen_session::console_session::ConsoleNotice;
         let reason = ConsoleNotice::sign_in_other_product(
@@ -1431,6 +1502,15 @@ mod tests {
                 SignInFailure::SignInUnavailable,
                 "studio can\u{2019}t take a sign-in right now. Try again later.",
             ),
+            // A sign-in service that could not check the password, in the
+            // words every Pier sends (#562): never a wrong password.
+            (
+                refused(arcen_session::credential_check::SIGN_IN_SERVICE_UNAVAILABLE),
+                SignInFailure::PasswordCheckUnavailable,
+                "studio couldn\u{2019}t check your password: its sign-in service didn\u{2019}t \
+                 answer. Your password may be right. Try again in a minute, or ask studio\u{2019}s \
+                 administrator.",
+            ),
             (
                 session_end_for(&ConnectSmokeError::AuthDeclined),
                 SignInFailure::NoticeDeclined,
@@ -1558,6 +1638,7 @@ mod tests {
             SignInFailure::HostClosedConnection,
             SignInFailure::SessionNotStarted,
             SignInFailure::SignInUnavailable,
+            SignInFailure::PasswordCheckUnavailable,
             console(ConsoleRefusal::NoConsoleSession),
             console(ConsoleRefusal::SessionUnreachable),
             console(ConsoleRefusal::SessionChanged),

@@ -326,6 +326,20 @@ struct RelayRefine {
     last_reset: Option<Instant>,
 }
 
+/// Whether a desktop agent's handshake passes over a record of
+/// `message_type` that this relay sends to the session on its own: a lane
+/// that ends or is replaced is followed by `key_reset_modifiers`, and a
+/// reopened video lane by `request_full_frame`. Either can reach the agent
+/// before the Deck's `client_hello` has (the Deck left during the agent's
+/// setup), and neither means anything before the agent streams: no input is
+/// held yet, and the first frame is a keyframe. A handshake that refused
+/// them ended the whole session.
+#[must_use]
+pub fn moot_before_streaming(message_type: &str) -> bool {
+    message_type == arcen_protocol::messages::KEY_RESET_MODIFIERS
+        || message_type == arcen_protocol::messages::REQUEST_FULL_FRAME
+}
+
 fn input_release() -> Option<SessionRecord> {
     session_text_record(&KeyResetModifiersMsg {
         reason: RELAY_INPUT_RELEASE_REASON.to_owned(),
@@ -1354,6 +1368,23 @@ fn is_bulk_record(record: &SessionRecord) -> bool {
 mod tests {
     use super::VideoResync;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_relays_own_session_records_are_moot_before_the_agent_streams() {
+        use super::{SessionRecord, input_release, keyframe_request, moot_before_streaming};
+        for record in [input_release(), keyframe_request()] {
+            let Some(SessionRecord::Text(text)) = record else {
+                panic!("the relay's own records are text");
+            };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let kind = value["type"].as_str().unwrap();
+            assert!(moot_before_streaming(kind), "{kind}");
+        }
+        assert!(!moot_before_streaming(
+            arcen_protocol::messages::CLIENT_HELLO
+        ));
+        assert!(!moot_before_streaming("refine_control"));
+    }
 
     #[test]
     fn a_dropped_frame_holds_every_known_monitor_until_its_keyframe() {

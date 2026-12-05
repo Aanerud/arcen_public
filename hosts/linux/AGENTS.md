@@ -283,7 +283,11 @@ These are the rules. Why each holds, and how the code meets it, is in
   and HDR are served only when the record's fidelity proof says so (Mutter
   ≥ 50 on the `force-hdr` route: the session's compositor alone gets
   `MUTTER_DEBUG_FORCE_HDR`, never `--debug-control`); otherwise HDR falls
-  back to a proven Grading, else Auto, visibly, never failed. Precision is
+  back to a proven Grading, else Auto, visibly, never failed. A desktop
+  keeps the colour state it started in (`WaylandAgentReady.composition`):
+  every attachment is served from it through the shared
+  `serve_on_composition` (`desktop_composed_sdr` on an SDR desktop), and a
+  desktop is never restarted to change it. Precision is
   proven by a read-back ramp per format and memory, never assumed from an
   offered wide format (Mutter's shm screencast paints eight-bit).
 - A Wayland host without a usable NVENC still streams through capenc's
@@ -379,6 +383,15 @@ older deployments may be removed from `/opt/arcen/bin/`.
   reserved for the reconnect window (`auth.reconnect_window_secs`, 180 s by
   default, at most two hours). Do not remove or widen that gate without
   understanding what it protects.
+- A Deck's departure never ends a desktop the Pier created, resume opted
+  into or not (ADR 0025 §4, #594): when a resumable attachment or its
+  resume hold ends, the desktop's fate is only the shared
+  `direct_reconnect::created_desktop_after` (kept, locked, unless the Pier
+  is stopping, the session already ended, or the committed plan is proved
+  unservable: a freshly committed Xorg multi-monitor plan that never
+  served, `multi_monitor_attachment_must_terminate_desktop`, which a hold
+  that ends never undoes; `server.rs` `CreatedDesktopFate`). Never
+  `terminate` a created desktop's lease on any other ground.
 - One X11 desktop per host: the launcher probes the seat's occupant (shared
   `arcen_session::x11_seat`) and answers `seat_occupied`; the Pier closes
   with `DECK_REASON_SEAT_OCCUPIED`. Every launcher failure after

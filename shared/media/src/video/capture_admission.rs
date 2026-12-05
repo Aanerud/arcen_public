@@ -279,6 +279,16 @@ pub enum AdmissionReason {
     /// delivered at Speed's rate (the host's runtime guard,
     /// [`super::SpeedRuntimeGuard`]); the attachment serves Auto.
     SpeedRuntimeBelowFloor,
+    /// A wide contract (Grading or HDR) was asked for across several
+    /// outputs, and the host's wide-composition proof covers one output.
+    FidelityMultiOutputUnqualified,
+    /// An administrator pinned an eight-bit variant, which no wide contract
+    /// can serve.
+    VariantPinnedEightBit,
+    /// A wide contract (Grading or HDR) was asked of a running desktop whose
+    /// compositor composes in its SDR colour state, fixed when the desktop
+    /// started ([`super::compositor_fidelity::serve_on_composition`]).
+    DesktopComposedSdr,
     /// The software-fallback rule applied.
     SoftwareFallback(&'static str),
 }
@@ -308,6 +318,9 @@ impl AdmissionReason {
         Self::EncoderRateBelowContract,
         Self::EncoderGeometryExceeded,
         Self::SpeedRuntimeBelowFloor,
+        Self::FidelityMultiOutputUnqualified,
+        Self::VariantPinnedEightBit,
+        Self::DesktopComposedSdr,
     ];
 
     /// Parses a stable token. `software_fallback` carries the shared
@@ -353,6 +366,9 @@ impl AdmissionReason {
             Self::EncoderRateBelowContract => "encoder_rate_below_contract",
             Self::EncoderGeometryExceeded => "encoder_geometry_exceeded",
             Self::SpeedRuntimeBelowFloor => "speed_runtime_below_floor",
+            Self::FidelityMultiOutputUnqualified => "fidelity_multi_output_unqualified",
+            Self::VariantPinnedEightBit => "variant_pinned_eight_bit",
+            Self::DesktopComposedSdr => "desktop_composed_sdr",
             Self::SoftwareFallback(_) => "software_fallback",
         }
     }
@@ -1788,6 +1804,27 @@ mod tests {
         let epoch = served.epoch().unwrap();
         assert_eq!(epoch.pipeline, PipelineId::Auto);
         assert_eq!(epoch.fps, 30);
+    }
+
+    #[test]
+    fn a_hosts_plan_time_downgrades_are_shared_reasons() {
+        for (token, reason) in [
+            (
+                "fidelity_multi_output_unqualified",
+                AdmissionReason::FidelityMultiOutputUnqualified,
+            ),
+            (
+                "variant_pinned_eight_bit",
+                AdmissionReason::VariantPinnedEightBit,
+            ),
+            ("desktop_composed_sdr", AdmissionReason::DesktopComposedSdr),
+        ] {
+            assert_eq!(reason.token(), token);
+            assert_eq!(
+                AdmissionReason::from_token(token, PipelineId::Grading),
+                Some(reason)
+            );
+        }
     }
 
     #[test]

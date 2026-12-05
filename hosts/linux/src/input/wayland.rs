@@ -3038,6 +3038,7 @@ mod tests {
             x11: None,
             cursor_mode: Default::default(),
             clipboard: None,
+            composition: None,
         };
         let target = WaylandInputTarget::from_session(&ready, 1000, "c7", 4242).unwrap();
         assert_eq!(target.agent_pid, Some(4242));

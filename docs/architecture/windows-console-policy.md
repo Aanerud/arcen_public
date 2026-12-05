@@ -29,7 +29,7 @@ takeover rule applies only to this state.
 | Requested account has exactly one disconnected session elsewhere, console otherwise free | Move that session onto the console, then bind | `…: the account's existing session could not be moved to the physical console.` |
 | **Another account owns the console, WTS reports `Active`** | **Refuse.** A locked console counts as active. No sign-out is offered yet (see below) | `console_other_user: another account is signed in at this workstation.` |
 | **Another account's session is attached through another remote-desktop service** (an RDP or ICA client is connected to it) | **Refuse** | `console_other_user_other_product: another remote-desktop service (RDP-Tcp, rdp) uses this workstation.` — the session's WinStation listener and client protocol, as Windows reports them |
-| The requested account's own desktop is attached through another remote-desktop service | Refuse; one remote product at a time | `console_in_use_other_product: this desktop is in use through another remote-desktop product.` |
+| The requested account's own desktop is attached through another remote-desktop service | Refuse; one remote product at a time | `console_in_use_other_product: another remote-desktop service (RDP-Tcp, rdp) is using your desktop.` — named the same way |
 | **Another account owns the console, WTS reports `Disconnected`, and this account has a parked session** | **Take over**: move this account's session onto the console | — unless a later Windows operation fails |
 | Another account owns the console, WTS reports `Disconnected`, and this account has nothing to move | Refuse | `…: another account holds the console and this account has no session to move onto it.` |
 | The console owner cannot be verified | Refuse; Arcen does not guess ownership | `…: active console account could not be verified.` |
@@ -127,6 +127,18 @@ taken over at the desk). A sign-in refused after it unlocked or signed the
 session in, or took it over, leaves it locked. If the departing broker locked
 it just before a same-account sign-in took it over, that sign-in is refused
 with `console_session_changed`, and signing in again unlocks it.
+
+A sign-in that finds the account's session unlocked while a secure desktop has
+its input (the Ctrl+Alt+Delete security options, a User Account Control
+prompt, the sign-in UI; read by the service from WTS and the session's
+`LogonUI`/`consent` processes) does not join it as it is: Windows would refuse
+the new session agent its display changes there, and the session would stay
+unlocked until the failed attachment was handed back (#543). The Pier locks the
+session first, which closes the secure desktop, and unlocks it through the
+credential provider with the sign-in's own password, as a sign-in to a locked
+session does (shared `DepartureScreen::locks_before_join`). A session that will
+not lock refuses the sign-in; an unlock the credential provider refuses leaves
+it locked.
 
 A Deck whose connection drops is held for its resume (`auth.reconnect_window_secs`),
 and its session is locked at once, while the session agent keeps the desk as

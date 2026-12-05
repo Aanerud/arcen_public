@@ -1681,9 +1681,10 @@ pub(crate) struct ConsolePrivacy {
     /// The Deck's layout on the console's outputs (ADR 0025 §6), restored
     /// before the monitors are shown again.
     layout: Option<super::console_layout::AppliedLayout>,
-    /// The layout is kept through a hand-back while a Deck is held for its
-    /// resume ([`Self::hold_layout`]).
-    layout_held: bool,
+    /// The Deck is held for its resume ([`Self::hold_layout`]): its layout
+    /// (or, on Arcen's own login session, the desk kept dark) is kept
+    /// through the hand-back (shared `connect_layout::layout_hand_back`).
+    held_for_resume: bool,
     /// What happens to the Deck's layout when the Deck leaves (shared
     /// `guest_layout::layout_departure`): another product's desktop keeps
     /// it ([`Self::leave_layout_on_departure`]).
@@ -1692,6 +1693,15 @@ pub(crate) struct ConsolePrivacy {
     /// login session, shared `connect_layout::resizes_screen`;
     /// [`Self::size_screen_to_layout`]).
     screen_follows_layout: bool,
+    /// Which layout the Deck's hand-back restores (shared
+    /// `connect_layout::own_layout`; [`Self::restore_layout_as_created`]).
+    own_layout: model::connect_layout::OwnLayout,
+    /// Arcen's own login session this sign-in created (its display and
+    /// session), from the moment its display is known: when the Deck leaves
+    /// with no layout held (none was asked for, or it failed and was put
+    /// back), the desk recorded before the session took the GPU is still
+    /// set back (#520, #570).
+    desk_target: Option<(SessionDisplay, String)>,
     /// The session agent's audio lease (the desk's speakers silent while a
     /// Deck is attached), given back with the desk ([`DetachStep::RestoreAudio`]).
     ///
@@ -1980,7 +1990,13 @@ impl ConsolePrivacy {
         uid: u32,
         requests: &[arcen_outputs::console_layout::ConsoleHeadRequest],
     ) -> Result<(), super::console_layout::LayoutFailure> {
-        self.layout_held = false;
+        self.held_for_resume = false;
+        if self.own_layout == model::connect_layout::OwnLayout::AsCreated {
+            // Journalled again before anything changes (a hand-back since
+            // may have forgotten it): a launcher that dies from here on
+            // leaves the desk owed to the Pier's recovery (#520).
+            super::console_layout::note_desk_hand_back(display, session_id);
+        }
         if let Some(previous) = self.layout.take() {
             // A layout that stays keeps its journal: the next one is laid
             // over it and the record of the layout before stays the first.
@@ -1995,10 +2011,11 @@ impl ConsolePrivacy {
         } else {
             arcen_outputs::console_layout::ScreenSizing::Keep
         };
+        let own = self.own_layout;
         let work = async {
             super::console_layout::wait_for_desktop_settled(uid).await;
             let mut applied =
-                super::console_layout::apply(display, session_id, requests, departure, sizing)
+                super::console_layout::apply(display, session_id, requests, departure, sizing, own)
                     .await?;
             let settled = applied.settle().await;
             if settled.is_ok() {
@@ -2053,7 +2070,7 @@ impl ConsolePrivacy {
         uid: u32,
         requests: &[arcen_outputs::console_layout::ConsoleHeadRequest],
     ) -> Result<(), super::console_layout::LayoutFailure> {
-        self.layout_held = false;
+        self.held_for_resume = false;
         let Some(layout) = self.layout.take() else {
             return self.apply_layout(display, session_id, uid, requests).await;
         };
@@ -2072,16 +2089,17 @@ impl ConsolePrivacy {
         }
     }
 
-    /// Keeps the Deck's layout through the hand-back of a Deck that is held
-    /// for its resume (the console stays in it, locked, until the hold ends
-    /// and the launcher leaves, or the Deck returns).
+    /// Keeps the Deck's layout (on Arcen's own login session, the desk kept
+    /// dark beside the Deck's heads) through the hand-back of a Deck that is
+    /// held for its resume (the console stays in it, locked, until the hold
+    /// ends and the launcher leaves, or the Deck returns).
     pub(crate) fn hold_layout(&mut self) {
-        self.layout_held = self.layout.is_some();
+        self.held_for_resume = true;
     }
 
     /// Ends a resume hold: the next hand-back restores the console's layout.
     pub(crate) fn release_layout_hold(&mut self) {
-        self.layout_held = false;
+        self.held_for_resume = false;
     }
 
     /// The Deck's layout, once laid, stays when the Deck leaves (another
@@ -2097,15 +2115,56 @@ impl ConsolePrivacy {
         self.screen_follows_layout = true;
     }
 
+    /// The sign-in that created Arcen's own login session (shared
+    /// `connect_layout::own_layout`), once its display is known: the
+    /// hand-back restores the layout the session was created with, and
+    /// sets the desk back whether or not a layout is ever laid (#570).
+    pub(crate) fn restore_layout_as_created(&mut self, display: &SessionDisplay, session_id: &str) {
+        self.own_layout = model::connect_layout::OwnLayout::AsCreated;
+        self.desk_target = Some((display.clone(), session_id.to_owned()));
+        super::console_layout::note_desk_hand_back(display, session_id);
+    }
+
+    /// What the hand-back does with the console's layout now (shared
+    /// `connect_layout::layout_hand_back`).
+    fn layout_hand_back(&self) -> model::connect_layout::LayoutHandBack {
+        model::connect_layout::layout_hand_back(
+            self.own_layout,
+            self.layout.is_some(),
+            self.held_for_resume,
+        )
+    }
+
     /// Puts the console's own layout back (journalled; a failure leaves the
     /// journal for the Pier's recovery), or keeps the Deck's on a desktop
-    /// that keeps it. A layout held for a resume stays.
+    /// that keeps it; on Arcen's own login session, sets the desk back as it
+    /// was before the session took the GPU (#520), also when no layout was
+    /// laid (#570). A layout held for a resume stays. Callers lock the
+    /// session first.
     pub(crate) async fn restore_layout(&mut self) {
-        if self.layout_held {
-            return;
-        }
-        if let Some(layout) = self.layout.take() {
-            layout.depart().await;
+        use model::connect_layout::LayoutHandBack;
+        match self.layout_hand_back() {
+            LayoutHandBack::Hold | LayoutHandBack::Nothing => {}
+            LayoutHandBack::Depart => {
+                if let Some(layout) = self.layout.take() {
+                    layout.depart().await;
+                }
+                // Handed back (a layout journal left for the recovery
+                // carries the desk itself): nothing more is owed to it.
+                if self.desk_target.is_some() {
+                    super::console_layout::forget_desk_hand_back();
+                }
+            }
+            LayoutHandBack::SetBackDesk => {
+                let Some((display, session_id)) = self.desk_target.as_ref() else {
+                    return;
+                };
+                // One that could not be set back stays owed: the Pier's
+                // recovery tries again once the launcher has left.
+                if super::console_layout::set_back_desk(display, session_id).await {
+                    super::console_layout::forget_desk_hand_back();
+                }
+            }
         }
     }
 
@@ -3184,12 +3243,14 @@ pub(crate) async fn guard_unsecured_console() {
 /// The Pier's watch over the console's login screen: one that GDM left
 /// waiting for its terminal after a session ended (no X server, no shell,
 /// nothing in front of the seat) is brought there, so the person at the
-/// desk gets the login screen back. Only while no console launcher runs
+/// desk gets the login screen back; one GDM finished but processes it left
+/// behind still keep is ended (#569). Only while no console launcher runs
 /// (a sign-in brings it there itself).
 pub(crate) async fn guard_login_screen() {
     let mut tick = tokio::time::interval(LOGIN_SCREEN_WATCH_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watch = model::login_screen::StalledLoginScreens::default();
+    let mut lingering = model::login_screen::LingeringLoginScreens::default();
     loop {
         tick.tick().await;
         let Ok(gate) = std::sync::Arc::clone(&CONSOLE_GATE).try_lock_owned() else {
@@ -3199,6 +3260,24 @@ pub(crate) async fn guard_login_screen() {
         let Ok(sessions) = read_sessions().await else {
             continue;
         };
+        // A finished login screen kept by processes it left behind, however
+        // it was finished (a sign-in at the desk or Arcen's, #569): only
+        // its own scope is ended.
+        let kept: Vec<String> =
+            model::login_screen::lingering_login_screens(&sessions, leader_running)
+                .into_iter()
+                .filter(|id| {
+                    sessions
+                        .iter()
+                        .find(|fact| &fact.id == id)
+                        .is_some_and(|fact| !session_processes(id, fact.uid).is_empty())
+                })
+                .collect();
+        for id in lingering.observe(&kept, std::time::Instant::now()) {
+            if let Some(fact) = sessions.iter().find(|fact| fact.id == id) {
+                end_login_screen_leftovers(&id, fact.uid).await;
+            }
+        }
         let mut without_shell = Vec::new();
         for greeter in sessions.iter().filter(|fact| fact.is_console_greeter()) {
             if session_processes(&greeter.id, greeter.uid).is_empty() {
@@ -3236,29 +3315,104 @@ fn foreground_vt() -> u32 {
 
 /// Ends the login screen session that took a remote-first sign-in when GDM
 /// has finished it but processes it left behind keep it (an `ibus-daemon`
-/// of a crashed greeter shell): they keep the display manager's account
+/// of a greeter shell): they keep the display manager's account
 /// manager running, which lets the next login screen lose its terminal
 /// switch when this session ends.
 pub(crate) async fn end_finished_login_screen(greeter_session: &str) {
     let Some(fact) = session_fact(greeter_session).await else {
         return;
     };
-    let leader_alive = fact.leader != 0 && process_state(fact.leader).is_some();
+    let leader_alive = fact.leader != 0 && leader_running(fact.leader);
     if !model::login_screen::finished_but_lingering(&fact, leader_alive) {
         return;
     }
-    let leftovers = session_processes(greeter_session, fact.uid);
-    let mut terminate = Command::new(LOGINCTL);
-    terminate.args(["terminate-session", greeter_session]);
-    let ended = bounded_output(terminate).await.is_some();
-    tracing::info!(
-        target: target::SESSION,
-        greeter_session,
-        leftovers = leftovers.len(),
-        processes = %leftovers.iter().map(|process| process.comm.as_str()).collect::<Vec<_>>().join(","),
-        ended,
-        "the finished login screen's leftover processes are ended"
-    );
+    end_login_screen_leftovers(greeter_session, fact.uid).await;
+}
+
+/// Whether the session leader `pid` still runs: gone, or a zombie its
+/// parent has not reaped yet, it does not.
+fn leader_running(pid: u32) -> bool {
+    process_state(pid).is_some_and(|(state, _)| state != "Z" && state != "X")
+}
+
+/// Ends what a finished login screen session left behind in its own scope
+/// (shared `login_screen::LEFTOVER_SIGNALS`, through logind's
+/// `KillSession`, which signals only that scope): never a user's
+/// processes, and never `terminate-session`, which logind ignores for a
+/// closing session (#569). Returns whether none is left.
+async fn end_login_screen_leftovers(greeter_session: &str, uid: u32) -> bool {
+    let leftovers = session_processes(greeter_session, uid);
+    if leftovers.is_empty() {
+        return true;
+    }
+    let (ended, signal) = end_leftovers_with(&[LOGINCTL], greeter_session, || {
+        session_processes(greeter_session, uid).len()
+    })
+    .await;
+    let processes = leftovers
+        .iter()
+        .map(|process| process.comm.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    if ended {
+        tracing::info!(
+            target: target::SESSION,
+            greeter_session,
+            leftovers = leftovers.len(),
+            %processes,
+            signal = signal.map_or("none", model::login_screen::LeftoverSignal::name),
+            "the finished login screen's leftover processes are ended"
+        );
+    } else {
+        tracing::warn!(
+            target: target::SESSION,
+            greeter_session,
+            leftovers = leftovers.len(),
+            %processes,
+            "the finished login screen's leftover processes could not be ended"
+        );
+    }
+    ended
+}
+
+/// Signals `greeter_session`'s scope through `loginctl` (a test stands in
+/// its own) until `remaining` counts none of its processes: each signal of
+/// `LEFTOVER_SIGNALS` in turn, given `LEFTOVER_GRACE`. Returns whether none
+/// is left and the last signal sent.
+async fn end_leftovers_with(
+    loginctl: &[&str],
+    greeter_session: &str,
+    mut remaining: impl FnMut() -> usize,
+) -> (bool, Option<model::login_screen::LeftoverSignal>) {
+    if !safe_session_id(greeter_session) {
+        return (false, None);
+    }
+    let mut sent = None;
+    for signal in model::login_screen::LEFTOVER_SIGNALS {
+        let mut kill = loginctl_command(loginctl);
+        // Every process of the scope (`kill-session`'s default whom).
+        kill.args([
+            "kill-session",
+            &format!("--signal={}", signal.name()),
+            greeter_session,
+        ]);
+        if bounded_output(kill).await.is_none() {
+            // Gone meanwhile (logind no longer knows it), or logind refused.
+            return (remaining() == 0, sent);
+        }
+        sent = Some(signal);
+        let deadline = tokio::time::Instant::now() + model::login_screen::LEFTOVER_GRACE;
+        loop {
+            if remaining() == 0 {
+                return (true, sent);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    (remaining() == 0, sent)
 }
 
 /// SSSD's configuration as SSSD loads it: `sssd.conf` and every
@@ -4198,6 +4352,41 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// #570: the sign-in that created Arcen's own login session owes the
+    /// desk from the moment its display is known, so a Deck that asked for
+    /// no console layout (`apply_layout` is never called) still has its
+    /// hand-back set the desk back, rather than leaving it to the Pier's
+    /// recovery; a resume hold keeps the Deck's heads until it ends.
+    #[test]
+    fn a_login_session_with_no_layout_still_sets_the_desk_back_on_hand_back() {
+        use model::connect_layout::LayoutHandBack;
+        let display = SessionDisplay {
+            display: ":1".to_owned(),
+            number: 1,
+            xauthority: PathBuf::from("/run/arcen/sessions/530/Xauthority"),
+            uid: Some(1520),
+        };
+        let mut privacy = ConsolePrivacy::for_attachment(false, false);
+        assert_eq!(privacy.layout_hand_back(), LayoutHandBack::Nothing);
+        privacy.restore_layout_as_created(&display, "530");
+        assert_eq!(privacy.layout_hand_back(), LayoutHandBack::SetBackDesk);
+        assert_eq!(
+            privacy
+                .desk_target
+                .as_ref()
+                .map(|(shown, session)| (shown.number, session.as_str())),
+            Some((1, "530"))
+        );
+        privacy.hold_layout();
+        assert_eq!(privacy.layout_hand_back(), LayoutHandBack::Hold);
+        privacy.release_layout_hold();
+        assert_eq!(privacy.layout_hand_back(), LayoutHandBack::SetBackDesk);
+        // A console Arcen did not create owes no desk, held or not.
+        let mut joined = ConsolePrivacy::for_attachment(false, false);
+        joined.hold_layout();
+        assert_eq!(joined.layout_hand_back(), LayoutHandBack::Nothing);
+    }
+
     #[tokio::test]
     async fn the_desk_gets_its_sound_back_once_and_a_returning_deck_silences_it_again() {
         let mut privacy = ConsolePrivacy::default();
@@ -5024,6 +5213,10 @@ case "$1" in
     [ -f "$dir/show.hang" ] && exec sleep 30
     [ -f "$dir/show.$2" ] || { echo "Failed to get session: No session '$2' known." >&2; exit 1; }
     cat "$dir/show.$2" ;;
+  kill-session|terminate-session)
+    echo "$*" >> "$dir/signals"
+    [ -f "$dir/kill.fail" ] && { echo "No session '$3' known." >&2; exit 1; }
+    exit 0 ;;
   *) exit 2 ;;
 esac
 "#;
@@ -5107,6 +5300,79 @@ esac
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// #569: a finished login screen's leftovers are signalled through
+    /// its own scope (`kill-session`), politely first; never with
+    /// `terminate-session`, which logind ignores for a closing session.
+    #[tokio::test]
+    async fn a_finished_login_screens_leftovers_are_signalled_through_its_scope() {
+        use model::login_screen::LeftoverSignal;
+        let logind = FakeLoginctl::new("leftovers");
+        let loginctl = logind.dir.join("loginctl");
+        let loginctl = ["/bin/sh", loginctl.to_str().unwrap()];
+        let signals = logind.dir.join("signals");
+        let sent = || std::fs::read_to_string(&signals).unwrap_or_default();
+        // Leftovers that end when asked.
+        let ended = end_leftovers_with(&loginctl, "c25", || {
+            usize::from(!sent().contains("kill-session"))
+        })
+        .await;
+        assert_eq!(ended, (true, Some(LeftoverSignal::Terminate)));
+        assert_eq!(sent(), "kill-session --signal=SIGTERM c25\n");
+        // Leftovers that ignore SIGTERM are killed after the grace.
+        logind.set("signals", None);
+        let ended = end_leftovers_with(&loginctl, "c26", || {
+            usize::from(!sent().contains("SIGKILL"))
+        })
+        .await;
+        assert_eq!(ended, (true, Some(LeftoverSignal::Kill)));
+        assert_eq!(
+            sent(),
+            "kill-session --signal=SIGTERM c26\nkill-session --signal=SIGKILL c26\n"
+        );
+        assert!(!sent().contains("terminate-session"));
+        // A session logind no longer knows ends the attempt; one that is
+        // not a session id is never signalled.
+        logind.set("signals", None);
+        logind.set("kill.fail", Some(""));
+        assert_eq!(
+            end_leftovers_with(&loginctl, "c27", || 1).await,
+            (false, None)
+        );
+        assert_eq!(
+            end_leftovers_with(&loginctl, "c28", || 0).await,
+            (true, None)
+        );
+        logind.set("signals", None);
+        logind.set("kill.fail", None);
+        assert_eq!(
+            end_leftovers_with(&loginctl, "../c29", || 1).await,
+            (false, None)
+        );
+        assert_eq!(sent(), "");
+    }
+
+    /// The display manager's worker that led a login screen may stay a
+    /// zombie for a moment after it exits: it no longer runs.
+    #[test]
+    fn a_zombie_leader_does_not_keep_a_login_screen_running() {
+        assert!(leader_running(std::process::id()));
+        assert!(!leader_running(u32::MAX));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        for _ in 0..100 {
+            if process_state(pid).is_some_and(|(state, _)| state == "Z") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            process_state(pid).map(|(state, _)| state).as_deref(),
+            Some("Z")
+        );
+        assert!(!leader_running(pid));
+        child.wait().unwrap();
     }
 
     const ACCOUNT: u32 = 1001;

@@ -61,7 +61,7 @@ pub use encoder_admission::{
     MAX_ENCODER_PROBE_WARMUP_FRAMES, MAX_ENCODER_PROBE_WINDOW, MAX_ENCODER_SET_CANDIDATES,
     RegionActivityProfile, RegionActivityProfiles, RegionAdmissionPriority, RegionEncoderBinding,
     RegionEncoderMeasurements, RegionProbeFailure, RepresentativeFrame, RepresentativeFrameKind,
-    admit_encoder_sets, retarget_encoder_roster_fps,
+    admit_encoder_sets, retarget_encoder_roster_fps, session_degradation,
 };
 pub use multi_monitor::{
     AggregateMediaBudget, AggregateMediaPlan, AppliedMonitor, AppliedMonitorTopology,

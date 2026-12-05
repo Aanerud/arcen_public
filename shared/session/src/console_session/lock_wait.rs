@@ -20,7 +20,9 @@
 //! the refusal is reported once ([`LockWaitVerdict::HoldPrivate`]), and the
 //! lock is asked for again every [`HELD_LOCK_RETRY`] until the session
 //! locks or the console leaves the account. `"on"` and `"off"` keep the
-//! grace.
+//! grace. The agent that keeps such a desk dark is not ended while it may
+//! still hold it unlocked ([`agent_end`]): only a stopping Pier ends it
+//! first.
 
 use std::time::Duration;
 
@@ -215,6 +217,52 @@ impl LockWait {
         } else {
             Some(LockWaitEnd::YieldedToNewDeck)
         }
+    }
+}
+
+/// How a lock-first hand-back's wait with its desktop agent ended (the
+/// host asked the agent, which keeps the desk dark with its input held, to
+/// stop streaming and stay, then asked for the lock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFirstEnd {
+    /// The session locked while the agent held the desk.
+    Locked,
+    /// There is nothing left for the agent to hold: the console left the
+    /// account, a desk that is not required was given back after its grace
+    /// or its one ask, or the Pier is stopping.
+    Released,
+    /// The agent never confirmed that it holds the desk: it did not answer
+    /// the host, or its channel to the host ended while it held the desk.
+    /// An agent whose attachment ended on an error keeps the desk dark
+    /// until its own session locks, so it may be holding it right now. If
+    /// the host ended it, the desk would get its displays back unlocked.
+    AgentUnconfirmed,
+}
+
+/// When the host may end its desktop agent after a lock-first wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentEnd {
+    /// End it now (the session is locked, or there is nothing to hold).
+    Now,
+    /// Keep it and keep asking for the lock first
+    /// ([`WaitingDesk::Required`]'s schedule). End it only once the session
+    /// locks, the console leaves the account, or the Pier stops.
+    AfterLock,
+}
+
+/// Whether the host may end its desktop agent after a lock-first wait that
+/// ended in `end`, for `desk`; `stopping`: the Pier is stopping or the host
+/// shutting down. `privacy.desk = "required"` fails closed: an agent that
+/// may still hold the desk is never ended with the session unlocked, since
+/// the desk would then get its displays and input back unlocked. The one
+/// exception is a stopping Pier, whose session guard locks the session
+/// once the displays are back. Any other desk is handed back in the host's
+/// usual order.
+#[must_use]
+pub const fn agent_end(desk: WaitingDesk, end: LockFirstEnd, stopping: bool) -> AgentEnd {
+    match (desk, end) {
+        (WaitingDesk::Required, LockFirstEnd::AgentUnconfirmed) if !stopping => AgentEnd::AfterLock,
+        _ => AgentEnd::Now,
     }
 }
 
@@ -458,5 +506,30 @@ mod tests {
         );
         assert_eq!(end, Some(LockWaitEnd::Locked));
         assert!(firsts.is_empty());
+    }
+
+    #[test]
+    fn a_required_desk_keeps_an_agent_that_may_hold_it_until_the_session_locks() {
+        // An agent whose attachment ended on an error holds the desk until
+        // its session locks; ending it would give the desk back unlocked.
+        assert_eq!(
+            agent_end(WaitingDesk::Required, LockFirstEnd::AgentUnconfirmed, false),
+            AgentEnd::AfterLock
+        );
+        // Only a stopping Pier ends it: its session guard locks.
+        assert_eq!(
+            agent_end(WaitingDesk::Required, LockFirstEnd::AgentUnconfirmed, true),
+            AgentEnd::Now
+        );
+        for end in [LockFirstEnd::Locked, LockFirstEnd::Released] {
+            assert_eq!(agent_end(WaitingDesk::Required, end, false), AgentEnd::Now);
+        }
+        // Any other desk is handed back in the host's own order.
+        for desk in [WaitingDesk::Private, WaitingDesk::Live] {
+            assert_eq!(
+                agent_end(desk, LockFirstEnd::AgentUnconfirmed, false),
+                AgentEnd::Now
+            );
+        }
     }
 }

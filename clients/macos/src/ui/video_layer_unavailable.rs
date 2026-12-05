@@ -104,6 +104,10 @@ impl DedicatedVideoPresenter {
         DedicatedPresentations::default()
     }
 
+    pub(crate) fn frames_in_flight(&self) -> u64 {
+        0
+    }
+
     pub fn teardown(&mut self) {}
 
     pub(crate) fn layer_colour_state(&self) -> Option<LayerColourState> {
@@ -162,6 +166,10 @@ impl DedicatedEightBitVideoPresenter {
 
     pub(crate) fn take_presentations(&self) -> DedicatedPresentations {
         DedicatedPresentations::default()
+    }
+
+    pub(crate) fn frames_in_flight(&self) -> u64 {
+        0
     }
 
     pub fn teardown(&mut self) {}
