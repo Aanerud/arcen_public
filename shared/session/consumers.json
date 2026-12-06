@@ -119,6 +119,24 @@
           "reason": "A login screen GDM finished (after a sign-in at the desk or Arcen's) but a process it left keeps closing is ended through the shared rule (console seat, greeter class, closing, leader gone, after a grace) by signalling that login screen's own scope, never with logind's TerminateSession, which logind ignores for a closing session, and never a user's processes (#569)."
         },
         {
+          "id": "linux-interrupted-login-screen-replacement",
+          "gate": 4,
+          "symbol": "after_interruption",
+          "reason": "A login screen replacement the Pier did not finish (stopped by a restart, an upgrade or a crash, #622) is journalled as a shared ReplacementRecord and finished at the next start through the shared decision: nothing when a login screen or another session is in front, the login screen was never ended or the terminal was moved; otherwise the console is given back from the spare terminal and the replacement is finished, asking GDM only where its login screen is shown and only on the first resume."
+        },
+        {
+          "id": "linux-stranded-login-screen",
+          "gate": 4,
+          "symbol": "StrandedLoginScreens",
+          "reason": "A GDM login screen a dedicated desktop on its terminal left stranded when it ended (online, not active, its input paused, its terminal in front, nobody in front of the seat) is replaced through the shared rule and LoginScreenReplacement (only GDM's own login screen; a desktop closing on its terminal does not hold it; end its session, switch through a spare terminal with a dwell GDM can see so it starts a new one, then ask GDM for one, only after ending it itself and at most once per process until a sign-in; never where GDM's login screen is withheld or unproven, while a session is in front or after another terminal was chosen; a circuit breaker stops after repeated failures), so the desk gets a working login screen back (#616)."
+        },
+        {
+          "id": "linux-sign-in-dropped-by-login-screen",
+          "gate": 4,
+          "symbol": "GreeterHandOver",
+          "reason": "A remote-first sign-in that GNOME's login screen dropped when logind brought it to the front mid-sign-in is recognised by the shared rule (token spent, login screen not in front at the hand-over and in front now, no desktop of the user's) and handed to it once more with a new one-time token, instead of waiting out the launcher's deadline (#599)."
+        },
+        {
           "id": "linux-login-session-desk-hand-back",
           "gate": 4,
           "symbol": "layout_hand_back",
@@ -583,6 +601,7 @@
         "host_lifecycle",
         "install_lifecycle",
         "local_playback",
+        "native_warmup",
         "operator_policy",
         "pier_config",
         "session_admission",

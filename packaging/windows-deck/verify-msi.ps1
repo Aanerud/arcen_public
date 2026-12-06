@@ -199,18 +199,13 @@ if (-not $feature -or $feature.Level -ne "1") { Fail "feature UsbComponent is mi
 # Off only for an older Deck without USB support: a Level above
 # INSTALLLEVEL (100), never 0, which would make ADDLOCAL refuse it.
 $levels = @(@(Get-Rows "Condition" @("Feature_", "Level", "Condition")) | Where-Object { $_.Feature_ -eq "UsbComponent" })
-$off = @($levels | Where-Object { $_.Level -eq "200" })
-if ($off.Count -ne 1 -or
-    $off[0].Condition -ne "WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND AND ARCENWINDOWSBUILD >= 22000") {
+if ($levels.Count -ne 1 -or $levels[0].Level -ne "200" -or
+    $levels[0].Condition -ne "WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND") {
     Fail "feature UsbComponent's level condition is not 'off only for an older Deck without USB support'"
 }
-# Disabled on Windows 10 until USB support is qualified there: no install,
-# upgrade or ADDLOCAL puts the LocalSystem service on it.
-$disabled = @($levels | Where-Object { $_.Level -eq "0" })
-if ($levels.Count -ne 2 -or $disabled.Count -ne 1 -or $disabled[0].Condition -ne "ARCENWINDOWSBUILD < 22000") {
-    Fail "feature UsbComponent is not disabled on Windows 10 (Level 0 when ARCENWINDOWSBUILD < 22000)"
-}
-foreach ($row in @(Get-Rows "Condition" @("Feature_", "Level", "Condition")) | Where-Object { $_.Feature_ -ne "UsbComponent" }) {
+# The same on Windows 10 22H2 and Windows 11 (amended 2026-12-05): no
+# feature level depends on the Windows build.
+foreach ($row in @(Get-Rows "Condition" @("Feature_", "Level", "Condition"))) {
     if ($row.Condition -like "*ARCENWINDOWSBUILD*") { Fail "feature $($row.Feature_) has a Windows-build level condition" }
 }
 $search = @(Get-Rows "RegLocator" @("Signature_", "Root", "Key", "Name")) | Where-Object { $_.Signature_ -eq "ArcenUsbServiceSearch" }

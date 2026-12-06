@@ -1326,8 +1326,9 @@ struct SessionHost {
 impl SessionHost {
     /// The policy a desktop-serving process advertises and enforces.
     ///
-    /// Separate from loading, because building it probes the encoder, and the
-    /// network service — which never encodes — should not start VideoToolbox.
+    /// Separate from loading, because only a desktop-serving process starts
+    /// the media warm-up (`warmup::start`), and the network service, which
+    /// never encodes, should not start VideoToolbox.
     fn session_policy(&self) -> Result<arcen_pier_macos::session::SessionPolicy, ExitCode> {
         arcen_pier_macos::session::SessionPolicy::from_config(&self.file_config).map_err(|error| {
             eprintln!("configuration failed: {error}");
@@ -1466,6 +1467,7 @@ fn run_serve(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
         Ok(policy) => policy,
         Err(code) => return code,
     };
+    arcen_pier_macos::warmup::start();
     let local_playback = local_playback.unwrap_or(host_setup.file_config.audio.local_playback);
     let (host, port) = listen_address(&host_setup.file_config, port);
     // One process serves everything here, so the child is this executable.
@@ -1948,6 +1950,10 @@ fn run_agent(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
         Ok(policy) => policy,
         Err(code) => return code,
     };
+    // Off this thread: the first encoder and the first Core Audio call can
+    // wait on `coreaudiod` for as long as it is wedged, and this thread
+    // registers the agent and serves its Decks (#597).
+    arcen_pier_macos::warmup::start();
     // The login window takes virtual HID only, whatever the configuration
     // says: there the first CGEvent a root agent created blocked forever
     // inside SkyLight and froze the session with it.
@@ -2189,6 +2195,21 @@ async fn agent_loop(
     // A session holds AppKit and capture state that is not `Send`, so the
     // slots share this thread's executor rather than the runtime's workers.
     let slots = tokio::task::LocalSet::new();
+    // The executor's heartbeat, on the thread the slots share: the watchdog
+    // replaces an agent whose warm-up or executor is stuck (#597).
+    slots.spawn_local(async {
+        loop {
+            arcen_pier_macos::warmup::beat();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    if let Err(error) = arcen_pier_macos::warmup::spawn_watchdog() {
+        tracing::error!(
+            target: arcen_telemetry::names::target::SESSION,
+            %error,
+            "the agent watchdog could not be started; a wedged agent will not replace itself"
+        );
+    }
     for _ in 0..AGENT_SIGN_IN_SLOTS {
         slots.spawn_local(agent_slot(
             kind,
@@ -3492,6 +3513,18 @@ async fn serve_one(
     let mut stream_failed = false;
     println!("client connected from {peer}");
     let mut session_policy = session_policy.clone();
+    // Before anything of the session touches Core Audio or VideoToolbox:
+    // the first such call in this process is the warm-up's, on its own
+    // thread, and a wedged Core Audio holds it (#597). The Deck waits a
+    // bounded time and is told why it is refused.
+    session_policy.encoder = match arcen_pier_macos::warmup::ready_for_deck().await {
+        Ok(encoder) => encoder,
+        Err(stalled) => {
+            eprintln!("refusing the session: {stalled}");
+            let _ = arcen_pier_macos::net::refuse_with_reason(socket, stalled.deck_reason()).await;
+            return SessionOutcome::Refused;
+        }
+    };
     session_policy.microphone_backend_available =
         arcen_pier_macos::microphone_input::backend_available();
     session_policy.relay_carrier = audio_channel_request
@@ -5706,6 +5739,55 @@ mod tests {
     };
     use std::time::{Duration, Instant};
     use tokio_tungstenite::tungstenite::Message;
+
+    /// The body of `name` in `source`, up to its closing brace `end`.
+    fn body_of<'a>(source: &'a str, name: &str, end: &str) -> &'a str {
+        let body = &source[source
+            .find(name)
+            .unwrap_or_else(|| panic!("{name} in source"))..];
+        &body[..body.find(end).unwrap_or_else(|| panic!("end of {name}"))]
+    }
+
+    /// #597: nothing on the agent's executor reaches `VideoToolbox` or Core
+    /// Audio before the agent registers and before a Deck's warm-up wait.
+    #[test]
+    fn a_wedged_core_audio_never_holds_the_agent_before_it_registers() {
+        let session = include_str!("session.rs");
+        let policy = body_of(session, "pub fn from_config(", "\n    }\n");
+        assert!(
+            !policy.contains("encoder_capabilities()"),
+            "building the policy must not probe VideoToolbox"
+        );
+
+        let source = include_str!("main.rs");
+        let agent = body_of(source, "fn run_agent(", "\n}\n");
+        let started = agent
+            .find("warmup::start()")
+            .expect("the agent starts the warm-up");
+        assert!(started < agent.find("agent_loop(").expect("agent_loop"));
+        assert!(!agent.contains("encoder_capabilities()"));
+        let agent_loop = body_of(source, "async fn agent_loop(", "\n}\n");
+        assert!(agent_loop.contains("warmup::spawn_watchdog()"));
+        assert!(agent_loop.contains("warmup::beat()"));
+        // Only the agent, which launchd starts again, may replace itself:
+        // `serve` would just end (review of #597).
+        let production = &source[..source.find("\nmod tests {").expect("tests")];
+        assert_eq!(production.matches("warmup::spawn_watchdog()").count(), 1);
+        assert!(body_of(source, "fn run_serve(", "\n}\n").contains("warmup::start()"));
+
+        let serve_one = body_of(source, "async fn serve_one(", "\n}\n");
+        let at = |needle: &str| {
+            serve_one
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in serve_one"))
+        };
+        let gate = at("warmup::ready_for_deck().await");
+        // The first Core Audio read of a connection, and the handshake that
+        // advertises the encoder, wait for the warm-up.
+        assert!(gate < at("microphone_input::backend_available()"));
+        assert!(gate < at("perform_for_peer("));
+        assert!(serve_one[gate..at("perform_for_peer(")].contains("stalled.deck_reason()"));
+    }
 
     /// Records the hand-back in order; never touches this Mac.
     struct RecordedEnd {

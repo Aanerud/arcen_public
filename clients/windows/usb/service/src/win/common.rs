@@ -35,10 +35,10 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
 
 /// Why this Windows may not use the component, in the Deck's words; `None`
 /// where it may. The shared verdict on `CurrentBuildNumber` and the
-/// architecture ([`arcen_usb_bridge::windows_native_usb`]; Windows 10 until
-/// it is qualified). The service and the prepare tool refuse to prepare or
-/// claim a device where it says so, even though the installer does not
-/// install them there; cleanup and recovery run everywhere.
+/// architecture ([`arcen_usb_bridge::windows_native_usb`]; Windows 10 22H2
+/// and Windows 11 on x64 may). The service and the prepare tool refuse to
+/// prepare or claim a device where it says so, whoever installed them
+/// there; cleanup and recovery run everywhere.
 pub(crate) fn system_refusal() -> Option<String> {
     arcen_usb_bridge::windows_native_usb(windows_build(), cfg!(target_arch = "x86_64")).refusal()
 }

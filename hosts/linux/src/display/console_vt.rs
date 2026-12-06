@@ -5,7 +5,9 @@
 //! The adapter for the shared [`arcen_session::foreground_vt`] decision: it
 //! reads which terminal is in front, asks the kernel for a free one
 //! (`VT_OPENQRY`) and activates one (`VT_ACTIVATE`), waiting a bounded time
-//! for the switch instead of blocking in `VT_WAITACTIVE`.
+//! for the switch instead of blocking in `VT_WAITACTIVE`. The console
+//! watch also switches through a spare terminal with it to give GDM its
+//! login screen back (shared `console_session::login_screen`, #616).
 
 use std::time::{Duration, Instant};
 
@@ -77,6 +79,30 @@ pub fn activate(vt: u32, wait: Duration) -> bool {
         }
         std::thread::sleep(SWITCH_POLL);
     }
+}
+
+/// Frees terminal `vt`'s console memory once nobody has it open and it is
+/// not in front (`VT_DISALLOCATE`); a terminal in use is kept. Whether it
+/// was freed.
+pub fn disallocate(vt: u32) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    // `VT_DISALLOCATE`.
+    nix::ioctl_write_int_bad!(vt_disallocate, 0x5608);
+
+    let Ok(number) = nix::libc::c_int::try_from(vt) else {
+        return false;
+    };
+    if number == 0 {
+        // 0 frees every unused terminal: never asked for.
+        return false;
+    }
+    let Some(console) = open_console() else {
+        return false;
+    };
+    // SAFETY: `console` is an open terminal for the duration of the call;
+    // `VT_DISALLOCATE` takes the terminal number by value.
+    unsafe { vt_disallocate(console.as_raw_fd(), number) }.is_ok()
 }
 
 /// `/dev/tty0`, never as a controlling terminal.

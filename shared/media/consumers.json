@@ -623,6 +623,11 @@
           "reason": "A persistent Xorg desktop's depth is chosen once by the shared rule, and a ten-bit request on an eight-bit desktop is served visibly as Auto, never as eight-bit samples in a ten-bit stream."
         },
         {
+          "id": "served-quality-intent",
+          "symbol": "served_quality_intent",
+          "reason": "A multi-monitor sign-in served as another contract than it asked for (Grading on an eight-bit Xorg desktop served as Auto) is planned as served on every display: the full-colour marks that went with the preset neither make a display eight-bit 4:4:4 nor fail encoder admission."
+        },
+        {
           "id": "desktop-plan",
           "gate": 1,
           "symbol": "resolve_desktop_plan",

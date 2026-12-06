@@ -1,6 +1,6 @@
 # ADR 0025: Arcen joins the user's session
 
-**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor); amended 2026-12-02 (§8: Arcen's own login session beside the product, active before its X server listens, is waited for, not refused; §8 again: another product's desktop is not laid out while that product is still leaving it, #496); amended 2026-12-03 (§10: the login session's X screen follows each Deck's layout, so a later Deck's larger or rotated layout fits, #531; the hand-back restores the layout the session was created with, #540; §10 again: the desk's monitors, recorded before Arcen's own login session takes the GPU, stay off while a Deck is attached and are set back on the lock screen when it leaves, #520; §4: under `required` a Windows agent whose attachment ended on an error keeps the desk until the session locks, and the broker never ends it before, #585); amended 2026-12-04 (§10: a desktop the Linux Pier created is kept, locked, when a Deck that opted into resume quits or its hold ends unresumed, #594; §15: a sign-in typed through the macOS Pier's streamed login window is held as a hand-over by the signed-in account's agent and locked when no Deck takes it over, #595). Product-wide; the Linux Pier is its main
+**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor); amended 2026-12-02 (§8: Arcen's own login session beside the product, active before its X server listens, is waited for, not refused; §8 again: another product's desktop is not laid out while that product is still leaving it, #496); amended 2026-12-03 (§10: the login session's X screen follows each Deck's layout, so a later Deck's larger or rotated layout fits, #531; the hand-back restores the layout the session was created with, #540; §10 again: the desk's monitors, recorded before Arcen's own login session takes the GPU, stay off while a Deck is attached and are set back on the lock screen when it leaves, #520; §4: under `required` a Windows agent whose attachment ended on an error keeps the desk until the session locks, and the broker never ends it before, #585); amended 2026-12-04 (§10: a desktop the Linux Pier created is kept, locked, when a Deck that opted into resume quits or its hold ends unresumed, #594; §15: a sign-in typed through the macOS Pier's streamed login window is held as a hand-over by the signed-in account's agent and locked when no Deck takes it over, #595); amended 2026-12-05 (§3: a login screen a dedicated desktop left stranded on its terminal is replaced, so the desk gets a working login screen back, #616). Product-wide; the Linux Pier is its main
 part. Builds on [ADR 0005](0005-direct-transport-resume-authority.md)
 (resume), [ADR 0008](0008-virtual-display-for-windows-hosts.md) and
 [ADR 0014](0014-quic-lanes-and-capture-contracts.md); changes the Linux
@@ -238,11 +238,104 @@ that started a moment ago may not listen for the token yet: while nothing
 has spent it, the token is given again after 5 s (at most three times; the
 record is checked again just before each signal, so a token whose
 conversation already started is never sent again: the shell would restart
-it). A login screen that is `closing` counts
+it). GNOME's login screen also restarts the conversation it is running
+whenever its own session becomes active, and logind makes a login screen
+that took the sign-in while not in front (a desktop that held its terminal
+ended) active as GDM registers the user's session. The restarted
+conversation stops the one opening the session, whose start fails, and
+presents the spent token again (#599). So when the token is spent, the
+login screen was not in front at the hand-over and now is, and the user
+has no desktop on the seat (shared `sign_in_dropped_by_login_screen`,
+`GreeterHandOver`), the Pier waits 3 s for the login screen to fail and
+reset that conversation, then hands it the sign-in once more with a new
+one-time token. A logind read that fails at the hand-over counts as the
+login screen in front, so it never earns a second token; and a sign-in
+handed again counts its first token as spent, so a session that first
+conversation opens late is locked, after the deadline or when the second
+token could not be issued or sent. A login
+screen that is `closing` counts
 as finished when the sign-in settles, and once it has, the finished login
 screen's leftover processes are ended (logind `TerminateSession`, only for
 a `closing` greeter session whose worker is gone), so they do not keep the
 next login screen's race open. `ibus` itself is not touched.
+
+*Amended 2026-12-05 (a dedicated desktop left the login screen without
+the console, #616).* An Arcen dedicated desktop (`platform.session.mode =
+"dedicated"`) runs its X server on terminal 1, the terminal of GDM's login
+screen. logind makes the desktop's session active and pauses the login
+screen's input, and the desktop's X server takes the terminal over from the
+login screen's X server, then leaves it in text mode when it ends. logind
+makes a session active only when the terminal in front changes, and the
+terminal never left 1, so the login screen stayed `online`, not active, its
+input paused: the desk had neither a login screen nor a keyboard or mouse
+that did anything, until a sign-in (lab, GDM 40.1, systemd 252: an input
+probe through the login screen's own X server saw no pointer motion and no
+key). Making it active again, by switching the console away and back,
+resumes its input devices in logind but not in its X server, which no longer
+owns the terminal ("couldn't enable device"). So the login screen is
+replaced: shared `login_screen::StrandedLoginScreens` finds GDM's own
+login screen (PAM service `gdm-launch-environment`; another display
+manager's login screen is never ended) on `seat0` that is `online`, not
+active, its own processes running, its terminal in front, with no other
+session in front of the seat or running on its terminal, for 5 s (at most
+three times per login screen, never once the terminal in front changed,
+which means somebody at the desk chose it). The desktop that took the
+terminal does not count while it is closing there: logind keeps a closing
+session `active` until its last process has gone, and with
+`KillUserProcesses=no` a process that left the launcher's process group
+keeps it closing as long as it runs; its processes are the user's and are
+not touched. `LoginScreenReplacement` then ends the login screen's session
+through logind and switches the console to a spare terminal (the last one,
+63: above the text logins logind starts by itself and the terminals display
+managers take, so nothing starts there) and back. GDM puts a new login
+screen on its initial terminal when the console comes back to it with none
+there (`gdm-local-display-factory.c`, `on_vt_changed`), which is what the
+person at the desk gets with Ctrl+Alt+F2 and Ctrl+Alt+F1; it is active,
+with its input. GDM ignores a change back to the terminal it last read, so
+the console stays on the spare terminal at least 0.5 s and until logind
+shows the switch (at most 3 s, `spare_dwell_over`). Every step is decided
+again from a fresh read: a session that came in front, or another terminal
+chosen, ends the replacement without a switch. When three switches bring no
+login screen, GDM is asked for one (`CreateTransientDisplay`, as for a
+session that will not lock), so the desk is not left without one, but only
+by a replacement that ended the login screen itself; a replacement that
+still sees none is logged as an error (bounded at 60 s). A login screen is
+replaced only where GDM's login screen is the console's (`LoginScreen::Shown`):
+where another product runs the sign-in (§8), GDM is never asked for one, so
+a stranded one is left and logged, and the setting is read again just
+before GDM is asked. The watch is the Pier's circuit breaker too: GDM is
+asked at most once, and replacements stop after three in a row brought no
+login screen back, with an error naming why, until somebody signs in on the
+seat (a desktop, an Arcen dedicated desktop or a text console login). A GDM
+login screen in front never closes it: the Pier may have caused it (one GDM
+was asked for that arrives late, counted by the sessions there were at the
+request, or one the stalled-login-screen watch brought to its terminal), and
+a replacement that ends on such a login screen is no recovery either. The Pier's watch of the login screen runs on every Xorg host
+for this, in dedicated mode too, and holds console sign-ins off while it
+replaces one, so a sign-in finds the new login screen in front with its
+shell running and is not dropped (#599). A sign-in that comes before the
+watch acts is still handed over as above.
+
+*Amended 2026-12-05 (a Pier stopped mid-replacement, #622).* A Pier
+stopped while it replaced a login screen (a restart, an upgrade, a crash)
+left the console on the spare terminal, or on terminal 1 after it had
+ended the login screen, with no login screen at all: GDM does not replace
+a login screen that finished, and the next Pier found nothing stranded to
+replace, so every sign-in was refused `console_no_session` until somebody
+switched terminals. The replacement now journals itself
+(`/run/arcen/login-screen-replacement.json`, root-only, written before the
+login screen is ended and removed when the replacement finishes; shared
+`login_screen::ReplacementRecord`). A stopping Pier whose runtime cancels a
+replacement on the spare terminal switches the console back (bounded, and
+only while the spare terminal is still in front). A starting Pier that
+finds the journal (after a kill too) decides with shared
+`after_interruption` from the console as it is: nothing when a GDM login
+screen or another session is in front, the login screen was never ended,
+or somebody switched terminals; otherwise it switches the console back
+from the spare terminal and finishes the replacement, with its request to
+GDM only where GDM's login screen is `Shown` and only on the first resume
+(a record is resumed at most twice, then only given back from the spare
+terminal).
 
 **Security analysis.** The Pier issues a token only after the user's own
 password passed the Pier's PAM service and account checks; the token
@@ -250,7 +343,7 @@ replaces that password inside GDM, nothing more.
 
 | Threat | Mitigation |
 | --- | --- |
-| Replay | The record is removed on first presentation; a second use finds nothing. |
+| Replay | The record is removed on first presentation; a second use finds nothing. A sign-in the login screen dropped (#599) gets one new token with its own record, for the password the Pier already checked; the dropped token stays spent. |
 | Late use | Deadline 30 s; a deadline further out than one lifetime is refused (clock moved). |
 | Eavesdropping on the bus | The signal is unicast to the greeter's connections; the token is never broadcast. |
 | A process claiming the bus name | The system bus policy allows only root to own it; the greeter follows the name's owner. |

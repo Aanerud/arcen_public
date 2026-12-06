@@ -518,6 +518,14 @@ impl Config {
             && self.desktop_provider != arcen_session::desktop_provider::DesktopProvider::Wayland
     }
 
+    /// Whether the Pier watches GDM's login screen on the console between
+    /// sign-ins (ADR 0025 §3): every Xorg host, whichever the mode. A
+    /// dedicated desktop runs on the login screen's terminal and leaves it
+    /// stranded when it ends (#616).
+    pub fn watches_console_login_screen(&self) -> bool {
+        self.desktop_provider != arcen_session::desktop_provider::DesktopProvider::Wayland
+    }
+
     /// 0-based NvFBC desktop-output index (`monitor_index - 1`); the whole
     /// X screen for a joined console, whose monitors are served as one
     /// picture.

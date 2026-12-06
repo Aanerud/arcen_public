@@ -68,7 +68,7 @@ pub use multi_monitor::{
     BitrateBudgetKbps, DisplayChromaRefusal, LayoutBounds, LayoutRect, LayoutTranslation,
     MAX_MULTI_MONITOR_COUNT, MediaStreamEpoch, PerMonitorMediaPlan, RegionChroma, RegionMediaPlan,
     RegionMediaRoster, RequestedMonitor, RequestedMonitorTopology, SessionMonitorId,
-    TopologyGeneration, region_chroma,
+    TopologyGeneration, region_chroma, served_quality_intent,
 };
 pub use presentation::{
     NewestPresentDepth, PacedOffer, PresentationWindow, PresentationWindowReport, RefreshPacedSlot,

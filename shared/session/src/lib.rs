@@ -23,6 +23,7 @@ pub mod install_provider;
 pub mod local_playback;
 pub mod login_window_handover;
 pub mod native_seat;
+pub mod native_warmup;
 pub mod network_reachability;
 pub mod operator_policy;
 pub mod pier_config;

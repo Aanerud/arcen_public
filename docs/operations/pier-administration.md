@@ -460,6 +460,22 @@ mode brings that login screen to its terminal itself, within about
 screen was waiting for its terminal". It never switches away from a
 session in front or from a text console somebody switched to.
 
+A dedicated desktop (`platform.session.mode = "dedicated"`) runs on the
+login screen's terminal. When it ends, GDM's login screen is left on that
+terminal but not active, with its input paused (`loginctl list-sessions`
+shows it `online`, and the desk shows no login screen). The Pier, in either
+mode, ends that login screen within about 10 seconds and switches the
+console to terminal 63 for a moment and back, so GDM starts a new one with
+its keyboard and mouse; its log says "it is replaced by a new one". If GDM
+does not, the Pier asks GDM for a login screen itself (once, until somebody
+signs in), and logs an error if none comes; after three replacements in a
+row that bring none back it stops and says so. It never does so while a
+session is in front, after somebody switched to another terminal, for a
+login screen that is not GDM's, or where another product runs the
+workstation's sign-in. A Pier stopped during that replacement (a restart,
+reinstall or crash) puts the console back as it stops, and the next start
+finishes the replacement from `/run/arcen/login-screen-replacement.json`.
+
 **Domain accounts (SSSD with Active Directory Group Policy).** On a host
 joined to Active Directory through SSSD with GPO access control
 (`access_provider = ad`, `ad_gpo_access_control` `enforcing` (the default)

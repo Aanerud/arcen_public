@@ -18,7 +18,9 @@
 //! (never the token), naming one user and one deadline 30 seconds out;
 //! consumed (unlinked) by the first conversation that presents it, whether
 //! it is then admitted or not. The Pier creates a record only after the
-//! user's own password passed the Pier's PAM service and account checks.
+//! user's own password passed the Pier's PAM service and account checks,
+//! and a second one, with a new token, only for a sign-in the login screen
+//! dropped (`super::sign_in_dropped_by_login_screen`).
 
 use sha2::{Digest, Sha256};
 

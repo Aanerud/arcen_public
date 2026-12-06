@@ -343,7 +343,8 @@ pub fn run_action(action: NativeComponentAction) -> Result<(), String> {
 ///
 /// Why the device could not be captured, in the Deck's words (`in use:`
 /// when another application holds it). On a system that may not use the
-/// component (Windows 10 until it is qualified) it refuses at once, with
+/// component (an ARM64 PC, or Windows 10 while it is not qualified there)
+/// it refuses at once, with
 /// the reason Settings shows, and never opens the pipe.
 #[cfg_attr(not(windows), allow(clippy::unused_async))]
 pub async fn start_responder(
@@ -463,7 +464,20 @@ mod tests {
             state(NativeUsbSystem::Unsupported, running(), &prepared),
             NativeUsbComponentState::UnsupportedOs
         );
-        // Windows 10, installed and running: not offered until qualified.
+        // Windows 10 22H2, installed and running: offered as on Windows 11.
+        assert_eq!(
+            state(
+                arcen_usb_bridge::windows_native_usb(
+                    Some(arcen_usb_bridge::WINDOWS_DECK_MIN_BUILD),
+                    true
+                ),
+                running(),
+                &prepared
+            ),
+            NativeUsbComponentState::Ready
+        );
+        // An unqualified release (Windows 10 while
+        // arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10 is off).
         assert_eq!(
             state(NativeUsbSystem::NotQualified, running(), &prepared),
             NativeUsbComponentState::NotQualifiedOs

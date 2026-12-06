@@ -200,7 +200,12 @@ impl SessionPolicy {
             // (`audio::core_audio_connection_stale`).
             microphone_backend_available: false,
             clipboard: crate::clipboard_policy_from_config(config)?,
-            encoder: encoder_capabilities(),
+            // Resolved for each connection from the media warm-up
+            // (`warmup::ready_for_deck`), never here: probing VideoToolbox
+            // here ran before the agent registered, on its main thread, and a
+            // wedged Core Audio held it there with no login window served
+            // (#597).
+            encoder: EncoderCapabilityEvidence::unavailable(),
             serving_uid: None,
             login_window: false,
             account_switch_relay: false,

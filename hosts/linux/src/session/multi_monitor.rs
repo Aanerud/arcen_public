@@ -809,6 +809,29 @@ pub fn session_degradation<'a>(
     )
 }
 
+/// `plan` with each display's quality intent as the served contract keeps
+/// it (shared [`arcen_media::served_quality_intent`]), and how many
+/// full-colour marks went with a preset served 4:2:0. Encoder planning
+/// takes this plan: a sign-in served as another contract than it asked
+/// for (Grading on an eight-bit Xorg desktop served as Auto, #596) is
+/// planned as served on every display.
+#[must_use]
+pub fn plan_under_served_contract(
+    plan: &LinuxTopologyPlan,
+    served_chroma: arcen_media::ChromaSubsampling,
+) -> (LinuxTopologyPlan, usize) {
+    let mut served = plan.clone();
+    let mut relaxed = 0_usize;
+    for monitor in &mut served.monitors {
+        let intent = arcen_media::served_quality_intent(monitor.quality_intent, served_chroma);
+        if intent != monitor.quality_intent {
+            monitor.quality_intent = intent;
+            relaxed += 1;
+        }
+    }
+    (served, relaxed)
+}
+
 /// This host's implementation of the shared applied-region join.
 ///
 /// Everything here is wire glue this crate owns: the protocol descriptor

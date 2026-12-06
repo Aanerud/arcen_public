@@ -95,6 +95,8 @@ pub mod virtual_display;
 /// Whether this host may present an input device macOS did not get from
 /// hardware, which is what Native Tablet needs.
 pub mod virtual_hid;
+#[cfg(target_os = "macos")]
+pub mod warmup;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

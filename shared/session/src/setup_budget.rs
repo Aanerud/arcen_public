@@ -12,12 +12,19 @@
 //! time spent before a wait (display provisioning, topology) counts too. A
 //! wait that reaches it ends with a typed refusal instead of a terminated
 //! agent the Deck only sees as "connection timed out".
+//!
+//! Setup that has to do real work twice may claim one bounded
+//! [`SetupExtension`]: the agent ([`SetupDeadline::extend`]) and the broker
+//! ([`ReadinessWait::grant`]) lengthen their limits by the same amount, so the
+//! agent keeps its [`REFUSAL_MARGIN`], and neither ever waits past
+//! [`AGENT_READY_CEILING`].
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const AGENT_READY_SECS: u64 = 30;
 const REFUSAL_MARGIN_SECS: u64 = 5;
+const REPLAN_EXTENSION_SECS: u64 = 15;
 
 /// How long a broker waits for its agent's readiness (or refusal) after it
 /// sends the start packet.
@@ -27,10 +34,65 @@ pub const REFUSAL_MARGIN: Duration = Duration::from_secs(REFUSAL_MARGIN_SECS);
 /// The longest any agent setup step may run, counted from the start packet.
 pub const AGENT_SETUP_BUDGET: Duration =
     Duration::from_secs(AGENT_READY_SECS - REFUSAL_MARGIN_SECS);
+/// What a re-plan adds to both limits: reading the displays again, applying
+/// and verifying the second plan. Measured on a GRID vGPU Pier with two
+/// virtual displays (#609): about 3 s to read and plan, and 6 to 9 s to apply
+/// and verify, the longer when the display adapter had just restarted.
+pub const REPLAN_EXTENSION: Duration = Duration::from_secs(REPLAN_EXTENSION_SECS);
+/// The longest a broker ever waits for its agent, every extension included.
+pub const AGENT_READY_CEILING: Duration =
+    Duration::from_secs(AGENT_READY_SECS + REPLAN_EXTENSION_SECS);
+
+/// Work that may lengthen a session's setup, each at most once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupExtension {
+    /// The displays did not take the session's plan and it is planned again
+    /// (`arcen_outputs::windows_served_outputs::replan_after`).
+    Replan,
+}
+
+impl SetupExtension {
+    pub const ALL: [Self; 1] = [Self::Replan];
+
+    /// How much longer both limits become.
+    #[must_use]
+    pub const fn grant(self) -> Duration {
+        match self {
+            Self::Replan => REPLAN_EXTENSION,
+        }
+    }
+
+    /// The token the agent names it by to its broker and in logs.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Replan => "replan",
+        }
+    }
+
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|extension| extension.token() == token)
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Replan => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Setup {
+    deadline: Instant,
+    granted: u8,
+}
 
 /// The agent's setup deadline while it is setting up, and nothing after.
 #[derive(Debug, Default)]
-pub struct SetupDeadline(Mutex<Option<Instant>>);
+pub struct SetupDeadline(Mutex<Option<Setup>>);
 
 impl SetupDeadline {
     #[must_use]
@@ -38,9 +100,16 @@ impl SetupDeadline {
         Self(Mutex::new(None))
     }
 
+    fn setup(&self) -> Option<Setup> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The agent received its start packet at `started`.
     pub fn begin(&self, started: Instant) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(started + AGENT_SETUP_BUDGET);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Setup {
+            deadline: started + AGENT_SETUP_BUDGET,
+            granted: 0,
+        });
     }
 
     /// The agent answered the broker; later waits (re-attachments) keep only
@@ -53,8 +122,40 @@ impl SetupDeadline {
     /// give up.
     #[must_use]
     pub fn wait_deadline(&self, now: Instant, longest: Duration) -> Instant {
-        let setup = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        bounded_deadline(now, longest, self.setup().map(|setup| setup.deadline))
+    }
+
+    /// [`Self::wait_deadline`] as it would be once `extension` is claimed:
+    /// what a step that needs the extension has left.
+    #[must_use]
+    pub fn wait_deadline_extended(
+        &self,
+        now: Instant,
+        longest: Duration,
+        extension: SetupExtension,
+    ) -> Instant {
+        let setup = self.setup().map(|setup| {
+            if setup.granted & extension.bit() == 0 {
+                setup.deadline + extension.grant()
+            } else {
+                setup.deadline
+            }
+        });
         bounded_deadline(now, longest, setup)
+    }
+
+    /// Claims `extension` for this setup: the new setup deadline, or `None`
+    /// when it was claimed already or the agent is not setting up. The agent
+    /// tells its broker, which grants the same through [`ReadinessWait`].
+    pub fn extend(&self, extension: SetupExtension) -> Option<Instant> {
+        let mut setup = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let setup = setup.as_mut()?;
+        if setup.granted & extension.bit() != 0 {
+            return None;
+        }
+        setup.granted |= extension.bit();
+        setup.deadline += extension.grant();
+        Some(setup.deadline)
     }
 }
 
@@ -63,6 +164,76 @@ impl SetupDeadline {
 pub fn bounded_deadline(now: Instant, longest: Duration, setup: Option<Instant>) -> Instant {
     let own = now + longest;
     setup.map_or(own, |setup| setup.min(own))
+}
+
+/// The broker's wait for its agent's readiness: [`AGENT_READY_TIMEOUT`] from
+/// the start packet, lengthened once per [`SetupExtension`] the agent claims,
+/// and never past [`AGENT_READY_CEILING`].
+#[derive(Clone, Copy, Debug)]
+pub struct ReadinessWait {
+    sent: Instant,
+    deadline: Instant,
+    granted: u8,
+}
+
+impl ReadinessWait {
+    /// The broker sent the start packet at `sent`.
+    #[must_use]
+    pub fn new(sent: Instant) -> Self {
+        Self {
+            sent,
+            deadline: sent + AGENT_READY_TIMEOUT,
+            granted: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// How long the broker has waited at `now`.
+    #[must_use]
+    pub fn waited(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.sent)
+    }
+
+    /// What the agent's claims added to the wait.
+    #[must_use]
+    pub fn extended_by(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(self.sent + AGENT_READY_TIMEOUT)
+    }
+
+    /// Grants the agent's claim of `extension`: the new deadline, or `None`
+    /// when it was granted already (the wait is unchanged).
+    pub fn grant(&mut self, extension: SetupExtension) -> Option<Instant> {
+        if self.granted & extension.bit() != 0 {
+            return None;
+        }
+        self.granted |= extension.bit();
+        self.deadline = (self.deadline + extension.grant()).min(self.sent + AGENT_READY_CEILING);
+        Some(self.deadline)
+    }
+
+    /// Why the session was not set up, for the Deck and the log, when the
+    /// wait ended at `now` without an answer from the agent.
+    #[must_use]
+    pub fn timed_out_reason(&self, now: Instant) -> String {
+        let waited = self.waited(now).as_secs();
+        let extended = self.extended_by().as_secs();
+        if extended == 0 {
+            format!(
+                "the host did not finish setting up the session's displays and capture within \
+                 {waited} s"
+            )
+        } else {
+            format!(
+                "the host did not finish setting up the session's displays and capture within \
+                 {waited} s, {extended} s of them allowed because the displays were planned again"
+            )
+        }
+    }
 }
 
 /// Why a host session refused HDR while it was being set up. The code leads
@@ -150,6 +321,78 @@ mod tests {
             deadline.wait_deadline(now, Duration::from_secs(45)),
             now + Duration::from_secs(45)
         );
+    }
+
+    #[test]
+    fn a_replan_lengthens_both_limits_once_and_the_agent_keeps_its_margin() {
+        let sent = Instant::now();
+        let mut broker = ReadinessWait::new(sent);
+        let agent = SetupDeadline::new();
+        agent.begin(sent);
+        assert_eq!(broker.deadline(), sent + AGENT_READY_TIMEOUT);
+
+        let now = sent + Duration::from_secs(9);
+        // What a re-plan would have left is counted before it is claimed.
+        assert_eq!(
+            agent.wait_deadline_extended(now, Duration::from_secs(60), SetupExtension::Replan),
+            sent + AGENT_SETUP_BUDGET + REPLAN_EXTENSION
+        );
+        assert_eq!(
+            agent.wait_deadline(now, Duration::from_secs(60)),
+            sent + AGENT_SETUP_BUDGET
+        );
+
+        let agent_deadline = agent.extend(SetupExtension::Replan).expect("first claim");
+        let broker_deadline = broker.grant(SetupExtension::Replan).expect("first grant");
+        assert_eq!(agent_deadline, sent + AGENT_SETUP_BUDGET + REPLAN_EXTENSION);
+        assert!(agent_deadline + REFUSAL_MARGIN <= broker_deadline);
+        assert!(broker_deadline <= sent + AGENT_READY_CEILING);
+        assert_eq!(broker.extended_by(), REPLAN_EXTENSION);
+
+        // A second claim changes nothing on either side.
+        assert_eq!(agent.extend(SetupExtension::Replan), None);
+        assert_eq!(broker.grant(SetupExtension::Replan), None);
+        assert_eq!(broker.deadline(), broker_deadline);
+        assert_eq!(
+            agent.wait_deadline_extended(now, Duration::from_secs(60), SetupExtension::Replan),
+            agent_deadline
+        );
+
+        // Nothing is claimed outside setup.
+        agent.end();
+        assert_eq!(agent.extend(SetupExtension::Replan), None);
+    }
+
+    #[test]
+    fn the_broker_never_waits_past_its_ceiling() {
+        assert!(AGENT_READY_TIMEOUT < AGENT_READY_CEILING);
+        let sent = Instant::now();
+        let mut broker = ReadinessWait::new(sent);
+        for extension in SetupExtension::ALL {
+            let _ = broker.grant(extension);
+            let _ = broker.grant(extension);
+        }
+        assert!(broker.deadline() <= sent + AGENT_READY_CEILING);
+        for extension in SetupExtension::ALL {
+            assert_eq!(
+                SetupExtension::from_token(extension.token()),
+                Some(extension)
+            );
+        }
+        assert_eq!(SetupExtension::from_token("forever"), None);
+    }
+
+    #[test]
+    fn a_readiness_timeout_says_what_ran_out_and_why_it_was_longer() {
+        let sent = Instant::now();
+        let mut broker = ReadinessWait::new(sent);
+        let reason = broker.timed_out_reason(sent + AGENT_READY_TIMEOUT);
+        assert!(reason.contains("within 30 s"), "{reason}");
+        assert!(!reason.contains("planned again"), "{reason}");
+        broker.grant(SetupExtension::Replan);
+        let reason = broker.timed_out_reason(broker.deadline());
+        assert!(reason.contains("within 45 s"), "{reason}");
+        assert!(reason.contains("15 s of them"), "{reason}");
     }
 
     #[test]

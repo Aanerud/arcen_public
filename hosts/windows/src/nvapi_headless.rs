@@ -454,14 +454,48 @@ pub(crate) fn exact_edid_backend_permitted(
     provisioning.limitation().map_or(Ok(()), Err)
 }
 
+/// Whether a multi-display plan may drive an output of the GPU at
+/// `adapter_luid` at a timing NVAPI synthesizes (`NvAPI_DISP_TryCustomDisplay`
+/// with an EDID write): only a Quadro, RTX Pro or GRID GPU
+/// ([`exact_edid_backend_permitted`]) that is not a virtual GPU in a guest.
+///
+/// A vGPU guest's heads refuse custom timings: on a GRID V100D-16Q guest
+/// `NvAPI_DISP_EnumCustomDisplay` fails with `NVAPI_ERROR` on every head and
+/// `TryCustomDisplay` fails the same way, or reports success while the head
+/// keeps its old timing (#609); NVIDIA's forum reports every custom
+/// resolution failing the same way on a T4 vGPU. Its outputs are planned at
+/// the modes they list, as a GeForce's are.
+pub(crate) fn synthesized_timing_permitted(
+    inventory: Result<&NvapiInventoryReport, &str>,
+    adapter_luid: AdapterLuid,
+) -> Result<(), String> {
+    exact_edid_backend_permitted(inventory, adapter_luid)?;
+    let vgpu = inventory.is_ok_and(|report| {
+        report
+            .gpus
+            .iter()
+            .any(|gpu| gpu.adapter_luid == Some(adapter_luid) && gpu.is_vgpu_guest())
+    });
+    if vgpu {
+        Err(
+            "a virtual GPU's displays take no synthesized timing; they are served at \
+             the modes they list"
+                .to_string(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// The monitors of a multi-display plan that take NVAPI's synthesized
-/// timing, each on a GPU proved to permit its EDID write. A fixed-mode
-/// monitor is left out: CCD sets it at a mode it offers.
+/// timing, each on a GPU proved to permit it
+/// ([`synthesized_timing_permitted`]). A fixed-mode monitor is left out: CCD
+/// sets it at a mode it offers.
 ///
 /// # Errors
 ///
 /// A monitor that needs a synthesized timing on a GPU not proved a Quadro,
-/// RTX Pro or GRID.
+/// RTX Pro or GRID, or on a virtual GPU.
 pub(crate) fn monitors_needing_synthesized_timing<'a>(
     plan: &'a arcen_outputs::windows_topology::WindowsTopologyPlan,
     inventory: Result<&NvapiInventoryReport, &str>,
@@ -472,7 +506,7 @@ pub(crate) fn monitors_needing_synthesized_timing<'a>(
         .filter(|monitor| monitor.custom_timing)
         .collect::<Vec<_>>();
     for monitor in &timed {
-        exact_edid_backend_permitted(inventory, monitor.adapter_luid).map_err(|limitation| {
+        synthesized_timing_permitted(inventory, monitor.adapter_luid).map_err(|limitation| {
             format!(
                 "{} needs a mode it does not offer: {limitation}",
                 monitor.device_name
@@ -1915,6 +1949,7 @@ mod tests {
             client_display_id: format!("deck-{id}"),
             adapter_luid,
             target_id: u32::from(id),
+            monitor_path: None,
             adapter_output_index: 0,
             adapter_name: format!("adapter-{id}"),
             global_index: u32::from(id),
@@ -1980,6 +2015,8 @@ mod tests {
         let mut quadro = gpu(Vec::new());
         quadro.adapter_luid = Some(quadro_luid);
         quadro.full_name = Some("NVIDIA RTX A6000".to_string());
+        quadro.virtualization_mode = Some(0);
+        quadro.virtualization_mode_name = Some("none".to_string());
         report.gpus.push(quadro);
         let plan = arcen_outputs::windows_topology::WindowsTopologyPlan {
             generation: arcen_media::TopologyGeneration::new(1).expect("generation"),
@@ -2008,6 +2045,40 @@ mod tests {
         let error = monitors_needing_synthesized_timing(&geforce_timed, Ok(&report))
             .expect_err("a GeForce never takes a synthesized timing");
         assert!(error.contains("GeForce RTX 5090"), "{error}");
+    }
+
+    #[test]
+    fn a_virtual_gpu_takes_no_synthesized_timing_but_keeps_its_edid_writes() {
+        let vgpu = inventory(gpu(Vec::new()), 0);
+        let luid = vgpu.gpus[0].adapter_luid.expect("luid");
+        assert!(vgpu.gpus[0].is_vgpu_guest());
+        // NVIDIA headless still writes EDIDs on a GRID guest.
+        assert!(exact_edid_backend_permitted(Ok(&vgpu), luid).is_ok());
+        let refusal = synthesized_timing_permitted(Ok(&vgpu), luid)
+            .expect_err("a vGPU guest's heads refuse custom timings");
+        assert!(refusal.contains("modes they list"), "{refusal}");
+
+        let mut passthrough = vgpu.clone();
+        passthrough.gpus[0].virtualization_mode = Some(0);
+        passthrough.gpus[0].virtualization_mode_name = Some("none".to_string());
+        assert!(synthesized_timing_permitted(Ok(&passthrough), luid).is_ok());
+
+        let plan = arcen_outputs::windows_topology::WindowsTopologyPlan {
+            generation: arcen_media::TopologyGeneration::new(1).expect("generation"),
+            desktop_x: 0,
+            desktop_y: 0,
+            desktop_width: 1_920,
+            desktop_height: 1_080,
+            monitors: vec![planned_monitor(1, luid, true)],
+            requires_custom_timing: true,
+        };
+        assert!(monitors_needing_synthesized_timing(&plan, Ok(&vgpu)).is_err());
+        assert_eq!(
+            monitors_needing_synthesized_timing(&plan, Ok(&passthrough))
+                .expect("a professional GPU outside a guest takes it")
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -161,8 +161,8 @@ impl WindowsDeckServices {
     }
 
     /// Whether this Windows may use the USB component: the shared verdict
-    /// on its build and architecture, read once. Where it may not (Windows
-    /// 10 until qualified), the hello advertises no bridge, a connection
+    /// on its build and architecture, read once. Where it may not (an ARM64
+    /// PC), the hello advertises no bridge, a connection
     /// captures nothing whatever the saved ticks say, and a capture is
     /// refused before the pipe is opened.
     fn native_usb_system(&self) -> arcen_usb_client::NativeUsbSystem {
@@ -479,25 +479,41 @@ mod tests {
     }
 
     #[test]
-    fn windows_10_offers_no_usb_forwarding_and_refuses_a_capture() {
-        use std::task::{Context, Poll, Waker};
-        let system = arcen_usb_client::NativeUsbSystem::NotQualified;
+    fn windows_10_22h2_offers_usb_forwarding_and_native_tablet() {
+        use arcen_deck_core::client_os::{WINDOWS_MIN_BUILD, windows_native_usb};
+        let system = windows_native_usb(Some(WINDOWS_MIN_BUILD), true);
+        assert_eq!(system, arcen_usb_client::NativeUsbSystem::Supported);
         let services = WindowsDeckServices::new().with_native_usb_system(system);
-        assert!(!services.native_tablet_supported());
-        assert!(!services.forwards_usb_devices());
-        let mut context = Context::from_waker(Waker::noop());
-        let mut capture = services.start_usb_tablet_responder(
-            arcen_usb_client::CaptureRequest::device(0x056a, 0x0317, None),
-        );
-        match capture.as_mut().poll(&mut context) {
-            Poll::Ready(Err(reason)) => assert_eq!(Some(reason), system.refusal()),
-            _ => panic!("a capture on Windows 10 must be refused at once"),
+        assert!(services.native_tablet_supported());
+        assert!(services.forwards_usb_devices());
+    }
+
+    #[test]
+    fn a_system_that_may_not_use_the_component_offers_nothing_and_refuses_a_capture() {
+        use std::task::{Context, Poll, Waker};
+        // An ARM64 PC, and an unqualified release (Windows 10 while
+        // arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10 is off).
+        for system in [
+            arcen_usb_client::NativeUsbSystem::Unsupported,
+            arcen_usb_client::NativeUsbSystem::NotQualified,
+        ] {
+            let services = WindowsDeckServices::new().with_native_usb_system(system);
+            assert!(!services.native_tablet_supported());
+            assert!(!services.forwards_usb_devices());
+            let mut context = Context::from_waker(Waker::noop());
+            let mut capture = services.start_usb_tablet_responder(
+                arcen_usb_client::CaptureRequest::device(0x056a, 0x0317, None),
+            );
+            match capture.as_mut().poll(&mut context) {
+                Poll::Ready(Err(reason)) => assert_eq!(Some(reason), system.refusal()),
+                _ => panic!("a capture on {system:?} must be refused at once"),
+            }
+            let mut device = services.start_usb_device_responder(0x1234, 0x0001, None);
+            assert!(matches!(
+                device.as_mut().poll(&mut context),
+                Poll::Ready(Err(_))
+            ));
         }
-        let mut device = services.start_usb_device_responder(0x1234, 0x0001, None);
-        assert!(matches!(
-            device.as_mut().poll(&mut context),
-            Poll::Ready(Err(_))
-        ));
         // This lab host (Windows 11 x64) may use it.
         let here = WindowsDeckServices::new();
         assert_eq!(

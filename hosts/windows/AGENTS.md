@@ -96,7 +96,16 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   reaches it rolls back and refuses with a typed code
   (`HdrSetupRefusal`, documented in `docs/operations/error-codes.md`); never
   let a setup wait outlast the broker, which terminates the agent and leaves
-  the crash watchdog to restore the display.
+  the crash watchdog to restore the display. The one way to lengthen both
+  limits is a shared `SetupExtension`, claimed once when the setup really
+  does its work again (a multi-display re-plan): the agent extends
+  `AGENT_SETUP` and sends `windows_session_agent_setup_extension`, the
+  broker's `ReadinessWait` grants the same 15 s, never past
+  `AGENT_READY_CEILING` (45 s), and both log it. A broker whose wait runs
+  out tells the Deck why (`ReadinessWait::timed_out_reason`). Never raise
+  the base wait to make a slow setup fit: remove the serial work instead
+  (#609: the per-display capture engines start together,
+  `start_all_concurrently_or_rollback`).
 - A session display whose own EDID claims no HDR (an SDR monitor, a dummy
   plug) and whose EDID Arcen did not write never becomes HDR: after the
   shared `HDR_SUPPORT_SETTLE` the agent stops waiting and serves the HDR
@@ -111,6 +120,13 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   `activeColorMode=HDR`, and DXGI
   `RGB_FULL_G2084_NONE_P2020` on the exact session-bound display target.
   Never count or mutate unrelated active outputs.
+- A planned path keeps the timing and desktop image Windows had only when
+  they show the planned source one to one (shared
+  `windows_topology::retarget_path`): a timing of the planned size with a
+  scaled image (Windows showing a 1280x720 desktop on a display it keeps at
+  1920x1080, #620) gets a one-to-one image under that timing; anything else
+  is left to Windows (`SDC_ALLOW_CHANGES`). Keeping a scaled image under a
+  resized source is refused with `ERROR_INVALID_PARAMETER` (87).
 - Match My Layout on a fixed-mode output is exact within one line (shared
   `windows_topology::exact_within_one_line`, #499): an output whose own
   mode is a column or row short of the Deck's display at the same refresh
@@ -120,6 +136,36 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   `StreamPadding`). The hello publishes the stream and names the padding
   (`stream_padded_to_even`); region input maps the padding onto the last
   desktop line. Never scale a desktop to the Deck's size instead.
+- Serve the displays Windows owns, physical, dummy plug, IddCx virtual or any
+  mix (ADR 0008 amendment 2026-12-05, shared
+  `arcen_outputs::windows_served_outputs`). A planned output's identity is
+  its display path: the adapter LUID Windows' display configuration gives
+  the target (`gpu_probe` `target_adapter_luid`; an IddCx display's path
+  belongs to its indirect display adapter, not the GPU DXGI lists it under,
+  #606) plus the target id, and the monitor's device path, by which the
+  preflight rebinds a plan after the adapter restarts, taking the paths'
+  current `\\.\DISPLAYn` names and DXGI ordinals (`with_current_selectors`)
+  before Advanced Color or the window-layout record reads them. Never bind by
+  `\\.\DISPLAYn`, an output ordinal or an adapter description. After the
+  change the desktop is read back (`read_back`) and the session built from
+  what Windows set; a stale plan, a refused apply or an unservable reading
+  is planned again once (`replan_after`, `acquire_multi_replanning`), a
+  failed NVIDIA synthesized timing once at the modes the displays list, and
+  only with `REPLAN_SETUP_RESERVE` of the setup budget left, counted with
+  the re-plan's `SetupExtension`. A rollback restores the pre-change
+  topology on the paths Windows lists now (`bind_restore_targets`): a
+  display whose adapter restarted is restored by its monitor's device path,
+  so the failed attempt is planned again (#613); a display that is gone is
+  never applied, and that rollback fails with the journal kept and no
+  re-plan. A virtual GPU's heads (NVAPI
+  virtualization mode VGX) never take a synthesized timing
+  (`nvapi_headless::synthesized_timing_permitted`): they are planned at the
+  modes they list. Every pipeline,
+  admission check and hello size is the padded stream
+  (`WindowsMonitorPlan::stream_size`), never the odd desktop (#605). While
+  streaming, every health tick reads the session displays back, applies
+  the layout again once per change and proves the colour state as the setup
+  does (`keep_session_displays`, `colour_held_after_reapply`).
 - Switching a session display's HDR state can make Windows lay the desktop
   out again and turn back on a display the multi-display plan turned off
   (the desk's own). After the colour step the agent reads the desktop back

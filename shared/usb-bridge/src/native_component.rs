@@ -112,8 +112,9 @@ pub enum NativeUsbComponentState {
     /// This system cannot run the component at all.
     UnsupportedOs,
     /// The component may run on this system, but has not been qualified
-    /// there yet (Windows 10, until its Secure Boot staging proof passes:
-    /// `arcen_deck_core::client_os`), so the Deck offers no forwarding.
+    /// there yet, so the Deck offers no forwarding. Nothing reaches this
+    /// state while [`NATIVE_USB_QUALIFIED_ON_WINDOWS_10`] holds; it stays for
+    /// turning the switch back off.
     NotQualifiedOs,
     /// The component runs and can bridge the tablet.
     Ready,
@@ -207,7 +208,7 @@ impl NativeUsbComponentState {
             Self::BlockedByPolicy => "Blocked by policy",
             Self::UnsupportedOs => match platform {
                 DeckPlatform::MacOs => "Requires macOS 13",
-                DeckPlatform::Windows => "Requires Windows 11 x64",
+                DeckPlatform::Windows => "Requires Windows 10 22H2 or later, x64",
             },
             Self::NotQualifiedOs => match platform {
                 DeckPlatform::MacOs => "Not yet qualified on this macOS",
@@ -253,7 +254,7 @@ impl NativeUsbComponentState {
                 "USB forwarding needs {}.",
                 match platform {
                     DeckPlatform::MacOs => "macOS 13 or later",
-                    DeckPlatform::Windows => "Windows 11 on an x64 PC",
+                    DeckPlatform::Windows => "Windows 10 version 22H2 or later on an x64 PC",
                 }
             ),
             Self::NotQualifiedOs => match platform {
@@ -414,26 +415,29 @@ pub const WINDOWS_DECK_MIN_BUILD: u32 = 19_045;
 /// The first Windows 11 build.
 pub const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
 
-/// Whether the Windows USB component's Secure Boot staging proof (prepare,
-/// claim, release, rollback) has passed on Windows 10 22H2. Until it has,
-/// a Windows 10 PC gets no USB support from the installer, the Deck offers
-/// neither USB forwarding nor Native tablet nor their capabilities in its
-/// hello, and the component refuses to prepare or claim a device. Turning
-/// this on is the one change in code that lifts that (with the installer's
-/// `UsbComponent` level condition and the Windows wording of
-/// [`NativeUsbComponentState::UnsupportedOs`], which tests keep in step).
-pub const NATIVE_USB_QUALIFIED_ON_WINDOWS_10: bool = false;
+/// Whether the Windows Deck offers its USB component on Windows 10 22H2 as
+/// on Windows 11 (ADR 0024, amendment 2026-12-05, on the API audit that
+/// found nothing newer than Windows 10 1809; the first field qualification
+/// on a Windows 10 PC is pending, issue #607). On, Windows 10
+/// gets USB support from the installer, the Deck offers USB forwarding and
+/// Native tablet and advertises them in its hello, and the component
+/// prepares and claims devices there. Off, all of that is withheld and the
+/// Deck shows [`NativeUsbComponentState::NotQualifiedOs`]; turning it off
+/// again also needs the installer's `UsbComponent` level conditions and the
+/// Windows wording of [`NativeUsbComponentState::UnsupportedOs`] back, which
+/// tests keep in step.
+pub const NATIVE_USB_QUALIFIED_ON_WINDOWS_10: bool = true;
 
 /// Whether a Windows system may use the Deck's USB component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeUsbSystem {
-    /// It may: Windows 11 on x64 (and Windows 10 once qualified).
+    /// It may: Windows 10 22H2 or Windows 11, on x64.
     Supported,
     /// It cannot: not x64, or a build the Deck does not support, or one it
     /// could not read.
     Unsupported,
     /// It may run there, but has not been qualified there yet: Windows 10
-    /// until [`NATIVE_USB_QUALIFIED_ON_WINDOWS_10`].
+    /// while [`NATIVE_USB_QUALIFIED_ON_WINDOWS_10`] is off.
     NotQualified,
 }
 
@@ -706,19 +710,18 @@ mod tests {
     }
 
     #[test]
-    fn usb_forwarding_waits_for_its_windows_10_qualification() {
+    fn usb_forwarding_is_offered_on_windows_10_22h2_and_windows_11() {
         use NativeUsbSystem as S;
         assert_eq!(windows_native_usb(Some(26_200), true), S::Supported);
         assert_eq!(
             windows_native_usb(Some(WINDOWS_11_FIRST_BUILD), true),
             S::Supported
         );
-        let windows_10 = if NATIVE_USB_QUALIFIED_ON_WINDOWS_10 {
-            S::Supported
-        } else {
-            S::NotQualified
-        };
-        assert_eq!(windows_native_usb(Some(19_045), true), windows_10);
+        assert_eq!(
+            windows_native_usb(Some(WINDOWS_DECK_MIN_BUILD), true),
+            S::Supported,
+            "Windows 10 22H2"
+        );
         assert_eq!(
             windows_native_usb(Some(19_044), true),
             S::Unsupported,
@@ -753,6 +756,14 @@ mod tests {
             !NATIVE_USB_QUALIFIED_ON_WINDOWS_10,
             "{gate}"
         );
+        // Qualified: no feature level of the package reads the build.
+        let feature_levels_read_the_build = wxs
+            .lines()
+            .any(|line| line.contains("<Level ") && line.contains("ARCENWINDOWSBUILD"));
+        assert_eq!(
+            feature_levels_read_the_build,
+            !NATIVE_USB_QUALIFIED_ON_WINDOWS_10
+        );
     }
 
     #[test]
@@ -767,6 +778,11 @@ mod tests {
         assert_eq!(
             words.contains("Windows 11"),
             !NATIVE_USB_QUALIFIED_ON_WINDOWS_10,
+            "{words}"
+        );
+        assert_eq!(
+            words.contains("Windows 10 22H2") && words.contains("Windows 10 version 22H2"),
+            NATIVE_USB_QUALIFIED_ON_WINDOWS_10,
             "{words}"
         );
     }

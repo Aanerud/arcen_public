@@ -112,7 +112,7 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 const CONTROL_QUEUE_CAPACITY: usize = 8;
 const VIDEO_QUEUE_CAPACITY: usize = 4;
 const AGENT_START_TIMEOUT: Duration = Duration::from_secs(10);
-use arcen_session::setup_budget::AGENT_READY_TIMEOUT;
+use arcen_session::setup_budget::SetupExtension;
 /// This agent's setup deadline (one session per agent process); every setup
 /// wait is bounded by it so the agent refuses before the broker gives up.
 pub(crate) static AGENT_SETUP: arcen_session::setup_budget::SetupDeadline =
@@ -130,6 +130,9 @@ const MICROPHONE_STATS_HEALTH_TICKS: u64 =
 const MAX_QUEUED_ATTACHMENT_FRAMES: usize = 256;
 const INTERNAL_MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const AGENT_ERROR_TYPE: &str = "windows_session_agent_error";
+/// An agent's claim of a setup extension
+/// (`arcen_session::setup_budget::SetupExtension`), sent before its readiness.
+const AGENT_SETUP_EXTENSION_TYPE: &str = "windows_session_agent_setup_extension";
 
 #[derive(Debug, Default)]
 struct RateLimitedMicrophoneWarning {
@@ -2310,7 +2313,14 @@ async fn run_correlated_broker(
             active_transport,
         );
         send_json(&mut agent_ws, &start, "windows_session_agent_start").await?;
-        let ready_text = recv_text(&mut agent_ws, AGENT_READY_TIMEOUT).await?;
+        let ready_text = match recv_agent_readiness(&mut agent_ws, &session_log_id).await {
+            Ok(text) => text,
+            Err(AgentReadiness::TimedOut(reason)) => {
+                send_session_setup_failure(&mut ws, &reason).await?;
+                return Err(reason);
+            }
+            Err(AgentReadiness::Failed(error)) => return Err(error),
+        };
         let ready_value: serde_json::Value = serde_json::from_str(&ready_text)
             .map_err(|error| format!("decode session agent readiness: {error}"))?;
         if ready_value.get("type").and_then(serde_json::Value::as_str) == Some(AGENT_ERROR_TYPE) {
@@ -6271,14 +6281,35 @@ where
         .map(|(plan, _carrier)| plan.clone());
     let iddcx_config = cfg.iddcx.enabled.then(|| cfg.iddcx.clone());
     let headless_planning_for_display = nvidia_headless_planning.take();
-    let mut display = match tokio::task::spawn_blocking(move || match multi_plan_for_display {
+    // Only a plan made on the displays the session found is made again: a
+    // provider that creates its outputs (NVIDIA headless, Arcen's IddCx)
+    // plans on outputs of its own.
+    let replan_for_display =
+        (headless_planning_for_display.is_none() && !cfg.iddcx.enabled).then(|| {
+            AttachedOutputsReplan {
+                gate: multi_monitor_gate,
+                offer: multi_monitor_offer.clone(),
+                request: served_multi_monitor.clone(),
+                allowed_adapters: cfg.multi_monitor.allowed_adapters.clone(),
+            }
+        });
+    // A re-plan claims its setup extension from inside the blocking display
+    // transaction; the broker hears of it while the transaction runs (#609).
+    let (setup_claims, mut setup_claims_rx) = tokio::sync::mpsc::unbounded_channel();
+    let acquiring = tokio::task::spawn_blocking(move || match multi_plan_for_display {
         Some(plan) => match headless_planning_for_display {
             Some(lease) => lease
                 .acquire(&plan, display_session_log_id)
                 .map(ActiveDisplayLease::Multi),
-            None => display_manager
-                .acquire_multi(&plan, iddcx_config, display_session_log_id)
-                .map(ActiveDisplayLease::Multi),
+            None => acquire_multi_replanning(
+                &display_manager,
+                plan,
+                iddcx_config,
+                replan_for_display,
+                &display_session_log_id,
+                &setup_claims,
+            )
+            .map(ActiveDisplayLease::Multi),
         },
         None => match headless_planning_for_display {
             Some(lease) => lease
@@ -6300,9 +6331,8 @@ where
                 )
                 .map(ActiveDisplayLease::Single),
         },
-    })
-    .await
-    {
+    });
+    let mut display = match forward_setup_claims(&mut ws, acquiring, &mut setup_claims_rx).await {
         Ok(Ok(display)) => display,
         Ok(Err(error)) => {
             let error = format!("apply authenticated client display: {error}");
@@ -6334,6 +6364,16 @@ where
             );
         }
     }
+    // The displays Windows set at another size than the plan: served at that
+    // size, and each says so on its applied media plan (#605).
+    let served_as_windows_set = match &display {
+        ActiveDisplayLease::Multi(display) => display
+            .served_changes()
+            .iter()
+            .map(|change| change.session_monitor_id)
+            .collect::<Vec<_>>(),
+        ActiveDisplayLease::Single(_) => Vec::new(),
+    };
     if let (Some(applied_plan), Some((committed_plan, _))) = (
         match &display {
             ActiveDisplayLease::Multi(display) => display.applied_plan().cloned(),
@@ -6684,6 +6724,7 @@ where
             authoritative_cursor,
             &session_log_id,
             &multi_monitor_quality,
+            &served_as_windows_set,
             &emitter,
         )
         .await
@@ -6788,6 +6829,7 @@ where
                         authoritative_cursor,
                         &attachment_session_log_id,
                         &multi_monitor_quality,
+                        &served_as_windows_set,
                         &emitter,
                     )
                     .await?
@@ -8125,6 +8167,188 @@ struct DisplayPlanDegradation {
 /// the sign-in screen may still be handing the console over.
 const SIGNED_IN_OUTPUT_READ_WINDOW: Duration = Duration::from_secs(3);
 
+/// What a session needs to plan Match My Layout again on the displays
+/// Windows has now.
+struct AttachedOutputsReplan {
+    gate: crate::multi_monitor_gate::MultiMonitorGate,
+    offer: Option<arcen_protocol::messages::AuthMultiMonitorOfferMsg>,
+    request: Option<arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
+    allowed_adapters: Vec<String>,
+}
+
+/// Applies a multi-display `plan`; when Windows did not match it (a display
+/// path gone before the change, a desktop that did not read back as
+/// servable after it) or the GPU refused a synthesized timing the plan
+/// needed, plans once more (shared `windows_served_outputs::replan_after`,
+/// #605, #606): from the displays Windows has now, or at the modes they
+/// list. The failed attempt's rollback put the displays back before the
+/// second plan reads them.
+fn acquire_multi_replanning(
+    display_manager: &DisplayManager,
+    mut plan: arcen_outputs::windows_topology::WindowsTopologyPlan,
+    iddcx: Option<crate::config::WindowsIddCxConfig>,
+    replan: Option<AttachedOutputsReplan>,
+    session_log_id: &CorrelationId,
+    setup_claims: &tokio::sync::mpsc::UnboundedSender<SetupExtension>,
+) -> Result<crate::display::MultiDisplayLease, String> {
+    use crate::multi_monitor_gate::ServedTopology;
+    use arcen_outputs::windows_served_outputs::Replan;
+    let mut replans = 0_u32;
+    loop {
+        let error =
+            match display_manager.acquire_multi(&plan, iddcx.clone(), session_log_id.clone()) {
+                Ok(lease) => return Ok(lease),
+                Err(error) => error,
+            };
+        let now = Instant::now();
+        let reserve = arcen_outputs::windows_served_outputs::REPLAN_SETUP_RESERVE;
+        // A re-plan repeats the read, apply and verify, so the time it has is
+        // counted with the one extension it claims (#609).
+        let setup_left = AGENT_SETUP
+            .wait_deadline_extended(now, reserve, SetupExtension::Replan)
+            .saturating_duration_since(now);
+        let (Some(inputs), Some(on)) = (replan.as_ref(), error.replan(&plan, replans, setup_left))
+        else {
+            return Err(error.to_string());
+        };
+        if let Some(deadline) = AGENT_SETUP.extend(SetupExtension::Replan) {
+            let told = setup_claims.send(SetupExtension::Replan).is_ok();
+            tracing::info!(
+                target: DISPLAY,
+                sid = %session_log_id,
+                extension = SetupExtension::Replan.token(),
+                granted_ms = SetupExtension::Replan.grant().as_millis(),
+                setup_left_ms = deadline.saturating_duration_since(now).as_millis(),
+                broker_told = told,
+                "planning the displays again extends the session's setup once"
+            );
+        }
+        tracing::warn!(
+            target: DISPLAY,
+            sid = %session_log_id,
+            %error,
+            on = match on {
+                Replan::CurrentDisplays => "current_displays",
+                Replan::ListedModes => "listed_modes",
+            },
+            "the displays did not take the plan; planning again"
+        );
+        // An adapter that restarted (#613) lists no outputs for a moment:
+        // the re-plan waits for them as the session's first read does.
+        let inventory = read_outputs_within(
+            SIGNED_IN_OUTPUT_READ_WINDOW,
+            Duration::from_millis(500),
+            || match on {
+                Replan::CurrentDisplays => {
+                    crate::gpu_probe::read_physical_output_inventory(&inputs.allowed_adapters)
+                }
+                Replan::ListedModes => {
+                    crate::gpu_probe::read_listed_mode_inventory(&inputs.allowed_adapters)
+                }
+            },
+        )
+        .map_err(|read| format!("{error}; reading the displays again failed: {read}"))?;
+        plan = match crate::multi_monitor_gate::serve_on_attached_outputs(
+            &inputs.gate,
+            Some(&inventory),
+            inputs.offer.as_ref(),
+            inputs.request.as_ref(),
+        ) {
+            ServedTopology::Exact { plan, carrier } => {
+                log_admitted_topology(&plan, carrier, false);
+                plan
+            }
+            ServedTopology::Shown {
+                plan,
+                carrier,
+                exact_refusal,
+            } => {
+                tracing::warn!(
+                    target: DISPLAY,
+                    monitors = plan.monitors.len(),
+                    %exact_refusal,
+                    %carrier,
+                    "Match My Layout planned again on this host's outputs at their own modes"
+                );
+                plan
+            }
+            ServedTopology::NotRequested => return Err(error.to_string()),
+            ServedTopology::Refused(reason) => {
+                return Err(format!(
+                    "{error}; planned again, the displays cannot serve the layout: {}",
+                    ServedTopology::deck_reason(&reason)
+                ))
+            }
+        };
+        replans += 1;
+    }
+}
+
+/// Awaits the blocking display transaction while passing each setup
+/// extension it claims to the broker, which lengthens its readiness wait by
+/// the same shared amount (`arcen_session::setup_budget::ReadinessWait`).
+async fn forward_setup_claims<S, T>(
+    ws: &mut WebSocketStream<S>,
+    transaction: tokio::task::JoinHandle<T>,
+    claims: &mut tokio::sync::mpsc::UnboundedReceiver<SetupExtension>,
+) -> Result<T, tokio::task::JoinError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::pin!(transaction);
+    loop {
+        tokio::select! {
+            biased;
+            Some(extension) = claims.recv() => send_setup_claim(ws, extension).await,
+            result = &mut transaction => {
+                while let Ok(extension) = claims.try_recv() {
+                    send_setup_claim(ws, extension).await;
+                }
+                return result;
+            }
+        }
+    }
+}
+
+async fn send_setup_claim<S>(ws: &mut WebSocketStream<S>, extension: SetupExtension)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let claim = serde_json::json!({
+        "type": AGENT_SETUP_EXTENSION_TYPE,
+        "extension": extension.token(),
+    });
+    if let Err(error) = send_json(ws, &claim, "windows_session_agent_setup_extension").await {
+        tracing::warn!(
+            target: SESSION,
+            extension = extension.token(),
+            %error,
+            "the broker was not told of the setup extension; it keeps its readiness wait"
+        );
+    }
+}
+
+/// Reads the outputs until they are readable or `window` has passed, every
+/// `poll`: an adapter that is restarting, or a console still being handed
+/// over, lists none for a moment. A read that found no outputs is final.
+fn read_outputs_within<T>(
+    window: Duration,
+    poll: Duration,
+    mut read: impl FnMut() -> Result<T, crate::multi_monitor_gate::OutputInventoryError>,
+) -> Result<T, crate::multi_monitor_gate::OutputInventoryError> {
+    let deadline = Instant::now() + window;
+    loop {
+        match read() {
+            Err(crate::multi_monitor_gate::OutputInventoryError::Unreadable(_))
+                if Instant::now() < deadline =>
+            {
+                std::thread::sleep(poll);
+            }
+            read => return read,
+        }
+    }
+}
+
 async fn read_signed_in_outputs(
     allowed_adapters: Vec<String>,
 ) -> Result<arcen_outputs::windows_topology::PhysicalOutputInventory, String> {
@@ -8212,20 +8436,108 @@ fn serve_admitted_topology(
     }
 }
 
-/// Proves a multi-display session's desktop is still its plan once its
-/// displays' colour state is set, puts the plan back once if Windows moved
-/// it (`MultiDisplayLease::hold_applied_plan`), and then proves the displays
-/// kept that colour state. A single display is isolated by its own
-/// transaction and is not checked here.
+/// While a Match My Layout session streams, reads the desktop back and, when
+/// a session display was changed under it (another mode, place, or a display
+/// turned on), applies the session's layout again, once per change (shared
+/// `windows_topology::drift_response`), and proves the displays kept the
+/// session's colour state, as the setup does (`hold_multi_display_layout`):
+/// re-applying a layout can make Windows turn HDR off. A layout or an HDR
+/// state that does not hold ends the attachment with the reason; it never
+/// streams a desktop its capture and input do not describe.
 #[cfg(windows)]
-fn hold_multi_display_layout(
+fn keep_session_displays(
     display: &mut ActiveDisplayLease,
     desired_hdr: bool,
 ) -> Result<(), String> {
     let ActiveDisplayLease::Multi(lease) = display else {
         return Ok(());
     };
-    let outputs = lease.applied_plan().map_or_else(Vec::new, |plan| {
+    let outputs = applied_placements(lease);
+    let drift = lease.drift_now();
+    tokio::task::block_in_place(|| {
+        keep_displays_with(
+            || drift,
+            || lease.hold_applied_plan(),
+            || crate::advanced_color::prove_held(&outputs, desired_hdr),
+            desired_hdr,
+        )
+    })
+}
+
+/// One mid-session read of the session displays: `drift_now` reads only,
+/// `hold` applies the layout again when it drifted, `prove_colour` proves
+/// the colour state after that.
+#[cfg(any(windows, test))]
+fn keep_displays_with(
+    drift_now: impl FnOnce() -> Result<Option<arcen_outputs::windows_topology::TopologyDrift>, String>,
+    hold: impl FnOnce() -> Result<Option<arcen_outputs::windows_topology::TopologyDrift>, String>,
+    prove_colour: impl FnOnce() -> Result<(), String>,
+    desired_hdr: bool,
+) -> Result<(), String> {
+    match drift_now() {
+        Ok(None) => return Ok(()),
+        Ok(Some(_)) => {}
+        // Read again at the next tick; an unreadable moment is not a change.
+        Err(error) => {
+            tracing::debug!(target: DISPLAY, %error, "session displays could not be read back");
+            return Ok(());
+        }
+    }
+    let drift = match hold() {
+        Ok(None) => return Ok(()),
+        Ok(Some(drift)) => drift,
+        Err(error) => {
+            return Err(format!(
+                "a session display changed during the session and the Deck's layout could not \
+                 be applied again: {error}"
+            ))
+        }
+    };
+    tracing::warn!(
+        target: DISPLAY,
+        %drift,
+        "a session display changed during the session; the Deck's layout was applied again"
+    );
+    colour_held_after_reapply(&drift, prove_colour(), desired_hdr)
+}
+
+/// The setup's rule for the colour state after the layout was applied again:
+/// an HDR session whose displays lost HDR ends with the proof's reason; an
+/// SDR session goes on and says why in the log.
+#[cfg(any(windows, test))]
+fn colour_held_after_reapply(
+    drift: &arcen_outputs::windows_topology::TopologyDrift,
+    proof: Result<(), String>,
+    desired_hdr: bool,
+) -> Result<(), String> {
+    match proof {
+        Ok(()) => {
+            tracing::info!(
+                target: DISPLAY,
+                %drift,
+                desired = if desired_hdr { "hdr" } else { "sdr" },
+                "session layout applied again after Windows moved the desktop; colour state held"
+            );
+            Ok(())
+        }
+        Err(error) if desired_hdr => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                target: DISPLAY,
+                %error,
+                "continuing SDR session after the session layout was applied again"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The applied plan's displays, as the colour proof finds them.
+#[cfg(windows)]
+fn applied_placements(
+    lease: &crate::display::MultiDisplayLease,
+) -> Vec<arcen_outputs::windows_topology::ActiveOutputPlacement> {
+    lease.applied_plan().map_or_else(Vec::new, |plan| {
         plan.monitors
             .iter()
             .map(
@@ -8239,31 +8551,32 @@ fn hold_multi_display_layout(
                 },
             )
             .collect::<Vec<_>>()
-    });
+    })
+}
+
+/// Proves a multi-display session's desktop is still its plan once its
+/// displays' colour state is set, puts the plan back once if Windows moved
+/// it (`MultiDisplayLease::hold_applied_plan`), and then proves the displays
+/// kept that colour state. A single display is isolated by its own
+/// transaction and is not checked here.
+#[cfg(windows)]
+fn hold_multi_display_layout(
+    display: &mut ActiveDisplayLease,
+    desired_hdr: bool,
+) -> Result<(), String> {
+    let ActiveDisplayLease::Multi(lease) = display else {
+        return Ok(());
+    };
+    let outputs = applied_placements(lease);
     tokio::task::block_in_place(|| {
         let Some(drift) = lease.hold_applied_plan()? else {
             return Ok(());
         };
-        match crate::advanced_color::prove_held(&outputs, desired_hdr) {
-            Ok(()) => {
-                tracing::info!(
-                    target: DISPLAY,
-                    %drift,
-                    desired = if desired_hdr { "hdr" } else { "sdr" },
-                    "session layout applied again after Windows moved the desktop; colour state held"
-                );
-                Ok(())
-            }
-            Err(error) if desired_hdr => Err(error),
-            Err(error) => {
-                tracing::warn!(
-                    target: DISPLAY,
-                    %error,
-                    "continuing SDR session after the session layout was applied again"
-                );
-                Ok(())
-            }
-        }
+        colour_held_after_reapply(
+            &drift,
+            crate::advanced_color::prove_held(&outputs, desired_hdr),
+            desired_hdr,
+        )
     })
 }
 
@@ -10581,6 +10894,7 @@ async fn prepare_multi_monitor_media(
     cursor_mode: CursorMode,
     session_log_id: &CorrelationId,
     quality_intents: &BTreeMap<String, arcen_protocol::messages::MonitorQualityIntentMsg>,
+    served_as_windows_set: &[arcen_media::SessionMonitorId],
     emitter: &LifecycleEmitter,
 ) -> Result<PreparedAttachmentMedia, String> {
     if cfg.deskside.enabled {
@@ -10853,6 +11167,22 @@ async fn prepare_multi_monitor_media(
         }
     }
     for monitor in &plan.monitors {
+        if served_as_windows_set.contains(&monitor.session_monitor_id) {
+            tracing::warn!(
+                target: SESSION,
+                sid = %session_log_id,
+                session_monitor_id = monitor.session_monitor_id.get(),
+                client_display_id = %monitor.client_display_id,
+                desktop_width = monitor.width,
+                desktop_height = monitor.height,
+                "display served at the size Windows set, not the size the Deck asked for"
+            );
+            region_reasons.push(crate::multi_monitor_gate::RegionReason {
+                session_monitor_id: monitor.session_monitor_id,
+                reason: arcen_outputs::windows_served_outputs::SERVED_AS_WINDOWS_SET_REASON,
+                degraded: true,
+            });
+        }
         let padding = monitor.stream_padding();
         if padding.is_none() {
             continue;
@@ -12754,6 +13084,16 @@ where
                     deskside_capture_binding,
                 )
                 .await
+                {
+                    break Err(error);
+                }
+                // A session display whose mode changed under the session
+                // (#605: set in the NVIDIA Control Panel) is read back and
+                // the Deck's layout applied again; capture and input never
+                // run on a desktop the plan does not describe.
+                #[cfg(windows)]
+                if let Err(error) =
+                    keep_session_displays(display, resolved_display_hdr_intent(cfg))
                 {
                     break Err(error);
                 }
@@ -15284,6 +15624,102 @@ where
     .map_err(|_| "timed out waiting for text message".to_string())?
 }
 
+/// Why the broker has no readiness from its agent.
+#[derive(Debug)]
+enum AgentReadiness {
+    /// The agent did not answer within the readiness wait: the reason the
+    /// Deck is told.
+    TimedOut(String),
+    /// The agent's channel failed.
+    Failed(String),
+}
+
+/// What an agent message before readiness claims, if it is a setup
+/// extension: `Some(Err(token))` for one this broker does not know.
+fn agent_setup_extension(
+    text: &str,
+) -> Option<Result<arcen_session::setup_budget::SetupExtension, String>> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some(AGENT_SETUP_EXTENSION_TYPE) {
+        return None;
+    }
+    let token = value
+        .get("extension")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    Some(
+        arcen_session::setup_budget::SetupExtension::from_token(token)
+            .ok_or_else(|| token.to_string()),
+    )
+}
+
+/// Waits for the agent's readiness (or refusal) after the start packet:
+/// `AGENT_READY_TIMEOUT`, lengthened once for each setup extension the
+/// agent claims on the way, never past `AGENT_READY_CEILING` (shared
+/// `ReadinessWait`, #609).
+async fn recv_agent_readiness<S>(
+    agent_ws: &mut WebSocketStream<S>,
+    session_log_id: &CorrelationId,
+) -> Result<String, AgentReadiness>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut readiness = arcen_session::setup_budget::ReadinessWait::new(Instant::now());
+    loop {
+        let remaining = readiness
+            .deadline()
+            .saturating_duration_since(Instant::now());
+        let text = match recv_text(agent_ws, remaining).await {
+            Ok(text) => text,
+            Err(error) => {
+                let now = Instant::now();
+                if now < readiness.deadline() {
+                    return Err(AgentReadiness::Failed(error));
+                }
+                let reason = readiness.timed_out_reason(now);
+                tracing::warn!(
+                    target: SESSION,
+                    sid = %session_log_id,
+                    waited_ms = readiness.waited(now).as_millis(),
+                    extended_ms = readiness.extended_by().as_millis(),
+                    %reason,
+                    "session agent did not answer within the readiness wait; the Deck is told why"
+                );
+                return Err(AgentReadiness::TimedOut(reason));
+            }
+        };
+        match agent_setup_extension(&text) {
+            None => return Ok(text),
+            Some(Ok(extension)) => {
+                let now = Instant::now();
+                match readiness.grant(extension) {
+                    Some(deadline) => tracing::info!(
+                        target: SESSION,
+                        sid = %session_log_id,
+                        extension = extension.token(),
+                        waited_ms = readiness.waited(now).as_millis(),
+                        granted_ms = extension.grant().as_millis(),
+                        wait_left_ms = deadline.saturating_duration_since(now).as_millis(),
+                        "session agent sets up again; readiness wait extended once"
+                    ),
+                    None => tracing::warn!(
+                        target: SESSION,
+                        sid = %session_log_id,
+                        extension = extension.token(),
+                        "session agent claimed a setup extension again; the readiness wait is unchanged"
+                    ),
+                }
+            }
+            Some(Err(token)) => tracing::warn!(
+                target: SESSION,
+                sid = %session_log_id,
+                extension = %token,
+                "session agent claimed an unknown setup extension; the readiness wait is unchanged"
+            ),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn relay_client_and_agent<C, CE, A>(
     client: &mut C,
@@ -17099,6 +17535,7 @@ mod tests {
                 high_part: 20,
             },
             target_id: index,
+            monitor_path: None,
             adapter_output_index: index,
             adapter_name: "adapter".to_string(),
             global_index: index,
@@ -17920,6 +18357,52 @@ mod tests {
         legacy["video_backlog_legacy"] = serde_json::Value::Bool(true);
         let legacy: AgentStart = serde_json::from_value(legacy).unwrap();
         assert!(legacy.video_backlog_legacy);
+    }
+
+    #[tokio::test]
+    async fn a_replan_claim_reaches_the_broker_before_the_agent_is_ready() {
+        let (broker_io, agent_io) = tokio::io::duplex(4_096);
+        let mut broker = WebSocketStream::from_raw_socket(broker_io, Role::Client, None).await;
+        let mut agent = WebSocketStream::from_raw_socket(agent_io, Role::Server, None).await;
+        let session_log_id = CorrelationId::from_uuid_v4_bytes([9; 16]);
+        let agent_side = tokio::spawn(async move {
+            let (claims, mut claims_rx) = tokio::sync::mpsc::unbounded_channel();
+            let transaction = tokio::task::spawn_blocking(move || {
+                claims.send(SetupExtension::Replan).unwrap();
+                "lease"
+            });
+            let lease = forward_setup_claims(&mut agent, transaction, &mut claims_rx)
+                .await
+                .unwrap();
+            assert_eq!(lease, "lease");
+            agent
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": AGENT_SETUP_EXTENSION_TYPE,
+                        "extension": "forever",
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            agent
+                .send(Message::Text(r#"{"type":"ready"}"#.into()))
+                .await
+                .unwrap();
+        });
+        let ready = recv_agent_readiness(&mut broker, &session_log_id)
+            .await
+            .unwrap();
+        assert_eq!(ready, r#"{"type":"ready"}"#);
+        agent_side.await.unwrap();
+        assert_eq!(
+            agent_setup_extension(
+                r#"{"type":"windows_session_agent_setup_extension","extension":"replan"}"#
+            ),
+            Some(Ok(SetupExtension::Replan))
+        );
+        assert_eq!(agent_setup_extension(r#"{"type":"ready"}"#), None);
     }
 
     #[tokio::test]
@@ -23391,5 +23874,131 @@ mod lane_relay_tests {
             assert_eq!(got, secured, "{label}");
             assert_eq!(asked.load(Ordering::SeqCst), 1, "{label}");
         }
+    }
+}
+
+#[cfg(test)]
+mod keep_session_displays_tests {
+    use std::cell::Cell;
+
+    use arcen_outputs::windows_topology::TopologyDrift;
+
+    use super::keep_displays_with;
+
+    fn moved() -> TopologyDrift {
+        TopologyDrift {
+            displaced: vec![arcen_media::SessionMonitorId::new(2).expect("monitor id")],
+            ..TopologyDrift::default()
+        }
+    }
+
+    // Applying the layout again can make Windows turn HDR off: an HDR
+    // session whose displays lost it ends with the proof's reason, as the
+    // setup does, instead of streaming SDR under an HDR contract.
+    #[test]
+    fn an_hdr_session_that_loses_hdr_after_the_layout_is_applied_again_ends() {
+        let proved = Cell::new(false);
+        let result = keep_displays_with(
+            || Ok(Some(moved())),
+            || Ok(Some(moved())),
+            || {
+                proved.set(true);
+                Err("hdr_not_activated: display 2 is SDR".to_string())
+            },
+            true,
+        );
+        assert!(
+            proved.get(),
+            "the colour state must be proved after the re-apply"
+        );
+        assert_eq!(
+            result,
+            Err("hdr_not_activated: display 2 is SDR".to_string())
+        );
+    }
+
+    #[test]
+    fn an_sdr_session_goes_on_when_the_colour_proof_fails() {
+        let result = keep_displays_with(
+            || Ok(Some(moved())),
+            || Ok(Some(moved())),
+            || Err("display 2 reads back as HDR".to_string()),
+            false,
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn nothing_is_applied_or_proved_while_the_desktop_is_the_plan_or_unreadable() {
+        for read in [
+            Ok(None),
+            Err("QueryDisplayConfig: access denied".to_string()),
+        ] {
+            let result = keep_displays_with(
+                || read,
+                || panic!("nothing to apply"),
+                || panic!("nothing to prove"),
+                true,
+            );
+            assert_eq!(result, Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_layout_that_cannot_be_applied_again_ends_the_attachment() {
+        let result = keep_displays_with(
+            || Ok(Some(moved())),
+            || Err("the session desktop did not keep its layout".to_string()),
+            || panic!("nothing to prove"),
+            false,
+        );
+        assert!(result
+            .expect_err("refused")
+            .contains("could not be applied again"));
+    }
+}
+
+#[cfg(test)]
+mod read_outputs_within_tests {
+    use super::read_outputs_within;
+    use crate::multi_monitor_gate::OutputInventoryError;
+    use std::time::Duration;
+
+    // #613: a re-plan read the displays while the virtual display adapter
+    // was restarting, found none and refused the session; the adapter
+    // listed them again a moment later.
+    #[test]
+    fn an_unreadable_read_is_tried_again_until_the_outputs_come_back() {
+        let mut reads = 0;
+        let read = read_outputs_within(Duration::from_secs(5), Duration::from_millis(1), || {
+            reads += 1;
+            if reads < 3 {
+                Err(OutputInventoryError::Unreadable(
+                    "DXGI lists no output".into(),
+                ))
+            } else {
+                Ok(reads)
+            }
+        });
+        assert!(matches!(read, Ok(3)));
+    }
+
+    #[test]
+    fn the_wait_is_bounded_and_no_outputs_is_final() {
+        let mut reads = 0;
+        let read = read_outputs_within(Duration::from_millis(20), Duration::from_millis(5), || {
+            reads += 1;
+            Err::<(), _>(OutputInventoryError::Unreadable("still restarting".into()))
+        });
+        assert!(matches!(read, Err(OutputInventoryError::Unreadable(_))));
+        assert!(reads > 1);
+
+        let mut reads = 0;
+        let read = read_outputs_within(Duration::from_secs(5), Duration::from_millis(1), || {
+            reads += 1;
+            Err::<(), _>(OutputInventoryError::NoOutputs("none".into()))
+        });
+        assert!(matches!(read, Err(OutputInventoryError::NoOutputs(_))));
+        assert_eq!(reads, 1);
     }
 }

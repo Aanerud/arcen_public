@@ -622,9 +622,9 @@ small helper (on Intel Macs it has not been tried with a real tablet yet).
 turn it on once in System Settings › General › Login Items (**Open Login
 Items…**). On a PC, the Arcen Deck installer includes it as USB support; a
 Deck updated from a version without it shows **Install USB support…**, which
-adds it with one administrator approval. On a PC, USB forwarding needs
-Windows 11 for now: on Windows 10 it is greyed out as not yet qualified
-there, and your pen works through Tablet support. The component's line always says
+adds it with one administrator approval. On a PC it works on Windows 11
+and Windows 10 22H2 (on Windows 10 it has not been tested on a real PC yet).
+The component's line always says
 where it stands. On a PC, **Prepare this device…** on the tablet's row
 prepares each tablet model once, with an administrator. Tick as many devices as you like (one tablet
 among them): the ticks are this Deck's default for every host, and apply

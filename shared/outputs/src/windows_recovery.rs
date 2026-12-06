@@ -623,6 +623,7 @@ mod tests {
             client_display_id: format!("display-{target_id}"),
             adapter_luid: luid(1),
             target_id,
+            monitor_path: None,
             adapter_output_index: target_id,
             adapter_name: "Test Adapter".to_owned(),
             global_index: target_id,

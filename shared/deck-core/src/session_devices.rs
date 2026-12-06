@@ -1615,7 +1615,7 @@ mod tests {
         let menu = session.menu(Some(&connection));
         assert_eq!(menu.lead, install_line());
         assert!(menu.devices.is_empty());
-        // A system that cannot use it (Windows 10 until it is qualified)
+        // A system that cannot use it (an ARM64 PC)
         // offers nothing to install.
         session.set_component(ComponentStage::Unavailable);
         let menu = session.menu(Some(&connection));

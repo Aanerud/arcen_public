@@ -63,7 +63,9 @@ compiled.
 The Windows Deck supports **Windows 10 x64 version 22H2 (build 19045)** as
 well as Windows 11, **until 12 October 2027**, the end of Microsoft's
 consumer Extended Security Updates for Windows 10 ([ADR 0024
-amendment](adr/0024-windows-deck.md#amendment-2026-12-02-windows-10-22h2)).
+amendments](adr/0024-windows-deck.md#amendment-2026-12-02-windows-10-22h2)
+of 2026-12-02 and
+[2026-12-05](adr/0024-windows-deck.md#amendment-2026-12-05-usb-forwarding-on-windows-10)).
 The installer refuses older Windows 10 builds. Unlike the rows above, this
 has not been tested on a real Windows 10 PC yet: the lab has none, and the
 Windows Deck has been qualified on Windows 11 only. What differs on Windows 10
@@ -73,11 +75,11 @@ is greyed out with the reason, never silently missing:
   HEVC 4:4:4 hardware decoding, which Microsoft documents from Windows 11
   version 24H2, so on many Windows 10 drivers the probe fails; Settings then
   names Windows 10 as the likely cause.
-- **USB forwarding and Native tablet** are not offered on Windows 10 yet
-  ("not yet qualified on Windows 10"), until the USB component's Secure Boot
-  test passes there. The installer does not install USB support on Windows
-  10, and the Deck never offers a device to a host there, even one ticked on
-  another PC. Tablet support (Windows Ink) works.
+- **USB forwarding and Native tablet** are offered on Windows 10 as on
+  Windows 11, and the installer includes USB support there too. They have
+  not been tested on a real Windows 10 PC yet: the first field test is
+  pending, and the USB component's Secure Boot test has run on Windows 11
+  only. A PC updated from an earlier Deck shows **Install USB support…**.
 - **Ten bits in a window** on an SDR display: Windows 10 composes it at
   eight bits, and the Deck says so; fullscreen can still show ten bits.
 

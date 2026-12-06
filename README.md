@@ -28,9 +28,9 @@ Free software under **AGPL-3.0-only** ([licence](#contributing-and-licence)).
 ### Steps
 
 1. **Download** from [Releases](https://github.com/Aanerud/arcen_public/releases):
-   the Deck — `Arcen-Deck-0.23.1-macOS.zip` on an Apple silicon Mac,
-   `Arcen-Deck-Intel-0.23.1-macOS.zip` on an Intel Mac (Apple menu → About
-   This Mac shows which), `Arcen-Deck-0.23.1-windows-x64.msi` on Windows —
+   the Deck — `Arcen-Deck-0.23.2-macOS.zip` on an Apple silicon Mac,
+   `Arcen-Deck-Intel-0.23.2-macOS.zip` on an Intel Mac (Apple menu → About
+   This Mac shows which), `Arcen-Deck-0.23.2-windows-x64.msi` on Windows —
    and the Pier installer for your host. Check them
    against the release's `SHA256SUMS.txt`:
    `shasum -a 256 -c SHA256SUMS.txt --ignore-missing`.
@@ -38,16 +38,16 @@ Free software under **AGPL-3.0-only** ([licence](#contributing-and-licence)).
    TLS identity and the firewall opening, and starts the Pier):
    - Linux, as root:
      ```sh
-     chmod +x install-arcen-pier-0.23.1-linux-x86_64
-     sudo ./install-arcen-pier-0.23.1-linux-x86_64
+     chmod +x install-arcen-pier-0.23.2-linux-x86_64
+     sudo ./install-arcen-pier-0.23.2-linux-x86_64
      ```
      `--check` first shows what it found and would do, and changes nothing.
    - Windows, in **PowerShell as Administrator**, then **reboot** (Windows
      loads Arcen's sign-in provider only at boot):
      ```powershell
-     .\install-arcen-pier-0.23.1-windows-x64.exe
+     .\install-arcen-pier-0.23.2-windows-x64.exe
      ```
-   - macOS: open `ArcenPier-0.23.1.pkg` in **Installer.app** on that Mac
+   - macOS: open `ArcenPier-0.23.2.pkg` in **Installer.app** on that Mac
      (not the `installer` command), then, signed in as the account that will
      be served, approve **Screen & System Audio Recording** and
      **Accessibility** for **Arcen Agent Helper**, and **System Audio
@@ -96,7 +96,7 @@ password and says what to fix. Then see
   hosts offer it. On a Linux host it is off until you enable it, which restarts the
   running Pier:
   ```sh
-  sudo ./install-arcen-pier-0.23.1-linux-x86_64 --native-tablet --restart
+  sudo ./install-arcen-pier-0.23.2-linux-x86_64 --native-tablet --restart
   ```
   On an X11 host, also restart the display manager once while nobody is
   signed in at the console (`sudo systemctl restart gdm`), or reboot.
@@ -126,7 +126,7 @@ lacks (Ctrl+Alt+Del, Print Screen, F13–F24) are in **Connection › Send Key**
 and **Help › Keyboard Shortcuts** lists the few keys the Deck keeps.
 [User guide: Keyboard](docs/user-guide.md#6-keyboard).
 
-## Status (0.23.1)
+## Status (0.23.2)
 
 | Platform | State |
 | --- | --- |
@@ -135,7 +135,7 @@ and **Help › Keyboard Shortcuts** lists the few keys the Deck keeps.
 | Windows Pier | Works: Auto, Speed, Grading, HDR, several displays; Tablet support (Windows Ink); Native tablet with no driver (the Pier reads the pen and injects it as Windows Ink) |
 | macOS Pier | Preview: Auto, Speed, Grading, HDR with headroom; Native tablet with pressure for the Wacom Intuos5 touch L and Intuos Pro M |
 | macOS Deck | Works: Apple silicon and Intel apps (macOS 12+), signed and notarised; Native tablet on macOS 13+ (Intel untested with a real tablet) |
-| Windows Deck | Works: Windows 11 x64 and Windows 10 22H2 x64 (Windows 10 not yet qualified on a real PC, no USB forwarding there yet), unsigned MSI; Auto, Speed, and Grading/HDR where the GPU decodes HEVC 4:4:4 ten-bit; several displays (Match my layout); Tablet support (Windows Ink); Native tablet with its USB support (a feature of the Deck installer) |
+| Windows Deck | Works: Windows 11 x64 and Windows 10 22H2 x64 (Windows 10 not yet qualified on a real PC; USB forwarding offered there, first field test pending), unsigned MSI; Auto, Speed, and Grading/HDR where the GPU decodes HEVC 4:4:4 ten-bit; several displays (Match my layout); Tablet support (Windows Ink); Native tablet with its USB support (a feature of the Deck installer) |
 | Linux Deck | Does not exist yet: [help wanted](docs/project.md#where-help-is-wanted) |
 
 What each host does in detail, and what was tested on real hardware, is in

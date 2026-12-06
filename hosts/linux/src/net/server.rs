@@ -2120,6 +2120,15 @@ fn wide_preset_served_narrower(response: &AuthResponse, session_config: &Config)
     wide && session_config.chroma != "yuv444"
 }
 
+/// The chroma the session's resolved contract serves.
+fn served_chroma(config: &Config) -> ChromaSubsampling {
+    if config.wire_yuv444() {
+        ChromaSubsampling::Yuv444
+    } else {
+        ChromaSubsampling::Yuv420
+    }
+}
+
 /// The planned topology of a Grading or HDR request served as a 4:2:0
 /// stream ([`wide_preset_served_narrower`]): each display the Deck marked
 /// full-colour for the preset takes the host default. Left as they were,
@@ -2131,18 +2140,11 @@ fn without_wide_full_color_requirement(
     outcome: multi_monitor::MultiMonitorOutcome,
     session_log_id: &CorrelationId,
 ) -> multi_monitor::MultiMonitorOutcome {
-    let multi_monitor::MultiMonitorOutcome::Planned { mut plan, carrier } = outcome else {
+    let multi_monitor::MultiMonitorOutcome::Planned { plan, carrier } = outcome else {
         return outcome;
     };
-    let mut relaxed = 0_usize;
-    for monitor in &mut plan.monitors {
-        if monitor.quality_intent
-            == arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired
-        {
-            monitor.quality_intent = arcen_protocol::messages::MonitorQualityIntentMsg::HostDefault;
-            relaxed += 1;
-        }
-    }
+    let (plan, relaxed) =
+        multi_monitor::plan_under_served_contract(&plan, ChromaSubsampling::Yuv420);
     if relaxed > 0 {
         info!(
             target: AUTH,
@@ -4083,7 +4085,7 @@ pub async fn serve(
     {
         crate::session::console::recover_console().await;
         tokio::spawn(crate::session::console::guard_unsecured_console());
-        if cfg.joins_console() {
+        if cfg.watches_console_login_screen() {
             tokio::spawn(crate::session::console::guard_login_screen());
         }
         warn_unweighed_domain_logons(&cfg.pam_service);
@@ -7323,8 +7325,21 @@ async fn run_attachment(
                     .and_then(|lease| lease.metadata.console_shown_outputs.clone())
                     .unwrap_or_default(),
             };
+            // The committed plan carries the Deck's request; a sign-in
+            // served as another contract (Grading on an eight-bit desktop
+            // served as Auto, resolved again at attachment) is planned as
+            // served on every display (#596).
+            let (encoder_topology, relaxed) =
+                multi_monitor::plan_under_served_contract(plan, served_chroma(&cfg));
+            if relaxed > 0 {
+                info!(
+                    target: CAPENC,
+                    displays = relaxed,
+                    "this attachment is served as a 4:2:0 stream: the displays marked full-colour for the requested preset take the host default"
+                );
+            }
             let encoder_plan = match encoder_admission::plan_encoder_sets(
-                plan,
+                &encoder_topology,
                 &template,
                 cfg.multi_monitor.nvenc_session_limit,
                 cfg.multi_monitor.allow_software_fallback && cfg.exact_pins_allow_software_h264(),

@@ -219,6 +219,18 @@ pub struct GpuEntry {
     pub calls: Vec<CallOutcome>,
 }
 
+/// NVAPI's `NV_VIRTUALIZATION_MODE_VGX`: a virtual GPU in a guest.
+const NVAPI_VIRTUALIZATION_VGPU_GUEST: u32 = 2;
+
+impl GpuEntry {
+    /// Whether NVAPI reports this GPU as a virtual GPU in a guest (GRID
+    /// vGPU), whose heads are the hypervisor's, not monitors on connectors.
+    #[must_use]
+    pub fn is_vgpu_guest(&self) -> bool {
+        self.virtualization_mode == Some(NVAPI_VIRTUALIZATION_VGPU_GUEST)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct NvapiConfigTarget {
     pub display_id: u32,
