@@ -191,6 +191,10 @@ pub struct OutputCapability {
     /// target (desk privacy tells a software-enumerated virtual display from
     /// a monitor by it).
     pub target_adapter_path: Option<String>,
+    /// The LUID of that adapter (`hhhhhhhh:llllllll`, as
+    /// [`AdapterCapability::session_luid`]). It differs from the adapter's
+    /// own LUID for an indirect display rendered on this adapter.
+    pub target_adapter_luid: Option<String>,
     pub deskside_identity_sha256: Option<String>,
     pub deskside_edid_sha256: Option<String>,
     pub deskside_capture_sha256: Option<String>,
@@ -235,6 +239,10 @@ struct CcdTarget {
     /// indirect display, its IddCx adapter: `\\?\ROOT#...` when software
     /// enumerated it, a bus path such as USB for a hardware adapter).
     target_adapter_path: Option<String>,
+    /// The LUID of that adapter, as `hhhhhhhh:llllllll`: the display path's
+    /// own identity, which for an indirect display is not the LUID of the
+    /// GPU DXGI lists the output under (#606).
+    target_adapter_luid: String,
 }
 
 impl HostCapabilityReport {
@@ -557,6 +565,8 @@ fn enumerate_adapters(
                     connector_instance: ccd_target.map(|target| target.connector_instance),
                     target_adapter_path: ccd_target
                         .and_then(|target| target.target_adapter_path.clone()),
+                    target_adapter_luid: ccd_target
+                        .map(|target| target.target_adapter_luid.clone()),
                     deskside_identity_sha256: ccd_target
                         .and_then(|target| target.monitor_device_path.as_deref())
                         .map(crate::deskside::normalized_identity_hash),
@@ -824,6 +834,10 @@ fn query_ccd_paths() -> Result<Vec<(String, CcdTarget)>, String> {
                 target_adapter_path: adapter_device_path(path.targetInfo.adapterId)
                     .ok()
                     .filter(|value| !value.is_empty()),
+                target_adapter_luid: format!(
+                    "{:08x}:{:08x}",
+                    path.targetInfo.adapterId.HighPart as u32, path.targetInfo.adapterId.LowPart
+                ),
             };
             values.push((key, candidate));
         }
@@ -862,6 +876,36 @@ pub fn read_physical_output_inventory(
     arcen_outputs::windows_topology::PhysicalOutputInventory,
     crate::multi_monitor_gate::OutputInventoryError,
 > {
+    read_inventory(allowed_adapters, SynthesizedTiming::Offered)
+}
+
+/// [`read_physical_output_inventory`] with every output at the modes its
+/// driver lists: for planning again after the GPU refused a synthesized
+/// timing (shared `windows_served_outputs::Replan::ListedModes`).
+pub fn read_listed_mode_inventory(
+    allowed_adapters: &[String],
+) -> Result<
+    arcen_outputs::windows_topology::PhysicalOutputInventory,
+    crate::multi_monitor_gate::OutputInventoryError,
+> {
+    read_inventory(allowed_adapters, SynthesizedTiming::Withheld)
+}
+
+/// Whether an NVIDIA output that may take a synthesized timing is offered as
+/// able to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SynthesizedTiming {
+    Offered,
+    Withheld,
+}
+
+fn read_inventory(
+    allowed_adapters: &[String],
+    synthesized_timing: SynthesizedTiming,
+) -> Result<
+    arcen_outputs::windows_topology::PhysicalOutputInventory,
+    crate::multi_monitor_gate::OutputInventoryError,
+> {
     use crate::multi_monitor_gate::OutputInventoryError;
 
     let report = probe().map_err(OutputInventoryError::Unreadable)?;
@@ -875,8 +919,8 @@ pub fn read_physical_output_inventory(
         .iter()
         .flat_map(|adapter| &adapter.outputs)
         .any(|output| output.attached_to_desktop);
-    let outputs =
-        inventory_outputs(report, allowed_adapters).map_err(OutputInventoryError::Unreadable)?;
+    let outputs = inventory_outputs(report, allowed_adapters, synthesized_timing)
+        .map_err(OutputInventoryError::Unreadable)?;
     if outputs.is_empty() {
         let message = format!(
             "no attached capture-capable outputs matched adapter filter {allowed_adapters:?}"
@@ -907,6 +951,7 @@ pub fn read_physical_output_inventory(
 fn inventory_outputs(
     report: HostCapabilityReport,
     allowed_adapters: &[String],
+    synthesized_timing: SynthesizedTiming,
 ) -> Result<Vec<arcen_outputs::windows_topology::AvailableOutput>, String> {
     use arcen_media::Rotation;
     use arcen_outputs::windows_topology::{AvailableOutput, OutputMode, OutputModeCapability};
@@ -914,11 +959,12 @@ fn inventory_outputs(
     // A custom timing comes with an EDID write, which NVIDIA permits only on
     // Quadro, RTX Pro and GRID GPUs: any other NVIDIA GPU (a GeForce) is
     // planned at the modes its outputs offer, as every other vendor's is.
-    let nvidia_inventory = report
-        .adapters
-        .iter()
-        .any(|adapter| adapter.vendor_id == 0x10de)
-        .then(crate::nvapi_inventory::inventory);
+    let nvidia_inventory = (synthesized_timing == SynthesizedTiming::Offered
+        && report
+            .adapters
+            .iter()
+            .any(|adapter| adapter.vendor_id == 0x10de))
+    .then(crate::nvapi_inventory::inventory);
     let mut outputs = Vec::new();
     for adapter in report.adapters {
         if adapter.d3d11_feature_level.is_none()
@@ -938,6 +984,17 @@ fn inventory_outputs(
             let target_id = output
                 .target_id
                 .ok_or_else(|| format!("{} has no CCD target id", output.device_name))?;
+            // The display path's own adapter: an indirect display (a virtual
+            // display driver) is rendered on, and listed by DXGI under, this
+            // GPU, while Windows' display configuration knows its path only
+            // under the indirect display adapter (#606).
+            let display_adapter_luid = output
+                .target_adapter_luid
+                .as_deref()
+                .map(parse_session_luid)
+                .transpose()?
+                .unwrap_or(adapter_luid);
+            let indirect = display_adapter_luid != adapter_luid;
             let global_index = output
                 .attached_global_index
                 .ok_or_else(|| format!("{} has no attached-output ordinal", output.device_name))?;
@@ -959,9 +1016,13 @@ fn inventory_outputs(
                     refresh_hz: mode.refresh_hz.max(1),
                 })
                 .collect::<Vec<_>>();
+            // NVIDIA synthesizes a timing only on a connector it drives
+            // itself, never on an indirect display it merely renders, and
+            // never on a virtual GPU's head (#609).
             let custom_timing = adapter.vendor_id == 0x10de
+                && !indirect
                 && nvidia_inventory.as_ref().is_some_and(|inventory| {
-                    crate::nvapi_headless::exact_edid_backend_permitted(
+                    crate::nvapi_headless::synthesized_timing_permitted(
                         inventory.as_ref().map_err(String::as_str),
                         adapter_luid,
                     )
@@ -991,8 +1052,9 @@ fn inventory_outputs(
                 arcen_outputs::WindowsCcdOutputKind::PhysicalPanel
             };
             outputs.push(AvailableOutput {
-                adapter_luid,
+                adapter_luid: display_adapter_luid,
                 target_id,
+                monitor_path: output.monitor_device_path.clone(),
                 adapter_output_index: output.adapter_output_index,
                 adapter_name: adapter.description.clone(),
                 global_index,
@@ -1288,6 +1350,7 @@ mod tests {
             edid_product_code_id: None,
             connector_instance: None,
             target_adapter_path: None,
+            target_adapter_luid: None,
             deskside_identity_sha256: None,
             deskside_edid_sha256: None,
             deskside_capture_sha256: None,
@@ -1317,5 +1380,119 @@ mod tests {
         ];
 
         assert_eq!(recommend(&adapters).unwrap().stable_id, "remote");
+    }
+    // #606: a virtual display driver's displays are rendered on a GPU and
+    // DXGI lists them under it, but Windows' display configuration knows
+    // their paths only under the indirect display adapter. The inventory
+    // names each output by its display path, with the monitor's device
+    // path, and plans it at the modes it lists.
+    #[test]
+    fn an_indirect_display_is_named_by_its_display_path_not_the_rendering_gpu() {
+        let output = |index: u32, target: u32, display_luid: Option<&str>| OutputCapability {
+            adapter_output_index: index,
+            attached_global_index: Some(index),
+            device_name: format!(r"\\.\DISPLAY{}", 14 + index),
+            attached_to_desktop: true,
+            primary: index == 0,
+            monitor_handle: "0x1".to_string(),
+            desktop_rect: RectCapability {
+                left: i32::try_from(index).unwrap() * 1_920,
+                top: 0,
+                width: 1_920,
+                height: 1_080,
+            },
+            current_mode: Some(ModeCapability {
+                width: 1_920,
+                height: 1_080,
+                refresh_hz: 60,
+            }),
+            supported_modes: vec![
+                ModeCapability {
+                    width: 1_920,
+                    height: 1_079,
+                    refresh_hz: 60,
+                },
+                ModeCapability {
+                    width: 1_920,
+                    height: 1_080,
+                    refresh_hz: 30,
+                },
+            ],
+            target_available: Some(true),
+            ccd_active: Some(true),
+            target_id: Some(target),
+            monitor_device_path: display_luid
+                .map(|_| format!(r"\\?\DISPLAY#MTT1337#1&28a6823a&0&UID{target}#{{e6f07b5f}}")),
+            monitor_friendly_name: None,
+            output_technology: None,
+            edid_manufacture_id: None,
+            edid_product_code_id: None,
+            connector_instance: None,
+            target_adapter_path: None,
+            target_adapter_luid: display_luid.map(str::to_string),
+            deskside_identity_sha256: None,
+            deskside_edid_sha256: None,
+            deskside_capture_sha256: None,
+        };
+        let report = HostCapabilityReport {
+            schema_version: 2,
+            topology_error: None,
+            nvenc_runtime_dll: false,
+            openh264_compiled: true,
+            vmware_resolution_tool: None,
+            adapters: vec![AdapterCapability {
+                stable_id: "gpu".to_string(),
+                device_path: None,
+                dxgi_index: 0,
+                description: "Render GPU".to_string(),
+                kind: AdapterKind::Hardware,
+                vendor_id: 0x8086,
+                device_id: 1,
+                subsystem_id: 1,
+                revision: 1,
+                dedicated_video_memory_bytes: 0,
+                shared_system_memory_bytes: 0,
+                session_luid: "00000000:13513edb".to_string(),
+                software: false,
+                d3d11_feature_level: Some("0xb000".to_string()),
+                d3d11_video_device: true,
+                direct_nvenc_candidate: false,
+                outputs: vec![
+                    output(0, 24_835, None),
+                    output(1, 256, Some("00000000:2ddf7c36")),
+                ],
+            }],
+            recommendation: None,
+            hypervisor_present: None,
+            firmware_sha256: None,
+            media_foundation_hardware: MediaFoundationHardwareReport::default(),
+        };
+
+        let outputs =
+            inventory_outputs(report, &[], SynthesizedTiming::Offered).expect("inventory");
+
+        let gpu = crate::nvapi::AdapterLuid {
+            low_part: 0x1351_3edb,
+            high_part: 0,
+        };
+        let indirect = crate::nvapi::AdapterLuid {
+            low_part: 0x2ddf_7c36,
+            high_part: 0,
+        };
+        assert_eq!(
+            (outputs[0].adapter_luid, outputs[0].target_id),
+            (gpu, 24_835)
+        );
+        assert_eq!(outputs[0].monitor_path, None);
+        assert_eq!(
+            (outputs[1].adapter_luid, outputs[1].target_id),
+            (indirect, 256)
+        );
+        assert!(outputs[1]
+            .monitor_path
+            .as_deref()
+            .is_some_and(|path| path.contains("UID256")));
+        assert_eq!(outputs[1].adapter_name, "Render GPU");
+        assert!(!outputs[1].mode_capability.requires_custom_timing());
     }
 }

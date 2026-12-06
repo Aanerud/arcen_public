@@ -588,6 +588,7 @@ mod tests {
                 high_part: 0,
             },
             target_id: u32::from(id),
+            monitor_path: None,
             adapter_output_index: u32::from(id),
             adapter_name: "Test Adapter".to_owned(),
             global_index: u32::from(id),

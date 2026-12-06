@@ -34,7 +34,7 @@
 //! frames over the existing reliable stream.
 
 use arcen_media::{SessionMonitorId, TopologyGeneration};
-use arcen_outputs::{start_all_or_rollback, RollbackFailure};
+use arcen_outputs::{start_all_concurrently_or_rollback, RollbackFailure};
 use arcen_protocol::messages::CursorMode;
 use arcen_protocol::{ChromaSubsampling, VideoCodec};
 use arcen_telemetry::CorrelationId;
@@ -499,7 +499,8 @@ pub struct StartedMonitorPipeline {
 
 /// Supervises one `capenc` worker per applied monitor for one session.
 ///
-/// Construction is atomic (see [`arcen_outputs::start_all_or_rollback`]); once built, every
+/// Construction is atomic and concurrent (see
+/// [`arcen_outputs::start_all_concurrently_or_rollback`]); once built, every
 /// pipeline in [`Self::routes`] is independently running and READY. A single
 /// monitor's transient failure must restart on the *same* output/backend
 /// binding it already started with — see [`decide_restart`] — never a hidden
@@ -543,7 +544,7 @@ impl MultiCapencSupervisor {
             return Err(MultiCapencStartError::CarrierNotYetEnabled);
         }
         let resolved = resolve_pipeline_specs(specs, fresh_inventory, template)?;
-        let pipelines = start_all_or_rollback(
+        let pipelines = start_all_concurrently_or_rollback(
             resolved,
             |pipeline| {
                 let session_monitor_id = pipeline.session_monitor_id;
@@ -615,6 +616,19 @@ impl MultiCapencSupervisor {
         )
         .await
         .map_err(|failure| {
+            for (index, (session_monitor_id, _, target_id, global_index, source)) in
+                failure.sibling_start_failures()
+            {
+                tracing::warn!(
+                    target: crate::logging::CAPENC,
+                    failure_index = index,
+                    session_monitor_id = session_monitor_id.get(),
+                    target_id,
+                    global_index,
+                    error = %source,
+                    "another monitor pipeline failed to start too"
+                );
+            }
             let failure_index = failure.index();
             let rollback_failures = failure.rollback_failures().to_vec();
             let (session_monitor_id, adapter_luid, target_id, global_index, source) =
@@ -788,6 +802,7 @@ mod tests {
             client_display_id: format!("display-{session_monitor_id}"),
             adapter_luid: luid(1),
             target_id,
+            monitor_path: None,
             adapter_output_index: target_id,
             adapter_name: "Test Adapter".to_owned(),
             global_index: target_id,
@@ -849,6 +864,7 @@ mod tests {
                 AvailableOutput {
                     adapter_luid: monitor.adapter_luid,
                     target_id: monitor.target_id,
+                    monitor_path: None,
                     adapter_output_index: global_index,
                     adapter_name: monitor.adapter_name.clone(),
                     global_index,
@@ -1175,6 +1191,7 @@ mod tests {
             AvailableOutput {
                 adapter_luid: luid(1),
                 target_id: 0,
+                monitor_path: None,
                 adapter_output_index: 0,
                 adapter_name: "NVIDIA GeForce RTX 4090".to_owned(),
                 global_index: 0,
@@ -1200,6 +1217,7 @@ mod tests {
             AvailableOutput {
                 adapter_luid: luid(2),
                 target_id: 0,
+                monitor_path: None,
                 adapter_output_index: 0,
                 adapter_name: "NVIDIA GeForce RTX 4090".to_owned(),
                 global_index: 1,
@@ -1238,6 +1256,7 @@ mod tests {
         let outputs = vec![AvailableOutput {
             adapter_luid: luid(1),
             target_id: 0,
+            monitor_path: None,
             adapter_output_index: 0,
             adapter_name: "Test Adapter".to_owned(),
             global_index: 0,
@@ -1341,7 +1360,7 @@ mod tests {
         ];
         let shutdown_calls: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let shutdown_calls_for_closure = Arc::clone(&shutdown_calls);
-        let result = start_all_or_rollback(
+        let result = start_all_concurrently_or_rollback(
             resolved,
             |pipeline| {
                 let output_index = pipeline.selector.global_index;
@@ -1379,7 +1398,7 @@ mod tests {
             let attempts_for_spawn = Arc::clone(&attempts);
             let shutdowns: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
             let shutdowns_for_closure = Arc::clone(&shutdowns);
-            let result = start_all_or_rollback(
+            let result = start_all_concurrently_or_rollback(
                 vec![
                     resolved_pipeline(1, luid(1), 0, 0),
                     resolved_pipeline(2, luid(1), 1, 1),
@@ -1410,15 +1429,17 @@ mod tests {
 
             let failure = result.expect_err("selected pipeline must fail");
             assert_eq!(failure.index(), failure_index as usize);
-            assert_eq!(failure.started(), failure_index as usize);
+            assert_eq!(failure.started(), 3);
             assert_eq!(failure.start_error(), &"boom");
-            assert_eq!(
-                *attempts.lock().expect("lock"),
-                (0..=failure_index).collect::<Vec<_>>()
-            );
+            // Every display's engine starts at once (#609), and every one
+            // that started is stopped again, in reverse order.
+            assert_eq!(*attempts.lock().expect("lock"), (0..4).collect::<Vec<_>>());
             assert_eq!(
                 *shutdowns.lock().expect("lock"),
-                (0..failure_index).rev().collect::<Vec<_>>()
+                (0..4)
+                    .rev()
+                    .filter(|index| *index != failure_index)
+                    .collect::<Vec<_>>()
             );
         }
     }
@@ -1429,7 +1450,7 @@ mod tests {
             resolved_pipeline(1, luid(1), 0, 0),
             resolved_pipeline(2, luid(1), 1, 1),
         ];
-        let result = start_all_or_rollback(
+        let result = start_all_concurrently_or_rollback(
             resolved,
             |pipeline| async move { Ok::<_, &str>(FakeHandle(pipeline.selector.global_index)) },
             |_handle: FakeHandle| async move { Ok::<(), &str>(()) },
@@ -1443,7 +1464,7 @@ mod tests {
     async fn shared_atomic_start_preserves_primary_and_every_rollback_error() {
         let shutdowns: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let shutdowns_for_closure = Arc::clone(&shutdowns);
-        let result = start_all_or_rollback(
+        let result = start_all_concurrently_or_rollback(
             vec![
                 resolved_pipeline(1, luid(1), 0, 0),
                 resolved_pipeline(2, luid(1), 1, 1),
@@ -1542,6 +1563,7 @@ mod tests {
                 client_display_id: format!("live-display-{index}"),
                 adapter_luid: output.adapter_luid,
                 target_id: output.target_id,
+                monitor_path: None,
                 adapter_output_index: output.adapter_output_index,
                 adapter_name: output.adapter_name.clone(),
                 global_index: output.global_index,

@@ -614,8 +614,7 @@ fn specs_for_hardware_count(
     let mut priority = topology.monitors.iter().enumerate().collect::<Vec<_>>();
     priority.sort_by_key(|(index, monitor)| {
         let intent = quality_intent(monitor, quality_intents);
-        let requires_hardware =
-            intent.is_full_color() || !software_geometry_supported(monitor.width, monitor.height);
+        let requires_hardware = intent.is_full_color() || !software_stream_supported(monitor);
         (
             !requires_hardware,
             !intent.is_full_color(),
@@ -661,11 +660,12 @@ fn specs_for_hardware_count(
                 },
             );
         }
-        if !software_geometry_supported(monitor.width, monitor.height) {
+        if !software_stream_supported(monitor) {
+            let (width, height) = monitor.stream_size();
             return Err(WindowsEncoderAdmissionError::SoftwareGeometryUnsupported {
                 monitor_id: monitor.session_monitor_id.get(),
-                width: monitor.width,
-                height: monitor.height,
+                width,
+                height,
             });
         }
         spec.set_media_policy(
@@ -675,6 +675,18 @@ fn specs_for_hardware_count(
         );
     }
     Ok(specs)
+}
+
+/// Whether OpenH264 encodes this monitor's stream: its desktop padded to
+/// even ([`WindowsMonitorPlan::stream_size`], #499), never the odd desktop
+/// itself.
+///
+/// [`WindowsMonitorPlan::stream_size`]: arcen_outputs::windows_topology::WindowsMonitorPlan::stream_size
+fn software_stream_supported(
+    monitor: &arcen_outputs::windows_topology::WindowsMonitorPlan,
+) -> bool {
+    let (width, height) = monitor.stream_size();
+    software_geometry_supported(width, height)
 }
 
 fn software_geometry_supported(width: u32, height: u32) -> bool {
@@ -702,7 +714,10 @@ fn candidate_from_specs(
             .ok_or(WindowsEncoderAdmissionError::MissingPipelineSpec {
                 monitor_id: monitor.session_monitor_id.get(),
             })?;
-        if spec.width != monitor.width || spec.height != monitor.height {
+        // The pipeline encodes the stream, which pads an odd desktop to even
+        // (#499); comparing it with the desktop refused every display a line
+        // short (#605).
+        if (spec.width, spec.height) != monitor.stream_size() {
             return Err(WindowsEncoderAdmissionError::PipelineGeometryMismatch {
                 monitor_id: monitor.session_monitor_id.get(),
             });
@@ -822,6 +837,7 @@ mod tests {
                 high_part: 0x5060_7080,
             },
             target_id,
+            monitor_path: None,
             adapter_output_index: target_id,
             adapter_name: adapter_name.to_owned(),
             global_index: target_id,
@@ -985,6 +1001,51 @@ mod tests {
             Some(ChromaSubsampling::Yuv420)
         );
         assert_eq!(eight_bit.sets[0].specs[0].chroma_reason, None);
+    }
+
+    // #605: a display whose own mode is a line short (a dummy plug's
+    // 1920x1079, #499) is captured and encoded as its even-padded stream.
+    // Admission compared that stream with the odd desktop and refused every
+    // such session with "pipeline geometry differs from the topology plan".
+    #[test]
+    fn a_display_a_line_short_is_admitted_at_its_padded_stream() {
+        let mut topology = topology("Approved GPU");
+        for monitor in &mut topology.monitors {
+            monitor.width = 1_920;
+            monitor.height = 1_080;
+            monitor.mode_width = 1_920;
+            monitor.mode_height = 1_080;
+        }
+        topology.monitors[1].x = 1_920;
+        topology.monitors[1].height = 1_079;
+        topology.monitors[1].mode_height = 1_079;
+        topology.desktop_width = 3_840;
+        topology.desktop_height = 1_080;
+        let standard = BTreeMap::new();
+        for (fallback, encoder) in [
+            (false, EncoderRequest::NativeNvenc),
+            (true, EncoderRequest::SoftwareH264),
+        ] {
+            let plan = plan_encoder_sets(
+                &topology,
+                &template(),
+                &standard,
+                &["approved gpu".to_owned()],
+                fallback.then_some(1),
+                fallback,
+            )
+            .expect("a line-short display is admitted");
+            let set = plan.sets.last().expect("a candidate");
+            let spec = set
+                .specs
+                .iter()
+                .find(|spec| spec.session_monitor_id == sid(2))
+                .expect("spec");
+            assert_eq!((spec.width, spec.height), (1_920, 1_080));
+            if fallback {
+                assert!(set.specs.iter().any(|spec| spec.encoder == Some(encoder)));
+            }
+        }
     }
 
     #[test]

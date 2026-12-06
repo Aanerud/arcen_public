@@ -41,6 +41,11 @@ pub(crate) const PRIVACY_JOURNAL: &str = "/run/arcen/console-privacy.json";
 /// may bring forward or unlock (S4b), so a Pier that lost its launcher
 /// locks it.
 pub(crate) const WAYLAND_JOIN_JOURNAL: &str = "/run/arcen/console-wayland-join.json";
+/// The record of a stranded login screen's replacement in progress (#622,
+/// shared `login_screen::ReplacementRecord`): a Pier stopped mid-way (a
+/// restart, an upgrade, a crash) finishes it at its next start.
+pub(crate) const LOGIN_SCREEN_REPLACEMENT_JOURNAL: &str =
+    "/run/arcen/login-screen-replacement.json";
 /// How long a remote-first sign-in may take from token to a running
 /// session of the user.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,6 +72,11 @@ const LOGIN_SCREEN_BRING_ATTEMPTS: u32 = 2;
 /// dialog listens; one that started a moment ago may not yet. While the
 /// token is unspent it is given again after this long.
 const TOKEN_RESEND_AFTER: Duration = Duration::from_secs(5);
+/// How long a login screen that dropped a sign-in is given to fail the
+/// conversation it restarted with the spent token, show the failure and
+/// reset (GNOME shows a message for about a second, then starts over),
+/// before it is handed the sign-in again.
+const HAND_AGAIN_AFTER: Duration = Duration::from_secs(3);
 const TOKEN_RESENDS: u32 = 3;
 /// How often the Pier looks for a login screen left without its terminal.
 const LOGIN_SCREEN_WATCH_TICK: Duration = Duration::from_secs(2);
@@ -3244,13 +3254,23 @@ pub(crate) async fn guard_unsecured_console() {
 /// waiting for its terminal after a session ended (no X server, no shell,
 /// nothing in front of the seat) is brought there, so the person at the
 /// desk gets the login screen back; one GDM finished but processes it left
-/// behind still keep is ended (#569). Only while no console launcher runs
-/// (a sign-in brings it there itself).
+/// behind still keep is ended (#569); one stranded on its own terminal
+/// after a desktop that shared it ended (not active, its input paused) is
+/// replaced by a new one (#616). Only while no console launcher runs (a
+/// sign-in brings it there itself).
 pub(crate) async fn guard_login_screen() {
     let mut tick = tokio::time::interval(LOGIN_SCREEN_WATCH_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watch = model::login_screen::StalledLoginScreens::default();
+    let mut stranded = model::login_screen::StrandedLoginScreens::default();
     let mut lingering = model::login_screen::LingeringLoginScreens::default();
+    // A replacement the previous Pier did not finish (stopped or killed
+    // mid-way, #622) is finished first, before any sign-in.
+    {
+        let gate = std::sync::Arc::clone(&CONSOLE_GATE).lock_owned().await;
+        finish_interrupted_replacement(&mut stranded).await;
+        drop(gate);
+    }
     loop {
         tick.tick().await;
         let Ok(gate) = std::sync::Arc::clone(&CONSOLE_GATE).try_lock_owned() else {
@@ -3292,6 +3312,9 @@ pub(crate) async fn guard_login_screen() {
             std::time::Instant::now(),
         ) {
             let activated = activate_session(&id).await;
+            // The Pier brought it there: never taken for the console
+            // recovering by itself.
+            stranded.activated(&id);
             // A display manager fault: recorded at every profile.
             tracing::error!(
                 target: target::SESSION,
@@ -3301,8 +3324,489 @@ pub(crate) async fn guard_login_screen() {
                 "the login screen was left waiting for its terminal after a session ended (GDM's switch was lost); it is brought there"
             );
         }
+        // The console is not read again in between: a login screen brought
+        // to its terminal just now is in front at the next look.
+        else if let Some(action) = stranded.observe(
+            &sessions,
+            &without_shell,
+            foreground_vt,
+            // Read only for a login screen that is due.
+            || super::login_session::console_host().login_screen,
+            std::time::Instant::now(),
+        ) {
+            match action {
+                model::login_screen::StrandedAction::Replace(replacement) => {
+                    // The desk had no usable login screen: recorded at every
+                    // profile.
+                    tracing::error!(
+                        target: target::SESSION,
+                        greeter_session = replacement.greeter(),
+                        vt = replacement.vt(),
+                        attempt = stranded.attempts(replacement.greeter()),
+                        "the login screen was left on its terminal without the console after a desktop that shared the terminal ended (not active, its input paused); it is replaced by a new one"
+                    );
+                    // Console sign-ins wait meanwhile: the gate is held.
+                    let (outcome, request) = replace_stranded_login_screen(replacement).await;
+                    if let Some(failure) = stranded.finished(&outcome, request) {
+                        tracing::error!(
+                            target: target::SESSION,
+                            reason = failure.label(),
+                            failed_in_a_row = model::login_screen::MAX_FAILED_REPLACEMENTS,
+                            "stranded login screens are no longer replaced: the last replacements in a row brought no login screen back; the Pier tries again after somebody signs in"
+                        );
+                    }
+                }
+                model::login_screen::StrandedAction::Leave { greeter, reason } => {
+                    // ADR 0025 §8: no login screen is asked of GDM here, so
+                    // none is ended. Recorded at every profile.
+                    tracing::error!(
+                        target: target::SESSION,
+                        greeter_session = %greeter,
+                        login_screen = reason.label(),
+                        "the login screen was left on its terminal without the console after a desktop that shared the terminal ended, but GDM's login screen is not this workstation's sign-in (another product runs it), so it is left as it is"
+                    );
+                }
+            }
+        }
         drop(gate);
     }
+}
+
+/// Finishes a stranded login screen's replacement that a stopped Pier left
+/// behind (#622): its journal says the Pier ended the login screen, and the
+/// console may be on the spare terminal or without any login screen. The
+/// shared `login_screen::after_interruption` decides from the console as
+/// it is now; nobody who moved it, and nobody in front, is touched.
+async fn finish_interrupted_replacement(stranded: &mut model::login_screen::StrandedLoginScreens) {
+    use model::login_screen::InterruptedReplacement;
+
+    let Some(bytes) = read_root_journal(Path::new(LOGIN_SCREEN_REPLACEMENT_JOURNAL)) else {
+        return;
+    };
+    let Some(record) = serde_json::from_slice::<model::login_screen::ReplacementRecord>(&bytes)
+        .ok()
+        .and_then(model::login_screen::ReplacementRecord::validated)
+    else {
+        tracing::warn!(
+            target: target::SESSION,
+            journal = LOGIN_SCREEN_REPLACEMENT_JOURNAL,
+            "the login screen replacement's journal is not one Arcen wrote; it is removed"
+        );
+        remove_replacement_journal();
+        return;
+    };
+    // logind may still be starting with the Pier: asked a few times.
+    let mut read = read_sessions().await;
+    for _ in 0..20 {
+        if read.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        read = read_sessions().await;
+    }
+    let Ok(sessions) = read else {
+        // Kept for the next start: nothing is decided on an unread console.
+        tracing::error!(
+            target: target::SESSION,
+            greeter_session = %record.greeter,
+            "a login screen replacement the Pier did not finish is not finished now: logind's sessions could not be read"
+        );
+        return;
+    };
+    let foreground = foreground_vt();
+    let login_screen = super::login_session::console_host().login_screen;
+    match model::login_screen::after_interruption(&record, &sessions, foreground, login_screen) {
+        InterruptedReplacement::Settled(reason) => {
+            tracing::info!(
+                target: target::SESSION,
+                greeter_session = %record.greeter,
+                reason = reason.label(),
+                foreground_vt = foreground,
+                "a login screen replacement the Pier did not finish needs nothing more"
+            );
+            remove_replacement_journal();
+        }
+        InterruptedReplacement::ReturnOnly { spare, back } => {
+            let home = return_from_spare(spare, back).await;
+            // The desk was left on the spare terminal: recorded at every
+            // profile.
+            tracing::error!(
+                target: target::SESSION,
+                greeter_session = %record.greeter,
+                spare_vt = spare,
+                vt = back,
+                returned = home,
+                login_screen = login_screen.token(),
+                "the Pier stopped during a login screen replacement and left the console on its spare terminal; it is switched back"
+            );
+            remove_replacement_journal();
+        }
+        InterruptedReplacement::Resume(replacement) => {
+            // Recorded at every profile.
+            tracing::error!(
+                target: target::SESSION,
+                greeter_session = %record.greeter,
+                foreground_vt = foreground,
+                resumes = replacement.record().resumes,
+                "the Pier stopped during a login screen replacement and left the console without a login screen; the replacement is finished now"
+            );
+            if let Err(error) = write_replacement_journal(&replacement.record()) {
+                tracing::error!(target: target::SESSION, %error, "the login screen replacement's journal could not be written");
+            }
+            let (outcome, request) = replace_stranded_login_screen(replacement).await;
+            if let Some(failure) = stranded.finished(&outcome, request) {
+                tracing::error!(
+                    target: target::SESSION,
+                    reason = failure.label(),
+                    "stranded login screens are no longer replaced: the last replacements in a row brought no login screen back; the Pier tries again after somebody signs in"
+                );
+            }
+        }
+    }
+}
+
+fn write_replacement_journal(
+    record: &model::login_screen::ReplacementRecord,
+) -> Result<(), String> {
+    let text = serde_json::to_vec(record).map_err(|error| error.to_string())?;
+    write_root_journal(Path::new(LOGIN_SCREEN_REPLACEMENT_JOURNAL), &text)
+        .map_err(|error| format!("login screen replacement journal: {error}"))
+}
+
+fn remove_replacement_journal() {
+    let _ = std::fs::remove_file(LOGIN_SCREEN_REPLACEMENT_JOURNAL);
+}
+
+/// Replaces a login screen stranded on its own terminal (#616), as the
+/// shared [`model::login_screen::LoginScreenReplacement`] decides: its
+/// session is ended through logind, and the console is switched through a
+/// spare terminal and back; GDM then puts a new login screen on its
+/// initial terminal. Bounded by `REPLACEMENT_BUDGET`; every step is
+/// re-decided from a fresh read, so nobody who came in front meanwhile is
+/// switched away.
+async fn replace_stranded_login_screen(
+    mut replacement: model::login_screen::LoginScreenReplacement,
+) -> (model::login_screen::ReplacementOutcome, Option<Vec<String>>) {
+    let finished = run_replacement(&mut replacement).await;
+    // Only a replacement that ran to its end forgets its journal: one the
+    // Pier's stop cancelled keeps it for the next start (#622).
+    remove_replacement_journal();
+    (finished, replacement.request())
+}
+
+async fn run_replacement(
+    replacement: &mut model::login_screen::LoginScreenReplacement,
+) -> model::login_screen::ReplacementOutcome {
+    use model::login_screen::{
+        ReplacementAbandon, ReplacementFailure, ReplacementOutcome, ReplacementStep,
+    };
+
+    let greeter = replacement.greeter().to_owned();
+    let deadline = tokio::time::Instant::now() + model::login_screen::REPLACEMENT_BUDGET;
+    while tokio::time::Instant::now() < deadline {
+        // Nothing is ended or switched on a console logind cannot describe.
+        let Ok(sessions) = read_sessions().await else {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        match replacement.next(&sessions, foreground_vt(), std::time::Instant::now()) {
+            ReplacementStep::End(id) => {
+                // Journalled first: a Pier stopped from here on leaves a
+                // console its next start finishes (#622). Nothing is ended
+                // that could not be.
+                if let Err(error) = write_replacement_journal(&replacement.record()) {
+                    tracing::error!(
+                        target: target::SESSION,
+                        greeter_session = %id,
+                        %error,
+                        "the stranded login screen is not replaced: its replacement could not be journalled"
+                    );
+                    return ReplacementOutcome::Left;
+                }
+                let asked = terminate_login_screen(&id).await;
+                tracing::info!(
+                    target: target::SESSION,
+                    greeter_session = %id,
+                    asked,
+                    "the stranded login screen's session is ended"
+                );
+            }
+            ReplacementStep::Wait => tokio::time::sleep(Duration::from_millis(250)).await,
+            ReplacementStep::SwitchThrough { spare, back } => {
+                let (away, dwell, home) = switch_through_spare(spare, back).await;
+                if home {
+                    tracing::info!(
+                        target: target::SESSION,
+                        spare_vt = spare,
+                        vt = back,
+                        switched_away = away,
+                        dwell_ms = u64::try_from(dwell.as_millis()).unwrap_or(u64::MAX),
+                        "the console was switched through a spare terminal so GDM puts a new login screen on its terminal"
+                    );
+                } else {
+                    tracing::error!(
+                        target: target::SESSION,
+                        spare_vt = spare,
+                        vt = back,
+                        foreground_vt = foreground_vt(),
+                        "the console could not be switched back to the login screen's terminal"
+                    );
+                    return ReplacementOutcome::Failed(ReplacementFailure::SwitchBack);
+                }
+            }
+            ReplacementStep::Done(id) => {
+                // A sign-in that follows finds its shell listening.
+                let uid = sessions
+                    .iter()
+                    .find(|fact| fact.id == id)
+                    .map_or(0, |fact| fact.uid);
+                while tokio::time::Instant::now() < deadline
+                    && session_processes(&id, uid).is_empty()
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                tracing::info!(
+                    target: target::SESSION,
+                    replaced = %greeter,
+                    greeter_session = %id,
+                    shell_running = !session_processes(&id, uid).is_empty(),
+                    "a new login screen is in front of the console, with its input"
+                );
+                return ReplacementOutcome::Replaced(id);
+            }
+            ReplacementStep::Return { spare, back } => {
+                let home = return_from_spare(spare, back).await;
+                tracing::info!(
+                    target: target::SESSION,
+                    spare_vt = spare,
+                    vt = back,
+                    returned = home,
+                    "the console was switched back from the spare terminal so GDM puts a new login screen on its terminal"
+                );
+                if !home {
+                    return ReplacementOutcome::Failed(ReplacementFailure::SwitchBack);
+                }
+            }
+            ReplacementStep::AskDisplayManager => {
+                // Read again just before the request: another product may
+                // have taken the sign-in over meanwhile (ADR 0025 §8).
+                let login_screen = super::login_session::console_host().login_screen;
+                if login_screen.may_ask_for_login_screen() {
+                    let asked = switch_to_login_screen().await;
+                    // The switches did not bring GDM's login screen back:
+                    // recorded at every profile.
+                    tracing::error!(
+                        target: target::SESSION,
+                        greeter_session = %greeter,
+                        asked,
+                        "no login screen came back after the console was switched through a spare terminal; GDM is asked for one"
+                    );
+                } else {
+                    tracing::error!(
+                        target: target::SESSION,
+                        greeter_session = %greeter,
+                        login_screen = login_screen.token(),
+                        "no login screen came back after the console was switched through a spare terminal, and GDM's login screen is no longer this workstation's sign-in, so GDM is not asked for one"
+                    );
+                }
+            }
+            ReplacementStep::Abandon(reason) => {
+                if replacement.ended() {
+                    // The stranded login screen was ended and nothing took
+                    // its place: the desk has no login screen.
+                    tracing::error!(
+                        target: target::SESSION,
+                        greeter_session = %greeter,
+                        reason = reason.label(),
+                        foreground_vt = foreground_vt(),
+                        "the stranded login screen was ended but no new login screen came to the front; the desk has none until GDM starts one"
+                    );
+                } else if reason == ReplacementAbandon::NoLoginScreen {
+                    tracing::error!(
+                        target: target::SESSION,
+                        greeter_session = %greeter,
+                        reason = reason.label(),
+                        foreground_vt = foreground_vt(),
+                        "the stranded login screen went away by itself and no login screen came back; GDM is not asked for one by this replacement"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: target::SESSION,
+                        greeter_session = %greeter,
+                        reason = reason.label(),
+                        foreground_vt = foreground_vt(),
+                        "the stranded login screen's replacement left the console as it is"
+                    );
+                }
+                let outcome = if reason == ReplacementAbandon::NoLoginScreen {
+                    ReplacementOutcome::Failed(ReplacementFailure::NoLoginScreen)
+                } else {
+                    ReplacementOutcome::Left
+                };
+                return outcome;
+            }
+        }
+    }
+    // A display manager fault: recorded at every profile.
+    tracing::error!(
+        target: target::SESSION,
+        greeter_session = %greeter,
+        ended = replacement.ended(),
+        foreground_vt = foreground_vt(),
+        "no new login screen came to the front of the console in time"
+    );
+    ReplacementOutcome::Failed(ReplacementFailure::TimedOut)
+}
+
+/// Switches the console to `spare`, keeps it there until the shared
+/// `spare_dwell_over` says GDM had time to see it (logind showing the
+/// switch, never less than the minimum dwell), then back to `back`, and
+/// frees the spare terminal. Returns whether it reached the spare
+/// terminal, how long it stayed, and whether `back` is in front again.
+async fn switch_through_spare(spare: u32, back: u32) -> (bool, Duration, bool) {
+    use crate::display::console_vt;
+
+    let before = seat_active_session().await.unwrap_or_default();
+    // A stop from here on (the task is dropped) still gives the console
+    // back (#622).
+    let guard = SpareTerminalReturn::arm(spare, back);
+    // Each switch is bounded by `STRANDED_SWITCH_WAIT`.
+    #[allow(clippy::disallowed_methods)]
+    let away =
+        tokio::task::spawn_blocking(move || console_vt::activate(spare, STRANDED_SWITCH_WAIT))
+            .await
+            .unwrap_or(false);
+    let on_spare = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = seat_active_session().await;
+        if model::login_screen::spare_dwell_over(on_spare.elapsed(), &before, now.as_deref()) {
+            break;
+        }
+    }
+    let dwell = on_spare.elapsed();
+    // Back whatever happened, so the desk is never left on the spare
+    // terminal; unless somebody switched the console elsewhere meanwhile.
+    #[allow(clippy::disallowed_methods)]
+    let home = tokio::task::spawn_blocking(move || {
+        let now = console_vt::foreground();
+        if away && now != Some(spare) {
+            console_vt::disallocate(spare);
+            return now == Some(back);
+        }
+        give_back_from_spare(spare, back)
+    })
+    .await
+    .unwrap_or(false);
+    guard.disarm();
+    (away, dwell, home)
+}
+
+/// Switches the console back to `back` when `spare` is in front (twice at
+/// most, each bounded), and frees `spare`. Whether `back` is in front.
+fn give_back_from_spare(spare: u32, back: u32) -> bool {
+    use crate::display::console_vt;
+
+    if console_vt::foreground() != Some(spare) {
+        return console_vt::foreground() == Some(back);
+    }
+    let home = console_vt::activate(back, STRANDED_SWITCH_WAIT)
+        || console_vt::activate(back, STRANDED_SWITCH_WAIT);
+    console_vt::disallocate(spare);
+    home
+}
+
+/// [`give_back_from_spare`] off the runtime.
+async fn return_from_spare(spare: u32, back: u32) -> bool {
+    // Each switch is bounded by `STRANDED_SWITCH_WAIT`.
+    #[allow(clippy::disallowed_methods)]
+    let home = tokio::task::spawn_blocking(move || give_back_from_spare(spare, back))
+        .await
+        .unwrap_or(false);
+    home
+}
+
+/// Gives the console back from the spare terminal when a replacement is
+/// dropped mid-switch: the Pier is stopping (SIGTERM, `systemctl stop` or
+/// `restart`, an upgrade) and its runtime cancels the watch (#622). Bounded;
+/// a console somebody switched elsewhere is left alone. A Pier that is
+/// killed leaves this to its next start, from the journal.
+struct SpareTerminalReturn {
+    spare: u32,
+    back: u32,
+    armed: bool,
+}
+
+/// How long a dropped replacement waits for a switch to the spare terminal
+/// it asked for to land before it gives the console back.
+const SPARE_RETURN_SETTLE: Duration = Duration::from_millis(500);
+
+impl SpareTerminalReturn {
+    const fn arm(spare: u32, back: u32) -> Self {
+        Self {
+            spare,
+            back,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SpareTerminalReturn {
+    fn drop(&mut self) {
+        use crate::display::console_vt;
+
+        if !self.armed {
+            return;
+        }
+        // A switch to the spare terminal may still be landing.
+        let deadline = std::time::Instant::now() + SPARE_RETURN_SETTLE;
+        while console_vt::foreground() != Some(self.spare) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if console_vt::foreground() == Some(self.spare) {
+            let home = give_back_from_spare(self.spare, self.back);
+            tracing::warn!(
+                target: target::SESSION,
+                spare_vt = self.spare,
+                vt = self.back,
+                returned = home,
+                "the Pier stopped during a login screen replacement; the console is switched back from the spare terminal"
+            );
+        }
+    }
+}
+
+/// The console seat's active session as logind reports it (empty: none),
+/// `None` when logind did not answer.
+async fn seat_active_session() -> Option<String> {
+    let mut show = Command::new(LOGINCTL);
+    show.args([
+        "show-seat",
+        model::CONSOLE_SEAT,
+        "--property=ActiveSession",
+        "--value",
+    ]);
+    let output = bounded_output(show).await?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// How long one switch of a stranded login screen's replacement waits for
+/// its terminal to be in front.
+const STRANDED_SWITCH_WAIT: Duration = Duration::from_secs(2);
+
+/// Asks logind to end the login screen session `greeter_session`
+/// (`TerminateSession`), whose X server lost its terminal.
+async fn terminate_login_screen(greeter_session: &str) -> bool {
+    if !safe_session_id(greeter_session) {
+        return false;
+    }
+    let mut terminate = Command::new(LOGINCTL);
+    terminate.args(["terminate-session", greeter_session]);
+    bounded_output(terminate).await.is_some()
 }
 
 /// The virtual terminal in front (`/sys/class/tty/tty0/active`), 0 unknown.
@@ -3734,6 +4238,24 @@ impl Drop for TokenSender {
     }
 }
 
+/// Issues a one-time token for `username`/`uid` and writes its record.
+fn issue_token(username: &str, uid: u32) -> Result<(String, PathBuf), ConsoleRefusal> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let record = greeter_token::GreeterTokenRecord::issue(username, uid, now)
+        .ok_or(ConsoleRefusal::SignInUnavailable)?;
+    let mut bytes = [0_u8; greeter_token::TOKEN_BYTES];
+    getrandom::getrandom(&mut bytes).map_err(|_| ConsoleRefusal::SignInUnavailable)?;
+    let token = greeter_token::token_text(&bytes);
+    bytes.fill(0);
+    let record_path = write_record(&token, &record).map_err(|error| {
+        tracing::error!(target: target::SESSION, %error, "the one-time sign-in record could not be written");
+        ConsoleRefusal::SignInUnavailable
+    })?;
+    Ok((token, record_path))
+}
+
 /// Completes a remote-first sign-in through GDM's login screen and returns
 /// the session it started (or, when the user already had one GDM started,
 /// resumed). The caller proved the user's password with its own PAM
@@ -3754,26 +4276,18 @@ pub(crate) async fn sign_in_through_greeter(
     if let Some(refusal) = domain_refusal(username, greeter_token::PAM_SERVICE).await {
         return Err(refusal);
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let record = greeter_token::GreeterTokenRecord::issue(username, uid, now)
-        .ok_or(ConsoleRefusal::SignInUnavailable)?;
-    let mut bytes = [0_u8; greeter_token::TOKEN_BYTES];
-    getrandom::getrandom(&mut bytes).map_err(|_| ConsoleRefusal::SignInUnavailable)?;
-    let token = greeter_token::token_text(&bytes);
-    bytes.fill(0);
-    let record_path = write_record(&token, &record).map_err(|error| {
-        tracing::error!(target: target::SESSION, %error, "the one-time sign-in record could not be written");
-        ConsoleRefusal::SignInUnavailable
-    })?;
+    let (mut token, mut record_path) = issue_token(username, uid)?;
     struct Spend(PathBuf);
     impl Drop for Spend {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    let _spend = Spend(record_path.clone());
+    let mut spend = Spend(record_path.clone());
+    // Whether the login screen was in front when it was handed the
+    // sign-in: one that comes to the front afterwards restarts its
+    // conversation (`model::sign_in_dropped_by_login_screen`).
+    let mut hand_over = model::GreeterHandOver::new(&read_sessions().await, greeter_session);
     let sender = TokenSender::new(greeter_session).await.map_err(|error| {
         tracing::error!(target: target::SESSION, %error, "the login screen could not be given the sign-in");
         ConsoleRefusal::SignInUnavailable
@@ -3841,6 +4355,51 @@ pub(crate) async fn sign_in_through_greeter(
             );
             return Ok(session.id.clone());
         }
+        // The login screen came to the front after it took the sign-in and
+        // restarted its conversation, which stopped the session's start
+        // (#599): it is in front now and is handed the sign-in once more,
+        // with a new one-time token for the password the Pier already
+        // checked.
+        if hand_over.hand_again(&sessions, uid, greeter_session, spent_logged) {
+            tracing::warn!(
+                target: target::SESSION,
+                greeter_session,
+                "the login screen came to the front after it took the sign-in and dropped it (GNOME restarts its sign-in when its session becomes active); it is handed the sign-in again"
+            );
+            // Its restarted conversation presents the spent token first.
+            tokio::time::sleep(HAND_AGAIN_AFTER).await;
+            // The first token is spent: a session its conversation opens
+            // late is locked on every way out from here (#615).
+            (token, record_path) = match issue_token(username, uid) {
+                Ok(issued) => issued,
+                Err(refusal) => {
+                    if hand_over.any_token_spent(false) {
+                        lock_late_console_session(uid).await;
+                    }
+                    return Err(refusal);
+                }
+            };
+            spend = Spend(record_path.clone());
+            spent_logged = false;
+            resends = 0;
+            sent_at = tokio::time::Instant::now();
+            match sender.send(&token, Some(&record_path)).await {
+                Ok(connections) => tracing::info!(
+                    target: target::SESSION,
+                    connections,
+                    "remote-first sign-in handed to the login screen again (one-time token)"
+                ),
+                Err(error) => {
+                    tracing::error!(target: target::SESSION, %error, "the login screen could not be given the sign-in again");
+                    drop(spend);
+                    if hand_over.any_token_spent(false) {
+                        lock_late_console_session(uid).await;
+                    }
+                    return Err(ConsoleRefusal::SignInUnavailable);
+                }
+            }
+            continue;
+        }
         // GDM put a new login screen in front of the session before it was
         // ever shown: bring it forward (the desk's input is already off).
         if let model::SignInSettlement::BringForward(id) =
@@ -3863,36 +4422,44 @@ pub(crate) async fn sign_in_through_greeter(
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let token_spent = !record_path.exists();
+    // A first token spent before the sign-in was handed again counts too:
+    // its conversation's session may still appear.
+    let token_spent = hand_over.any_token_spent(!record_path.exists());
     tracing::error!(
         target: target::SESSION,
         token_spent,
         "the login screen did not start the session in time"
     );
     if token_spent {
-        // GDM may still finish the sign-in: a session that appears late is
-        // locked, never left open at the desk.
-        let late = tokio::time::Instant::now() + SIGN_IN_TIMEOUT;
-        while tokio::time::Instant::now() < late {
-            if let Some(session) = read_sessions()
-                .await
-                .into_iter()
-                .flatten()
-                .find(|session| session.uid == uid && session.is_console_desktop())
-            {
-                let locked = secure_session(&session.id).await;
-                tracing::warn!(
-                    target: target::SESSION,
-                    session_id = %session.id,
-                    locked,
-                    "the late console session is locked"
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        lock_late_console_session(uid).await;
     }
+    drop(spend);
     Err(ConsoleRefusal::SignInFailed)
+}
+
+/// A remote-first sign-in that ends without its session after a token was
+/// spent: GDM may still finish it, so a session of `uid`'s that appears
+/// within `SIGN_IN_TIMEOUT` is locked, never left open at the desk.
+async fn lock_late_console_session(uid: u32) {
+    let late = tokio::time::Instant::now() + SIGN_IN_TIMEOUT;
+    while tokio::time::Instant::now() < late {
+        if let Some(session) = read_sessions()
+            .await
+            .into_iter()
+            .flatten()
+            .find(|session| session.uid == uid && session.is_console_desktop())
+        {
+            let locked = secure_session(&session.id).await;
+            tracing::warn!(
+                target: target::SESSION,
+                session_id = %session.id,
+                locked,
+                "the late console session is locked"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Waits, with the desk already private (kept so on every tick), until GDM

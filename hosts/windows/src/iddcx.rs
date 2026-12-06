@@ -37,6 +37,7 @@ pub(crate) fn planning_inventory(
         .map(|index| AvailableOutput {
             adapter_luid: adapter.luid,
             target_id: u32::try_from(index).expect("IddCx connector count is bounded"),
+            monitor_path: None,
             adapter_output_index: u32::try_from(index).expect("IddCx connector count is bounded"),
             adapter_name: adapter.description.clone(),
             global_index: u32::try_from(index).expect("IddCx connector count is bounded"),
@@ -465,6 +466,7 @@ fn active_outputs(config: &WindowsIddCxConfig) -> Result<Vec<(u32, AvailableOutp
                             high_part: luid.high_part,
                         },
                         target_id,
+                        monitor_path: None,
                         adapter_output_index: output.adapter_output_index,
                         adapter_name: adapter_name.clone(),
                         global_index,
@@ -593,6 +595,7 @@ mod tests {
                     high_part: -1,
                 },
                 target_id: 0,
+                monitor_path: None,
                 adapter_output_index: 0,
                 adapter_name: "GPU".to_string(),
                 global_index: 0,

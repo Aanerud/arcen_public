@@ -20,9 +20,16 @@
 //! the start failure: [`AtomicStartFailure`] keeps the start failure and every
 //! teardown failure as separate typed values, each attributed to the index of
 //! the item it belongs to.
+//!
+//! [`start_all_concurrently_or_rollback`] keeps the same all-or-none outcome
+//! but starts every item at once, for items whose start is mostly waiting
+//! (a capture engine coming up): N displays then cost one start, not N
+//! (#609).
 
 use core::fmt;
-use core::future::Future;
+use core::future::{Future, poll_fn};
+use core::pin::Pin;
+use core::task::Poll;
 
 /// One teardown that failed during rollback, attributed to the item it was
 /// tearing down.
@@ -52,6 +59,7 @@ pub struct AtomicStartFailure<E, R> {
     index: usize,
     started: usize,
     source: E,
+    sibling_failures: Vec<(usize, E)>,
     rollback_failures: Vec<RollbackFailure<R>>,
 }
 
@@ -73,6 +81,14 @@ impl<E, R> AtomicStartFailure<E, R> {
     #[must_use]
     pub const fn start_error(&self) -> &E {
         &self.source
+    }
+
+    /// The other items whose start failed too, with their indices, in start
+    /// order. Only a concurrent start
+    /// ([`start_all_concurrently_or_rollback`]) can have any.
+    #[must_use]
+    pub fn sibling_start_failures(&self) -> &[(usize, E)] {
+        &self.sibling_failures
     }
 
     /// Takes the start failure, dropping the rollback detail.
@@ -103,6 +119,9 @@ impl<E: fmt::Display, R: fmt::Display> fmt::Display for AtomicStartFailure<E, R>
             "starting item {} failed after {} already started: {}",
             self.index, self.started, self.source
         )?;
+        for (index, source) in &self.sibling_failures {
+            write!(formatter, "; item {index} failed too: {source}")?;
+        }
         for failure in &self.rollback_failures {
             write!(formatter, "; {failure}")?;
         }
@@ -161,6 +180,7 @@ where
                     index,
                     started: count,
                     source,
+                    sibling_failures: Vec::new(),
                     rollback_failures,
                 });
             }
@@ -169,13 +189,106 @@ where
     Ok(started)
 }
 
+/// Starts every specification at once, or leaves nothing running.
+///
+/// Every `start_one` future is created up front and polled together until
+/// each has finished, so no start is abandoned half-way. When all succeed
+/// the items are returned in specification order. When any fails, every item
+/// that did start is handed to `stop_one` in reverse specification order —
+/// every one of them, even if an earlier teardown failed — and the failure
+/// of the lowest index is returned, with the other failures as
+/// [`AtomicStartFailure::sibling_start_failures`].
+///
+/// # Errors
+///
+/// Returns [`AtomicStartFailure`] carrying the lowest failing index, the
+/// number of items that had started, every start failure, and every teardown
+/// failure.
+pub async fn start_all_concurrently_or_rollback<
+    Spec,
+    Started,
+    StartError,
+    StopError,
+    StartFut,
+    StopFut,
+>(
+    specs: impl IntoIterator<Item = Spec>,
+    start_one: impl FnMut(Spec) -> StartFut,
+    mut stop_one: impl FnMut(Started) -> StopFut,
+) -> Result<Vec<Started>, AtomicStartFailure<StartError, StopError>>
+where
+    StartFut: Future<Output = Result<Started, StartError>>,
+    StopFut: Future<Output = Result<(), StopError>>,
+{
+    let mut pending: Vec<Option<Pin<Box<StartFut>>>> = specs
+        .into_iter()
+        .map(start_one)
+        .map(|start| Some(Box::pin(start)))
+        .collect();
+    let mut outcomes: Vec<Option<Result<Started, StartError>>> =
+        pending.iter().map(|_| None).collect();
+    poll_fn(|context| {
+        let mut finished = true;
+        for (slot, outcome) in pending.iter_mut().zip(outcomes.iter_mut()) {
+            if let Some(start) = slot {
+                match start.as_mut().poll(context) {
+                    Poll::Ready(result) => {
+                        *outcome = Some(result);
+                        *slot = None;
+                    }
+                    Poll::Pending => finished = false,
+                }
+            }
+        }
+        if finished {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+
+    let mut started = Vec::with_capacity(outcomes.len());
+    let mut failures = Vec::new();
+    // Every slot holds an outcome: the poll above finishes only when no
+    // start is left pending.
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            Some(Ok(item)) => started.push((index, item)),
+            Some(Err(source)) => failures.push((index, source)),
+            None => {}
+        }
+    }
+    let mut failures = failures.into_iter();
+    let Some((index, source)) = failures.next() else {
+        return Ok(started.into_iter().map(|(_, item)| item).collect());
+    };
+    let count = started.len();
+    let mut rollback_failures = Vec::new();
+    while let Some((started_index, item)) = started.pop() {
+        if let Err(source) = stop_one(item).await {
+            rollback_failures.push(RollbackFailure {
+                index: started_index,
+                source,
+            });
+        }
+    }
+    Err(AtomicStartFailure {
+        index,
+        started: count,
+        source,
+        sibling_failures: failures.collect(),
+        rollback_failures,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use core::convert::Infallible;
     use core::future::ready;
     use std::cell::RefCell;
 
-    use super::{AtomicStartFailure, start_all_or_rollback};
+    use super::{AtomicStartFailure, start_all_concurrently_or_rollback, start_all_or_rollback};
     use crate::block_on::block_on;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,11 +462,120 @@ mod tests {
         );
     }
 
+    /// A start that finishes only once every start of its set is under way:
+    /// started alone, it gives up.
+    struct Barrier<'a> {
+        index: usize,
+        count: usize,
+        entered: &'a core::cell::Cell<usize>,
+        seen: bool,
+        polls: u32,
+    }
+
+    impl core::future::Future for Barrier<'_> {
+        type Output = Result<Started, String>;
+
+        fn poll(
+            mut self: core::pin::Pin<&mut Self>,
+            _context: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Self::Output> {
+            if !self.seen {
+                self.seen = true;
+                self.entered.set(self.entered.get() + 1);
+            }
+            self.polls += 1;
+            if self.entered.get() == self.count {
+                core::task::Poll::Ready(Ok(Started(self.index)))
+            } else if self.polls > 100 {
+                core::task::Poll::Ready(Err(format!("start {} ran alone", self.index)))
+            } else {
+                core::task::Poll::Pending
+            }
+        }
+    }
+
+    #[test]
+    fn a_concurrent_start_has_every_item_under_way_at_once() {
+        let entered = core::cell::Cell::new(0);
+        let started = block_on(start_all_concurrently_or_rollback(
+            (0..3).map(Spec),
+            |Spec(index)| Barrier {
+                index,
+                count: 3,
+                entered: &entered,
+                seen: false,
+                polls: 0,
+            },
+            |_started: Started| ready(Ok::<(), Infallible>(())),
+        ))
+        .expect("every start is under way before any finishes");
+        assert_eq!(started, vec![Started(0), Started(1), Started(2)]);
+    }
+
+    #[test]
+    fn a_concurrent_failure_rolls_back_every_started_item_and_keeps_every_failure() {
+        let log = Log::default();
+        let result = block_on(start_all_concurrently_or_rollback(
+            (0..4).map(Spec),
+            |Spec(index)| {
+                log.push(format!("start:{index}"));
+                ready(if index == 1 || index == 3 {
+                    Err(format!("start {index} failed"))
+                } else {
+                    Ok(Started(index))
+                })
+            },
+            |Started(index)| {
+                log.push(format!("stop:{index}"));
+                ready(if index == 2 {
+                    Err(format!("stop {index} failed"))
+                } else {
+                    Ok(())
+                })
+            },
+        ));
+        let failure = result.expect_err("items 1 and 3 fail");
+        assert_eq!(failure.index(), 1);
+        assert_eq!(failure.started(), 2);
+        assert_eq!(failure.start_error(), "start 1 failed");
+        assert_eq!(
+            failure.sibling_start_failures(),
+            [(3, "start 3 failed".to_string())]
+        );
+        assert_eq!(failure.rollback_failures().len(), 1);
+        assert_eq!(failure.rollback_failures()[0].index, 2);
+        assert_eq!(
+            log.events(),
+            [
+                "start:0", "start:1", "start:2", "start:3", "stop:2", "stop:0"
+            ],
+            "every start runs, then every started item is stopped in reverse order"
+        );
+        let rendered = failure.to_string();
+        assert!(rendered.contains("item 3 failed too"), "{rendered}");
+    }
+
+    #[test]
+    fn a_concurrent_start_of_nothing_starts_nothing() {
+        let result: Result<Vec<Started>, AtomicStartFailure<String, Infallible>> =
+            block_on(start_all_concurrently_or_rollback(
+                core::iter::empty::<Spec>(),
+                |Spec(index)| ready(Ok(Started(index))),
+                |_started: Started| ready(Ok(())),
+            ));
+        assert_eq!(result.expect("no items"), Vec::new());
+    }
+
     #[test]
     fn the_start_future_is_send_when_its_parts_are() {
         fn assert_send<T: Send>(_value: T) {}
 
         assert_send(start_all_or_rollback(
+            (0..2).map(Spec),
+            |Spec(index)| ready(Ok::<Started, &str>(Started(index))),
+            |_started: Started| ready(Ok::<(), Infallible>(())),
+        ));
+        assert_send(start_all_concurrently_or_rollback(
             (0..2).map(Spec),
             |Spec(index)| ready(Ok::<Started, &str>(Started(index))),
             |_started: Started| ready(Ok::<(), Infallible>(())),

@@ -510,6 +510,26 @@ takes four things together:
    Signing in means typing the password into the streamed login window, which
    works.
 
+**The agent registers before it touches Core Audio or VideoToolbox**
+(#597). `VTCompressionSessionCreate` reaches Core Audio: on macOS 26 it
+creates a reactions observer that enumerates capture devices, and the
+process's first Core Audio call connects it to `coreaudiod`
+(`HALC_ProxySystem`). A wedged `coreaudiod` holds that call for as long as
+it is wedged; when the agent made it on its main thread before registering,
+no Deck reached the login window. Now `warmup::start` makes the first Core
+Audio call and the encoder probe on a thread of its own, `serve_one` waits
+for them at most `DECK_WAIT` before anything of the session touches Core
+Audio or VideoToolbox and refuses the Deck with a reason, and the watchdog
+`_exit(75)`s an agent whose warm-up runs past `REPLACE_AFTER` or whose
+executor stops after Core Audio restarted under it (shared
+`arcen_session::native_warmup`). Only the agent starts the watchdog,
+because launchd starts it again; `serve` has nothing to restart it, so its
+refusal asks for a restart (`Recovery::Manual`) instead of promising one.
+Never add a Core Audio or VideoToolbox
+call before that gate. Reproduce on a lab Mac with `kill -STOP` on
+`coreaudiod` and a restarted login-window agent, and always `kill -CONT` it
+afterwards.
+
 **Signing in is a hand-over, not a disconnect.** The login-window session ends
 when someone signs in, so its hello sets `login_window: true`
 (`AdvertisedCapabilities::login_window`, taken from `SessionPolicy`). A Deck

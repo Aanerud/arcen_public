@@ -109,9 +109,8 @@
     <!-- Windows 10 version 22H2 (build 19045) and Windows 11, x64 only
          (ADR 0024, amended 2026-12-02; arcen_deck_core::client_os
          ::WINDOWS_MIN_BUILD). The installer engine reports VersionNT 603 on
-         every Windows 10/11, so read the real build. USB support is not
-         installed on Windows 10 until it is qualified there (feature
-         UsbComponent, below). -->
+         every Windows 10/11, so read the real build. USB support follows
+         the same rules on both (amended 2026-12-05). -->
     <Property Id="ARCENWINDOWSBUILD">
       <RegistrySearch
           Id="ArcenWindowsBuildSearch"
@@ -163,15 +162,11 @@
 
     <!-- On (Level 1) unless an older Deck without USB support is upgraded;
          Level 200 is above the default INSTALLLEVEL (100): off by default,
-         and ADDLOCAL=UsbComponent still installs it. Level 0 on Windows 10
-         (any build below Windows 11's 22000): disabled, so neither an
-         install, an upgrade nor ADDLOCAL puts the LocalSystem service there
-         until USB support is qualified on Windows 10
-         (arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10). The two
-         conditions never hold together. -->
+         and ADDLOCAL=UsbComponent still installs it. The same on Windows 10
+         22H2 and Windows 11: no Windows-build condition
+         (arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10). -->
     <Feature Id="UsbComponent" Title="USB support" Level="1">
-      <Level Value="200" Condition="WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND AND ARCENWINDOWSBUILD &gt;= 22000" />
-      <Level Value="0" Condition="ARCENWINDOWSBUILD &lt; 22000" />
+      <Level Value="200" Condition="WIX_UPGRADE_DETECTED AND NOT ARCENUSBSERVICE AND NOT ARCENUSBCOMPONENTFOUND" />
       <ComponentGroupRef Id="UsbProgram" />
       <ComponentGroupRef Id="UsbRegistration" />
     </Feature>

@@ -237,6 +237,7 @@
         "provider::transaction",
         "windows_advanced_colour",
         "windows_multi_monitor",
+        "windows_served_outputs",
         "windows_topology"
       ],
       "production_uses": [

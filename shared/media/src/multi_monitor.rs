@@ -1208,6 +1208,33 @@ pub struct RegionChroma {
     pub refusal: Option<DisplayChromaRefusal>,
 }
 
+/// The quality intent one display is planned with once the Pier has
+/// resolved the contract it serves (`served_chroma`).
+///
+/// A Deck marks displays full-colour for the preset it asks for: every
+/// display for a 4:4:4 preset (Grading, HDR). When the Pier serves that
+/// request as a 4:2:0 contract (Grading on a desktop started for eight-bit
+/// presets, served visibly as Auto), the marks went with the preset: each
+/// such display takes the host default, so encoder planning neither makes
+/// it 4:4:4 (an eight-bit 4:4:4 stream no preset names) nor refuses its
+/// 4:2:0 encoder as a full-colour downgrade (#596). Under a 4:4:4 contract
+/// every intent stands. A full-colour mark on a session the Pier itself
+/// resolved to 4:2:0 for no preset is refused before planning, not here.
+#[must_use]
+pub fn served_quality_intent(
+    intent: MonitorQualityIntentMsg,
+    served_chroma: crate::ChromaSubsampling,
+) -> MonitorQualityIntentMsg {
+    match intent {
+        MonitorQualityIntentMsg::FullColorRequired
+            if served_chroma != crate::ChromaSubsampling::Yuv444 =>
+        {
+            MonitorQualityIntentMsg::HostDefault
+        }
+        intent => intent,
+    }
+}
+
 /// Validates one display's quality intent against the session's contract
 /// (`contract_chroma` at `contract_bit_depth`) and gives the chroma the
 /// display is served in.
@@ -2154,6 +2181,36 @@ mod tests {
         assert_eq!(
             DisplayChromaRefusal::OutsideFullColorContract.token(),
             "chroma_420_outside_full_color_contract"
+        );
+    }
+
+    #[test]
+    fn a_full_color_mark_goes_with_a_preset_served_420() {
+        // #596: Grading (every display marked full-colour) served as Auto.
+        assert_eq!(
+            served_quality_intent(
+                MonitorQualityIntentMsg::FullColorRequired,
+                ChromaSubsampling::Yuv420
+            ),
+            MonitorQualityIntentMsg::HostDefault
+        );
+        for intent in [
+            MonitorQualityIntentMsg::FullColorRequired,
+            MonitorQualityIntentMsg::HostDefault,
+            MonitorQualityIntentMsg::BandwidthOptimized,
+        ] {
+            assert_eq!(
+                served_quality_intent(intent, ChromaSubsampling::Yuv444),
+                intent,
+                "a 4:4:4 contract keeps every intent"
+            );
+        }
+        assert_eq!(
+            served_quality_intent(
+                MonitorQualityIntentMsg::BandwidthOptimized,
+                ChromaSubsampling::Yuv420
+            ),
+            MonitorQualityIntentMsg::BandwidthOptimized
         );
     }
 

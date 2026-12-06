@@ -14,9 +14,14 @@
 //! # Stable identity
 //!
 //! Every output this planner reasons about is identified by its
-//! [`AdapterLuid`] (the adapter that owns it) plus its CCD/`DISPLAYCONFIG`
-//! target id (`target_id`) — stable for the lifetime of one Windows session
-//! as long as the monitor stays connected. [`Self::adapter_output_index`]
+//! [`AdapterLuid`] (the adapter that owns its display path, which for an
+//! indirect display is not the GPU that renders it; see
+//! [`AvailableOutput::adapter_luid`]) plus its CCD/`DISPLAYCONFIG` target id
+//! (`target_id`) — stable for the lifetime of one Windows session as long as
+//! the monitor stays connected and its adapter is not restarted. The
+//! monitor's device path ([`AvailableOutput::monitor_path`]) outlives an
+//! adapter restart, and a preflight rebinds a plan by it
+//! ([`crate::windows_served_outputs::bind_plan_targets`]). [`Self::adapter_output_index`]
 //! (the adapter-local `EnumOutputs`/DXGI ordinal), [`Self::global_index`]
 //! (the whole-desktop DXGI enumeration ordinal — matches `display::
 //! ResolvedOutput::global_index`), and `adapter_name` are all *not* used as
@@ -168,6 +173,110 @@ pub fn exact_within_one_line(offered: OutputMode, wanted: OutputMode) -> Option<
         .then_some(padding)
 }
 
+/// A rectangle of a path's desktop image, edges exclusive at the right and
+/// bottom (Windows' `RECTL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ImageRect {
+    /// The whole of a `width` x `height` surface.
+    #[must_use]
+    pub fn whole(width: u32, height: u32) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: i32::try_from(width).unwrap_or(i32::MAX),
+            bottom: i32::try_from(height).unwrap_or(i32::MAX),
+        }
+    }
+}
+
+/// How Windows shows a source's desktop on a display path
+/// (`DISPLAYCONFIG_DESKTOP_IMAGE_INFO`): the path's source surface, where
+/// the desktop image is placed in it, and which part of the desktop is
+/// shown. A desktop shown one to one has all three the desktop's size; a
+/// desktop Windows scales (a 1280x720 desktop on a display it keeps at its
+/// 1920x1080 timing) has a 1920x1080 surface and region and a 1280x720 clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopImage {
+    pub path_source: (u32, u32),
+    pub region: ImageRect,
+    pub clip: ImageRect,
+}
+
+impl DesktopImage {
+    /// Whether this image shows a `source`-sized desktop one to one.
+    #[must_use]
+    pub fn one_to_one(&self, source: (u32, u32)) -> bool {
+        let whole = ImageRect::whole(source.0, source.1);
+        self.path_source == source && self.region == whole && self.clip == whole
+    }
+}
+
+/// The desktop image a display path has, by its index in the mode table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathDesktopImage {
+    /// The path names none (`desktopModeInfoIdx` invalid).
+    Absent,
+    /// The path names a mode that is not a desktop image.
+    Unreadable,
+    Present(DesktopImage),
+}
+
+/// What a planned display path keeps of the timing and desktop image
+/// Windows had on it when its source becomes the plan's
+/// ([`retarget_path`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathRetarget {
+    /// The timing and desktop image already show the planned source one to
+    /// one.
+    Keep,
+    /// The timing fits and the image's surface is the planned source's
+    /// size, but Windows was scaling another desktop size into it: the
+    /// image is made the whole source, one to one, under the same timing.
+    OneToOneImage,
+    /// Neither fits: both indices are left invalid and `SetDisplayConfig`
+    /// (`SDC_ALLOW_CHANGES`) chooses a timing and image for the new source.
+    LeaveToWindows,
+}
+
+/// What a planned display path keeps when its source mode becomes `source`
+/// shown at the timing `target`, given the path's current timing (`timing`,
+/// the active size of its target mode, `None` when it names none) and
+/// desktop image.
+///
+/// A source resized under a timing or desktop image of another size is a
+/// configuration Windows refuses with `ERROR_INVALID_PARAMETER` (87): a
+/// dummy plug running a 2560x1440 desktop asked for a 1920x1080 source under
+/// its old timing and image, and a virtual display Windows kept at its
+/// 1920x1080 timing while scaling a 1280x720 desktop into it (#620: the
+/// image's surface was 1920x1080, its clip the old 1280x720 desktop). Only an
+/// image that shows the planned source one to one is applied.
+#[must_use]
+pub fn retarget_path(
+    timing: Option<(u32, u32)>,
+    image: PathDesktopImage,
+    source: (u32, u32),
+    target: (u32, u32),
+) -> PathRetarget {
+    if timing != Some(target) {
+        return PathRetarget::LeaveToWindows;
+    }
+    match image {
+        PathDesktopImage::Absent => PathRetarget::Keep,
+        PathDesktopImage::Present(image) if image.one_to_one(source) => PathRetarget::Keep,
+        PathDesktopImage::Present(image) if image.path_source == source => {
+            PathRetarget::OneToOneImage
+        }
+        PathDesktopImage::Present(_) | PathDesktopImage::Unreadable => PathRetarget::LeaveToWindows,
+    }
+}
+
 /// How a physical output's drivable modes are bounded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputModeCapability {
@@ -273,11 +382,24 @@ impl OutputModeCapability {
 /// One physical Windows output available to plan against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableOutput {
-    /// Stable identity component: the adapter that owns this output.
+    /// Stable identity component: the adapter that owns this output's
+    /// display path, as Windows' display configuration names it
+    /// (`DISPLAYCONFIG_PATH_TARGET_INFO::adapterId`). For a GPU's own
+    /// connector it is that GPU. For an indirect display (an `IddCx` driver
+    /// such as a virtual display driver) it is the indirect display adapter,
+    /// not the GPU that renders it, which DXGI lists the output under
+    /// (`adapter_name`, `global_index`): a plan bound by the GPU's LUID
+    /// names no display path Windows knows (#606).
     pub adapter_luid: AdapterLuid,
     /// Stable identity component: this output's CCD/`DISPLAYCONFIG` target id
     /// on `adapter_luid`. Unique only within one adapter.
     pub target_id: u32,
+    /// The monitor on this target as Windows names it for good: its device
+    /// interface path (`DISPLAYCONFIG_TARGET_DEVICE_NAME::monitorDevicePath`).
+    /// It survives what `\\.\DISPLAYn` names and adapter LUIDs do not: an
+    /// indirect display driver restarting its adapter, or Windows renumbering
+    /// its sources. `None` when Windows reports none.
+    pub monitor_path: Option<String>,
     /// Adapter-local `EnumOutputs`/DXGI ordinal, as of this inventory's probe
     /// time. Current-selector use only — never stable identity, and never
     /// used as a re-resolution key (see module documentation).
@@ -735,6 +857,8 @@ pub struct WindowsMonitorPlan {
     /// Stable identity: see the module documentation.
     pub adapter_luid: AdapterLuid,
     pub target_id: u32,
+    /// See [`AvailableOutput::monitor_path`].
+    pub monitor_path: Option<String>,
     /// Current-selector snapshot as of planning time only; never stable
     /// identity, and never used directly for a capture start/restart without
     /// first re-resolving via [`resolve_capture_selector`].
@@ -981,7 +1105,9 @@ fn loses_a_touching_edge(requested: LayoutRect, shown: (u32, u32), rects: &[Layo
     })
 }
 
-fn signed_desktop_bounds(rects: Vec<LayoutRect>) -> Result<LayoutBounds, WindowsTopologyError> {
+pub(crate) fn signed_desktop_bounds(
+    rects: Vec<LayoutRect>,
+) -> Result<LayoutBounds, WindowsTopologyError> {
     Ok(arcen_media::apply_origin_policy(rects, ORIGIN_POLICY)?.bounds())
 }
 
@@ -1134,6 +1260,7 @@ pub fn plan_shown_topology(
                 client_display_id: monitor.identity.id.clone(),
                 adapter_luid: output.adapter_luid,
                 target_id: output.target_id,
+                monitor_path: output.monitor_path.clone(),
                 adapter_output_index: output.adapter_output_index,
                 adapter_name: output.adapter_name.clone(),
                 global_index: output.global_index,
@@ -1358,6 +1485,7 @@ fn plan_current_monitors(
                 client_display_id: monitor.identity.id.clone(),
                 adapter_luid: output.adapter_luid,
                 target_id: output.target_id,
+                monitor_path: output.monitor_path.clone(),
                 adapter_output_index: output.adapter_output_index,
                 adapter_name: output.adapter_name.clone(),
                 global_index: output.global_index,
@@ -1602,6 +1730,7 @@ pub fn plan_topology(
             client_display_id,
             adapter_luid: output.adapter_luid,
             target_id: output.target_id,
+            monitor_path: output.monitor_path.clone(),
             adapter_output_index: output.adapter_output_index,
             adapter_name: output.adapter_name.clone(),
             global_index: output.global_index,
@@ -1783,17 +1912,17 @@ pub fn drift_response(drift: Option<&TopologyDrift>, reassertions: u32) -> Drift
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arcen_media::{
         LogicalPoint, LogicalSize, Monitor, MonitorIdentity, OutputTransform, RequestedMonitor,
     };
 
-    fn generation() -> TopologyGeneration {
+    pub(crate) fn generation() -> TopologyGeneration {
         TopologyGeneration::new(1).expect("nonzero generation")
     }
 
-    fn luid(low_part: u32) -> AdapterLuid {
+    pub(crate) fn luid(low_part: u32) -> AdapterLuid {
         AdapterLuid {
             low_part,
             high_part: 0,
@@ -1806,7 +1935,7 @@ mod tests {
     /// exact mode. `width`/`height` are unused (kept for call-site clarity
     /// about the fixture's intended resolution) since custom-timing bounds
     /// already cover every size these tests request.
-    fn output(
+    pub(crate) fn output(
         adapter_luid: AdapterLuid,
         target_id: u32,
         width: u32,
@@ -1815,6 +1944,7 @@ mod tests {
         AvailableOutput {
             adapter_luid,
             target_id,
+            monitor_path: None,
             adapter_output_index: target_id,
             adapter_name: format!("adapter-{}", adapter_luid.low_part),
             // Fixtures default the ephemeral current-selector fields to the
@@ -1864,6 +1994,7 @@ mod tests {
         AvailableOutput {
             adapter_luid,
             target_id,
+            monitor_path: None,
             adapter_output_index: target_id,
             adapter_name: format!("adapter-{}", adapter_luid.low_part),
             global_index: target_id,
@@ -1884,7 +2015,7 @@ mod tests {
         }
     }
 
-    fn monitor(
+    pub(crate) fn monitor(
         id: &str,
         position: (i32, i32),
         size_px: (u32, u32),
@@ -3849,6 +3980,7 @@ mod tests {
                 high_part: 0,
             },
             target_id: 0,
+            monitor_path: None,
             adapter_output_index: 0,
             adapter_name: "Microsoft Basic Render Driver".to_owned(),
             global_index: 0,
@@ -4368,6 +4500,90 @@ mod tests {
         assert_eq!(
             (plan.desktop_x, plan.desktop_width, plan.desktop_height),
             (-1_680, 3_600, 1_080)
+        );
+    }
+
+    fn image(path_source: (u32, u32), region: (u32, u32), clip: (u32, u32)) -> PathDesktopImage {
+        PathDesktopImage::Present(DesktopImage {
+            path_source,
+            region: ImageRect::whole(region.0, region.1),
+            clip: ImageRect::whole(clip.0, clip.1),
+        })
+    }
+
+    // #620: Windows kept a virtual display at its 1920x1080 timing and
+    // scaled a 1280x720 desktop into it (surface 1920x1080, clip 1280x720).
+    // Keeping that image under a 1920x1080 source was refused with 87; the
+    // image is made one to one under the same timing.
+    #[test]
+    fn a_scaled_desktop_image_is_made_one_to_one_under_its_fitting_timing() {
+        let full_hd = (1_920, 1_080);
+        assert_eq!(
+            retarget_path(
+                Some(full_hd),
+                image(full_hd, full_hd, (1_280, 720)),
+                full_hd,
+                full_hd
+            ),
+            PathRetarget::OneToOneImage
+        );
+        // Scaled the other way, into a region of the surface.
+        assert_eq!(
+            retarget_path(
+                Some(full_hd),
+                image(full_hd, (1_440, 1_080), full_hd),
+                full_hd,
+                full_hd
+            ),
+            PathRetarget::OneToOneImage
+        );
+    }
+
+    #[test]
+    fn a_path_keeps_only_a_timing_and_image_that_show_the_source_one_to_one() {
+        let full_hd = (1_920, 1_080);
+        assert_eq!(
+            retarget_path(
+                Some(full_hd),
+                image(full_hd, full_hd, full_hd),
+                full_hd,
+                full_hd
+            ),
+            PathRetarget::Keep
+        );
+        assert_eq!(
+            retarget_path(Some(full_hd), PathDesktopImage::Absent, full_hd, full_hd),
+            PathRetarget::Keep
+        );
+        // A dummy plug running a 2560x1440 desktop scaled onto its 1080p
+        // timing: the image's surface is not the planned source.
+        let qhd = (2_560, 1_440);
+        assert_eq!(
+            retarget_path(Some(full_hd), image(qhd, qhd, qhd), full_hd, full_hd),
+            PathRetarget::LeaveToWindows
+        );
+        // A timing of another size, or none, is never kept.
+        assert_eq!(
+            retarget_path(
+                Some((1_280, 720)),
+                image(full_hd, full_hd, full_hd),
+                full_hd,
+                full_hd
+            ),
+            PathRetarget::LeaveToWindows
+        );
+        assert_eq!(
+            retarget_path(None, PathDesktopImage::Absent, full_hd, full_hd),
+            PathRetarget::LeaveToWindows
+        );
+        assert_eq!(
+            retarget_path(
+                Some(full_hd),
+                PathDesktopImage::Unreadable,
+                full_hd,
+                full_hd
+            ),
+            PathRetarget::LeaveToWindows
         );
     }
 }

@@ -4972,9 +4972,9 @@ fn remember_tablet_refusal(
 /// The device a connection forwards: the ticked one, or the first tablet
 /// for a connection that asks for the bridge without a device list (the
 /// command-line tools). Nothing on a Deck whose system may not use its USB
-/// component ([`crate::DeckServices::native_tablet_supported`]; Windows 10
-/// until it is qualified), whatever the saved ticks say: they stay in the
-/// settings for a system that may.
+/// component ([`crate::DeckServices::native_tablet_supported`]; an ARM64
+/// PC, or Windows 10 while it is not qualified there), whatever the saved
+/// ticks say: they stay in the settings for a system that may.
 fn forwarded_choice(options: &ConnectOptions) -> crate::hid_devices::ForwardChoice {
     if !options.services.native_tablet_supported() {
         return crate::hid_devices::ForwardChoice::nothing();
@@ -10115,32 +10115,45 @@ mod tests {
 
     #[cfg(feature = "native-tablet")]
     #[tokio::test]
-    async fn saved_ticks_on_windows_10_capture_nothing_and_advertise_no_bridge() {
-        let windows_10 = arcen_usb_bridge::windows_native_usb(Some(19_045), true);
-        assert!(!windows_10.is_supported());
-        let (hello, captures) = connect_with_saved_ticks(windows_10).await;
-        assert_eq!(
-            captures, 0,
-            "no capture on a system that may not use the component"
-        );
-        assert_eq!(
-            hello.tablet_mode_capabilities.usb_tablet_bridge,
-            InputCapabilityAvailability::Unavailable
-        );
-        assert!(!hello.usb_hid_forward_v1());
-        assert!(!hello.usb_hard_devices_v1());
-        assert!(!hello.usb_hard_v1);
-        assert_eq!(hello.tablet_mode_requested, TabletModeMsg::LocalTermination);
+    async fn saved_ticks_where_the_component_may_not_run_capture_nothing_and_advertise_no_bridge() {
+        // An ARM64 PC, and an unqualified release (Windows 10 while
+        // arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10 is off).
+        let arm64 = arcen_usb_bridge::windows_native_usb(Some(26_100), false);
+        for system in [arm64, arcen_usb_bridge::NativeUsbSystem::NotQualified] {
+            assert!(!system.is_supported());
+            let (hello, captures) = connect_with_saved_ticks(system).await;
+            assert_eq!(
+                captures, 0,
+                "no capture on a system that may not use the component: {system:?}"
+            );
+            assert_eq!(
+                hello.tablet_mode_capabilities.usb_tablet_bridge,
+                InputCapabilityAvailability::Unavailable
+            );
+            assert!(!hello.usb_hid_forward_v1());
+            assert!(!hello.usb_hard_devices_v1());
+            assert!(!hello.usb_hard_v1);
+            assert_eq!(hello.tablet_mode_requested, TabletModeMsg::LocalTermination);
+        }
+    }
 
-        // The same ticks on Windows 11 are asked for, and the bridge offered.
-        let windows_11 = arcen_usb_bridge::windows_native_usb(Some(26_100), true);
-        let (hello, captures) = connect_with_saved_ticks(windows_11).await;
-        assert!(captures >= 1);
-        assert_eq!(
-            hello.tablet_mode_capabilities.usb_tablet_bridge,
-            InputCapabilityAvailability::Available
-        );
-        assert!(hello.usb_hid_forward_v1() && hello.usb_hard_devices_v1());
+    #[cfg(feature = "native-tablet")]
+    #[tokio::test]
+    async fn saved_ticks_on_windows_10_22h2_and_windows_11_are_captured_and_the_bridge_offered() {
+        for build in [19_045, 26_100] {
+            let system = arcen_usb_bridge::windows_native_usb(Some(build), true);
+            let (hello, captures) = connect_with_saved_ticks(system).await;
+            assert!(captures >= 1, "build {build}");
+            assert_eq!(
+                hello.tablet_mode_capabilities.usb_tablet_bridge,
+                InputCapabilityAvailability::Available,
+                "build {build}"
+            );
+            assert!(
+                hello.usb_hid_forward_v1() && hello.usb_hard_devices_v1(),
+                "build {build}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -271,7 +271,8 @@ fn refuse(connection: &Connection, log: &Log, reason: &str) {
 
 fn serve_one(config: &Config, log: &Log, connection: &Connection) {
     // Nothing is captured on a Windows that may not use the component
-    // (Windows 10 until it is qualified), whoever installed it there.
+    // (not x64, or Windows 10 while it is not qualified there), whoever
+    // installed it there.
     if let Some(reason) = super::common::system_refusal() {
         return refuse(connection, log, &reason);
     }

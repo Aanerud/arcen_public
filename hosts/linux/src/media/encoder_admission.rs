@@ -750,6 +750,80 @@ mod tests {
         }
     }
 
+    struct PassAdapter;
+
+    impl EncoderMeasurementAdapter for PassAdapter {
+        fn measure(
+            &self,
+            request: &EncoderProbeRequest,
+        ) -> Result<EncoderProbeTrace, EncoderProbeFailure> {
+            Ok(EncoderProbeTrace {
+                elapsed: request.measurement_window,
+                samples: request
+                    .sample_frames
+                    .iter()
+                    .map(|frame| EncoderProbeSample {
+                        sequence: frame.sequence,
+                        kind: frame.kind,
+                        queue_age: Duration::from_millis(1),
+                        encode_latency: Duration::from_millis(5),
+                        delivered: true,
+                    })
+                    .collect(),
+            })
+        }
+    }
+
+    /// #596: Grading on two displays of an eight-bit Xorg desktop is served
+    /// as Auto (8-bit 4:2:0), resolved again when the sign-in attaches. The
+    /// committed plan still carries the full-colour marks the Deck set on
+    /// every display for Grading. Planned as asked, each display was 8-bit
+    /// 4:4:4, which no preset names (`custom`), and a 4:2:0 encoder for it
+    /// is a full-colour downgrade the admission refuses. Planned as served,
+    /// every display is Auto.
+    #[test]
+    fn grading_served_as_auto_is_planned_as_auto_on_every_display() {
+        let mut asked = topology();
+        for monitor in &mut asked.monitors {
+            monitor.quality_intent = MonitorQualityIntentMsg::FullColorRequired;
+        }
+        let mut auto = template();
+        auto.yuv444 = false;
+        auto.bit_depth = arcen_media::BitDepth::Eight;
+        auto.color_range = arcen_media::ColorRange::Limited;
+        let (served, relaxed) = crate::session::multi_monitor::plan_under_served_contract(
+            &asked,
+            arcen_media::ChromaSubsampling::Yuv420,
+        );
+        assert_eq!(relaxed, 2);
+        let plan = plan_encoder_sets(&served, &auto, None, false).expect("plan");
+        for id in [1, 2] {
+            assert_eq!(
+                plan.activity_profiles()
+                    .profile(sid(id))
+                    .expect("profile")
+                    .priority,
+                RegionAdmissionPriority::Standard
+            );
+        }
+        let decision = plan
+            .admit(plan.activity_profiles(), thresholds(), &PassAdapter)
+            .expect("admitted");
+        let specs = plan.selected_specs(&decision).expect("specs");
+        assert_eq!(specs.len(), 2);
+        assert!(specs.iter().all(
+            |spec| !spec.config.yuv444 && spec.config.bit_depth == arcen_media::BitDepth::Eight
+        ));
+
+        // A 4:4:4 contract keeps every display's mark.
+        let (kept, relaxed) = crate::session::multi_monitor::plan_under_served_contract(
+            &asked,
+            arcen_media::ChromaSubsampling::Yuv444,
+        );
+        assert_eq!(relaxed, 0);
+        assert_eq!(kept, asked);
+    }
+
     fn thresholds() -> EncoderAdmissionThresholds {
         EncoderAdmissionThresholds {
             measurement_window: Duration::from_secs(1),

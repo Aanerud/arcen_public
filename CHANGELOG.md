@@ -6,6 +6,93 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.23.2] — 2026-12-06
+
+A fix release. On a Windows Pier, Match My Layout works on two or more
+virtual displays, on a monitor that offers a size one line short and on a
+display Windows shows scaled, serves the size Windows sets, is ready sooner
+on several displays, and recovers when a virtual display driver restarts
+while it checks the displays. A Linux Pier serves two-display Grading on an
+8-bit X11 desktop as Auto, signs you in through GDM after a dedicated
+desktop ended, and gives the desk a working login screen back, also when
+the Pier is restarted meanwhile. A macOS Pier keeps its login window
+reachable when the Mac's sound system is stuck. The Windows Deck offers USB
+forwarding and Native tablet on Windows 10 22H2.
+
+### Windows Pier
+
+- Match My Layout works on two or more virtual displays from a virtual
+  display driver, as it already did on one.
+- Match My Layout works when a monitor or dummy plug offers your display's
+  size only one line short, such as 1920x1079, instead of failing to start.
+- Match My Layout no longer fails with "SetDisplayConfig … returned 87"
+  when Windows was showing a display at a lower resolution than the
+  display's own, such as a virtual display left at 1280x720.
+- When Windows sets a display to another size than the Pier asked for, the
+  session is served at the size Windows set and the Deck says so, instead
+  of failing.
+- Changing a display's resolution on the host during a Match My Layout
+  session no longer leaves the Deck showing the wrong picture: the session's
+  layout is put back.
+- On a PC with an NVIDIA Quadro, RTX Pro or GRID GPU whose displays are
+  virtual displays, the displays are put back after a session instead of
+  being left as the session set them.
+- Match My Layout starts the capture of every display at once, so a
+  session on two or more displays is ready sooner: about 5 s sooner per
+  display on a GRID vGPU host.
+- When the displays do not take the session's layout and the Pier plans
+  them again, the session gets 15 s more to set up, once, instead of being
+  refused or cut off just before it was ready. If setup still runs out of
+  time, the Deck is told why instead of seeing the connection close.
+- On an NVIDIA virtual GPU, a mix of a virtual display and the virtual
+  GPU's own display is served at the modes they offer, instead of failing
+  on a timing the virtual GPU refuses.
+- When a virtual display driver restarts while the Pier checks a Match My
+  Layout session's displays, the displays are put back and planned again,
+  and the session starts, instead of being refused.
+
+### Linux Pier
+
+- Grading on two or more displays of an X11 desktop that was started for
+  8-bit presets is now served as Auto (8-bit 4:2:0) on every display, as
+  on one display, and the Deck is told `auto`. Before, each display was
+  sent 8-bit 4:4:4 and the Deck was told `custom`, which no preset names.
+  Each display still says why (`eight_bit_source`). (#596)
+- An Arcen-first sign-in through GDM's login screen no longer fails after
+  60 s with "session launcher timed out" when the login screen was not in
+  front, as after a desktop on its terminal ended (a dedicated desktop that
+  was signed out). GNOME's login screen restarts its sign-in when it comes
+  to the front, which stopped the session it was starting. The Pier now
+  sees that the login screen dropped the sign-in and hands it over once
+  more with a new one-time token, and you are signed in. (#599)
+- After a dedicated desktop is signed out or ends, the desk gets GDM's
+  login screen back with a working keyboard and mouse. Before, the login
+  screen was left behind its terminal with its input paused, so the desk
+  showed no login screen and its keyboard and mouse did nothing until the
+  next sign-in. The Pier now replaces that login screen with a new one
+  within about 10 seconds. (#616)
+- A Pier stopped while it replaces that login screen (a restart, an
+  upgrade or reinstall, or a crash) no longer leaves the desk on an empty
+  text terminal with no login screen, where every sign-in was refused until
+  someone switched terminals. A stopping Pier puts the console back, and
+  the next Pier start finishes the replacement. (#622)
+
+### macOS Pier
+
+- When the Mac's sound system is stuck, for example after several installs
+  in a row, the login window stays reachable: a Deck is told within seconds
+  that the host's video encoder is not answering, instead of being told that
+  nobody is logged in, and the Pier serves again by itself once the sound
+  system answers.
+
+### Windows Deck
+
+- USB forwarding and Native tablet are now offered on Windows 10 22H2;
+  first field qualification pending. The installer includes USB support
+  there as on Windows 11. A Windows 10 PC updated from 0.23.x, which left
+  it out, shows **Install USB support…** in Settings › USB forwarding.
+  (#607)
+
 ## [0.23.1] — 2026-12-04
 
 A fix release. A Pier that cannot check a password no longer tells the Deck
@@ -2471,7 +2558,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.23.2...HEAD
+[0.23.2]: https://github.com/Aanerud/arcen_public/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/Aanerud/arcen_public/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/Aanerud/arcen_public/compare/v0.22.3...v0.23.0
 [0.22.3]: https://github.com/Aanerud/arcen_public/compare/v0.22.2...v0.22.3

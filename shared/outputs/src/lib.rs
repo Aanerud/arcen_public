@@ -98,6 +98,7 @@ pub mod virtual_topology;
 pub mod windows_advanced_colour;
 pub mod windows_multi_monitor;
 pub mod windows_recovery;
+pub mod windows_served_outputs;
 pub mod windows_topology;
 pub mod xorg_gpu;
 pub mod xorg_screen;
@@ -114,7 +115,9 @@ pub use applied::{
     AppliedRegion, AppliedRegionAssembler, OriginTranslation, OriginTranslationOverflow,
     assemble_applied_regions,
 };
-pub use atomic_start::{AtomicStartFailure, RollbackFailure, start_all_or_rollback};
+pub use atomic_start::{
+    AtomicStartFailure, RollbackFailure, start_all_concurrently_or_rollback, start_all_or_rollback,
+};
 pub use edid::{
     DetailedTiming, EDID_HDR10_LEN, EDID_MANUFACTURER_ID, EdidRequest,
     HDR10_MAX_TMDS_CHARACTER_RATE_MHZ, MONITOR_NAME, cvt_reduced_blanking, generate,

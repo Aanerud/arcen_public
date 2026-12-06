@@ -7,6 +7,8 @@ driver, gamepads); shipped in 0.20.0 (status note below). Amended
 optional feature ([amendment](#amendment-2026-11-30-usb-support-inside-the-deck-installer)).
 Amended 2026-12-02: Windows 10 version 22H2 is a supported client OS until
 12 October 2027 ([amendment](#amendment-2026-12-02-windows-10-22h2)).
+Amended 2026-12-05: USB forwarding and Native tablet are offered on
+Windows 10 22H2 too ([amendment](#amendment-2026-12-05-usb-forwarding-on-windows-10)).
 Starts step 3 of [ADR 0004](0004-platform-scope.md) for Windows. Builds on
 [ADR 0001](0001-workspace-boundaries.md),
 [ADR 0014](0014-quic-lanes-and-capture-contracts.md),
@@ -327,7 +329,8 @@ out with the reason; nothing fails silently. Every decision is shared
   Windows 11 PC), and the component service and prepare tool refuse to
   claim or prepare a device. One shared switch,
   `arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10`, with the
-  installer's matching level condition, lifts it.
+  installer's matching level condition, lifts it. *Lifted by the amendment
+  of 2026-12-05.*
 - **Ten bits at the glass in a window** on an SDR display: Windows 10 has no
   Advanced Color for SDR displays, so windowed Grading keeps the existing
   persistent "reduced to eight bits" warning; fullscreen 1:1 can still
@@ -362,7 +365,43 @@ Windows 10 22H2 (install, Auto, keyboard, pointer, pen, clipboard, audio),
 or the claim is dropped. The Deck build is not yet qualified on real
 Windows 10: the lab has no Windows 10 machine. The ledger rows are PD-049
 (the release-dependent decisions) and GAP-065 (USB forwarding on Windows
-10).
+10, closed by the amendment of 2026-12-05).
+
+## Amendment 2026-12-05: USB forwarding on Windows 10
+
+**Decision (owner, issue #607).** USB forwarding and Native tablet are
+offered on Windows 10 22H2 as on Windows 11, without waiting for the Secure
+Boot staging proof on a Windows 10 lab PC. The API audit of 2026-12-02
+found nothing in the Deck or its USB component newer than Windows 10 1809,
+the WinUSB package installs no kernel binary and its catalog declares
+Windows 10 (`OSAttr 2:10.0`): the gate was qualification, not capability.
+A Windows 10 user who asked for USB forwarding (a colour-grading control
+panel) runs the first field qualification from the next preview or release;
+if it fails, issue #607 is reopened and the switch turned off again.
+
+- `arcen_usb_bridge::NATIVE_USB_QUALIFIED_ON_WINDOWS_10` is on, so
+  `windows_native_usb` answers `Supported` for Windows 10 22H2 x64. The
+  Deck offers both options, advertises `usb_tablet_bridge`,
+  `usb_hid_forward_v1` and `usb_hard_devices_v1` in its hello, and the USB
+  client, service and prepare tool prepare and claim devices there.
+- The installer's `UsbComponent` feature has no Windows-build level
+  condition any more: Level 1, and Level 200 for an update of a Deck
+  without USB support, on Windows 10 22H2 and Windows 11 alike. A Windows
+  10 PC updated from 0.23.x, which left USB support out, is such an update
+  and shows **Install USB support…**. The launch condition (build 19045 or
+  later, x64) is unchanged.
+- The Windows wording of `NativeUsbComponentState::UnsupportedOs`, now
+  reached only on a PC that is not x64 or whose build cannot be read, names
+  Windows 10 22H2 or later on x64 instead of Windows 11.
+- `NativeUsbComponentState::NotQualifiedOs` and `NativeUsbSystem::NotQualified`
+  stay, unreached, so turning the switch off again is the change in code it
+  was; tests keep the installer and the wording in step with the switch.
+
+**Not yet proven on Windows 10:** install, upgrade and uninstall of USB
+support, and the Secure Boot staging proof (prepare, claim, release,
+rollback with Secure Boot on and no test signing). GAP-065 is closed in the
+ledger because the difference it recorded no longer exists in the product;
+the field qualification is tracked in #607.
 
 ## Alternatives considered
 

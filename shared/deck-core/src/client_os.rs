@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Which operating system release a Deck runs on, and what that release
-//! means for it (ADR 0024, amendment 2026-12-02).
+//! means for it (ADR 0024, amendments 2026-12-02 and 2026-12-05).
 //!
 //! The Windows Deck supports Windows 10 version 22H2 (build 19045) and
 //! Windows 11, on x64. On Windows 10 it greys out, with the reason, what
@@ -12,12 +12,13 @@
 //!   when the probe finds no HEVC 4:4:4 decoding on Windows 10, the reason
 //!   names the system as the likely cause
 //!   ([`ClientOs::fidelity_decode_hint`]);
-//! - **USB forwarding and Native tablet** are not offered, nor advertised
-//!   in the hello, until the Secure Boot staging proof of the USB component
-//!   passes on Windows 10 ([`windows_native_usb`], one switch:
+//! - **USB forwarding and Native tablet** are offered on Windows 10 22H2 as
+//!   on Windows 11 (amendment 2026-12-05; first field qualification
+//!   pending). The verdict is [`windows_native_usb`], with one switch,
 //!   [`NATIVE_USB_QUALIFIED_ON_WINDOWS_10`]; both live in
 //!   `arcen_usb_bridge`, which the component service and the prepare tool
-//!   also ask); the installer does not install the component there;
+//!   also ask. Turned off, Windows 10 gets neither, nor their hello
+//!   capabilities, nor the component from the installer;
 //! - **a quiet servicing line** in Settings › Logs and in the support
 //!   bundle says how long Arcen supports the PC and that Windows 10 gets
 //!   security updates only with Extended Security Updates

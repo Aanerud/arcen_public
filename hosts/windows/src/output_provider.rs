@@ -159,6 +159,7 @@ pub(crate) fn windows_output_demand(plan: &WindowsTopologyPlan) -> OutputDemand 
 pub(crate) struct WindowsOutputEvidence {
     report: DisplayReport,
     applied_plan: WindowsTopologyPlan,
+    served_changes: Vec<arcen_outputs::windows_served_outputs::ServedChange>,
 }
 
 impl WindowsOutputEvidence {
@@ -169,6 +170,7 @@ impl WindowsOutputEvidence {
         Self {
             report,
             applied_plan,
+            served_changes: Vec::new(),
         }
     }
 
@@ -193,6 +195,24 @@ impl WindowsOutputEvidence {
     /// supersedes the requested one.
     pub(crate) fn set_applied_plan(&mut self, plan: WindowsTopologyPlan) {
         self.applied_plan = plan;
+    }
+
+    /// Records the displays Windows set at another size than planned; the
+    /// applied plan already carries the sizes Windows set.
+    pub(crate) fn record_served_changes(
+        &mut self,
+        changes: Vec<arcen_outputs::windows_served_outputs::ServedChange>,
+    ) {
+        for change in changes {
+            self.served_changes
+                .retain(|recorded| recorded.session_monitor_id != change.session_monitor_id);
+            self.served_changes.push(change);
+        }
+    }
+
+    /// The displays Windows set at another size than the plan asked for.
+    pub(crate) fn served_changes(&self) -> &[arcen_outputs::windows_served_outputs::ServedChange] {
+        &self.served_changes
     }
 }
 
@@ -500,6 +520,7 @@ mod tests {
                     high_part: 0,
                 },
                 target_id: u32::try_from(index).expect("bounded target"),
+                monitor_path: None,
                 adapter_output_index: u32::try_from(index).expect("bounded output"),
                 adapter_name: "fake".to_string(),
                 global_index: u32::try_from(index).expect("bounded global index"),

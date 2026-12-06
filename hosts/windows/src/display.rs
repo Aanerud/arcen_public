@@ -1851,7 +1851,7 @@ impl DisplayManager {
         plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
         iddcx: Option<crate::config::WindowsIddCxConfig>,
         session_log_id: arcen_telemetry::CorrelationId,
-    ) -> Result<MultiDisplayLease, String> {
+    ) -> Result<MultiDisplayLease, MultiDisplayAcquireError> {
         let dpi_awareness = crate::input::initialize_process_dpi_awareness();
         tracing::debug!(
             target: DISPLAY,
@@ -1876,9 +1876,7 @@ impl DisplayManager {
                         plan,
                         &context,
                     ))
-                    .map_err(|error| {
-                        crate::output_provider::multi_display_provision_error(&error)
-                    })?,
+                    .map_err(|error| MultiDisplayAcquireError::from_transaction(&error))?,
                 ),
                 None => MultiDisplayTransaction::Physical(
                     crate::output_provider::block_on(arcen_outputs::OutputTransaction::acquire(
@@ -1886,16 +1884,16 @@ impl DisplayManager {
                         plan,
                         &context,
                     ))
-                    .map_err(|error| {
-                        crate::output_provider::multi_display_provision_error(&error)
-                    })?,
+                    .map_err(|error| MultiDisplayAcquireError::from_transaction(&error))?,
                 ),
             }
         };
         #[cfg(not(windows))]
         let inner = {
             let _ = (plan, iddcx, session_log_id);
-            return Err("multi-display transactions are only available on Windows".to_string());
+            return Err(
+                String::from("multi-display transactions are only available on Windows").into(),
+            );
         };
         Ok(MultiDisplayLease::with_windows(
             inner,
@@ -1943,6 +1941,64 @@ impl DisplayManager {
             windows: session_windows,
             _permit: permit,
         })
+    }
+}
+
+/// A multi-display apply that failed, with the stage it failed at, so the
+/// session can tell a plan Windows did not match, or a synthesized timing
+/// the GPU refused, from any other failure (shared
+/// [`arcen_outputs::windows_served_outputs::replan_after`]).
+#[derive(Debug)]
+pub struct MultiDisplayAcquireError {
+    message: String,
+    /// `None` when the apply failed before its transaction started.
+    stage: Option<arcen_outputs::OutputStage>,
+    rollback_failed: bool,
+}
+
+impl MultiDisplayAcquireError {
+    #[cfg(windows)]
+    fn from_transaction(error: &arcen_outputs::OutputTransactionError<String>) -> Self {
+        Self {
+            message: crate::output_provider::multi_display_provision_error(error),
+            stage: Some(error.stage()),
+            rollback_failed: error.rollback_failed(),
+        }
+    }
+
+    /// Whether, and on what, the session plans `plan` again after this
+    /// failure, having planned again `replans` times already.
+    pub fn replan(
+        &self,
+        plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
+        replans: u32,
+        setup_left: std::time::Duration,
+    ) -> Option<arcen_outputs::windows_served_outputs::Replan> {
+        self.stage.and_then(|stage| {
+            arcen_outputs::windows_served_outputs::replan_after(
+                stage,
+                self.rollback_failed,
+                replans,
+                plan.requires_custom_timing,
+                setup_left,
+            )
+        })
+    }
+}
+
+impl From<String> for MultiDisplayAcquireError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            stage: None,
+            rollback_failed: false,
+        }
+    }
+}
+
+impl std::fmt::Display for MultiDisplayAcquireError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
     }
 }
 
@@ -2409,6 +2465,22 @@ impl MultiDisplayLease {
         }
     }
 
+    /// The displays Windows set at another size than the plan asked for
+    /// (shared `windows_served_outputs::read_back`).
+    pub fn served_changes(&self) -> &[arcen_outputs::windows_served_outputs::ServedChange] {
+        #[cfg(windows)]
+        {
+            match &self.inner {
+                MultiDisplayTransaction::Physical(inner) => inner.evidence().served_changes(),
+                MultiDisplayTransaction::IddCx(_) => &[],
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            &[]
+        }
+    }
+
     pub fn applied_plan(&self) -> Option<&arcen_outputs::windows_topology::WindowsTopologyPlan> {
         #[cfg(windows)]
         {
@@ -2434,6 +2506,30 @@ impl MultiDisplayLease {
     ///
     /// The desktop cannot be read, the plan cannot be applied again, or it
     /// did not hold.
+    /// How the active desktop differs from the applied plan now, read only:
+    /// `Ok(None)` when it is the plan (or the provider owns no physical
+    /// topology), `Err` when Windows' display configuration cannot be read
+    /// at this moment (a secure desktop, a display change in flight).
+    pub fn drift_now(
+        &self,
+    ) -> Result<Option<arcen_outputs::windows_topology::TopologyDrift>, String> {
+        #[cfg(windows)]
+        {
+            let MultiDisplayTransaction::Physical(inner) = &self.inner else {
+                return Ok(None);
+            };
+            let active = windows_backend::active_output_placements()?;
+            Ok(arcen_outputs::windows_topology::topology_drift(
+                inner.evidence().applied_plan(),
+                &active,
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
+    }
+
     pub fn hold_applied_plan(
         &mut self,
     ) -> Result<Option<arcen_outputs::windows_topology::TopologyDrift>, String> {
@@ -2936,50 +3032,21 @@ fn requested_ui_scale_from_request(
     ))
 }
 
-/// The `targetInfo` mode-index bitfield (`desktopModeInfoIdx` in the low 16
-/// bits, `targetModeInfoIdx` in the high 16, `QDC_VIRTUAL_MODE_AWARE`) for a
-/// path whose source mode becomes `source`, shown on its output at `target`.
-///
-/// The output's current timing and desktop image are kept only when they
-/// already show exactly that: the timing's active size is `target` and the
-/// desktop image (when the path has one) scales from a source of `source`.
-/// Otherwise both indices are left invalid (`0xffff`), and `SetDisplayConfig`
-/// with `SDC_ALLOW_CHANGES` chooses a timing and desktop image that fit the
-/// new source. A source resized under a timing or desktop image of another
-/// size is a configuration Windows refuses with `ERROR_INVALID_PARAMETER`:
-/// a dummy plug running a 2560x1440 desktop, asked for a 1920x1080 source
-/// under its old timing and desktop image, returned 87.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn retargeted_mode_bits(
-    bits: u32,
-    target_active: Option<(u32, u32)>,
-    desktop_source: Option<(u32, u32)>,
-    source: (u32, u32),
-    target: (u32, u32),
-) -> u32 {
-    const INVALID: u32 = 0xFFFF;
-    let has_target = bits >> 16 != INVALID;
-    let has_desktop = bits & 0xFFFF != INVALID;
-    let timing_fits = has_target && target_active == Some(target);
-    let desktop_fits = !has_desktop || desktop_source == Some(source);
-    if timing_fits && desktop_fits {
-        bits
-    } else {
-        u32::MAX
-    }
-}
-
 #[cfg(windows)]
 mod windows_backend {
     use super::{
         display_scale_matches_requested, effective_scale_percent_from_dpi, nvapi_exact_available,
-        report, require_nvapi_exact_retarget, retargeted_mode_bits, take_nvapi_active_after_stage,
-        DesktopRect, DisplayBackend, DisplayReport, DisplayScaleReport, DisplaySize, DisplayTarget,
-        ModeState, NativeBackend, OutputSelector,
+        report, require_nvapi_exact_retarget, take_nvapi_active_after_stage, DesktopRect,
+        DisplayBackend, DisplayReport, DisplayScaleReport, DisplaySize, DisplayTarget, ModeState,
+        NativeBackend, OutputSelector,
     };
     use crate::logging::DISPLAY;
     use crate::nvapi;
     use crate::nvapi::{AdapterLuid, NvapiDriver};
+    use arcen_outputs::windows_served_outputs as served;
+    use arcen_outputs::windows_topology::{
+        retarget_path, DesktopImage, ImageRect, PathDesktopImage, PathRetarget,
+    };
     use core::future::Future;
     use std::collections::BTreeSet;
     use std::os::windows::process::CommandExt;
@@ -2987,9 +3054,9 @@ mod windows_backend {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
-        QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+        QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_DESKTOP_IMAGE_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
         DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
         DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_ROTATION,
         DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_ROTATION_ROTATE180,
@@ -3001,8 +3068,8 @@ mod windows_backend {
     };
     use windows::Win32::Foundation::{
         CloseHandle, DuplicateHandle, BOOL, DUPLICATE_HANDLE_OPTIONS, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_SUCCESS, HANDLE, HWND, POINT, POINTL, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        WIN32_ERROR,
+        ERROR_SUCCESS, HANDLE, HWND, POINT, POINTL, RECTL, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT, WIN32_ERROR,
     };
     use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
@@ -3364,21 +3431,81 @@ mod windows_backend {
                     );
                 }
             }
+            // Never apply a plan to display paths Windows no longer has: a
+            // plan is bound by display path, rebound by monitor device path
+            // when only the path changed (#606), and stale otherwise, which
+            // the session answers by planning again from the displays as
+            // they are now.
+            use arcen_outputs::windows_served_outputs::{
+                bind_plan_targets, with_current_selectors, ActiveTarget, TargetBinding,
+            };
             let topology = query_active_topology()?;
-            for monitor in &plan.monitors {
-                if !topology.paths.iter().any(|path| {
-                    path.targetInfo.adapterId.LowPart == monitor.adapter_luid.low_part
-                        && path.targetInfo.adapterId.HighPart == monitor.adapter_luid.high_part
-                        && path.targetInfo.id == monitor.target_id
-                }) {
+            let active = topology
+                .paths
+                .iter()
+                .map(|path| ActiveTarget {
+                    adapter_luid: arcen_outputs::windows_topology::AdapterLuid {
+                        low_part: path.targetInfo.adapterId.LowPart,
+                        high_part: path.targetInfo.adapterId.HighPart,
+                    },
+                    target_id: path.targetInfo.id,
+                    monitor_path: target_monitor_device_path(path).ok(),
+                    device_name: source_gdi_name(path).ok(),
+                })
+                .collect::<Vec<_>>();
+            let plan = match bind_plan_targets(plan, &active) {
+                TargetBinding::Bound => plan.clone(),
+                TargetBinding::Rebound(rebound) => {
+                    tracing::info!(
+                        target: DISPLAY,
+                        monitors = ?rebound
+                            .monitors
+                            .iter()
+                            .map(|monitor| (
+                                monitor.client_display_id.as_str(),
+                                monitor.target_id,
+                                monitor.monitor_path.as_deref().unwrap_or_default(),
+                            ))
+                            .collect::<Vec<_>>(),
+                        "planned displays found under a new display path; the plan follows \
+                         their monitors"
+                    );
+                    // The `\\.\DISPLAYn` names and DXGI ordinals planned with
+                    // went with the old adapter: everything that reads them
+                    // later (Advanced Color, the window-layout record,
+                    // capture) must find the displays Windows has now.
+                    let adapters = rebound
+                        .monitors
+                        .iter()
+                        .map(|monitor| monitor.adapter_name.clone())
+                        .collect::<Vec<_>>();
+                    let inventory = crate::gpu_probe::physical_output_inventory(&adapters)
+                        .map_err(|error| {
+                            format!("the plan is stale: reading the rebound displays: {error}")
+                        })?;
+                    with_current_selectors(&rebound, inventory.outputs()).map_err(|error| {
+                        format!("the plan is stale: a rebound display is not listed: {error}")
+                    })?
+                }
+                TargetBinding::Stale(displays) => {
                     return Err(format!(
-                        "dry-run could not bind planned physical output {}",
-                        monitor.device_name
+                        "the plan is stale: Windows has no active display path for display(s) \
+                         {} ({})",
+                        displays.join(", "),
+                        plan.monitors
+                            .iter()
+                            .filter(|monitor| displays.contains(&monitor.client_display_id))
+                            .map(|monitor| monitor
+                                .monitor_path
+                                .clone()
+                                .unwrap_or_else(|| monitor.device_name.clone()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
-            }
+            };
             Ok(PreparedPhysicalOutput {
-                plan: plan.clone(),
+                plan,
                 session_log_id: context.session_log_id().clone(),
             })
         }
@@ -3483,11 +3610,11 @@ mod windows_backend {
         }
 
         fn verify_blocking(binding: &mut PhysicalOutputBinding) -> Result<(), String> {
-            wait_for_multi_display_plan(binding.plan(), MODE_SETTLE_TIMEOUT)?;
+            Self::settle_as_windows_set(binding)?;
             binding.settle_attached_refresh()?;
             // A per-device mode set may let Windows lay the desktop out
             // again: the layout is proved once more after it.
-            wait_for_multi_display_plan(binding.plan(), MODE_SETTLE_TIMEOUT)?;
+            Self::settle_as_windows_set(binding)?;
             binding.apply_requested_dpi_scales()?;
             let effective_scale_reports = effective_scale_reports(binding.plan());
             let report = multi_display_report(binding.plan(), effective_scale_reports)?;
@@ -3507,6 +3634,53 @@ mod windows_backend {
                 "exact physical output-provider topology bound and verified"
             );
             Ok(())
+        }
+    }
+
+    impl PhysicalOutputProvider {
+        /// Waits for the desktop to be the bound plan; when Windows settles on
+        /// something else, reads back what it set (shared
+        /// [`arcen_outputs::windows_served_outputs::read_back`]). Every planned
+        /// display active and alone is served as Windows set it, and the
+        /// session is built from that reading (#605). Anything else fails
+        /// verify, and the session plans again from the displays as they are.
+        fn settle_as_windows_set(binding: &mut PhysicalOutputBinding) -> Result<(), String> {
+            use arcen_outputs::windows_served_outputs::{read_back, ReadBack};
+            let Err(error) = wait_for_multi_display_plan(binding.plan(), MODE_SETTLE_TIMEOUT)
+            else {
+                return Ok(());
+            };
+            let active = active_output_placements()?;
+            match read_back(binding.plan(), &active) {
+                ReadBack::AsPlanned => Err(error),
+                ReadBack::Served { plan, changes } => {
+                    tracing::warn!(
+                        target: DISPLAY,
+                        %error,
+                        changed = ?changes
+                            .iter()
+                            .map(|change| format!(
+                                "{}: {}x{} -> {}x{}",
+                                change.client_display_id,
+                                change.planned.0,
+                                change.planned.1,
+                                change.served.0,
+                                change.served.1
+                            ))
+                            .collect::<Vec<_>>(),
+                        desktop_width = plan.desktop_width,
+                        desktop_height = plan.desktop_height,
+                        "Windows set the session displays differently from the plan; the \
+                         session is served as Windows set them"
+                    );
+                    binding.evidence.set_applied_plan(plan);
+                    binding.evidence.record_served_changes(changes);
+                    wait_for_multi_display_plan(binding.plan(), MODE_SETTLE_TIMEOUT)
+                }
+                ReadBack::Replan(reason) => Err(format!(
+                    "{error}; what Windows set cannot be served: {reason}"
+                )),
+            }
         }
     }
 
@@ -3766,6 +3940,25 @@ mod windows_backend {
         }
     }
 
+    /// A path's desktop image as the shared retarget rule reads it; `None`
+    /// for a negative surface size, which no desktop has.
+    fn desktop_image(info: &DISPLAYCONFIG_DESKTOP_IMAGE_INFO) -> Option<DesktopImage> {
+        let rect = |rect: &RECTL| ImageRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        Some(DesktopImage {
+            path_source: (
+                u32::try_from(info.PathSourceSize.x).ok()?,
+                u32::try_from(info.PathSourceSize.y).ok()?,
+            ),
+            region: rect(&info.DesktopImageRegion),
+            clip: rect(&info.DesktopImageClip),
+        })
+    }
+
     /// Applies a physical multi-monitor `plan` over `working`, the active
     /// topology it was planned against: the planned outputs at their
     /// rectangles and every other active output made inactive.
@@ -3773,6 +3966,33 @@ mod windows_backend {
         working: &TopologySnapshot,
         plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
     ) -> Result<(), String> {
+        let planned = planned_physical_topology(working, plan)?;
+        let flags = SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+                | SDC_ALLOW_CHANGES.0
+                | SDC_VIRTUAL_MODE_AWARE.0,
+        );
+        // SAFETY: the paths and modes are the queried topology with planned
+        // sources, the mode indices kept, made one to one or invalidated.
+        let rc = unsafe { SetDisplayConfig(Some(&planned.paths), Some(&planned.modes), flags) };
+        if rc != 0 {
+            return Err(format!(
+                "SetDisplayConfig multi-monitor apply returned {rc}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The topology [`apply_physical_plan`] gives Windows for `plan` over
+    /// `working`: each planned path's source at the plan's size and place,
+    /// its timing and desktop image as the shared
+    /// [`arcen_outputs::windows_topology::retarget_path`] decides, and every
+    /// other path inactive.
+    pub(super) fn planned_physical_topology(
+        working: &TopologySnapshot,
+        plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
+    ) -> Result<TopologySnapshot, String> {
         let mut paths = working.paths.clone();
         let mut modes = working.modes.clone();
         let mut matched = std::collections::BTreeSet::new();
@@ -3819,41 +4039,66 @@ mod windows_backend {
             // SAFETY: the working topology was queried with
             // QDC_VIRTUAL_MODE_AWARE, so the union carries the bitfield.
             let target_bits = unsafe { path.targetInfo.Anonymous.Anonymous._bitfield };
-            let target_active = modes
-                .get((target_bits >> 16) as usize)
+            let target_index = (target_bits >> 16) as usize;
+            let desktop_index = (target_bits & 0xFFFF) as usize;
+            let timing = (target_index != 0xFFFF)
+                .then(|| modes.get(target_index))
+                .flatten()
                 .filter(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
                 // SAFETY: the info type says this union holds a target mode.
                 .map(|mode| unsafe {
                     let size = mode.Anonymous.targetMode.targetVideoSignalInfo.activeSize;
                     (size.cx, size.cy)
                 });
-            let desktop_source = modes
-                .get((target_bits & 0xFFFF) as usize)
-                .filter(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
-                // SAFETY: the info type says this union holds a desktop image.
-                .and_then(|mode| unsafe {
-                    let size = mode.Anonymous.desktopImageInfo.PathSourceSize;
-                    Some((u32::try_from(size.x).ok()?, u32::try_from(size.y).ok()?))
-                });
-            let retargeted = retargeted_mode_bits(
-                target_bits,
-                target_active,
-                desktop_source,
-                (monitor.width, monitor.height),
+            let image = if desktop_index == 0xFFFF {
+                PathDesktopImage::Absent
+            } else {
+                modes
+                    .get(desktop_index)
+                    .filter(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
+                    // SAFETY: the info type says this union holds a desktop image.
+                    .and_then(|mode| unsafe { desktop_image(&mode.Anonymous.desktopImageInfo) })
+                    .map_or(PathDesktopImage::Unreadable, PathDesktopImage::Present)
+            };
+            let source = (monitor.width, monitor.height);
+            let retarget = retarget_path(
+                timing,
+                image,
+                source,
                 (monitor.mode_width, monitor.mode_height),
             );
-            if retargeted != target_bits {
+            match retarget {
+                PathRetarget::Keep => {}
+                PathRetarget::OneToOneImage => {
+                    let whole = RECTL {
+                        left: 0,
+                        top: 0,
+                        right: i32::try_from(source.0).unwrap_or(i32::MAX),
+                        bottom: i32::try_from(source.1).unwrap_or(i32::MAX),
+                    };
+                    // SAFETY: the index was read just above as a desktop-image
+                    // mode, so the union holds a desktop image.
+                    let desktop = unsafe { &mut modes[desktop_index].Anonymous.desktopImageInfo };
+                    desktop.DesktopImageRegion = whole;
+                    desktop.DesktopImageClip = whole;
+                }
+                PathRetarget::LeaveToWindows => {
+                    path.targetInfo.Anonymous.Anonymous._bitfield = u32::MAX;
+                }
+            }
+            if retarget != PathRetarget::Keep {
                 tracing::debug!(
                     target: DISPLAY,
                     device = %monitor.device_name,
-                    ?target_active,
-                    ?desktop_source,
+                    ?timing,
+                    ?image,
                     source_width = monitor.width,
                     source_height = monitor.height,
-                    "output timing and desktop image left to Windows for the planned source"
+                    ?retarget,
+                    "the output's timing or desktop image did not show the planned source one \
+                     to one"
                 );
             }
-            path.targetInfo.Anonymous.Anonymous._bitfield = retargeted;
             path.targetInfo.rotation = rotation_to_display_config(monitor.rotation);
             path.flags |= PATH_ACTIVE_FLAG;
         }
@@ -3864,19 +4109,7 @@ mod windows_backend {
                 plan.monitors.len()
             ));
         }
-        let flags = SET_DISPLAY_CONFIG_FLAGS(
-            SDC_APPLY.0
-                | SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
-                | SDC_ALLOW_CHANGES.0
-                | SDC_VIRTUAL_MODE_AWARE.0,
-        );
-        let rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
-        if rc != 0 {
-            return Err(format!(
-                "SetDisplayConfig multi-monitor apply returned {rc}"
-            ));
-        }
-        Ok(())
+        Ok(TopologySnapshot { paths, modes })
     }
 
     /// Every output Windows reports active, with its source's desktop
@@ -4196,18 +4429,6 @@ mod windows_backend {
                         SDC_ALLOW_CHANGES.0
                     },
             );
-            let initial_rc = unsafe {
-                SetDisplayConfig(
-                    Some(&self.original.paths),
-                    Some(&self.original.modes),
-                    flags,
-                )
-            };
-            if initial_rc != 0 {
-                return Err(format!(
-                    "SetDisplayConfig pre-cleanup restore returned {initial_rc}"
-                ));
-            }
             // Bounded by wall-clock, not by a fixed attempt count. Three
             // attempts with a 50ms poll only ever spent ~100ms waiting for a
             // topology that ADR 0008 measured taking ~1s to converge for a
@@ -4218,51 +4439,59 @@ mod windows_backend {
             // `wait_for_multi_display_plan`; the rollback direction gets the
             // same budget.
             let started = Instant::now();
-            let deadline = started + MODE_SETTLE_TIMEOUT;
-            let mut attempts = 0_u32;
-            let last_error = loop {
-                attempts += 1;
-                let rc = unsafe {
-                    SetDisplayConfig(
-                        Some(&self.original.paths),
-                        Some(&self.original.modes),
-                        flags,
-                    )
-                };
-                let error = if rc == 0 {
-                    match verify_restored_topology(&self.original, &self.original_stable) {
-                        Ok(()) => {
-                            crate::recovery::remove_preserving_advanced_color(&self.journal_path)?;
-                            self.recovery_armed = false;
-                            self.headless_entries.clear();
-                            tracing::info!(
-                                target: DISPLAY,
-                                attempts,
-                                elapsed_ms = u64::try_from(started.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX),
-                                "original full display topology restored"
-                            );
-                            return Ok(());
-                        }
-                        Err(error) => error,
-                    }
-                } else {
-                    format!("SetDisplayConfig restore returned {rc}")
-                };
-                if Instant::now() >= deadline {
-                    break error;
-                }
-                std::thread::sleep(MODE_SETTLE_POLL);
-            };
-            tracing::warn!(
-                target: DISPLAY,
-                attempts,
-                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                headless_entries = self.headless_entries.len(),
-                error = %last_error,
-                "display topology restore exhausted its settle budget; recovery journal stays armed"
+            let recorded = recorded_restore_paths(&self.original, &self.original_stable);
+            let (original, original_stable) = (&self.original, &self.original_stable);
+            let outcome = restore_recorded_topology(
+                original,
+                &recorded,
+                started + MODE_SETTLE_TIMEOUT,
+                MODE_SETTLE_POLL,
+                || listed_restore_paths(&recorded),
+                // SAFETY: the paths and modes are the recorded topology, or
+                // that topology with every boot-local identifier rebound to
+                // a path Windows lists now (rebind_topology_boot_identifiers).
+                |paths, modes| unsafe { SetDisplayConfig(Some(paths), Some(modes), flags) },
+                || verify_restored_topology(original, original_stable),
             );
-            Err(last_error)
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match outcome {
+                Ok((restored, attempts)) => {
+                    crate::recovery::remove_preserving_advanced_color(&self.journal_path)?;
+                    self.recovery_armed = false;
+                    self.headless_entries.clear();
+                    match restored {
+                        RestoredAs::Recorded => tracing::info!(
+                            target: DISPLAY,
+                            attempts,
+                            elapsed_ms,
+                            "original full display topology restored"
+                        ),
+                        RestoredAs::Rebound => tracing::warn!(
+                            target: DISPLAY,
+                            attempts,
+                            elapsed_ms,
+                            monitors = ?recorded
+                                .iter()
+                                .filter_map(|path| path.monitor_path.as_deref())
+                                .collect::<Vec<_>>(),
+                            "original full display topology restored on the displays' new \
+                             paths: their adapter restarted and Windows re-enumerated them"
+                        ),
+                    }
+                    Ok(())
+                }
+                Err((last_error, attempts)) => {
+                    tracing::warn!(
+                        target: DISPLAY,
+                        attempts,
+                        elapsed_ms,
+                        headless_entries = self.headless_entries.len(),
+                        error = %last_error,
+                        "display topology restore exhausted its settle budget; recovery journal stays armed"
+                    );
+                    Err(last_error)
+                }
+            }
         }
 
         fn restore_nvapi_modes(&mut self) -> Result<(), String> {
@@ -4436,10 +4665,176 @@ mod windows_backend {
     }
 
     #[cfg(test)]
+    mod planned_physical_topology_tests {
+        use super::*;
+        use arcen_outputs::windows_topology::{WindowsMonitorPlan, WindowsTopologyPlan};
+        use windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION;
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_DESKTOP_IMAGE_INFO, DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_MODE,
+            DISPLAYCONFIG_VIDEO_SIGNAL_INFO,
+        };
+        use windows::Win32::Foundation::{LUID, POINTL, RECTL};
+
+        const ADAPTER: LUID = LUID {
+            LowPart: 7,
+            HighPart: 0,
+        };
+
+        fn rect(width: i32, height: i32) -> RECTL {
+            RECTL {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            }
+        }
+
+        /// Two virtual displays side by side as Windows reported them on
+        /// the lab (#620): the second is a 1280x720 desktop that Windows
+        /// scales onto the display's 1920x1080 timing.
+        fn scaled_second_display() -> TopologySnapshot {
+            let mut paths = Vec::new();
+            let mut modes = Vec::new();
+            for (index, (target, desktop, x)) in
+                [(256_u32, (1_920, 1_080), 0), (257, (1_280, 720), 1_920)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let target_mode = modes.len() as u32;
+                let mut timing = DISPLAYCONFIG_MODE_INFO {
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+                    id: target,
+                    adapterId: ADAPTER,
+                    ..Default::default()
+                };
+                timing.Anonymous.targetMode = DISPLAYCONFIG_TARGET_MODE {
+                    targetVideoSignalInfo: DISPLAYCONFIG_VIDEO_SIGNAL_INFO {
+                        activeSize: DISPLAYCONFIG_2DREGION {
+                            cx: 1_920,
+                            cy: 1_080,
+                        },
+                        totalSize: DISPLAYCONFIG_2DREGION {
+                            cx: 1_920,
+                            cy: 1_080,
+                        },
+                        ..Default::default()
+                    },
+                };
+                modes.push(timing);
+                let source_mode = modes.len() as u32;
+                let mut source = DISPLAYCONFIG_MODE_INFO {
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                    id: index as u32,
+                    adapterId: ADAPTER,
+                    ..Default::default()
+                };
+                source.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+                    width: desktop.0 as u32,
+                    height: desktop.1 as u32,
+                    position: POINTL { x, y: 0 },
+                    ..Default::default()
+                };
+                modes.push(source);
+                let desktop_mode = modes.len() as u32;
+                let mut image = DISPLAYCONFIG_MODE_INFO {
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
+                    id: target,
+                    adapterId: ADAPTER,
+                    ..Default::default()
+                };
+                image.Anonymous.desktopImageInfo = DISPLAYCONFIG_DESKTOP_IMAGE_INFO {
+                    PathSourceSize: POINTL { x: 1_920, y: 1_080 },
+                    DesktopImageRegion: rect(1_920, 1_080),
+                    DesktopImageClip: rect(desktop.0, desktop.1),
+                };
+                modes.push(image);
+                let mut path = DISPLAYCONFIG_PATH_INFO::default();
+                path.flags = PATH_ACTIVE_FLAG | 0x8;
+                path.sourceInfo.adapterId = ADAPTER;
+                path.sourceInfo.id = index as u32;
+                path.sourceInfo.Anonymous.modeInfoIdx = (source_mode << 16) | 0xFFFF;
+                path.targetInfo.adapterId = ADAPTER;
+                path.targetInfo.id = target;
+                path.targetInfo.Anonymous.modeInfoIdx = (target_mode << 16) | desktop_mode;
+                paths.push(path);
+            }
+            TopologySnapshot { paths, modes }
+        }
+
+        fn two_full_hd() -> WindowsTopologyPlan {
+            let template = super::physical_output_binding_tests::test_plan().monitors[0].clone();
+            let monitor = |id: u16, target: u32, x: i32| WindowsMonitorPlan {
+                session_monitor_id: arcen_media::SessionMonitorId::new(id).expect("monitor id"),
+                client_display_id: id.to_string(),
+                adapter_luid: AdapterLuid {
+                    low_part: 7,
+                    high_part: 0,
+                },
+                target_id: target,
+                x,
+                width: 1_920,
+                height: 1_080,
+                mode_width: 1_920,
+                mode_height: 1_080,
+                primary: x == 0,
+                ..template.clone()
+            };
+            WindowsTopologyPlan {
+                desktop_width: 3_840,
+                desktop_height: 1_080,
+                monitors: vec![monitor(1, 256, 0), monitor(2, 257, 1_920)],
+                ..super::physical_output_binding_tests::test_plan()
+            }
+        }
+
+        fn image_of(topology: &TopologySnapshot, path: usize) -> Option<DesktopImage> {
+            // SAFETY: the synthetic paths carry virtual-mode-aware indices.
+            let bits = unsafe {
+                topology.paths[path]
+                    .targetInfo
+                    .Anonymous
+                    .Anonymous
+                    ._bitfield
+            };
+            let index = (bits & 0xFFFF) as usize;
+            topology
+                .modes
+                .get(index)
+                .filter(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
+                // SAFETY: the info type says this union holds a desktop image.
+                .and_then(|mode| unsafe { desktop_image(&mode.Anonymous.desktopImageInfo) })
+        }
+
+        // #620: the scaled desktop image (clip 1280x720) was kept under the
+        // new 1920x1080 source, which Windows refused with 87. The planned
+        // topology shows every source one to one under its own timing.
+        #[test]
+        fn a_scaled_display_is_planned_one_to_one_under_its_timing() {
+            let planned = planned_physical_topology(&scaled_second_display(), &two_full_hd())
+                .expect("planned topology");
+            for path in 0..2 {
+                let image = image_of(&planned, path).expect("desktop image kept");
+                assert!(image.one_to_one((1_920, 1_080)), "path {path}: {image:?}");
+                // SAFETY: virtual-mode-aware indices, as above.
+                let bits = unsafe { planned.paths[path].targetInfo.Anonymous.Anonymous._bitfield };
+                assert_ne!(bits >> 16, 0xFFFF, "path {path} keeps its timing");
+            }
+        }
+
+        #[test]
+        fn a_display_already_one_to_one_is_left_as_it_was() {
+            let working = scaled_second_display();
+            let planned =
+                planned_physical_topology(&working, &two_full_hd()).expect("planned topology");
+            assert_eq!(image_of(&planned, 0), image_of(&working, 0));
+        }
+    }
+
+    #[cfg(test)]
     mod physical_output_binding_tests {
         use super::*;
 
-        fn test_plan() -> arcen_outputs::windows_topology::WindowsTopologyPlan {
+        pub(super) fn test_plan() -> arcen_outputs::windows_topology::WindowsTopologyPlan {
             arcen_outputs::windows_topology::WindowsTopologyPlan {
                 generation: arcen_media::TopologyGeneration::new(1).expect("generation"),
                 desktop_x: 0,
@@ -4451,6 +4846,7 @@ mod windows_backend {
                     client_display_id: "test-display".to_string(),
                     adapter_luid: crate::nvapi::AdapterLuid::default(),
                     target_id: 1,
+                    monitor_path: None,
                     adapter_output_index: 0,
                     adapter_name: "NVIDIA GRID V100D-16Q".to_string(),
                     global_index: 0,
@@ -5405,6 +5801,140 @@ mod windows_backend {
             Ok(())
         } else {
             Err("restored display topology does not match the original snapshot".to_string())
+        }
+    }
+
+    /// How a rollback put the recorded desktop back.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum RestoredAs {
+        /// On the display paths it was recorded with.
+        Recorded,
+        /// On new paths of the same monitors: their adapter restarted and
+        /// Windows re-enumerated them (#613).
+        Rebound,
+    }
+
+    fn path_end(adapter: windows::Win32::Foundation::LUID, id: u32) -> served::PathEnd {
+        served::PathEnd {
+            adapter_luid: AdapterLuid {
+                low_part: adapter.LowPart,
+                high_part: adapter.HighPart,
+            },
+            id,
+        }
+    }
+
+    /// The recorded desktop's paths with the monitor each showed, from the
+    /// stable identities captured with them (same order).
+    pub(super) fn recorded_restore_paths(
+        original: &TopologySnapshot,
+        stable: &crate::recovery::StableTopologySnapshot,
+    ) -> Vec<served::RecordedPath> {
+        original
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| served::RecordedPath {
+                source: path_end(path.sourceInfo.adapterId, path.sourceInfo.id),
+                target: path_end(path.targetInfo.adapterId, path.targetInfo.id),
+                monitor_path: (stable.paths.len() == original.paths.len())
+                    .then(|| stable.paths[index].monitor_device_path.clone()),
+            })
+            .collect()
+    }
+
+    /// Every display path Windows lists now. The monitor is read for the
+    /// active paths and the paths the record names, which are the only ones
+    /// a restore can bind to.
+    fn listed_restore_paths(
+        recorded: &[served::RecordedPath],
+    ) -> Result<(TopologySnapshot, Vec<served::ListedPath>), String> {
+        let all = query_all_topology()?;
+        let listed = all
+            .paths
+            .iter()
+            .map(|path| {
+                let source = path_end(path.sourceInfo.adapterId, path.sourceInfo.id);
+                let target = path_end(path.targetInfo.adapterId, path.targetInfo.id);
+                let active = path.flags & PATH_ACTIVE_FLAG != 0;
+                let available = path.targetInfo.targetAvailable.as_bool();
+                let named = recorded
+                    .iter()
+                    .any(|recorded| recorded.source == source && recorded.target == target);
+                // A target whose monitor is gone reads no device path (None):
+                // it never matches a recorded monitor.
+                served::ListedPath {
+                    source,
+                    target,
+                    monitor_path: (available && (active || named))
+                        .then(|| target_monitor_device_path(path).ok())
+                        .flatten(),
+                    active,
+                    available,
+                }
+            })
+            .collect();
+        Ok((all, listed))
+    }
+
+    /// Puts the `original` desktop back before `deadline`: binds the record
+    /// to the paths `listed` gives (shared
+    /// [`arcen_outputs::windows_served_outputs::bind_restore_targets`]),
+    /// `apply`s it as recorded or rebound to the displays' new paths, and
+    /// `verify`s by stable identity. A record whose displays are missing is
+    /// never applied; it is read again until the deadline, since an adapter
+    /// that is restarting lists its displays again within moments.
+    pub(super) fn restore_recorded_topology(
+        original: &TopologySnapshot,
+        recorded: &[served::RecordedPath],
+        deadline: Instant,
+        poll: Duration,
+        mut listed: impl FnMut() -> Result<(TopologySnapshot, Vec<served::ListedPath>), String>,
+        mut apply: impl FnMut(&[DISPLAYCONFIG_PATH_INFO], &[DISPLAYCONFIG_MODE_INFO]) -> i32,
+        mut verify: impl FnMut() -> Result<(), String>,
+    ) -> Result<(RestoredAs, u32), (String, u32)> {
+        let mut attempts = 0_u32;
+        loop {
+            attempts += 1;
+            let mut apply_and_verify =
+                |paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]| match apply(
+                    paths, modes,
+                ) {
+                    0 => verify(),
+                    rc => Err(format!("SetDisplayConfig restore returned {rc}")),
+                };
+            let error = match listed() {
+                Err(error) => format!("reading the displays to restore: {error}"),
+                Ok((all, listing)) => match served::bind_restore_targets(recorded, &listing) {
+                    served::RestoreTargets::AsRecorded => {
+                        match apply_and_verify(&original.paths, &original.modes) {
+                            Ok(()) => return Ok((RestoredAs::Recorded, attempts)),
+                            Err(error) => error,
+                        }
+                    }
+                    served::RestoreTargets::Reenumerated(mapping) => {
+                        match rebind_topology_boot_identifiers(
+                            &original.paths,
+                            &original.modes,
+                            &all.paths,
+                            &mapping,
+                        )
+                        .and_then(|(paths, modes)| apply_and_verify(&paths, &modes))
+                        {
+                            Ok(()) => return Ok((RestoredAs::Rebound, attempts)),
+                            Err(error) => error,
+                        }
+                    }
+                    served::RestoreTargets::Missing(displays) => format!(
+                        "the display(s) to restore are gone, so nothing was applied: {}",
+                        displays.join(", ")
+                    ),
+                },
+            };
+            if Instant::now() >= deadline {
+                return Err((error, attempts));
+            }
+            std::thread::sleep(poll);
         }
     }
 
@@ -6680,7 +7210,7 @@ mod windows_backend {
                         }
                         let current_mapping = match expected.binding {
                             crate::recovery::StableOutputBackend::WindowsNative => {
-                                if adapter.vendor_id == 0x10de {
+                                if nvidia_drives(adapter, output) {
                                     continue;
                                 }
                                 None
@@ -6841,7 +7371,7 @@ mod windows_backend {
                         }
                         let current_mapping = match expected.binding {
                             crate::recovery::StableOutputBackend::WindowsNative => {
-                                if adapter.vendor_id == 0x10de {
+                                if nvidia_drives(adapter, output) {
                                     continue;
                                 }
                                 None
@@ -6969,7 +7499,7 @@ mod windows_backend {
                         }
                         let current_mapping = match expected.binding {
                             crate::recovery::StableOutputBackend::WindowsNative => {
-                                if adapter.vendor_id == 0x10de {
+                                if nvidia_drives(adapter, output) {
                                     continue;
                                 }
                                 None
@@ -7339,6 +7869,21 @@ mod windows_backend {
             return Ok(TopologySnapshot { paths, modes });
         }
         Err("display topology changed repeatedly while snapshotting".to_string())
+    }
+
+    /// Whether NVIDIA drives this output's display path itself: an NVIDIA
+    /// GPU's own connector. An indirect display the GPU only renders is
+    /// listed by DXGI under the GPU but driven by its own adapter, and
+    /// Windows owns its identity and its restore (#606).
+    fn nvidia_drives(
+        adapter: &crate::gpu_probe::AdapterCapability,
+        output: &crate::gpu_probe::OutputCapability,
+    ) -> bool {
+        adapter.vendor_id == 0x10de
+            && output
+                .target_adapter_luid
+                .as_deref()
+                .is_none_or(|luid| luid.eq_ignore_ascii_case(&adapter.session_luid))
     }
 
     fn stable_output_identity(
@@ -8678,10 +9223,10 @@ mod windows_backend {
                 }
                 let monitor_path = target_monitor_device_path(current_path)?;
                 for adapter in &inventory.adapters {
-                    if adapter.vendor_id == 0x10de {
-                        continue;
-                    }
                     for output in &adapter.outputs {
+                        if nvidia_drives(adapter, output) {
+                            continue;
+                        }
                         if output.monitor_device_path.as_deref() == Some(monitor_path.as_str()) {
                             candidates.push((adapter, output, current_path));
                         }
@@ -9876,32 +10421,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    /// A dummy plug running a 2560x1440 desktop scaled onto its 1080p
-    /// timing, planned at 1920x1080: the old desktop image no longer fits the
-    /// source, so both indices go to Windows. A path whose timing and image
-    /// already show the plan keeps them, and one whose timing differs gives
-    /// both up.
-    #[test]
-    fn a_resized_source_leaves_timing_and_desktop_image_to_windows_unless_they_fit() {
-        let bits = (3 << 16) | 4;
-        let plan = ((1_920, 1_080), (1_920, 1_080));
-        let keep =
-            |target, desktop| retargeted_mode_bits(bits, target, desktop, plan.0, plan.1) == bits;
-        assert!(!keep(Some((1_920, 1_080)), Some((2_560, 1_440))));
-        assert!(keep(Some((1_920, 1_080)), Some((1_920, 1_080))));
-        assert!(!keep(Some((2_560, 1_440)), Some((1_920, 1_080))));
-        assert!(!keep(None, None));
-        assert_eq!(
-            retargeted_mode_bits(bits, Some((2_560, 1_440)), None, plan.0, plan.1),
-            u32::MAX
-        );
-        let no_image = (3 << 16) | 0xFFFF;
-        assert_eq!(
-            retargeted_mode_bits(no_image, Some((1_920, 1_080)), None, plan.0, plan.1),
-            no_image
-        );
-    }
-
     /// `Scale120` is the plan's canonical scale; `EdidRequest::scale` wants a
     /// plain ratio. A wrong conversion here is invisible in logs and shows up
     /// only as a remote desktop that is the wrong physical size.
@@ -9932,6 +10451,7 @@ mod tests {
                 high_part: 0,
             },
             target_id: 7,
+            monitor_path: None,
             adapter_output_index: 0,
             adapter_name: "GPU".to_owned(),
             global_index: 0,
@@ -13167,5 +13687,274 @@ mod tests {
             &lock_restore_state(&restore_state).state,
             RestoreState::Failed { error, .. } if error.contains("attempt 3/3")
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod restore_after_reenumeration_tests {
+    use super::windows_backend::{restore_recorded_topology, RestoredAs, TopologySnapshot};
+    use arcen_outputs::windows_served_outputs::{ListedPath, PathEnd, RecordedPath};
+    use arcen_outputs::windows_topology::AdapterLuid;
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_MODE,
+    };
+    use windows::Win32::Foundation::{LUID, POINTL};
+
+    const VDD: &str = r"\\?\DISPLAY#MTT1337#1&28a6823a&0&UID256#{e6f07b5f}";
+    const VDD2: &str = r"\\?\DISPLAY#MTT1337#1&28a6823a&0&UID257#{e6f07b5f}";
+
+    /// Two virtual displays side by side on adapter `luid`, as Windows lists
+    /// them (virtual-mode-aware indices, no desktop-image modes).
+    fn two_virtual_displays(luid: u32) -> TopologySnapshot {
+        let adapter = LUID {
+            LowPart: luid,
+            HighPart: 0,
+        };
+        let mut paths = Vec::new();
+        let mut modes = Vec::new();
+        for (index, target) in [256_u32, 257].into_iter().enumerate() {
+            let source_mode = modes.len() as u32;
+            let mut source = DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                id: index as u32,
+                adapterId: adapter,
+                ..Default::default()
+            };
+            source.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+                width: 1_920,
+                height: 1_080,
+                position: POINTL {
+                    x: 1_920 * index as i32,
+                    y: 0,
+                },
+                ..Default::default()
+            };
+            modes.push(source);
+            let target_mode = modes.len() as u32;
+            modes.push(DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+                id: target,
+                adapterId: adapter,
+                ..Default::default()
+            });
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            path.flags = 1;
+            path.sourceInfo.adapterId = adapter;
+            path.sourceInfo.id = index as u32;
+            path.sourceInfo.Anonymous.modeInfoIdx = (source_mode << 16) | index as u32;
+            path.targetInfo.adapterId = adapter;
+            path.targetInfo.id = target;
+            path.targetInfo.Anonymous.modeInfoIdx = (target_mode << 16) | 0xFFFF;
+            paths.push(path);
+        }
+        TopologySnapshot { paths, modes }
+    }
+
+    fn end(luid: u32, id: u32) -> PathEnd {
+        PathEnd {
+            adapter_luid: AdapterLuid {
+                low_part: luid,
+                high_part: 0,
+            },
+            id,
+        }
+    }
+
+    fn recorded(luid: u32) -> Vec<RecordedPath> {
+        vec![
+            RecordedPath {
+                source: end(luid, 0),
+                target: end(luid, 256),
+                monitor_path: Some(VDD.to_string()),
+            },
+            RecordedPath {
+                source: end(luid, 1),
+                target: end(luid, 257),
+                monitor_path: Some(VDD2.to_string()),
+            },
+        ]
+    }
+
+    fn listing(luid: u32) -> (TopologySnapshot, Vec<ListedPath>) {
+        let listing = recorded(luid)
+            .into_iter()
+            .map(|path| ListedPath {
+                source: path.source,
+                target: path.target,
+                monitor_path: path.monitor_path,
+                active: true,
+                available: true,
+            })
+            .collect();
+        (two_virtual_displays(luid), listing)
+    }
+
+    fn gone() -> (TopologySnapshot, Vec<ListedPath>) {
+        (
+            TopologySnapshot {
+                paths: Vec::new(),
+                modes: Vec::new(),
+            },
+            Vec::new(),
+        )
+    }
+
+    /// What Windows does with a restore: refuses one that names an adapter
+    /// it no longer has (87, as on the lab), applies anything else.
+    fn windows_with_adapter(
+        luid: u32,
+        applied: &RefCell<Vec<u32>>,
+    ) -> impl FnMut(&[DISPLAYCONFIG_PATH_INFO], &[DISPLAYCONFIG_MODE_INFO]) -> i32 + '_ {
+        move |paths, modes| {
+            applied
+                .borrow_mut()
+                .push(paths[0].targetInfo.adapterId.LowPart);
+            let known = paths.iter().all(|path| {
+                path.sourceInfo.adapterId.LowPart == luid
+                    && path.targetInfo.adapterId.LowPart == luid
+            }) && modes.iter().all(|mode| mode.adapterId.LowPart == luid);
+            if known {
+                0
+            } else {
+                87
+            }
+        }
+    }
+
+    // #613: the virtual display adapter restarted during verify. Restoring
+    // the record as it was is refused; the displays are restored on their
+    // monitors' new paths, so the rollback succeeds and the session may plan
+    // again.
+    #[test]
+    fn a_rollback_after_an_adapter_restart_restores_the_displays_on_their_new_paths() {
+        let original = two_virtual_displays(7);
+        let applied = RefCell::new(Vec::new());
+        let outcome = restore_recorded_topology(
+            &original,
+            &recorded(7),
+            Instant::now() + Duration::from_millis(50),
+            Duration::from_millis(5),
+            || Ok(listing(9)),
+            windows_with_adapter(9, &applied),
+            || Ok(()),
+        );
+        assert_eq!(outcome, Ok((RestoredAs::Rebound, 1)));
+        assert_eq!(*applied.borrow(), vec![9]);
+    }
+
+    #[test]
+    fn a_rollback_restores_a_desktop_windows_still_lists_as_recorded() {
+        let original = two_virtual_displays(7);
+        let applied = RefCell::new(Vec::new());
+        let outcome = restore_recorded_topology(
+            &original,
+            &recorded(7),
+            Instant::now() + Duration::from_millis(50),
+            Duration::from_millis(5),
+            || Ok(listing(7)),
+            windows_with_adapter(7, &applied),
+            || Ok(()),
+        );
+        assert_eq!(outcome, Ok((RestoredAs::Recorded, 1)));
+        assert_eq!(*applied.borrow(), vec![7]);
+    }
+
+    // Never apply against vanished targets: the rollback fails (the caller
+    // keeps the recovery journal armed and the session does not plan
+    // again), and SetDisplayConfig is never called.
+    #[test]
+    fn a_rollback_never_applies_to_displays_that_are_gone() {
+        let original = two_virtual_displays(7);
+        let applied = RefCell::new(Vec::new());
+        let outcome = restore_recorded_topology(
+            &original,
+            &recorded(7),
+            Instant::now() + Duration::from_millis(30),
+            Duration::from_millis(5),
+            || Ok(gone()),
+            windows_with_adapter(9, &applied),
+            || Ok(()),
+        );
+        let Err((error, attempts)) = outcome else {
+            panic!("a rollback whose displays are gone must fail");
+        };
+        assert!(error.contains("gone"), "{error}");
+        assert!(attempts > 1);
+        assert!(applied.borrow().is_empty());
+    }
+
+    // Windows still lists the recorded paths, but their monitors are gone
+    // (unplugged, turned off, a disabled adapter): the targets are vacant
+    // and the record is never applied to them.
+    #[test]
+    fn a_rollback_never_applies_to_targets_whose_monitors_are_gone() {
+        let original = two_virtual_displays(7);
+        let applied = RefCell::new(Vec::new());
+        let vacant = || {
+            let (topology, listing) = listing(7);
+            let listing = listing
+                .into_iter()
+                .map(|path| ListedPath {
+                    monitor_path: None,
+                    active: false,
+                    available: false,
+                    ..path
+                })
+                .collect();
+            Ok((topology, listing))
+        };
+        let outcome = restore_recorded_topology(
+            &original,
+            &recorded(7),
+            Instant::now() + Duration::from_millis(30),
+            Duration::from_millis(5),
+            vacant,
+            windows_with_adapter(7, &applied),
+            || Ok(()),
+        );
+        assert!(matches!(outcome, Err((error, _)) if error.contains("gone")));
+        assert!(applied.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_rollback_waits_for_a_restarting_adapter_to_list_its_displays_again() {
+        let original = two_virtual_displays(7);
+        let applied = RefCell::new(Vec::new());
+        let mut reads = 0;
+        let outcome = restore_recorded_topology(
+            &original,
+            &recorded(7),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(5),
+            || {
+                reads += 1;
+                Ok(if reads < 3 { gone() } else { listing(9) })
+            },
+            windows_with_adapter(9, &applied),
+            || Ok(()),
+        );
+        assert_eq!(outcome, Ok((RestoredAs::Rebound, 3)));
+        assert_eq!(*applied.borrow(), vec![9]);
+    }
+
+    // A restore Windows applied but that does not verify by stable identity
+    // is a failed rollback.
+    #[test]
+    fn a_restore_that_does_not_verify_fails() {
+        let original = two_virtual_displays(7);
+        let applied = RefCell::new(Vec::new());
+        let outcome = restore_recorded_topology(
+            &original,
+            &recorded(7),
+            Instant::now() + Duration::from_millis(20),
+            Duration::from_millis(5),
+            || Ok(listing(9)),
+            windows_with_adapter(9, &applied),
+            || Err("restored display topology does not match the original snapshot".into()),
+        );
+        assert!(matches!(outcome, Err((error, _)) if error.contains("does not match")));
     }
 }

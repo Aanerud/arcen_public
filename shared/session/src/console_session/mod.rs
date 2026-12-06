@@ -665,6 +665,106 @@ pub fn settle_sign_in(
     }
 }
 
+/// Whether the login screen `greeter` dropped the remote-first sign-in of
+/// `uid` it took, so the Pier hands it the sign-in again with a fresh
+/// one-time token (once).
+///
+/// GNOME's login screen restarts the sign-in conversation it is running
+/// whenever its own session becomes active (`loginDialog.js`,
+/// `_loginScreenSessionActivated`). A login screen that took the sign-in
+/// while it was not in front (a desktop that held its terminal ended, so
+/// nobody holds the seat) is made active by logind as soon as GDM
+/// registers the user's session on that terminal. The restarted
+/// conversation stops the one that was opening the session, whose start
+/// fails, and presents the spent token again (#599).
+///
+/// So once the token is spent: a login screen that was not in front when
+/// it was handed the sign-in and now is, with no desktop of the user's on
+/// the seat, has dropped it. One in front all along, or a user's desktop
+/// that exists, is left to finish as before.
+#[must_use]
+pub fn sign_in_dropped_by_login_screen(
+    sessions: &[ConsoleSessionFact],
+    uid: u32,
+    greeter: &str,
+    greeter_in_front_at_hand_over: bool,
+    token_spent: bool,
+) -> bool {
+    if !token_spent || greeter_in_front_at_hand_over {
+        return false;
+    }
+    let in_front_now = sessions
+        .iter()
+        .any(|s| s.id == greeter && s.is_console_greeter() && s.active);
+    let users_desktop = sessions
+        .iter()
+        .any(|s| s.uid == uid && s.is_console_desktop());
+    in_front_now && !users_desktop
+}
+
+/// One remote-first sign-in handed to a login screen: whether the login
+/// screen was in front at the hand-over, and whether the Pier handed it
+/// the sign-in again after it dropped it
+/// ([`sign_in_dropped_by_login_screen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GreeterHandOver {
+    in_front_at_hand_over: bool,
+    handed_again: bool,
+}
+
+impl GreeterHandOver {
+    /// From logind's sessions read just before the hand-over. A read that
+    /// failed proves nothing about the login screen: it counts as in
+    /// front, so a refusal it cannot tell from a drop never earns a second
+    /// token.
+    #[must_use]
+    pub fn new(read: &SessionRead, greeter: &str) -> Self {
+        let in_front_at_hand_over = read.as_ref().map_or(true, |sessions| {
+            sessions
+                .iter()
+                .any(|session| session.id == greeter && session.active)
+        });
+        Self {
+            in_front_at_hand_over,
+            handed_again: false,
+        }
+    }
+
+    /// Whether the login screen dropped the sign-in and is handed it again
+    /// now (once per sign-in); `token_spent` is the current token's.
+    pub fn hand_again(
+        &mut self,
+        sessions: &[ConsoleSessionFact],
+        uid: u32,
+        greeter: &str,
+        token_spent: bool,
+    ) -> bool {
+        if self.handed_again
+            || !sign_in_dropped_by_login_screen(
+                sessions,
+                uid,
+                greeter,
+                self.in_front_at_hand_over,
+                token_spent,
+            )
+        {
+            return false;
+        }
+        self.handed_again = true;
+        true
+    }
+
+    /// Whether any token of this sign-in was spent, given whether the
+    /// current one was. A sign-in handed again had its first token spent,
+    /// and that conversation's session may still appear late, after the
+    /// second token went unused or could not be issued or sent: it is
+    /// locked like any other late session, whichever way the sign-in ends.
+    #[must_use]
+    pub const fn any_token_spent(&self, current_spent: bool) -> bool {
+        self.handed_again || current_spent
+    }
+}
+
 fn attach(session: &ConsoleSessionFact, activate: bool) -> ConsoleDecision {
     if session.is_wayland() {
         return ConsoleDecision::JoinWayland(wayland_join::WaylandTarget::of(session, activate));
@@ -3006,6 +3106,67 @@ mod tests {
             settle_sign_in(&[mine], TIM, "c1"),
             SignInSettlement::Settled("7".into())
         );
+    }
+
+    /// #599: a dedicated desktop on the login screen's terminal ended, so
+    /// the login screen took the sign-in while not in front. logind made it
+    /// active when GDM registered the user's session; GNOME restarted its
+    /// conversation, the session's start failed, and the spent token was
+    /// presented again.
+    #[test]
+    fn a_login_screen_that_came_to_the_front_mid_sign_in_dropped_it() {
+        let dropped = |sessions: &[ConsoleSessionFact], at_hand_over: bool, spent: bool| {
+            sign_in_dropped_by_login_screen(sessions, TIM, "c1", at_hand_over, spent)
+        };
+        assert!(dropped(&[greeter(true)], false, true));
+        assert!(
+            !dropped(&[greeter(true)], true, true),
+            "in front all along: its conversation was never restarted"
+        );
+        assert!(
+            !dropped(&[greeter(true)], false, false),
+            "the token is not spent yet: the login screen has not started"
+        );
+        assert!(
+            !dropped(&[greeter(false)], false, true),
+            "still behind: GDM is still opening the session"
+        );
+        let opening = session("7", TIM, "user", "x11", false);
+        assert!(
+            !dropped(&[greeter(true), opening], false, true),
+            "the user's desktop exists: GDM finishes it"
+        );
+        let other = session("8", OTHER, "user", "x11", false);
+        assert!(dropped(&[greeter(true), other], false, true));
+    }
+
+    #[test]
+    fn an_unreadable_logind_at_hand_over_never_earns_a_second_token() {
+        let mut unread = GreeterHandOver::new(&Err(SessionsUnreadable::ListFailed), "c1");
+        assert!(
+            !unread.hand_again(&[greeter(true)], TIM, "c1", true),
+            "nothing proved the login screen was behind: a refusal stays a refusal"
+        );
+        let mut behind = GreeterHandOver::new(&Ok(vec![greeter(false)]), "c1");
+        assert!(behind.hand_again(&[greeter(true)], TIM, "c1", true));
+        assert!(
+            !behind.hand_again(&[greeter(true)], TIM, "c1", true),
+            "handed again once per sign-in"
+        );
+        let mut in_front = GreeterHandOver::new(&Ok(vec![greeter(true)]), "c1");
+        assert!(!in_front.hand_again(&[greeter(true)], TIM, "c1", true));
+    }
+
+    /// A sign-in handed again spent its first token; a session that first
+    /// conversation opens after the deadline is locked even when the second
+    /// token was never presented.
+    #[test]
+    fn a_sign_in_handed_again_counts_its_first_token_as_spent() {
+        let mut hand_over = GreeterHandOver::new(&Ok(vec![greeter(false)]), "c1");
+        assert!(!hand_over.any_token_spent(false));
+        assert!(hand_over.any_token_spent(true));
+        assert!(hand_over.hand_again(&[greeter(true)], TIM, "c1", true));
+        assert!(hand_over.any_token_spent(false));
     }
 
     #[test]

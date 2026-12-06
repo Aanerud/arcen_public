@@ -6,6 +6,16 @@ Windows 11, no physical monitor, and the third-party *Virtual Display Driver*
 below. Capture used Desktop Duplication and NVENC encoded AV1 at about 2–3 ms
 a frame. It is not yet tested on other GeForce models or driver versions.
 
+**Several virtual displays.** Up to 0.23.1, Match My Layout on two or more
+virtual displays always failed with *dry-run could not bind planned physical
+output `\\.\DISPLAYnn`*; one display worked. From the release after
+0.23.1 the Pier serves them: a lab Windows 11 host with an NVIDIA GRID
+V100D, no other display active and Virtual Display Driver 26.12.3 with two
+virtual displays served a two-display Match My Layout session to a macOS
+Deck, each display in its own stream. The same host also served the
+virtual displays at a 1920x1079 mode (see *Several displays* below). Two
+virtual displays have not yet been tested on a GeForce.
+
 A GeForce card gives the Pier NVENC hardware encoding, but not everything a
 professional NVIDIA card does. NVIDIA's API for writing a display's EDID
 does not support GeForce cards. On Quadro, RTX Pro and GRID GPUs the Pier uses
@@ -27,7 +37,9 @@ this driver; it is a separate project with its own licence.
 1. Install the driver and create one virtual display with Virtual Driver
    Control.
 2. Add the resolution your Deck asks for to the driver's mode list,
-   `C:\VirtualDisplayDriver\vdd_settings.xml`. The Pier cannot create a mode
+   `C:\VirtualDisplayDriver\vdd_settings.xml`, at the refresh your Deck's
+   display runs at (the driver's global refresh rates apply to every
+   resolution). The Pier cannot create a mode
    on a GeForce; it picks the closest mode the driver offers. The driver's
    default modes are all 16:9, so a 16:10 Mac screen gets 1920×1080 with bars
    (and 800×600 when no other mode can be set). The size the Deck asks for is
@@ -111,9 +123,18 @@ modes Windows offers, so check them for the layout you want:
   the Deck's size, the Pier tries the nearest sizes Windows offers and the
   Deck says which one it serves.
 - **Several displays.** Match My Layout gives each Deck display its own stream,
-  up to four, one plug per display. With fewer plugs than Deck displays, the
-  Pier shows the layout on the plugs it has and the Deck names the displays it
-  left out.
+  up to four, one plug or virtual display per display, and any mix of plugs,
+  monitors and virtual displays. With fewer displays than Deck displays, the
+  Pier shows the layout on the displays it has and the Deck names the
+  displays it left out. A plug or virtual display that offers your Deck's
+  size only one line short at your Deck's refresh (1920x1079 at 60 Hz, with
+  1920x1080 only at 30 Hz) is used at that mode and streamed one to one with
+  one black line; nothing is scaled. Up to 0.23.1 such a display failed a
+  two-display session with *pipeline geometry differs from the topology
+  plan*. When Windows sets a display to another size than the Pier asked
+  for, the Pier serves it at the size Windows set and the Deck says so. A
+  display whose mode you change while a session runs is set back to the
+  session's layout within about two seconds.
 - **HDR.** Choose a plug whose EDID advertises HDR, and check that Windows
   can switch HDR on for it (Settings › Display). The plug's claim alone does
   not prove that HDR reaches the Deck. When Windows reports that the plug has

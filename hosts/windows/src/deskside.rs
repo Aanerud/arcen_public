@@ -756,9 +756,6 @@ fn desk_monitor(
     }
 }
 
-/// NVAPI's `NV_VIRTUALIZATION_MODE_VGX`: a virtual GPU in a guest.
-const NVAPI_VIRTUALIZATION_VGPU_GUEST: u32 = 2;
-
 /// Whether NVAPI proved a monitor physically connected on `gpu` (only
 /// active displays when `active_only`): `None` unless its display-id
 /// enumeration succeeded, so a failed or missing call never reads as "no
@@ -767,7 +764,7 @@ const NVAPI_VIRTUALIZATION_VGPU_GUEST: u32 = 2;
 /// GRID V100D-16Q guest), but nothing is behind them; who may watch a
 /// virtual machine's console is the platform's to decide (issue #107).
 fn nvidia_gpu_monitor(gpu: &crate::nvapi_inventory::GpuEntry, active_only: bool) -> Option<bool> {
-    if gpu.virtualization_mode == Some(NVAPI_VIRTUALIZATION_VGPU_GUEST) {
+    if gpu.is_vgpu_guest() {
         return Some(false);
     }
     let succeeded = |call: &str| {
@@ -2186,6 +2183,7 @@ mod tests {
             edid_product_code_id: Some(product),
             connector_instance: Some(output_index),
             target_adapter_path: None,
+            target_adapter_luid: None,
             deskside_identity_sha256: Some(normalized_identity_hash(path)),
             deskside_edid_sha256: Some(edid_tuple_hash(manufacturer, product, output_index)),
             deskside_capture_sha256: capture_pin_hash(

@@ -141,6 +141,101 @@ This also means:
   display/stream adapter. Capture and NVENC stay on that adapter; other GPUs
   remain outside Arcen's allowed set for application compute.
 
+### Amendment (2026-12-05): serve the displays Windows set (#605, #606)
+
+Field reports on a GeForce RTX 5090 Pier: two-display sessions failed on
+two DisplayPort dummy plugs ("monitor 1 pipeline geometry differs from the
+topology plan", one plug set to 1920x1079) and on two virtual displays of an
+independently installed IddCx driver ("dry-run could not bind planned
+physical output `\\.\DISPLAYnn`", a new name on every attempt). One display
+worked on each. Both are the documented routes of this decision, so the
+Pier serves whatever displays Windows owns, physical, dummy plug, IddCx
+virtual or any mix, by one shared rule
+(`arcen_outputs::windows_served_outputs`); the Windows adapter only reads
+and applies.
+
+1. **Identity is the display path.** A planned output is named by the
+   adapter that owns its display path in Windows' display configuration
+   (`DISPLAYCONFIG_PATH_TARGET_INFO::adapterId`) and its target id, plus the
+   monitor's device path. An IddCx display is rendered on a GPU and DXGI
+   lists it under that GPU, while its path belongs to the indirect display
+   adapter; the plan carried the GPU's LUID, so no path matched (#606).
+   `\\.\DISPLAYn` names, output ordinals and adapter descriptions are never
+   identity: an IddCx adapter that restarts gets a new LUID and new names
+   while its monitors keep their device paths, and a preflight rebinds the
+   plan to them (`bind_plan_targets`) and takes their current names and
+   DXGI ordinals from a fresh inventory (`with_current_selectors`), which
+   Advanced Color, the window-layout record and capture read. A planned
+   display that is gone is never applied.
+2. **Plan, apply, read back.** What Windows set after the change is read
+   back (`read_back`). Every planned display active and alone, at whatever
+   size or place Windows set, is served as set: capture, encoders, input
+   regions and the hello are built from that reading, and a display not set
+   at the size the Deck asked for says so on its applied media plan
+   (`served_as_windows_set`) and in the Deck's served-layout report.
+   *2026-12-05, #620:* a display Windows keeps at its own timing while
+   scaling a smaller desktop into it (a virtual display left at 1280x720 on
+   its 1920x1080 timing: image surface 1920x1080, clip 1280x720) was planned
+   at 1920x1080 with that scaled image kept, which `SetDisplayConfig`
+   refused with 87 on every attempt, re-plan included. A planned path now
+   keeps its timing and desktop image only when they show the planned source
+   one to one; a fitting timing with a scaled image is given a one-to-one
+   image (`windows_topology::retarget_path`).
+3. **Plan again once.** A stale plan (preflight), a plan Windows refused
+   (bind: a display path that went away while it was applied) or a reading
+   that is not servable (verify) is planned again from the displays as
+   Windows has them now; a plan with a synthesized NVIDIA timing that fails
+   to bind is planned again at the modes the displays list. A second failure, a failed rollback, or
+   less than `REPLAN_SETUP_RESERVE` (20 s: applying, verifying and starting
+   capture again) of the agent's 25-s setup budget left
+   refuses the session with its reason (`replan_after`). The recovery
+   journal and the pre-change topology restore are unchanged: the rollback
+   of the failed attempt replays them before the second plan reads anything.
+   *2026-12-05, #609:* a re-plan repeats real work, so it claims the shared
+   `SetupExtension::Replan` once (`arcen_session::setup_budget`): the agent
+   and the broker both lengthen their limits by 15 s, the broker never past
+   45 s, and the reserve is counted with it. On a GRID vGPU Pier a two-display
+   setup took 23 s of the broker's 30 s before any re-plan, so a re-plan was
+   refused after its 5th second or cut off by the broker. The same change
+   starts every display's capture engine at once
+   (`arcen_outputs::start_all_concurrently_or_rollback`, still all or none):
+   each engine took 4.6 s to its first frame there, 3.5 s of it Desktop
+   Duplication finding no image before Windows Graphics Capture.
+   *2026-12-05, #613:* an IddCx adapter that restarted while the applied
+   layout was verified left the pre-change topology under the old adapter
+   LUID, so restoring it as recorded was refused (`SetDisplayConfig` 87), the
+   rollback counted as failed and the session was refused without a
+   re-plan, although the journal replay (which already rebinds by stable
+   identity) later put the displays back. The rollback now binds the
+   recorded topology to the paths Windows lists (`bind_restore_targets`):
+   a path listed as recorded with its recorded monitor is kept, a
+   re-enumerated one is found by its monitor's device path on exactly one
+   active path, and the topology is rebound to them, applied and verified by
+   stable identity. That rollback succeeded, so the failed verify is planned
+   again once within the same reserve and extension. A recorded display
+   that is gone, ambiguous or without a device path is never applied: the
+   rollback fails, the journal stays armed and nothing is planned again.
+4. **NVIDIA synthesizes timings only on its own connectors.** An indirect
+   display rendered on a Quadro, RTX Pro or GRID GPU is planned at the modes
+   its driver lists, and so is a virtual GPU's own head (NVAPI
+   virtualization mode VGX, #609): `NvAPI_DISP_TryCustomDisplay` there fails
+   with `NVAPI_ERROR`, or reports success while the head keeps its timing.
+5. **Odd sizes are served one to one.** A display whose own mode is a line
+   short (#499) is captured, encoded and decoded as its desktop padded to an
+   even picture with one black line, in every multi-display path; encoder
+   admission compared that padded stream with the odd desktop and refused
+   it (#605). H.264 and HEVC 4:2:0 crop in units of two lines, so a stream
+   cannot signal an odd height there; the hello publishes the stream and
+   names the padding (`stream_padded_to_even`), and nothing is scaled.
+6. **A session display changed while streaming** (another mode set in
+   Windows or the GPU's control panel, a display turned on) is read back on
+   every health tick and the session's layout applied once more
+   (`drift_response`), and the colour state is proved again as at setup (an
+   HDR session that lost HDR ends with the setup's reason, an SDR one goes
+   on); a layout that does not hold ends the attachment with the reason instead of streaming a desktop the capture and input do not
+   describe. Telling the Deck a new layout mid-session needs an applied
+   topology update on the wire, which protocol v5 carries only in the hello.
+
 The remainder of this ADR is retained as historical rationale and records the
 implemented source experiment; its original shipping decision below is no
 longer active.
