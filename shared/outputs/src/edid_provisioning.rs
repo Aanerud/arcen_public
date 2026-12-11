@@ -149,6 +149,90 @@ pub fn decide(
     }
 }
 
+/// An EDID write a session asks the privileged half of a Pier for (#765).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdidWrite<'a> {
+    /// Remove what a session added.
+    Clear,
+    /// An Arcen display of these values; the privileged half makes the
+    /// bytes itself with the shared generator.
+    Generate(&'a crate::edid::ArcenEdid),
+    /// Put back exactly the EDID the display carried before this session
+    /// first wrote to it.
+    Restore(&'a [u8]),
+}
+
+/// Why the privileged half of a Pier refuses an EDID write a session asked
+/// it for (#765).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdidWriteRefusal {
+    /// The GPU is not proved to permit EDID writes.
+    NotPermitted,
+    /// Longer than the driver carries.
+    Oversized,
+    /// The shared generator cannot make a display of these values.
+    NotGeneratable,
+    /// Not exactly the EDID the display carried before this session first
+    /// wrote to it.
+    NotOriginal,
+}
+
+impl EdidWriteRefusal {
+    /// Stable token for logs and the answer to the session.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::NotPermitted => "edid_write_not_permitted",
+            Self::Oversized => "edid_oversized",
+            Self::NotGeneratable => "edid_not_generatable",
+            Self::NotOriginal => "edid_not_original",
+        }
+    }
+}
+
+/// Decides an EDID write a session asked the privileged half of a Pier for
+/// (#765), and returns the bytes to write (empty: a clear).
+///
+/// The driver lets only an administrator write an EDID, and a session's own
+/// process runs with the signed-in user's ordinary rights, so it asks. The
+/// privileged half writes only to a GPU that permits EDID writes, and only:
+///
+/// - a clear, which removes what a session added;
+/// - an Arcen display it generates itself from the values asked for
+///   ([`crate::edid::ArcenEdid::generate`]), at most `max_bytes`;
+/// - exactly `original`, the EDID the display carried before this session
+///   first wrote to it, which a rollback puts back.
+///
+/// A session never hands it bytes to write, except the display's own back,
+/// so it cannot make a display claim to be another monitor or carry a
+/// malformed EDID.
+///
+/// # Errors
+///
+/// [`EdidWriteRefusal`] naming the first rule the write breaks.
+pub fn decide_edid_write(
+    provisioning: &EdidProvisioning,
+    write: EdidWrite<'_>,
+    original: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, EdidWriteRefusal> {
+    if !provisioning.permits_writes() {
+        return Err(EdidWriteRefusal::NotPermitted);
+    }
+    let edid = match write {
+        EdidWrite::Clear => return Ok(Vec::new()),
+        EdidWrite::Generate(display) => display
+            .generate()
+            .map_err(|_| EdidWriteRefusal::NotGeneratable)?,
+        EdidWrite::Restore(edid) if original == Some(edid) => edid.to_vec(),
+        EdidWrite::Restore(_) => return Err(EdidWriteRefusal::NotOriginal),
+    };
+    if edid.len() > max_bytes {
+        return Err(EdidWriteRefusal::Oversized);
+    }
+    Ok(edid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +309,93 @@ mod tests {
             panic!("an unknown class is served like a GeForce");
         };
         assert!(unknown.explanation.contains("could not be read"));
+    }
+
+    #[test]
+    fn a_session_may_ask_only_for_a_clear_a_generated_display_or_the_displays_own() {
+        use crate::edid::{ArcenEdid, ArcenEdidKind};
+        let request = crate::edid::EdidRequest {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 60,
+            width_mm: 0.0,
+            height_mm: 0.0,
+            scale: 1.0,
+            product_id: 1,
+            serial: 1,
+            color: None,
+        };
+        let sdr = ArcenEdid::resolve(request, ArcenEdidKind::Sdr);
+        let hdr = ArcenEdid::resolve(request, ArcenEdidKind::Hdr10);
+        let permitted = EdidProvisioning::Permitted;
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Clear, None, 256),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Generate(&sdr), None, 256),
+            Ok(crate::edid::generate(request).expect("edid").to_vec()),
+            "the privileged half writes what it generated itself"
+        );
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Generate(&hdr), None, 256),
+            Ok(crate::edid::generate_hdr10(request).expect("hdr").to_vec())
+        );
+
+        // Bytes a session hands over are only ever the display's own: a
+        // well-formed EDID naming another monitor, or an Arcen EDID, is
+        // refused unless it is exactly what the display carried.
+        let mut monitor = crate::edid::generate(request).expect("edid");
+        monitor[8..10].copy_from_slice(&[0x10, 0xac]);
+        monitor[127] = 0u8.wrapping_sub(
+            monitor[..127]
+                .iter()
+                .fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
+        );
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Restore(&monitor), None, 256),
+            Err(EdidWriteRefusal::NotOriginal),
+            "a session cannot make a display claim to be another monitor"
+        );
+        let arcen = crate::edid::generate(request).expect("edid");
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Restore(&arcen), Some(&monitor), 256),
+            Err(EdidWriteRefusal::NotOriginal)
+        );
+        assert_eq!(
+            decide_edid_write(
+                &permitted,
+                EdidWrite::Restore(&monitor),
+                Some(&monitor),
+                256
+            ),
+            Ok(monitor.to_vec()),
+            "the display's own EDID goes back"
+        );
+
+        let unrepresentable = ArcenEdid {
+            width: 70_000,
+            ..sdr.clone()
+        };
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Generate(&unrepresentable), None, 256),
+            Err(EdidWriteRefusal::NotGeneratable)
+        );
+        let foreign_size = ArcenEdid {
+            width_mm: 0,
+            ..sdr.clone()
+        };
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Generate(&foreign_size), None, 256),
+            Err(EdidWriteRefusal::NotGeneratable)
+        );
+        assert_eq!(
+            decide_edid_write(&permitted, EdidWrite::Generate(&hdr), None, 128),
+            Err(EdidWriteRefusal::Oversized)
+        );
+        assert_eq!(
+            decide_edid_write(&geforce(), EdidWrite::Clear, None, 256),
+            Err(EdidWriteRefusal::NotPermitted)
+        );
     }
 }

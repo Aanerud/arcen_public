@@ -36,6 +36,14 @@ pub const MULTI_MONITOR_REFUSED: &str = "multi_monitor_refused";
 pub const DECK_REASON_CAPTURE_START_FAILED: &str =
     "capture_start_failed: the host could not start capturing or encoding its display.";
 
+/// What the Deck is told, as a close reason, when the display a Pier created
+/// for it stayed another display's mirror after the Pier took it out of the
+/// mirror set (`arcen_outputs::display_mirror`, #842): it has no picture of
+/// its own to capture. Led by the code `arcen_outputs` gives it
+/// (`DisplayTruthReason::DisplayMirrored`), and worded as what to change.
+pub const DECK_REASON_DISPLAY_MIRRORED: &str = "display_mirrored: The host's Arcen display mirrors \
+     another display. Set it to Extended in Displays settings on the host.";
+
 /// How Piers before this module worded a refused video request (an
 /// unsuccessful `auth_result` without `session_setup_failed`). A Deck still
 /// recognises it, so a newer Deck words an older Pier's refusal correctly.
@@ -87,19 +95,27 @@ impl SetupRefusal {
         self.to_string()
     }
 
+    /// The sign-in failure this refusal is logged as, in the shared
+    /// vocabulary (`arcen_telemetry::session_failure`).
+    #[must_use]
+    pub const fn common_failure(&self) -> arcen_telemetry::session_failure::CommonFailure {
+        use arcen_telemetry::session_failure::CommonFailure;
+        match self {
+            Self::VideoRequest(_) => CommonFailure::VideoSetupRefused,
+            Self::MultiMonitor(_) => CommonFailure::MultiMonitorSetupRefused,
+        }
+    }
+
     /// The `stage` of the host's `SESSION_AUTH_FAIL` event.
     #[must_use]
     pub const fn log_stage(&self) -> &'static str {
-        match self {
-            Self::VideoRequest(_) => "validate_video_request",
-            Self::MultiMonitor(_) => "validate_multi_monitor_request",
-        }
+        arcen_telemetry::session_failure::classify(self.common_failure()).stage()
     }
 
     /// The `reason_class` of the host's `SESSION_AUTH_FAIL` event.
     #[must_use]
     pub const fn log_reason_class(&self) -> &'static str {
-        "setup_refused"
+        arcen_telemetry::session_failure::classify(self.common_failure()).reason_class()
     }
 
     /// Reads a refusal back from an `auth_result` message, on the Deck.
@@ -132,12 +148,31 @@ impl Display for SetupRefusal {
 mod tests {
     use super::*;
 
+    /// The labels every Pier already logged a refused setup with; they now
+    /// come from the shared sign-in failure vocabulary and must not change.
+    #[test]
+    fn a_refused_setup_is_logged_with_the_labels_it_always_had() {
+        let video = SetupRefusal::video_request("10-bit is not available");
+        let multi = SetupRefusal::multi_monitor("no output");
+        assert_eq!(
+            (video.log_stage(), video.log_reason_class()),
+            ("validate_video_request", "setup_refused")
+        );
+        assert_eq!(
+            (multi.log_stage(), multi.log_reason_class()),
+            ("validate_multi_monitor_request", "setup_refused")
+        );
+    }
+
     #[test]
     fn the_capture_close_reason_fits_a_close_frame() {
         // A close frame carries 123 bytes of reason; a longer one is a
         // protocol error at the Deck instead of an explanation.
         assert!(DECK_REASON_CAPTURE_START_FAILED.len() <= 123);
         assert!(DECK_REASON_CAPTURE_START_FAILED.starts_with("capture_start_failed: "));
+        assert!(DECK_REASON_DISPLAY_MIRRORED.len() <= 123);
+        assert!(DECK_REASON_DISPLAY_MIRRORED.starts_with("display_mirrored: "));
+        assert!(DECK_REASON_DISPLAY_MIRRORED.contains("mirrors another display. Set it"));
     }
 
     #[test]

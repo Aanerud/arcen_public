@@ -83,13 +83,17 @@ where
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let (reaper_sender, reaper_receiver) =
         std::sync::mpsc::sync_channel::<(std::thread::JoinHandle<()>, BlockingSlotGuard)>(1);
+    // This invocation's own release acknowledgement: the slot's shared flag
+    // may already belong to a successor once this job's guard is dropped.
+    let (reaped_sender, reaped_receiver) = std::sync::mpsc::sync_channel::<()>(1);
     std::thread::Builder::new()
         .name(format!("{name}-reaper"))
         .spawn(move || {
             if let Ok((handle, guard)) = reaper_receiver.recv() {
-                let _guard = guard;
                 let _ = handle.join();
+                drop(guard);
             }
+            let _ = reaped_sender.send(());
         })
         .map_err(|error| map_failure(ExclusiveFailure::Spawn(error)))?;
     let worker = match std::thread::Builder::new()
@@ -107,12 +111,12 @@ where
         let _ = worker.join();
         return Err(map_failure(ExclusiveFailure::Disconnected));
     }
-    receive_thread_result(receiver, slot, map_failure).await
+    receive_thread_result(receiver, reaped_receiver, map_failure).await
 }
 
 async fn receive_thread_result<T, E, M>(
     receiver: std::sync::mpsc::Receiver<T>,
-    slot: &'static BlockingSlot,
+    reaped: std::sync::mpsc::Receiver<()>,
     map_failure: M,
 ) -> Result<T, E>
 where
@@ -121,7 +125,7 @@ where
     loop {
         match receiver.try_recv() {
             Ok(result) => {
-                while slot.is_running() {
+                while matches!(reaped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 return Ok(result);
@@ -281,6 +285,41 @@ mod tests {
         )
         .await;
         assert_eq!(later, Ok(7));
+    }
+
+    static SUCCESSOR_SLOT: BlockingSlot = BlockingSlot::new();
+
+    #[tokio::test]
+    async fn completed_exclusive_job_does_not_wait_for_a_successor() {
+        let (started_sender, started) = std::sync::mpsc::sync_channel(1);
+        let (release_sender, release) = std::sync::mpsc::sync_channel::<()>(1);
+        let successor = std::thread::spawn(move || {
+            let _ = started.recv();
+            let guard = loop {
+                if let Some(guard) = SUCCESSOR_SLOT.claim() {
+                    break guard;
+                }
+                std::thread::yield_now();
+            };
+            let _ = release.recv();
+            drop(guard);
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_exclusive(
+                "arcen-test-successor",
+                &SUCCESSOR_SLOT,
+                failure_name,
+                move || {
+                    let _ = started_sender.send(());
+                    7_u8
+                },
+            ),
+        )
+        .await;
+        let _ = release_sender.send(());
+        let _ = successor.join();
+        assert_eq!(result, Ok(Ok(7)));
     }
 
     fn failure_name(failure: ExclusiveFailure) -> &'static str {

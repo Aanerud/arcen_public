@@ -56,6 +56,44 @@ pattern = '"(?:30|60) fps,\s*adaptive|"[^"]*GPU-only capture'
 paths = ["clients/macos"]
 reason = "Deck preset copy must come from the shared preset contract and must not promise delivered fps or unique GPU capture behaviour."
 
+# --- One microphone receiver on every Pier (#630) ----------------------------
+
+[[forbid]]
+id = "local-microphone-decoder"
+pattern = 'MicrophoneDecoder\s*::\s*new'
+paths = ["hosts/windows", "hosts/macos", "hosts/linux"]
+reason = "A migrated Pier drives Deck microphone frames through arcen_media::audio::microphone_ingress::MicIngress, not its own decoder; add each Pier here as it moves."
+
+# --- One clipboard item, negotiation and writer on every product (#628) ------
+
+[[forbid]]
+id = "local-clipboard-item-state"
+pattern = '\b(?:struct|enum|type)\s+(?:ClipboardNegotiation|ClipboardItem|ReceivedHostItem|ClipboardOutbox|OutboundClipboardTransfer)\b'
+paths = ["hosts", "clients", "shared/deck-core"]
+reason = "Every Pier and Deck uses arcen_media::clipboard's ClipboardNegotiation, relay::ClipboardItem (ReceivedHostItem on a Deck) and relay::ClipboardOutbox/SharedOutbox; a product keeps only native I/O, its wake-up and its lane framing."
+
+[[forbid]]
+id = "local-clipboard-writer"
+pattern = '\bClipboardCursor\b|\.into_cursor\s*\(|\bClipboardTransfer\s*::\s*new\b'
+paths = ["hosts", "clients", "shared/deck-core"]
+justified_by_comment = true
+reason = "A product's outbound clipboard writer is relay::ClipboardOutbox/SharedOutbox, which owns the active cursor and the replaceable pending item; holding a ClipboardCursor or building a transfer is how a local pending+active writer comes back. A link that sends exactly one checked item with no pending item (a helper pipe) says so in a `// shared-contract local-clipboard-writer: <reason>` comment."
+
+
+[[forbid]]
+id = "pier-received-host-item"
+pattern = '\bReceivedHostItem\b|\breceived_from_host\b'
+paths = ["hosts"]
+reason = "A ReceivedHostItem is a Deck's receive-side check, which accepts a truncated host text prefix from an older Pier; a Pier builds host copies with ClipboardItem::checked, which refuses a truncated one."
+
+# --- One multi-monitor encoder planner on both NVENC Piers (#627) ----------------
+
+[[forbid]]
+id = "local-encoder-candidate-builder"
+pattern = '\bfn\s+(?:adaptive_codec_templates|specs_for_hardware_count|nvenc_monitor_ids)\b|\bRegionActivityProfiles\s*::\s*new\b|\bRegionActivityProfile\s*\{'
+paths = ["hosts/linux", "hosts/windows"]
+reason = "The Linux and Windows Piers take their codec ladder, hardware/software split and order from arcen_media's plan_candidate_layouts and their workload from default_activity_profiles (BoundEncoderPlan::with_default_workload); a Pier binds each shared layout to its outputs and builds no candidate templates, hardware-count spec sets or roster activity profiles of its own."
+
 # --- Ratchet ------------------------------------------------------------------
 
 [ratchet]
@@ -92,3 +130,63 @@ ignore = [
   # tablet (ADR 0017) and the macOS Pier gates it on its signing (ADR 0022).
   "usb",
 ]
+
+# --- One Match My Layout decision (#626) -------------------------------------
+
+[[forbid]]
+id = "local-region-admission"
+pattern = 'impl\s+RegionAdmissionPolicy\s+for|fn\s+admit_regions\b'
+paths = ["hosts/linux", "hosts/windows", "hosts/macos"]
+reason = "A Pier admits Match My Layout through arcen_outputs::admission::admit_offered against the offer its connection sent; a host-local admission order is the fork #626 removed."
+
+[[forbid]]
+id = "local-closest-fit"
+pattern = 'order\.truncate\(\s*inventory\.len\(\)\s*\)'
+# The first-N fit lived in shared/outputs/src/windows_topology.rs; the guard
+# covers the shared planners as well as the Piers.
+paths = ["shared/outputs", "hosts/linux", "hosts/windows", "hosts/macos"]
+reason = "Which of a Deck's monitors a Pier serves when the whole layout cannot be is arcen_outputs::closest_fit (the primary always, roster order on ties); never the first outputs in inventory order."
+
+# --- One display fallback order (#631) ----------------------------------------
+
+[[forbid]]
+id = "local-fallback-score"
+pattern = 'fn\s+(ranked_)?fallback_score\b|FALLBACK_EXCEEDS_REQUEST_PENALTY'
+paths = ["hosts/linux", "hosts/windows", "hosts/macos"]
+reason = "Which listed size a Pier tries after the exact one is arcen_outputs::mode_fit (ranked_alternatives, or shape_then_fit for a shown layout); a host-local fallback score is the fork #631 removed."
+
+[[forbid]]
+id = "local-shown-fit-order"
+pattern = '\bshape_cost\b'
+paths = ["shared/outputs/src/windows_topology.rs"]
+reason = "A shown layout's fitted mode is ranked by arcen_outputs::mode_fit::shape_then_fit (FitProfile::ShapeThenFit); an inline shape ranking in the Windows planner is the second order #631 named and moved."
+
+# --- One requested desktop and one sign-in vocabulary (#632) -----------------
+
+[[forbid]]
+id = "local-requested-desktop"
+pattern = 'enum\s+RequestedDesktop\b'
+paths = ["hosts/linux", "hosts/windows", "hosts/macos"]
+reason = "What desktop a Deck asked for is arcen_outputs::requested_desktop::RequestedDesktop (HostChoice or Exact); a Pier-local copy is the fork #632 removed."
+
+[[forbid]]
+id = "local-sign-in-failure-wildcard"
+pattern = '"(handshake|authenticate)",\s*"rejected"'
+paths = ["hosts/macos"]
+reason = "A failed sign-in is named by arcen_telemetry::session_failure, or a reviewed static class for a failure only this Pier sees; the wildcard that called every failure rejected is what #632 retired."
+
+# --- One direct-resume authority (#625) --------------------------------------
+
+[[forbid]]
+id = "local-resume-key"
+gate = 4
+pattern = 'impl\s+DirectResumeGrant(?:Signer|Verifier)\s+for'
+paths = ["hosts/linux", "hosts/windows"]
+reason = "A Pier's grants are signed and verified by arcen_session::resume_registry; a host copy of the process key is a second authority."
+
+[[forbid]]
+id = "local-resume-slot"
+gate = 4
+pattern = 'DirectResumeSlot::new'
+paths = ["hosts/linux", "hosts/windows"]
+reason = "The resume slot belongs to arcen_session::resume_registry, not a host registry."

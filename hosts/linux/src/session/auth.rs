@@ -2,7 +2,7 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Wire-side authentication validation. PAM itself lives in the session launcher.
 
-use arcen_protocol::messages::AuthResponse;
+use arcen_protocol::messages::{AuthResponse, DisplaysMode};
 use thiserror::Error;
 
 const MAX_USERNAME_BYTES: usize = 255;
@@ -59,7 +59,12 @@ pub fn validate_pam_response(response: &AuthResponse) -> Result<(), AuthError> {
 /// Validates a PAM `auth_response` whose credential the caller has already
 /// moved into a wiped buffer (`credential`).
 pub fn validate_pam_request(response: &AuthResponse, credential: &str) -> Result<(), AuthError> {
-    if response.method != "pam" {
+    // The shared reader admits only an `auth_response`; a response built
+    // any other way is held to the same discriminator (#713 R3-11).
+    if response.msg_type != arcen_protocol::messages::AUTH_RESPONSE {
+        return Err(AuthError::InvalidRequest("expected auth_response"));
+    }
+    if response.method != arcen_protocol::auth::PASSWORD_SIGN_IN {
         return Err(AuthError::InvalidRequest("expected PAM method"));
     }
     if response.username.is_empty() || response.username.len() > MAX_USERNAME_BYTES {
@@ -83,20 +88,11 @@ pub fn validate_pam_request(response: &AuthResponse, credential: &str) -> Result
             "initial PAM authentication carried a resume grant",
         ));
     }
-    if response.resume_requested {
-        if response
-            .resume_holder_nonce
-            .as_deref()
-            .and_then(super::resume::decode_holder_nonce)
-            .is_none()
-        {
-            return Err(AuthError::InvalidRequest("invalid resume holder nonce"));
-        }
-    } else if response.resume_holder_nonce.is_some() {
-        return Err(AuthError::InvalidRequest(
-            "resume holder nonce supplied without opt-in",
-        ));
-    }
+    super::resume::initial_resume_opt_in(
+        response.resume_requested,
+        response.resume_holder_nonce.as_deref(),
+    )
+    .map_err(|refusal| AuthError::InvalidRequest(refusal.message()))?;
     Ok(())
 }
 
@@ -104,16 +100,19 @@ pub(crate) fn session_display_plan(response: &AuthResponse) -> Result<SessionDis
     if response.monitors.len() > MAX_MONITORS {
         return Err("client monitor count exceeds safety limit".to_string());
     }
-    let mode = match response.displays_mode.as_str() {
-        "" | "single_primary" => SessionDisplayMode::SinglePrimary,
-        "windowed" => SessionDisplayMode::Windowed,
-        "match_layout" if response.monitors.len() > 1 => SessionDisplayMode::SinglePrimary,
-        "match_layout" => SessionDisplayMode::MatchLayout,
-        other => {
-            return Err(format!(
-                "display mode {other:?} is not supported by this host"
-            ));
+    // The shared vocabulary: an unknown mode is refused without repeating
+    // what the Deck sent (#714 R3-12).
+    let mode = match response
+        .requested_displays_mode()
+        .map_err(|unknown| unknown.to_string())?
+    {
+        DisplaysMode::SinglePrimary => SessionDisplayMode::SinglePrimary,
+        DisplaysMode::Windowed => SessionDisplayMode::Windowed,
+        DisplaysMode::MatchLayout if response.monitors.len() > 1 => {
+            SessionDisplayMode::SinglePrimary
         }
+        DisplaysMode::MatchLayout => SessionDisplayMode::MatchLayout,
+        unsupported @ DisplaysMode::Pick => return Err(unsupported.unsupported()),
     };
     let served_monitor = response
         .monitors
@@ -162,6 +161,18 @@ mod tests {
     #[test]
     fn accepts_valid_pam_response() {
         assert!(validate_pam_response(&response("artist", "correct horse")).is_ok());
+    }
+
+    /// #713 R3-11: a response whose `type` is not `auth_response` never
+    /// reaches PAM, whatever its method and credential.
+    #[test]
+    fn rejects_a_response_of_another_type() {
+        let mut response = response("artist", "correct horse");
+        response.msg_type = arcen_protocol::messages::AUTH_REQUEST.to_string();
+        assert!(matches!(
+            validate_pam_response(&response),
+            Err(AuthError::InvalidRequest("expected auth_response"))
+        ));
     }
 
     #[test]
@@ -243,6 +254,16 @@ mod tests {
         assert_eq!((plan.width, plan.height), (1920, 1080));
         assert_eq!(plan.served_monitor_id, Some(7));
         assert_eq!(plan.degradation, None);
+    }
+
+    #[test]
+    fn session_display_plan_never_repeats_a_mode_it_does_not_know() {
+        let response = response("artist", "password").with_displays(
+            vec![monitor(7, 1920, 1080, true)],
+            format!("\"hunter2{}", "x".repeat(100_000)),
+        );
+        let error = session_display_plan(&response).unwrap_err();
+        assert_eq!(error, "display mode is not supported by this host");
     }
 
     #[test]

@@ -93,6 +93,20 @@ where
     }
 }
 
+/// Hands each line of a helper's diagnostic pipe to `emit`, capped as
+/// [`BoundedLineReader`] caps it, until the pipe ends or fails. A helper
+/// that runs as the session's user cannot grow the root Pier's memory with
+/// a line that never ends (#713 R3-06).
+pub(crate) async fn for_each_bounded_line<R>(pipe: R, mut emit: impl FnMut(BoundedLine))
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BoundedLineReader::new(tokio::io::BufReader::new(pipe));
+    while let Ok(Some(line)) = reader.next_bounded_line().await {
+        emit(line);
+    }
+}
+
 /// Appends as much of `chunk` as fits under `cap` into `buf`, marking
 /// `truncated` when any byte of `chunk` had to be discarded instead.
 fn append_bounded(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, truncated: &mut bool) {
@@ -168,6 +182,30 @@ mod tests {
             "the stream must resync after a truncated line"
         );
         assert!(!second.truncated);
+    }
+
+    /// #713 R3-06: a pipe forwarded line by line holds at most one capped
+    /// line, however long the line the helper writes, and the next line
+    /// still arrives whole.
+    #[tokio::test]
+    async fn forwarded_lines_are_capped_and_the_next_one_arrives() {
+        let cap = crate::eventlog::MAX_FORWARDED_DIAGNOSTIC_LINE_BYTES;
+        let (mut helper, pier) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            for _ in 0..64 {
+                helper.write_all(&[b'x'; 16 * 1024]).await.unwrap();
+            }
+            helper.write_all(b"\nnext\n").await.unwrap();
+        });
+        let mut lines = Vec::new();
+        for_each_bounded_line(pier, |line| lines.push(line)).await;
+        writer.await.unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text.len(), cap);
+        assert!(lines[0].truncated);
+        assert_eq!(lines[1].text, "next");
+        assert!(!lines[1].truncated);
     }
 
     #[tokio::test]

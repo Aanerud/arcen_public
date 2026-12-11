@@ -13,7 +13,8 @@
 //!
 //! ```text
 //! arcen-usb-service                      run under the service control manager
-//! arcen-usb-service console [--allow-client EXE]... [--emulate] [--lab-any-session]
+//! arcen-usb-service console [--allow-client EXE]... [--allow-unnamed-capture] [--emulate]
+//!                            [--lab-any-session]
 //! arcen-usb-service recover              undo a crashed claim, then exit
 //! arcen-usb-service uninstall            remove every trace (installer; service stopped)
 //! arcen-usb-service repair-root          take over a ProgramData\Arcen a user made (installer)
@@ -262,6 +263,9 @@ mod windows_main {
                     ));
                 }
                 "--emulate" => config.emulate = true,
+                "--allow-unnamed-capture" => {
+                    config.silent = arcen_usb_bridge::component_ipc::SilentDeck::FirstTablet;
+                }
                 #[cfg(feature = "lab-emulate")]
                 "--lab-any-session" => config.policy.any_session = true,
                 other => return Err(format!("unknown console option {other:?}")),

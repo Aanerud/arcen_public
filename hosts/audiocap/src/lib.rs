@@ -7,6 +7,12 @@ use arcen_telemetry::CorrelationId;
 
 static SESSION_LOG_ID: OnceLock<Option<CorrelationId>> = OnceLock::new();
 
+/// The word a diagnostic line carries once the record stream is open. The
+/// supervisor that reads stderr tells a helper still connecting (which it
+/// restarts after a bound) from an open monitor that is only silent (which
+/// it keeps) by this word.
+pub const READY_MARKER: &str = "capture-ready";
+
 fn initialize_session_log_id() -> Result<(), &'static str> {
     let value = match std::env::var("ARCEN_SESSION_LOG_ID") {
         Ok(value) => Some(
@@ -107,8 +113,11 @@ mod linux {
         eprintln!(
             "{}",
             crate::diagnostic_line(&format!(
-                "source={source} format=s16le rate={} channels={} chunk_ms={}",
-                args.sample_rate, args.channels, args.chunk_ms
+                "{} source={source} format=s16le rate={} channels={} chunk_ms={}",
+                crate::READY_MARKER,
+                args.sample_rate,
+                args.channels,
+                args.chunk_ms
             ))
         );
 

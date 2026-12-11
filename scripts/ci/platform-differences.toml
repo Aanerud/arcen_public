@@ -42,6 +42,9 @@ schema_version = 1
   "platform.session.default_desktop_from",
   "platform.session.login_display",
 ]
+"hosts/macos" = [
+  "platform.service_checks_sign_in",
+]
 
 # --- Earned differences ---------------------------------------------------------
 
@@ -56,7 +59,7 @@ code = [
   { path = "hosts/macos/src/auth.rs", symbol = "pam_start" },
   { path = "hosts/windows/src/auth.rs", symbol = "LogonUserW" },
 ]
-config = ["hosts/linux:platform.auth.*"]
+config = ["hosts/linux:platform.auth.*", "hosts/macos:platform.service_checks_sign_in"]
 
 [[difference]]
 id = "PD-002"
@@ -116,7 +119,7 @@ id = "PD-005"
 area = "capture"
 products = ["hosts/linux", "hosts/windows", "hosts/macos", "hosts/capenc"]
 difference = "Capture source and how the captured output is selected."
-earned_by = "Xorg: NvFBC and XShm (XShmGetImage). Wayland: Mutter ScreenCast over PipeWire. Windows: DXGI Desktop Duplication and Windows.Graphics.Capture, outputs by DXGI index. macOS: ScreenCaptureKit (SCStream)."
+earned_by = "Xorg: NvFBC and XShm (XShmGetImage). Wayland: Mutter ScreenCast over PipeWire. Windows: DXGI Desktop Duplication and Windows.Graphics.Capture, outputs by DXGI index. macOS: ScreenCaptureKit (SCStream). The Windows capability probe's GPU recommendation (gpu_probe::recommend: an attached hardware or paravirtualised output on a D3D11 adapter, a direct NVENC candidate first, then non-primary, less dedicated VRAM, lower DXGI index and output ordinal) is a report from DXGI and D3D11 facts, not the streaming adapter choice (PD-048)."
 code = [
   { path = "hosts/capenc/src/linux.rs", symbol = "NvFBCCreateInstance" },
   { path = "hosts/capenc/src/linux_x11.rs", symbol = "shm_get_image" },
@@ -124,6 +127,7 @@ code = [
   { path = "hosts/capenc/src/win.rs", symbol = "IDXGIOutputDuplication" },
   { path = "hosts/capenc/src/wgc.rs", symbol = "GraphicsCaptureItem" },
   { path = "hosts/macos/src/capture.rs", symbol = "SCStream" },
+  { path = "hosts/windows/src/gpu_probe.rs", symbol = "fn recommend" },
 ]
 config = ["hosts/linux:platform.capture.*", "hosts/windows:platform.desktop.output_index"]
 
@@ -144,13 +148,17 @@ config = ["hosts/windows:platform.media_foundation_hardware"]
 id = "PD-007"
 area = "virtual displays"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "How a Pier creates outputs for a Deck's displays."
-earned_by = "Linux: Xorg screens on NVIDIA heads. Windows: the Arcen IddCx driver and NVAPI headless EDIDs (NvAPI_GPU_SetEDID, which NVIDIA permits only on Quadro, RTX Pro and GRID GPUs: a GeForce answers NVAPI_NOT_SUPPORTED, so the Windows Pier writes no EDID there and serves the attached display at its own modes, decided by the shared arcen_outputs::edid_provisioning). macOS: CGVirtualDisplay."
+difference = "How a Pier creates the outputs for a Deck's displays. Which displays are created is selected in shared code (admission against the offer, then the one arcen_outputs::closest_fit alternative); the Pier executes that selection with its own provider and reads the result back (PD-048)."
+earned_by = "Linux: Xorg screens on NVIDIA heads, or on a qualified GNOME/Mutter Wayland desktop, compositor virtual monitors (Mutter ScreenCast RecordVirtual). Windows: the Arcen IddCx driver and NVAPI headless EDIDs (NvAPI_GPU_SetEDID, which NVIDIA permits only on Quadro, RTX Pro and GRID GPUs: a GeForce answers NVAPI_NOT_SUPPORTED, so the Windows Pier writes no EDID there and serves the attached display at its own modes, decided by the shared arcen_outputs::edid_provisioning). Which NVIDIA connectors keep a display stays native (nvapi_headless::desired_display_ids): a connected foreign display with an EDID is never sacrificed, and only an Arcen-written or connected, empty, not physically present connector is removed; activation is proved only as far as NVAPI and CCD show it (activation_matches: the connector connected with the intended EDID, an Arcen (ARN) manufacturer and the preferred size, and more CCD targets available on that adapter than before, any increase, not one particular target), never as a capture. Rollback of those writes is PD-032's. macOS: CGVirtualDisplay, held by a child process that answers one display per request (joined and checked by the Pier) and created at twice the capture rate, because ScreenCaptureKit takes every other vsync of a display refreshing at the captured rate (the shared arranged_hz at the Pier's cadence); placement and panel facts are the shared virtual_topology's. What stays native is what only WindowServer can answer: the CGVirtualDisplay classes are found at run time and a missing class withholds the offer (VirtualDisplay::is_supported), while the HDR panel's mode initialiser is checked only when a display is created, where a missing one refuses that display (VirtualDisplayError::Unsupported); each display's identity is the Pier's own (a fixed Arcen serial for the single display, a hash of the Deck display id with the display set's bits for Match My Layout), never a Deck id or a session monitor id; the child is asked for the published pixel places (1x displays), not the Deck's logical origins, and every display it returns is read back before the hello (PD-054)."
 code = [
   { path = "hosts/linux/src/session/xorg_multihead.rs" },
+  { path = "hosts/linux/src/session/wayland/mutter.rs", symbol = "pub async fn add_virtual" },
   { path = "hosts/windows/src/iddcx.rs", symbol = "IOCTL_APPLY_TOPOLOGY" },
-  { path = "hosts/windows/src/nvapi_headless.rs" },
+  { path = "hosts/windows/src/nvapi_headless.rs", symbol = "fn desired_display_ids" },
+  { path = "hosts/windows/src/nvapi_headless.rs", symbol = "fn activation_matches" },
   { path = "hosts/macos/src/virtual_display.rs", symbol = "CGVirtualDisplayDescriptor" },
+  { path = "hosts/macos/src/multi_monitor.rs", symbol = "fn join_child_displays" },
+  { path = "shared/outputs/src/virtual_topology.rs", symbol = "pub fn place_virtual_roster" },
 ]
 decision = "docs/adr/0008-virtual-display-for-windows-hosts.md"
 config = ["hosts/windows:platform.iddcx.*", "hosts/windows:platform.multi_monitor.nvidia_headless_enabled"]
@@ -255,26 +263,35 @@ code = [
 id = "PD-016"
 area = "audio"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "Audio capture, playback control and microphone injection, and how the host's own speakers are kept silent (audio.local_playback; the policy, evidence and what to undo are shared, arcen_session::local_playback): a session sink on Linux, a muting process tap on macOS, every render endpoint muted on Windows. The Linux session audio server converts its monitor to the 48 kHz stereo audio-v1 the Pier records, so only the macOS and Windows Piers convert a device rate, both with the shared arcen_media::audio::resample::PcmResampler."
+difference = "Audio capture, playback control and microphone injection, and how the host's own speakers are kept silent (audio.local_playback; the policy, evidence and what to undo are shared, arcen_session::local_playback): a session sink on Linux, a muting process tap on macOS, every render endpoint muted on Windows. The Linux session audio server converts its monitor to the 48 kHz stereo audio-v1 the Pier records, so only the macOS and Windows Piers convert a device rate, both with the shared arcen_media::audio::resample::PcmResampler. Deck microphone frames are parsed, decoded, queued and played out by the shared receiver (arcen_media::audio::microphone_ingress::MicIngress, on every Pier; on Linux in the per-user helper, behind the network service's decode-free MicrophonePreflight) and handed to each Pier's own sink, whose native queue is not the shared jitter queue: on Windows the feeder's two-frame mailbox into the driver's FEED_IOCTL and its PortCls ten-frame drop-oldest ring; on macOS the sender's two-frame mailbox into Mach MSG_FRAME messages and the HAL plug-in's Float32 ring, which drops incoming samples when full; on Linux the helper's bounded four-packet queues and a nonblocking FIFO into a PulseAudio module-pipe-source, which drains stale audio and retries once when full. Each Pier's `probe-microphone` records its own endpoint back as a recording application does and checks it with the shared `arcen_media::audio::tone_check`: WASAPI shared-mode capture of the Arcen adapter on Windows, a Core Audio IO proc on the HAL device on macOS, and `parec` on the helper's pipe source in the signed-in user's audio server on Linux."
 earned_by = "Linux: PipeWire and PulseAudio (pactl) in the session user's audio server, which can route every stream to a session sink and converts a record stream to the sample spec it asks for (audiocap's 48 kHz S16le). Windows: WASAPI loopback (IAudioClient), which still carries the mix while a render endpoint is muted (IAudioEndpointVolume::SetMute), and the Arcen virtual audio driver; Windows has no session sink to route to. macOS: Core Audio, ScreenCaptureKit audio and an AudioServerPlugIn driver; a Core Audio process tap can mute what it captures."
 code = [
   { path = "hosts/linux/src/media/pipewire_bridge.rs", symbol = "PIPEWIRE" },
   { path = "hosts/windows/src/audio.rs", symbol = "IAudioClient" },
   { path = "hosts/windows/src/local_playback.rs", symbol = "SetMute" },
+  { path = "hosts/windows/src/microphone_input.rs", symbol = "FEED_IOCTL" },
+  { path = "hosts/macos/src/microphone_input.rs", symbol = "MSG_FRAME" },
+  { path = "hosts/linux/src/microphone_input.rs", symbol = "FifoWriteOutcome" },
   { path = "hosts/macos/microphone-driver/src/lib.rs", symbol = "AudioServerPlugInDriverInterface" },
+  { path = "hosts/windows/src/microphone_probe.rs", symbol = "record_capture_endpoint" },
+  { path = "hosts/macos/src/microphone_probe.rs", symbol = "AudioDeviceCreateIOProcIDWithBlock" },
+  { path = "hosts/linux/src/microphone_probe.rs", symbol = "fn arcen_sources" },
 ]
 config = ["hosts/linux:platform.audio.*"]
 
 [[difference]]
 id = "PD-017"
 area = "clipboard"
-products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "Native clipboard I/O."
-earned_by = "X11 selections with XFIXES (x11rb); Win32 clipboard on a message-only window (OpenClipboard); NSPasteboard."
+products = ["hosts/linux", "hosts/windows", "hosts/macos", "clients/macos", "clients/windows"]
+difference = "Native clipboard I/O only: ownership, change notification, native formats, thread affinity, wake-up, lane capacity and deadlines. Caps, admission, the checked item, truncation direction, newest-wins ordering and the negotiation are the shared arcen_media::clipboard rules on every product (#628)."
+earned_by = "X11 selections with XFIXES (x11rb); GNOME Wayland through Mutter's RemoteDesktop selection (SelectionOwnerChanged, SelectionRead/Write); Win32 clipboard on a message-only window (OpenClipboard), on the Pier and the Windows Deck; NSPasteboard on the macOS Pier and the macOS Deck."
 code = [
   { path = "hosts/linux/src/clipboard/native.rs", symbol = "SelectionEventMask" },
+  { path = "hosts/linux/src/session/wayland/clipboard.rs", symbol = "SelectionOwnerChanged" },
   { path = "hosts/windows/src/clipboard.rs", symbol = "OpenClipboard" },
   { path = "hosts/macos/src/clipboard.rs", symbol = "NSPasteboard" },
+  { path = "clients/windows/src/clipboard/mod.rs", symbol = "OpenClipboard" },
+  { path = "clients/macos/src/clipboard.rs", symbol = "NSPasteboard" },
 ]
 
 [[difference]]
@@ -440,7 +457,7 @@ config = ["hosts/linux:platform.deskside.*", "hosts/windows:platform.desktop.des
 id = "PD-028"
 area = "multi-monitor"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "What a Pier knows before authentication when it builds the multi-monitor offer. The policy is shared (arcen_outputs::admission::offer_max_monitors: carrier, operator switch, outputs, then the encoder; the least of capacity, operator ceiling and the protocol's four): the Linux Pier passes its resolved encoder and its head or proven virtual-output count, the Windows Pier its configured encoder (resolved per session) and no capacity, the macOS Pier its one native encoder and its concurrent-capture limit. A Pier that reads its outputs live before authentication (Windows) withholds the offer only for a topology it read and found empty, never for one it could not read (arcen_outputs::admission::preauth_outputs_verdict)."
+difference = "What a Pier knows before authentication when it builds the multi-monitor offer. The policy is shared (arcen_outputs::admission::offer_max_monitors: carrier, operator switch, outputs, then the encoder; the least of capacity, operator ceiling and the protocol's four): the Linux Pier passes its resolved encoder and its head or proven virtual-output count, the Windows Pier its configured encoder (resolved per session) and no capacity, the macOS Pier its one native encoder and its concurrent-capture limit. A Pier that reads its outputs live before authentication (Windows) withholds the offer only for a topology it read and found empty, never for one it could not read (arcen_outputs::admission::preauth_outputs_verdict). The offer is only the first phase: admission is one shared order over the offer this connection sent (arcen_outputs::admission::admit_offered; Windows also before it creates outputs, negotiate_offered), and when the whole layout cannot be served the one alternative is the shared closest fit (arcen_outputs::closest_fit, docs/architecture/match-my-layout.md)."
 earned_by = "Windows builds the offer in session 0, which cannot see the interactive desktop's outputs or the adapter that owns them (WTS session isolation), so Auto is resolved per session (EncoderRequest::resolve_auto) and admission checks the probed inventory; while Windows shows its sign-in or lock screen session 0 cannot read the topology at all (QueryDisplayConfig ERROR_ACCESS_DENIED), so the signed-in session reads the outputs and shows the layout on what it has. macOS encodes every output with VideoToolbox. Linux knows its NVIDIA heads or qualified virtual outputs from configuration and resolves Auto before the offer."
 code = [
   { path = "shared/outputs/src/admission.rs", symbol = "offer_max_monitors" },
@@ -448,6 +465,8 @@ code = [
   { path = "hosts/windows/src/multi_monitor_gate.rs", symbol = "OfferEncoder::PerSession" },
   { path = "hosts/windows/src/multi_monitor_gate.rs", symbol = "gate_after_preauth_read" },
   { path = "hosts/macos/src/multi_monitor.rs", symbol = "OfferEncoder::Native" },
+  { path = "shared/outputs/src/admission.rs", symbol = "pub fn admit_offered" },
+  { path = "hosts/windows/src/multi_monitor_gate.rs", symbol = "negotiate_before_creating_outputs" },
 ]
 
 [[difference]]
@@ -506,14 +525,15 @@ decision = "docs/adr/0025-arcen-joins-the-users-session.md"
 id = "PD-032"
 area = "display lifecycle"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "The Windows Pier records the pre-session windows, moves the windows a session stranded and replays a left-over display journal from a process it starts in the console session. The Linux Pier records a joined console's windows (EWMH) and moves back the ones the Deck's layout moved (plan_window_restore). The macOS Pier records none. The policy (when to restore, what to remove, which windows move) is shared: arcen_outputs::display_lease."
-earned_by = "Windows: the Pier attaches to the console session (PD-002) and changes displays it did not create (CCD SetDisplayConfig isolation, NVAPI EDIDs); Windows does not move windows back onto a path that is re-activated, and SetDisplayConfig is refused in session 0. Linux, for a desktop the Pier creates (dedicated or headless Wayland): every output belongs to the private Xorg or headless Mutter the Pier owns (OutputSurface::DedicatedPhysical, RecordVirtual) and goes with it, together with its windows; a joined console's own monitors are laid out for the Deck and put back, so the windows the layout moved go back to their recorded places (console_windows, plan_window_restore; GNOME Shell 40 already returns a window to its monitor when that monitor comes back, measured 2026-11-18, and the Pier covers every EWMH window manager); the Windows Pier instead gathers the desktop onto displays it adds or activates, so it moves windows off those (plan_window_repatriation). macOS: CGVirtualDisplay objects belong to a child that exits when the Pier's pipe closes, and macOS moves windows off a display that departs; no display the Pier did not create is changed."
+difference = "The Windows Pier records the pre-session windows, moves the windows a session stranded and replays a left-over display journal from a process it starts in the console session. The Linux Pier records a joined console's windows (EWMH) and moves back the ones the Deck's layout moved (plan_window_restore). The macOS Pier records none. The policy (when to restore, what to remove, which windows move) is shared: arcen_outputs::display_lease, including whether an in-session restore of a served display's mode succeeded and whether to try again (RestoreAttempts; a withdrawn original mode is excused only with VerifiedWithdrawal); the calls, pauses and journal are each Pier's."
+earned_by = "Windows: the Pier attaches to the console session (PD-002) and changes displays it did not create (CCD SetDisplayConfig isolation, NVAPI EDIDs); Windows does not move windows back onto a path that is re-activated, and SetDisplayConfig is refused in session 0. Linux, for a desktop the Pier creates (dedicated or headless Wayland): every output belongs to the private Xorg or headless Mutter the Pier owns (OutputSurface::DedicatedPhysical, RecordVirtual) and goes with it, together with its windows; a joined console's own monitors are laid out for the Deck and put back, so the windows the layout moved go back to their recorded places (console_windows, plan_window_restore; GNOME Shell 40 already returns a window to its monitor when that monitor comes back, measured 2026-11-18, and the Pier covers every EWMH window manager); the Windows Pier instead gathers the desktop onto displays it adds or activates, so it moves windows off those (plan_window_repatriation). macOS: CGVirtualDisplay objects belong to a child that exits when the Pier's pipe closes, and macOS moves windows off a display that departs; the desk's own displays are only made mirrors of the Deck's primary for the attachment (kCGConfigureForSession, PD-057) and given their mirror sets back, so no window is stranded on them."
 code = [
   { path = "hosts/windows/src/window_layout.rs", symbol = "plan_window_repatriation" },
   { path = "hosts/windows/src/console_recovery.rs", symbol = "SetTokenInformation" },
   { path = "hosts/linux/src/session/output_provider.rs", symbol = "DedicatedPhysical" },
   { path = "hosts/linux/src/session/console_windows.rs", symbol = "plan_window_restore" },
   { path = "hosts/macos/src/virtual_display.rs", symbol = "read_line" },
+  { path = "shared/outputs/src/display_lease.rs", symbol = "pub struct RestoreAttempts" },
 ]
 decision = "docs/architecture/display-lifecycle.md"
 
@@ -616,7 +636,7 @@ code = [
 id = "PD-043"
 area = "session model"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "A desktop another remote-desktop product owns. The Linux Pier joins another product's X11 desktop as a guest and, while that product has no client attached, lays the desktop's own outputs out to the Deck's monitors on attach, never scaled (modes of the Deck monitors' own sizes, added when an output lacks one, identity transforms), and leaves that layout when the Deck goes, as the product does (shared console_session::guest_layout; platform.session.guest_layout = keep shows it as it is). The Windows Pier lays out the console session's displays for the Deck and puts them back when it leaves (PD-032), whoever used the console before; the macOS Pier adds displays of its own (CGVirtualDisplay) and changes no display it did not create."
+difference = "A desktop another remote-desktop product owns. The Linux Pier joins another product's X11 desktop as a guest and, while that product has no client attached, lays the desktop's own outputs out to the Deck's monitors on attach, never scaled (modes of the Deck monitors' own sizes, added when an output lacks one, identity transforms), and leaves that layout when the Deck goes, as the product does (shared console_session::guest_layout; platform.session.guest_layout = keep shows it as it is). The Windows Pier lays out the console session's displays for the Deck and puts them back when it leaves (PD-032), whoever used the console before; the macOS Pier adds displays of its own (CGVirtualDisplay), makes the Deck's primary the main display and the console's own displays mirrors of it for the attachment, and gives them back (PD-057)."
 earned_by = "An X server another product started has only the heads its driver configured at start; NVIDIA adds no head to a running X server, so the Deck can only be given that server's own outputs, through a MetaMode (NV-CONTROL) and RandR modes, and the product lays the same outputs out again for its own client, so a layout put back would fight it. On Windows another product's client holds a session of its own (refused while it is attached), and the Pier's display journal puts back the console's displays (SetDisplayConfig, NVAPI EDIDs). macOS gives the Deck displays of its own (CGVirtualDisplay), gone with the process that made them."
 code = [
   { path = "hosts/linux/src/session/console_layout.rs", symbol = "plan_native_console_layout" },
@@ -633,7 +653,7 @@ id = "PD-044"
 area = "displays"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
 difference = "Every Pier proves that a Deck left its displays as they were with the shared `display_truth::restore_differences`, but each compares what its operating system reports and acts differently on a difference. Windows compares every connected target's place, mode, refresh, rotation, primary, EDID, Advanced Color mode, HDR switch and bit depth, and when a recovery journal cannot be applied sets it aside untouched, tells the Deck (`display_restore_pending`) and serves the session from the displays as they are. Linux (Xorg console) compares each RandR output's place, mode, refresh, rotation, primary, EDID and screen depth, and keeps an incomplete restore's journal as the record the next layout is restored to. macOS compares each display's place, mode, refresh, rotation, main display and EDR capability (no EDID, HDR switch or link depth), and puts a moved place back itself."
-earned_by = "Windows DisplayConfig and the monitor registry report all of these and a journal replay can fail on a changed topology (`ambiguous all-path bindings`); Xorg composes SDR only and has no HDR switch, and an NVIDIA MetaMode is put back from the console's journal; CoreGraphics reports no EDID, HDR switch or link depth, macOS has no per-display HDR switch, and the Pier changes no physical display there, only adds virtual ones that leave with their process."
+earned_by = "Windows DisplayConfig and the monitor registry report all of these and a journal replay can fail on a changed topology (`ambiguous all-path bindings`); Xorg composes SDR only and has no HDR switch, and an NVIDIA MetaMode is put back from the console's journal; CoreGraphics reports no EDID, HDR switch or link depth, macOS has no per-display HDR switch, and the Pier changes no physical display's mode there: it adds virtual ones that leave with their process and, for the attachment only, mirrors the physical ones into the Deck's primary (PD-057), which the restore reading then proves back."
 code = [
   { path = "shared/outputs/src/display_truth.rs", symbol = "pub fn restore_differences" },
   { path = "hosts/windows/src/display_truth.rs", symbol = "pub(crate) fn verify_restored" },
@@ -646,12 +666,39 @@ decision = "docs/adr/0025-arcen-joins-the-users-session.md"
 id = "PD-045"
 area = "displays"
 products = ["hosts/macos"]
-difference = "A Deck that attaches to a locked session is served its lock screen as a sign-in surface on the macOS Pier: no virtual display is made, the existing display is served (a Match My Layout request as its primary monitor alone), the hello says `login_window`, and the unlock ends the attachment without a lock so the Deck follows it into the desktop and is given its whole layout there; no Deck back within the hand-over guard locks the session (shared `console_session::lock_screen_sign_in`). The Linux and Windows Piers lay out the locked session's displays for the Deck as for an unlocked one."
+difference = "A Deck that attaches to a locked session, or to one whose lock state cannot be read, is served its lock screen as a sign-in surface on the macOS Pier: no virtual display is made, the existing display is served (a Match My Layout request as its primary monitor alone), the hello says `login_window`, and the unlock ends the attachment without a lock so the Deck follows it into the desktop and is given its whole layout there; no Deck back within the hand-over guard locks the session (shared `console_session::lock_screen_sign_in`). On that surface the applied layout reports `physical_outputs` and the Deck names the monitors left out (ADR 0009, amendment 2026-12-06, 6). A locked user's lock screen is the qualified case; the login window before any user has signed in (cold LoginWindow) is not yet qualified on the macOS Pier preview. The Linux and Windows Piers lay out the locked session's displays for the Deck as for an unlocked one."
 earned_by = "macOS WindowServer cannot remove a CGVirtualDisplay created while the session is locked until that lock ends: CGXVirtualDisplayDestroy answers \"not found\" and changes nothing, the display outlives the process that made it and is reaped at the next unlock or sign-out (macOS 26, measured). Displays created while the session is unlocked are removed normally, even after the session is locked again. Xorg RandR and Windows DisplayConfig change the lock screen's displays and put them back whatever the lock state."
 code = [
   { path = "shared/session/src/console_session/lock_screen_sign_in.rs", symbol = "pub const fn serves_lock_screen" },
   { path = "hosts/macos/src/session.rs", symbol = "fn serves_lock_screen" },
   { path = "hosts/macos/src/main.rs", symbol = "fn hold_handover" },
+]
+decision = "docs/adr/0025-arcen-joins-the-users-session.md"
+
+[[difference]]
+id = "PD-057"
+area = "displays"
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "While a Deck's displays are attached, every Pier keeps the desk's own displays from being a desktop of their own and the Deck's primary main; how differs. The decision is shared (arcen_session::console_session::attached_desk: the Deck's primary at the desktop's origin, every desk display mirroring it with the Pier's display as master and lit when the Deck or the administrator turned desk privacy off, and left as it is (still main, kept dark, not arranged) when the shared desk privacy plan protects the desk, because the arrangement precedes desk privacy (F-01) and an unmirrored desk at the origin keeps the main display (LF-M01); nothing changed at the lock screen, the login window or in `serve`; each desk display given back the mirror set it had, and after a dead agent only mirrors of a Pier display or of a display that is gone undone, each back into the mirror set kept beside the attachment record). The macOS Pier runs it as one CoreGraphics transaction (CGConfigureDisplayOrigin, CGConfigureDisplayMirrorOfDisplay) completed with kCGConfigureForSession and read back, applied only once the lock guard is armed and the attachment recorded (A1-03), so Match My Layout's layout proof before the hello claims no main display. The Windows Pier detaches the desk's monitors instead (PD-027); the Linux Pier, for a Deck that matches its layout, lays the console's own outputs out with the Deck's primary as RandR primary and unused outputs off (ADR 0025 §6)."
+earned_by = "macOS adds a Pier's CGVirtualDisplay beside the console's display and keeps the display at the origin as the main display (menu bar, Dock, new windows); a virtual display cannot take a physical display's place, so the physical one is made a software mirror of the Deck's primary, which keeps the primary capturable (a mirror's slave is not listed by ScreenCaptureKit, #842). kCGConfigureForSession keeps the change out of the store macOS keys by the panel's identity. Windows can detach a monitor (SetDisplayConfig) and an Xorg console's outputs are the Deck's own (MetaMode, RandR)."
+code = [
+  { path = "shared/session/src/console_session/attached_desk.rs", symbol = "pub fn plan_desk" },
+  { path = "hosts/macos/src/attached_desk.rs", symbol = "K_CG_CONFIGURE_FOR_SESSION" },
+  { path = "hosts/macos/src/attached_desk.rs", symbol = "pub fn release_left_behind" },
+  { path = "hosts/macos/src/multi_monitor.rs", symbol = "claims_main" },
+]
+decision = "docs/adr/0025-arcen-joins-the-users-session.md"
+
+[[difference]]
+id = "PD-056"
+area = "displays"
+products = ["hosts/macos"]
+difference = "Only the macOS Pier takes a display it created out of a mirror set (#842). The rule is shared (arcen_outputs::display_mirror: a display a Pier created for its Deck may be a mirror set's master, never another display's mirror; at most three attempts, each read back; a session being set up is refused with `display_mirrored`, a running one reports it once and carries on). The macOS adapter reads CGDisplayMirrorsDisplay and runs one CGConfigureDisplayMirrorOfDisplay transaction to kCGNullDirectDisplay, completed with kCGConfigurePermanently, before capture and every 500 ms while a session runs. The Linux and Windows Piers never call it."
+earned_by = "macOS keys a person's Mirror choice by a display's vendor, product and serial, which every display the Pier creates shares, and WindowServer applies the saved mirror set to a new display about 10 ms after it is created, from a store it keeps in memory; ScreenCaptureKit does not list a mirror's slave, so capture finds nothing (field, macOS 15.7). The Permanently completion is what rewrites that saved set. No other Pier's operating system puts a display the Pier creates into a person's saved mirror set by its identity; whether a person's Windows Duplicate or RandR clone of a served output needs the same rule is not measured, and the shared rule is there for it."
+code = [
+  { path = "shared/outputs/src/display_mirror.rs", symbol = "pub struct MirrorRepair" },
+  { path = "hosts/macos/src/display_mirror.rs", symbol = "CGConfigureDisplayMirrorOfDisplay" },
+  { path = "hosts/macos/src/display_mirror.rs", symbol = "pub struct MirrorWatch" },
 ]
 decision = "docs/adr/0025-arcen-joins-the-users-session.md"
 
@@ -684,12 +731,16 @@ decision = "docs/adr/0025-arcen-joins-the-users-session.md"
 id = "PD-048"
 area = "multi-monitor"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "What a Pier's multi-monitor plan is laid on, and how an operator narrows it. The policy (on/off, monitor ceiling, encoder session ceiling, software fallback) is common (arcen_session::operator_policy). Windows chooses the streaming GPU by DXGI adapter description (platform.multi_monitor.allowed_adapters, excluded_adapters); Linux lays an Xorg plan on NVIDIA heads (platform.multi_monitor.heads, discovered when empty) or a Wayland plan on compositor virtual outputs; macOS creates virtual displays and has no GPU to choose."
+difference = "What a Pier's multi-monitor plan is laid on, and how an operator narrows it. The policy (on/off, monitor ceiling, encoder session ceiling, software fallback) is common (arcen_session::operator_policy). Windows chooses the streaming GPU by DXGI adapter description (platform.multi_monitor.allowed_adapters, excluded_adapters); Linux lays an Xorg plan on NVIDIA heads (platform.multi_monitor.heads, discovered when empty) or a Wayland plan on compositor virtual outputs; macOS creates virtual displays and has no GPU to choose. Which of the Deck's monitors are served when the whole layout cannot be is shared (arcen_outputs::closest_fit); what each Pier can show is its own fact: a Windows output by its rotation and even modes, a Linux Xorg head by its turn and the screen's size, a macOS set by the display WindowServer refused (only after the failed set is proved gone). Linux Wayland serves the exact layout only (GAP-070). Which listed size an output shows when the exact one cannot be set is shared too (arcen_outputs::mode_fit: Calibrated for the one served display, ShapeThenFit for each display of a shown layout; both named and tested. Moving the shown layout onto Calibrated was not approved (#689): the two profiles are kept, and a later switch needs its own approval, the two-Deck lab run and a Deck notice). The Windows capability probe's GPU recommendation (PD-005) is a diagnostic; it never selects the streaming GPU."
 earned_by = "A Windows host can carry several display adapters (a vGPU beside a physical GPU), told apart by their DXGI descriptions; the NVIDIA X driver names its heads DFP-N; macOS virtual displays (CGVirtualDisplay) belong to the session, not to a GPU."
 code = [
   { path = "hosts/windows/src/config.rs", symbol = "allowed_adapters" },
   { path = "hosts/linux/src/config.rs", symbol = "pub heads" },
   { path = "hosts/macos/src/lib.rs", symbol = "can_create_virtual_displays" },
+  { path = "shared/outputs/src/closest_fit.rs", symbol = "pub fn closest_fit_planned" },
+  { path = "shared/outputs/src/windows_topology.rs", symbol = "pub fn plan_shown_topology" },
+  { path = "hosts/linux/src/display/topology.rs", symbol = "pub fn plan_closest_fit_within" },
+  { path = "hosts/macos/src/multi_monitor.rs", symbol = "fn alternative_after_failed_exact" },
 ]
 config = [
   "hosts/windows:platform.multi_monitor.allowed_adapters",
@@ -715,12 +766,14 @@ decision = "docs/adr/0024-windows-deck.md"
 id = "PD-050"
 area = "display lifecycle"
 products = ["hosts/windows"]
-difference = "The Windows Pier samples the desktop it composed just before it changes a session's displays and again before capture starts; a desktop lit before the change and black (99 % of samples at zero on every monitor) for the whole settle after it, while Explorer runs, is logged as an error and every top-level window is sent WM_DISPLAYCHANGE (#553). The judgement and its timing are shared (arcen_outputs::composed_desktop); the Linux and macOS Piers do not sample their desktop."
+difference = "The Windows Pier samples the desktop it composed just before it changes a session's displays and again before capture starts, and around its restore; a desktop lit before the change (or black while the shell is set to draw it lit and has the foreground) and black (99 % of samples at zero on every monitor) for the whole settle after it, while Explorer runs, is logged as an error and recorded (SHELL_DESKTOP_BLACK), every top-level window is sent WM_DISPLAYCHANGE, and, still black, Explorer's desktop windows are repainted and its wallpaper set again for the session (#553). Every writer of the session's displays (apply, restore, crash watchdog, the service's replay) takes one named mutex first. The judgement, its timing and the writer order are shared (arcen_outputs::composed_desktop, arcen_outputs::display_authority); the Linux and macOS Piers do not sample their desktop."
 earned_by = "Once on Windows 11 after a quick quit and reconnect, the Windows shell (explorer.exe) composed the user's whole desktop black for every later session and at the desk, while DXGI Desktop Duplication delivered black and Windows.Graphics.Capture refused the monitor; restarting DWM or the GPU did not clear it, restarting explorer.exe did. Explorer is the Windows shell and WM_DISPLAYCHANGE is how Windows tells its top-level windows that the displays changed; GNOME Shell and the macOS WindowServer have no such separate shell process."
 code = [
   { path = "shared/outputs/src/composed_desktop.rs", symbol = "pub fn observe" },
   { path = "hosts/windows/src/composed_desktop.rs", symbol = "pub(crate) fn watch_after_display_change" },
   { path = "hosts/windows/src/composed_desktop.rs", symbol = "WM_DISPLAYCHANGE" },
+  { path = "hosts/windows/src/composed_desktop.rs", symbol = "SPI_SETDESKWALLPAPER" },
+  { path = "hosts/windows/src/display_authority.rs", symbol = "Local\\\\ArcenDisplayTopology" },
 ]
 
 [[difference]]
@@ -735,8 +788,75 @@ code = [
   { path = "hosts/macos/src/warmup.rs", symbol = "libc::_exit" },
 ]
 
+[[difference]]
+id = "PD-052"
+area = "host cursor visibility"
+products = ["hosts/windows"]
+difference = "On a host without a mouse, or while Windows suppresses the cursor after pen or touch input, the Windows Pier does not tell the Deck that an application hid the pointer (SetCursor(NULL) or ShowCursor(FALSE): a browser's cursor: none, a video player); the Deck keeps the pointer it shows. With a mouse present and nothing suppressed it does, as the Linux Pier (XFixes, Mutter's cursor metadata) and the macOS Pier (CGCursorIsVisible) always do."
+earned_by = "GetCursorInfo reads the same for an application's hide and for Windows withholding the cursor itself: no CURSOR_SHOWING flag and no cursor handle (measured on Windows 11 for SetCursor(NULL), ShowCursor(FALSE) and a pen stroke). Windows withholds the cursor under CURSOR_SUPPRESSED (pen or touch input) and on a host without a mouse, whose cursor display count starts at -1 (ShowCursor), where the Deck's injected moves never show it. Reporting that as a hide left a Deck without a pointer after its first click on a Pier without a mouse."
+code = [
+  { path = "hosts/windows/src/cursor_watcher.rs", symbol = "windows_withholds" },
+]
+
+[[difference]]
+id = "PD-053"
+area = "Deck multi-monitor"
+products = ["clients/macos"]
+difference = "Before Match My Layout with more than one display, the macOS Deck checks that each display has its own fullscreen Space and refuses with System Settings guidance when it does not, or asks to try again when the check could not run; the Windows Deck has no such precondition. Both pass through the shared preflight (arcen_deck_core::connect_plan::match_layout_preflight), the macOS Deck with its gate and the Windows Deck with one that always admits."
+earned_by = "macOS shows a fullscreen window on one display at a time unless 'Displays have separate Spaces' is on; AppKit reports it only through NSScreen.screensHaveSeparateSpaces, which must be called on the main thread. Windows has no per-display fullscreen Space."
+decision = "clients/macos/AGENTS.md"
+code = [
+  { path = "clients/macos/src/display/topology.rs", symbol = "screensHaveSeparateSpaces" },
+  { path = "clients/macos/src/display/topology.rs", symbol = "pub fn evaluate_match_layout_preflight" },
+  { path = "shared/deck-core/src/connect_plan.rs", symbol = "pub fn match_layout_preflight" },
+]
+
 # --- Open gaps (unearned) -------------------------------------------------------
 
+
+[[difference]]
+id = "PD-054"
+area = "multi-monitor"
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "What a Pier reads back before its hello to prove the layout was applied. The Linux Pier's Xorg and joined-console verifies, the Windows Pier's settle and drift and the macOS Pier's proof share one comparison (arcen_outputs::applied_topology: the committed plan against a fresh observation, keyed by the provider's own identity, order only where the plan claims capture ordinals, a repeated or unreadable fact never a match); the Linux Pier on Mutter has its own virtual-output check (below). What is read, and in which scope, differs. The Linux Pier on a dedicated Xorg desktop reads `xrandr --query` (outputs in RandR order, which are the NvFBC capture ordinals, the exact screen, each output's place, extent, turn and primary) through the NVIDIA driver's names; on a joined console it reads the console's CRTCs inside a screen that may be larger. The Linux Pier on a Mutter desktop checks its own virtual outputs (count, virtual, current mode, refresh; arcen_session::wayland_session::verify_virtual_outputs) against a layout the compositor accepted whole. The Windows Pier settles on the capture-capable outputs on the selected adapters and each planned path's CCD turn (arcen_outputs::windows_settle), then reads every active output for drift and read-back (windows_topology::topology_drift), and keeps its served and re-plan model (windows_served_outputs) on top: Windows may lay out a desktop again on its own (an HDR switch, a re-enumerated adapter), so it alone re-plans from what it reads. IddCx outputs keep their driver status, swapchain and affinity checks. The macOS Pier reads CoreGraphics for the displays its child owns (by the ids the child returned, never the Mac's own): each display's place and extent in points relative to the Deck's primary, the displays being 1x (the current mode is only logged: CoreGraphics gives a long-running process no mode for a display made after it started, #920). Creation is PD-007, the guest desk PD-043, the restore PD-044, the macOS lock screen PD-045 (primary only, no read-back of displays it did not make) and head selection PD-048. A Deck's own check of the hello (served_layout) is separate and checks sides, not pixels."
+earned_by = "Xorg's capture ordinals are RandR's connected-output order (NvFBC); Mutter's ScreenCast virtual monitors are the session's own and report their modes over D-Bus; Windows identifies outputs by adapter LUID and target id and may serve a layout it changed (CCD, DXGI); CoreGraphics measures arrangement in points and owns virtual displays per process (CGVirtualDisplay)."
+code = [
+  { path = "shared/outputs/src/applied_topology.rs", symbol = "pub fn compare_applied_topology" },
+  { path = "hosts/linux/src/session/randr_verify.rs", symbol = "compare_applied_topology" },
+  { path = "hosts/linux/src/session/console_layout.rs", symbol = "compare_applied_topology" },
+  { path = "shared/session/src/wayland_session.rs", symbol = "pub fn verify_virtual_outputs" },
+  { path = "shared/outputs/src/windows_settle.rs", symbol = "pub fn verify_settled_geometry" },
+  { path = "shared/outputs/src/windows_topology.rs", symbol = "pub fn topology_drift" },
+  { path = "hosts/windows/src/display.rs", symbol = "fn verify_multi_display_plan" },
+  { path = "hosts/macos/src/multi_monitor.rs", symbol = "fn prove_owned_layout" },
+]
+decision = "docs/adr/0010-shared-output-provider-lifecycle.md"
+
+[[difference]]
+id = "PD-055"
+area = "input injection"
+products = ["hosts/macos"]
+difference = "Only the macOS Pier states a click count. It puts the shared tracker's count (arcen_input::click_sequence::ClickSequence, after IOHIDFamily's IOHIDPointerEventTranslation: same button, the next press within the user's double-click interval from +[NSEvent doubleClickInterval]; the sequence ends when the pointer moves a few points from its first press along either axis or the modifiers change) on every posted press and release, and on each drag the number and press's count of the held button it drags (kCGMouseEventClickState), pointer and pen alike. The Linux and Windows Piers inject raw button events and state none; its login-window virtual HID pointer states none either."
+earned_by = "A CoreGraphics event posted with CGEventPost carries no click count the system derived: kCGMouseEventClickState stays as the poster set it, so without it AppKit reads every press as clickCount 1 and no double- or triple-click registers. Linux (uinput, XTest, libei) and Windows (SendInput) derive the count from raw button events, as macOS does for a HID device."
+code = [
+  { path = "shared/input/src/click_sequence.rs", symbol = "pub struct ClickSequence" },
+  { path = "hosts/macos/src/input/mod.rs", symbol = "K_CG_MOUSE_EVENT_CLICK_STATE" },
+  { path = "hosts/macos/src/input/mod.rs", symbol = "doubleClickInterval" },
+]
+
+[[difference]]
+id = "PD-058"
+area = "Native tablet default"
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "What a Pier does about Native tablet when usb.native_tablet is absent. The resolution is shared (arcen_session::pier_config::NativeTabletPolicy::resolve with a NativeTabletDefault, then offer and unprovidable_warning), and an explicit setting means the same on every Pier: disabled is never offered and the Deck is given the administrator's reason; enabled is offered where the Pier can provide it and logged as a warning where it cannot. Only the default differs: the Linux Pier is off until enabled (NativeTabletDefault::Off); the Windows and macOS Piers are on wherever the session can provide it (NativeTabletDefault::OnWhenCapable)."
+earned_by = "The Linux host driver route attaches a Deck-supplied USB device to the host kernel through the in-tree USB/IP virtual host controller vhci-hcd, which Rocky Linux and RHEL ship only in the unsupported kernel-modules-internal package (ADR 0020), so it is an administrator opt-in. Windows has no virtual USB host controller without a kernel driver (ADR 0017) and the Pier injects the pen it reads through the session's synthetic Windows Ink pen (CreateSyntheticPointerDevice); macOS publishes pen and vendor interfaces only through IOHIDUserDevice under the virtual-HID entitlement (ADR 0022). Neither attaches a USB device to the kernel."
+code = [
+  { path = "shared/session/src/pier_config.rs", symbol = "pub enum NativeTabletDefault" },
+  { path = "hosts/linux/src/usb_bridge/mod.rs", symbol = "NativeTabletDefault::Off" },
+  { path = "hosts/windows/src/main.rs", symbol = "NativeTabletDefault::OnWhenCapable" },
+  { path = "hosts/macos/src/session.rs", symbol = "NativeTabletDefault::OnWhenCapable" },
+]
+decision = "docs/adr/0020-linux-native-tablet-in-tree-vhci-hcd.md"
 [[gap]]
 id = "GAP-053"
 area = "keyboard"
@@ -754,11 +874,12 @@ id = "GAP-003"
 area = "resume"
 products = ["hosts/macos"]
 difference = "The macOS Pier has no direct session resume (AUTH_METHOD_RESUME)."
-why_open = "Not implemented yet; the Linux and Windows registries are copies of one another and are the candidate shared implementation."
+why_open = "Not implemented yet. The shared authority exists (`arcen_session::resume_registry`, used by the Linux and Windows Piers), but a macOS adapter also needs a macOS native principal in `arcen_identity` (today only Linux and Windows are recognised) and proof of the exact Aqua session and agent on every return (#625)."
 owner = "macOS Host"
 code = [
-  { path = "hosts/linux/src/session/resume.rs", symbol = "AUTH_METHOD_RESUME" },
-  { path = "hosts/windows/src/resume.rs", symbol = "AUTH_METHOD_RESUME" },
+  { path = "shared/session/src/resume_registry.rs", symbol = "AUTH_METHOD_RESUME" },
+  { path = "hosts/linux/src/net/server.rs", symbol = "AUTH_METHOD_RESUME" },
+  { path = "hosts/windows/src/session.rs", symbol = "AUTH_METHOD_RESUME" },
 ]
 
 [[gap]]
@@ -825,12 +946,12 @@ code = [
 id = "GAP-020"
 area = "duplication"
 products = ["hosts/linux", "hosts/windows"]
-difference = "The Linux and Windows Piers carry verbatim copies of the direct-resume registry and session negotiation."
-why_open = "Portable logic copied between products; tracked by the clone baseline below."
+difference = "Both Piers use the shared direct-resume authority (`arcen_session::resume_registry`, #625) and the shared session socket (`arcen_transport::quic::SessionMessageSocket`), but still build the server hello each in its own way."
+why_open = "Portable logic copied between products; tracked by the clone baseline below. The session negotiation is the next extraction (#625)."
 owner = "Shared/Architecture"
 code = [
-  { path = "hosts/linux/src/session/resume.rs" },
-  { path = "hosts/windows/src/resume.rs" },
+  { path = "hosts/linux/src/session/handshake.rs", symbol = "pub fn build_server_hello" },
+  { path = "hosts/windows/src/session.rs", symbol = "fn build_server_hello_with_aggregate" },
 ]
 
 [[gap]]
@@ -991,24 +1112,6 @@ code = [
 ]
 
 [[gap]]
-id = "GAP-058"
-area = "media"
-products = ["hosts/linux"]
-difference = "In a ten-bit 4:4:4 contract (Grading, HDR) the Windows Pier refuses a display's own 4:2:0 request through the shared `arcen_media::region_chroma`, serves it 4:4:4 and publishes `chroma_420_outside_full_color_contract` on that display's applied media plan; the Linux Pier's multi-monitor planner still serves such a display ten-bit 4:2:0 and publishes no per-display reason."
-why_open = "Not implemented yet: the Linux planner keeps its own per-intent chroma match and its applied-region assembler carries only a session-wide reason. It would call the shared rule and publish the refusal per display; proof needs a Linux lab that serves Grading on two displays."
-owner = "Linux Host"
-code = [{ path = "shared/media/src/multi_monitor.rs", symbol = "region_chroma" }, { path = "hosts/linux/src/media/multi_capenc.rs", symbol = "BandwidthOptimized" }]
-
-[[gap]]
-id = "GAP-059"
-area = "media"
-products = ["hosts/linux"]
-difference = "The Windows Pier publishes, on the applied media plan of each Match My Layout display that encoder admission serves on OpenH264 beside NVENC displays, the shared `EncoderSetDecision::region_encoder_degradations` reason (`hardware_encoder_ceiling`, `encoder_reassigned_by_capacity`, `encoder_reassigned_after_probe_failure`) as a degradation; the Linux Pier admits mixed sets through the same shared admission but publishes no per-display reason."
-why_open = "Not implemented yet: the Linux applied-region assembler carries one session-wide reason. It would publish the shared per-display reasons as the Windows Pier does."
-owner = "Linux Host"
-code = [{ path = "shared/media/src/encoder_admission.rs", symbol = "region_encoder_degradations" }]
-
-[[gap]]
 id = "GAP-060"
 area = "displays"
 products = ["hosts/linux"]
@@ -1069,16 +1172,192 @@ code = [
 ]
 
 [[gap]]
-id = "GAP-066"
-area = "observability"
-products = ["hosts/macos", "hosts/windows"]
-difference = "Only the Linux Pier records a connection that ends before its client sent a sign-in (a Deck's connection test, a client that left, a lost connection) as SESSION_PREAUTH_END (1110, shared arcen_transport::quic::preauth_end). The macOS Pier still records it as SESSION_AUTH_FAIL (stage handshake, reason_class rejected); the Windows Pier logs only a broker-session warning and no lifecycle event."
-why_open = "Not implemented yet. The field noise (#503) was on Linux Piers. The macOS Pier reads the sign-in in its per-user agent behind the daemon's relay, where the QUIC close reason is not at hand yet, and tells a client leaving before the sign-in from one leaving later only by the error's stage; the Windows Pier needs the event emitted from its broker's handshake. Both reuse the shared classification and vocabulary."
+id = "GAP-071"
+area = "audio"
+products = ["hosts/macos"]
+difference = "A multi-monitor (Match My Layout) session on the macOS Pier refuses the Deck microphone at negotiation (a disabled `microphone_stream_result`, `backend_unavailable`), and its multi-monitor stream loop carries no microphone; the Linux and Windows Piers serve the microphone in multi-monitor sessions too. The refusal is visible to the Deck, never silently advertised."
+why_open = "Not implemented yet: the macOS multi-monitor loop (`stream_multi`) has no microphone receiver or 20 ms playout clock, and the HAL sender's admission was qualified only for single-display sessions. Closed when a multi-monitor macOS session negotiates the microphone, plays it through the shared receiver, and passes the consent/reconnect qualification on lab hardware."
+owner = "macOS Host"
+code = [
+  { path = "hosts/macos/src/session.rs", symbol = "let microphone = if requested_multi_monitor.is_some()" },
+  { path = "hosts/macos/src/stream.rs", symbol = "pub async fn stream_multi" },
+]
+
+[[gap]]
+id = "GAP-072"
+area = "audio"
+products = ["hosts/macos"]
+difference = "The macOS Pier gives every attachment the same microphone generation (1), so frames, stops and the HAL hub's admission cannot tell one attachment's microphone from the previous one's by generation; the Linux Pier draws a fresh generation per attachment from the OS random source and the Windows Pier from a process-wide counter, and both refuse a stale generation's frames and stops."
+why_open = "Not implemented yet: per-attachment generations on macOS change what the HAL hub admits and what a reconnecting Deck must present, which needs the consent/reconnect qualification on lab hardware before it ships. Closed when the macOS Pier allocates a fresh nonzero generation per attachment and a reconnect test shows a previous attachment's frames and stop refused."
+owner = "macOS Host"
+code = [
+  { path = "hosts/macos/src/session.rs", symbol = "const MICROPHONE_GENERATION: u32 = 1" },
+  { path = "hosts/linux/src/net/server.rs", symbol = "fn next_microphone_generation" },
+  { path = "hosts/windows/src/session.rs", symbol = "fn next_microphone_generation" },
+]
+
+[[gap]]
+id = "GAP-069"
+area = "resume"
+products = ["hosts/windows"]
+difference = "A Deck that resumes a held desktop with another desk privacy choice than it attached with (`desk_privacy_request`, private or visible) resumes on the Linux Pier, which plans the console's desk again for it; the Windows Pier asks it to sign in again (`DESK_PRIVACY_CHANGED_REASON`), and that password sign-in takes the held desktop over under the new choice. Neither Pier serves the returning Deck under the old choice."
+why_open = "Not implemented yet (#625 step 4c). The Windows session agent arranges the desk for its whole life: privacy serves the session on a virtual display or a head with nothing connected and detaches every other monitor, so another plan changes the served topology a resume validates as unchanged. Route: a fresh attach command carrying the returning plan, with the agent re-planning the desk behind the held session's lock before it streams. Closed when a Windows resume with a changed choice attaches under it, tested with the shared `HeldDeskPrivacy` rule."
+owner = "Windows Host"
+code = [
+  { path = "shared/session/src/console_session/desk_privacy.rs", symbol = "pub struct HeldDeskPrivacy" },
+  { path = "hosts/windows/src/session.rs", symbol = "DESK_PRIVACY_CHANGED_REASON" },
+]
+
+[[gap]]
+id = "GAP-070"
+area = "multi-monitor"
+products = ["hosts/linux"]
+difference = "When the Deck's whole layout cannot be served, the Windows Pier, the Linux Pier on Xorg and the macOS Pier serve the shared closest fit (arcen_outputs::closest_fit) and the Deck names the monitors left out. The Linux Pier on a Wayland desktop (Mutter virtual outputs) serves the exact layout or one legacy stream."
+why_open = "Not implemented yet: a closest fit on Wayland needs a one-region sidecar and region input proved on a Mutter virtual output first (a one-output Wayland proof cannot claim two), then plan_virtual_topology called for the candidate sets (#626, ADR 0009 amendment 2026-12-06). Closed when the Wayland plan uses closest_fit_planned and the Linux Wayland lab shows a fitted layout with region input."
+owner = "Linux Host"
+code = [
+  { path = "hosts/linux/src/session/multi_monitor.rs", symbol = "plan_virtual_topology" },
+  { path = "shared/outputs/src/closest_fit.rs", symbol = "pub fn closest_fit_planned" },
+]
+
+[[gap]]
+id = "GAP-074"
+area = "multi-monitor"
+products = ["hosts/linux"]
+difference = "The Windows Pier serves a monitor with an odd height at that height, on an even stream padded at the bottom (StreamPadding), and never rounds the desktop. The Linux Pier refuses an odd monitor edge on a dedicated Xorg multi-head plan and on Wayland virtual outputs (plan_virtual_topology), so a Deck display with an odd size is not served there."
+why_open = "Not implemented yet, not an OS limit: separating the applied desktop size from the encoded picture size on Linux needs the shared StreamPadding through NvFBC and XShm capture, NVENC and the Mutter readback, with neighbour hit-testing, rotated sizes and both Decks tested (#631). Closed when the Linux planners accept an odd edge with a padded stream and the Linux multi-monitor labs show it served exactly."
+owner = "Linux Host"
+code = [
+  { path = "hosts/linux/src/display/topology.rs" },
+  { path = "shared/outputs/src/virtual_topology.rs", symbol = "OddSize" },
+  { path = "hosts/linux/src/media/multi_capenc.rs", symbol = "SoftwareFit::UnchangedByResolver" },
+]
+
+[[gap]]
+id = "GAP-075"
+area = "capture"
+products = ["hosts/macos"]
+difference = "When the macOS Pier serves a single-display session on the Mac's existing display (no virtual panel), it fits the capture to the Deck's request by rounding each edge down to even (requested_desktop::fit_capture), so an odd request is served a pixel smaller; the Windows Pier pads the stream instead and keeps the size."
+why_open = "Not implemented yet, not an OS limit: ScreenCaptureKit and VideoToolbox can carry a padded picture; the shared StreamPadding needs wiring through the macOS capture and the Deck's crop, with the native encoder and readback tested (#631). Closed when the existing-display path keeps an odd requested edge with a padded stream and the macOS session lab shows it."
+owner = "macOS Host"
+code = [
+  { path = "shared/outputs/src/requested_desktop.rs", symbol = "pub fn fit_capture" },
+  { path = "hosts/macos/src/session.rs", symbol = "fit_capture" },
+]
+
+[[gap]]
+id = "GAP-077"
+area = "multi-monitor"
+products = ["hosts/linux"]
+difference = "A Linux Pier whose multi-monitor encoder is OpenH264 now plans the same checked all-software set as a Windows Pier without hardware encode: OpenH264 H.264 4:2:0 at eight bits and at most OpenH264's 60 FPS on every display, whatever video the session asked for, a full-colour display refused, and no NVENC ceiling or software-fallback permission consulted, at sign-in and at attachment (#743). Two differences remain: the Linux software fit lets an odd size through (GAP-074), and the Linux switch has no software-only multi-head lab record yet."
+why_open = "The code is done: a software-only Linux roster selects SoftwareOnly::CheckedAllSoftware (software_only_candidate_compat, roster_hardware), and its characterisation rows are the checked set. It stays open for evidence only. It closes when a software-only multi-head Linux lab run (check Q-ENC-L-SWONLY, its own run, not the NVENC-plus-OpenH264 fairness trace Q-ENC-CPU) serves every display on OpenH264 H.264 4:2:0 eight-bit at no more than 60 FPS for an Auto or Speed request, and refuses a full-colour display."
+owner = "Linux Host"
+code = [
+  { path = "shared/media/src/encoder_admission/candidates.rs", symbol = "CheckedAllSoftware" },
+  { path = "hosts/linux/src/media/multi_capenc.rs", symbol = "software_only_candidate_compat" },
+]
+
+[[gap]]
+id = "GAP-079"
+area = "multi-monitor"
+products = ["hosts/linux"]
+difference = "A display the Windows Pier moves to OpenH264 beside NVENC displays keeps its requested rate up to the backend's own maximum (60 FPS); the Linux Pier caps such a display at 30 FPS (#627 difference 6)."
+why_open = "Kept on purpose until measured: lifting the Linux cap needs a native CPU capacity and fairness trace of OpenH264 regions at 30 and 60 FPS beside NVENC on the Linux lab (#627 step 5c, left open by agreement when #627 closed; the trace is Q-ENC-CPU in #708); until that evidence exists the Linux Pier keeps software_fps_cap = 30 in the shared generator."
+owner = "Linux Host"
+code = [
+  { path = "shared/media/src/encoder_admission/candidates.rs", symbol = "software_fps_cap" },
+  { path = "hosts/linux/src/media/multi_capenc.rs", symbol = "software_fps_cap: Some(30)" },
+]
+
+[[gap]]
+id = "GAP-080"
+area = "multi-monitor"
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "The Piers keep three software differences in how a Deck's request is read, none of them one rule yet; the numbering and the size checks are shared types each Pier selects from, while the Linux width alignment and the size precedence are still each Pier's own code: session monitor ids are numbered in the Deck's order on the Linux Pier's virtual outputs and the Windows Pier, and primary first on the macOS Pier (arcen_outputs::virtual_topology::RosterOrder); a single display's requested size is checked with both edges even on Linux, an even width and any height on Windows, and by the legacy ceiling (a zero or absurd edge leaves the choice to the host) on macOS (arcen_outputs::requested_desktop), where Windows leaves only a Deck that enumerated no display (a zero edge and no monitor) to the host, serving the session output's own size (session::adopt_host_desktop), and refuses an absurd edge, and the Linux Pier then aligns the width down to four for NV-CONTROL in its own requested_resolution; and when the Deck's monitor and its auth size disagree, each Pier decides in its own code: the auth size wins on macOS (requested_desktop_from_auth), the primary (else first) monitor on Linux (session::auth::session_display_plan), and Windows refuses (session::session_display_plan)."
+why_open = "Not an operating-system difference: kept for compatibility while each is tested per Pier (#632). Closed when one numbering and one size rule are adopted with their fixtures, or each is recorded as a compatibility contract with an owner."
 owner = "Shared/Architecture"
 code = [
-  { path = "hosts/linux/src/net/server.rs", symbol = "fn emit_session_preauth_end" },
-  { path = "hosts/macos/src/main.rs", symbol = "fn handshake_failure_class" },
-  { path = "hosts/windows/src/session.rs", symbol = "connection closed during handshake" },
+  { path = "shared/outputs/src/virtual_topology.rs", symbol = "pub enum RosterOrder" },
+  { path = "shared/outputs/src/requested_desktop.rs", symbol = "pub fn validate_size" },
+  { path = "shared/outputs/src/requested_desktop.rs", symbol = "pub fn from_legacy_ceiling" },
+  { path = "hosts/linux/src/display/nvctrl.rs", symbol = "resolution.width &= !3" },
+  { path = "hosts/linux/src/session/auth.rs", symbol = "pub(crate) fn session_display_plan" },
+  { path = "hosts/windows/src/session.rs", symbol = "fn session_display_plan" },
+  { path = "hosts/windows/src/session.rs", symbol = "fn adopt_host_desktop" },
+  { path = "hosts/macos/src/session.rs", symbol = "pub fn requested_desktop_from_auth" },
+]
+
+[[gap]]
+id = "GAP-081"
+area = "multi-monitor"
+products = ["hosts/macos"]
+difference = "The Linux and Windows Piers measure a multi-monitor encoder set concurrently before serving it (the shared admit_encoder_sets over a BoundEncoderPlan) and accept, reassign, step down or refuse on the measurement, logging it through the shared admission records. The macOS Pier builds one VideoToolbox plan per display and proves each format with its VideoToolbox open, surface and SPS probes, but does not measure the displays' concurrent encode capacity at their requested sizes."
+why_open = "Not implemented yet, not an OS limit: VideoToolbox sessions can be measured through a bounded per-display EncoderMeasurementAdapter over one exact VideoToolbox set, reusing the shared measurement and workload with VideoToolbox-derived budgets, cancellable with correct teardown, and keeping the current format proofs (#627 follow-up). Closed when that adapter is on the macOS Pier and a local consented Aqua session with several virtual or physical displays shows the measured decision in the Pier log and before/after admission latency."
+owner = "macOS Host"
+code = [
+  { path = "hosts/macos/src/multi_monitor.rs", symbol = "plan_from_virtual_displays" },
+  { path = "shared/media/src/encoder_admission.rs", symbol = "admit_encoder_sets" },
+]
+
+[[gap]]
+id = "GAP-082"
+area = "session model"
+products = ["hosts/macos"]
+difference = "The Windows broker serves an attachment only when the shared owner-death cover admits what it armed (a session guard, an attachment record, or both) and refuses one that nothing would lock if it died (owner_guard_unarmed); the macOS Pier's agent arms the same two mechanisms and still serves when neither armed."
+why_open = "Not implemented yet, not an OS limit: the macOS LockGuard::arm can report its cover as the Windows OwnerGuard does and the agent can refuse through OwnerDeathCover::admit (#711 R4-02; macOS Host, #712). Closed when the macOS Pier refuses an uncovered attachment."
+owner = "macOS Host"
+code = [
+  { path = "shared/session/src/console_session/owner_death.rs", symbol = "pub enum OwnerDeathCover" },
+  { path = "hosts/macos/src/lock_guard.rs", symbol = "pub fn arm(uid: u32, desk: WaitingDesk) -> Self" },
+]
+
+[[gap]]
+id = "GAP-083"
+area = "multi-monitor"
+products = ["hosts/linux", "hosts/macos"]
+difference = "The Windows Pier states fixed_topology (the host keeps its layout) and the topology backend from the shared arcen_outputs::ShownOutputs, so only a layout shown on outputs it already had keeps its layout, and a Deck names a display left out at a capped offer host_max_monitors=N; the Linux and macOS Piers set fixed_topology on every applied capability, also for displays they make for the request (a dedicated Xorg or Wayland virtual outputs on Linux, virtual displays on macOS), so a Deck names such an omission host_layout_kept."
+why_open = "Not an OS difference: each Pier knows its provider's OutputSurface and whether it made the displays (#739, fixed on Windows). Closed when the Linux and macOS Piers build their applied capability from arcen_outputs::ShownOutputs, with a capped-offer test."
+owner = "Shared/Architecture"
+code = [
+  { path = "shared/outputs/src/provider/capability.rs", symbol = "pub struct ShownOutputs" },
+  { path = "hosts/linux/src/session/multi_monitor.rs", symbol = "LinuxTopologyBackend::DedicatedXorg => TopologyBackendKindMsg::DedicatedXorg" },
+]
+
+[[gap]]
+id = "GAP-084"
+area = "multi-monitor"
+products = ["hosts/windows"]
+difference = "An SDR Windows NVIDIA headless display larger than an EDID base-block detailed timing holds (4095 pixels a side, a 655.35 MHz pixel clock), such as 5120x2880, is given a base block with a half-size fallback mode and a DisplayID extension whose Type I timing is the requested mode; whether the NVIDIA driver offers that mode is unproven, and a driver that ignores DisplayID shows the fallback, reported as a layout mismatch. An HDR10 display that large is still refused before any display is created: its CTA-861 extension and a DisplayID extension need 384 bytes, NvAPI carries 256. The Linux Pier creates a 5K head and serves it on NVENC."
+why_open = "Not an OS limit: the shared generator (arcen_outputs::edid::generate_extended) writes the DisplayID block (#744), but no Windows lab Pier has yet served a 5K display through NVIDIA headless from it (#708 Q-ENC-5K2). Closed when it does; if the driver offers only the fallback, describable keeps the base block's limit for NVIDIA headless with that evidence."
+owner = "Windows Host"
+code = [
+  { path = "hosts/windows/src/nvapi_headless.rs", symbol = "pub(crate) fn headless_edid(" },
+  { path = "shared/outputs/src/edid.rs", symbol = "pub fn generate_extended(" },
+]
+
+[[gap]]
+id = "GAP-085"
+area = "multi-monitor"
+products = ["hosts/windows"]
+difference = "Both Piers restart one failed monitor pipeline of a Match My Layout session on its own binding, as the shared MonitorRestarts decides, while the other monitors keep streaming. The Windows Pier's restart (one capenc worker respawned on the same adapter LUID and output, its route resumed from the replacement's startup IDR) has not yet been shown on a Windows lab; the Linux Pier's has the same open live check."
+why_open = "Not an OS limit, and the code is done (#685): the Windows Pier feeds its engine exits, stamped with the topology generation and the route's run, to arcen_media::video::MonitorRestarts and restarts that monitor's worker and route alone (multi_monitor_capenc::start_replacement, session adopt_monitor_replacement). Closed when a Windows multi-monitor lab shows a killed capenc worker replaced while the other displays stream, and a spent budget ending every display together (#708)."
+owner = "Windows Host"
+code = [
+  { path = "shared/media/src/video/monitor_restart.rs", symbol = "pub struct MonitorRestarts" },
+  { path = "hosts/windows/src/multi_monitor_capenc.rs", symbol = "pub async fn start_replacement(" },
+  { path = "hosts/windows/src/session.rs", symbol = "async fn adopt_monitor_replacement(" },
+]
+
+[[gap]]
+id = "GAP-086"
+area = "multi-monitor"
+products = ["hosts/macos"]
+difference = "The Linux Pier restarts one failed monitor pipeline of a Match My Layout session on its own binding, as the shared MonitorRestarts decides; the macOS Pier's multi-display capture has no per-monitor restart."
+why_open = "Not an OS limit: a ScreenCaptureKit stream for one display can be started again on the same display ID, but a stream the user stopped must never be retried, so the macOS Pier first needs a classifier that tells a user stop from a capture failure (#685). Closed when the macOS Pier restarts a failed display's stream through arcen_media::video::MonitorRestarts, keeps its consent tests unchanged, and a macOS multi-display lab shows it."
+owner = "macOS Host"
+code = [
+  { path = "shared/media/src/video/monitor_restart.rs", symbol = "pub struct MonitorRestarts" },
+  { path = "hosts/macos/src/multi_capture.rs", symbol = "pub struct MultiDisplayCapture" },
 ]
 
 # --- Capability matrix ----------------------------------------------------------
@@ -1347,7 +1626,7 @@ known = []
 id = "bundle_address_pseudonyms"
 description = "Support bundles pseudonymise host names and addresses by one shared rule"
 status = { "hosts/linux" = "present", "hosts/windows" = "present", "hosts/macos" = "present", "clients/macos" = "present", "clients/windows" = "present" }
-proofs = { "hosts/linux" = 'collect_canonical_logs', "hosts/windows" = 'collect_canonical_logs', "hosts/macos" = 'collect_canonical_logs', "clients/macos" = 'pseudonymize_address', "clients/windows" = 'pseudonymize_address' }
+proofs = { "hosts/linux" = 'collect_pier_logs', "hosts/windows" = 'collect_pier_logs', "hosts/macos" = 'collect_canonical_logs', "clients/macos" = 'pseudonymize_address', "clients/windows" = 'pseudonymize_address' }
 paths = { "clients/macos" = ["shared/deck-core/src/support_bundle"], "clients/windows" = ["shared/deck-core/src/support_bundle"] }
 
 [[capability]]

@@ -10,13 +10,12 @@
 //! owner and mode rule.
 
 use std::path::{Component, Path};
-use std::sync::Arc;
 
 use arcen_transport::host_material::{
     CertificateEvent, HostTlsError, HostTlsMaterial, HostTlsSource, MaterialKind, SecureFileSystem,
     UnixFileFacts,
 };
-use arcen_transport::tls::{CertificateKeyPolicy, SystemUnixClock};
+use arcen_transport::tls::CertificateKeyPolicy;
 
 /// The process named in certificate lifecycle events.
 const COMPONENT: &str = "arcen-pier";
@@ -34,51 +33,28 @@ pub(crate) fn source_from_config(config: &crate::cli::Config) -> Option<HostTlsS
     })
 }
 
-/// The material this Pier serves.
-pub(crate) struct TlsLifecycle {
-    material: HostTlsMaterial,
+/// The shared material, read through the `openat(O_NOFOLLOW)` walk and
+/// named `arcen-pier` in its events.
+pub(crate) fn load(source: HostTlsSource) -> Result<HostTlsMaterial, HostTlsError> {
+    HostTlsMaterial::load_on_system_clock(&SystemSecureFileSystem, source, COMPONENT)
 }
 
-impl TlsLifecycle {
-    pub(crate) fn load(source: HostTlsSource) -> Result<Self, HostTlsError> {
-        let material = HostTlsMaterial::load(
-            &SystemSecureFileSystem,
-            source,
-            Arc::new(SystemUnixClock),
-            COMPONENT,
-        )?;
-        Ok(Self { material })
-    }
-
-    /// The rustls server configuration for the QUIC endpoint; the caller
-    /// sets ALPN.
-    pub(crate) fn rustls_server_config_for_quic(
-        &self,
-    ) -> Result<rustls::ServerConfig, HostTlsError> {
-        self.material.server_config()
-    }
-
-    /// Stable direct-session host identity derived only from the active TLS SPKI.
-    pub(crate) fn host_identity(&self) -> Result<arcen_identity::HostIdentity, HostTlsError> {
-        self.material.host_identity()
-    }
-
-    pub(crate) fn emit_startup(&self, emitter: &crate::LifecycleEmitter) {
-        emit(emitter, self.material.startup_event());
-    }
-
-    pub(crate) fn reload(&self, emitter: &crate::LifecycleEmitter) -> Result<(), HostTlsError> {
-        let outcome = self.material.reload(&SystemSecureFileSystem);
-        emit(emitter, outcome.events);
-        outcome.result
-    }
-
-    pub(crate) fn check_and_emit_status(&self, emitter: &crate::LifecycleEmitter) {
-        emit(emitter, self.material.status_events());
-    }
+/// A SIGHUP's TLS half: the files read again through the same walk, and
+/// what the reload says emitted in order.
+pub(crate) fn reload(
+    material: &HostTlsMaterial,
+    emitter: &crate::LifecycleEmitter,
+) -> Result<(), HostTlsError> {
+    let outcome = material.reload(&SystemSecureFileSystem);
+    outcome.emit_then_result(|event| emit(emitter, [event]))
 }
 
-fn emit(emitter: &crate::LifecycleEmitter, events: impl IntoIterator<Item = CertificateEvent>) {
+/// Emits certificate lifecycle events (startup, status, reload) to the
+/// Pier's lifecycle log, each under its own correlation id.
+pub(crate) fn emit(
+    emitter: &crate::LifecycleEmitter,
+    events: impl IntoIterator<Item = CertificateEvent>,
+) {
     for event in events {
         crate::emit_lifecycle_event(
             emitter,
@@ -205,10 +181,12 @@ fn linux_open_without_symlinks(
         // SAFETY: `openat` returned a new owned descriptor.
         directory = unsafe { std::fs::File::from_raw_fd(descriptor) };
     }
+    // Non-blocking, so a FIFO is refused by `admit` instead of waiting for
+    // a writer; a regular file reads the same either way.
     let descriptor = openat(
         Some(directory.as_raw_fd()),
         leaf.as_os_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
         Mode::empty(),
     )
     .map_err(|error| {
@@ -242,6 +220,9 @@ impl SecureFileSystem for SystemSecureFileSystem {
             std::fs::symlink_metadata(path).map_err(|error| map_open_error(&error, kind))?;
         if metadata.file_type().is_symlink() {
             return Err(HostTlsError::Symlink(kind.label()));
+        }
+        if !metadata.file_type().is_file() {
+            return Err(HostTlsError::NotRegular(kind.label()));
         }
         std::fs::File::open(path).map_err(|error| map_open_error(&error, kind))
     }
@@ -326,6 +307,39 @@ mod tests {
         }
     }
 
+    /// A FIFO named as material is refused as not regular; the open does
+    /// not wait for a writer that never comes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_is_refused_without_blocking_the_loader() {
+        use arcen_transport::host_material::read_bounded;
+
+        let root =
+            std::env::temp_dir().join(format!("arcen-linux-tls-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("directory");
+        let fifo = root.join("host.crt");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o644)).expect("fifo");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_bounded(
+                &SystemSecureFileSystem,
+                &path,
+                MaterialKind::Certificate,
+            ));
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the loader returned instead of blocking on the FIFO");
+        assert_eq!(
+            result.map(|_| ()),
+            Err(HostTlsError::NotRegular("certificate"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The real Linux file system: material in the deployed layout loads,
     /// keeps the pins written beside it, and a link anywhere in the path or a
     /// readable key is refused.
@@ -364,7 +378,7 @@ mod tests {
             key_policy: CertificateKeyPolicy::default(),
             time_policy: arcen_transport::tls::CertificateTimePolicy::default(),
         };
-        let lifecycle = TlsLifecycle::load(source(&directory)).expect("deployed material loads");
+        let lifecycle = load(source(&directory)).expect("deployed material loads");
         let identity = lifecycle.host_identity().expect("identity");
         let spki = cert_marker::normalize_spki_pin(&pins.spki_pin).expect("spki pin");
         let spki_hex = cert_marker::hex_lower(
@@ -375,14 +389,14 @@ mod tests {
         let linked = root.join("linked");
         std::os::unix::fs::symlink(&directory, &linked).expect("link");
         assert_eq!(
-            TlsLifecycle::load(source(&linked)).err(),
+            load(source(&linked)).err(),
             Some(HostTlsError::Symlink("certificate"))
         );
 
         std::fs::set_permissions(&paths.key, std::fs::Permissions::from_mode(0o640))
             .expect("key mode");
         assert_eq!(
-            TlsLifecycle::load(source(&directory)).err(),
+            load(source(&directory)).err(),
             Some(HostTlsError::InsecureMode("private key"))
         );
         let _ = std::fs::remove_dir_all(&root);

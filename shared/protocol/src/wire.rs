@@ -992,7 +992,123 @@ pub fn encode_usb_urb_complete(
     Ok(out)
 }
 
+/// The completion that settles a URB submit `frame` its relay could not
+/// hand to the Deck: the same generation and URB, failed as
+/// `UrbStatus::Undelivered` with no data. The submit's owner answers its
+/// host with it, so a lost interrupt-IN is resubmitted instead of leaving
+/// the interface silent; the status is not a device error, so an owner that
+/// gives up after repeated device errors does not count it. `None` when `frame` is not a valid submit (a cancel,
+/// a completion or anything else is owed no answer).
+#[must_use]
+pub fn usb_urb_undelivered_completion(frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.first() != Some(&(FrameType::UsbBridgeUrbSubmit as u8)) {
+        return None;
+    }
+    let (submit, _) = decode_usb_urb_submit(frame).ok()?;
+    encode_usb_urb_complete(
+        UsbUrbCompletionHeader {
+            generation: submit.generation,
+            urb_id: submit.urb_id,
+            status: UrbStatus::Undelivered,
+            actual_length: 0,
+        },
+        &[],
+    )
+    .ok()
+}
+
+/// Bit 0 of a URB completion's first flags byte (#718 R1-05): the frame
+/// settles an OUT transfer with the count the device took. It carries no
+/// payload, and `actual_length` is that written count.
+///
+/// Before it, a completion had no OUT count: `actual_length` was the payload
+/// length, so every OUT transfer reported zero bytes written. A Deck sends it
+/// only to a Pier that states
+/// [`crate::messages::USB_OUT_WRITTEN_CAPABILITY`], because an older Pier
+/// refuses any nonzero flags byte; [`usb_urb_completion_for_pier`] clears it
+/// for one.
+pub const USB_URB_COMPLETE_OUT_WRITTEN: u8 = 0x01;
+
+/// Encodes the completion of an OUT transfer that tells how many bytes the
+/// device took: `header.actual_length` is the written count, and no payload
+/// follows ([`USB_URB_COMPLETE_OUT_WRITTEN`]).
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::UsbUrbPayloadSize`] when the count exceeds the
+/// bridge limit.
+pub fn encode_usb_urb_out_written(
+    header: UsbUrbCompletionHeader,
+) -> Result<Vec<u8>, ProtocolError> {
+    validate_usb_out_written(header, &[])?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(USB_URB_COMPLETE_HEADER_SIZE)
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    out.push(FrameType::UsbBridgeUrbComplete as u8);
+    out.extend_from_slice(&header.generation.get().to_le_bytes());
+    out.extend_from_slice(&header.urb_id.get().to_le_bytes());
+    out.push(urb_status_byte(header.status));
+    out.extend_from_slice(&[USB_URB_COMPLETE_OUT_WRITTEN, 0]);
+    out.extend_from_slice(&header.actual_length.to_le_bytes());
+    Ok(out)
+}
+
+/// Whether `frame` is a URB completion carrying an OUT written count.
+#[must_use]
+pub fn usb_urb_completion_has_out_written(frame: &[u8]) -> bool {
+    frame.len() >= USB_URB_COMPLETE_HEADER_SIZE
+        && frame[0] == FrameType::UsbBridgeUrbComplete as u8
+        && frame[14] & USB_URB_COMPLETE_OUT_WRITTEN != 0
+}
+
+/// The completion `frame` as a Pier can read it: unchanged for a Pier that
+/// states [`crate::messages::USB_OUT_WRITTEN_CAPABILITY`]
+/// (`reads_out_written`); for an older Pier an OUT written count becomes
+/// the completion a Deck sent before it, with no flag and an
+/// `actual_length` of zero, which that Pier decodes as it always did.
+#[must_use]
+pub fn usb_urb_completion_for_pier(mut frame: Vec<u8>, reads_out_written: bool) -> Vec<u8> {
+    if !reads_out_written && usb_urb_completion_has_out_written(&frame) {
+        frame[14] &= !USB_URB_COMPLETE_OUT_WRITTEN;
+        frame[16..20].fill(0);
+    }
+    frame
+}
+
+/// The completion a Deck forwards for one URB its USB component settled:
+/// `written`, the component's OUT written count for that URB, when it names
+/// the same generation, URB and status as `completion` (the plain frame
+/// the component sends after it, which carries no payload); otherwise
+/// `completion` unchanged. A component that predates written counts never
+/// sends one, and its completions pass through as they are.
+#[must_use]
+pub fn usb_urb_out_written_merge(written: &[u8], completion: Vec<u8>) -> Vec<u8> {
+    if !usb_urb_completion_has_out_written(written)
+        || usb_urb_completion_has_out_written(&completion)
+    {
+        return completion;
+    }
+    let (Ok((side, _)), Ok((plain, payload))) = (
+        decode_usb_urb_complete(written),
+        decode_usb_urb_complete(&completion),
+    ) else {
+        return completion;
+    };
+    let same = side.generation == plain.generation
+        && side.urb_id == plain.urb_id
+        && side.status == plain.status
+        && payload.is_empty();
+    if same {
+        written.to_vec()
+    } else {
+        completion
+    }
+}
+
 /// Decodes one bounded URB completion.
+///
+/// A completion with [`USB_URB_COMPLETE_OUT_WRITTEN`] decodes with an empty
+/// payload and its written count as `actual_length`.
 ///
 /// # Errors
 ///
@@ -1004,7 +1120,8 @@ pub fn decode_usb_urb_complete(
     if data.len() < USB_URB_COMPLETE_HEADER_SIZE {
         return Err(ProtocolError::UsbUrbShortFrame);
     }
-    if data[14] != 0 || data[15] != 0 {
+    let flags = data[14];
+    if flags & !USB_URB_COMPLETE_OUT_WRITTEN != 0 || data[15] != 0 {
         return Err(ProtocolError::UsbUrbReserved);
     }
     let header = UsbUrbCompletionHeader {
@@ -1018,7 +1135,11 @@ pub fn decode_usb_urb_complete(
         ),
     };
     let payload = &data[USB_URB_COMPLETE_HEADER_SIZE..];
-    validate_usb_completion(header, payload)?;
+    if flags & USB_URB_COMPLETE_OUT_WRITTEN != 0 {
+        validate_usb_out_written(header, payload)?;
+    } else {
+        validate_usb_completion(header, payload)?;
+    }
     Ok((header, payload))
 }
 
@@ -1063,6 +1184,20 @@ fn validate_usb_completion(
         return Err(ProtocolError::UsbUrbPayloadSize);
     }
     if header.status != UrbStatus::Success && !payload.is_empty() {
+        return Err(ProtocolError::UsbUrbPayloadSize);
+    }
+    Ok(())
+}
+
+/// An OUT written count: no payload, and no more than the bridge carries.
+/// Any status: a transfer that failed part-way reports what the device took.
+fn validate_usb_out_written(
+    header: UsbUrbCompletionHeader,
+    payload: &[u8],
+) -> Result<(), ProtocolError> {
+    let written =
+        usize::try_from(header.actual_length).map_err(|_| ProtocolError::UsbUrbPayloadSize)?;
+    if written > MAX_TRANSFER_BYTES || !payload.is_empty() {
         return Err(ProtocolError::UsbUrbPayloadSize);
     }
     Ok(())
@@ -1132,6 +1267,7 @@ const fn urb_status_byte(status: UrbStatus) -> u8 {
         UrbStatus::Disconnected => 4,
         UrbStatus::Protocol => 5,
         UrbStatus::Io => 6,
+        UrbStatus::Undelivered => 7,
     }
 }
 
@@ -1144,6 +1280,7 @@ fn urb_status_from_byte(value: u8) -> Result<UrbStatus, ProtocolError> {
         4 => Ok(UrbStatus::Disconnected),
         5 => Ok(UrbStatus::Protocol),
         6 => Ok(UrbStatus::Io),
+        7 => Ok(UrbStatus::Undelivered),
         other => Err(ProtocolError::UsbUrbStatus(other)),
     }
 }
@@ -1460,6 +1597,201 @@ mod tests {
             decode_usb_urb_complete(&encoded),
             Ok((completion, &[1, 2, 3][..]))
         );
+    }
+
+    /// #718 R1-06: a submit the relay could not deliver is settled with
+    /// a transport failure of the same URB; nothing else is owed an answer.
+    #[test]
+    fn an_undelivered_submit_is_settled_as_a_transport_failure() {
+        let generation = AttachmentGeneration::new(NonZeroU64::new(7).unwrap());
+        let urb_id = UrbId::new(NonZeroU32::new(9).unwrap());
+        let submit = encode_usb_urb_submit(
+            UsbUrbSubmitHeader {
+                generation,
+                urb_id,
+                endpoint: EndpointAddress(0x81),
+                transfer_kind: TransferKind::Interrupt,
+                timeout_ms: 500,
+                declared_length: 8,
+                setup: None,
+            },
+            &[],
+        )
+        .unwrap();
+        let answer = usb_urb_undelivered_completion(&submit).unwrap();
+        assert_eq!(
+            decode_usb_urb_complete(&answer),
+            Ok((
+                UsbUrbCompletionHeader {
+                    generation,
+                    urb_id,
+                    status: UrbStatus::Undelivered,
+                    actual_length: 0,
+                },
+                &[][..]
+            ))
+        );
+        assert_eq!(
+            usb_urb_undelivered_completion(&encode_usb_urb_cancel(generation, urb_id)),
+            None
+        );
+        assert_eq!(usb_urb_undelivered_completion(&answer), None);
+        assert_eq!(
+            usb_urb_undelivered_completion(&[FrameType::UsbBridgeUrbSubmit as u8, 1, 2]),
+            None
+        );
+        assert_eq!(usb_urb_undelivered_completion(&[]), None);
+    }
+
+    /// #718 R1-05: an OUT transfer's written count. Before, a completion
+    /// had only its payload length, so every OUT reported zero bytes.
+    #[test]
+    fn an_out_written_count_round_trips_and_an_older_pier_gets_the_plain_completion() {
+        let generation = AttachmentGeneration::new(NonZeroU64::new(7).unwrap());
+        let urb_id = UrbId::new(NonZeroU32::new(9).unwrap());
+        let written = UsbUrbCompletionHeader {
+            generation,
+            urb_id,
+            status: UrbStatus::Success,
+            actual_length: 64,
+        };
+        let frame = encode_usb_urb_out_written(written).unwrap();
+        assert_eq!(frame.len(), USB_URB_COMPLETE_HEADER_SIZE);
+        assert!(usb_urb_completion_has_out_written(&frame));
+        assert_eq!(decode_usb_urb_complete(&frame), Ok((written, &[][..])));
+
+        // A Pier that reads it gets it as it is.
+        assert_eq!(usb_urb_completion_for_pier(frame.clone(), true), frame);
+        // An older Pier gets, byte for byte, what a Deck sent before: no
+        // flag, zero bytes (its decoder refuses a nonzero reserved byte).
+        let plain = encode_usb_urb_complete(
+            UsbUrbCompletionHeader {
+                actual_length: 0,
+                ..written
+            },
+            &[],
+        )
+        .unwrap();
+        let older = usb_urb_completion_for_pier(frame.clone(), false);
+        assert_eq!(older, plain);
+        assert_eq!(&older[14..16], &[0, 0]);
+        // Every other frame passes as it is, for either Pier.
+        let report = encode_usb_urb_complete(
+            UsbUrbCompletionHeader {
+                actual_length: 2,
+                ..written
+            },
+            &[1, 2],
+        )
+        .unwrap();
+        assert_eq!(usb_urb_completion_for_pier(report.clone(), false), report);
+        assert_eq!(
+            usb_urb_completion_for_pier(vec![0xFF; 3], false),
+            vec![0xFF; 3]
+        );
+
+        // A failed write reports what was taken before it failed.
+        let partial = UsbUrbCompletionHeader {
+            status: UrbStatus::TimedOut,
+            actual_length: 8,
+            ..written
+        };
+        assert_eq!(
+            decode_usb_urb_complete(&encode_usb_urb_out_written(partial).unwrap()),
+            Ok((partial, &[][..]))
+        );
+    }
+
+    /// The written-count form is strict: no payload, no other flag bit, no
+    /// count above the bridge limit.
+    #[test]
+    fn an_out_written_count_refuses_anything_else() {
+        let generation = AttachmentGeneration::new(NonZeroU64::new(7).unwrap());
+        let urb_id = UrbId::new(NonZeroU32::new(9).unwrap());
+        let written = UsbUrbCompletionHeader {
+            generation,
+            urb_id,
+            status: UrbStatus::Success,
+            actual_length: 4,
+        };
+        let frame = encode_usb_urb_out_written(written).unwrap();
+        let mut with_payload = frame.clone();
+        with_payload.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            decode_usb_urb_complete(&with_payload),
+            Err(ProtocolError::UsbUrbPayloadSize)
+        );
+        for reserved in [(14, 0x02), (14, 0x81), (15, 0x01)] {
+            let mut bad = frame.clone();
+            bad[reserved.0] |= reserved.1;
+            assert_eq!(
+                decode_usb_urb_complete(&bad),
+                Err(ProtocolError::UsbUrbReserved)
+            );
+        }
+        let too_many = UsbUrbCompletionHeader {
+            actual_length: u32::try_from(MAX_TRANSFER_BYTES + 1).unwrap(),
+            ..written
+        };
+        assert_eq!(
+            encode_usb_urb_out_written(too_many),
+            Err(ProtocolError::UsbUrbPayloadSize)
+        );
+    }
+
+    /// A Deck takes a component's written count only for the completion it
+    /// belongs to.
+    #[test]
+    fn a_written_count_is_merged_only_into_its_own_completion() {
+        let generation = AttachmentGeneration::new(NonZeroU64::new(7).unwrap());
+        let urb_id = UrbId::new(NonZeroU32::new(9).unwrap());
+        let header = UsbUrbCompletionHeader {
+            generation,
+            urb_id,
+            status: UrbStatus::Success,
+            actual_length: 0,
+        };
+        let plain = encode_usb_urb_complete(header, &[]).unwrap();
+        let written = encode_usb_urb_out_written(UsbUrbCompletionHeader {
+            actual_length: 6,
+            ..header
+        })
+        .unwrap();
+        assert_eq!(usb_urb_out_written_merge(&written, plain.clone()), written);
+
+        let other_urb = encode_usb_urb_complete(
+            UsbUrbCompletionHeader {
+                urb_id: UrbId::new(NonZeroU32::new(10).unwrap()),
+                ..header
+            },
+            &[],
+        )
+        .unwrap();
+        let other_status = encode_usb_urb_complete(
+            UsbUrbCompletionHeader {
+                status: UrbStatus::Stall,
+                ..header
+            },
+            &[],
+        )
+        .unwrap();
+        let with_data = encode_usb_urb_complete(
+            UsbUrbCompletionHeader {
+                actual_length: 1,
+                ..header
+            },
+            &[1],
+        )
+        .unwrap();
+        for completion in [other_urb, other_status, with_data, written.clone()] {
+            assert_eq!(
+                usb_urb_out_written_merge(&written, completion.clone()),
+                completion
+            );
+        }
+        // Something that is not a written count changes nothing.
+        assert_eq!(usb_urb_out_written_merge(&plain, plain.clone()), plain);
+        assert_eq!(usb_urb_out_written_merge(&[1, 2, 3], plain.clone()), plain);
     }
 
     #[test]

@@ -799,4 +799,17 @@ EVENT_DEFINITIONS = {
         "failed",
         (("requested", STRING), ("blockers", STRING)),
     ),
+    2006: _event(
+        "SHELL_DESKTOP_BLACK",
+        1,
+        "warn",
+        "health",
+        "failed",
+        (("phase", STRING), ("outcome", STRING), ("baseline", STRING)),
+        (
+            ("elapsed_ms", INTEGER),
+            ("lit_permille", INTEGER),
+            ("shell_view", STRING),
+        ),
+    ),
 }

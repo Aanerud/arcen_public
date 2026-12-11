@@ -6,11 +6,18 @@
 //! protocol parsing and jitter behavior remain safe Rust, while Windows handle
 //! and IOCTL ownership stays in the platform implementation.
 
-use arcen_media::audio::{
-    MicrophoneDecodeError, MicrophoneDecoder, MicrophoneFrameOutput, MicrophoneIngestOutcome,
-    MicrophoneStats, MicrophoneStatsTracker, ResolvedMicrophoneStream, MICROPHONE_V1_FRAME_SAMPLES,
+use arcen_media::audio::microphone_ingress::{FeederContext, MicIngress};
+pub use arcen_media::audio::microphone_ingress::{
+    IngressEvent, MicrophoneDeviceError, MicrophoneIngressError,
 };
-use arcen_protocol::decode_microphone_frame;
+#[cfg(test)]
+use arcen_media::audio::MicrophoneDecodeError;
+#[cfg(test)]
+use arcen_media::audio::MicrophoneIngestOutcome;
+use arcen_media::audio::{
+    MicrophoneFrameOutput, MicrophoneStats, ResolvedMicrophoneStream, MICROPHONE_V1_FRAME_SAMPLES,
+};
+use arcen_telemetry::microphone::MicrophoneFeederPier;
 use arcen_telemetry::CorrelationId;
 use zeroize::Zeroize;
 #[cfg(windows)]
@@ -51,25 +58,6 @@ impl MicrophoneSessionBinding {
             user_sid,
             generation,
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MicrophoneDeviceError {
-    InvalidBinding,
-    AccessDenied,
-    StaleGeneration,
-    Backpressure,
-    Timeout,
-    WorkerFailed,
-    DeviceUnavailable,
-    DeviceRemoved,
-    FatalCleanup,
-}
-
-impl MicrophoneDeviceError {
-    pub const fn is_fatal_cleanup(self) -> bool {
-        matches!(self, Self::WorkerFailed | Self::FatalCleanup)
     }
 }
 
@@ -798,23 +786,13 @@ fn parse_string_sid(value: &str) -> Result<Vec<u8>, MicrophoneDeviceError> {
     Ok(sid)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MicrophoneIngressError {
-    MalformedFrame,
-    Decode(MicrophoneDecodeError),
-    Device(MicrophoneDeviceError),
-}
-
+/// The shared receiver bound to this session's driver feeder.
 pub struct MicrophoneIngress<D: MicrophoneDevice> {
     binding: MicrophoneSessionBinding,
-    decoder: MicrophoneDecoder,
+    core: MicIngress,
     device: D,
-    output: [i16; MICROPHONE_V1_FRAME_SAMPLES],
-    stats: MicrophoneStatsTracker,
     started_at: std::time::Instant,
     session_log_id: Option<CorrelationId>,
-    active: bool,
-    terminal_device_error_recorded: bool,
 }
 
 impl<D: MicrophoneDevice> MicrophoneIngress<D> {
@@ -826,31 +804,23 @@ impl<D: MicrophoneDevice> MicrophoneIngress<D> {
         Self::try_new(binding, stream, device).map_err(|(error, _device)| error)
     }
 
+    /// Start the receiver, or hand the unused device back so the caller can
+    /// await its shutdown.
     pub(crate) fn try_new(
         binding: MicrophoneSessionBinding,
         stream: ResolvedMicrophoneStream,
         device: D,
     ) -> Result<Self, (MicrophoneIngressError, D)> {
-        if stream.generation != binding.generation {
-            return Err((
-                MicrophoneIngressError::Device(MicrophoneDeviceError::StaleGeneration),
-                device,
-            ));
-        }
-        let decoder = match MicrophoneDecoder::new(stream).map_err(MicrophoneIngressError::Decode) {
-            Ok(decoder) => decoder,
+        let core = match MicIngress::start_bound(binding.generation, stream) {
+            Ok(core) => core,
             Err(error) => return Err((error, device)),
         };
         Ok(Self {
             binding,
-            decoder,
+            core,
             device,
-            output: [0; MICROPHONE_V1_FRAME_SAMPLES],
-            stats: MicrophoneStatsTracker::default(),
             started_at: std::time::Instant::now(),
             session_log_id: None,
-            active: true,
-            terminal_device_error_recorded: false,
         })
     }
 
@@ -859,49 +829,21 @@ impl<D: MicrophoneDevice> MicrophoneIngress<D> {
         self
     }
 
-    pub fn ingest(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<MicrophoneIngestOutcome, MicrophoneIngressError> {
-        self.stats.record_received(bytes.len());
-        let (header, payload) = match decode_microphone_frame(bytes) {
-            Ok(frame) => frame,
-            Err(_) => {
-                self.stats.record_decoder_error();
-                return Err(MicrophoneIngressError::MalformedFrame);
-            }
-        };
-        match self.decoder.ingest(header, payload) {
-            Ok(outcome) => {
-                self.stats.record_ingest(outcome, bytes.len());
-                Ok(outcome)
-            }
-            Err(error) => {
-                self.stats.record_decoder_error();
-                Err(MicrophoneIngressError::Decode(error))
-            }
-        }
+    /// One wire frame, in the shared strict form: an implausible ordering
+    /// jump is [`IngressEvent::Stop`], for the Pier to stop the microphone,
+    /// never a rebase.
+    pub fn ingest(&mut self, bytes: &[u8]) -> Result<IngressEvent, MicrophoneIngressError> {
+        self.core.ingest_strict(bytes).map_err(Into::into)
     }
 
     pub fn playout_tick(&mut self) -> Result<MicrophoneFrameOutput, MicrophoneIngressError> {
-        let output = match self.decoder.pop_into(&mut self.output) {
-            Ok(output) => output,
-            Err(error) => {
-                self.stats.record_decoder_error();
-                return Err(MicrophoneIngressError::Decode(error));
-            }
-        };
-        self.stats.record_output(output);
-        let write_result = self.device.write_frame(&self.binding, &self.output);
-        self.output.zeroize();
-        if let Err(error) = write_result {
-            self.record_device_error(error);
-            if error == MicrophoneDeviceError::Backpressure {
-                return Ok(output);
-            }
-            return Err(MicrophoneIngressError::Device(error));
-        }
-        Ok(output)
+        let Self {
+            binding,
+            core,
+            device,
+            ..
+        } = self;
+        core.tick_device(|frame| device.write_frame(binding, frame))
     }
 
     pub fn shutdown(&mut self) {
@@ -913,44 +855,17 @@ impl<D: MicrophoneDevice> MicrophoneIngress<D> {
     }
 
     pub fn take_interval_stats(&mut self) -> MicrophoneStats {
-        self.stats.take_interval()
+        self.core.take_interval_stats()
     }
 
     #[must_use]
     pub fn jitter_depth(&self) -> usize {
-        self.decoder.queued_frames()
+        self.core.queued_frames()
     }
 
     fn clear_once(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        self.decoder.clear();
-        self.output.zeroize();
-        self.device.clear(&self.binding);
-    }
-
-    fn record_device_error(&mut self, error: MicrophoneDeviceError) {
-        if error == MicrophoneDeviceError::Backpressure {
-            self.stats.record_transport_backpressure_drop();
-            return;
-        }
-        if self.terminal_device_error_recorded {
-            return;
-        }
-        self.terminal_device_error_recorded = true;
-        match error {
-            MicrophoneDeviceError::Timeout => self.stats.record_backend_timeout(),
-            MicrophoneDeviceError::DeviceUnavailable | MicrophoneDeviceError::DeviceRemoved => {
-                self.stats.record_backend_failure();
-            }
-            MicrophoneDeviceError::Backpressure
-            | MicrophoneDeviceError::InvalidBinding
-            | MicrophoneDeviceError::AccessDenied
-            | MicrophoneDeviceError::StaleGeneration
-            | MicrophoneDeviceError::WorkerFailed
-            | MicrophoneDeviceError::FatalCleanup => {}
+        if self.core.begin_stop().is_some() {
+            self.device.clear(&self.binding);
         }
     }
 }
@@ -966,102 +881,33 @@ impl MicrophoneIngress<NativeMicrophoneDevice> {
         &mut self,
         stop_reason: &'static str,
     ) -> Result<(), MicrophoneIngressError> {
-        let jitter_depth = self.decoder.queued_frames();
+        let jitter_depth = self.core.queued_frames();
         self.clear_once();
         let result = self
             .device
             .shutdown_wait()
             .await
             .map_err(MicrophoneIngressError::Device);
-        if let Err(MicrophoneIngressError::Device(error)) = result {
-            self.record_device_error(error);
-        }
-        let stats = self.stats.total();
         let duration_ms = self
             .started_at
             .elapsed()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-        let session_log_id = self
+        let sid = self
             .session_log_id
             .as_ref()
             .map_or("unavailable", CorrelationId::as_str);
-        if result.is_ok() {
-            tracing::info!(
-                target: crate::logging::AUDIO,
-                event = "mic_windows_feeder_stopped",
-                sid = session_log_id,
-                generation = self.binding.generation,
+        let summary = self.core.finish_stop(
+            &result,
+            FeederContext {
+                pier: MicrophoneFeederPier::Windows,
+                sid,
                 duration_ms,
-                sample_rate_hz = 48_000u32,
-                channels = 1u8,
-                frame_duration_ms = 20u16,
-                received_frames = stats.received_frames,
-                received_bytes = stats.received_bytes,
-                accepted_frames = stats.accepted_frames,
-                duplicate_frames = stats.duplicate_frames,
-                late_frames = stats.late_frames,
-                wrong_generation_frames = stats.wrong_generation_frames,
-                discontinuities = stats.discontinuities,
-                silence_frames = stats.silence_frames,
-                underflow_frames = stats.underflow_frames,
-                decoder_resets = stats.decoder_resets,
-                decoder_errors = stats.decoder_errors,
-                jitter_depth,
-                jitter_target = arcen_media::audio::MICROPHONE_JITTER_TARGET_FRAMES,
-                jitter_max = arcen_media::audio::MICROPHONE_JITTER_MAX_FRAMES,
-                feeder_mailbox_drops = stats.transport_backpressure_drops,
-                feeder_timeouts = stats.backend_timeouts,
-                device_failures = stats.backend_failures,
+                pre_clear_depth: jitter_depth,
                 stop_reason,
-                "Windows microphone feeder stopped"
-            );
-        } else {
-            let event = match result {
-                Err(MicrophoneIngressError::Device(MicrophoneDeviceError::Timeout)) => {
-                    "mic_windows_feeder_timeout"
-                }
-                Err(MicrophoneIngressError::Device(MicrophoneDeviceError::DeviceRemoved)) => {
-                    "mic_windows_device_removed"
-                }
-                _ => "mic_windows_feeder_failure",
-            };
-            let cleanup_verified = !matches!(
-                result,
-                Err(MicrophoneIngressError::Device(error)) if error.is_fatal_cleanup()
-            );
-            tracing::warn!(
-                target: crate::logging::AUDIO,
-                event,
-                sid = session_log_id,
-                generation = self.binding.generation,
-                duration_ms,
-                sample_rate_hz = 48_000u32,
-                channels = 1u8,
-                frame_duration_ms = 20u16,
-                received_frames = stats.received_frames,
-                received_bytes = stats.received_bytes,
-                accepted_frames = stats.accepted_frames,
-                duplicate_frames = stats.duplicate_frames,
-                late_frames = stats.late_frames,
-                wrong_generation_frames = stats.wrong_generation_frames,
-                discontinuities = stats.discontinuities,
-                silence_frames = stats.silence_frames,
-                underflow_frames = stats.underflow_frames,
-                decoder_resets = stats.decoder_resets,
-                decoder_errors = stats.decoder_errors,
-                jitter_depth,
-                jitter_target = arcen_media::audio::MICROPHONE_JITTER_TARGET_FRAMES,
-                jitter_max = arcen_media::audio::MICROPHONE_JITTER_MAX_FRAMES,
-                feeder_mailbox_drops = stats.transport_backpressure_drops,
-                feeder_timeouts = stats.backend_timeouts,
-                device_failures = stats.backend_failures,
-                cleanup_verified,
-                stop_reason,
-                reason = ?result,
-                "Windows microphone feeder stopped after failure"
-            );
-        }
+            },
+        );
+        arcen_observability::microphone::log_feeder_summary(&summary);
         match result {
             Err(MicrophoneIngressError::Device(error)) if !error.is_fatal_cleanup() => Ok(()),
             result => result,
@@ -1152,6 +998,7 @@ impl MicrophoneDevice for SessionAudioRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcen_media::audio::microphone_ingress::StopCause;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -1240,20 +1087,6 @@ mod tests {
         }
     }
 
-    struct FailingDevice;
-
-    impl MicrophoneDevice for FailingDevice {
-        fn write_frame(
-            &mut self,
-            _binding: &MicrophoneSessionBinding,
-            _frame: &[i16; MICROPHONE_V1_FRAME_SAMPLES],
-        ) -> Result<(), MicrophoneDeviceError> {
-            Err(MicrophoneDeviceError::Backpressure)
-        }
-
-        fn clear(&mut self, _binding: &MicrophoneSessionBinding) {}
-    }
-
     fn pcm_stream(generation: u32) -> ResolvedMicrophoneStream {
         ResolvedMicrophoneStream {
             codec: Some(arcen_protocol::AudioCodec::Pcm),
@@ -1304,47 +1137,6 @@ mod tests {
     }
 
     #[test]
-    fn ingress_recovers_from_bounded_feeder_backpressure() {
-        let owner = binding(7);
-        let mut ingress =
-            MicrophoneIngress::new(owner.clone(), pcm_stream(owner.generation), FailingDevice)
-                .unwrap();
-        for sequence in 1..=3 {
-            let header =
-                arcen_protocol::encode_microphone_header(arcen_protocol::MicrophoneHeader {
-                    codec: arcen_protocol::AudioCodec::Pcm,
-                    sequence,
-                    timestamp_ms: (sequence - 1) * 20,
-                    generation: owner.generation,
-                })
-                .unwrap();
-            let mut frame = Vec::with_capacity(header.len() + MICROPHONE_V1_FRAME_SAMPLES * 2);
-            frame.extend_from_slice(&header);
-            for _ in 0..MICROPHONE_V1_FRAME_SAMPLES {
-                frame.extend_from_slice(&42i16.to_le_bytes());
-            }
-
-            ingress.ingest(&frame).unwrap();
-        }
-        assert_eq!(ingress.playout_tick(), Ok(MicrophoneFrameOutput::Audio));
-        assert!(ingress.output.iter().all(|sample| *sample == 0));
-        assert_eq!(ingress.stats.total().transport_backpressure_drops, 1);
-    }
-
-    #[test]
-    fn terminal_device_error_is_counted_once_before_final_snapshot() {
-        let owner = binding(7);
-        let mut ingress =
-            MicrophoneIngress::new(owner.clone(), pcm_stream(owner.generation), FailingDevice)
-                .unwrap();
-        ingress.record_device_error(MicrophoneDeviceError::Timeout);
-        ingress.record_device_error(MicrophoneDeviceError::Timeout);
-        let stats = ingress.stats.total();
-        assert_eq!(stats.backend_timeouts, 1);
-        assert_eq!(stats.transport_backpressure_drops, 0);
-    }
-
-    #[test]
     fn feed_error_is_published_before_slow_stop_cleanup() {
         let error = Arc::new(std::sync::Mutex::new(None));
         let (stop_started, stop_started_rx) = std::sync::mpsc::channel();
@@ -1390,15 +1182,19 @@ mod tests {
         let mut ingress = opus_ingress();
         assert_eq!(
             ingress.ingest(&opus_frame(1, 7, &packet[..encoded])),
-            Ok(MicrophoneIngestOutcome::Accepted)
+            Ok(IngressEvent::Observed(MicrophoneIngestOutcome::Accepted))
         );
         assert_eq!(
             ingress.ingest(&opus_frame(1, 7, &[0xff])),
-            Ok(MicrophoneIngestOutcome::DroppedDuplicate)
+            Ok(IngressEvent::Observed(
+                MicrophoneIngestOutcome::DroppedDuplicate
+            ))
         );
         assert_eq!(
             ingress.ingest(&opus_frame(2, 8, &[0xff])),
-            Ok(MicrophoneIngestOutcome::DroppedWrongGeneration)
+            Ok(IngressEvent::Observed(
+                MicrophoneIngestOutcome::DroppedWrongGeneration
+            ))
         );
 
         let mut retry = opus_ingress();
@@ -1410,7 +1206,7 @@ mod tests {
         );
         assert_eq!(
             retry.ingest(&opus_frame(1, 7, &packet[..encoded])),
-            Ok(MicrophoneIngestOutcome::Accepted)
+            Ok(IngressEvent::Observed(MicrophoneIngestOutcome::Accepted))
         );
     }
 
@@ -1476,6 +1272,237 @@ mod tests {
             process_feeder_frames(&owner, &rx, &stop, |_| Ok(())),
             Err(MicrophoneDeviceError::StaleGeneration)
         );
+    }
+
+    // #630 characterisation, now driven through the shared receiver. The
+    // macOS Pier pins the same traces (`hosts/macos/src/microphone_input.rs`)
+    // and the shared receiver reproduces them
+    // (`arcen_media::audio::microphone_ingress`); differences are reviewed
+    // steps, named where they occur.
+
+    #[derive(Debug, Default)]
+    struct SinkLog {
+        writes: Vec<i16>,
+        clears: usize,
+        dropped: bool,
+    }
+
+    #[derive(Debug, Default)]
+    struct ScriptedSink {
+        log: Arc<std::sync::Mutex<SinkLog>>,
+        writes: std::collections::VecDeque<Result<(), MicrophoneDeviceError>>,
+    }
+
+    impl MicrophoneDevice for ScriptedSink {
+        fn write_frame(
+            &mut self,
+            _binding: &MicrophoneSessionBinding,
+            frame: &[i16; MICROPHONE_V1_FRAME_SAMPLES],
+        ) -> Result<(), MicrophoneDeviceError> {
+            assert!(frame.iter().all(|sample| *sample == frame[0]));
+            self.log.lock().unwrap().writes.push(frame[0]);
+            self.writes.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn clear(&mut self, _binding: &MicrophoneSessionBinding) {
+            self.log.lock().unwrap().clears += 1;
+        }
+    }
+
+    impl Drop for ScriptedSink {
+        fn drop(&mut self) {
+            if let Ok(mut log) = self.log.lock() {
+                log.dropped = true;
+            }
+        }
+    }
+
+    fn pcm_frame(sequence: u32, generation: u32, value: i16) -> Vec<u8> {
+        let header = arcen_protocol::encode_microphone_header(arcen_protocol::MicrophoneHeader {
+            codec: arcen_protocol::AudioCodec::Pcm,
+            sequence,
+            timestamp_ms: (sequence - 1) * 20,
+            generation,
+        })
+        .unwrap();
+        [
+            header.as_slice(),
+            &value.to_le_bytes().repeat(MICROPHONE_V1_FRAME_SAMPLES),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn characterised_trace_matches_the_macos_pier() {
+        let sink = ScriptedSink::default();
+        let log = Arc::clone(&sink.log);
+        let mut ingress = MicrophoneIngress::new(binding(7), pcm_stream(7), sink).unwrap();
+        let frame_bytes = pcm_frame(1, 7, 1).len() as u64;
+        let mut malformed = pcm_frame(6, 7, 6);
+        malformed.pop();
+
+        // An active tick with nothing queued writes exact silence.
+        assert_eq!(ingress.playout_tick(), Ok(MicrophoneFrameOutput::Silence));
+        for sequence in 1..=3 {
+            assert_eq!(
+                ingress.ingest(&pcm_frame(sequence, 7, sequence as i16)),
+                Ok(IngressEvent::Observed(MicrophoneIngestOutcome::Accepted))
+            );
+        }
+        assert_eq!(
+            ingress.ingest(&pcm_frame(3, 7, 3)),
+            Ok(IngressEvent::Observed(
+                MicrophoneIngestOutcome::DroppedDuplicate
+            ))
+        );
+        assert_eq!(
+            ingress.ingest(&pcm_frame(2, 7, 2)),
+            Ok(IngressEvent::Observed(MicrophoneIngestOutcome::DroppedLate))
+        );
+        assert_eq!(
+            ingress.ingest(&pcm_frame(4, 8, 4)),
+            Ok(IngressEvent::Observed(
+                MicrophoneIngestOutcome::DroppedWrongGeneration
+            ))
+        );
+        assert_eq!(
+            ingress.ingest(&malformed),
+            Err(MicrophoneIngressError::MalformedFrame)
+        );
+        assert_eq!(
+            ingress.ingest(&pcm_frame(5, 7, 5)),
+            Ok(IngressEvent::Observed(
+                MicrophoneIngestOutcome::AcceptedAfterGap { silence_frames: 1 }
+            ))
+        );
+        assert_eq!(ingress.jitter_depth(), 5);
+
+        // An implausible jump stops the microphone: the frame is neither
+        // decoded nor queued, and the order is not rebased on it, so the
+        // frame after it is a jump too.
+        for sequence in [40, 41] {
+            assert_eq!(
+                ingress.ingest(&pcm_frame(sequence, 7, sequence as i16)),
+                Ok(IngressEvent::Stop(StopCause::Discontinuity))
+            );
+        }
+        assert_eq!(ingress.jitter_depth(), 5);
+        assert_eq!(log.lock().unwrap().writes, [0]);
+
+        let expected = MicrophoneStats {
+            received_frames: 10,
+            received_bytes: 10 * frame_bytes - 1,
+            accepted_frames: 4,
+            accepted_bytes: 4 * frame_bytes,
+            duplicate_frames: 1,
+            late_frames: 1,
+            wrong_generation_frames: 1,
+            rejected_discontinuities: 2,
+            silence_frames: 2,
+            underflow_frames: 1,
+            decoder_errors: 1,
+            ..MicrophoneStats::default()
+        };
+        assert_eq!(ingress.take_interval_stats(), expected);
+        assert_eq!(ingress.take_interval_stats(), MicrophoneStats::default());
+        assert_eq!(ingress.core.total_stats(), expected);
+
+        // Stop clears the device once and closes the receiver: no later tick
+        // writes and no later frame is decoded.
+        ingress.shutdown();
+        ingress.shutdown();
+        assert_eq!(ingress.jitter_depth(), 0);
+        assert_eq!(ingress.playout_tick(), Err(MicrophoneIngressError::Closed));
+        assert_eq!(
+            ingress.ingest(&pcm_frame(50, 7, 50)),
+            Err(MicrophoneIngressError::Closed)
+        );
+        drop(ingress);
+        let log = log.lock().unwrap();
+        assert_eq!(log.writes.len(), 1);
+        assert_eq!(log.clears, 1);
+        assert!(log.dropped);
+    }
+
+    #[test]
+    fn characterised_sink_outcomes_match_the_macos_pier() {
+        let mut sink = ScriptedSink::default();
+        sink.writes = [
+            Err(MicrophoneDeviceError::Backpressure),
+            Err(MicrophoneDeviceError::Timeout),
+            Err(MicrophoneDeviceError::DeviceRemoved),
+            Err(MicrophoneDeviceError::StaleGeneration),
+        ]
+        .into();
+        let log = Arc::clone(&sink.log);
+        let mut ingress = MicrophoneIngress::new(binding(7), pcm_stream(7), sink).unwrap();
+        for sequence in 1..=3 {
+            ingress.ingest(&pcm_frame(sequence, 7, 5)).unwrap();
+        }
+
+        // A full mailbox drops that frame, without replay, and playout goes on.
+        assert_eq!(ingress.playout_tick(), Ok(MicrophoneFrameOutput::Audio));
+        // Every other fault is returned; only the first one is counted.
+        for error in [
+            MicrophoneDeviceError::Timeout,
+            MicrophoneDeviceError::DeviceRemoved,
+            MicrophoneDeviceError::StaleGeneration,
+        ] {
+            assert_eq!(
+                ingress.playout_tick(),
+                Err(MicrophoneIngressError::Device(error))
+            );
+        }
+        // No fault closes the receiver: the next tick writes again.
+        assert_eq!(ingress.playout_tick(), Ok(MicrophoneFrameOutput::Silence));
+        assert_eq!(log.lock().unwrap().writes, [5, 5, 5, 0, 0]);
+
+        let frame_bytes = pcm_frame(1, 7, 5).len() as u64;
+        assert_eq!(
+            ingress.core.total_stats(),
+            MicrophoneStats {
+                received_frames: 3,
+                received_bytes: 3 * frame_bytes,
+                accepted_frames: 3,
+                accepted_bytes: 3 * frame_bytes,
+                transport_backpressure_drops: 1,
+                backend_timeouts: 1,
+                silence_frames: 2,
+                underflow_frames: 2,
+                ..MicrophoneStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn characterised_constructor_failure_returns_the_unused_device() {
+        for (stream, error) in [
+            (
+                pcm_stream(8),
+                MicrophoneIngressError::Device(MicrophoneDeviceError::StaleGeneration),
+            ),
+            (
+                ResolvedMicrophoneStream::disabled(
+                    7,
+                    arcen_protocol::messages::MicrophoneStreamReason::DisabledByClient,
+                ),
+                MicrophoneIngressError::Decode(MicrophoneDecodeError::Disabled),
+            ),
+        ] {
+            let sink = ScriptedSink::default();
+            let log = Arc::clone(&sink.log);
+            let Err((returned_error, returned)) =
+                MicrophoneIngress::try_new(binding(7), stream, sink)
+            else {
+                panic!("the constructor must refuse {error:?}");
+            };
+            assert_eq!(returned_error, error);
+            assert!(!log.lock().unwrap().dropped);
+            drop(returned);
+            let log = log.lock().unwrap();
+            assert!(log.dropped);
+            assert_eq!(log.clears, 0);
+        }
     }
 
     #[tokio::test]

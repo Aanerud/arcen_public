@@ -28,10 +28,12 @@
 //! does have an MFT.
 
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID, PWSTR, VARIANT};
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, LUID};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, LUID};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
@@ -39,10 +41,11 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncSliceControlMode, CODECAPI_AVEncSliceControlSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
-    IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput,
-    METransformNeedInput, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateSample, MFMediaType_Video, MFNominalRange, MFNominalRange_0_255,
+    IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample,
+    MFCreateTrackedSample, MFMediaType_Video, MFNominalRange, MFNominalRange_0_255,
     MFNominalRange_16_235, MFShutdown, MFStartup, MFTEnum2, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
     MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
@@ -84,6 +87,39 @@ const INPUT_WAIT: Duration = Duration::from_millis(250);
 /// returns one access unit per input, well inside this.
 const OUTPUT_WAIT: Duration = Duration::from_millis(100);
 const EVENT_POLL: Duration = Duration::from_micros(250);
+
+/// The encoder's holds on one input texture. A submission raises it; Media
+/// Foundation lowers it when the transform releases the tracked sample that
+/// wrapped the texture (`IMFTrackedSample`). An output event says nothing
+/// about which input the transform has let go of, so a texture is rewritten
+/// only while this reads free.
+#[derive(Clone, Default)]
+pub(crate) struct InputHold(Arc<AtomicUsize>);
+
+impl InputHold {
+    pub(crate) fn is_free(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+}
+
+/// The tracked sample's allocator callback: invoked once every other
+/// reference to the sample is gone.
+#[windows::core::implement(IMFAsyncCallback)]
+struct SampleReleased {
+    holds: Arc<AtomicUsize>,
+}
+
+impl IMFAsyncCallback_Impl for SampleReleased_Impl {
+    fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
+        // Optional; E_NOTIMPL selects the default work queue.
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, _result: Option<&IMFAsyncResult>) -> windows::core::Result<()> {
+        self.holds.fetch_sub(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
 
 pub(crate) struct Config {
     pub width: u32,
@@ -440,11 +476,13 @@ impl Encoder {
 
     /// Submits one NV12 texture (from the device the encoder was opened on)
     /// and appends every Annex-B access unit the encoder has finished to
-    /// `out`. `force_idr` makes this picture an IDR. The texture must not be
-    /// written again until its access unit has come back.
+    /// `out`. `force_idr` makes this picture an IDR. `hold` counts this
+    /// submission until the transform releases its sample; the texture must
+    /// not be written again until `hold` reads free.
     pub(crate) unsafe fn submit(
         &mut self,
         texture: &ID3D11Texture2D,
+        hold: &InputHold,
         force_idr: bool,
         out: &mut Vec<Vec<u8>>,
     ) -> windows::core::Result<()> {
@@ -467,17 +505,35 @@ impl Encoder {
         if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
             buffer.SetCurrentLength(two_d.GetContiguousLength()?)?;
         }
-        let sample = MFCreateSample()?;
+        let tracked = MFCreateTrackedSample()?;
+        let sample: IMFSample = tracked.cast()?;
         sample.AddBuffer(&buffer)?;
         let duration = 10_000_000_i64 / i64::from(self.fps);
         sample.SetSampleTime(self.next_pts)?;
         sample.SetSampleDuration(duration)?;
+        hold.0.fetch_add(1, Ordering::AcqRel);
+        let released: IMFAsyncCallback = SampleReleased {
+            holds: Arc::clone(&hold.0),
+        }
+        .into();
+        if let Err(error) = tracked.SetAllocator(&released, None::<&windows::core::IUnknown>) {
+            hold.0.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+        // From here the callback lowers `hold` whenever the last reference
+        // goes, including when ProcessInput refuses the sample.
         self.next_pts = self.next_pts.saturating_add(duration);
         self.transform.ProcessInput(self.input_stream, &sample, 0)?;
         self.need_input -= 1;
         let produced = out.len();
         self.wait_for(out, OUTPUT_WAIT, move |_, out| out.len() > produced)?;
         Ok(())
+    }
+
+    /// Appends every access unit the encoder has finished to `out` without
+    /// submitting a picture, so the transform can release held inputs.
+    pub(crate) unsafe fn drain(&mut self, out: &mut Vec<Vec<u8>>) -> windows::core::Result<()> {
+        self.pump(out)
     }
 
     /// Pumps events until `done` holds or `budget` runs out; `false` on

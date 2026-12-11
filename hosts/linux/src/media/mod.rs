@@ -47,9 +47,12 @@ pub fn build_audio_frame(codec: AudioCodec, payload: &[u8], timestamp_ms: u32) -
 /// The resolved plan is the single source for codec, chroma, depth, range and
 /// matrix. `monitor_id` defaults to 0 for the single active head (matches
 /// `common/messages.py`).
+///
+/// The frame is built in the access unit's own buffer (its header room), so
+/// `au.data` is taken and left empty.
 pub fn build_video_frame(
     plan: &ResolvedMediaPlan,
-    au: &AccessUnit,
+    au: &mut AccessUnit,
     timestamp_ms: u32,
     monitor_id: u16,
     topology_generation: u64,
@@ -65,17 +68,12 @@ pub fn build_video_frame(
     // A codec with no video frame type produces no frame. That was previously
     // spelled as "anything else is H.264", which would have described a JPEG
     // or VP9 payload as H.264 and handed the Deck something undecodable.
-    let Some(codec) = arcen_media::video::FramedVideoCodec::from_codec(plan.video.codec) else {
+    let Some(profile) = arcen_media::video::VideoWireProfile::for_video(&plan.video) else {
         return Vec::new();
     };
-    arcen_media::video::video_frame_message(
-        arcen_media::video::VideoWireProfile {
-            codec,
-            chroma: plan.video.chroma,
-            bit_depth: plan.video.bit_depth,
-            range: plan.video.range,
-            matrix: plan.video.matrix,
-        },
+    let header_room = std::mem::take(&mut au.header_room);
+    arcen_media::video::video_frame_message_in_place(
+        profile,
         arcen_media::video::VideoWireRoute {
             monitor_id,
             topology_generation,
@@ -83,7 +81,8 @@ pub fn build_video_frame(
         },
         au.is_keyframe,
         timestamp_ms,
-        &au.data,
+        std::mem::take(&mut au.data),
+        header_room,
     )
 }
 
@@ -130,10 +129,10 @@ mod tests {
 
     #[test]
     fn h265_yuv444_keyframe_header_is_byte_exact() {
-        let au = AccessUnit::new(vec![0xAA, 0xBB, 0xCC], true);
+        let mut au = AccessUnit::with_header_room(vec![0, 0, 0, 0xAA, 0xBB, 0xCC], 3, true);
         let frame = build_video_frame(
             &plan(arcen_media::VideoCodec::H265, true),
-            &au,
+            &mut au,
             0x0102_0304,
             0,
             0,
@@ -147,7 +146,7 @@ mod tests {
         assert_eq!(frame[3], VIDEO_KEYFRAME_FLAG, "KEYFRAME flag");
         assert_eq!(&frame[4..8], &0x0102_0304u32.to_be_bytes(), "ts BE");
         assert_eq!(&frame[8..10], &0u16.to_be_bytes(), "monitor 0 BE");
-        assert_eq!(&frame[10..], &au.data[..], "payload verbatim");
+        assert_eq!(&frame[10..], &[0xAA, 0xBB, 0xCC], "payload verbatim");
 
         let h = decode_video_header(&frame).unwrap();
         assert_eq!(h.frame_type, FrameType::VideoH265);
@@ -156,8 +155,15 @@ mod tests {
 
     #[test]
     fn h264_yuv420_pframe_has_no_keyframe_flag() {
-        let au = AccessUnit::new(vec![1, 2], false);
-        let frame = build_video_frame(&plan(arcen_media::VideoCodec::H264, false), &au, 7, 0, 0, 0);
+        let mut au = AccessUnit::new(vec![1, 2], false);
+        let frame = build_video_frame(
+            &plan(arcen_media::VideoCodec::H264, false),
+            &mut au,
+            7,
+            0,
+            0,
+            0,
+        );
         assert_eq!(frame[0], 0x03, "frame_type VIDEO_H264");
         assert_eq!(frame[1], 0x01, "codec H264");
         assert_eq!(frame[2], 0x00, "chroma YUV420");
@@ -166,8 +172,15 @@ mod tests {
 
     #[test]
     fn av1_yuv420_keyframe_uses_the_av1_wire_identity() {
-        let au = AccessUnit::new(vec![0x0a, 0x01, 0x00], true);
-        let frame = build_video_frame(&plan(arcen_media::VideoCodec::Av1, false), &au, 9, 0, 0, 0);
+        let mut au = AccessUnit::new(vec![0x0a, 0x01, 0x00], true);
+        let frame = build_video_frame(
+            &plan(arcen_media::VideoCodec::Av1, false),
+            &mut au,
+            9,
+            0,
+            0,
+            0,
+        );
         let header = decode_video_header(&frame).expect("AV1 video header");
         assert_eq!(header.frame_type, FrameType::VideoAv1);
         assert_eq!(header.codec, VideoCodec::Av1);
@@ -176,16 +189,20 @@ mod tests {
 
     #[test]
     fn region_frame_carries_generation_and_epoch() {
-        let au = AccessUnit::new(vec![1, 2], true);
+        let mut buffer = vec![0; arcen_media::video::VIDEO_HEADER_ROOM];
+        buffer.extend_from_slice(&[1, 2]);
+        let mut au =
+            AccessUnit::with_header_room(buffer, arcen_media::video::VIDEO_HEADER_ROOM, true);
         let frame = build_video_frame(
             &plan(arcen_media::VideoCodec::H264, false),
-            &au,
+            &mut au,
             7,
             2,
             9,
             11,
         );
         assert_eq!(frame.len(), REGION_VIDEO_HEADER_SIZE + 2);
+        assert_eq!(&frame[REGION_VIDEO_HEADER_SIZE..], &[1, 2]);
         let header = decode_video_header(&frame).expect("region header");
         assert_eq!(header.frame_type, FrameType::RegionVideoH264);
         assert_eq!(header.monitor_id, 2);
@@ -195,10 +212,10 @@ mod tests {
 
     #[test]
     fn every_frame_carries_the_resolved_color_contract() {
-        let au = AccessUnit::new(vec![1, 2], false);
+        let mut au = AccessUnit::new(vec![1, 2], false);
         let mut plan = plan(arcen_media::VideoCodec::H265, true);
         plan.video = VideoConfiguration::grading_reference();
-        let frame = build_video_frame(&plan, &au, 7, 0, 0, 0);
+        let frame = build_video_frame(&plan, &mut au, 7, 0, 0, 0);
         let header = decode_video_header(&frame).expect("video header");
         assert!(!header.is_keyframe());
         assert_eq!(header.bit_depth(), Ok(BitDepth::Ten));

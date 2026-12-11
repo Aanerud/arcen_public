@@ -160,6 +160,30 @@ pub fn build_hevc_vps(profile: HevcProbeProfile) -> Vec<u8> {
 /// `general_profile_idc` even build a session) depends on.
 #[must_use]
 pub fn build_hevc_sps(profile: HevcProbeProfile) -> Vec<u8> {
+    hevc_sps(
+        profile,
+        u32::from(PROBE_DIMENSION),
+        u32::from(PROBE_DIMENSION),
+        0,
+    )
+}
+
+/// [`build_hevc_sps`] for a `width` x `height` coded picture whose
+/// conformance window crops `crop_bottom` chroma units (two luma rows each
+/// for 4:2:0) off the bottom: a picture a decoder allocates larger than it
+/// outputs. For tests only (feature `bitstream-fixtures`).
+#[cfg(any(test, feature = "bitstream-fixtures"))]
+#[must_use]
+pub fn build_hevc_sps_sized(
+    profile: HevcProbeProfile,
+    width: u32,
+    height: u32,
+    crop_bottom: u32,
+) -> Vec<u8> {
+    hevc_sps(profile, width, height, crop_bottom)
+}
+
+fn hevc_sps(profile: HevcProbeProfile, width: u32, height: u32, crop_bottom: u32) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_bits(0, 4); // sps_video_parameter_set_id
     w.write_bits(0, 3); // sps_max_sub_layers_minus1
@@ -170,9 +194,15 @@ pub fn build_hevc_sps(profile: HevcProbeProfile) -> Vec<u8> {
     if profile.chroma_format_idc == 3 {
         w.write_bit(false); // separate_colour_plane_flag
     }
-    w.write_ue(u32::from(PROBE_DIMENSION)); // pic_width_in_luma_samples
-    w.write_ue(u32::from(PROBE_DIMENSION)); // pic_height_in_luma_samples
-    w.write_bit(false); // conformance_window_flag
+    w.write_ue(width); // pic_width_in_luma_samples
+    w.write_ue(height); // pic_height_in_luma_samples
+    w.write_bit(crop_bottom > 0); // conformance_window_flag
+    if crop_bottom > 0 {
+        w.write_ue(0); // conf_win_left_offset
+        w.write_ue(0); // conf_win_right_offset
+        w.write_ue(0); // conf_win_top_offset
+        w.write_ue(crop_bottom); // conf_win_bottom_offset
+    }
     w.write_ue(u32::from(profile.bit_depth - 8)); // bit_depth_luma_minus8
     w.write_ue(u32::from(profile.bit_depth - 8)); // bit_depth_chroma_minus8
     w.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4
@@ -305,6 +335,18 @@ pub fn build_h264_pps() -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::bitstream::{BitReader, unescape_rbsp};
+
+    #[test]
+    fn a_sized_hevc_sps_reads_back_coded_and_cropped() {
+        let profile = HevcProbeProfile {
+            chroma_format_idc: 1,
+            bit_depth: 8,
+        };
+        let truth = crate::hevc_sps::parse_sps(&build_hevc_sps_sized(profile, 8192, 4368, 8))
+            .expect("a valid SPS");
+        assert_eq!((truth.width, truth.height), (8192, 4368));
+        assert_eq!((truth.display_width, truth.display_height), (8192, 4352));
+    }
 
     #[test]
     fn hevc_nal_headers_match_the_canonical_two_byte_prefixes() {

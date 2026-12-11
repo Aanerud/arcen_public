@@ -803,6 +803,12 @@ impl InputController {
     pub const fn release_tablet_device(&mut self) -> bool {
         false
     }
+    pub const fn restore_tablet_device(&mut self) -> Result<(), InputError> {
+        Err(InputError::Unsupported)
+    }
+    pub const fn reset_pen_held(&mut self) -> Result<(), InputError> {
+        Ok(())
+    }
     pub const fn tablet_nodes(
         &mut self,
     ) -> Option<std::io::Result<Vec<joined_devices::DeviceNode>>> {

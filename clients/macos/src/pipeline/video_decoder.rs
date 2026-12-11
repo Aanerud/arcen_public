@@ -255,6 +255,38 @@ fn fourcc_string(format: u32) -> String {
     String::from_utf8_lossy(&format.to_be_bytes()).into_owned()
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// The length of a packed RGBA copy of a `width`x`height` four-byte buffer
+/// whose rows are `row_bytes` apart in `source_len` bytes, checked before
+/// anything is reserved for it: within the decoded-picture budget, rows no
+/// shorter than a picture row, and every row inside the source.
+fn rgba_copy_len(
+    width: usize,
+    height: usize,
+    row_bytes: usize,
+    source_len: usize,
+) -> Result<usize, String> {
+    let total =
+        arcen_media::video::decoded_rgba_bytes(width, height).map_err(|error| error.to_string())?;
+    // Admitted: both edges are non-zero and the products below are bounded.
+    let row = width * 4;
+    if row_bytes < row {
+        return Err(format!(
+            "CVPixelBuffer rows are {row_bytes} bytes apart, shorter than a {row}-byte row"
+        ));
+    }
+    let needed = (height - 1)
+        .checked_mul(row_bytes)
+        .and_then(|rows| rows.checked_add(row))
+        .ok_or_else(|| "CVPixelBuffer rows overflow".to_string())?;
+    if needed > source_len {
+        return Err(format!(
+            "CVPixelBuffer holds {source_len} bytes, fewer than its {height} rows need ({needed})"
+        ));
+    }
+    Ok(total)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlaneLayout {
     width: usize,
@@ -465,6 +497,12 @@ impl NativeVideoDecoder {
         self.inner.set_prefer_native_biplanar(prefer)
     }
 
+    /// The picture the Pier negotiated for this stream: a parameter set for
+    /// a larger one is refused before a session or surface is made for it.
+    pub fn set_stream_geometry(&mut self, width: u32, height: u32) {
+        self.inner.set_stream_geometry(width, height);
+    }
+
     /// Applies served-pipeline latency policy to the next VideoToolbox
     /// decompression session this decoder creates.
     pub fn set_decode_latency_policy(&mut self, policy: arcen_media::video::DecodeLatencyPolicy) {
@@ -535,6 +573,10 @@ impl VideoDecoderBackend for NativeVideoDecoder {
 
     fn set_prefer_native_frames(&mut self, prefer: bool) -> bool {
         Self::set_prefer_native_biplanar(self, prefer)
+    }
+
+    fn set_stream_geometry(&mut self, _monitor_id: u16, width: u32, height: u32) {
+        Self::set_stream_geometry(self, width, height);
     }
 
     fn set_decode_latency_policy(&mut self, policy: arcen_media::video::DecodeLatencyPolicy) {
@@ -745,11 +787,12 @@ mod platform {
     use super::{
         av1, classify_pixel_buffer_format, color_extension_plan, fourcc_string, nal_kind,
         nals_to_length_prefixed, parse_access_unit, preferred_pixel_format, prepare_sample_nals,
-        validate_biplanar_layout, wants_ten_bit_pixel_format, wire, BufferDepth, ChromaSubsampling,
-        ColorExtensionPlan, ColorPrimariesToken, ColorRange, DecodedVideoFrame, NalCodec, NalKind,
-        NativeDecodedVideoFrame, ParameterSetCache, PixelBufferFormat, PlaneLayout,
-        SamplePreparationError, SessionColor, StreamCodec, TransferFunctionToken, VideoDecodeError,
-        VideoHeader, VideoStreamKey, YCbCrMatrixToken, BGRA_PIXEL_FORMAT, RGBA_PIXEL_FORMAT,
+        rgba_copy_len, validate_biplanar_layout, wants_ten_bit_pixel_format, wire, BufferDepth,
+        ChromaSubsampling, ColorExtensionPlan, ColorPrimariesToken, ColorRange, DecodedVideoFrame,
+        NalCodec, NalKind, NativeDecodedVideoFrame, ParameterSetCache, PixelBufferFormat,
+        PlaneLayout, SamplePreparationError, SessionColor, StreamCodec, TransferFunctionToken,
+        VideoDecodeError, VideoHeader, VideoStreamKey, YCbCrMatrixToken, BGRA_PIXEL_FORMAT,
+        RGBA_PIXEL_FORMAT,
     };
 
     const FRAME_TIMESCALE: i32 = 1_000;
@@ -765,6 +808,37 @@ mod platform {
     /// `ParameterSetCache`, kept as a separate field rather than folded
     /// into it because AV1 has no VPS/SPS/PPS and does not go through the
     /// Annex-B pipeline `ParameterSetCache` serves (see [`NalCodec`]).
+    /// The Temporal Unit's sequence header, if it carries one: every
+    /// sequence header OBU in it parsed, identical to the first, and within
+    /// the decoded-picture budget.
+    fn admit_sequence_headers<'a>(
+        obus: &[av1::Obu<'a>],
+    ) -> Result<Option<(av1::Obu<'a>, av1::SequenceHeaderFields)>, String> {
+        let mut admitted: Option<(av1::Obu<'a>, av1::SequenceHeaderFields)> = None;
+        for obu in obus
+            .iter()
+            .filter(|obu| obu.obu_type == av1::ObuType::SequenceHeader)
+        {
+            let fields = av1::parse_sequence_header(obu.payload)
+                .map_err(|error| format!("an AV1 sequence header cannot be read: {error}"))?;
+            arcen_media::video::admit_decoded_picture(
+                fields.max_frame_width,
+                fields.max_frame_height,
+            )
+            .map_err(|error| error.to_string())?;
+            match &admitted {
+                Some((first, _)) if first.whole != obu.whole => {
+                    return Err(
+                        "the AV1 Temporal Unit carries sequence headers that differ".to_string()
+                    );
+                }
+                Some(_) => {}
+                None => admitted = Some((*obu, fields)),
+            }
+        }
+        Ok(admitted)
+    }
+
     struct Av1SequenceCache {
         obu: Vec<u8>,
         fields: av1::SequenceHeaderFields,
@@ -775,6 +849,9 @@ mod platform {
         stream: Option<VideoStreamKey>,
         parameter_sets: ParameterSetCache,
         av1_sequence: Option<Av1SequenceCache>,
+        /// The sequence header each AV1 format description was built from.
+        #[cfg(test)]
+        av1_formats_built: Vec<Vec<u8>>,
         format: Option<CMFormatDescription>,
         session: Option<DecompressionSession>,
         tx: Option<Sender<DecodeMessage>>,
@@ -809,11 +886,18 @@ mod platform {
         /// presented as SDR while every layer still agrees with itself.
         session_color: SessionColor,
         decode_latency_policy: arcen_media::video::DecodeLatencyPolicy,
+        /// The picture the Pier negotiated for this stream
+        /// (`VideoDecoderBackend::set_stream_geometry`).
+        stream_bound: Option<(u32, u32)>,
     }
 
     impl PlatformVideoDecoder {
         pub fn set_session_color(&mut self, session_color: SessionColor) {
             self.session_color = session_color;
+        }
+
+        pub fn set_stream_geometry(&mut self, width: u32, height: u32) {
+            self.stream_bound = Some((width, height));
         }
 
         pub fn set_prefer_native_biplanar(&mut self, prefer: bool) -> bool {
@@ -907,7 +991,9 @@ mod platform {
                 }
             };
             let sample_payload = nals_to_length_prefixed(&decode_nals);
-            let unit_summary = summarize_nals(annex_b_codec, &decode_nals);
+            // A bounded sample, formatted only when a diagnostic is emitted.
+            let units = sample_nals(annex_b_codec, &decode_nals);
+            let unit_summary = || units.to_string();
             let Some(format) = &self.format else {
                 self.waiting_for_keyframe = true;
                 return Ok(None);
@@ -962,35 +1048,49 @@ mod platform {
                 VideoDecodeError::Backend(format!("AV1 OBU parsing failed: {error}"))
             })?;
 
-            let sequence_header_obu = obus
-                .iter()
-                .find(|obu| obu.obu_type == av1::ObuType::SequenceHeader);
-            let mut format_changed = false;
-            if let Some(obu) = sequence_header_obu {
-                match av1::parse_sequence_header(obu.payload) {
-                    Ok(fields) => {
-                        let changed = self
-                            .av1_sequence
-                            .as_ref()
-                            .is_none_or(|cache| cache.obu.as_slice() != obu.whole);
-                        if changed {
-                            self.av1_sequence = Some(Av1SequenceCache {
-                                obu: obu.whole.to_vec(),
-                                fields,
-                            });
-                            format_changed = true;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            target: crate::logging::target::VIDEO,
-                            %error,
-                            "failed to parse AV1 sequence header OBU; ignoring it",
-                        );
-                    }
+            // Every sequence header in the Temporal Unit is read and sized
+            // before VideoToolbox sees any of it: one that cannot be read,
+            // that differs from the first, or that sizes a picture past the
+            // decoded-picture budget refuses the whole unit (#715, R5-18).
+            let sequence_header = match admit_sequence_headers(&obus) {
+                Ok(header) => header,
+                Err(error) => {
+                    self.waiting_for_keyframe = true;
+                    return Err(VideoDecodeError::Backend(error));
                 }
+            };
+            let carries_sequence_header = sequence_header.is_some();
+            let header_changed = sequence_header.as_ref().is_some_and(|(obu, _)| {
+                self.av1_sequence
+                    .as_ref()
+                    .is_none_or(|cache| cache.obu.as_slice() != obu.whole)
+            });
+            // Every frame header is read up to its size, against the unit's
+            // own sequence header, else the one already admitted: a frame
+            // larger than max_frame_* breaks the specification, and the
+            // decoder would size it by its own header. The unit is admitted
+            // whole before anything is cached, so a refused unit cannot leave
+            // a sequence header behind that the session was not built from.
+            let frames_admitted = sequence_header
+                .as_ref()
+                .map(|(_, fields)| fields)
+                .or(self.av1_sequence.as_ref().map(|cache| &cache.fields))
+                .map_or(Ok(()), |fields| av1::admit_frame_headers(&obus, fields));
+            if let Err(error) = frames_admitted {
+                if header_changed {
+                    self.format = None;
+                    self.session = None;
+                    self.tx = None;
+                    self.rx = None;
+                }
+                self.waiting_for_keyframe = true;
+                return Err(VideoDecodeError::Backend(error));
             }
-            if format_changed {
+            if let Some((obu, fields)) = sequence_header.filter(|_| header_changed) {
+                self.av1_sequence = Some(Av1SequenceCache {
+                    obu: obu.whole.to_vec(),
+                    fields,
+                });
                 self.format = None;
                 self.session = None;
                 self.tx = None;
@@ -1005,7 +1105,7 @@ mod platform {
             // a Sequence Header OBU before the first Frame Header OBU", so
             // presence of one is this stream's entry-point signal -- the
             // AV1 analogue of the Annex-B pipeline's keyframe NAL check.
-            let is_keyframe = sequence_header_obu.is_some();
+            let is_keyframe = carries_sequence_header;
             if self.waiting_for_keyframe && !is_keyframe {
                 return Ok(None);
             }
@@ -1026,12 +1126,24 @@ mod platform {
                 VideoDecodeError::Backend(format!("VT wait_for_async_frames failed: {error}"))
             })?;
 
-            let unit_summary = av1::summarize(&obus);
+            let unit_summary = || av1::summarize(&obus);
             let decoded = self.drain_decoded_messages(codec, header, &unit_summary)?;
             if decoded.is_some() {
                 self.waiting_for_keyframe = false;
             }
             Ok(decoded)
+        }
+
+        /// The sequence header each AV1 format description was built from.
+        #[cfg(test)]
+        pub fn av1_formats_built(&self) -> &[Vec<u8>] {
+            &self.av1_formats_built
+        }
+
+        /// The admitted AV1 sequence header.
+        #[cfg(test)]
+        pub fn av1_sequence_header(&self) -> Option<&[u8]> {
+            self.av1_sequence.as_ref().map(|cache| cache.obu.as_slice())
         }
 
         pub fn backend_name(&self) -> &'static str {
@@ -1104,9 +1216,26 @@ mod platform {
                         self.waiting_for_keyframe = true;
                         return Ok(());
                     };
+                    #[cfg(test)]
+                    self.av1_formats_built.push(cache.obu.clone());
                     make_av1_format_description(&cache.fields, &cache.obu)?
                 }
             };
+            // The Pier's sequence header sizes the picture: a session, its
+            // surfaces and any copy are asked for only within the Deck's
+            // decoded-picture budget (#715, R5-18) and the picture the Pier
+            // negotiated for this stream (#715, R6-04). The decoder's
+            // buffers are the coded size, before any cropping, so that is
+            // what is admitted, read from the parameter set itself.
+            let stream_bound = self.stream_bound;
+            let admitted = self.coded_picture_size(codec).and_then(|(width, height)| {
+                arcen_media::video::admit_stream_picture(width, height, stream_bound)
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(error) = admitted {
+                self.waiting_for_keyframe = true;
+                return Err(VideoDecodeError::Backend(error));
+            }
 
             let plan = color_extension_plan(matrix, full_range, self.session_color.transfer);
             if plan.matrix_is_knowingly_inaccurate {
@@ -1242,11 +1371,55 @@ mod platform {
             Ok(())
         }
 
+        /// The uncropped coded size of the current parameter set: what the
+        /// decoder allocates its buffers at. H.264 from the SPS's macroblock
+        /// counts (map units doubled for field coding), HEVC from
+        /// `pic_width/height_in_luma_samples`, AV1 from the sequence
+        /// header's `max_frame_*`. A parameter set that cannot be read is
+        /// refused, not sized by guess.
+        fn coded_picture_size(&self, codec: StreamCodec) -> Result<(u32, u32), String> {
+            match codec {
+                StreamCodec::H264 => {
+                    let sps = self
+                        .parameter_sets
+                        .parameter_sets(NalCodec::H264)
+                        .and_then(|sets| sets.first().copied())
+                        .ok_or_else(|| "no H.264 SPS to size the picture by".to_string())?;
+                    let rbsp =
+                        arcen_media::bitstream::unescape_rbsp(sps.get(1..).unwrap_or_default());
+                    let sps = arcen_media::bitstream::h264::Sps::parse(&rbsp)
+                        .map_err(|error| format!("the H.264 SPS cannot be read: {error}"))?;
+                    let field_factor = if sps.frame_mbs_only_flag { 1 } else { 2 };
+                    Ok((
+                        sps.pic_width_in_mbs.saturating_mul(16),
+                        sps.pic_height_in_map_units
+                            .saturating_mul(16)
+                            .saturating_mul(field_factor),
+                    ))
+                }
+                StreamCodec::H265 => {
+                    let sps = self
+                        .parameter_sets
+                        .sps()
+                        .ok_or_else(|| "no HEVC SPS to size the picture by".to_string())?;
+                    let truth = arcen_media::hevc_sps::parse_sps(sps)
+                        .map_err(|error| format!("the HEVC SPS cannot be read: {error}"))?;
+                    Ok((truth.width, truth.height))
+                }
+                StreamCodec::Av1 => {
+                    let cache = self.av1_sequence.as_ref().ok_or_else(|| {
+                        "no AV1 sequence header to size the picture by".to_string()
+                    })?;
+                    Ok((cache.fields.max_frame_width, cache.fields.max_frame_height))
+                }
+            }
+        }
+
         fn drain_decoded_messages(
             &mut self,
             codec: StreamCodec,
             header: &VideoHeader,
-            unit_summary: &str,
+            unit_summary: &dyn Fn() -> String,
         ) -> Result<Option<DecodedVideoFrame>, VideoDecodeError> {
             if self.rx.is_none() {
                 return Ok(None);
@@ -1271,6 +1444,7 @@ mod platform {
                     }
                     DecodeMessage::Error(error) => {
                         self.record_collapsed_callbacks(collapsed, unit_summary);
+                        let unit_summary = unit_summary();
                         if is_transient_bad_data(&error) {
                             tracing::warn!(
                                 target: crate::logging::target::VIDEO,
@@ -1300,7 +1474,11 @@ mod platform {
         /// means either the encoder emitted reordered output after all, or a
         /// decoder session is releasing frames in bursts — and either way the
         /// picture will appear to jump backwards.
-        fn record_collapsed_callbacks(&mut self, collapsed: u64, unit_summary: &str) {
+        fn record_collapsed_callbacks(
+            &mut self,
+            collapsed: u64,
+            unit_summary: &dyn Fn() -> String,
+        ) {
             if collapsed == 0 {
                 return;
             }
@@ -1308,6 +1486,7 @@ mod platform {
             self.collapsed_decode_callbacks =
                 self.collapsed_decode_callbacks.saturating_add(collapsed);
             if first {
+                let unit_summary = unit_summary();
                 tracing::warn!(
                     target: crate::logging::target::VIDEO,
                     collapsed,
@@ -1911,6 +2090,10 @@ mod platform {
         let pixel_buffer = frame
             .image_buffer
             .ok_or_else(|| "VT decoder callback did not include an image buffer".to_string())?;
+        // Again for what the decoder actually returned, before a transfer
+        // destination or an RGBA copy is allocated for it.
+        arcen_media::video::decoded_rgba_bytes(pixel_buffer.width(), pixel_buffer.height())
+            .map_err(|error| error.to_string())?;
         let format = pixel_buffer.pixel_format();
         let timestamp_ms = timestamp_to_ms(frame.presentation_time);
         return match classify_pixel_buffer_format(format)? {
@@ -2101,7 +2284,7 @@ mod platform {
             .map_err(|status| format!("CVPixelBufferLockBaseAddress failed: {status}"))?;
         let row_bytes = guard.bytes_per_row();
         let source = guard.as_slice();
-        let mut rgba = Vec::with_capacity(width * height * 4);
+        let mut rgba = Vec::with_capacity(rgba_copy_len(width, height, row_bytes, source.len())?);
         for y in 0..height {
             let start = y * row_bytes;
             let end = start + width * 4;
@@ -2198,9 +2381,18 @@ mod platform {
         ms.clamp(0, i64::from(u32::MAX)) as u32
     }
 
-    fn summarize_nals(codec: NalCodec, nals: &[&[u8]]) -> String {
-        let parts = nals
+    /// The first few NAL units' kinds and lengths, and how many there were:
+    /// what a decode diagnostic names, kept without formatting a string per
+    /// unit on every frame (#715, R5-05).
+    struct NalSample {
+        units: Vec<(&'static str, usize)>,
+        total: usize,
+    }
+
+    fn sample_nals(codec: NalCodec, nals: &[&[u8]]) -> NalSample {
+        let units = nals
             .iter()
+            .take(av1::SUMMARIZED_UNITS)
             .map(|nal| {
                 let kind = match nal_kind(codec, nal) {
                     NalKind::Slice => "slice",
@@ -2210,11 +2402,30 @@ mod platform {
                     NalKind::Pps => "pps",
                     NalKind::Other => "other",
                 };
-                format!("{kind}:{}", nal.len())
+                (kind, nal.len())
             })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("nals=[{parts}]")
+            .collect();
+        NalSample {
+            units,
+            total: nals.len(),
+        }
+    }
+
+    impl std::fmt::Display for NalSample {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("nals=[")?;
+            for (index, (kind, length)) in self.units.iter().enumerate() {
+                if index > 0 {
+                    formatter.write_str(",")?;
+                }
+                write!(formatter, "{kind}:{length}")?;
+            }
+            let more = self.total.saturating_sub(self.units.len());
+            if more > 0 {
+                write!(formatter, ",+{more} more")?;
+            }
+            formatter.write_str("]")
+        }
     }
 
     fn is_transient_bad_data(error: &str) -> bool {
@@ -2501,6 +2712,8 @@ mod platform {
         /// negotiated colour to inform -- accepted and dropped so the
         /// cross-platform `NativeVideoDecoder` API stays uniform.
         pub fn set_session_color(&mut self, _session_color: SessionColor) {}
+
+        pub fn set_stream_geometry(&mut self, _width: u32, _height: u32) {}
 
         pub fn set_prefer_native_biplanar(&mut self, _prefer: bool) -> bool {
             false
@@ -3032,6 +3245,362 @@ mod tests {
             chroma
         )
         .is_ok());
+    }
+
+    #[test]
+    fn an_rgba_copy_is_sized_only_within_the_budget_and_its_rows() {
+        // A 1920x1080 BGRA buffer with padded rows.
+        let row_bytes = 1920 * 4 + 64;
+        let source = 1079 * row_bytes + 1920 * 4;
+        assert_eq!(
+            rgba_copy_len(1920, 1080, row_bytes, source),
+            Ok(1920 * 1080 * 4)
+        );
+        // Past the decoded-picture budget: nothing is reserved.
+        assert!(rgba_copy_len(16_384, 16_384, 16_384 * 4, usize::MAX).is_err());
+        // Rows closer than a picture row, or a source short of its rows.
+        assert!(rgba_copy_len(1920, 1080, 1920 * 4 - 4, usize::MAX).is_err());
+        assert!(rgba_copy_len(1920, 1080, row_bytes, source - 1).is_err());
+        assert!(rgba_copy_len(0, 1080, 0, 0).is_err());
+    }
+
+    /// An H.264 SPS of `width_mbs` x `height_mbs` macroblocks, Baseline,
+    /// level 6.2, as a Pier could send it.
+    fn h264_sps(width_mbs: u32, height_mbs: u32) -> Vec<u8> {
+        h264_sps_cropped(width_mbs, height_mbs, 0)
+    }
+
+    /// [`h264_sps`] whose frame cropping takes `crop_bottom` units (two rows
+    /// each, 4:2:0 frames) off the bottom.
+    fn h264_sps_cropped(width_mbs: u32, height_mbs: u32, crop_bottom: u32) -> Vec<u8> {
+        let mut w = arcen_media::bitstream::BitWriter::new();
+        w.write_bits(66, 8); // profile_idc = Baseline
+        w.write_bit(true); // constraint_set0_flag
+        w.write_zeros(5);
+        w.write_bits(0, 2);
+        w.write_bits(62, 8); // level_idc = 6.2
+        w.write_ue(0); // seq_parameter_set_id
+        w.write_ue(0); // log2_max_frame_num_minus4
+        w.write_ue(2); // pic_order_cnt_type
+        w.write_ue(1); // max_num_ref_frames
+        w.write_bit(false);
+        w.write_ue(width_mbs - 1);
+        w.write_ue(height_mbs - 1);
+        w.write_bit(true); // frame_mbs_only_flag
+        w.write_bit(true); // direct_8x8_inference_flag
+        w.write_bit(crop_bottom > 0); // frame_cropping_flag
+        if crop_bottom > 0 {
+            w.write_ue(0); // frame_crop_left_offset
+            w.write_ue(0); // frame_crop_right_offset
+            w.write_ue(0); // frame_crop_top_offset
+            w.write_ue(crop_bottom); // frame_crop_bottom_offset
+        }
+        w.write_bit(false); // vui_parameters_present_flag
+        w.rbsp_trailing_bits();
+        arcen_media::bitstream::synth::h264_nal(7, &w.into_rbsp())
+    }
+
+    fn parameter_sets(sps: &[u8]) -> Vec<u8> {
+        let mut access_unit = vec![0, 0, 0, 1];
+        access_unit.extend_from_slice(sps);
+        access_unit.extend_from_slice(&[0, 0, 0, 1]);
+        access_unit.extend_from_slice(&arcen_media::bitstream::synth::build_h264_pps());
+        access_unit
+    }
+
+    /// A Pier's SPS sizes the picture; the Deck asks VideoToolbox for no
+    /// session, surfaces or copy for one beyond its decoded-picture budget
+    /// (#715, R5-18).
+    #[test]
+    fn a_picture_beyond_the_budget_gets_no_decoder_session() {
+        let header = VideoHeader {
+            frame_type: FrameType::VideoH264,
+            codec: VideoCodec::H264,
+            chroma: ChromaSubsampling::Yuv420,
+            flags: VideoHeader::encode_flags(
+                true,
+                wire::BitDepth::Eight,
+                wire::ColorRange::Limited,
+                wire::ColorMatrix::Bt709,
+            ),
+            timestamp_ms: 1,
+            monitor_id: 0,
+            topology_generation: 0,
+            stream_epoch: 0,
+        };
+        // 8192x8192: legal edges, more pixels than any level allows.
+        let mut decoder = NativeVideoDecoder::new();
+        let refused = decoder.decode(&header, &parameter_sets(&h264_sps(512, 512)));
+        let Err(VideoDecodeError::Backend(message)) = refused else {
+            panic!("an over-budget SPS must be refused, got {refused:?}");
+        };
+        assert!(message.contains("decoded-picture budget"), "{message}");
+        assert!(decoder.wants_keyframe());
+        // An ordinary picture still gets its session (waiting for a keyframe).
+        let mut decoder = NativeVideoDecoder::new();
+        assert!(matches!(
+            decoder.decode(&header, &parameter_sets(&h264_sps(120, 68))),
+            Ok(None)
+        ));
+    }
+
+    /// #715 R6-04: a parameter set for a picture larger than the one the
+    /// Pier negotiated for the stream gets no decoder session, surface or
+    /// copy; one within it (plus a block of alignment) does. On main the
+    /// negotiated size reached the decoder and was ignored.
+    #[test]
+    fn a_picture_beyond_its_negotiated_stream_gets_no_decoder_session() {
+        use arcen_deck_core::decode::VideoDecoderBackend;
+        let h264 = header(VideoCodec::H264, FrameType::VideoH264);
+        let mut decoder = NativeVideoDecoder::new();
+        VideoDecoderBackend::set_stream_geometry(&mut decoder, 0, 1920, 1080);
+        // A 3840x2160 SPS on a stream negotiated at 1920x1080.
+        let message = refused(decoder.decode(&h264, &parameter_sets(&h264_sps(240, 135))));
+        assert!(message.contains("negotiated"), "{message}");
+        assert!(decoder.wants_keyframe());
+        // #781: once the root bound is raised for a display_update to
+        // 3840x2160, the same picture is the stream's.
+        VideoDecoderBackend::set_stream_geometry(&mut decoder, 0, 3840, 2160);
+        assert!(matches!(
+            decoder.decode(&h264, &parameter_sets(&h264_sps(240, 135))),
+            Ok(None)
+        ));
+        // 1920x1088 (the coded size of 1080p) is the negotiated picture.
+        let mut decoder = NativeVideoDecoder::new();
+        VideoDecoderBackend::set_stream_geometry(&mut decoder, 0, 1920, 1080);
+        assert!(matches!(
+            decoder.decode(&h264, &parameter_sets(&h264_sps(120, 68))),
+            Ok(None)
+        ));
+    }
+
+    fn header(codec: VideoCodec, frame_type: FrameType) -> VideoHeader {
+        VideoHeader {
+            frame_type,
+            codec,
+            chroma: ChromaSubsampling::Yuv420,
+            flags: VideoHeader::encode_flags(
+                true,
+                wire::BitDepth::Eight,
+                wire::ColorRange::Limited,
+                wire::ColorMatrix::Bt709,
+            ),
+            timestamp_ms: 1,
+            monitor_id: 0,
+            topology_generation: 0,
+            stream_epoch: 0,
+        }
+    }
+
+    fn refused(decoded: Result<Option<DecodedVideoFrame>, VideoDecodeError>) -> String {
+        match decoded {
+            Err(VideoDecodeError::Backend(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// The budget is the coded size the decoder allocates, not the cropped
+    /// size it outputs: 8192x4368 cropped to 8192x4352 (exactly the budget)
+    /// is still refused, for H.264 and HEVC.
+    #[test]
+    fn a_cropped_picture_is_admitted_by_its_coded_size() {
+        let h264 = header(VideoCodec::H264, FrameType::VideoH264);
+        let mut decoder = NativeVideoDecoder::new();
+        let message =
+            refused(decoder.decode(&h264, &parameter_sets(&h264_sps_cropped(512, 273, 8))));
+        assert!(message.contains("8192x4368"), "{message}");
+
+        use arcen_media::bitstream::synth::{build_hevc_pps, build_hevc_sps_sized, build_hevc_vps};
+        let profile = HevcProbeProfile {
+            chroma_format_idc: 1,
+            bit_depth: 8,
+        };
+        let mut access_unit = Vec::new();
+        for nal in [
+            build_hevc_vps(profile),
+            build_hevc_sps_sized(profile, 8192, 4368, 8),
+            build_hevc_pps(),
+        ] {
+            access_unit.extend_from_slice(&[0, 0, 0, 1]);
+            access_unit.extend_from_slice(&nal);
+        }
+        let hevc = header(VideoCodec::H265, FrameType::VideoH265);
+        let mut decoder = NativeVideoDecoder::new();
+        let message = refused(decoder.decode(&hevc, &access_unit));
+        assert!(message.contains("8192x4368"), "{message}");
+    }
+
+    /// An AV1 sequence header OBU: reduced still-picture profile 0, 8-bit
+    /// 4:2:0, `width` x `height`, with 14-bit size fields.
+    fn av1_sequence_header(width: u32, height: u32) -> Vec<u8> {
+        av1_sequence_header_bits(width, height, 14)
+    }
+
+    /// A non-reduced AV1 sequence header OBU (frame sizes may be overridden):
+    /// profile 0, `bits`-bit size fields, 7-bit order hints, 8-bit 4:2:0.
+    fn av1_full_sequence_header(width: u32, height: u32, bits: u32) -> Vec<u8> {
+        let mut w = arcen_media::bitstream::BitWriter::new();
+        w.write_bits(0, 3); // seq_profile
+        w.write_zeros(3); // still_picture, reduced, timing_info_present
+        w.write_bit(false); // initial_display_delay_present_flag
+        w.write_bits(0, 5); // operating_points_cnt_minus_1
+        w.write_bits(0, 12); // operating_point_idc[0]
+        w.write_bits(4, 5); // seq_level_idx[0]
+        w.write_bits(bits - 1, 4);
+        w.write_bits(bits - 1, 4);
+        w.write_bits(width - 1, bits);
+        w.write_bits(height - 1, bits);
+        w.write_zeros(8); // frame ids, superblock, filters, compound tools
+        w.write_bit(true); // enable_order_hint
+        w.write_zeros(2); // jnt_comp, ref_frame_mvs
+        w.write_bit(true); // seq_choose_screen_content_tools
+        w.write_bit(true); // seq_choose_integer_mv
+        w.write_bits(6, 3); // order_hint_bits_minus_1
+        w.write_zeros(9); // superres..restoration, colour (8-bit, no description)
+        w.rbsp_trailing_bits();
+        let payload = w.into_rbsp();
+        let mut obu = vec![0x0A, u8::try_from(payload.len()).expect("short")];
+        obu.extend_from_slice(&payload);
+        obu
+    }
+
+    /// An `OBU_FRAME` whose shown key frame overrides its size.
+    fn av1_key_frame_obu(bits: u32, (width, height): (u32, u32)) -> Vec<u8> {
+        let mut w = arcen_media::bitstream::BitWriter::new();
+        w.write_zeros(3); // show_existing_frame, frame_type = KEY_FRAME
+        w.write_bit(true); // show_frame
+        w.write_zeros(2); // disable_cdf_update, allow_screen_content_tools
+        w.write_bit(true); // frame_size_override_flag
+        w.write_bits(0, 7); // order_hint
+        w.write_bits(width - 1, bits);
+        w.write_bits(height - 1, bits);
+        w.rbsp_trailing_bits();
+        let payload = w.into_rbsp();
+        let mut obu = vec![0x32, u8::try_from(payload.len()).expect("short")];
+        obu.extend_from_slice(&payload);
+        obu
+    }
+
+    /// [`av1_sequence_header`] with `bits`-bit frame size fields.
+    fn av1_sequence_header_bits(width: u32, height: u32, bits: u32) -> Vec<u8> {
+        let mut w = arcen_media::bitstream::BitWriter::new();
+        w.write_bits(0, 3); // seq_profile
+        w.write_bit(true); // still_picture
+        w.write_bit(true); // reduced_still_picture_header
+        w.write_bits(4, 5); // seq_level_idx[0]
+        w.write_bits(bits - 1, 4); // frame_width_bits_minus_1
+        w.write_bits(bits - 1, 4); // frame_height_bits_minus_1
+        w.write_bits(width - 1, bits);
+        w.write_bits(height - 1, bits);
+        w.write_zeros(6); // superblock, filter-intra, intra-edge, superres, cdef, restoration
+        w.write_bit(false); // high_bitdepth
+        w.write_bit(false); // mono_chrome
+        w.write_bit(false); // color_description_present_flag
+        w.write_bit(false); // color_range
+        w.write_bits(0, 2); // chroma_sample_position
+        w.write_bit(false); // film_grain_params_present
+        w.rbsp_trailing_bits();
+        let payload = w.into_rbsp();
+        // obu_type 1 (sequence header) with a size field.
+        let mut obu = vec![0x0A, u8::try_from(payload.len()).expect("short")];
+        obu.extend_from_slice(&payload);
+        obu
+    }
+
+    /// Every sequence header in a Temporal Unit is read, sized and compared
+    /// before VideoToolbox sees the unit.
+    #[test]
+    fn every_av1_sequence_header_is_admitted_before_the_decoder_sees_it() {
+        let av1 = header(VideoCodec::Av1, FrameType::VideoAv1);
+        let temporal_delimiter = [0x12, 0x00];
+        let unit = |headers: &[Vec<u8>]| {
+            let mut unit = temporal_delimiter.to_vec();
+            for obu in headers {
+                unit.extend_from_slice(obu);
+            }
+            unit
+        };
+        let fhd = av1_sequence_header(1920, 1080);
+        // A second, different header.
+        let message = refused(
+            NativeVideoDecoder::new()
+                .decode(&av1, &unit(&[fhd.clone(), av1_sequence_header(1280, 720)])),
+        );
+        assert!(message.contains("differ"), "{message}");
+        // A second header that cannot be read.
+        let message = refused(
+            NativeVideoDecoder::new().decode(&av1, &unit(&[fhd.clone(), vec![0x0A, 0x01, 0x00]])),
+        );
+        assert!(message.contains("cannot be read"), "{message}");
+        // A 1080p sequence with 16-bit size fields (as Intel's encoder
+        // writes every stream) whose key frame overrides its size to
+        // 16384x16384.
+        let message = refused(NativeVideoDecoder::new().decode(
+            &av1,
+            &unit(&[
+                av1_full_sequence_header(1920, 1080, 16),
+                av1_key_frame_obu(16, (16384, 16384)),
+            ]),
+        ));
+        assert!(
+            message.contains("larger than its sequence header"),
+            "{message}"
+        );
+        // One header past the budget.
+        let message = refused(
+            NativeVideoDecoder::new().decode(&av1, &unit(&[av1_sequence_header(16_384, 16_384)])),
+        );
+        assert!(message.contains("decoded-picture budget"), "{message}");
+    }
+
+    /// A refused unit leaves no sequence header behind: the next unit that
+    /// carries the refused header builds the decoder for it, rather than
+    /// being decoded by a session built for the header before. A frame
+    /// header before its unit's sequence header is refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_av1_unit_does_not_change_the_admitted_sequence_header() {
+        let av1 = header(VideoCodec::Av1, FrameType::VideoAv1);
+        let unit = |obus: &[Vec<u8>]| [&[0x12, 0x00][..], &obus.concat()].concat();
+        let sequence_a = av1_full_sequence_header(1920, 1080, 16);
+        let sequence_b = av1_full_sequence_header(1280, 720, 16);
+        // show_existing_frame 0, KEY_FRAME, shown, screen content tools
+        // off, size overridden: cut before its order hint.
+        let truncated_frame = vec![0x32, 0x01, 0x12];
+        let mut decoder = NativeVideoDecoder::new();
+        let _ = decoder.decode(&av1, &unit(std::slice::from_ref(&sequence_a)));
+        assert_eq!(
+            decoder.inner.av1_formats_built(),
+            std::slice::from_ref(&sequence_a)
+        );
+
+        let message = refused(decoder.decode(&av1, &unit(&[sequence_b.clone(), truncated_frame])));
+        assert!(message.contains("truncated"), "{message}");
+        assert!(decoder.wants_keyframe());
+        assert_eq!(
+            decoder.inner.av1_sequence_header(),
+            Some(sequence_a.as_slice()),
+            "a refused unit must not replace the admitted sequence header"
+        );
+
+        let _ = decoder.decode(
+            &av1,
+            &unit(&[sequence_b.clone(), av1_key_frame_obu(16, (1280, 720))]),
+        );
+        assert_eq!(
+            decoder.inner.av1_formats_built().last(),
+            Some(&sequence_b),
+            "the unit that repeats the refused header must rebuild the session for it"
+        );
+
+        let message = refused(NativeVideoDecoder::new().decode(
+            &av1,
+            &unit(&[av1_key_frame_obu(16, (1280, 720)), sequence_b]),
+        ));
+        assert!(
+            message.contains("before the first sequence header"),
+            "{message}"
+        );
     }
 
     #[test]

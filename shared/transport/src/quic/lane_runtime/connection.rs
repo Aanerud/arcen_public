@@ -681,8 +681,9 @@ impl LaneConnection {
     /// dispatcher. Nothing else may call `accept_bi`/`accept_uni` on this
     /// connection afterwards. Must be called inside a Tokio runtime.
     ///
-    /// The Pier still runs [`super::super::keep_send_window_interactive`]
-    /// for the connection; lanes share its congestion and flow control.
+    /// Lanes share the connection's congestion and flow control; the
+    /// session adapter starts [`Self::keep_send_window_interactive`] once
+    /// the control lane is up.
     #[must_use]
     pub fn start(connection: Connection, config: LaneRuntimeConfig) -> Self {
         let LaneRuntimeConfig {
@@ -731,6 +732,23 @@ impl LaneConnection {
     #[must_use]
     pub fn connection(&self) -> &Connection {
         &self.shared.connection
+    }
+
+    /// Follows the connection's congestion window with its send window
+    /// ([`super::super::keep_send_window_interactive`]) for as long as this
+    /// lane runtime lives: the follower stops when the last lane and the last
+    /// handle of this runtime are dropped, so it never keeps a connection
+    /// open on its own. Must be called inside a Tokio runtime.
+    pub fn keep_send_window_interactive(&self) {
+        let connection = self.shared.connection.clone();
+        let shutdown = self.shared.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {}
+                () = super::super::keep_send_window_interactive(connection) => {}
+            }
+        });
     }
 
     /// Opens a lane the local endpoint owns: reserves the next generation,

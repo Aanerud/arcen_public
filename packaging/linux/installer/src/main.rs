@@ -160,12 +160,6 @@ const REQUIRED_COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Required only where the Pier serves the dedicated X11 desktop.
-const X11_REQUIRED_COMMANDS: &[(&str, &str)] = &[(
-    "/usr/bin/xauth",
-    "xauth, used to authorise the dedicated X server",
-)];
-
 /// Required only where the Pier serves a headless Wayland desktop: the
 /// qualification run creates, uses and removes a temporary local account
 /// and runs outside the operator's login session. The Wayland session stack
@@ -501,16 +495,16 @@ fn migrate_existing_config(options: &Options) -> Result<(), String> {
     const BACKUP_PATH: &str = "/etc/arcen/pier.json.pre-quic";
 
     let target = map_path(&options.prefix, CONFIG_PATH);
-    if !target.exists() {
+    let Some((original, kept)) = read_site_file(&target)? else {
         return Ok(());
-    }
-    let original =
-        fs::read(&target).map_err(|error| format!("read {}: {error}", target.display()))?;
+    };
     let Some(migrated) = quic_config_migration::migrate_quic_product_config(&original)? else {
         return Ok(());
     };
-    write_atomic(options, BACKUP_PATH, &original, 0o644, false)?;
-    write_atomic(options, CONFIG_PATH, &migrated, 0o644, true)?;
+    // The rollback copy holds the same settings as the file it copies, so it
+    // gets the same owner and no wider access.
+    write_atomic_keeping(options, BACKUP_PATH, &original, 0o644, false, Some(kept))?;
+    write_atomic_keeping(options, CONFIG_PATH, &migrated, 0o644, true, Some(kept))?;
     println!(
         "migrated {} to QUIC/UDP 18444 and TLS 1.3; rollback copy: {}",
         target.display(),
@@ -519,14 +513,20 @@ fn migrate_existing_config(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// The commands `plan`'s desktop needs beyond the common ones. The
+/// dedicated X11 desktop needs none: the Pier writes its X authority itself
+/// (no `xauth`, #713).
+fn provider_commands(plan: Option<InstallPlan>) -> &'static [(&'static str, &'static str)] {
+    match plan {
+        Some(InstallPlan::Wayland { .. }) => WAYLAND_REQUIRED_COMMANDS,
+        Some(InstallPlan::Xorg { .. }) | None => &[],
+    }
+}
+
 /// Commands this host lacks for `plan`: `(required, recommended)`, each as
 /// `path  (why)`. Without a plan (a staging prefix) only the common ones.
 fn missing_commands(plan: Option<InstallPlan>) -> (Vec<String>, Vec<String>) {
-    let provider: &[(&str, &str)] = match plan {
-        Some(InstallPlan::Wayland { .. }) => WAYLAND_REQUIRED_COMMANDS,
-        Some(InstallPlan::Xorg { .. }) => X11_REQUIRED_COMMANDS,
-        None => &[],
-    };
+    let provider = provider_commands(plan);
     let absent = |commands: &[(&str, &str)]| {
         commands
             .iter()
@@ -1169,7 +1169,7 @@ fn install_logged(options: &Options, log: &mut desktop::InstallLog) -> Result<()
         .apply(InstallEvent::PreflightPassed)
         .map_err(|error| format!("installer transaction: {error}"))?;
     create_dir(options, PIER_DIR, 0o755)?;
-    create_dir(options, "/etc/arcen", 0o755)?;
+    create_dir_never_widen(options, "/etc/arcen", 0o755)?;
     create_dir(options, "/var/log/arcen", 0o750)?;
     create_dir(options, "/run/arcen", 0o755)?;
     create_dir(options, "/usr/share/doc/arcen", 0o755)?;
@@ -1214,11 +1214,10 @@ fn install_logged(options: &Options, log: &mut desktop::InstallLog) -> Result<()
         0o644,
         true,
     )?;
-    write_atomic(
+    write_site_config(
         options,
         "/etc/arcen/pier.json",
         CONFIG_TEMPLATE.as_bytes(),
-        0o644,
         options.force,
     )?;
     if !options.force {
@@ -1247,6 +1246,7 @@ fn install_logged(options: &Options, log: &mut desktop::InstallLog) -> Result<()
     install_login_session(options, log)?;
     install_domain_logon(options, log)?;
     install_xorg_bridge_ignore(options, log)?;
+    install_xorg_wacom_pen(options, log)?;
     console_outputs::install(options, log)?;
     if native_tablet::apply_choice(options, options.native_tablet, log)? {
         native_tablet::ensure(options, options.no_native_tablet_modules, log);
@@ -2087,6 +2087,94 @@ fn remove_xorg_bridge_ignore(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// Where distributions install the Wacom X driver (`xf86-input-wacom`): RHEL,
+/// Rocky and Fedora; Debian and Ubuntu; Arch.
+const WACOM_XORG_DRIVER_PATHS: &[&str] = &[
+    "/usr/lib64/xorg/modules/input/wacom_drv.so",
+    "/usr/lib/xorg/modules/input/wacom_drv.so",
+    "/usr/lib/x86_64-linux-gnu/xorg/modules/input/wacom_drv.so",
+];
+
+/// Installs the Xorg class that drives Arcen's virtual tablet pen with the
+/// Wacom X driver, so the pen appears as a Wacom stylus and eraser, as a
+/// local tablet does (#946). Only
+/// when the driver is installed: the class names it, and an X server without
+/// it would leave the pen with no driver. A file of the same name that is
+/// not Arcen's is kept; Arcen's own is removed once the driver is gone.
+fn install_xorg_wacom_pen(options: &Options, log: &mut desktop::InstallLog) -> Result<(), String> {
+    use arcen_input::virtual_device::{XORG_WACOM_PEN_PATH, xorg_wacom_pen_conf};
+    let driver = WACOM_XORG_DRIVER_PATHS
+        .iter()
+        .any(|path| map_path(&options.prefix, path).is_file());
+    let conf = xorg_wacom_pen_conf();
+    let existing = match xorg_wacom_pen_file(options) {
+        Ok(existing) => existing,
+        Err(error) => {
+            log.note(format!(
+                "warning: {XORG_WACOM_PEN_PATH} could not be read ({error}); kept"
+            ));
+            return Ok(());
+        }
+    };
+    if !driver {
+        if existing == Some(true) {
+            remove_file(options, XORG_WACOM_PEN_PATH)?;
+        }
+        log.note(
+            "Pen (X11): the Wacom X driver is not installed, so Arcen's pen is a libinput \
+             tablet. To present it as a Wacom stylus, install xorg-x11-drv-wacom \
+             (xserver-xorg-input-wacom on Debian and Ubuntu) and run the installer again.",
+        );
+        return Ok(());
+    }
+    match existing {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            log.note(format!(
+                "warning: {XORG_WACOM_PEN_PATH} exists and is not Arcen's; kept. Arcen's pen \
+                 stays a libinput tablet unless that file binds it"
+            ));
+            return Ok(());
+        }
+        None => {}
+    }
+    write_atomic(options, XORG_WACOM_PEN_PATH, conf.as_bytes(), 0o644, true)?;
+    log.note(format!(
+        "Pen (X11): installed {XORG_WACOM_PEN_PATH}, which drives Arcen's pen with the Wacom X \
+         driver, so it appears as a Wacom stylus and eraser. A desktop that is already running \
+         uses it after its user signs out and in again. In Autodesk Flame, set the tablet's \
+         pointer margins to 0: a margin scales the pen."
+    ));
+    Ok(())
+}
+
+/// Whether the Wacom X driver class path holds exactly the bytes Arcen
+/// writes (`Some(true)`, Arcen's), anything else (`Some(false)`, an
+/// administrator's, kept), or nothing (`None`). A file is Arcen's only byte
+/// for byte: an administrator who edits it owns it. A later change to the
+/// class text must also recognise the text it replaces.
+fn xorg_wacom_pen_file(options: &Options) -> std::io::Result<Option<bool>> {
+    use arcen_input::virtual_device::{XORG_WACOM_PEN_PATH, xorg_wacom_pen_conf};
+    match fs::read(map_path(&options.prefix, XORG_WACOM_PEN_PATH)) {
+        Ok(bytes) => Ok(Some(bytes == xorg_wacom_pen_conf().as_bytes())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes the Wacom X driver class for Arcen's pen, if it is Arcen's.
+fn remove_xorg_wacom_pen(options: &Options) -> Result<(), String> {
+    use arcen_input::virtual_device::XORG_WACOM_PEN_PATH;
+    match xorg_wacom_pen_file(options) {
+        Ok(Some(true)) => remove_file(options, XORG_WACOM_PEN_PATH)?,
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("warning: {XORG_WACOM_PEN_PATH} could not be read ({error}); kept");
+        }
+    }
+    Ok(())
+}
+
 /// Removes the volatile Hard USB seat rules (lab) a Pier's helpers left in
 /// `/run/udev/rules.d`, never a file there that Arcen did not write, and
 /// reloads udev. A stopped Pier's helpers normally remove their own and the
@@ -2622,21 +2710,104 @@ fn running_pier_executable() -> Option<PathBuf> {
     fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
+/// Reads `systemctl show -p LoadState -p ActiveState -p MainPID` output as
+/// the shared reading. A unit systemd does not know (`not-found`) is absent
+/// only while nothing of it runs.
+fn pier_service_reading(show: &str) -> arcen_session::install_lifecycle::InstalledServiceReading {
+    use arcen_session::install_lifecycle::InstalledServiceReading;
+
+    let value = |key: &str| {
+        show.lines()
+            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+    };
+    let (Some(load), Some(active), Some(pid)) =
+        (value("LoadState"), value("ActiveState"), value("MainPID"))
+    else {
+        return InstalledServiceReading::Unreadable(format!(
+            "systemctl show printed no LoadState, ActiveState and MainPID: {:?}",
+            show.trim()
+        ));
+    };
+    let Ok(process_id) = pid.parse::<u32>() else {
+        return InstalledServiceReading::Unreadable(format!("MainPID={pid}"));
+    };
+    match (load, active, process_id) {
+        ("not-found", "inactive", 0) => InstalledServiceReading::Absent,
+        (_, "inactive" | "failed", 0) => InstalledServiceReading::Stopped,
+        (_, state, process_id) => InstalledServiceReading::Active {
+            state: state.to_owned(),
+            process_id,
+        },
+    }
+}
+
+fn read_pier_service() -> arcen_session::install_lifecycle::InstalledServiceReading {
+    use arcen_session::install_lifecycle::InstalledServiceReading;
+
+    match Command::new("systemctl")
+        .args([
+            "show",
+            "arcen-pier.service",
+            "-p",
+            "LoadState",
+            "-p",
+            "ActiveState",
+            "-p",
+            "MainPID",
+        ])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            pier_service_reading(&String::from_utf8_lossy(&output.stdout))
+        }
+        Ok(output) => InstalledServiceReading::Unreadable(format!(
+            "systemctl show failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => InstalledServiceReading::Unreadable(format!("start systemctl: {error}")),
+    }
+}
+
+/// Stops and disables the Pier service, and proves it stopped, before an
+/// uninstall removes anything. A unit systemd does not know is already
+/// uninstalled and is left alone; anything else that is not proven stopped
+/// refuses the uninstall with nothing removed.
+fn stop_pier_for_uninstall(unit_file: &Path) -> Result<(), String> {
+    use arcen_session::install_lifecycle::confirm_stopped_for_uninstall;
+
+    if !read_pier_service().needs_stop() {
+        return Ok(());
+    }
+    let stop = run_systemctl(&["stop", "arcen-pier.service"]);
+    confirm_stopped_for_uninstall(stop, &read_pier_service()).map_err(|refusal| {
+        format!(
+            "{refusal}. Stop it (sudo systemctl stop arcen-pier.service; \
+             journalctl -u arcen-pier.service says why it did not stop) and run the \
+             uninstaller again"
+        )
+    })?;
+    if unit_file.exists() {
+        run_systemctl(&["disable", "arcen-pier.service"]).map_err(|error| {
+            format!(
+                "{error}; the service is stopped but still enabled, and nothing was removed. \
+                 Run sudo systemctl disable arcen-pier.service and the uninstaller again"
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn uninstall(options: &Options) -> Result<(), String> {
     if options.dry_run {
         println!("dry-run: would uninstall arcen-pier service and binary");
-    } else if is_root_prefix(&options.prefix)
-        && map_path(&options.prefix, "/etc/systemd/system/arcen-pier.service").exists()
-    {
-        // Only a unit that is installed is stopped: on a host that was
-        // already uninstalled, systemctl would print "Failed to stop" and
-        // "Failed to disable" for a unit it does not know.
-        let _ = Command::new("systemctl")
-            .args(["stop", "arcen-pier.service"])
-            .status();
-        let _ = Command::new("systemctl")
-            .args(["disable", "arcen-pier.service"])
-            .status();
+    } else if is_root_prefix(&options.prefix) {
+        // Before anything is removed: a service still running would keep
+        // serving from files, a unit and (with --purge) state that are gone.
+        stop_pier_for_uninstall(&map_path(
+            &options.prefix,
+            "/etc/systemd/system/arcen-pier.service",
+        ))?;
     }
     remove_selinux_module(options)?;
     remove_polkit_rules(options)?;
@@ -2645,6 +2816,7 @@ fn uninstall(options: &Options) -> Result<(), String> {
     remove_domain_logon(options)?;
     remove_bridge_seat_rules(options)?;
     remove_xorg_bridge_ignore(options)?;
+    remove_xorg_wacom_pen(options)?;
     console_outputs::remove(options)?;
     // Before --purge removes /var/lib/arcen (which holds the records) and
     // preserves the configuration.
@@ -3366,6 +3538,122 @@ fn create_dir(options: &Options, path: &str, mode: u32) -> Result<(), String> {
     chmod(&target, mode)
 }
 
+/// Like [`create_dir`], but an existing directory an administrator hardened
+/// (say `/etc/arcen` at 0750) keeps its narrower access: only bits `mode`
+/// also grants survive, so the installer narrows and never widens.
+fn create_dir_never_widen(options: &Options, path: &str, mode: u32) -> Result<(), String> {
+    let target = map_path(&options.prefix, path);
+    let existing = match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_dir() => Some(metadata.permissions().mode() & 0o7777),
+        Ok(_) => return Err(format!("{} is not a directory", target.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("inspect {}: {error}", target.display())),
+    };
+    let Some(existing) = existing else {
+        return create_dir(options, path, mode);
+    };
+    let narrowed = existing & mode;
+    if narrowed == existing {
+        return Ok(());
+    }
+    if options.dry_run {
+        println!("dry-run: chmod {narrowed:o} {}", target.display());
+        return Ok(());
+    }
+    chmod(&target, narrowed)
+}
+
+/// The owner and access an existing site file keeps when the installer
+/// rewrites it or copies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptAccess {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl KeptAccess {
+    /// Never wider than what the installer would grant a new file, never
+    /// wider than the file had.
+    const fn mode_within(self, default_mode: u32) -> u32 {
+        self.mode & default_mode & 0o777
+    }
+}
+
+/// Opens an existing site file without following a link and proves, on the
+/// opened descriptor, that it is a regular file. `None` when it is absent.
+/// The open does not block: a FIFO or device planted at the path is refused
+/// by the descriptor check instead of hanging the installer in `open`.
+fn open_site_file(path: &Path) -> Result<Option<(fs::File, KeptAccess)>, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let non_blocking = i32::from_ne_bytes(rustix::fs::OFlags::NONBLOCK.bits().to_ne_bytes());
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(no_follow_close_on_exec() | non_blocking)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "open {} (a link is not followed): {error}",
+                path.display()
+            ));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let kept = KeptAccess {
+        mode: metadata.mode() & 0o7777,
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+    };
+    Ok(Some((file, kept)))
+}
+
+/// An existing site file's bytes and access, read from one descriptor.
+fn read_site_file(path: &Path) -> Result<Option<(Vec<u8>, KeptAccess)>, String> {
+    use std::io::Read as _;
+
+    let Some((mut file, kept)) = open_site_file(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    Ok(Some((bytes, kept)))
+}
+
+/// Writes a site configuration file (0644 when new). Replacing an existing
+/// one keeps its owner and never widens its access.
+fn write_site_config(
+    options: &Options,
+    path: &str,
+    content: &[u8],
+    overwrite: bool,
+) -> Result<(), String> {
+    const NEW_SITE_CONFIG_MODE: u32 = 0o644;
+    let target = map_path(&options.prefix, path);
+    let kept = if overwrite {
+        open_site_file(&target)?.map(|(_, kept)| kept)
+    } else {
+        None
+    };
+    write_atomic_keeping(
+        options,
+        path,
+        content,
+        NEW_SITE_CONFIG_MODE,
+        overwrite,
+        kept,
+    )
+}
+
 fn write_atomic(
     options: &Options,
     path: &str,
@@ -3373,11 +3661,26 @@ fn write_atomic(
     mode: u32,
     overwrite: bool,
 ) -> Result<(), String> {
+    write_atomic_keeping(options, path, content, mode, overwrite, None)
+}
+
+/// Writes `path` through an exclusively created staging file that has its
+/// final mode (and, with `kept`, its owner) before the first byte, then
+/// renames it into place. `kept` narrows `mode` to the existing file's.
+fn write_atomic_keeping(
+    options: &Options,
+    path: &str,
+    content: &[u8],
+    mode: u32,
+    overwrite: bool,
+    kept: Option<KeptAccess>,
+) -> Result<(), String> {
     let target = map_path(&options.prefix, path);
     if target.exists() && !overwrite {
         println!("kept existing {}", target.display());
         return Ok(());
     }
+    let mode = kept.map_or(mode, |kept| kept.mode_within(mode));
     if options.dry_run {
         println!("dry-run: write {} mode {mode:o}", target.display());
         return Ok(());
@@ -3394,18 +3697,25 @@ fn write_atomic(
             .unwrap_or("file"),
         std::process::id()
     ));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-            .map_err(|error| format!("create {}: {error}", staged.display()))?;
+    let mut file = create_exclusive(&staged, mode)?;
+    let written = (|| {
+        if let Some(kept) = kept {
+            std::os::unix::fs::fchown(&file, Some(kept.uid), Some(kept.gid))
+                .map_err(|error| format!("chown {}: {error}", staged.display()))?;
+            // Changing the owner may clear set-id bits; state the mode again.
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|error| format!("chmod {}: {error}", staged.display()))?;
+        }
         file.write_all(content)
             .map_err(|error| format!("write {}: {error}", staged.display()))?;
         file.sync_all()
-            .map_err(|error| format!("sync {}: {error}", staged.display()))?;
+            .map_err(|error| format!("sync {}: {error}", staged.display()))
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
     }
-    chmod(&staged, mode)?;
     fs::rename(&staged, &target).map_err(|error| format!("install {}: {error}", target.display()))
 }
 
@@ -3592,6 +3902,23 @@ mod tests {
 
     use arcen_transport::cert_marker;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// #713 R3-02: the Pier writes the dedicated X server's authority
+    /// itself, so an X11 install no longer requires `xauth`.
+    #[test]
+    fn an_x11_install_requires_no_xauth() {
+        let xorg = Some(InstallPlan::Xorg {
+            reason: arcen_session::install_provider::PlanReason::XorgServerInstalled,
+        });
+        assert!(
+            provider_commands(xorg)
+                .iter()
+                .chain(REQUIRED_COMMANDS)
+                .all(|(path, _)| !path.contains("xauth")),
+            "{:?}",
+            provider_commands(xorg)
+        );
+    }
 
     #[test]
     fn the_installer_ships_the_whole_licence_set() {
@@ -4170,6 +4497,94 @@ mod tests {
         let _ = fs::remove_dir_all(&prefix);
     }
 
+    /// The Wacom X driver class for Arcen's pen is installed only with the
+    /// driver, removed when the driver is gone and at uninstall, and a file
+    /// of the same name that is not Arcen's is never touched (#946).
+    #[test]
+    fn the_xorg_wacom_pen_class_follows_the_wacom_driver() {
+        use arcen_input::virtual_device::{XORG_WACOM_PEN_PATH, xorg_wacom_pen_conf};
+        let prefix = test_prefix("xorg-wacom-pen");
+        let options = Options {
+            prefix: prefix.clone(),
+            dry_run: false,
+            uninstall: false,
+            purge: false,
+            force: false,
+            no_service: true,
+            restart: false,
+            check: false,
+            qualify_outputs: Vec::new(),
+            extra_sans: Vec::new(),
+            disable_gdm: false,
+            restore_gdm: false,
+            no_native_tablet_modules: false,
+            native_tablet: None,
+            console_outputs: None,
+            login_display_convention: None,
+        };
+        let path = map_path(&prefix, XORG_WACOM_PEN_PATH);
+        let driver = map_path(&prefix, WACOM_XORG_DRIVER_PATHS[0]);
+        let mut log = desktop::InstallLog::default();
+
+        // No driver: nothing written.
+        install_xorg_wacom_pen(&options, &mut log).expect("install without driver");
+        assert!(!path.exists());
+
+        // Driver present: Arcen's class, idempotently.
+        fs::create_dir_all(driver.parent().unwrap()).unwrap();
+        fs::write(&driver, b"").unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install");
+        assert_eq!(fs::read_to_string(&path).unwrap(), xorg_wacom_pen_conf());
+        install_xorg_wacom_pen(&options, &mut log).expect("install again");
+        assert_eq!(fs::read_to_string(&path).unwrap(), xorg_wacom_pen_conf());
+
+        // Driver removed later: Arcen's class goes with it.
+        fs::remove_file(&driver).unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install after driver removal");
+        assert!(!path.exists());
+
+        // Uninstall removes Arcen's class.
+        fs::write(&driver, b"").unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install");
+        remove_xorg_wacom_pen(&options).expect("remove");
+        assert!(!path.exists());
+
+        // A site's own file is kept by install and uninstall alike.
+        fs::write(&path, "# site\n").unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install over site file");
+        remove_xorg_wacom_pen(&options).expect("remove");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# site\n");
+
+        // So is Arcen's class an administrator changed: only the exact bytes
+        // Arcen writes are Arcen's.
+        let customised =
+            xorg_wacom_pen_conf().replace("\"Threshold\" \"2\"", "\"Threshold\" \"60\"");
+        assert_ne!(customised, xorg_wacom_pen_conf());
+        fs::write(&path, &customised).unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install over customised class");
+        assert_eq!(fs::read_to_string(&path).unwrap(), customised);
+        remove_xorg_wacom_pen(&options).expect("remove");
+        assert_eq!(fs::read_to_string(&path).unwrap(), customised);
+        fs::remove_file(&driver).unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install without driver");
+        assert_eq!(fs::read_to_string(&path).unwrap(), customised);
+        fs::write(&driver, b"").unwrap();
+
+        // And a file that is not text.
+        let binary = b"# site \xff\xfe\n".to_vec();
+        fs::write(&path, &binary).unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install over a non-UTF-8 file");
+        assert_eq!(fs::read(&path).unwrap(), binary);
+
+        // A path that cannot be read is kept and reported, never replaced.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        install_xorg_wacom_pen(&options, &mut log).expect("install over an unreadable path");
+        remove_xorg_wacom_pen(&options).expect("remove an unreadable path");
+        assert!(path.is_dir());
+        let _ = fs::remove_dir_all(&prefix);
+    }
+
     /// A stand-in `semodule`: `-l` lists `arcen` while `state` exists and
     /// fails when `list-fails` exists; `-r` removes `state` unless
     /// `remove-fails` exists.
@@ -4237,6 +4652,40 @@ mod tests {
             .expect_err("a service that is not running fails the install");
         assert!(error.contains("\"failed\""), "{error}");
         assert!(error.contains("journalctl -u arcen-pier"), "{error}");
+    }
+
+    #[test]
+    fn the_service_reading_admits_removal_only_without_a_main_process() {
+        use arcen_session::install_lifecycle::InstalledServiceReading as Reading;
+
+        let read = |load: &str, active: &str, pid: &str| {
+            pier_service_reading(&format!(
+                "LoadState={load}\nActiveState={active}\nMainPID={pid}\n"
+            ))
+        };
+        assert_eq!(read("not-found", "inactive", "0"), Reading::Absent);
+        assert_eq!(read("loaded", "inactive", "0"), Reading::Stopped);
+        assert_eq!(read("loaded", "failed", "0"), Reading::Stopped);
+        // A unit whose file is gone but whose process still runs.
+        assert_eq!(
+            read("not-found", "active", "4242"),
+            Reading::Active {
+                state: "active".into(),
+                process_id: 4242
+            }
+        );
+        assert_eq!(
+            read("loaded", "deactivating", "4242"),
+            Reading::Active {
+                state: "deactivating".into(),
+                process_id: 4242
+            }
+        );
+        assert!(matches!(
+            read("loaded", "inactive", "x"),
+            Reading::Unreadable(_)
+        ));
+        assert!(matches!(pier_service_reading(""), Reading::Unreadable(_)));
     }
 
     #[test]
@@ -4362,6 +4811,71 @@ mod tests {
         assert_eq!(migrated["tls"]["minimum_version"], "TLS1.3");
         assert_eq!(migrated["future"]["keep"], true);
 
+        fs::remove_dir_all(prefix).expect("remove test directory");
+    }
+
+    #[test]
+    fn migration_keeps_a_hardened_configuration_and_its_rollback_copy_private() {
+        let prefix = test_prefix("migration-hardened");
+        let directory = prefix.join("etc/arcen");
+        fs::create_dir_all(&directory).expect("create config parent");
+        chmod(&directory, 0o750).expect("harden directory");
+        let config = directory.join("pier.json");
+        fs::write(&config, br#"{"listen":{"port":18443,"quic_port":18444}}"#)
+            .expect("write original config");
+        chmod(&config, 0o600).expect("harden config");
+        let options = tls_test_options(&prefix, false);
+
+        migrate_existing_config(&options).expect("migrate config");
+        create_dir_never_widen(&options, "/etc/arcen", 0o755).expect("directory");
+        write_site_config(&options, "/etc/arcen/pier.json", b"{}", true).expect("force");
+
+        let mode =
+            |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o7777;
+        assert_eq!(mode(&directory.join("pier.json.pre-quic")), 0o600);
+        assert_eq!(mode(&config), 0o600);
+        assert_eq!(mode(&directory), 0o750, "the directory must not be widened");
+        fs::remove_dir_all(prefix).expect("remove test directory");
+    }
+
+    #[test]
+    fn a_fifo_site_file_is_refused_without_blocking() {
+        let prefix = test_prefix("site-fifo");
+        fs::create_dir_all(&prefix).expect("create test directory");
+        let fifo = prefix.join("pier.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo failed");
+        let (done, outcome) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(read_site_file(&path).map(|read| read.is_some()));
+        });
+        let error = outcome
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO site file must not block")
+            .expect_err("a FIFO is not a regular file");
+        assert!(error.contains("not a regular file"), "{error}");
+        fs::remove_dir_all(prefix).expect("remove test directory");
+    }
+
+    #[test]
+    fn a_linked_configuration_is_not_migrated_through_the_link() {
+        let prefix = test_prefix("migration-link");
+        let directory = prefix.join("etc/arcen");
+        fs::create_dir_all(&directory).expect("create config parent");
+        let real = prefix.join("elsewhere.json");
+        let original = br#"{"listen":{"port":18443,"quic_port":18444}}"#;
+        fs::write(&real, original).expect("write linked config");
+        std::os::unix::fs::symlink(&real, directory.join("pier.json")).expect("link");
+        let options = tls_test_options(&prefix, false);
+
+        let error = migrate_existing_config(&options).expect_err("a link is refused");
+        assert!(error.contains("pier.json"), "{error}");
+        assert_eq!(fs::read(&real).expect("read"), original);
+        assert!(!directory.join("pier.json.pre-quic").exists());
         fs::remove_dir_all(prefix).expect("remove test directory");
     }
 

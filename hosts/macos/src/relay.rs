@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arcen_session::agent_relay::{
-    AgentMessage, AgentRegistration, ConsoleHolder, DesktopSessionKind, MAX_RELAY_LINE_BYTES,
-    ParkedAgent, RouteRefusal, ServiceMessage, select_agent, validate_registration,
+    AgentMessage, AgentRegistration, AgentSignInClaim, ConsoleHolder, DesktopSessionKind,
+    MAX_RELAY_LINE_BYTES, ParkedAgent, RouteRefusal, ServiceMessage, select_agent,
+    validate_registration,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -171,6 +172,100 @@ async fn write_line<T: serde::Serialize>(
     Ok(())
 }
 
+/// How many Decks an agent will hold in sign-in at once: the slots it parks
+/// with the service.
+///
+/// More than one, so a peer that connects and says nothing cannot keep
+/// everyone else out for the length of the sign-in timeout. Only one of them
+/// can go on to hold the session: the slot is taken after the password.
+pub const AGENT_SIGN_IN_SLOTS: usize = 3;
+
+/// The most sockets one account's agents of one kind may keep parked: the
+/// slots of a running agent and of one restarted beside it before the old
+/// one's close is seen (#712 R5-22).
+pub const MAX_PARKED_PER_AGENT: usize = 2 * AGENT_SIGN_IN_SLOTS;
+
+/// The most sockets the service keeps parked for every account together.
+pub const MAX_PARKED: usize = 64;
+
+/// The most agent connections one account registers at once; each is
+/// bounded in time by [`REGISTRATION_TIMEOUT`]. Counted per account (the
+/// kernel's uid of the peer, read before any slot is taken), so one
+/// account's connections can never hold up another's, nor the login
+/// window's (#712 R5-22).
+pub const MAX_REGISTERING_PER_ACCOUNT: usize = 2 * AGENT_SIGN_IN_SLOTS;
+
+/// The most connections of one account that wait for a place to register;
+/// one past it is closed at once.
+pub const MAX_WAITING_PER_ACCOUNT: usize = MAX_REGISTERING_PER_ACCOUNT;
+
+/// How long a connection waits for its account's place to register.
+const REGISTRATION_QUEUE_WAIT: Duration = Duration::from_secs(1);
+
+/// Agent registrations under way, per account.
+#[derive(Debug, Default)]
+struct RegistrationGate {
+    accounts: Mutex<std::collections::HashMap<u32, AccountRegistrations>>,
+}
+
+/// One account's places: those registering, and those registering or
+/// waiting to.
+#[derive(Debug, Clone)]
+struct AccountRegistrations {
+    registering: Arc<tokio::sync::Semaphore>,
+    admitted: Arc<tokio::sync::Semaphore>,
+}
+
+impl RegistrationGate {
+    /// A place in `uid`'s queue, taken at once, or `None` when the account
+    /// already has [`MAX_REGISTERING_PER_ACCOUNT`] registering and
+    /// [`MAX_WAITING_PER_ACCOUNT`] waiting.
+    fn queue(&self, uid: u32) -> Option<QueuedRegistration> {
+        let account = {
+            let mut accounts = self.accounts.lock().ok()?;
+            accounts
+                .entry(uid)
+                .or_insert_with(|| AccountRegistrations {
+                    registering: Arc::new(tokio::sync::Semaphore::new(MAX_REGISTERING_PER_ACCOUNT)),
+                    admitted: Arc::new(tokio::sync::Semaphore::new(
+                        MAX_REGISTERING_PER_ACCOUNT + MAX_WAITING_PER_ACCOUNT,
+                    )),
+                })
+                .clone()
+        };
+        let queued = Arc::clone(&account.admitted).try_acquire_owned().ok()?;
+        Some(QueuedRegistration {
+            registering: account.registering,
+            _queued: queued,
+        })
+    }
+}
+
+/// A connection in its account's queue.
+struct QueuedRegistration {
+    registering: Arc<tokio::sync::Semaphore>,
+    _queued: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl QueuedRegistration {
+    /// Waits, up to [`REGISTRATION_QUEUE_WAIT`], for a place to register;
+    /// the returned places are held for the registration.
+    async fn place(self) -> Option<(tokio::sync::OwnedSemaphorePermit, Self)> {
+        let place = tokio::time::timeout(
+            REGISTRATION_QUEUE_WAIT,
+            Arc::clone(&self.registering).acquire_owned(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some((place, self))
+    }
+}
+
+/// How often the service forgets parked agents whose socket has closed, so
+/// an idle service does not keep the sockets of agents that are gone.
+const PARKED_SWEEP: Duration = Duration::from_secs(30);
+
 /// A parked agent and its socket.
 struct Parked {
     agent: ParkedAgent,
@@ -203,6 +298,10 @@ pub struct AgentRegistry {
     service_uid: Option<u32>,
     /// The only executable allowed to register, when known.
     expected_program: Option<PathBuf>,
+    /// Whether a registering agent must also be the Agent Helper as Arcen
+    /// signs it for release: set by an installed service that is itself
+    /// release-signed ([`Self::require_release_signed_agents`]).
+    release_signed_agents: std::sync::atomic::AtomicBool,
     /// This desktop's change-of-account ledger and attachment epoch.
     handover: Arc<crate::handover::HandoverDesk>,
     /// Where `SESSION_HANDOVER` records go, once the service has a sink.
@@ -238,6 +337,7 @@ impl AgentRegistry {
             active_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             carriers: Mutex::new(std::collections::HashMap::new()),
             ended_sessions: Mutex::new(std::collections::VecDeque::new()),
+            release_signed_agents: std::sync::atomic::AtomicBool::new(false),
             service_uid,
             expected_program,
             handover: Arc::new(crate::handover::HandoverDesk::new()),
@@ -255,6 +355,73 @@ impl AgentRegistry {
     /// Sends `SESSION_HANDOVER` records through `telemetry` from now on.
     pub fn set_telemetry(&self, telemetry: crate::observability::HostTelemetry) {
         let _ = self.telemetry.set(telemetry);
+    }
+
+    /// Records how a relayed Deck ended before it signed in (#632 B3, which
+    /// closed GAP-066): the service owns the QUIC connection and sees the
+    /// Deck's side of the relay end, so it alone knows a connection test
+    /// from a close, a loss or a broken lane ([`before_sign_in_record`]):
+    /// `SESSION_PREAUTH_END` (1110) for a departure, `SESSION_AUTH_FAIL`
+    /// (1101) for a lane that carried no session record, a lane failure, or
+    /// a sign-in the service throttled itself. A Deck that answered, or a
+    /// relay the agent's side ended, is the agent's to record.
+    pub fn record_before_sign_in(
+        &self,
+        progress: &SignInProgressReader,
+        connection: &quinn::Connection,
+        peer: &str,
+    ) {
+        let Some(telemetry) = self.telemetry.get() else {
+            return;
+        };
+        let scope = crate::observability::SessionScope {
+            sid: arcen_telemetry::CorrelationId::from_uuid_v4_bytes(
+                crate::observability::random_correlation_bytes(),
+            ),
+            user: None,
+            peer: Some(peer.to_owned()),
+        };
+        let close = connection.close_reason();
+        match before_sign_in_record(progress.get(), progress.deck_left(), close.as_ref()) {
+            Some(BeforeSignIn::Departed(stage, end)) => {
+                if let Some(fields) =
+                    arcen_telemetry::lifecycle_fields::session_preauth_end(stage, end)
+                {
+                    telemetry.emit(
+                        arcen_telemetry::LifecycleEventKind::SessionPreauthEnd,
+                        &scope,
+                        fields,
+                        arcen_telemetry::names::target::AUTH,
+                        "session ended before sign-in",
+                    );
+                }
+            }
+            Some(failed @ (BeforeSignIn::Throttled | BeforeSignIn::Failed(..))) => {
+                let (stage, reason_class) =
+                    if let BeforeSignIn::Failed(stage, reason_class) = failed {
+                        (stage, reason_class)
+                    } else {
+                        let record = arcen_telemetry::session_failure::classify(
+                            arcen_telemetry::session_failure::CommonFailure::Throttled,
+                        );
+                        (record.stage(), record.reason_class())
+                    };
+                if let Some(fields) = arcen_telemetry::lifecycle_fields::session_auth_fail(
+                    arcen_telemetry::session_failure::AuthMethod::Pam.token(),
+                    stage,
+                    reason_class,
+                ) {
+                    telemetry.emit(
+                        arcen_telemetry::LifecycleEventKind::SessionAuthFail,
+                        &scope,
+                        fields,
+                        arcen_telemetry::names::target::AUTH,
+                        "session auth fail",
+                    );
+                }
+            }
+            None => {}
+        }
     }
 
     /// Records a change-of-account step for `peer`.
@@ -502,13 +669,46 @@ impl AgentRegistry {
         Ok(listener)
     }
 
-    /// Accepts agents until the listener fails.
+    /// Accepts agents until the listener fails. Each account registers at
+    /// most [`MAX_REGISTERING_PER_ACCOUNT`] at once, by the kernel's uid of
+    /// the peer read before any place is taken, and parked agents whose
+    /// socket closed are forgotten every [`PARKED_SWEEP`] (#712 R5-22).
     pub async fn run(self: std::sync::Arc<Self>, listener: UnixListener) {
+        let gate = RegistrationGate::default();
+        let mut sweep = tokio::time::interval(PARKED_SWEEP);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            match listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                _ = sweep.tick() => {
+                    self.forget_closed();
+                    continue;
+                }
+            };
+            match accepted {
                 Ok((stream, _)) => {
+                    let Ok(uid) = stream.peer_cred().map(|credentials| credentials.uid()) else {
+                        continue;
+                    };
+                    let Some(queued) = gate.queue(uid) else {
+                        tracing::warn!(
+                            target: "arcen::relay",
+                            uid,
+                            "too many agents of this account registering at once; a connection \
+                             was closed"
+                        );
+                        continue;
+                    };
                     let registry = std::sync::Arc::clone(&self);
                     tokio::spawn(async move {
+                        let Some(_places) = queued.place().await else {
+                            tracing::warn!(
+                                target: "arcen::relay",
+                                uid,
+                                "an agent connection found no place to register in time; closed"
+                            );
+                            return;
+                        };
                         if let Err(error) = registry.register(stream).await {
                             tracing::warn!(target: "arcen::relay", %error, "refused an agent");
                         }
@@ -522,11 +722,86 @@ impl AgentRegistry {
         }
     }
 
+    /// Forgets parked agents whose socket has closed.
+    fn forget_closed(&self) {
+        if let Ok(mut parked) = self.parked.lock() {
+            parked.retain(|entry| still_connected(&entry.stream));
+        }
+    }
+
+    /// Whether `agent` may park one more socket: the closed ones are
+    /// forgotten first, then [`MAX_PARKED_PER_AGENT`] for its account and
+    /// kind and [`MAX_PARKED`] in all are kept.
+    fn room_to_park(&self, agent: &ParkedAgent) -> bool {
+        self.parked.lock().is_ok_and(|mut parked| {
+            parked.retain(|entry| still_connected(&entry.stream));
+            parked_within_bounds(parked.iter().map(|entry| &entry.agent), agent)
+        })
+    }
+
+    /// Requires every agent that registers from now on to be the Agent
+    /// Helper as Arcen signs it for release, checked against the process
+    /// behind the socket's audit token (#712 R5-06).
+    pub fn require_release_signed_agents(&self) {
+        self.release_signed_agents
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Challenges the agent on `stream` (account `uid`) to prove it is the
+    /// release-signed Agent Helper, and waits until `deadline` for its Mach
+    /// proof (`crate::agent_identity`).
+    async fn prove_identity(
+        &self,
+        stream: &mut UnixStream,
+        uid: u32,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), RelayError> {
+        use arcen_session::agent_relay::ProofOutcome;
+        let socket = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let Some(nonce) = crate::agent_identity::issue(socket, uid) else {
+            return Err(refuse_untrusted(
+                stream,
+                "no identity challenge could be issued".to_owned(),
+            )
+            .await);
+        };
+        let asked = write_line(
+            stream,
+            &ServiceMessage::ProveIdentity {
+                nonce: nonce.to_hex(),
+            },
+        )
+        .await;
+        let deadline = if asked.is_ok() {
+            deadline
+        } else {
+            tokio::time::Instant::now()
+        };
+        match crate::agent_identity::await_proof(nonce, socket, deadline).await {
+            ProofOutcome::Proven => Ok(()),
+            refused => {
+                asked?;
+                Err(refuse_untrusted(
+                    stream,
+                    format!("uid {uid}: no valid identity proof ({refused:?})"),
+                )
+                .await)
+            }
+        }
+    }
+
     async fn register(&self, mut stream: UnixStream) -> Result<(), RelayError> {
+        // The whole registration, identity proof included, within one
+        // bound; it holds only this account's place (`RegistrationGate`).
+        let deadline = tokio::time::Instant::now() + REGISTRATION_TIMEOUT;
         let credentials = stream.peer_cred()?;
         let uid = credentials.uid();
+        // The pid of the socket's last user (`LOCAL_PEERPID`, xnu's
+        // `last_pid`), not of whoever connected: a hint for the path pin,
+        // never an identity. A process that forks a child to keep the socket
+        // and then executes the helper passes it; the identity is the Mach
+        // proof below (`crate::agent_identity`).
         let pid = credentials.pid();
-
         if let Some(expected) = self.expected_program.as_deref() {
             let actual = pid.and_then(process_path);
             if actual.as_deref() != Some(expected) {
@@ -537,24 +812,38 @@ impl AgentRegistry {
                         .map_or_else(|| "unknown".to_owned(), |p| p.display().to_string()),
                     expected.display()
                 );
-                let _ = write_line(
-                    &mut stream,
-                    &ServiceMessage::Refused {
-                        reason: "only the installed Arcen Agent Helper may serve a desktop"
-                            .to_owned(),
-                    },
-                )
-                .await;
-                return Err(RelayError::Untrusted(detail));
+                return Err(refuse_untrusted(&mut stream, detail).await);
             }
         }
 
-        let line = tokio::time::timeout(REGISTRATION_TIMEOUT, read_line(&mut stream))
+        let line = tokio::time::timeout_at(deadline, read_line(&mut stream))
             .await
             .map_err(|_| RelayError::Protocol("no registration in time".to_owned()))??
             .ok_or(RelayError::ServiceGone)?;
         let registration: AgentRegistration = serde_json::from_str(&line)
             .map_err(|error| RelayError::Protocol(format!("registration: {error}")))?;
+        // Another install's agent is told so before anything else, in the
+        // words it already reads (`refused_for_version`).
+        if registration.version != arcen_session::agent_relay::AGENT_RELAY_VERSION {
+            let reason = arcen_session::agent_relay::RegistrationError::VersionMismatch {
+                agent: registration.version,
+            }
+            .to_string();
+            let _ = write_line(
+                &mut stream,
+                &ServiceMessage::Refused {
+                    reason: reason.clone(),
+                },
+            )
+            .await;
+            return Err(RelayError::Refused(reason));
+        }
+        if self
+            .release_signed_agents
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.prove_identity(&mut stream, uid, deadline).await?;
+        }
         if let Some(session) = registration.audio_for_session {
             return self.accept_audio_channel(stream, uid, session).await;
         }
@@ -573,6 +862,17 @@ impl AgentRegistry {
                 return Err(RelayError::Refused(reason));
             }
         };
+        if !self.room_to_park(&agent) {
+            let reason = "too many agent sockets are parked for this session".to_owned();
+            let _ = write_line(
+                &mut stream,
+                &ServiceMessage::Refused {
+                    reason: reason.clone(),
+                },
+            )
+            .await;
+            return Err(RelayError::Refused(reason));
+        }
         write_line(
             &mut stream,
             &ServiceMessage::Registered {
@@ -589,7 +889,10 @@ impl AgentRegistry {
             "desktop agent parked"
         );
         if let Ok(mut parked) = self.parked.lock() {
-            parked.push(Parked { agent, stream, pid });
+            // Checked again: another registration may have parked meanwhile.
+            if parked_within_bounds(parked.iter().map(|entry| &entry.agent), &agent) {
+                parked.push(Parked { agent, stream, pid });
+            }
         }
         Ok(())
     }
@@ -637,6 +940,7 @@ impl AgentRegistry {
 
     /// Forgets a session's side channels once its relay ends.
     pub fn end_session(&self, session: u64) {
+        crate::hid_grant::detached(session);
         if let Ok(mut slots) = self.audio_channels.lock() {
             slots.remove(&session);
         }
@@ -773,6 +1077,26 @@ impl AgentRegistry {
         peer: &str,
         wait: Duration,
     ) -> Result<AttachedAgent, String> {
+        self.attach_checking(console, peer, wait, false).await
+    }
+
+    /// [`Self::attach`], telling a signed-in account's agent, when
+    /// `checks_sign_in` (`platform.service_checks_sign_in`), that the service
+    /// checks the Deck's password itself and gives it a grant instead
+    /// ([`SignInGate::checking`], #712 R5-03). The login window's agent,
+    /// which signs the account in at `loginwindow`, is always given the
+    /// credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason no agent took the Deck, in words for the Deck.
+    pub async fn attach_checking(
+        &self,
+        console: impl Fn() -> ConsoleHolder,
+        peer: &str,
+        wait: Duration,
+        checks_sign_in: bool,
+    ) -> Result<AttachedAgent, String> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             match self.take(console()) {
@@ -788,16 +1112,20 @@ impl AgentRegistry {
                             },
                         );
                     }
-                    match offer(&mut stream, peer, session).await {
+                    let checks_sign_in = checks_sign_in && agent.kind == DesktopSessionKind::User;
+                    match offer(&mut stream, peer, session, checks_sign_in).await {
                         Ok(()) => {
                             if let Ok(mut sessions) = self.active_sessions.lock() {
                                 sessions.insert(session, agent.uid);
                             }
+                            // Its agent may now start device owners for it.
+                            crate::hid_grant::attached(session, agent.uid);
                             return Ok(AttachedAgent {
                                 stream,
                                 agent,
                                 session,
                                 audio_channel,
+                                checks_sign_in,
                             });
                         }
                         Err(error) => {
@@ -847,6 +1175,9 @@ pub struct AttachedAgent {
     pub session: u64,
     /// Resolves when the agent opens that side channel.
     pub audio_channel: tokio::sync::oneshot::Receiver<UnixStream>,
+    /// The agent was told the service checks the Deck's password
+    /// ([`AgentRegistry::attach_checking`]); its gate must then check it.
+    pub checks_sign_in: bool,
 }
 
 impl std::fmt::Debug for AttachedAgent {
@@ -855,16 +1186,23 @@ impl std::fmt::Debug for AttachedAgent {
             .debug_struct("AttachedAgent")
             .field("agent", &self.agent)
             .field("session", &self.session)
+            .field("checks_sign_in", &self.checks_sign_in)
             .finish_non_exhaustive()
     }
 }
 
-async fn offer(stream: &mut UnixStream, peer: &str, session: u64) -> Result<(), RelayError> {
+async fn offer(
+    stream: &mut UnixStream,
+    peer: &str,
+    session: u64,
+    checks_sign_in: bool,
+) -> Result<(), RelayError> {
     write_line(
         stream,
         &ServiceMessage::Attach {
             peer: peer.to_owned(),
             session,
+            checks_sign_in,
         },
     )
     .await?;
@@ -879,6 +1217,23 @@ async fn offer(stream: &mut UnixStream, peer: &str, session: u64) -> Result<(), 
         ))),
         Err(error) => Err(RelayError::Protocol(format!("attach answer: {error}"))),
     }
+}
+
+/// Whether one more socket of `agent`'s account and kind may be parked
+/// beside `parked`.
+fn parked_within_bounds<'a>(
+    parked: impl Iterator<Item = &'a ParkedAgent>,
+    agent: &ParkedAgent,
+) -> bool {
+    let (mut all, mut same) = (0_usize, 0_usize);
+    for entry in parked {
+        all += 1;
+        if entry.uid == agent.uid && entry.kind == agent.kind {
+            same += 1;
+        }
+    }
+    // The login window's agent (root) is never kept out by other accounts.
+    (all < MAX_PARKED || agent.uid == 0) && same < MAX_PARKED_PER_AGENT
 }
 
 /// Whether a parked socket is still open.
@@ -981,62 +1336,331 @@ pub static SERVICE_AUTH_THROTTLE: std::sync::LazyLock<
 
 /// One relayed sign-in, as the service's throttle sees it: the account the
 /// Deck named (never its credential) and how the agent answered.
+///
+/// It also keeps the credential from an agent that may not see it: an
+/// agent that runs as a person is given only its own account's
+/// `auth_response` (shared `credential_route`, #712 R5-03).
 #[derive(Debug)]
 pub struct SignInGate {
     throttle: &'static arcen_session::auth_throttle::HostAuthThrottle,
     source: Option<std::net::IpAddr>,
+    served: Option<ServedBy>,
     attempt: Option<arcen_session::auth_throttle::AuthAttempt<'static>>,
     decided: bool,
+    /// The service checks the password itself ([`Self::checking`]).
+    checks: bool,
+    /// A change of account may follow a proved sign-in of another account
+    /// (the service runs the hand-over, `crate::handover`).
+    switch_route: bool,
+    /// The Deck's `auth_response` says it can confirm a change of account.
+    deck_switch: bool,
+    seen: Arc<std::sync::atomic::AtomicU8>,
+    left: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// The account an agent that runs as a person serves, as the gate compares
+/// a Deck's claimed name with it.
+#[derive(Debug, Clone)]
+pub struct ServedBy {
+    account: arcen_session::credential_route::ServedAccount,
+    /// Its short name, which a refused Deck is told (the lock screen at the
+    /// desk shows it already).
+    owner: Option<String>,
+}
+
+impl ServedBy {
+    /// The account `uid`, whose record is named `short_name`.
+    #[must_use]
+    pub fn new(uid: u32, short_name: Option<String>) -> Self {
+        Self {
+            account: arcen_session::credential_route::ServedAccount::new(uid, short_name.clone()),
+            owner: short_name,
+        }
+    }
+
+    /// The account `uid`, named by the directory.
+    #[must_use]
+    pub fn resolve(uid: u32) -> Self {
+        Self::new(uid, crate::handover::account_name(uid))
+    }
+}
+
+/// How the Deck's side of a relay ended, as the relay saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeckLeft {
+    /// Its control lane ended cleanly, or it sent a close record: the Deck
+    /// closed its sign-in or quit, even while QUIC is still closing.
+    Cleanly,
+    /// Its control lane failed; how, by the shared classification.
+    Lane(arcen_transport::quic::ControlLaneEnd),
+    /// The sign-in prompt could not be sent to it: it had already gone.
+    BeforePrompt,
+    /// It sent a message only the service may send (a protocol failure).
+    ServiceOnlyMessage,
+}
+
+impl DeckLeft {
+    const fn code(self) -> u8 {
+        use arcen_transport::quic::ControlLaneEnd;
+        match self {
+            Self::Cleanly => 1,
+            Self::Lane(ControlLaneEnd::ConnectionLost) => 2,
+            Self::Lane(ControlLaneEnd::Malformed) => 3,
+            Self::Lane(ControlLaneEnd::Failed) => 4,
+            Self::BeforePrompt => 5,
+            Self::ServiceOnlyMessage => 6,
+        }
+    }
+
+    const fn of(code: u8) -> Option<Self> {
+        use arcen_transport::quic::ControlLaneEnd;
+        match code {
+            1 => Some(Self::Cleanly),
+            2 => Some(Self::Lane(ControlLaneEnd::ConnectionLost)),
+            3 => Some(Self::Lane(ControlLaneEnd::Malformed)),
+            4 => Some(Self::Lane(ControlLaneEnd::Failed)),
+            5 => Some(Self::BeforePrompt),
+            6 => Some(Self::ServiceOnlyMessage),
+            _ => None,
+        }
+    }
+}
+
+/// How far a relayed Deck got with its sign-in, as the service saw it
+/// ([`SignInGate::progress`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInProgress {
+    /// No sign-in answer reached the service.
+    Unanswered,
+    /// The Deck answered and the agent was given it.
+    Answered,
+    /// The service refused the answer itself: too many attempts.
+    Throttled,
+    /// The service refused the answer itself, without forwarding it: the
+    /// agent may not see that account's credential.
+    Refused(crate::auth::AuthFailure),
+}
+
+impl SignInProgress {
+    const fn code(self) -> u8 {
+        use crate::auth::AuthFailure;
+        match self {
+            Self::Unanswered => 0,
+            Self::Answered => 1,
+            Self::Throttled => 2,
+            Self::Refused(AuthFailure::NotConsoleOwner) => 3,
+            Self::Refused(AuthFailure::InvalidCredentials) => 4,
+            Self::Refused(_) => 5,
+        }
+    }
+
+    const fn of(code: u8) -> Self {
+        use crate::auth::AuthFailure;
+        match code {
+            0 => Self::Unanswered,
+            2 => Self::Throttled,
+            3 => Self::Refused(AuthFailure::NotConsoleOwner),
+            4 => Self::Refused(AuthFailure::InvalidCredentials),
+            5 => Self::Refused(AuthFailure::SignInServiceUnavailable),
+            _ => Self::Answered,
+        }
+    }
+}
+
+/// What [`SignInGate::progress`] reads, after the relay took the gate.
+#[derive(Debug, Clone)]
+pub struct SignInProgressReader(
+    Arc<std::sync::atomic::AtomicU8>,
+    Arc<std::sync::atomic::AtomicU8>,
+);
+
+impl SignInProgressReader {
+    /// How the Deck's side ended, when the relay ended from it; `None` when
+    /// the agent's side ended first.
+    #[must_use]
+    pub fn deck_left(&self) -> Option<DeckLeft> {
+        DeckLeft::of(self.1.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// How far the Deck got.
+    #[must_use]
+    pub fn get(&self) -> SignInProgress {
+        SignInProgress::of(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 impl SignInGate {
     /// A gate for sign-ins from `source` against `throttle`.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         throttle: &'static arcen_session::auth_throttle::HostAuthThrottle,
         source: Option<std::net::IpAddr>,
     ) -> Self {
         Self {
             throttle,
             source,
+            served: None,
             attempt: None,
             decided: false,
+            checks: false,
+            switch_route: false,
+            deck_switch: false,
+            seen: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            left: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
+    /// The gate of an agent that runs as `served`'s person, which is given
+    /// only that account's credential; `None` for an agent that runs as the
+    /// system (the login window's), which may sign any account in.
+    #[must_use]
+    pub fn serving(mut self, served: Option<ServedBy>) -> Self {
+        self.served = served;
+        self
+    }
+
+    /// The gate of a signed-in account's agent that was told the service
+    /// checks the Deck's password (`checks`,
+    /// [`AgentRegistry::attach_checking`], #712 R5-03): the service runs
+    /// PAM itself as `_arcen`, and the agent is relayed the `auth_response`
+    /// without its credential and answered with an `AuthGrant` for its own
+    /// challenge. A Deck that proves another account and can confirm a
+    /// change of account is handed to the hand-over when `switch_route`,
+    /// and that account's credential never reaches this agent. Has no
+    /// effect on the login window's gate (`served` `None`).
+    #[must_use]
+    pub fn checking(mut self, checks: bool, switch_route: bool) -> Self {
+        self.checks = checks;
+        self.switch_route = switch_route;
+        self
+    }
+
+    /// The service checks this sign-in's password itself.
+    const fn checks_here(&self) -> bool {
+        self.checks && self.served.is_some()
+    }
+
+    /// The gate of a replayed sign-in (`replayed`): after a sign-out the
+    /// service gives the Deck's first `auth_response` to the login window's
+    /// agent itself, so the Deck has answered. Any `auth_response` it sends
+    /// on this pass is a second sign-in on one connection and ends the
+    /// relay unforwarded, as on the first pass.
+    #[must_use]
+    pub fn replayed(mut self, replayed: bool) -> Self {
+        if replayed {
+            self.decided = true;
+            self.set_progress(SignInProgress::Answered);
+        }
+        self
+    }
+
+    fn set_progress(&self, progress: SignInProgress) {
+        self.seen
+            .store(progress.code(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The relay ended from the Deck's side, this way.
+    fn deck_left(&self, left: DeckLeft) {
+        self.left
+            .store(left.code(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// A reader of how far the Deck got with its sign-in, kept by the
+    /// service while the relay owns the gate.
+    #[must_use]
+    pub fn progress(&self) -> SignInProgressReader {
+        SignInProgressReader(Arc::clone(&self.seen), Arc::clone(&self.left))
+    }
+
     /// Reads a Deck message before the attachment: whether to forward it,
-    /// answer it with a refusal instead, or end the relay (a second sign-in
-    /// on one connection, which only a client probing the gate sends).
+    /// answer it with a refusal instead, ask the directory whose the name is
+    /// first ([`Self::after_lookup`]), or end the relay (a second sign-in on
+    /// one connection, which only a client probing the gate sends).
     fn on_deck_text(&mut self, text: &str) -> DeckVerdict {
+        use arcen_session::credential_route::{CredentialRoute, route_credential};
         #[derive(serde::Deserialize)]
         struct Account {
-            #[serde(rename = "type")]
-            msg_type: String,
             #[serde(default)]
             username: String,
+            #[serde(default, rename = "account_switch_v1")]
+            switch_v1: bool,
         }
-        // Decided on the parsed type, as the agent parses it: a type written
-        // with JSON escapes is the same message to the agent. Only the
-        // account is read; the credential beside it is skipped unparsed and
-        // never copied here.
-        let Some(account) = serde_json::from_str::<Account>(text)
-            .ok()
-            .filter(|account| account.msg_type == arcen_protocol::messages::AUTH_RESPONSE)
-        else {
+        // Classified by its type first, as the agent reads it (shared
+        // `session_text_type`): a type written with JSON escapes is the same
+        // message to the agent. Only an `auth_response` is the gate's.
+        if arcen_protocol::lanes::session_text_type(text)
+            .is_none_or(|kind| kind != arcen_protocol::messages::AUTH_RESPONSE)
+        {
             return DeckVerdict::Forward;
-        };
+        }
         if self.decided {
             return DeckVerdict::Close;
         }
         self.decided = true;
+        self.set_progress(SignInProgress::Answered);
+        // Only the account is read; the credential beside it is skipped
+        // unparsed and never copied here. An `auth_response` whose account
+        // the gate cannot read is refused here: never forwarded with its
+        // credential to an agent the gate could not route it to.
+        let Ok(account) = serde_json::from_str::<Account>(text) else {
+            return self.refuse(crate::auth::AuthFailure::InvalidCredentials);
+        };
+        self.deck_switch = account.switch_v1;
+        // A name no account has is refused before it is looked up, routed
+        // or remembered by the throttle (#712 R1-02).
+        if account.username.len() > arcen_session::auth_throttle::MAX_ACCOUNT_NAME_BYTES {
+            return self.refuse(crate::auth::AuthFailure::InvalidCredentials);
+        }
+        match route_credential(
+            self.served.as_ref().map(|served| &served.account),
+            &account.username,
+        ) {
+            CredentialRoute::Forward => self.admit_named(&account.username),
+            CredentialRoute::Lookup => DeckVerdict::Lookup(account.username),
+            refused => self.refuse_route(refused),
+        }
+    }
+
+    /// The directory's answer for the name [`Self::on_deck_text`] asked
+    /// about: forward the Deck's message, or refuse it.
+    fn after_lookup(
+        &mut self,
+        username: &str,
+        lookup: arcen_session::credential_route::AccountLookup,
+    ) -> DeckVerdict {
+        use arcen_session::credential_route::{CredentialRoute, route_resolved};
+        let Some(served) = &self.served else {
+            return DeckVerdict::Close;
+        };
+        match route_resolved(&served.account, lookup) {
+            CredentialRoute::Forward => self.admit_named(username),
+            // Another account's (or no account's) name, from a Deck that can
+            // confirm a change of account: the service proves the password
+            // itself, so this agent never sees it, and only then says whose
+            // the screen is (`after_check`).
+            CredentialRoute::OtherAccount
+                if self.checks_here() && self.switch_route && self.deck_switch =>
+            {
+                self.admit_named(username)
+            }
+            refused => self.refuse_route(refused),
+        }
+    }
+
+    /// The sign-in may reach this agent: the service's throttle decides.
+    fn admit_named(&mut self, username: &str) -> DeckVerdict {
         // The agent checks no password for an empty name.
-        if account.username.is_empty() {
+        if username.is_empty() {
             return DeckVerdict::Forward;
         }
-        match self.throttle.begin(self.source, &account.username) {
+        match self.throttle.begin(self.source, username) {
             Ok(attempt) => {
                 self.attempt = Some(attempt);
-                DeckVerdict::Forward
+                if self.checks_here() {
+                    DeckVerdict::Check
+                } else {
+                    DeckVerdict::Forward
+                }
             }
             Err(refusal) => {
                 tracing::warn!(
@@ -1046,18 +1670,92 @@ impl SignInGate {
                     "sign-in refused by the service without asking the agent: too many recent \
                      failures"
                 );
-                serde_json::to_string(&arcen_protocol::messages::AuthResult {
-                    msg_type: arcen_protocol::messages::AUTH_RESULT.to_owned(),
-                    success: false,
-                    message: crate::auth::AuthFailure::TooManyAttempts.to_string(),
-                    resume_grant: None,
-                    resume_window_secs: None,
-                    resumed: false,
-                    error_code: None,
-                    session_setup_failed: false,
-                })
-                .map_or(DeckVerdict::Close, DeckVerdict::Refuse)
+                self.set_progress(SignInProgress::Throttled);
+                refusal_result(crate::auth::AuthFailure::TooManyAttempts.to_string())
             }
+        }
+    }
+
+    /// Refuses a sign-in this agent may not be given, without forwarding
+    /// its credential. Nothing was checked, so the throttle counts nothing.
+    fn refuse_route(
+        &mut self,
+        route: arcen_session::credential_route::CredentialRoute,
+    ) -> DeckVerdict {
+        use crate::auth::AuthFailure;
+        use arcen_session::credential_route::CredentialRoute;
+        let failure = match route {
+            // No password is proved yet: name no one, the same for another
+            // account's name and for no account's (#921). The owner is named
+            // only after the password (`after_check`).
+            CredentialRoute::OtherAccount => {
+                return match self.refuse(AuthFailure::NotConsoleOwner) {
+                    DeckVerdict::Refuse(_) => {
+                        refusal_result(crate::console::other_user_refusal(None))
+                    }
+                    verdict => verdict,
+                };
+            }
+            CredentialRoute::NoAccount => AuthFailure::InvalidCredentials,
+            CredentialRoute::LookupUnavailable => AuthFailure::SignInServiceUnavailable,
+            CredentialRoute::Forward | CredentialRoute::Lookup => return DeckVerdict::Close,
+        };
+        self.refuse(failure)
+    }
+
+    /// Refuses the sign-in with `failure`, without forwarding its
+    /// credential.
+    fn refuse(&mut self, failure: crate::auth::AuthFailure) -> DeckVerdict {
+        use crate::auth::AuthFailure;
+        tracing::warn!(
+            target: arcen_telemetry::names::target::AUTH,
+            peer = ?self.source,
+            reason = failure.as_str(),
+            "sign-in refused by the service before its credential reached an agent"
+        );
+        self.set_progress(SignInProgress::Refused(failure));
+        // Worded as the agent words the same refusals.
+        let message = match failure {
+            AuthFailure::NotConsoleOwner => crate::console::other_user_refusal(
+                self.served
+                    .as_ref()
+                    .and_then(|served| served.owner.as_deref()),
+            ),
+            failure => failure.to_string(),
+        };
+        refusal_result(message)
+    }
+
+    /// What the service's own password check ([`DeckVerdict::Check`])
+    /// decides: a grant for the served account's agent, the hand-over for
+    /// another proved account whose Deck can confirm it, or a refusal. The
+    /// throttle learns the answer here; the agent never sees a credential.
+    fn after_check(
+        &mut self,
+        checked: Result<crate::auth::Authenticated, crate::auth::AuthFailure>,
+    ) -> DeckVerdict {
+        use crate::auth::AuthFailure;
+        if let Some(attempt) = self.attempt.take() {
+            attempt.finish(crate::auth::throttle_outcome(&checked));
+        }
+        let Some(served) = self.served.as_ref().map(|served| served.account.uid()) else {
+            return DeckVerdict::Close;
+        };
+        match checked {
+            Ok(authenticated) => match authenticated.uid {
+                Some(uid) if uid == served => DeckVerdict::Grant {
+                    account: authenticated.user,
+                    uid,
+                },
+                Some(uid) if self.switch_route && self.deck_switch => DeckVerdict::Switch {
+                    uid,
+                    user: authenticated.user,
+                },
+                // Proved, then told the screen is someone else's: the order
+                // an agent keeps, so nothing is learnt without the password.
+                _ => self.refuse(AuthFailure::NotConsoleOwner),
+            },
+            Err(failure) => self.refuse(failure),
         }
     }
 
@@ -1069,21 +1767,75 @@ impl SignInGate {
         }
     }
 
-    /// Reads an agent message before the attachment: its `auth_result`
-    /// ends the attempt with what the agent learnt.
-    fn on_agent_text(&mut self, text: &str) {
-        if self.attempt.is_none() || !text.contains(arcen_protocol::messages::AUTH_RESULT) {
-            return;
-        }
-        let Some(result) = serde_json::from_str::<arcen_protocol::messages::AuthResult>(text)
-            .ok()
-            .filter(|result| result.msg_type == arcen_protocol::messages::AUTH_RESULT)
-        else {
-            return;
-        };
+    /// Reads an agent's `auth_result` before the attachment, decoded once
+    /// as the Deck and the admission read it ([`agent_sign_in`]): it ends
+    /// the attempt with what the agent learnt.
+    fn on_agent_result(&mut self, result: &arcen_protocol::messages::AuthResult) {
         if let Some(attempt) = self.attempt.take() {
-            attempt.finish(sign_in_outcome(&result));
+            attempt.finish(sign_in_outcome(result));
         }
+    }
+}
+
+/// The record the service owes a Deck that did not sign in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeforeSignIn {
+    /// It left before answering (`stage`); how, from the connection's own
+    /// close.
+    Departed(&'static str, arcen_telemetry::lifecycle_fields::PreauthEnd),
+    /// Its control lane failed while it had not answered: a failed sign-in
+    /// (`stage`, `reason_class`), as on the Linux Pier.
+    Failed(&'static str, &'static str),
+    /// The service refused its answer: too many attempts.
+    Throttled,
+}
+
+/// Which record, if any, the service owes a Deck, as the Linux Pier records
+/// the same ends (#632 B3):
+/// - unanswered, and the relay ended from the Deck's side: a clean end or a
+///   close record is a departure (`close` may still be `None` while QUIC
+///   closes, which is a client that closed); a lane that ended with the
+///   connection is a departure classified by its close; a client that sent
+///   no session record, or a lane that failed with the connection up, is a
+///   failed sign-in;
+/// - unanswered, and the agent's side ended first: nothing here (the agent
+///   records its own failure);
+/// - throttled by the service: a failed sign-in; answered: the agent's.
+#[must_use]
+pub fn before_sign_in_record(
+    progress: SignInProgress,
+    deck_left: Option<DeckLeft>,
+    close: Option<&quinn::ConnectionError>,
+) -> Option<BeforeSignIn> {
+    use arcen_transport::quic::ControlLaneEnd;
+    match (progress, deck_left) {
+        (SignInProgress::Throttled, _) => Some(BeforeSignIn::Throttled),
+        (SignInProgress::Refused(failure), _) => {
+            let (stage, reason_class) = failure.failure_class();
+            Some(BeforeSignIn::Failed(stage, reason_class))
+        }
+        (SignInProgress::Answered, _) | (SignInProgress::Unanswered, None) => None,
+        (
+            SignInProgress::Unanswered,
+            Some(DeckLeft::Cleanly | DeckLeft::Lane(ControlLaneEnd::ConnectionLost)),
+        ) => Some(BeforeSignIn::Departed(
+            "await_auth_response",
+            arcen_transport::quic::preauth_end(close),
+        )),
+        (SignInProgress::Unanswered, Some(DeckLeft::BeforePrompt)) => Some(BeforeSignIn::Departed(
+            "send_auth_request",
+            arcen_transport::quic::preauth_end(close),
+        )),
+        (
+            SignInProgress::Unanswered,
+            Some(DeckLeft::Lane(ControlLaneEnd::Malformed) | DeckLeft::ServiceOnlyMessage),
+        ) => Some(BeforeSignIn::Failed(
+            "await_auth_response",
+            "protocol_error",
+        )),
+        (SignInProgress::Unanswered, Some(DeckLeft::Lane(ControlLaneEnd::Failed))) => Some(
+            BeforeSignIn::Failed("await_auth_response", "transport_error"),
+        ),
     }
 }
 
@@ -1096,6 +1848,151 @@ enum DeckVerdict {
     Refuse(String),
     /// End the relay without an answer.
     Close,
+    /// Ask the directory whose this name is, then
+    /// [`SignInGate::after_lookup`].
+    Lookup(String),
+    /// Check the password here (the service's own PAM), then
+    /// [`SignInGate::after_check`].
+    Check,
+    /// The password was proved for the served account: relay the
+    /// `auth_response` without its credential, and answer the agent's
+    /// challenge with a grant for this account.
+    Grant {
+        /// The account PAM accepted, by its short name.
+        account: String,
+        /// Its uid, the served account's.
+        uid: u32,
+    },
+    /// The password was proved for another account, whose Deck can confirm
+    /// a change of account: the hand-over decides (`run_switch`).
+    Switch {
+        /// The proved account's uid.
+        uid: u32,
+        /// Its short name.
+        user: String,
+    },
+}
+
+/// The failed `auth_result` the service answers with `message`.
+fn refusal_result(message: String) -> DeckVerdict {
+    serde_json::to_string(&arcen_protocol::messages::AuthResult {
+        msg_type: arcen_protocol::messages::AUTH_RESULT.to_owned(),
+        success: false,
+        message,
+        resume_grant: None,
+        resume_window_secs: None,
+        resumed: false,
+        error_code: None,
+        session_setup_failed: false,
+    })
+    .map_or(DeckVerdict::Close, DeckVerdict::Refuse)
+}
+
+/// One directory lookup at a time; a second reads as unavailable and is
+/// refused (fail closed), never forwarded.
+static ACCOUNT_LOOKUP: crate::blocking::BlockingSlot = crate::blocking::BlockingSlot::new();
+
+/// How long the directory may take to say whose a name is.
+const ACCOUNT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Asks the directory whose `name` is, off the async runtime.
+async fn lookup_account(name: String) -> arcen_session::credential_route::AccountLookup {
+    use arcen_session::credential_route::AccountLookup;
+    let lookup = crate::blocking::run_exclusive(
+        "arcen-macos-account-lookup",
+        &ACCOUNT_LOOKUP,
+        |_| AccountLookup::Unavailable,
+        move || {
+            crate::auth::resolve_account(&name).map_or(AccountLookup::NotFound, |account| {
+                AccountLookup::Found(account.uid)
+            })
+        },
+    );
+    match tokio::time::timeout(ACCOUNT_LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(lookup) | Err(lookup)) => lookup,
+        Err(_) => AccountLookup::Unavailable,
+    }
+}
+
+/// One password check at a time in the service, as in each agent before
+/// (`crate::session`); a second reads as unavailable and is refused, never
+/// forwarded.
+static SERVICE_AUTHENTICATION: crate::blocking::BlockingSlot = crate::blocking::BlockingSlot::new();
+
+/// Checks the password in the Deck's `auth_response` `text` here, as the
+/// service account, through the same PAM conversation an agent runs
+/// (`crate::auth::authenticate`: service `arcen`, `pam_authenticate` and
+/// `pam_acct_mgmt`), off the async runtime and bounded by the shared
+/// `CREDENTIAL_CHECK_TIMEOUT` (#712 R5-03). The credential is wiped once
+/// checked.
+async fn check_sign_in(text: &str) -> Result<crate::auth::Authenticated, crate::auth::AuthFailure> {
+    use crate::auth::AuthFailure;
+    let Ok(mut response) = arcen_protocol::messages::read_auth_response(text) else {
+        return Err(AuthFailure::InvalidCredentials);
+    };
+    let credential = zeroize::Zeroizing::new(std::mem::take(&mut response.credential));
+    // As an agent reads it (`crate::session::credentials_from`): only the
+    // password method is offered, and a name no account has is refused.
+    if response.method != arcen_protocol::auth::PASSWORD_SIGN_IN
+        || !arcen_session::auth_throttle::account_name_admissible(&response.username)
+    {
+        return Err(AuthFailure::InvalidCredentials);
+    }
+    let username = std::mem::take(&mut response.username);
+    let check = crate::blocking::run_exclusive(
+        "arcen-macos-service-authentication",
+        &SERVICE_AUTHENTICATION,
+        |_| AuthFailure::PolicyUnavailable,
+        move || service_authenticate(&username, &credential),
+    );
+    let Ok(checked) = tokio::time::timeout(
+        arcen_session::session_admission::CREDENTIAL_CHECK_TIMEOUT,
+        check,
+    )
+    .await
+    else {
+        tracing::warn!(
+            target: arcen_telemetry::names::target::AUTH,
+            "the service's password check did not finish in time"
+        );
+        return Err(AuthFailure::PolicyUnavailable);
+    };
+    checked.and_then(std::convert::identity)
+}
+
+#[cfg(not(test))]
+fn service_authenticate(
+    username: &str,
+    credential: &str,
+) -> Result<crate::auth::Authenticated, crate::auth::AuthFailure> {
+    crate::auth::authenticate(username, credential)
+}
+
+/// No PAM in unit tests: "valid" is the right password, for an account the
+/// directory resolves.
+#[cfg(test)]
+fn service_authenticate(
+    username: &str,
+    credential: &str,
+) -> Result<crate::auth::Authenticated, crate::auth::AuthFailure> {
+    if credential != "valid" {
+        return Err(crate::auth::AuthFailure::InvalidCredentials);
+    }
+    Ok(crate::auth::Authenticated {
+        user: username.to_owned(),
+        uid: crate::auth::resolve_account(username).map(|account| account.uid),
+    })
+}
+
+/// The Deck's `auth_response` `text` without its credential: what the agent
+/// of an account the service proved is relayed. Every other field is kept,
+/// as the agent reads them.
+fn without_credential(text: &str) -> Option<String> {
+    let mut response = arcen_protocol::messages::read_auth_response(text).ok()?;
+    drop(zeroize::Zeroizing::new(std::mem::take(
+        &mut response.credential,
+    )));
+    serde_json::to_string(&response).ok()
 }
 
 /// What an agent's `auth_result` taught the throttle. The agent words a
@@ -1219,8 +2116,83 @@ impl std::fmt::Debug for RelayOutcome {
 /// # Errors
 ///
 /// Returns the first transport error when it was not a clean close.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn relay_lanes_handover<A>(
+    deck: arcen_transport::quic::SessionLaneSocket,
+    agent: A,
+    session: u64,
+    audio_channel: Option<tokio::sync::oneshot::Receiver<UnixStream>>,
+    path_signal: bool,
+    refine_allowed: bool,
+    gate: Option<SignInGate>,
+    handover: Option<HandoverRelay>,
+) -> RelayOutcome
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    relay_lanes_with(
+        deck,
+        agent,
+        session,
+        audio_channel,
+        path_signal,
+        refine_allowed,
+        gate,
+        handover,
+        LaneGrant::AfterSignIn,
+    )
+    .await
+}
+
+/// When the relay grants a Deck its lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneGrant {
+    /// After the agent's successful `auth_result` (which the desktop's
+    /// ledger admitted, when there is one), before its `server_hello`. A
+    /// hello before that is refused (#712 R5-07). Every product path.
+    AfterSignIn,
+    /// At the session's `server_hello`, with no sign-in: only
+    /// [`relay_lanes_without_sign_in`], for a harness that streams without a
+    /// password.
+    AtHello,
+}
+
+/// Relays a Deck to a session that greets it without asking for a
+/// password: the lanes are granted at its `server_hello`. Never a product
+/// path (every Pier session asks first, `crate::session`); it exists for
+/// harnesses, such as the end-to-end tests, that stream without PAM.
+///
+/// # Errors
+///
+/// Returns the first transport error when it was not a clean close.
+pub async fn relay_lanes_without_sign_in<A>(
+    deck: arcen_transport::quic::SessionLaneSocket,
+    agent: A,
+    refine_allowed: bool,
+) -> Result<MediaRelayStats, String>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match relay_lanes_with(
+        deck,
+        agent,
+        0,
+        None,
+        false,
+        refine_allowed,
+        None,
+        None,
+        LaneGrant::AtHello,
+    )
+    .await
+    {
+        RelayOutcome::Ended(result) => result,
+        RelayOutcome::SignIn { .. } => Ok(MediaRelayStats::default()),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn relay_lanes_with<A>(
     mut deck: arcen_transport::quic::SessionLaneSocket,
     agent: A,
     session: u64,
@@ -1229,6 +2201,7 @@ pub async fn relay_lanes_handover<A>(
     refine_allowed: bool,
     mut gate: Option<SignInGate>,
     mut handover: Option<HandoverRelay>,
+    grant: LaneGrant,
 ) -> RelayOutcome
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1290,6 +2263,17 @@ where
         .and_then(|handover| handover.replay.take());
     let replayed_sign_in = resend_auth.is_some();
     let mut signed_out = false;
+    // The account the service proved the Deck's password for, which the
+    // agent's one challenge may be answered with (`SignInGate::checking`).
+    let mut pending_grant: Option<(String, u32)> = None;
+    // The Deck answers once on this connection (a replayed pass already
+    // has), and with the service checking the sign-in an agent's success
+    // counts only after the service issued its grant for this attachment
+    // (shared `ConnectionSignIn`).
+    let mut connection_sign_in = arcen_session::agent_relay::ConnectionSignIn::new(
+        gate.as_ref().is_some_and(SignInGate::checks_here),
+        replayed_sign_in,
+    );
 
     let result = loop {
         tokio::select! {
@@ -1314,18 +2298,52 @@ where
                 LaneRelayEvent::Ended(terminal) => break Err(format!("lanes ended: {terminal}")),
             },
             message = deck.next() => {
-                let record = match message {
-                    None => break Ok(()),
+                let mut record = match message {
+                    None => {
+                        if let Some(gate) = gate.as_ref() {
+                            gate.deck_left(DeckLeft::Cleanly);
+                        }
+                        break Ok(());
+                    }
                     Some(Ok(record)) => record,
-                    Some(Err(exit)) => break Err(lane_exit_detail(&exit)),
+                    Some(Err(exit)) => {
+                        if let Some(gate) = gate.as_ref() {
+                            gate.deck_left(DeckLeft::Lane(arcen_transport::quic::control_lane_end(
+                                &exit,
+                            )));
+                        }
+                        break Err(lane_exit_detail(&exit));
+                    }
                 };
+                // An `auth_response` after the connection's first, or any
+                // once the Deck is attached, ends the relay and reaches no
+                // agent.
+                if is_text_type(&record, arcen_protocol::messages::AUTH_RESPONSE)
+                    && let Err(refused) = connection_sign_in.deck_answer()
+                {
+                    credentials.release();
+                    if let SessionRecord::Text(answer) = record {
+                        drop(zeroize::Zeroizing::new(answer));
+                    }
+                    tracing::warn!(target: "arcen::relay", %refused, "Deck sign-in refused");
+                    break Err(refused.to_string());
+                }
+                // The Deck's `auth_response` without its credential, when the
+                // service proved it here.
+                let mut checked_answer: Option<String> = None;
                 if let SessionRecord::Text(text) = &record {
-                    if serde_json::from_str::<serde_json::Value>(text)
-                        .ok()
-                        .and_then(|value| value.get("type")?.as_str().map(str::to_owned))
-                        .is_some_and(|kind| ServiceMessage::is_service_type(&kind))
-                    {
-                        break Err("Deck sent a service-only message".to_string());
+                    // Only the type is read: the Deck's `auth_response`
+                    // passes here, and no JSON tree of its password is built.
+                    // A message that is not a plain object (an array, a
+                    // repeated `type`) could be read by the agent as a
+                    // service message this check did not see: refused too.
+                    if deck_text_is_refused(text) {
+                        // Not a message a Deck sends: a failed sign-in, as
+                        // another message at the prompt is on every Pier.
+                        if let Some(gate) = gate.as_ref() {
+                            gate.deck_left(DeckLeft::ServiceOnlyMessage);
+                        }
+                        break Err("Deck sent a service-only or ambiguous message".to_string());
                     }
                     session_started |= is_client_hello(text);
                     if relay.is_none()
@@ -1337,16 +2355,66 @@ where
                     }
                     if relay.is_none() {
                         refine_grant |= refine_allowed && asks_for_ycbcr_refinement(text);
-                        match gate.as_mut().map_or(DeckVerdict::Forward, |gate| gate.on_deck_text(text)) {
+                        let mut verdict =
+                            gate.as_mut().map_or(DeckVerdict::Forward, |gate| gate.on_deck_text(text));
+                        if let DeckVerdict::Lookup(name) = verdict {
+                            let lookup = lookup_account(name.clone()).await;
+                            verdict = gate
+                                .as_mut()
+                                .map_or(DeckVerdict::Close, |gate| gate.after_lookup(&name, lookup));
+                        }
+                        if verdict == DeckVerdict::Check {
+                            let checked = check_sign_in(text).await;
+                            verdict = gate
+                                .as_mut()
+                                .map_or(DeckVerdict::Close, |gate| gate.after_check(checked));
+                        }
+                        match verdict {
                             DeckVerdict::Forward => {}
+                            DeckVerdict::Grant { account, uid } => {
+                                let Some(answer) = without_credential(text) else {
+                                    credentials.release();
+                                    break Ok(());
+                                };
+                                checked_answer = Some(answer);
+                                pending_grant = Some((account, uid));
+                            }
+                            DeckVerdict::Switch { uid, user } => {
+                                let Some(handover) = handover.as_ref() else {
+                                    credentials.release();
+                                    break Ok(());
+                                };
+                                // Built by the service from its own check, so
+                                // the console's agent never saw the password.
+                                // It claims no logout route: only the signed-out
+                                // session's own agent could prove one.
+                                signed_out = run_switch(
+                                    &mut deck,
+                                    handover,
+                                    session,
+                                    (uid, user, false),
+                                    deck_account_switch,
+                                )
+                                .await;
+                                break Ok(());
+                            }
                             DeckVerdict::Refuse(refusal) => {
                                 credentials.release();
                                 let _ = deck.send(SessionRecord::Text(refusal)).await;
                                 break Ok(());
                             }
-                            DeckVerdict::Close => break Ok(()),
+                            DeckVerdict::Close | DeckVerdict::Lookup(_) | DeckVerdict::Check => {
+                                credentials.release();
+                                break Ok(());
+                            }
                         }
                     }
+                }
+                if let Some(answer) = checked_answer
+                    && let SessionRecord::Text(original) =
+                        std::mem::replace(&mut record, SessionRecord::Text(answer))
+                {
+                    drop(zeroize::Zeroizing::new(original));
                 }
                 let closing = matches!(record, SessionRecord::Close(_));
                 if let Err(error) = agent_tx.send(record_message(record)).await {
@@ -1354,6 +2422,9 @@ where
                 }
                 stats.to_agent += 1;
                 if closing {
+                    if let Some(gate) = gate.as_ref() {
+                        gate.deck_left(DeckLeft::Cleanly);
+                    }
                     break Ok(());
                 }
             }
@@ -1374,6 +2445,59 @@ where
                 {
                     record = SessionRecord::Text(filled);
                 }
+                // A lane attachment is the transport's grant, which the Deck
+                // acts on as its authorization: only this relay issues one,
+                // never the agent, before or after the attachment.
+                if let SessionRecord::Text(text) = &record
+                    && arcen_protocol::lanes::may_read_as_transport_grant(text)
+                {
+                    tracing::warn!(
+                        target: "arcen::relay",
+                        "the agent sent a transport grant; refused"
+                    );
+                    break Err("the agent sent a grant only the transport issues".to_string());
+                }
+                // The agent's challenge for the sign-in the service proved
+                // goes to the service alone, and is answered once.
+                if relay.is_none()
+                    && let SessionRecord::Text(text) = &record
+                    && let Some(nonce) = grant_challenge(text)
+                {
+                    let (Some(nonce), Some((account, uid))) = (nonce, pending_grant.take()) else {
+                        break Err(
+                            "the agent asked for a sign-in grant the service did not owe it"
+                                .to_string(),
+                        );
+                    };
+                    let answer = match serde_json::to_string(&ServiceMessage::AuthGranted {
+                        grant: arcen_session::credential_route::AuthGrant::issue(
+                            account, uid, session, nonce,
+                        ),
+                    }) {
+                        Ok(answer) => answer,
+                        Err(error) => break Err(format!("sign-in grant encode: {error}")),
+                    };
+                    if let Err(error) = agent_tx
+                        .send(tokio_tungstenite::tungstenite::Message::Text(answer))
+                        .await
+                    {
+                        break Err(format!("to agent: {error}"));
+                    }
+                    connection_sign_in.grant_issued();
+                    continue;
+                }
+                // Decoded once by its type, as the Deck reads it: the grant,
+                // the admission, the throttle and the forwarding below all
+                // act on it.
+                let (claim, auth_result) = if relay.is_none() {
+                    agent_sign_in(&record)
+                } else {
+                    (AgentSignInClaim::Other, None)
+                };
+                if let Err(refused) = connection_sign_in.agent_claim(claim) {
+                    tracing::warn!(target: "arcen::relay", %refused, "agent claim refused");
+                    break Err(refused.to_string());
+                }
                 stats.to_deck += 1;
                 if relay.is_none()
                     && let (Some(handover), SessionRecord::Text(text)) = (handover.as_ref(), &record)
@@ -1384,6 +2508,25 @@ where
                     if is_text_type(&record, arcen_protocol::messages::AUTH_REQUEST)
                         && let Some(stored) = resend_auth.take()
                     {
+                        // Only the login window's agent, which runs as the
+                        // system, is given them again: a person's agent
+                        // never sees another account's credentials (#712
+                        // R5-03). The desk changed hands; the Deck starts
+                        // again.
+                        if handover.agent_uid.is_some() {
+                            drop(stored);
+                            let _ = handover
+                                .registry
+                                .handover()
+                                .login_finished(handover.connection, false);
+                            let refused = handover_refusal_result(
+                                arcen_session::session_handover::HandoverRefusal::SigningOut,
+                                deck_account_switch,
+                                None,
+                            );
+                            let _ = deck.send(SessionRecord::Text(refused)).await;
+                            break Ok(());
+                        }
                         let resend = tokio_tungstenite::tungstenite::Message::Text(
                             stored.as_str().to_owned(),
                         );
@@ -1425,7 +2568,7 @@ where
                     if is_text_type(&record, arcen_protocol::messages::AUTH_RESULT) {
                         credentials.release();
                     }
-                    if is_successful_auth_result(&record) {
+                    if claim == AgentSignInClaim::Accepted {
                         let admitted = handover
                             .registry
                             .handover()
@@ -1455,10 +2598,8 @@ where
                             .login_finished(handover.connection, false);
                     }
                 }
-                if relay.is_none()
-                    && let (Some(gate), SessionRecord::Text(text)) = (gate.as_mut(), &record)
-                {
-                    gate.on_agent_text(text);
+                if let (Some(gate), Some(result)) = (gate.as_mut(), auth_result.as_ref()) {
+                    gate.on_agent_result(result);
                 }
                 let control = match relay.as_mut() {
                     Some(relay) => match relay.route_to_deck(record) {
@@ -1474,24 +2615,47 @@ where
                         continue;
                     }
                 };
-                // The grant follows a successful `auth_result` and precedes
-                // `server_hello`, whichever the agent sends first.
-                let grant_before = relay.is_none() && is_text_type(&control, SERVER_HELLO);
-                let grant_after = relay.is_none() && is_successful_auth_result(&control);
-                if grant_before {
+                // The lanes are granted only after a successful
+                // `auth_result`, which the ledger admitted above, and before
+                // the `server_hello` that follows it. A hello before any
+                // admitted sign-in is an agent that skipped it: refused, and
+                // nothing is granted or marked attached (#712 R5-07). Only a
+                // harness relay without sign-in grants at the hello.
+                if relay.is_none() && is_text_type(&control, SERVER_HELLO) {
+                    if grant == LaneGrant::AfterSignIn {
+                        tracing::warn!(
+                            target: "arcen::relay",
+                            "the agent sent server_hello before a sign-in was admitted; refused"
+                        );
+                        break Err(
+                            "agent sent server_hello before a sign-in was admitted".to_string()
+                        );
+                    }
                     match grant_lanes(&mut deck, refine_grant).await {
                         Ok(()) => {
                             let started = PierLaneRelay::start_with(&lanes, refine_grant);
                             video_released = Some(started.video_released());
                             relay = Some(started);
+                            connection_sign_in.attach();
                             credentials.release();
-                            attached_to_desktop(handover.as_ref(), session);
                         }
                         Err(error) => break Err(error),
                     }
                 }
+                let grant_after = relay.is_none() && claim == AgentSignInClaim::Accepted;
                 let closing = matches!(control, SessionRecord::Close(_));
+                let prompt = relay.is_none()
+                    && is_text_type(&control, arcen_protocol::messages::AUTH_REQUEST);
                 if let Err(error) = deck.send(control).await {
+                    // The sign-in prompt could not reach the Deck: it left
+                    // before it was asked, as the Linux Pier records it.
+                    if relay.is_none() && let Some(gate) = gate.as_ref() {
+                        gate.deck_left(if prompt {
+                            DeckLeft::BeforePrompt
+                        } else {
+                            DeckLeft::Lane(arcen_transport::quic::ControlLaneEnd::ConnectionLost)
+                        });
+                    }
                     break Err(format!("to Deck: {error}"));
                 }
                 if closing {
@@ -1503,6 +2667,7 @@ where
                             let started = PierLaneRelay::start_with(&lanes, refine_grant);
                             video_released = Some(started.video_released());
                             relay = Some(started);
+                            connection_sign_in.attach();
                             credentials.release();
                             attached_to_desktop(handover.as_ref(), session);
                         }
@@ -1525,6 +2690,12 @@ where
             }
             _ = path_tick.tick(), if path_signal => {
                 if connection.close_reason().is_some() {
+                    // The Deck's connection ended before its lane said so.
+                    if let Some(gate) = gate.as_ref() {
+                        gate.deck_left(DeckLeft::Lane(
+                            arcen_transport::quic::ControlLaneEnd::ConnectionLost,
+                        ));
+                    }
                     break Ok(());
                 }
                 if !session_started {
@@ -1667,21 +2838,39 @@ fn account_switch_request(text: &str) -> Option<bool> {
         .map(|request| request.account_switch_v1)
 }
 
+/// The nonce of an agent's [`AgentMessage::GrantChallenge`], when `text` is
+/// one (`Some(None)`: one whose nonce is malformed).
+#[allow(
+    clippy::option_option,
+    reason = "not a challenge, and a challenge with a malformed nonce, are answered differently"
+)]
+fn grant_challenge(text: &str) -> Option<Option<arcen_session::agent_relay::IdentityNonce>> {
+    match arcen_protocol::lanes::plain_session_message::<AgentMessage>(text, |kind| {
+        kind == "grant_challenge"
+    }) {
+        Some(AgentMessage::GrantChallenge { nonce }) => {
+            Some(arcen_session::agent_relay::IdentityNonce::parse_hex(&nonce))
+        }
+        _ => None,
+    }
+}
+
 /// The agent's [`AgentMessage::SwitchCandidate`], when `text` is one.
 /// The relayed session an agent's [`AgentMessage::IncumbentCheck`] asks
 /// about, when `text` is one.
 fn incumbent_check(text: &str) -> Option<u64> {
-    if !text.contains("incumbent_check") {
-        return None;
-    }
-    match serde_json::from_str::<AgentMessage>(text) {
-        Ok(AgentMessage::IncumbentCheck { carrier }) => Some(carrier),
+    match arcen_protocol::lanes::plain_session_message::<AgentMessage>(text, |kind| {
+        kind == "incumbent_check"
+    }) {
+        Some(AgentMessage::IncumbentCheck { carrier }) => Some(carrier),
         _ => None,
     }
 }
 
 fn switch_candidate(text: &str) -> Option<(u32, String, bool)> {
-    match serde_json::from_str::<AgentMessage>(text).ok()? {
+    match arcen_protocol::lanes::plain_session_message::<AgentMessage>(text, |kind| {
+        kind == AgentMessage::SWITCH_CANDIDATE
+    })? {
         AgentMessage::SwitchCandidate {
             uid,
             user,
@@ -1690,7 +2879,8 @@ fn switch_candidate(text: &str) -> Option<(u32, String, bool)> {
         AgentMessage::Attached
         | AgentMessage::SignOutRequested { .. }
         | AgentMessage::SignInHeld { .. }
-        | AgentMessage::IncumbentCheck { .. } => None,
+        | AgentMessage::IncumbentCheck { .. }
+        | AgentMessage::GrantChallenge { .. } => None,
     }
 }
 
@@ -2178,31 +3368,65 @@ fn is_pre_attachment_control(record: &arcen_protocol::lanes::SessionRecord) -> b
 
 const SERVER_HELLO: &str = arcen_protocol::messages::SERVER_HELLO;
 
-fn text_json(
-    record: &arcen_protocol::lanes::SessionRecord,
-    msg_type: &str,
-) -> Option<serde_json::Value> {
-    let arcen_protocol::lanes::SessionRecord::Text(text) = record else {
-        return None;
-    };
-    if !text.contains(msg_type) {
-        return None;
+/// Whether the relay refuses a Deck's text instead of forwarding it: a
+/// message only the service may send, or one that is not a plain object,
+/// which the agent could read as one (shared `classify_session_text`).
+fn deck_text_is_refused(text: &str) -> bool {
+    use arcen_protocol::lanes::SessionText;
+    match arcen_protocol::lanes::classify_session_text(text) {
+        SessionText::Typed(kind) => ServiceMessage::is_service_type(&kind),
+        SessionText::NotAPlainObject => true,
+        SessionText::Untyped | SessionText::Unreadable => false,
     }
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .filter(|value| value.get("type").and_then(serde_json::Value::as_str) == Some(msg_type))
 }
 
+/// Whether `record` is a text message of `msg_type`, by its decoded type
+/// (shared `session_text_type`), never by its raw text. Only the type is
+/// read; no JSON tree of the rest is built.
 fn is_text_type(record: &arcen_protocol::lanes::SessionRecord, msg_type: &str) -> bool {
-    text_json(record, msg_type).is_some()
+    let arcen_protocol::lanes::SessionRecord::Text(text) = record else {
+        return false;
+    };
+    // A type equal to `msg_type` is written out in the text unless it uses a
+    // JSON escape: anything else is not one, and is not decoded.
+    (text.contains(msg_type) || text.contains('\\'))
+        && arcen_protocol::lanes::session_text_type(text).is_some_and(|kind| kind == msg_type)
 }
 
-/// Whether the agent accepted the Deck: the point at which the attachment's
-/// lanes are granted.
-fn is_successful_auth_result(record: &arcen_protocol::lanes::SessionRecord) -> bool {
-    text_json(record, arcen_protocol::messages::AUTH_RESULT).is_some_and(|value| {
-        value.get("success").and_then(serde_json::Value::as_bool) == Some(true)
-    })
+/// What an agent's message before the attachment claims about the sign-in
+/// (shared `AgentSignInClaim`), decoded by its type and, for an
+/// `auth_result`, read as the Deck reads it (the protocol's
+/// `read_auth_result`): its success is the point at which the attachment's
+/// lanes are granted, and one the Deck cannot read is refused. The
+/// `auth_result` so read is returned too: the throttle learns from that
+/// same reading, never from a second parse of the text (b1 re-review
+/// R4-08).
+fn agent_sign_in(
+    record: &arcen_protocol::lanes::SessionRecord,
+) -> (
+    AgentSignInClaim,
+    Option<arcen_protocol::messages::AuthResult>,
+) {
+    use arcen_protocol::lanes::SessionText;
+    let arcen_protocol::lanes::SessionRecord::Text(text) = record else {
+        return (AgentSignInClaim::Other, None);
+    };
+    match arcen_protocol::lanes::classify_session_text(text) {
+        SessionText::Typed(kind) if kind == arcen_protocol::messages::AUTH_RESULT => {
+            match arcen_protocol::messages::read_auth_result(text) {
+                Ok(result) if result.success => (AgentSignInClaim::Accepted, Some(result)),
+                Ok(result) => (AgentSignInClaim::Other, Some(result)),
+                Err(_) => (AgentSignInClaim::Malformed, None),
+            }
+        }
+        SessionText::Typed(kind) if kind == AgentMessage::SWITCH_CANDIDATE => {
+            (AgentSignInClaim::SwitchCandidate, None)
+        }
+        SessionText::NotAPlainObject => (AgentSignInClaim::Ambiguous, None),
+        SessionText::Typed(_) | SessionText::Untyped | SessionText::Unreadable => {
+            (AgentSignInClaim::Other, None)
+        }
+    }
 }
 
 fn message_record(
@@ -2255,10 +3479,8 @@ fn lane_exit_detail(exit: &arcen_transport::quic::LaneExit) -> String {
 /// Whether a Deck text message is a `client_hello`.
 fn is_client_hello(text: &str) -> bool {
     text.contains(arcen_protocol::messages::CLIENT_HELLO)
-        && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
-            value.get("type").and_then(serde_json::Value::as_str)
-                == Some(arcen_protocol::messages::CLIENT_HELLO)
-        })
+        && arcen_protocol::lanes::session_text_type(text)
+            .is_some_and(|kind| kind == arcen_protocol::messages::CLIENT_HELLO)
 }
 
 /// Which agent executable the service accepts.
@@ -2283,6 +3505,19 @@ pub fn expected_agent_program(service_executable: &Path) -> Option<PathBuf> {
             .parent()?
             .join("Arcen Agent Helper.app/Contents/MacOS/arcen-agent-helper"),
     )
+}
+
+/// Tells an agent that is not the installed Agent Helper so, and returns
+/// the error that names why (`detail`, never sent).
+async fn refuse_untrusted(stream: &mut UnixStream, detail: String) -> RelayError {
+    let _ = write_line(
+        stream,
+        &ServiceMessage::Refused {
+            reason: "only the installed Arcen Agent Helper may serve a desktop".to_owned(),
+        },
+    )
+    .await;
+    RelayError::Untrusted(detail)
 }
 
 /// The executable a process is running.
@@ -2343,11 +3578,15 @@ pub async fn park(
         )));
     }
     write_line(&mut stream, &AgentRegistration::new(kind, crate::VERSION)).await?;
-    match read_service_message(&mut stream).await? {
+    match registration_answer(&mut stream).await? {
         ServiceMessage::Registered { .. } => {}
+        ServiceMessage::ProveIdentity { .. } => {
+            return Err(RelayError::Protocol("asked to prove twice".to_owned()));
+        }
         ServiceMessage::PathSignal { .. }
         | ServiceMessage::VideoReleased { .. }
-        | ServiceMessage::IncumbentProof { .. } => {}
+        | ServiceMessage::IncumbentProof { .. }
+        | ServiceMessage::AuthGranted { .. } => {}
         ServiceMessage::Refused { reason } => return Err(RelayError::Refused(reason)),
         ServiceMessage::Attach { .. }
         | ServiceMessage::SignOut { .. }
@@ -2358,12 +3597,17 @@ pub async fn park(
         }
     }
     match read_service_message(&mut stream).await? {
-        ServiceMessage::Attach { peer, session } => {
+        ServiceMessage::Attach {
+            peer,
+            session,
+            checks_sign_in,
+        } => {
             write_line(&mut stream, &AgentMessage::Attached).await?;
             Ok(AttachedDeck {
                 stream,
                 peer,
                 session,
+                checks_sign_in,
             })
         }
         ServiceMessage::SignOut { session } => {
@@ -2391,9 +3635,32 @@ pub async fn park(
         ServiceMessage::IncumbentProof { .. } => Err(RelayError::Protocol(
             "received an incumbent proof before Deck attachment".to_owned(),
         )),
+        ServiceMessage::AuthGranted { .. } => Err(RelayError::Protocol(
+            "received a sign-in grant before Deck attachment".to_owned(),
+        )),
         ServiceMessage::Registered { .. } => {
             Err(RelayError::Protocol("registered twice".to_owned()))
         }
+        ServiceMessage::ProveIdentity { .. } => Err(RelayError::Protocol(
+            "asked to prove its identity after registering".to_owned(),
+        )),
+    }
+}
+
+/// The service's answer to this agent's registration line. When the
+/// service asks for an identity proof first, it is made over Mach
+/// (`crate::agent_identity::prove`) and the answer after it is returned.
+async fn registration_answer(stream: &mut UnixStream) -> Result<ServiceMessage, RelayError> {
+    match read_service_message(stream).await? {
+        ServiceMessage::ProveIdentity { nonce } => {
+            let nonce = arcen_session::agent_relay::IdentityNonce::parse_hex(&nonce)
+                .ok_or_else(|| RelayError::Protocol("malformed identity challenge".to_owned()))?;
+            crate::agent_identity::prove(nonce)
+                .await
+                .map_err(RelayError::Untrusted)?;
+            read_service_message(stream).await
+        }
+        other => Ok(other),
     }
 }
 
@@ -2406,6 +3673,10 @@ pub struct AttachedDeck {
     pub peer: String,
     /// The session id the service assigned, which the audio side channel names.
     pub session: u64,
+    /// The service checks this Deck's password and answers a challenge with
+    /// a grant instead of relaying the credential
+    /// (`ServiceMessage::Attach::checks_sign_in`).
+    pub checks_sign_in: bool,
 }
 
 /// Opens the audio side channel for an attached session.
@@ -2435,11 +3706,15 @@ pub async fn open_audio_channel(
         &AgentRegistration::audio_channel(kind, crate::VERSION, session),
     )
     .await?;
-    match read_service_message(&mut stream).await? {
+    match registration_answer(&mut stream).await? {
         ServiceMessage::Registered { .. } => Ok(stream),
+        ServiceMessage::ProveIdentity { .. } => {
+            Err(RelayError::Protocol("asked to prove twice".to_owned()))
+        }
         ServiceMessage::PathSignal { .. }
         | ServiceMessage::VideoReleased { .. }
-        | ServiceMessage::IncumbentProof { .. } => Ok(stream),
+        | ServiceMessage::IncumbentProof { .. }
+        | ServiceMessage::AuthGranted { .. } => Ok(stream),
         ServiceMessage::Refused { reason } => Err(RelayError::Refused(reason)),
         ServiceMessage::Attach { .. }
         | ServiceMessage::SignOut { .. }
@@ -2489,6 +3764,81 @@ async fn read_service_message(stream: &mut UnixStream) -> Result<ServiceMessage,
 mod tests {
     use super::*;
 
+    fn agent_sign_in_claim(record: &arcen_protocol::lanes::SessionRecord) -> AgentSignInClaim {
+        agent_sign_in(record).0
+    }
+
+    /// An agent's message read as the relay reads it: decoded once, and
+    /// that reading handed to the gate.
+    fn agent_says(gate: &mut SignInGate, text: &str) {
+        let record = arcen_protocol::lanes::SessionRecord::Text(text.to_owned());
+        if let (_, Some(result)) = agent_sign_in(&record) {
+            gate.on_agent_result(&result);
+        }
+    }
+
+    /// What the relay refuses from a Deck: the service's own messages, and
+    /// any message that is not a plain object, which the agent could read
+    /// as one of them.
+    #[test]
+    fn a_deck_message_that_is_not_a_plain_object_is_refused() {
+        for refused in [
+            r#"{"type":"video_released","session":1,"released":9}"#,
+            r#"{"type":"health_ping","type":"video_released","released":9}"#,
+            r#"{"type":"health_ping","t\u0079pe":"path_signal"}"#,
+            r#"["video_released",1,9]"#,
+            r#""path_signal""#,
+        ] {
+            assert!(deck_text_is_refused(refused), "{refused}");
+        }
+        for forwarded in [
+            r#"{"type":"health_ping","sequence":1}"#,
+            r#"{"type":"auth_response","username":"a","credential":"path_signal"}"#,
+            r#"{"no_type":1}"#,
+            "not json",
+        ] {
+            assert!(!deck_text_is_refused(forwarded), "{forwarded}");
+        }
+    }
+
+    /// The relay reads a Deck's messages, its `auth_response` with the
+    /// password among them, by their type alone (shared
+    /// `session_text_type`): no JSON tree of any message is built outside
+    /// these tests (#740 review).
+    #[test]
+    fn the_relay_reads_messages_by_type_without_a_json_tree() {
+        let source = include_str!("relay.rs");
+        let production = &source[..source
+            .find("#[cfg(test)]\n#[allow(clippy::expect_used")
+            .unwrap()];
+        assert!(!production.contains("serde_json::Value"));
+        let record = |text: &str| arcen_protocol::lanes::SessionRecord::Text(text.to_owned());
+        assert_eq!(
+            agent_sign_in_claim(&record(
+                r#"{"type":"auth_result","success":true,"message":"Authenticated"}"#
+            )),
+            AgentSignInClaim::Accepted
+        );
+        assert_eq!(
+            agent_sign_in_claim(&record(
+                r#"{"type":"auth_result","success":false,"message":"no"}"#
+            )),
+            AgentSignInClaim::Other
+        );
+        assert_eq!(
+            agent_sign_in_claim(&record(r#"{"type":"server_hello","success":true}"#)),
+            AgentSignInClaim::Other
+        );
+        assert!(is_text_type(
+            &record(r#"{"credential":"auth_request","type":"auth_request"}"#),
+            arcen_protocol::messages::AUTH_REQUEST
+        ));
+        assert!(!is_text_type(
+            &record(r#"{"type":"auth_response","credential":"auth_request"}"#),
+            arcen_protocol::messages::AUTH_REQUEST
+        ));
+    }
+
     #[test]
     fn the_service_throttles_sign_ins_across_every_agent_it_relays_to() {
         let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
@@ -2513,11 +3863,11 @@ mod tests {
         for _ in 0..policy.free_failures {
             let mut gate = SignInGate::new(throttle, Some(source));
             assert_eq!(gate.on_deck_text(ask), DeckVerdict::Forward);
-            gate.on_agent_text(&refused);
+            agent_says(&mut gate, &refused);
         }
         let mut gate = SignInGate::new(throttle, Some(source));
         assert_eq!(gate.on_deck_text(ask), DeckVerdict::Forward);
-        gate.on_agent_text(&refused);
+        agent_says(&mut gate, &refused);
         // Backing off now: refused by the service, from another address too
         // (the account is a key of its own), without reaching an agent.
         let other: std::net::IpAddr = "203.0.113.8".parse().unwrap();
@@ -2535,6 +3885,30 @@ mod tests {
             refusal.message,
             arcen_session::auth_throttle::THROTTLED_MESSAGE
         );
+        // A refusal with a field twice is read once, as the Deck and the
+        // admission read it (the last value): the throttle counts the
+        // refusal the agent's admission saw (b1 re-review R4-08).
+        let twice: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(Box::new(
+            arcen_session::auth_throttle::HostAuthThrottle::default(),
+        ));
+        let duplicated = format!(
+            r#"{{"type":"auth_result","success":true,"message":"Authenticated","success":false,"message":"{}"}}"#,
+            crate::auth::AuthFailure::InvalidCredentials
+        );
+        let record = arcen_protocol::lanes::SessionRecord::Text(duplicated.clone());
+        assert_eq!(agent_sign_in_claim(&record), AgentSignInClaim::Other);
+        for _ in 0..=policy.free_failures {
+            let mut gate = SignInGate::new(twice, Some(source));
+            assert_eq!(gate.on_deck_text(ask), DeckVerdict::Forward);
+            agent_says(&mut gate, &duplicated);
+        }
+        assert!(
+            matches!(
+                SignInGate::new(twice, Some(other)).on_deck_text(ask),
+                DeckVerdict::Refuse(_)
+            ),
+            "the duplicated refusals were counted"
+        );
         // One sign-in per connection: a second ends the relay.
         let fresh: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(Box::new(
             arcen_session::auth_throttle::HostAuthThrottle::default(),
@@ -2542,6 +3916,520 @@ mod tests {
         let mut gate = SignInGate::new(fresh, Some(source));
         assert_eq!(gate.on_deck_text(ask), DeckVerdict::Forward);
         assert_eq!(gate.on_deck_text(ask), DeckVerdict::Close);
+    }
+
+    /// A person's agent is never handed another account's credential
+    /// (#712 R5-03): the service refuses it, naming no one before a
+    /// password is proved (#921), and the record names the same
+    /// fact. Its exact short name is forwarded at once; any other name (its
+    /// short name in another case, its full name, an alias) only once the
+    /// directory says it is that account, so a full name that is another
+    /// account's short name, or that two accounts share, is refused when it
+    /// resolves elsewhere. The login window's agent is given any account's.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_persons_agent_is_given_only_its_own_accounts_credential() {
+        use arcen_session::credential_route::AccountLookup;
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        let source: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let alice = || Some(ServedBy::new(501, Some("alice".to_owned())));
+        let ask = |username: &str| {
+            format!(
+                r#"{{"type":"auth_response","method":"pam","username":"{username}","credential":"secret","screen_width":1,"screen_height":1}}"#
+            )
+        };
+        let refusal = |verdict: DeckVerdict| match verdict {
+            DeckVerdict::Refuse(text) => {
+                serde_json::from_str::<arcen_protocol::messages::AuthResult>(&text)
+                    .unwrap()
+                    .message
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+
+        let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+        assert_eq!(gate.on_deck_text(&ask("alice")), DeckVerdict::Forward);
+        // Her short name in another case, or her full name: forwarded once
+        // the directory resolves it to her.
+        for own in ["ALICE", "Alice Example"] {
+            let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+            assert_eq!(
+                gate.on_deck_text(&ask(own)),
+                DeckVerdict::Lookup(own.to_owned())
+            );
+            assert_eq!(
+                gate.after_lookup(own, AccountLookup::Found(501)),
+                DeckVerdict::Forward
+            );
+        }
+        // Her full name is "bob", another account's short name; or a full
+        // name two accounts share; or a look-alike of her name (the Kelvin
+        // sign folds to "k"): refused unless the directory resolves it to
+        // her, and nothing is forwarded.
+        let kim = || Some(ServedBy::new(501, Some("kim".to_owned())));
+        for (served, claimed, lookup) in [
+            (alice(), "bob", AccountLookup::Found(502)),
+            (alice(), "John Smith", AccountLookup::Found(502)),
+            (kim(), "\u{212A}im", AccountLookup::NotFound),
+        ] {
+            let mut gate = SignInGate::new(throttle, Some(source)).serving(served);
+            assert_eq!(
+                gate.on_deck_text(&ask(claimed)),
+                DeckVerdict::Lookup(claimed.to_owned())
+            );
+            assert!(
+                matches!(gate.after_lookup(claimed, lookup), DeckVerdict::Refuse(_)),
+                "{claimed}"
+            );
+        }
+        for anyone in ["bob", ""] {
+            let mut gate = SignInGate::new(throttle, Some(source));
+            assert_eq!(gate.on_deck_text(&ask(anyone)), DeckVerdict::Forward);
+        }
+
+        // Another account: the directory is asked, and its answer refuses
+        // without forwarding, naming no one before a password is proved.
+        let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+        let progress = gate.progress();
+        assert_eq!(
+            gate.on_deck_text(&ask("bob")),
+            DeckVerdict::Lookup("bob".to_owned())
+        );
+        let message = refusal(gate.after_lookup("bob", AccountLookup::Found(502)));
+        assert_eq!(message, crate::console::other_user_refusal(None));
+        assert_eq!(
+            progress.get(),
+            SignInProgress::Refused(crate::auth::AuthFailure::NotConsoleOwner)
+        );
+        assert_eq!(
+            before_sign_in_record(progress.get(), Some(DeckLeft::Cleanly), None),
+            Some(BeforeSignIn::Failed("authenticate", "not_console_owner"))
+        );
+        // A second sign-in on the connection still ends the relay.
+        assert_eq!(gate.on_deck_text(&ask("alice")), DeckVerdict::Close);
+
+        // No such account reads the same as another account's.
+        let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+        assert!(matches!(
+            gate.on_deck_text(&ask("nobody")),
+            DeckVerdict::Lookup(_)
+        ));
+        assert_eq!(
+            refusal(gate.after_lookup("nobody", AccountLookup::NotFound)),
+            message
+        );
+
+        // An alias of the served account is forwarded.
+        let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+        assert!(matches!(
+            gate.on_deck_text(&ask("al")),
+            DeckVerdict::Lookup(_)
+        ));
+        assert_eq!(
+            gate.after_lookup("al", AccountLookup::Found(501)),
+            DeckVerdict::Forward
+        );
+        assert_eq!(gate.progress().get(), SignInProgress::Answered);
+
+        // A directory that did not answer: refused, as a check that could
+        // not be made.
+        let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+        let progress = gate.progress();
+        assert!(matches!(
+            gate.on_deck_text(&ask("bob")),
+            DeckVerdict::Lookup(_)
+        ));
+        assert_eq!(
+            refusal(gate.after_lookup("bob", AccountLookup::Unavailable)),
+            arcen_session::credential_check::SIGN_IN_SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            before_sign_in_record(progress.get(), None, None),
+            Some(BeforeSignIn::Failed(
+                "credential_verification",
+                "sign_in_service_unavailable"
+            ))
+        );
+
+        // A name longer than any account's: refused as a wrong password
+        // before it is looked up or remembered, by any agent's gate
+        // (#712 R1-02).
+        let long = "a".repeat(arcen_session::auth_throttle::MAX_ACCOUNT_NAME_BYTES + 1);
+        for served in [alice(), None] {
+            let mut gate = SignInGate::new(throttle, Some(source)).serving(served);
+            let progress = gate.progress();
+            assert_eq!(
+                refusal(gate.on_deck_text(&ask(&long))),
+                crate::auth::AuthFailure::InvalidCredentials.to_string()
+            );
+            assert_eq!(
+                progress.get(),
+                SignInProgress::Refused(crate::auth::AuthFailure::InvalidCredentials)
+            );
+            assert!(gate.attempt.is_none());
+        }
+
+        // No name: refused as a wrong password, without forwarding.
+        let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+        assert_eq!(
+            refusal(gate.on_deck_text(&ask(""))),
+            crate::auth::AuthFailure::InvalidCredentials.to_string()
+        );
+    }
+
+    /// Before a password is proved, a refusal names no one: not the
+    /// console owner, and not whether the name is an account (#921).
+    #[test]
+    fn an_unproved_sign_in_is_not_told_who_holds_the_console() {
+        use arcen_session::credential_route::AccountLookup;
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        let source: std::net::IpAddr = "203.0.113.12".parse().unwrap();
+        let mut answers = Vec::new();
+        for (claimed, lookup) in [
+            ("bob", AccountLookup::Found(502)),
+            ("nobody", AccountLookup::NotFound),
+        ] {
+            let mut gate = SignInGate::new(throttle, Some(source))
+                .serving(Some(ServedBy::new(501, Some("alice".to_owned()))));
+            let ask = format!(
+                r#"{{"type":"auth_response","method":"pam","username":"{claimed}","credential":"wrong","screen_width":1,"screen_height":1}}"#
+            );
+            assert_eq!(
+                gate.on_deck_text(&ask),
+                DeckVerdict::Lookup(claimed.to_owned())
+            );
+            let DeckVerdict::Refuse(text) = gate.after_lookup(claimed, lookup) else {
+                panic!("{claimed} was not refused");
+            };
+            let message = serde_json::from_str::<arcen_protocol::messages::AuthResult>(&text)
+                .unwrap()
+                .message;
+            assert!(!message.contains("alice"), "{message}");
+            answers.push(message);
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
+
+    /// The directory is asked off the runtime, and says whose a name is.
+    /// With `platform.service_checks_sign_in`, a signed-in account's agent
+    /// is never relayed a credential: the service checks it, relays the
+    /// answer without it and owes the agent one grant; another proved
+    /// account goes to the hand-over, and the login window's agent is still
+    /// given the credential (#712 R5-03).
+    #[test]
+    fn a_checking_gate_proves_the_password_and_grants_instead_of_forwarding() {
+        use crate::auth::{AuthFailure, Authenticated};
+        use arcen_session::credential_route::AccountLookup;
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        let source: std::net::IpAddr = "203.0.113.11".parse().unwrap();
+        let alice = || Some(ServedBy::new(501, Some("alice".to_owned())));
+        let ask = |username: &str, switch: bool| {
+            format!(
+                r#"{{"type":"auth_response","method":"pam","username":"{username}","credential":"secret","screen_width":1,"screen_height":1,"account_switch_v1":{switch}}}"#
+            )
+        };
+        let proved = |user: &str, uid| -> Result<Authenticated, AuthFailure> {
+            Ok(Authenticated {
+                user: user.to_owned(),
+                uid: Some(uid),
+            })
+        };
+        let checking = |served| {
+            SignInGate::new(throttle, Some(source))
+                .serving(served)
+                .checking(true, true)
+        };
+
+        // Her own account: checked here, then granted.
+        let mut gate = checking(alice());
+        assert_eq!(gate.on_deck_text(&ask("alice", false)), DeckVerdict::Check);
+        assert_eq!(
+            gate.after_check(proved("alice", 501)),
+            DeckVerdict::Grant {
+                account: "alice".to_owned(),
+                uid: 501,
+            }
+        );
+        assert!(gate.attempt.is_none(), "the throttle learnt the answer");
+        assert_eq!(gate.progress().get(), SignInProgress::Answered);
+
+        // A wrong password is refused and recorded by the service.
+        let mut gate = checking(alice());
+        let progress = gate.progress();
+        assert_eq!(gate.on_deck_text(&ask("alice", false)), DeckVerdict::Check);
+        assert!(matches!(
+            gate.after_check(Err(AuthFailure::InvalidCredentials)),
+            DeckVerdict::Refuse(_)
+        ));
+        assert_eq!(
+            progress.get(),
+            SignInProgress::Refused(AuthFailure::InvalidCredentials)
+        );
+
+        // Another account, from a Deck that can confirm a change: proved
+        // here, then the hand-over; never forwarded.
+        let mut gate = checking(alice());
+        assert_eq!(
+            gate.on_deck_text(&ask("bob", true)),
+            DeckVerdict::Lookup("bob".to_owned())
+        );
+        assert_eq!(
+            gate.after_lookup("bob", AccountLookup::Found(502)),
+            DeckVerdict::Check
+        );
+        assert_eq!(
+            gate.after_check(proved("bob", 502)),
+            DeckVerdict::Switch {
+                uid: 502,
+                user: "bob".to_owned(),
+            }
+        );
+        // From a Deck that cannot, it is refused unchecked, as before.
+        let mut gate = checking(alice());
+        assert!(matches!(
+            gate.on_deck_text(&ask("bob", false)),
+            DeckVerdict::Lookup(_)
+        ));
+        assert!(matches!(
+            gate.after_lookup("bob", AccountLookup::Found(502)),
+            DeckVerdict::Refuse(_)
+        ));
+        // A proved account that is neither, or whose uid is unknown: told
+        // the screen is someone else's, only after the password.
+        let mut gate = SignInGate::new(throttle, Some(source))
+            .serving(alice())
+            .checking(true, false);
+        assert_eq!(gate.on_deck_text(&ask("alice", true)), DeckVerdict::Check);
+        assert!(matches!(
+            gate.after_check(proved("bob", 502)),
+            DeckVerdict::Refuse(_)
+        ));
+        let mut gate = checking(alice());
+        assert_eq!(gate.on_deck_text(&ask("alice", false)), DeckVerdict::Check);
+        assert!(matches!(
+            gate.after_check(Ok(Authenticated {
+                user: "alice".to_owned(),
+                uid: None,
+            })),
+            DeckVerdict::Refuse(_)
+        ));
+
+        // The login window's agent is still given the credential; a gate
+        // that does not check forwards as before.
+        assert_eq!(
+            checking(None).on_deck_text(&ask("bob", true)),
+            DeckVerdict::Forward
+        );
+        assert_eq!(
+            SignInGate::new(throttle, Some(source))
+                .serving(alice())
+                .on_deck_text(&ask("alice", false)),
+            DeckVerdict::Forward
+        );
+    }
+
+    #[test]
+    fn a_checked_answer_reaches_the_agent_without_its_credential() {
+        let ask = r#"{"type":"auth_response","method":"pam","username":"alice","credential":"secret","screen_width":1920,"screen_height":1080,"account_switch_v1":true}"#;
+        let relayed = without_credential(ask).expect("re-encoded");
+        assert!(!relayed.contains("secret"), "{relayed}");
+        let read = arcen_protocol::messages::read_auth_response(&relayed).expect("an answer");
+        assert_eq!(read.username, "alice");
+        assert!(read.credential.is_empty());
+        assert_eq!((read.screen_width, read.screen_height), (1920, 1080));
+        assert!(read.account_switch_v1);
+        assert_eq!(without_credential(r#"{"type":"client_hello"}"#), None);
+    }
+
+    /// An `auth_response` whose account the gate cannot read is refused by
+    /// the service and never forwarded with its credential, whichever agent
+    /// it would reach and whether or not the service checks the password
+    /// (b1 review B-03). Other messages still pass.
+    #[test]
+    fn an_unreadable_sign_in_is_refused_and_never_forwarded() {
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        let source: std::net::IpAddr = "203.0.113.12".parse().unwrap();
+        let alice = || Some(ServedBy::new(501, Some("alice".to_owned())));
+        for malformed in [
+            r#"{"type":"auth_response","method":"pam","username":7,"credential":"secret"}"#,
+            r#"{"type":"auth_response","method":"pam","username":"bob","credential":"secret","account_switch_v1":"yes"}"#,
+            r#"{"type":"auth\u005fresponse","method":"pam","username":["bob"],"credential":"secret"}"#,
+        ] {
+            for (served, checks) in [(alice(), false), (alice(), true), (None, false)] {
+                let mut gate = SignInGate::new(throttle, Some(source))
+                    .serving(served)
+                    .checking(checks, true);
+                let progress = gate.progress();
+                let DeckVerdict::Refuse(refusal) = gate.on_deck_text(malformed) else {
+                    panic!("{malformed} was not refused (checks {checks})");
+                };
+                assert!(!refusal.contains("secret"));
+                assert_eq!(
+                    progress.get(),
+                    SignInProgress::Refused(crate::auth::AuthFailure::InvalidCredentials)
+                );
+                assert_eq!(gate.on_deck_text(malformed), DeckVerdict::Close);
+            }
+        }
+        let mut gate = SignInGate::new(throttle, Some(source)).serving(alice());
+        for other in [
+            r#"{"type":"health_ping","username":7}"#,
+            r#"{"no_type":1}"#,
+            "not json",
+        ] {
+            assert_eq!(gate.on_deck_text(other), DeckVerdict::Forward, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_an_agents_grant_challenge_is_read_as_one() {
+        let nonce = arcen_session::agent_relay::IdentityNonce::from_bytes([3; 16]);
+        let challenge = serde_json::to_string(&AgentMessage::GrantChallenge {
+            nonce: nonce.to_hex(),
+        })
+        .unwrap();
+        assert_eq!(grant_challenge(&challenge), Some(Some(nonce)));
+        let malformed = serde_json::to_string(&AgentMessage::GrantChallenge {
+            nonce: "nope".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(grant_challenge(&malformed), Some(None));
+        assert_eq!(grant_challenge(r#"{"type":"auth_result"}"#), None);
+        // The grant is the service's alone: a Deck that sends one is refused.
+        assert!(ServiceMessage::is_service_type("auth_granted"));
+    }
+
+    #[tokio::test]
+    async fn the_directory_says_whose_a_claimed_name_is() {
+        use arcen_session::credential_route::AccountLookup;
+        assert_eq!(
+            lookup_account("root".to_owned()).await,
+            AccountLookup::Found(0)
+        );
+        // The directory resolves another case and the full name itself, so
+        // the gate need not fold or match them.
+        assert_eq!(
+            lookup_account("ROOT".to_owned()).await,
+            AccountLookup::Found(0)
+        );
+        assert_eq!(
+            lookup_account("System Administrator".to_owned()).await,
+            AccountLookup::Found(0)
+        );
+        assert_eq!(
+            lookup_account("arcen-no-such-account-r5-03".to_owned()).await,
+            AccountLookup::NotFound
+        );
+    }
+
+    /// How far a relayed Deck got, and how its side ended, decide the one
+    /// record the service owes (#632 B3), as the Linux Pier records them:
+    /// an orderly close while QUIC is still closing is a client that closed.
+    #[test]
+    fn the_service_records_a_deck_that_did_not_sign_in_once_as_linux_does() {
+        use arcen_telemetry::lifecycle_fields::PreauthEnd;
+        use arcen_transport::quic::ControlLaneEnd;
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        let source: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let mut gate = SignInGate::new(throttle, Some(source));
+        let progress = gate.progress();
+        assert_eq!(progress.get(), SignInProgress::Unanswered);
+        assert_eq!(progress.deck_left(), None);
+        let unanswered = SignInProgress::Unanswered;
+        assert_eq!(
+            before_sign_in_record(unanswered, Some(DeckLeft::Cleanly), None),
+            Some(BeforeSignIn::Departed(
+                "await_auth_response",
+                PreauthEnd::ClientClosed
+            )),
+            "an orderly close at the prompt, QUIC still closing"
+        );
+        assert_eq!(
+            before_sign_in_record(
+                unanswered,
+                Some(DeckLeft::Lane(ControlLaneEnd::ConnectionLost)),
+                Some(&quinn::ConnectionError::TimedOut)
+            ),
+            Some(BeforeSignIn::Departed(
+                "await_auth_response",
+                PreauthEnd::ConnectionLost
+            ))
+        );
+        assert_eq!(
+            before_sign_in_record(
+                unanswered,
+                Some(DeckLeft::BeforePrompt),
+                Some(&quinn::ConnectionError::TimedOut)
+            ),
+            Some(BeforeSignIn::Departed(
+                "send_auth_request",
+                PreauthEnd::ConnectionLost
+            )),
+            "the prompt could not be sent: the Deck had gone"
+        );
+        assert_eq!(
+            before_sign_in_record(unanswered, Some(DeckLeft::ServiceOnlyMessage), None),
+            Some(BeforeSignIn::Failed(
+                "await_auth_response",
+                "protocol_error"
+            )),
+            "a service-only message from the Deck is a failed sign-in, never silence"
+        );
+        assert_eq!(
+            before_sign_in_record(
+                unanswered,
+                Some(DeckLeft::Lane(ControlLaneEnd::Malformed)),
+                Some(&quinn::ConnectionError::Reset)
+            ),
+            Some(BeforeSignIn::Failed(
+                "await_auth_response",
+                "protocol_error"
+            )),
+            "no session record is a failed sign-in even once the connection closed"
+        );
+        assert_eq!(
+            before_sign_in_record(
+                unanswered,
+                Some(DeckLeft::Lane(ControlLaneEnd::Failed)),
+                None
+            ),
+            Some(BeforeSignIn::Failed(
+                "await_auth_response",
+                "transport_error"
+            ))
+        );
+        assert_eq!(
+            before_sign_in_record(unanswered, None, Some(&quinn::ConnectionError::TimedOut)),
+            None,
+            "the agent's side ended first: the agent records it"
+        );
+        gate.deck_left(DeckLeft::Lane(ControlLaneEnd::Malformed));
+        assert_eq!(
+            progress.deck_left(),
+            Some(DeckLeft::Lane(ControlLaneEnd::Malformed))
+        );
+        let ask = r#"{"type":"auth_response","method":"pam","username":"u","credential":"c","screen_width":1,"screen_height":1}"#;
+        assert_eq!(gate.on_deck_text(ask), DeckVerdict::Forward);
+        assert_eq!(progress.get(), SignInProgress::Answered);
+        assert_eq!(
+            before_sign_in_record(progress.get(), Some(DeckLeft::Cleanly), None),
+            None,
+            "a Deck that answered is the agent's to record"
+        );
+        assert_eq!(
+            before_sign_in_record(SignInProgress::Throttled, None, None),
+            Some(BeforeSignIn::Throttled)
+        );
     }
 
     #[test]
@@ -2721,7 +4609,7 @@ mod tests {
     }
 
     async fn lane_rig_with(name: &str, path_signal: bool) -> LaneRig {
-        lane_rig_relayed(name, path_signal, None).await
+        lane_rig_relayed(name, path_signal, None, None).await
     }
 
     /// [`lane_rig_with`], relayed as the service relays a Deck: as
@@ -2730,6 +4618,30 @@ mod tests {
         name: &str,
         path_signal: bool,
         relayed: Option<(Arc<AgentRegistry>, u64)>,
+        gate: Option<SignInGate>,
+    ) -> LaneRig {
+        let relayed = relayed.map(|(registry, session)| {
+            (
+                session,
+                HandoverRelay {
+                    registry,
+                    agent_uid: None,
+                    connection: session,
+                    peer: "203.0.113.7:50000".to_owned(),
+                    replay: None,
+                },
+            )
+        });
+        lane_rig_handover(name, path_signal, relayed, gate).await
+    }
+
+    /// [`lane_rig_relayed`], with the service's whole part in a change of
+    /// account: the agent's account and any credentials given again.
+    async fn lane_rig_handover(
+        name: &str,
+        path_signal: bool,
+        relayed: Option<(u64, HandoverRelay)>,
+        gate: Option<SignInGate>,
     ) -> LaneRig {
         use arcen_protocol::lanes::LaneEndpoint;
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -2790,9 +4702,10 @@ mod tests {
         let (agent_end, relay_end) = tokio::io::duplex(64 * 1024);
         match relayed {
             None => {
-                tokio::spawn(relay_lanes(pier, relay_end, 1, None, path_signal, false));
+                let relay = relay_lanes_gated(pier, relay_end, 1, None, path_signal, false, gate);
+                tokio::spawn(relay);
             }
-            Some((registry, session)) => {
+            Some((session, handover)) => {
                 tokio::spawn(async move {
                     let _ = relay_lanes_handover(
                         pier,
@@ -2801,14 +4714,8 @@ mod tests {
                         None,
                         path_signal,
                         false,
-                        None,
-                        Some(HandoverRelay {
-                            registry,
-                            agent_uid: None,
-                            connection: session,
-                            peer: "203.0.113.7:50000".to_owned(),
-                            replay: None,
-                        }),
+                        gate,
+                        Some(handover),
                     )
                     .await;
                 });
@@ -2827,6 +4734,32 @@ mod tests {
             _endpoints: (listener, client),
             dir,
         }
+    }
+
+    /// The Deck answers the sign-in, and the agent reads the answer.
+    async fn deck_answers(rig: &mut LaneRig) {
+        use futures_util::StreamExt as _;
+        rig.deck_control
+            .sender
+            .send(arcen_transport::quic::session_record_bytes(
+                &arcen_protocol::lanes::SessionRecord::Text(
+                    r#"{"type":"auth_response","method":"pam","username":"alice","credential":"secret","screen_width":1,"screen_height":1}"#
+                        .to_owned(),
+                ),
+            ))
+            .await
+            .expect("auth_response");
+        let answer = tokio::time::timeout(Duration::from_secs(5), rig.agent.next())
+            .await
+            .expect("in time");
+        assert!(
+            matches!(
+                &answer,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))
+                    if text.contains("auth_response")
+            ),
+            "{answer:?}"
+        );
     }
 
     async fn deck_text(rig: &mut LaneRig) -> String {
@@ -2862,6 +4795,465 @@ mod tests {
         frame
     }
 
+    /// Every Deck-side end the relay can note survives its stored code and,
+    /// before an answer, is recorded: none is silent.
+    #[test]
+    fn every_deck_side_end_before_an_answer_is_recorded() {
+        use arcen_transport::quic::ControlLaneEnd;
+        for left in [
+            DeckLeft::Cleanly,
+            DeckLeft::Lane(ControlLaneEnd::ConnectionLost),
+            DeckLeft::Lane(ControlLaneEnd::Malformed),
+            DeckLeft::Lane(ControlLaneEnd::Failed),
+            DeckLeft::BeforePrompt,
+            DeckLeft::ServiceOnlyMessage,
+        ] {
+            assert_eq!(DeckLeft::of(left.code()), Some(left));
+            assert!(
+                before_sign_in_record(SignInProgress::Unanswered, Some(left), None).is_some(),
+                "{left:?}"
+            );
+        }
+    }
+
+    /// Every way the Deck's side ends the relay before an answer leaves a
+    /// record: a service-only message from an unauthenticated Deck ends its
+    /// sign-in as a failed one, never silently (#632 B3). A message the
+    /// agent could read as a service message although its type is not one
+    /// (a repeated `type`, whose last one a JSON tree keeps; an array, which
+    /// a tagged enum reads by its first element) is refused the same way,
+    /// and the agent never sees any of them (#753 review).
+    #[tokio::test]
+    async fn a_deck_that_sends_a_service_only_message_before_signing_in_is_recorded() {
+        use arcen_protocol::lanes::SessionRecord;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        for (name, forged) in [
+            ("service-only", r#"{"type":"path_signal","session":1}"#),
+            (
+                "service-duplicate",
+                r#"{"type":"health_ping","type":"video_released","session":1,"released":99}"#,
+            ),
+            ("service-array", r#"["video_released",1,99]"#),
+        ] {
+            let gate = SignInGate::new(throttle, Some("203.0.113.10".parse().unwrap()));
+            let progress = gate.progress();
+            let mut rig = lane_rig_relayed(name, false, None, Some(gate)).await;
+            rig.agent
+                .send(Message::Text(
+                    r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+                ))
+                .await
+                .expect("auth_request");
+            assert!(deck_text(&mut rig).await.contains("auth_request"));
+            rig.deck_control
+                .sender
+                .send(arcen_transport::quic::session_record_bytes(
+                    &SessionRecord::Text(forged.to_owned()),
+                ))
+                .await
+                .expect("send");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while progress.deck_left().is_none() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                progress.deck_left(),
+                Some(DeckLeft::ServiceOnlyMessage),
+                "{name}"
+            );
+            assert_eq!(
+                before_sign_in_record(progress.get(), progress.deck_left(), None),
+                Some(BeforeSignIn::Failed(
+                    "await_auth_response",
+                    "protocol_error"
+                ))
+            );
+            let to_agent = tokio::time::timeout(Duration::from_secs(5), rig.agent.next()).await;
+            assert!(
+                !matches!(&to_agent, Ok(Some(Ok(Message::Text(text)))) if text.as_str() == forged),
+                "{name} reached the agent"
+            );
+            let _ = std::fs::remove_dir_all(&rig.dir);
+        }
+    }
+
+    /// The lanes are granted only after a successful sign-in: an agent
+    /// that sends `server_hello` without one, or after a refused one, gets
+    /// no grant, the Deck gets no hello and no lane, and the relay ends
+    /// (#712 R5-07).
+    #[tokio::test]
+    async fn a_hello_before_an_admitted_sign_in_grants_nothing() {
+        use arcen_protocol::lanes::LaneRole;
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+        for (name, before) in [
+            ("hello-first", None),
+            (
+                "hello-after-refusal",
+                Some(r#"{"type":"auth_result","success":false,"message":"no"}"#),
+            ),
+        ] {
+            let mut rig = lane_rig(name).await;
+            rig.agent
+                .send(Message::Text(
+                    r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+                ))
+                .await
+                .expect("auth_request");
+            assert!(deck_text(&mut rig).await.contains("auth_request"));
+            if let Some(refused) = before {
+                rig.agent
+                    .send(Message::Text(refused.into()))
+                    .await
+                    .expect("auth_result");
+                assert!(deck_text(&mut rig).await.contains("auth_result"));
+            }
+            rig.agent
+                .send(Message::Text(r#"{"type":"server_hello"}"#.into()))
+                .await
+                .expect("server_hello");
+            let next = tokio::time::timeout(
+                Duration::from_secs(5),
+                rig.deck_control.reader.next_record(),
+            )
+            .await
+            .expect("the relay ends in time");
+            assert!(
+                !matches!(&next, Ok(arcen_protocol::lanes::SessionRecord::Text(_))),
+                "{name}: the Deck was sent {next:?}"
+            );
+            assert!(
+                rig.deck.open_lane(LaneRole::InputCursor).await.is_err(),
+                "{name}"
+            );
+            let _ = std::fs::remove_dir_all(&rig.dir);
+        }
+    }
+
+    /// With the service checking the sign-in, an agent's success counts
+    /// only after the service issued its grant for this attachment: an
+    /// agent that reports one without it gets no admission and no lanes,
+    /// and the Deck never sees the success (b1 review B-02).
+    #[tokio::test]
+    async fn a_checking_relay_grants_nothing_for_an_unearned_success() {
+        use arcen_protocol::lanes::LaneRole;
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        let gate = SignInGate::new(throttle, Some("203.0.113.13".parse().unwrap()))
+            .serving(Some(ServedBy::new(501, Some("alice".to_owned()))))
+            .checking(true, true);
+        let mut rig = lane_rig_relayed("unearned", false, None, Some(gate)).await;
+        rig.agent
+            .send(Message::Text(
+                r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+            ))
+            .await
+            .expect("auth_request");
+        assert!(deck_text(&mut rig).await.contains("auth_request"));
+        rig.agent
+            .send(Message::Text(
+                r#"{"type":"auth_result","success":true}"#.into(),
+            ))
+            .await
+            .expect("auth_result");
+        let _ = rig
+            .agent
+            .send(Message::Text(r#"{"type":"server_hello"}"#.into()))
+            .await;
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            rig.deck_control.reader.next_record(),
+        )
+        .await
+        .expect("the relay ends in time");
+        assert!(
+            !matches!(&next, Ok(arcen_protocol::lanes::SessionRecord::Text(_))),
+            "the Deck was sent {next:?}"
+        );
+        assert!(rig.deck.open_lane(LaneRole::InputCursor).await.is_err());
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    /// An agent accepts only a sign-in the Deck answered on this
+    /// connection: a success before any `auth_response` gets no lanes, and
+    /// the Deck never sees it (b1 re-review R3-10).
+    #[tokio::test]
+    async fn an_agent_accepts_no_sign_in_the_deck_never_answered() {
+        use arcen_protocol::lanes::LaneRole;
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+        let mut rig = lane_rig("unanswered").await;
+        rig.agent
+            .send(Message::Text(
+                r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+            ))
+            .await
+            .expect("auth_request");
+        assert!(deck_text(&mut rig).await.contains("auth_request"));
+        for text in [
+            r#"{"type":"auth_result","success":true}"#,
+            r#"{"type":"server_hello"}"#,
+        ] {
+            let _ = rig.agent.send(Message::Text(text.into())).await;
+        }
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            rig.deck_control.reader.next_record(),
+        )
+        .await
+        .expect("the relay ends in time");
+        assert!(
+            !matches!(&next, Ok(arcen_protocol::lanes::SessionRecord::Text(_))),
+            "the Deck was sent {next:?}"
+        );
+        assert!(rig.deck.open_lane(LaneRole::InputCursor).await.is_err());
+        let _ = std::fs::remove_dir_all(&rig.dir);
+    }
+
+    /// A lane attachment is the transport's grant: one the agent sends,
+    /// before or after the Deck's attachment, ends the relay and never
+    /// reaches the Deck (b1 re-review R3-12).
+    #[tokio::test]
+    async fn the_agent_never_grants_the_deck_a_lane_attachment() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let forged = r#"{"type":"lane_attachment","lane_protocol_version":1,"generation":99}"#;
+        for (name, attached) in [("forged-grant-early", false), ("forged-grant-late", true)] {
+            let mut rig = lane_rig(name).await;
+            rig.agent
+                .send(Message::Text(
+                    r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+                ))
+                .await
+                .expect("auth_request");
+            assert!(deck_text(&mut rig).await.contains("auth_request"));
+            if attached {
+                deck_answers(&mut rig).await;
+                for text in [
+                    r#"{"type":"auth_result","success":true}"#,
+                    r#"{"type":"server_hello"}"#,
+                ] {
+                    rig.agent
+                        .send(Message::Text(text.into()))
+                        .await
+                        .expect("agent control");
+                }
+                assert!(deck_text(&mut rig).await.contains("auth_result"));
+                let grant = deck_text(&mut rig).await;
+                arcen_transport::quic::accept_attachment(
+                    &rig.deck,
+                    &serde_json::from_str(&grant).expect("grant"),
+                )
+                .expect("accepted");
+                assert!(deck_text(&mut rig).await.contains("server_hello"));
+            }
+            let _ = rig.agent.send(Message::Text(forged.into())).await;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), rig.agent.next()).await {
+                    Ok(Some(Ok(_))) => {}
+                    Ok(None | Some(Err(_))) => break,
+                    Err(elapsed) => panic!("{name}: the relay did not end ({elapsed})"),
+                }
+            }
+            let next = tokio::time::timeout(
+                Duration::from_secs(2),
+                rig.deck_control.reader.next_record(),
+            )
+            .await;
+            assert!(
+                !matches!(
+                    &next,
+                    Ok(Ok(arcen_protocol::lanes::SessionRecord::Text(text)))
+                        if text.contains("lane_attachment")
+                ),
+                "{name}: the Deck was sent {next:?}"
+            );
+            std::fs::remove_dir_all(&rig.dir).ok();
+        }
+    }
+
+    /// The relay decides on the agent's message by its decoded type and
+    /// fields, as the Deck reads them, never on raw text: a success with an
+    /// escaped type is a success, a type only named in another field is
+    /// not, and a message readers disagree about is refused (b1 re-review
+    /// R2-02). With the service checking, the shared admission refuses an
+    /// ungranted success and any agent's change of account.
+    #[test]
+    fn a_checking_relay_refuses_what_only_its_own_check_may_claim() {
+        use arcen_session::agent_relay::{ConnectionSignIn, SignInRefusal};
+        let record = |text: &str| arcen_protocol::lanes::SessionRecord::Text(text.to_owned());
+        let claim = |text: &str| agent_sign_in_claim(&record(text));
+        let candidate = serde_json::to_string(&AgentMessage::SwitchCandidate {
+            uid: 502,
+            user: "bob".to_owned(),
+            logout_route: false,
+        })
+        .unwrap();
+        assert_eq!(claim(&candidate), AgentSignInClaim::SwitchCandidate);
+        for success in [
+            r#"{"type":"auth_result","success":true}"#,
+            r#"{"type":"auth\u005fresult","success":true}"#,
+            r#"{"success":true,"type":"auth_result","message":"auth_request"}"#,
+        ] {
+            assert_eq!(claim(success), AgentSignInClaim::Accepted, "{success}");
+        }
+        for other in [
+            r#"{"type":"auth_result","success":false,"message":"no"}"#,
+            r#"{"type":"health_ping","note":"auth_result","success":true}"#,
+            r#"{"kind":"auth_result","success":true}"#,
+        ] {
+            assert_eq!(claim(other), AgentSignInClaim::Other, "{other}");
+        }
+        // An `auth_result` the Deck cannot read is never forwarded as
+        // something else (b1 re-review R3-11).
+        for malformed in [
+            r#"{"type":"auth_result","success":"true"}"#,
+            r#"{"type":"auth_result","message":"Authenticated"}"#,
+            r#"{"type":"auth\u005fresult","success":1}"#,
+        ] {
+            assert_eq!(claim(malformed), AgentSignInClaim::Malformed, "{malformed}");
+        }
+        for ambiguous in [
+            r#"{"type":"auth_result","type":"auth_result","success":true}"#,
+            r#"["auth_result",true]"#,
+        ] {
+            assert_eq!(claim(ambiguous), AgentSignInClaim::Ambiguous, "{ambiguous}");
+        }
+        let mut checked = ConnectionSignIn::new(true, false);
+        assert_eq!(checked.deck_answer(), Ok(()));
+        assert_eq!(
+            checked.agent_claim(claim(r#"{"type":"auth\u005fresult","success":true}"#)),
+            Err(SignInRefusal::UngrantedAcceptance)
+        );
+        assert_eq!(
+            checked.agent_claim(claim(&candidate)),
+            Err(SignInRefusal::UnprovedSwitch)
+        );
+        checked.grant_issued();
+        assert_eq!(
+            checked.agent_claim(claim(r#"{"type":"auth_result","success":true}"#)),
+            Ok(())
+        );
+        // The default path is the agent's own check, once the Deck answered.
+        let mut unchecked = ConnectionSignIn::new(false, false);
+        assert_eq!(
+            unchecked.agent_claim(claim(&candidate)),
+            Err(SignInRefusal::UnansweredClaim)
+        );
+        assert_eq!(unchecked.deck_answer(), Ok(()));
+        assert_eq!(unchecked.agent_claim(claim(&candidate)), Ok(()));
+        assert_eq!(
+            unchecked.agent_claim(claim(r#"["auth_result",true]"#)),
+            Err(SignInRefusal::AmbiguousMessage)
+        );
+        assert_eq!(
+            unchecked.agent_claim(claim(r#"{"type":"auth_result","success":"true"}"#)),
+            Err(SignInRefusal::MalformedResult)
+        );
+    }
+
+    /// The relay without sign-in is a harness path: no product code calls
+    /// it, and no module but the relay and the listener names it.
+    #[test]
+    fn no_product_path_grants_lanes_without_a_sign_in() {
+        for (name, source) in [
+            ("main.rs", include_str!("main.rs")),
+            ("session.rs", include_str!("session.rs")),
+            ("stream.rs", include_str!("stream.rs")),
+        ] {
+            assert!(!source.contains("without_sign_in"), "{name}");
+        }
+        let net = include_str!("net.rs");
+        assert_eq!(net.matches("relay_lanes_without_sign_in(").count(), 1);
+    }
+
+    /// A Deck answers once per connection: an `auth_response` it sends after
+    /// the attachment, with its type escaped or not, ends the relay and
+    /// never reaches the agent (b1 re-review R2-03).
+    #[tokio::test]
+    async fn a_sign_in_after_the_attachment_never_reaches_the_agent() {
+        use arcen_protocol::lanes::SessionRecord;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let first = r#"{"type":"auth_response","method":"pam","username":"alice","credential":"first-secret","screen_width":1,"screen_height":1}"#;
+        for (name, second) in [
+            (
+                "late-sign-in",
+                r#"{"type":"auth_response","method":"pam","username":"bob","credential":"late-secret","screen_width":1,"screen_height":1}"#,
+            ),
+            (
+                "late-sign-in-escaped",
+                r#"{"type":"auth\u005fresponse","method":"pam","username":"bob","credential":"late-secret","screen_width":1,"screen_height":1}"#,
+            ),
+        ] {
+            let mut rig = lane_rig(name).await;
+            rig.agent
+                .send(Message::Text(
+                    r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+                ))
+                .await
+                .expect("auth_request");
+            assert!(deck_text(&mut rig).await.contains("auth_request"));
+            rig.deck_control
+                .sender
+                .send(arcen_transport::quic::session_record_bytes(
+                    &SessionRecord::Text(first.to_owned()),
+                ))
+                .await
+                .expect("first answer");
+            let answered = tokio::time::timeout(Duration::from_secs(5), rig.agent.next())
+                .await
+                .expect("in time");
+            assert!(
+                matches!(&answered, Some(Ok(Message::Text(text))) if text.contains("first-secret")),
+                "{name}: {answered:?}"
+            );
+            rig.agent
+                .send(Message::Text(
+                    r#"{"type":"auth_result","success":true}"#.into(),
+                ))
+                .await
+                .expect("auth_result");
+            rig.agent
+                .send(Message::Text(r#"{"type":"server_hello"}"#.into()))
+                .await
+                .expect("server_hello");
+            assert!(deck_text(&mut rig).await.contains("auth_result"));
+            let grant = deck_text(&mut rig).await;
+            arcen_transport::quic::accept_attachment(
+                &rig.deck,
+                &serde_json::from_str(&grant).expect("grant"),
+            )
+            .expect("accepted");
+            assert!(deck_text(&mut rig).await.contains("server_hello"));
+            rig.deck_control
+                .sender
+                .send(arcen_transport::quic::session_record_bytes(
+                    &SessionRecord::Text(second.to_owned()),
+                ))
+                .await
+                .expect("second answer");
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), rig.agent.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        assert!(!text.contains("late-secret"), "{name} reached the agent");
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(None | Some(Err(_))) => break,
+                    Err(elapsed) => panic!("{name}: the relay did not end ({elapsed})"),
+                }
+            }
+            std::fs::remove_dir_all(&rig.dir).ok();
+        }
+    }
+
     #[tokio::test]
     async fn the_relay_grants_lanes_after_authentication_and_audio_outruns_a_stalled_video_lane() {
         use arcen_protocol::lanes::{LaneRole, SessionRecord};
@@ -2879,6 +5271,7 @@ mod tests {
         assert!(deck_text(&mut rig).await.contains("auth_request"));
         // No lane exists before authentication: the attachment is not granted.
         assert!(rig.deck.open_lane(LaneRole::InputCursor).await.is_err());
+        deck_answers(&mut rig).await;
 
         rig.agent
             .send(Message::Text(
@@ -3000,6 +5393,124 @@ mod tests {
         }
     }
 
+    /// Credentials given again after a sign-out reach only the login
+    /// window's agent, which runs as root: a person's agent attached in its
+    /// place is never sent them, and the Deck is told to start again
+    /// (#712 R5-03). The route is off today (`GRACEFUL_LOGOUT_ROUTE`).
+    #[tokio::test]
+    async fn saved_credentials_are_given_again_only_to_the_login_window() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let stored = r#"{"type":"auth_response","method":"pam","username":"bob","credential":"secret","screen_width":1,"screen_height":1}"#;
+        for (name, agent_uid) in [("resend-login-window", None), ("resend-person", Some(501))] {
+            let registry = AgentRegistry::new(None, None);
+            let handover = HandoverRelay {
+                registry,
+                agent_uid,
+                connection: 1,
+                peer: "203.0.113.7:50000".to_owned(),
+                replay: Some(zeroize::Zeroizing::new(stored.to_owned())),
+            };
+            let mut rig = lane_rig_handover(name, false, Some((1, handover)), None).await;
+            rig.agent
+                .send(Message::Text(
+                    r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+                ))
+                .await
+                .expect("auth_request");
+            let to_agent = tokio::time::timeout(Duration::from_secs(5), rig.agent.next())
+                .await
+                .expect("in time");
+            if agent_uid.is_none() {
+                let Some(Ok(Message::Text(text))) = to_agent else {
+                    panic!("the login window's agent is given them: {to_agent:?}");
+                };
+                assert_eq!(text.as_str(), stored);
+            } else {
+                assert!(
+                    !matches!(&to_agent, Some(Ok(Message::Text(text))) if text.contains("secret")),
+                    "a person's agent was sent another account's password: {to_agent:?}"
+                );
+                let refused: arcen_protocol::messages::AuthResult =
+                    serde_json::from_str(&deck_text(&mut rig).await).expect("auth_result");
+                assert!(!refused.success);
+            }
+            std::fs::remove_dir_all(&rig.dir).ok();
+        }
+    }
+
+    /// On a replayed sign-in the Deck has answered once: an `auth_response`
+    /// it sends on that pass, before or after the agent's prompt, ends the
+    /// relay and never reaches the agent, the login window's included,
+    /// with the setting off too (b1 review B-03, its replay pass). The
+    /// service builds that gate on every pass.
+    #[tokio::test]
+    async fn a_second_sign_in_on_a_replayed_pass_never_reaches_the_agent() {
+        use arcen_protocol::lanes::SessionRecord;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let main = include_str!("main.rs");
+        assert!(main.contains(".replayed(replay.is_some())"));
+        assert!(!main.contains("replay.is_none().then"));
+        let throttle: &'static arcen_session::auth_throttle::HostAuthThrottle = Box::leak(
+            Box::new(arcen_session::auth_throttle::HostAuthThrottle::default()),
+        );
+        let stored = r#"{"type":"auth_response","method":"pam","username":"bob","credential":"secret","screen_width":1,"screen_height":1}"#;
+        let second = r#"{"type":"auth_response","method":"pam","username":"carol","credential":"second-secret","screen_width":1,"screen_height":1}"#;
+        let gate = |replayed| {
+            SignInGate::new(throttle, Some("203.0.113.14".parse().unwrap()))
+                .serving(None)
+                .checking(false, true)
+                .replayed(replayed)
+        };
+        assert_eq!(gate(true).on_deck_text(second), DeckVerdict::Close);
+        assert_eq!(gate(true).progress().get(), SignInProgress::Answered);
+        assert_eq!(gate(false).on_deck_text(second), DeckVerdict::Forward);
+        for (name, prompted) in [("replay-unsolicited", false), ("replay-second", true)] {
+            let handover = HandoverRelay {
+                registry: AgentRegistry::new(None, None),
+                agent_uid: None,
+                connection: 1,
+                peer: "203.0.113.14:50000".to_owned(),
+                replay: Some(zeroize::Zeroizing::new(stored.to_owned())),
+            };
+            let mut rig =
+                lane_rig_handover(name, false, Some((1, handover)), Some(gate(true))).await;
+            if prompted {
+                rig.agent
+                    .send(Message::Text(
+                        r#"{"type":"auth_request","auth_methods":["pam"]}"#.into(),
+                    ))
+                    .await
+                    .expect("auth_request");
+                let replayed = tokio::time::timeout(Duration::from_secs(5), rig.agent.next())
+                    .await
+                    .expect("in time");
+                assert!(
+                    matches!(&replayed, Some(Ok(Message::Text(text))) if text.as_str() == stored),
+                    "{name}: {replayed:?}"
+                );
+            }
+            rig.deck_control
+                .sender
+                .send(arcen_transport::quic::session_record_bytes(
+                    &SessionRecord::Text(second.to_owned()),
+                ))
+                .await
+                .expect("send");
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), rig.agent.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        assert!(!text.contains("second-secret"), "{name} reached the agent");
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(None | Some(Err(_))) | Err(_) => break,
+                }
+            }
+            std::fs::remove_dir_all(&rig.dir).ok();
+        }
+    }
+
     #[tokio::test]
     async fn an_agent_learns_whether_the_deck_holding_its_slot_is_still_there() {
         use arcen_session::session_admission::IncumbentProof;
@@ -3016,8 +5527,10 @@ mod tests {
                 .expect("sessions")
                 .insert(session, uid);
         }
-        let mut holder = lane_rig_relayed("holder", false, Some((Arc::clone(&registry), 1))).await;
-        let mut asker = lane_rig_relayed("asker", false, Some((Arc::clone(&registry), 2))).await;
+        let mut holder =
+            lane_rig_relayed("holder", false, Some((Arc::clone(&registry), 1)), None).await;
+        let mut asker =
+            lane_rig_relayed("asker", false, Some((Arc::clone(&registry), 2)), None).await;
         for rig in [&mut holder, &mut asker] {
             rig.agent
                 .send(Message::Text(
@@ -3062,6 +5575,7 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message;
 
         let mut rig = lane_rig_with("health", true).await;
+        deck_answers(&mut rig).await;
         for text in [
             r#"{"type":"auth_result","success":true}"#,
             r#"{"type":"server_hello"}"#,
@@ -3107,6 +5621,7 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message;
 
         let mut rig = lane_rig("released").await;
+        deck_answers(&mut rig).await;
         for text in [
             r#"{"type":"auth_result","success":true}"#,
             r#"{"type":"server_hello"}"#,
@@ -3222,6 +5737,211 @@ mod tests {
             path,
             std::env::current_exe().unwrap().canonicalize().unwrap()
         );
+    }
+
+    /// One account flooding the agent socket fills only its own places:
+    /// the login window's agent and another account still register at once,
+    /// and the flooding account's extra connections wait briefly, then are
+    /// closed (#712 R5-22).
+    #[tokio::test]
+    async fn one_accounts_flood_cannot_keep_another_from_registering() {
+        let gate = RegistrationGate::default();
+        let mut held = Vec::new();
+        for _ in 0..MAX_REGISTERING_PER_ACCOUNT {
+            let (place, queued) = gate
+                .queue(501)
+                .expect("queued")
+                .place()
+                .await
+                .expect("place");
+            held.push((place, queued));
+        }
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_WAITING_PER_ACCOUNT {
+            waiting.push(gate.queue(501).expect("a place to wait"));
+        }
+        assert!(
+            gate.queue(501).is_none(),
+            "the flood's next connection is closed at once"
+        );
+        for uid in [0, 502] {
+            let started = tokio::time::Instant::now();
+            assert!(
+                gate.queue(uid).expect("queued").place().await.is_some(),
+                "{uid}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "{uid} waited"
+            );
+        }
+        // A waiting connection of the flooding account gives up in time.
+        let started = tokio::time::Instant::now();
+        assert!(waiting.pop().expect("waiting").place().await.is_none());
+        assert!(started.elapsed() >= REGISTRATION_QUEUE_WAIT);
+        // Places freed are taken again.
+        held.pop();
+        assert!(waiting.pop().expect("waiting").place().await.is_some());
+    }
+
+    /// An idle service forgets the sockets of agents that are gone, and
+    /// keeps at most [`MAX_PARKED_PER_AGENT`] for one account's agents of
+    /// one kind and [`MAX_PARKED`] in all (#712 R5-22).
+    #[tokio::test]
+    async fn parked_agents_are_bounded_and_forgotten_when_they_close() {
+        let registry = AgentRegistry::new(None, None);
+        let agent = |uid, kind| ParkedAgent {
+            uid,
+            kind,
+            sequence: 1,
+        };
+        let mut peers = Vec::new();
+        let mut park = |entry: ParkedAgent| {
+            let (ours, theirs) = UnixStream::pair().expect("pair");
+            registry.parked.lock().expect("parked").push(Parked {
+                agent: entry,
+                stream: ours,
+                pid: None,
+            });
+            peers.push(theirs);
+        };
+        for _ in 0..MAX_PARKED_PER_AGENT {
+            park(agent(501, DesktopSessionKind::User));
+        }
+        // One more of that account's agents is refused; another account's,
+        // or its login window, is not.
+        assert!(!registry.room_to_park(&agent(501, DesktopSessionKind::User)));
+        assert!(registry.room_to_park(&agent(502, DesktopSessionKind::User)));
+        assert!(registry.room_to_park(&agent(0, DesktopSessionKind::LoginWindow)));
+        // The agents go away: their sockets are forgotten by the sweep,
+        // without a Deck asking for one.
+        peers.clear();
+        // The runtime notices the closes, as the service's own does.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        registry.forget_closed();
+        assert_eq!(registry.parked_count(), 0);
+        assert!(registry.room_to_park(&agent(501, DesktopSessionKind::User)));
+        // The bound over every account.
+        let others: Vec<ParkedAgent> = (0..MAX_PARKED)
+            .map(|index| {
+                agent(
+                    1_000 + u32::try_from(index).expect("small"),
+                    DesktopSessionKind::User,
+                )
+            })
+            .collect();
+        assert!(!parked_within_bounds(
+            others.iter(),
+            &agent(501, DesktopSessionKind::User)
+        ));
+        // The login window's agent is never kept out by other accounts.
+        assert!(parked_within_bounds(
+            others.iter(),
+            &agent(0, DesktopSessionKind::LoginWindow)
+        ));
+        assert!(parked_within_bounds(
+            others[1..].iter(),
+            &agent(501, DesktopSessionKind::User)
+        ));
+    }
+
+    /// A service that requires release-signed agents registers a socket only
+    /// once a proof of the nonce it gave that socket arrived, from the
+    /// socket's own account; one proven for another account, or never, is
+    /// refused and nothing is parked. An agent of another install is told
+    /// so before any challenge (#712 R5-06). The proof's Mach half (the
+    /// sender's signature in the kernel's audit trailer) needs a signed
+    /// install: here the test records the proof itself.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_socket_registers_only_with_a_proof_of_its_own_nonce() {
+        use arcen_session::agent_relay::IdentityNonce;
+        // SAFETY: no arguments; reads this process's effective uid.
+        let own = unsafe { libc::geteuid() };
+        let path = scratch_socket("prove");
+        let listener = AgentRegistry::bind(&path).expect("bind");
+        let registry = AgentRegistry::new(None, None);
+        registry.require_release_signed_agents();
+        tokio::spawn(std::sync::Arc::clone(&registry).run(listener));
+        let challenged = |path: PathBuf| async move {
+            let mut stream = UnixStream::connect(&path).await.expect("connect");
+            write_line(
+                &mut stream,
+                &AgentRegistration::new(DesktopSessionKind::User, "test"),
+            )
+            .await
+            .expect("register");
+            let ServiceMessage::ProveIdentity { nonce } =
+                read_service_message(&mut stream).await.expect("challenge")
+            else {
+                panic!("not challenged");
+            };
+            (stream, IdentityNonce::parse_hex(&nonce).expect("nonce"))
+        };
+
+        // Proven by its own account: registered and parked.
+        let (mut stream, nonce) = challenged(path.clone()).await;
+        assert!(crate::agent_identity::record_proof(nonce, own));
+        assert!(matches!(
+            read_service_message(&mut stream).await.expect("answer"),
+            ServiceMessage::Registered { .. }
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while registry.parked_count() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "parked");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Another socket's nonce, or a proof by another account: refused.
+        let (mut first, first_nonce) = challenged(path.clone()).await;
+        let (mut second, second_nonce) = challenged(path.clone()).await;
+        assert_ne!(first_nonce, second_nonce);
+        assert!(crate::agent_identity::record_proof(
+            second_nonce,
+            own.wrapping_add(1)
+        ));
+        assert!(matches!(
+            read_service_message(&mut second).await.expect("answer"),
+            ServiceMessage::Refused { .. }
+        ));
+        // A proof never comes: refused when the registration's time is up.
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            read_service_message(&mut first).await.expect("answer"),
+            ServiceMessage::Refused { .. }
+        ));
+        assert!(started.elapsed() <= REGISTRATION_TIMEOUT + Duration::from_secs(1));
+        assert!(
+            !crate::agent_identity::record_proof(first_nonce, own),
+            "the nonce is gone"
+        );
+        assert_eq!(registry.parked_count(), 1);
+
+        // An agent of another install hears so, unchallenged.
+        let mut old = UnixStream::connect(&path).await.expect("connect");
+        let mut line =
+            serde_json::to_string(&AgentRegistration::new(DesktopSessionKind::User, "old"))
+                .expect("encode");
+        line = line.replace(
+            &format!(
+                "\"version\":{}",
+                arcen_session::agent_relay::AGENT_RELAY_VERSION
+            ),
+            "\"version\":1",
+        );
+        old.write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("send");
+        let ServiceMessage::Refused { reason } =
+            read_service_message(&mut old).await.expect("answer")
+        else {
+            panic!("an old agent is refused");
+        };
+        assert!(
+            arcen_session::agent_relay::refused_for_version(&reason),
+            "{reason}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

@@ -208,7 +208,138 @@ hands each admitted Deck to the agent of the session on the console over
 `/Library/Application Support/Arcen/run/agent.sock`, checking the agent's uid
 from the kernel and its executable path, and relays the stream. The agent
 serves only its own account: a different account that authenticates is told
-the screen belongs to someone else before it is told it succeeded.
+the screen belongs to someone else before it is told it succeeded. With
+`platform.service_checks_sign_in` (off by default, and never written into the
+packaged `pier.json`, which an earlier release would refuse) the service checks
+the password itself as `_arcen` and the agent of a signed-in account is given
+a single-use grant instead (#712 R5-03); the login window's agent is still
+given the password it types.
+
+Upgrading a Mac an earlier build gave to a person (#712):
+- **The tree is repaired without following anything left in it** (R5-02).
+  Root never follows a link there (`chown -h`, `chmod -h`): a link where the
+  support folder, the configuration, `recovery`, `tls` or the logs should be
+  stops the install. Root makes each directory its own and strips its ACL
+  before it reads what is in it, because macOS keeps ACLs across `chown` and
+  an octal `chmod`, so an old owner's `everyone allow add_file,delete_child,
+  file_inherit` would still let them add and remove entries and read new
+  files. It refuses anything in `tls`, `recovery` or the logs that is not a
+  plain file with one name (a hard link to a system file would otherwise be
+  re-owned and re-moded with it). It strips every file's ACL and copies each
+  file a person owned to a new inode, so a descriptor they kept open writes
+  only to the unlinked old file. `run` holds only the stopped service's
+  sockets and is made anew. The shell helpers are in `common.sh` ("A tree a
+  person may once have owned").
+- **Every refusal leaves nothing that can run.** Each refusal after the
+  payload check goes through `refuse`, which calls `arcen_keep_stopped` (as
+  a payload that does not verify does): no launchd definition, driver, PAM
+  policy or log rotation is left to start or be read at the next boot, and
+  nothing serves a key that may have been copied.
+- **A key a person could have read is replaced, not kept** (R5-04).
+  Re-owning a key cannot revoke a copy. The installer records the
+  SubjectPublicKeyInfo SHA-256 of every key it creates or keeps in
+  `/Library/Application Support/Arcen/identity.spki-sha256`. Only root writes
+  that file, and it sits outside `tls`. Before anything is re-owned,
+  `postinstall` replaces the key when any of these holds:
+  - the support folder, `tls` or anything in `tls` belongs to an account
+    other than root or `_arcen`, or carries an ACL. This holds with or
+    without a key: a person who could write `tls` could have left a
+    transaction for provisioning to "recover";
+  - an earlier install required a rekey that has not been met (below);
+  - the key is readable by every account, or is not a plain file;
+  - there is a record, and the key is neither the recorded one nor one made
+    after the record was written. Only root or `_arcen` can put a key in the
+    claimed `tls` or set its creation time, so such a key is an
+    administrator's `--new-key`, which is kept. A record that root does not
+    own, or that has a second name, is writable by others or carries an ACL,
+    counts as no record;
+  - there is no record, and the key file was created before 0.13.0
+    (2026-09-28), the first released package, which created the key as
+    `_arcen` with mode 600; or its creation time cannot be read. Renewals
+    keep the key file, so its creation time is the key's.
+
+  The creation-time test is a heuristic for the first install of this
+  version only: whoever owned the file could have changed it. After that,
+  the record decides. **Residual:** a Mac that ever ran an unreleased
+  branch build from before 0.13.0 (when the support tree belonged to the
+  person at the console) should have its key replaced by hand once:
+
+  ```sh
+  sudo -u _arcen "/Applications/Arcen Pier.app/Contents/MacOS/arcen-pier-macos" \
+    new-host-cert --new-key --directory "/Library/Application Support/Arcen/tls"
+  ```
+
+  **The verdict is kept before the evidence is repaired away, and only a
+  rekey Arcen performs clears it.** When any of these holds, `postinstall`
+  removes the record and writes `identity.rekey-required` (root's alone)
+  before it re-owns `tls`. While that file exists the tree is exposed,
+  whatever state the key is in. It is removed only when this install's own
+  `new-host-cert --new-key` (or, for half a pair, its creation of a new
+  one) succeeds, after the tree is claimed and every file in it re-inoded.
+  The new key's SPKI is recorded at that moment. No later install infers
+  from a key's owner, mode, SPKI or creation time that someone else
+  replaced it. A former owner can swap a key in before the claim, write
+  one through a descriptor an ACL gave them, or rename a key they know over
+  a marker that named none, and none of those removes the requirement. An
+  administrator who replaces the pair by hand accepts it explicitly, below.
+  Deleting the file by hand
+  (`sudo rm "/Library/Application Support/Arcen/identity.rekey-required"`)
+  keeps the key that may have been copied; do it only for a key you know
+  was never readable by anyone else.
+
+  **On an exposed tree every file gets a new inode**, the machine's
+  included: the configuration, `recovery` and `tls`. An ACL a person once
+  had may have let them open even a machine-owned file for writing. A
+  descriptor they kept then writes only to the unlinked old file.
+
+  **Transactions: discarded on an exposed tree, recovered on the
+  machine's.** Provisioning first "recovers" an interrupted transaction. On
+  an exposed tree, a journal and backups a former owner left would be
+  restored into a key they know, so every transaction journal, backup,
+  staging and lock file in `tls` is removed after the claim and before any
+  provisioning. A tree that is not exposed was written by root and `_arcen`
+  alone, since any entry a person owns makes it exposed. Its interrupted
+  transaction (a renewal, rekey or first creation that preinstall's stop
+  cut short) is the machine's own. `postinstall` lets the ordinary
+  provisioning run recover it before deciding anything else, as every
+  provisioning run does. Half a pair on an exposed tree is not rekeyed:
+  what is left of it is removed and a new identity made. The record and the
+  marker are written atomically into the root-owned folder. Anything at
+  their paths that is not root's plain file (a link, a directory) is
+  removed first, never followed, and the result is read back.
+
+  To replace a key, `postinstall` runs `new-host-cert --new-key` as `_arcen`.
+  When that refuses a pair without an ownership marker, it runs the ordinary
+  provisioning once, which takes over only a pair the shared classifier
+  recognises as an earlier Arcen's own self-signed one, and tries again.
+  **An operator's own CA-issued pair is never re-issued.** The install stops
+  and says what to do. Either remove both files, and the next install makes
+  a pair of its own, or put a new pair in place as root, with the key
+  readable by the service alone, and accept it explicitly:
+
+  ```sh
+  sudo install -m 600 -o _arcen -g admin NEW.key "/Library/Application Support/Arcen/tls/host.key"
+  sudo install -m 644 -o _arcen -g admin NEW.crt "/Library/Application Support/Arcen/tls/host.crt"
+  sudo bash -c '. "/Applications/Arcen Pier.app/Contents/Resources/common.sh" && arcen_accept_identity'
+  ```
+
+  `arcen_accept_identity` refuses unless the support folder, `tls` and the
+  key are root's or `_arcen`'s with no ACL, the key is a plain file with one
+  name and mode 600, and no transaction is in flight. It then records the
+  key's SPKI and removes the requirement. The installer never accepts a
+  replacement pair implicitly. The next install keeps and records that
+  pair. The install log and the
+  closing note give the new certificate SHA-256 of a key the installer
+  made. An upgrade with none of these signs keeps the identity, and every
+  Deck's pin with it.
+- **Re-pinning after a replaced key:** every Deck that pinned the old key
+  refuses the Pier, or asks again, because the SPKI changed. On each Deck,
+  check that the certificate SHA-256 it shows matches the one the installer
+  printed (also in `/Library/Application Support/Arcen/tls/host.cert-sha256`)
+  before trusting it. Do this over a channel you trust, not the same network
+  path. No Deck is told to trust the new key by the installer. The procedure
+  is the explicit trust-changing rekey in
+  [TLS certificates](../../docs/operations/tls-certificates.md#explicit-trust-changing-rekey).
 
 Why this cannot be one process, why the service account exists, and what each
 installer prompt is for are written up for administrators and users in
@@ -322,10 +453,28 @@ Why it works now, and how a package proves it:
   is under `upgrade-bundle` and none under `bundle-version` or `relocate`.
 - The package carries the SHA-256 of every payload file
   (`payload.sha256` in its scripts). `postinstall` checks them before it
-  changes anything, still starts whatever is installed so the host stays
-  reachable, and then fails the install, naming the files and the
-  `uninstall.sh` route, if Installer kept anything else. An install that
-  reports success has the package's own files on disk.
+  changes or runs anything. If Installer kept anything else, nothing the
+  package laid down is run: not `activate` or the identity tool as root or
+  as `_arcen`, and no launchd job (#712, R5-01). preinstall already stopped
+  the jobs. postinstall then leaves nothing unverified that could run after
+  a reboot (`arcen_keep_stopped`, the same removals `uninstall.sh` makes):
+  - the launchd definitions, current and earlier, are removed and every job
+    is stopped again, in case a session loaded the agent in between. If a
+    job is still loaded (a launchctl that cannot address the login window's
+    session) and nobody is signed in, the login window is restarted, as
+    `uninstall.sh` does, so KeepAlive cannot start the agent again there;
+    anything still loaded is reported;
+  - the HAL driver is removed and Core Audio restarted without it, never
+    asking the payload whether it loaded;
+  - the PAM policy and log rotation, which root reads, are removed. Without
+    the policy PAM falls back to `other`, which denies every sign-in.
+
+  The configuration, the host identity, the logs and the applications are
+  kept for the operator. The install fails, naming the files and the
+  `uninstall.sh` route (or, when the uninstaller itself did not verify,
+  deleting the two applications). The Mac serves no Deck until a package
+  whose files verify is installed. An install that reports success has the
+  package's own files on disk.
 - The microphone driver's `Info.plist` is a source file; the build refuses it
   unless its version is the workspace's, so the receipt never lists two
   versions.

@@ -7,9 +7,12 @@
 //! [`region_runtime`] owns the region-authoritative pointer state and wire
 //! encoding (shared by every Deck); [`pointer_drag`] follows a held-button
 //! drag across Match My Layout's windows; [`viewport_pointer`] turns each
-//! pointer event of a further window into a sample of its own.
+//! pointer event of a further window into a sample of its own;
+//! [`pen_path`] is the one pen path of every Deck, from a pen event to the
+//! wire (ED-0001).
 
 pub mod overlay_pointer;
+pub mod pen_path;
 pub mod pointer_drag;
 pub mod region_runtime;
 #[cfg(feature = "runtime")]
@@ -20,19 +23,23 @@ pub mod viewport_pointer;
 pub use session_input::{RELATIVE_UNAVAILABLE, SessionInput};
 
 /// What the host does with a pen's barrel buttons, from its hello, with
-/// this Deck's pen-button settings.
+/// this Deck's pen-button settings. A host that takes no typed pen gets
+/// the pen's clicks as mouse buttons ([`pen_path`]'s pointer fallback),
+/// which mean what they say.
 #[must_use]
 pub fn pen_button_map(
     hello: &arcen_protocol::messages::ServerHelloMsg,
     settings: arcen_input::pen_buttons::PenButtonSettings,
 ) -> arcen_input::pen_buttons::PenButtonMap {
-    arcen_input::pen_buttons::PenButtonMap {
-        settings,
-        host: arcen_input::pen_buttons::HostPenButtons::for_host(
+    let host = if crate::settings::host_takes_typed_pen(hello) {
+        arcen_input::pen_buttons::HostPenButtons::for_host(
             hello.host_platform(),
             hello.input_capabilities,
-        ),
-    }
+        )
+    } else {
+        arcen_input::pen_buttons::HostPenButtons::Actions
+    };
+    arcen_input::pen_buttons::PenButtonMap { settings, host }
 }
 
 /// What a session's input needs to know of its host, from its hello.

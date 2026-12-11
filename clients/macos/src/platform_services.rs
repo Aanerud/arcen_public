@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use arcen_deck_core::decode::{DecodeCapabilities, DecoderBackendFamily};
+use arcen_deck_core::microphone::tone::ToneMicrophone;
 use arcen_deck_core::microphone::{
     MicrophoneCancel, MicrophoneCaptureError, MicrophoneFrameSink, MicrophoneStream,
 };
@@ -17,15 +18,37 @@ use arcen_deck_core::DeckServices;
 use arcen_input::CapabilityAvailability;
 use arcen_protocol::messages::{BuildIdentityMsg, ClientMonitor, DisplayColorMsg};
 
-/// The macOS platform services. Stateless; one shared instance.
+/// Where the Deck's microphone frames come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MicrophoneSource {
+    /// The Mac's input device, through `AVAudioEngine`.
+    #[default]
+    Device,
+    /// The deterministic smoke-test tone: no device, no permission prompt.
+    Tone,
+}
+
+/// The macOS platform services. One shared instance for every session; a
+/// headless smoke may use its own with the tone microphone.
 #[derive(Debug, Default)]
-pub struct MacDeckServices;
+pub struct MacDeckServices {
+    microphone: MicrophoneSource,
+}
 
 /// The process's services, shared by every session.
 #[must_use]
 pub fn services() -> Arc<dyn DeckServices> {
     static SERVICES: OnceLock<Arc<dyn DeckServices>> = OnceLock::new();
-    Arc::clone(SERVICES.get_or_init(|| Arc::new(MacDeckServices)))
+    Arc::clone(SERVICES.get_or_init(|| Arc::new(MacDeckServices::default())))
+}
+
+/// The services of `media-smoke --microphone-tone`: the same as
+/// [`services`] except that the microphone sends the deterministic tone.
+#[must_use]
+pub fn tone_microphone_services() -> Arc<dyn DeckServices> {
+    Arc::new(MacDeckServices {
+        microphone: MicrophoneSource::Tone,
+    })
 }
 
 /// `~/Library/Application Support/Arcen` (`~/.config/arcen` off macOS).
@@ -148,8 +171,16 @@ impl DeckServices for MacDeckServices {
         sink: Arc<dyn MicrophoneFrameSink>,
         cancel: MicrophoneCancel,
     ) -> Result<Box<dyn MicrophoneStream>, MicrophoneCaptureError> {
-        crate::microphone::MicrophoneCapture::start(sink, cancel.stop, cancel.session_closed)
-            .map(|capture| Box::new(capture) as Box<dyn MicrophoneStream>)
+        match self.microphone {
+            MicrophoneSource::Device => crate::microphone::MicrophoneCapture::start(
+                sink,
+                cancel.stop,
+                cancel.session_closed,
+            )
+            .map(|capture| Box::new(capture) as Box<dyn MicrophoneStream>),
+            MicrophoneSource::Tone => ToneMicrophone::start(sink, cancel)
+                .map(|tone| Box::new(tone) as Box<dyn MicrophoneStream>),
+        }
     }
 
     fn probe_network(&self, host: &str, port: u16) -> NetworkProbeResult {

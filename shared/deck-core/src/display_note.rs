@@ -74,19 +74,23 @@ pub fn display_negotiation_note(
 }
 
 /// The display line a Deck shows for an attachment: the host's own account
-/// of the size ([`display_negotiation_note`]) first; else this Deck's
-/// check of every display it asked for against what is served
-/// ([`served_layout_note`]).
+/// of the size ([`display_negotiation_note`]), then this Deck's check of
+/// every display it asked for against what is served
+/// ([`served_layout_note`]). Both are said when both apply: a host note
+/// about resizing or scale never hides a layout served otherwise (a closest
+/// fit), and the same sentence is never said twice.
 #[must_use]
 pub fn attachment_display_note(
     hello: &arcen_protocol::messages::ServerHelloMsg,
     served_layout: Option<&arcen_protocol::served_layout::ServedLayoutReport>,
 ) -> Option<String> {
-    display_negotiation_note(&hello.device_capabilities).or_else(|| {
-        served_layout
-            .and_then(served_layout_note)
-            .map(str::to_owned)
-    })
+    let host = display_negotiation_note(&hello.device_capabilities);
+    let layout = served_layout.and_then(served_layout_note);
+    match (host, layout) {
+        (Some(host), Some(layout)) if !host.contains(layout) => Some(format!("{host} {layout}")),
+        (Some(host), _) => Some(host),
+        (None, layout) => layout.map(str::to_owned),
+    }
 }
 
 /// What the session says when the host did not serve the displays this
@@ -217,6 +221,55 @@ mod tests {
     }
 
     use super::*;
+
+    /// A Windows Pier on `IddCx` or fixed-mode outputs cannot resize, so its
+    /// hello always carries a resize note; a closest fit served there must
+    /// still be said, after it, once.
+    #[test]
+    fn a_host_note_never_hides_a_layout_served_otherwise() {
+        use arcen_protocol::served_layout::{LayoutMismatch, ServedLayoutReport};
+        let mut hello: arcen_protocol::messages::ServerHelloMsg =
+            serde_json::from_value(serde_json::json!({"type": "server_hello"}))
+                .expect("server_hello parses");
+        hello.device_capabilities = display_capabilities(serde_json::json!({
+            "requested": {"width": 1920, "height": 1080},
+            "applied": {"width": 1920, "height": 1080, "refresh_hz": 60},
+            "resize": {"available": false, "explanation": "the display has fixed modes"},
+        }));
+        let fitted = ServedLayoutReport {
+            requested: 3,
+            served: 2,
+            host_kept_layout: false,
+            streams: Vec::new(),
+            mismatches: vec![LayoutMismatch::Omitted {
+                display: "c".into(),
+                name: "Right".into(),
+            }],
+        };
+        assert_eq!(
+            attachment_display_note(&hello, Some(&fitted)).as_deref(),
+            Some(
+                "Windowed resize is unavailable: the display has fixed modes. \
+                 The host serves a different set of displays from yours."
+            )
+        );
+        let exact = ServedLayoutReport {
+            mismatches: Vec::new(),
+            served: 3,
+            ..fitted.clone()
+        };
+        assert_eq!(
+            attachment_display_note(&hello, Some(&exact)).as_deref(),
+            Some("Windowed resize is unavailable: the display has fixed modes.")
+        );
+        hello.device_capabilities.clear();
+        assert_eq!(
+            attachment_display_note(&hello, Some(&fitted)).as_deref(),
+            Some("The host serves a different set of displays from yours.")
+        );
+        assert_eq!(attachment_display_note(&hello, Some(&exact)), None);
+        assert_eq!(attachment_display_note(&hello, None), None);
+    }
 
     fn display_capabilities(value: serde_json::Value) -> BTreeMap<String, serde_json::Value> {
         BTreeMap::from([("display_resolution".to_string(), value)])

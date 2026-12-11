@@ -908,7 +908,12 @@ pub(crate) fn run_restore_watchdog(
     correlation_id: arcen_telemetry::CorrelationId,
 ) -> Result<(), String> {
     ensure_no_reparse_points(&path)?;
-    match crate::recovery::wait_for_watchdog_parent(parent_handle, ready_handle, &path)? {
+    match crate::recovery::wait_for_watchdog_parent(
+        parent_handle,
+        ready_handle,
+        &|| path.exists(),
+        &|| crate::recovery::remove_file(&path, "unmutated recovery journal"),
+    )? {
         crate::recovery::WatchdogWait::Disarmed => return Ok(()),
         crate::recovery::WatchdogWait::ParentExited => {}
     }

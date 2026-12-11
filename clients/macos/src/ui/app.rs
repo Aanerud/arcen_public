@@ -86,8 +86,7 @@ use arcen_deck_core::screens::statistics::{client_video_health_rows, host_path_r
 use arcen_deck_core::screens::statistics::{
     exact_status_line, health_overlay_text, paint_health_overlay, paint_lossless_tiles,
     paint_negotiated_truth_panel, paint_presentation_warning, paint_stream_stats,
-    paint_truth_badge, stream_pipeline_label, truth_badge_overflow, DecodeTruth,
-    HealthOverlayFacts,
+    paint_truth_badge, truth_badge_overflow, DecodeTruth, HealthOverlayFacts,
 };
 use arcen_deck_core::sign_in::{SignInFailure, SignInStage, SignInState};
 use arcen_input::deck_pen::ImageRect;
@@ -4692,7 +4691,7 @@ impl ArcenApp {
         self.layout_note =
             arcen_deck_core::multi_window::layout_note::hello_layout_note(requested, hello);
         if let Some(note) = self.layout_note.as_ref() {
-            tracing::info!(target: "arcen::display", note = %note, "host kept its own layout");
+            tracing::info!(target: "arcen::display", note = %note, "the host serves a different layout from the one asked for");
             self.text_input.notify(note.clone());
         }
     }
@@ -4805,6 +4804,8 @@ impl ArcenApp {
                         }
                     }
                 }
+                // The old runtime's emitter holds what the pen pressed.
+                self.release_pen_authority("region_runtime_replaced");
                 *self.region_runtime.borrow_mut() = Some(region_runtime);
                 self.multi_window_root_monitor_id = root_monitor_id;
                 self.arm_multi_window_decode_isolation(&validated);
@@ -4911,6 +4912,7 @@ impl ArcenApp {
             .map(|selection| selection.topology.clone());
         match DeckRegionRuntime::from_validated_topology(validated, requested_topology.as_ref()) {
             Ok(runtime) => {
+                self.release_pen_authority("region_runtime_replaced");
                 *self.region_runtime.borrow_mut() = Some(runtime);
                 true
             }
@@ -10413,47 +10415,42 @@ impl ArcenApp {
 
     fn stream_stats_lines(&mut self) -> Vec<String> {
         self.expire_presentation_histories(Instant::now());
-        let presented = Self::instant_rate(&self.presented_frame_times);
-        let presented = if presented > 0.0 {
-            presented
-        } else {
-            Self::instant_rate(&self.presented_frame_times_estimated)
+        let rates = arcen_deck_core::screens::statistics::PresentRates {
+            confirmed: Self::instant_rate(&self.presented_frame_times),
+            submitted_estimate: Self::instant_rate(&self.presented_frame_times_estimated),
         };
-        let pipeline = self
-            .served_pipeline_token
-            .as_deref()
-            .map(stream_pipeline_label);
-        let refine = self.exact_status_line();
-        let mut lines = arcen_media::stats_overlay::stats_overlay_lines(
-            &arcen_media::stats_overlay::StatsOverlayInputs {
-                path: self
-                    .host_health
-                    .as_ref()
-                    .and_then(|stats| stats.path.as_ref()),
-                presented_fps: presented,
-                max_fps: self.active_stream_max_fps,
-                axes: self.negotiated_truth.as_ref().map(|truth| &truth.active),
-                pipeline,
-                refine: Some(refine.as_str()),
-                encoder: self
-                    .negotiated_truth
-                    .as_ref()
-                    .map(|truth| truth.encoder_backend.as_str()),
-            },
-        )
-        .to_vec();
-        lines.extend(self.decoder_behind.line());
-        lines.extend(self.layout_note.clone());
-        lines.extend(self.displays_origin.session_note().map(str::to_owned));
-        lines.extend(self.media.as_ref().and_then(|media| {
+        let exact = self.exact_status_line();
+        let canvas = self.media.as_ref().and_then(|media| {
             media
                 .lock()
                 .expect("media state poisoned")
                 .canvas_status_line()
-        }));
-        lines.extend(self.desk_note.map(str::to_owned));
-        lines.extend(self.host_note.map(str::to_owned));
-        lines
+        });
+        arcen_deck_core::screens::statistics::stream_stats_rows(
+            arcen_deck_core::screens::statistics::StreamStatsFacts {
+                rates,
+                path: self
+                    .host_health
+                    .as_ref()
+                    .and_then(|stats| stats.path.as_ref()),
+                max_fps: self.active_stream_max_fps,
+                axes: self.negotiated_truth.as_ref().map(|truth| &truth.active),
+                pipeline_token: self.served_pipeline_token.as_deref(),
+                encoder_token: self
+                    .negotiated_truth
+                    .as_ref()
+                    .map(|truth| truth.encoder_backend.as_str()),
+                exact: &exact,
+            },
+            [
+                self.decoder_behind.line(),
+                self.layout_note.clone(),
+                self.displays_origin.session_note().map(str::to_owned),
+                canvas,
+                self.desk_note.map(str::to_owned),
+                self.host_note.map(str::to_owned),
+            ],
+        )
     }
 
     /// The Stream Statistics line for exact still image: why it is off, or
@@ -10698,9 +10695,9 @@ impl ArcenApp {
                     .tablet_runtime
                     .as_ref()
                     .map_or(0, crate::tablet::TabletRuntime::dropped_count),
-                dispatcher_edges: pen.dispatcher.edge_count(),
-                motion_forwarded: pen.dispatcher.motion_forwarded_count(),
-                dispatcher_overflow: pen.dispatcher.overflow_count(),
+                dispatcher_edges: pen.dispatcher().edge_count(),
+                motion_forwarded: pen.dispatcher().motion_forwarded_count(),
+                dispatcher_overflow: pen.dispatcher().overflow_count(),
                 probe_pressure: pen.probe.pressure,
                 probe_tilt: pen.probe.tilt,
                 probe_rotation: pen.probe.rotation,
@@ -12492,7 +12489,11 @@ impl ArcenApp {
         }
         // The menu took V: letting go of Command is no Windows-key tap.
         self.keyboard.command_chord_consumed();
-        let text = crate::clipboard::read_plain_text();
+        // The clipboard is read only when the host's policy lets its text
+        // be typed: a refused paste never reads it.
+        let text = crate::clipboard::policy_allows_typed_paste(self.host_clipboard_policy)
+            .then(crate::clipboard::read_plain_text)
+            .flatten();
         self.request_paste_text(text.as_deref().map(String::as_str));
     }
 
@@ -13524,6 +13525,15 @@ impl ArcenApp {
     }
 
     fn send_mouse_relative(&mut self, motion: egui::Vec2) {
+        // A pen holding the pointer keeps it from the mouse's motion too.
+        if self
+            .region_runtime
+            .borrow()
+            .as_ref()
+            .is_some_and(DeckRegionRuntime::pen_holds_pointer)
+        {
+            return;
+        }
         if self.uses_region_input_wire() {
             if self.pointer_lock {
                 self.release_pointer_lock("region_relative_input_unavailable");
@@ -14169,6 +14179,7 @@ impl ArcenApp {
             self.last_pointer_view_pos = None;
             self.last_pointer_norm = None;
             if !self.multi_window.is_active() {
+                self.release_pen_authority("region_runtime_replaced");
                 *self.region_runtime.borrow_mut() = u32::try_from(width)
                     .ok()
                     .zip(u32::try_from(height).ok())
@@ -17313,6 +17324,8 @@ mod tests {
         take_committed_text(&mut app);
         app.tablet_mode_active = TabletModeMsg::LocalTermination;
         app.pen_negotiated = true;
+        // Pen, like the mouse, goes nowhere before the stream's size is known.
+        app.remote_frame_size = Some([1920, 1080]);
         app.sync_pen_link();
         app.pen.borrow_mut().begin_pass();
         app.pen.borrow_mut().publish_route(PenRoute {
@@ -17408,7 +17421,7 @@ mod tests {
         drop(events_tx);
         let (commands_tx, _commands_rx) = mpsc::unbounded_channel();
         crate::transport::websocket::SessionHandle {
-            events,
+            events: events.into(),
             event_sender,
             media,
             commands: SessionCommandSender::for_test(commands_tx),
@@ -19623,10 +19636,10 @@ mod tests {
         app.pointer_lock = true;
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
-        assert!(app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(app.pen.borrow_mut().dispatcher().in_proximity());
 
         let mut raw_input = egui::RawInput {
             focused: false,
@@ -19639,7 +19652,7 @@ mod tests {
             "raw_input_hook itself must never force-release pointer lock any more"
         );
         assert!(
-            app.pen.borrow_mut().dispatcher.in_proximity(),
+            app.pen.borrow_mut().dispatcher().in_proximity(),
             "raw_input_hook itself must never force-release pen authority any more"
         );
         assert_no_pointer_or_pen_release_was_sent(&mut receiver);
@@ -19660,7 +19673,7 @@ mod tests {
         app.pointer_lock = true;
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
 
@@ -19676,7 +19689,7 @@ mod tests {
         )));
 
         assert!(app.pointer_lock);
-        assert!(app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(app.pen.borrow_mut().dispatcher().in_proximity());
         assert_no_pointer_or_pen_release_was_sent(&mut receiver);
     }
 
@@ -19691,7 +19704,7 @@ mod tests {
         app.pointer_lock = true;
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
 
@@ -19709,7 +19722,7 @@ mod tests {
             "a genuine total focus loss must release pointer lock"
         );
         assert!(
-            !app.pen.borrow_mut().dispatcher.in_proximity(),
+            !app.pen.borrow_mut().dispatcher().in_proximity(),
             "a genuine total focus loss must release pen authority"
         );
         // Drain whatever release traffic this genuine loss produced
@@ -19720,7 +19733,7 @@ mod tests {
         // state must not re-release / double-release.
         app.sync_keyboard_focus_across_viewports(None);
         assert!(!app.pointer_lock);
-        assert!(!app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(!app.pen.borrow_mut().dispatcher().in_proximity());
         assert_no_pointer_or_pen_release_was_sent(&mut receiver);
     }
 
@@ -21575,7 +21588,7 @@ mod tests {
         app.host_cursor = DeckCursor::Default;
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, false)])
             .expect("no overflow");
         assert!(app.pen_has_authority());
@@ -21604,7 +21617,7 @@ mod tests {
 
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
         assert!(app.pen_has_authority());
@@ -21621,6 +21634,73 @@ mod tests {
         assert!(!app.pen_has_authority());
     }
 
+    /// #948 follow-up: a new frame size replaces the region runtime; a
+    /// fallback pen whose tip is down is released through the old one first,
+    /// so its button is not left down on the host.
+    #[test]
+    fn a_frame_size_change_under_a_pressed_fallback_pen_releases_it() {
+        let (mut app, mut receiver) = app_with_command_channel();
+        app.tablet_mode_active = TabletModeMsg::LocalTermination;
+        app.pen_negotiated = false;
+        app.apply_frame_geometry(1920, 1080);
+        app.sync_pen_link();
+        app.pen.borrow_mut().begin_pass();
+        app.pen.borrow_mut().publish_route(PenRoute {
+            root_view: Some(ViewSize::new(1000.0, 500.0)),
+            ..PenRoute::default()
+        });
+        let tip = crate::tablet::NativeTabletPoint {
+            window_x: 500.0,
+            window_y: 250.0,
+            pressure: 0.6,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            rotation_degrees: 0.0,
+            buttons: crate::tablet::TabletButtonMask::new(crate::tablet::TabletButtonMask::TIP),
+            driver_click: None,
+            device_id: 1,
+            tool: crate::tablet::NativeTabletTool::Pen,
+            window_number: 1,
+        };
+        let pen = Rc::clone(&app.pen);
+        assert!(PenInput::offer(
+            &pen,
+            TabletMonitorEvent::Sample {
+                sample: crate::tablet::RawTabletSample::Point(tip),
+                dispatch_age: Duration::ZERO,
+            }
+        ));
+        while receiver.try_recv().is_ok() {}
+        app.apply_frame_geometry(1280, 720);
+        let mut released = 0;
+        while let Ok(command) = receiver.try_recv() {
+            if let SessionCommand::Json(value) = command {
+                released +=
+                    usize::from(value["type"] == "mouse_button" && value["pressed"] == false);
+            }
+        }
+        assert_eq!(released, 1);
+        // The pen holds the pointer no more, so pointer lock's motion moves again.
+        assert!(!app
+            .region_runtime
+            .borrow()
+            .as_ref()
+            .is_some_and(DeckRegionRuntime::pen_holds_pointer));
+    }
+
+    /// Pointer lock's relative motion waits while a pen holds the pointer.
+    #[test]
+    fn relative_motion_waits_while_a_pen_holds_the_pointer() {
+        let (mut app, mut receiver) = app_with_command_channel();
+        app.apply_frame_geometry(1920, 1080);
+        app.pointer_lock = true;
+        if let Some(runtime) = app.region_runtime.borrow_mut().as_mut() {
+            runtime.set_pen_holds_pointer(true);
+        }
+        app.send_mouse_relative(egui::vec2(5.0, 5.0));
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[test]
     fn release_pen_authority_is_a_no_op_when_never_in_proximity() {
         let mut app = ArcenApp::default();
@@ -21634,17 +21714,17 @@ mod tests {
         let mut app = ArcenApp::default();
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
-        assert!(app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(app.pen.borrow_mut().dispatcher().in_proximity());
 
         assert!(app.release_pen_authority("disconnect"));
         assert!(!app.release_pen_authority("disconnect"));
 
         // The dispatcher no longer believes the tool is in proximity, so a
         // stray restore/reconnect can't suppress mouse input on stale state.
-        assert!(!app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(!app.pen.borrow_mut().dispatcher().in_proximity());
         // With no live session to send over, the synthetic release is still
         // recorded locally for the Tablet Monitor panel's live read-out.
         let released = app.pen.borrow().last_event.expect("release event recorded");
@@ -21667,12 +21747,14 @@ mod tests {
         app.tablet_mode_active = TabletModeMsg::LocalTermination;
         app.pen_negotiated = true;
         app.remote_frame_size = Some([1920, 1080]);
+        // The link is in force before the pen comes into range.
+        app.sync_pen_link();
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
-        assert!(app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(app.pen.borrow_mut().dispatcher().in_proximity());
         app.pen.borrow_mut().last_region_viewport = Some(viewport);
 
         app.emit_final_pen_release_if_in_proximity();
@@ -21696,9 +21778,11 @@ mod tests {
         app.tablet_mode_active = TabletModeMsg::LocalTermination;
         app.pen_negotiated = true;
         app.remote_frame_size = Some([1920, 1080]);
+        // The link is in force before the pen comes into range.
+        app.sync_pen_link();
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
 
@@ -21776,13 +21860,13 @@ mod tests {
         let mut app = ArcenApp::default();
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
 
         app.reset_tablet_authority("tablet edge queue overflowed".to_string());
 
-        assert!(!app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(!app.pen.borrow_mut().dispatcher().in_proximity());
         assert_eq!(app.pen.borrow().overflow_resets, 1);
         assert_eq!(
             app.pen.borrow().last_error.as_deref(),
@@ -21808,9 +21892,11 @@ mod tests {
         app.tablet_input_enabled = true;
         app.pen_negotiated = true;
         app.remote_frame_size = Some([1920, 1080]);
+        // The link is in force before the pen comes into range.
+        app.sync_pen_link();
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
         assert!(app.pen_has_authority(), "pen must hold authority first");
@@ -21820,7 +21906,7 @@ mod tests {
         app.note_tablet_producer_dropped_count(1);
 
         assert!(
-            !app.pen.borrow_mut().dispatcher.in_proximity(),
+            !app.pen.borrow_mut().dispatcher().in_proximity(),
             "a producer-side drop must fail closed exactly like a dispatcher overflow"
         );
         assert!(
@@ -21857,7 +21943,7 @@ mod tests {
         let mut app = ArcenApp::default();
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
 
@@ -21865,7 +21951,7 @@ mod tests {
         app.note_tablet_producer_dropped_count(5);
 
         assert!(
-            app.pen.borrow_mut().dispatcher.in_proximity(),
+            app.pen.borrow_mut().dispatcher().in_proximity(),
             "an unchanged drop counter must never reset authority"
         );
         assert_eq!(app.pen.borrow().overflow_resets, 0);
@@ -21884,21 +21970,21 @@ mod tests {
         };
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
 
         app.note_tablet_producer_dropped_count(3);
 
         assert_eq!(app.tablet_producer_drops_seen, 10);
-        assert!(app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(app.pen.borrow_mut().dispatcher().in_proximity());
         assert_eq!(app.pen.borrow().overflow_resets, 0);
     }
 
     #[test]
     fn producer_queue_drop_increase_while_out_of_proximity_still_resets_without_a_release() {
         let mut app = ArcenApp::default();
-        assert!(!app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(!app.pen.borrow_mut().dispatcher().in_proximity());
 
         app.note_tablet_producer_dropped_count(2);
 
@@ -21919,7 +22005,7 @@ mod tests {
         let mut app = ArcenApp::default();
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(1, true, true)])
             .expect("no overflow");
         app.note_tablet_producer_dropped_count(1);
@@ -21930,7 +22016,7 @@ mod tests {
         // disconnect-teardown release.
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(2, true, true)])
             .expect("no overflow");
         app.release_pen_authority("disconnect");
@@ -21947,7 +22033,7 @@ mod tests {
 
         app.pen
             .borrow_mut()
-            .dispatcher
+            .dispatcher_mut()
             .dispatch(vec![valid_pen_event(3, true, true)])
             .expect("no overflow");
         app.note_tablet_producer_dropped_count(4);
@@ -21956,7 +22042,7 @@ mod tests {
             app.pen.borrow().overflow_resets,
             resets_after_first_drop + 1
         );
-        assert!(!app.pen.borrow_mut().dispatcher.in_proximity());
+        assert!(!app.pen.borrow_mut().dispatcher().in_proximity());
     }
 
     #[test]
@@ -23384,6 +23470,68 @@ mod tests {
             "{drag:?}"
         );
         assert_eq!(app.pointer_drag.origin(), None);
+    }
+
+    /// #948: with two monitors (Match My Layout) a secondary window sent its
+    /// mouse moves and the pen tip's emulated press between pen samples; on
+    /// a Linux Pier that switches the X pointer's source device, so pressure
+    /// and clicks were lost. While a pen is in range no window's mouse may
+    /// move or press the host's pointer (ED-0001).
+    #[test]
+    fn a_secondary_windows_mouse_never_interleaves_with_a_pen_in_range() {
+        let (mut app, mut receiver, _validated, main, _builtin) = drag_test_app();
+        let secondary = arcen_media::SessionMonitorId::new(2).unwrap();
+        app.secondary_deferred_viewports
+            .entry(secondary)
+            .or_default()
+            .lock()
+            .unwrap()
+            .image_rect = Some(main);
+        let viewport = app
+            .region_viewport_for_monitor(secondary)
+            .expect("secondary region viewport");
+        app.send_region_pen_event(valid_pen_event(0, true, true), viewport);
+        let pen = drain_region_json(&mut receiver);
+        assert!(
+            pen.iter().any(|value| value["type"] == "region_pen_event"),
+            "{pen:?}"
+        );
+
+        let ctx = egui::Context::default();
+        let at = egui::pos2(500.0, 700.0);
+        let mut raw = secondary_pass_input(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerMoved(egui::pos2(600.0, 720.0)),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        let leaked = drain_region_json(&mut receiver);
+        assert!(
+            leaked.iter().all(|value| !value["type"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("region_pointer")),
+            "mouse input interleaved with the pen: {leaked:?}"
+        );
+
+        // The pen leaves: the mouse has the pointer back.
+        app.send_region_pen_event(valid_pen_event(0, false, false), viewport);
+        let _ = drain_region_json(&mut receiver);
+        let mut raw =
+            secondary_pass_input(vec![egui::Event::PointerMoved(egui::pos2(650.0, 730.0))]);
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(!drain_region_json(&mut receiver).is_empty());
     }
 
     /// Review of #204: under a secondary viewport's pointer lock the pass's
@@ -25199,6 +25347,7 @@ mod tests {
             salt: String::new(),
             auth_mode: Some("pam".to_string()),
             disclaimer: Some("Authorized use only.".to_string()),
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         });
 
@@ -25239,6 +25388,7 @@ mod tests {
             salt: String::new(),
             auth_mode: Some("password".to_string()),
             disclaimer: Some("Authorized use only.".to_string()),
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         });
 
@@ -25281,6 +25431,7 @@ mod tests {
             salt: String::new(),
             auth_mode: Some("pam".to_string()),
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         });
 
@@ -25351,6 +25502,7 @@ mod tests {
             salt: String::new(),
             auth_mode: Some("password".to_string()),
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         });
 
@@ -25435,6 +25587,7 @@ mod tests {
             salt: String::new(),
             auth_mode: Some("password".to_string()),
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         });
 
@@ -25488,6 +25641,7 @@ mod tests {
             salt: String::new(),
             auth_mode: Some("password".to_string()),
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         });
 

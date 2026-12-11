@@ -760,6 +760,9 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(windows)]
+pub use platform::record_capture_endpoint;
+
+#[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
     use std::ptr::NonNull;
@@ -768,11 +771,11 @@ mod platform {
 
     use windows::core::PWSTR;
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
-        AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-        WAVE_FORMAT_PCM,
+        eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IDeviceTopology, IMMDevice,
+        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
+        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
     };
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
@@ -780,10 +783,12 @@ mod platform {
     use windows::Win32::Media::Multimedia::{
         KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
     };
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
+        COINIT_MULTITHREADED, STGM_READ,
     };
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
     use super::{
         now_ms, AudioClock, AudioPacket, AudioPipeline, AudioTelemetry, CaptureRunner, MixFormat,
@@ -974,6 +979,223 @@ mod platform {
             Err(error) => tracing::warn!(target: AUDIO, %error, "WASAPI flush failed"),
         }
         result
+    }
+
+    /// The endpoint friendly name (`PKEY_Device_FriendlyName`), defined here
+    /// rather than enabling the whole FunctionDiscovery binding for one key.
+    const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+        pid: 14,
+    };
+
+    /// Records the one active capture endpoint whose adapter `is_adapter`
+    /// accepts, in shared mode as a recording application does, for
+    /// `duration`. The adapter is identified by the device ID of the filter
+    /// the endpoint's connector leads to (its device-interface path, which
+    /// carries the adapter's enumerator and hardware ID), never by the
+    /// endpoint's name, which a user can change. Each packet's first channel
+    /// reaches `sink` as float samples (full scale ±1.0) with the endpoint's
+    /// rate; a packet Windows marks silent arrives as zeros. Returns the
+    /// endpoint's friendly name, for the report only.
+    ///
+    /// Changes no device setting. The caller's session decides what the
+    /// endpoint delivers: the Arcen driver serves only the session it is
+    /// bound to.
+    pub fn record_capture_endpoint(
+        is_adapter: &dyn Fn(&str) -> bool,
+        duration: Duration,
+        sink: &mut dyn FnMut(u32, &[f32]),
+    ) -> Result<String, String> {
+        let _com = ComApartment::initialize()?;
+        let enumerator: IMMDeviceEnumerator = unsafe {
+            // SAFETY: COM is initialized on this thread and the CLSID/IID pair is
+            // supplied by the windows crate.
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        }
+        .map_err(|error| format!("create MMDeviceEnumerator: {error}"))?;
+        let (device, friendly) = capture_endpoint_of(&enumerator, is_adapter)?;
+        let client: IAudioClient = unsafe {
+            // SAFETY: `device` is a live IMMDevice from the current COM apartment.
+            device.Activate(CLSCTX_ALL, None)
+        }
+        .map_err(|error| format!("activate IAudioClient: {error}"))?;
+        let mix = CoTaskMem::new(
+            unsafe {
+                // SAFETY: `client` is active; GetMixFormat returns CoTaskMem-owned memory.
+                client.GetMixFormat()
+            }
+            .map_err(|error| format!("get capture mix format: {error}"))?,
+        )?;
+        let format = parse_mix_format(mix.as_ptr())?.validate()?;
+        unsafe {
+            // SAFETY: `mix` stays alive for Initialize and is the endpoint's own
+            // shared-mode format.
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                BUFFER_DURATION_100NS,
+                0,
+                mix.as_ptr(),
+                None,
+            )
+        }
+        .map_err(|error| format!("initialize capture client: {error}"))?;
+        let capture: IAudioCaptureClient = unsafe {
+            // SAFETY: Initialize succeeded; IAudioCaptureClient is the capture service.
+            client.GetService()
+        }
+        .map_err(|error| format!("get IAudioCaptureClient: {error}"))?;
+        unsafe {
+            // SAFETY: The client is initialized and has not been started yet.
+            client.Start()
+        }
+        .map_err(|error| format!("start capture client: {error}"))?;
+        let _started = StartedClient(&client);
+
+        let converter = super::StereoConverter::new(format);
+        let mut stereo = Vec::with_capacity(super::CONVERT_CHUNK_FRAMES * super::CHANNELS);
+        let mut mono = Vec::with_capacity(super::CONVERT_CHUNK_FRAMES);
+        let until = Instant::now() + duration;
+        while Instant::now() < until {
+            let packet_frames = unsafe {
+                // SAFETY: `capture` is valid while `_started` keeps the client running.
+                capture.GetNextPacketSize()
+            }
+            .map_err(wasapi_error("query next capture packet"))?;
+            if packet_frames == 0 {
+                std::thread::sleep(IDLE_POLL);
+                continue;
+            }
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            unsafe {
+                // SAFETY: All output pointers are valid for writes; the data is read
+                // only before ReleaseBuffer.
+                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+            }
+            .map_err(wasapi_error("read capture packet"))?;
+            let buffer = CaptureBuffer::new(&capture, frames);
+            let frame_count = frames as usize;
+            let bytes = frame_count
+                .checked_mul(format.block_align)
+                .filter(|bytes| *bytes <= super::MAX_PACKET_BYTES)
+                .ok_or_else(|| "capture packet exceeds the safety limit".to_string())?;
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                mono.clear();
+                mono.resize(frame_count, 0.0);
+                sink(format.sample_rate, &mono);
+            } else if let Some(data) = NonNull::new(data) {
+                let slice = unsafe {
+                    // SAFETY: GetBuffer guarantees `frames * block_align` readable bytes
+                    // until ReleaseBuffer; `data` is non-null and the length is bounded.
+                    std::slice::from_raw_parts(data.as_ptr(), bytes)
+                };
+                for piece in slice.chunks(super::CONVERT_CHUNK_FRAMES * format.block_align) {
+                    stereo.clear();
+                    converter.convert_into(piece, &mut stereo)?;
+                    mono.clear();
+                    mono.extend(stereo.chunks_exact(super::CHANNELS).map(|frame| frame[0]));
+                    sink(format.sample_rate, &mono);
+                }
+            } else {
+                return Err("Windows returned a null non-silent capture buffer".to_string());
+            }
+            buffer.release()?;
+        }
+        Ok(friendly)
+    }
+
+    fn capture_endpoint_of(
+        enumerator: &IMMDeviceEnumerator,
+        is_adapter: &dyn Fn(&str) -> bool,
+    ) -> Result<(IMMDevice, String), String> {
+        let endpoints = unsafe {
+            // SAFETY: `enumerator` is a live COM interface on its owning apartment.
+            enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+        }
+        .map_err(|error| format!("list capture endpoints: {error}"))?;
+        let count = unsafe {
+            // SAFETY: `endpoints` is a live collection.
+            endpoints.GetCount()
+        }
+        .map_err(|error| format!("count capture endpoints: {error}"))?;
+        let mut found = None;
+        let mut seen = Vec::new();
+        for index in 0..count {
+            let device = unsafe {
+                // SAFETY: `index` is below the collection's count.
+                endpoints.Item(index)
+            }
+            .map_err(|error| format!("read capture endpoint {index}: {error}"))?;
+            let adapter = adapter_device_id(&device)?;
+            if is_adapter(&adapter) {
+                if found.is_some() {
+                    return Err(format!(
+                        "more than one active capture endpoint belongs to the adapter ({adapter})"
+                    ));
+                }
+                let friendly = friendly_name(&device)?;
+                found = Some((device, friendly));
+            } else {
+                seen.push(adapter);
+            }
+        }
+        found.ok_or_else(|| {
+            format!("no active capture endpoint belongs to the adapter; active adapters: {seen:?}")
+        })
+    }
+
+    /// The device ID of the filter the endpoint's first connector is wired
+    /// to: the adapter's device-interface path.
+    fn adapter_device_id(device: &IMMDevice) -> Result<String, String> {
+        let topology: IDeviceTopology = unsafe {
+            // SAFETY: `device` is a live IMMDevice from the current COM apartment.
+            device.Activate(CLSCTX_ALL, None)
+        }
+        .map_err(|error| format!("activate endpoint topology: {error}"))?;
+        let connector = unsafe {
+            // SAFETY: `topology` is live; an endpoint has exactly one connector.
+            topology.GetConnector(0)
+        }
+        .map_err(|error| format!("read endpoint connector: {error}"))?;
+        let id = unsafe {
+            // SAFETY: `connector` is live; the returned string is CoTaskMem-owned
+            // and freed by the guard below.
+            connector.GetDeviceIdConnectedTo()
+        }
+        .map_err(|error| format!("read endpoint adapter: {error}"))?;
+        let id = CoTaskMem::new(id.0)?;
+        unsafe {
+            // SAFETY: GetDeviceIdConnectedTo returns a NUL-terminated UTF-16 string.
+            PWSTR(id.as_ptr()).to_string()
+        }
+        .map_err(|error| format!("decode endpoint adapter: {error}"))
+    }
+
+    fn friendly_name(device: &IMMDevice) -> Result<String, String> {
+        let store = unsafe {
+            // SAFETY: `device` is live; the store is opened read-only.
+            device.OpenPropertyStore(STGM_READ)
+        }
+        .map_err(|error| format!("open endpoint properties: {error}"))?;
+        let value = unsafe {
+            // SAFETY: `store` is live and the key is a valid PROPERTYKEY.
+            store.GetValue(&FRIENDLY_NAME)
+        }
+        .map_err(|error| format!("read endpoint name: {error}"))?;
+        let text = unsafe {
+            // SAFETY: `value` is a live PROPVARIANT; the returned string is
+            // CoTaskMem-owned and freed by the guard below.
+            PropVariantToStringAlloc(&value)
+        }
+        .map_err(|error| format!("decode endpoint name: {error}"))?;
+        let text = CoTaskMem::new(text.0)?;
+        unsafe {
+            // SAFETY: PropVariantToStringAlloc returns a NUL-terminated UTF-16 string.
+            PWSTR(text.as_ptr()).to_string()
+        }
+        .map_err(|error| format!("decode endpoint name: {error}"))
     }
 
     fn default_render_endpoint(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice, String> {

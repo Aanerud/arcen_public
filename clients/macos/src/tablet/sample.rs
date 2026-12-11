@@ -236,6 +236,16 @@ pub enum TabletMonitorEvent {
     /// samples dispatched after one must wait for that pass to keep the
     /// person's order (a modifier held before a stroke must arrive first).
     InputEdge,
+    /// A right or middle mouse button without tablet data
+    /// ([`driver_click_for_event`]): while a pen is in range it is the click
+    /// its tablet driver performs for a pen button, and the pen takes it
+    /// (`arcen_input::deck_pen::DeckPen::on_driver_click`); otherwise it is
+    /// the mouse's and marks an ordering edge like [`Self::InputEdge`].
+    DriverClick {
+        click: DriverClick,
+        pressed: bool,
+        dispatch_age: Duration,
+    },
 }
 
 /// Bounded record of how long input events waited before AppKit dispatched

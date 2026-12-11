@@ -36,7 +36,8 @@ pub struct DeviceOwner {
 
 impl DeviceOwner {
     /// Starts `program hid-injector <args>`; its frames arrive on `events`,
-    /// each tagged with `tag`.
+    /// each tagged with `tag`. Called inside the attachment it serves, so
+    /// the child is given that attachment's grant first (#777).
     ///
     /// # Errors
     ///
@@ -47,6 +48,7 @@ impl DeviceOwner {
         tag: u64,
         events: tokio::sync::mpsc::Sender<(u64, ChildEvent)>,
     ) -> Result<Self, String> {
+        let grant = crate::hid_grant::for_child();
         let mut child = Command::new(program)
             .arg("hid-injector")
             .args(args)
@@ -66,6 +68,9 @@ impl DeviceOwner {
         std::thread::Builder::new()
             .name("arcen-hid-owner-writer".to_owned())
             .spawn(move || {
+                if crate::hid_grant::write_preamble(&mut input, grant).is_err() {
+                    return;
+                }
                 while let Ok(frame) = queue.recv() {
                     if frame.write_to(&mut input).is_err() {
                         return;

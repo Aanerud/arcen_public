@@ -45,7 +45,6 @@ use std::ffi::c_void;
 use std::fmt::{Display, Formatter};
 use std::mem::MaybeUninit;
 
-use crate::conversion_pool::ConversionPool;
 use crate::linux::cuda::{self, CUdeviceptr};
 use crate::linux::dl;
 use crate::linux::NativeStartupError;
@@ -53,7 +52,8 @@ use arcen_keel::BgraFrame;
 use arcen_media::video::{
     convert_bgra_to_i444_p16, convert_packed_rgb10_region_to_i444_p16,
     convert_packed_rgb10_to_i444_p16, convert_packed_rgb10_to_p010, BackendUnavailableReason,
-    ColorTransform, FrameRegion, I444P16FrameMut, MotionPriority, PackedRgb10Layout, Rgb10Signal,
+    ColorTransform, ConversionJobError, ConversionPool, FrameRegion, I444P16FrameMut,
+    MotionPriority, PackedRgb10Layout, Rgb10Signal,
 };
 use arcen_media::{
     BitDepth, ChromaSubsampling, ColorMatrix, ColorPrimaries, ColorRange, EncodeIntent,
@@ -164,8 +164,8 @@ pub struct Encoder {
     /// Whether `host_dst` is page-locked (see [`cuda::host_register`]).
     host_dst_pinned: bool,
     conversion_workers: usize,
-    /// Persistent threads for `conversion_workers` bands; `None` converts on
-    /// scoped threads.
+    /// Persistent threads for `conversion_workers` bands (the shared
+    /// `arcen_media` pool); `None` converts on the staging thread.
     conversion_pool: Option<ConversionPool>,
     /// Damage-driven QP biasing, when engaged.
     ///
@@ -1578,12 +1578,12 @@ impl Encoder {
             1
         };
         // A pool that cannot start costs nothing but speed: conversion then
-        // spawns scoped threads per frame as it always did.
+        // runs on the staging thread.
         let conversion_pool = (conversion_workers > 1)
-            .then(|| match ConversionPool::new(conversion_workers) {
+            .then(|| match ConversionPool::new(conversion_workers, "rgb10") {
                 Ok(pool) => Some(pool),
                 Err(error) => {
-                    crate::log(&format!("ten-bit conversion uses scoped threads: {error}"));
+                    crate::log(&format!("ten-bit conversion stays on one thread: {error}"));
                     None
                 }
             })
@@ -2785,67 +2785,19 @@ fn convert_packed_rgb10_to_i444_p16_parallel(
     )
 }
 
-/// Runs conversion jobs that write disjoint bands: on the persistent pool
-/// when there is one large enough, otherwise on scoped threads. The first
-/// error wins.
-fn run_conversion_jobs<J>(mut jobs: Vec<J>, pool: Option<&ConversionPool>) -> Result<(), String>
+/// Runs conversion jobs that write disjoint bands on the persistent pool,
+/// or on the calling thread when there is none. The first error wins.
+fn run_conversion_jobs<J>(jobs: Vec<J>, pool: Option<&ConversionPool>) -> Result<(), String>
 where
     J: FnOnce() -> Result<(), String> + Send,
 {
-    if jobs.len() <= 1 {
-        return jobs.pop().map_or(Ok(()), |job| job());
-    }
-    if let Some(pool) = pool.filter(|pool| jobs.len() <= pool.threads()) {
-        let count = jobs.len();
-        let slots: Vec<std::sync::Mutex<Option<J>>> = jobs
-            .into_iter()
-            .map(|job| std::sync::Mutex::new(Some(job)))
-            .collect();
-        let results: Vec<std::sync::Mutex<Result<(), String>>> =
-            (0..count).map(|_| std::sync::Mutex::new(Ok(()))).collect();
-        pool.run(count, &|index| {
-            let job = slots[index]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(job) = job {
-                *results[index]
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = job();
-            }
-        })?;
-        return results
-            .into_iter()
-            .map(|result| {
-                result
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            })
-            .collect();
-    }
-    std::thread::scope(|scope| {
-        let current = jobs.pop().expect("at least two conversion jobs");
-        let handles = jobs
-            .into_iter()
-            .enumerate()
-            .map(|(index, job)| {
-                std::thread::Builder::new()
-                    .name(format!("arcen-rgb10-{index}"))
-                    .spawn_scoped(scope, job)
-                    .map_err(|error| format!("could not spawn RGB10 conversion worker: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut result = current();
-        for handle in handles {
-            let joined = handle
-                .join()
-                .unwrap_or_else(|_| Err("RGB10 conversion worker panicked".to_string()));
-            if result.is_ok() {
-                result = joined;
-            }
-        }
-        result
-    })
+    let serial = ConversionPool::serial();
+    pool.unwrap_or(&serial)
+        .run(jobs)
+        .map_err(|error| match error {
+            ConversionJobError::Failed(error) => error,
+            ConversionJobError::Panicked => "RGB10 conversion worker panicked".to_string(),
+        })
 }
 
 /// Convert `bgra` into `format`'s coded samples, writing into `dst` — a
@@ -3836,7 +3788,7 @@ mod write_owned_from_bgra_tests {
         )
         .unwrap();
 
-        let pool = ConversionPool::new(4).unwrap();
+        let pool = ConversionPool::new(4, "rgb10-test").unwrap();
         for pool in [None, Some(&pool)] {
             parallel.fill(0);
             let (parallel_y, parallel_rest) = parallel.split_at_mut(plane_samples);
@@ -3921,7 +3873,7 @@ mod write_owned_from_bgra_tests {
             let start = (row * width + region.x) * 4;
             packed.extend_from_slice(&after_source[start..start + region.width * 4]);
         }
-        let pool = ConversionPool::new(5).unwrap();
+        let pool = ConversionPool::new(5, "rgb10-test").unwrap();
         for workers in 1..=5 {
             for pool in [None, Some(&pool)] {
                 let mut planes = before.clone();

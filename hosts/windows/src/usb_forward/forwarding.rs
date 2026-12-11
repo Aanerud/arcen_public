@@ -17,7 +17,7 @@ use std::time::Duration;
 use arcen_observability::usb_forward::{self, DeviceRequest};
 use arcen_protocol::messages::{UsbDeviceResultMsg, UsbHardDeviceMsg, HELLO_USB_DEVICE};
 use arcen_usb_bridge::device_lifecycle::{
-    AttachFinish, AttachRefusal, DetachOutcome, GateRefusal, GateStep, InputGate, PierDevices,
+    AttachFinish, DetachOutcome, GateRefusal, GateStep, InputGate, PierDevices,
 };
 use arcen_usb_bridge::forward_trace::{ForwardRoute as TraceRoute, ForwardSide};
 use arcen_usb_bridge::{AttachmentGeneration, ForwardRequest, ForwardRoute};
@@ -282,29 +282,7 @@ impl DeviceForwarding {
         device: UsbHardDeviceMsg,
         reason: &str,
     ) -> Vec<Outbound> {
-        usb_forward::request(
-            ForwardSide::Pier,
-            DeviceRequest::Attach,
-            handle,
-            Some(&device),
-            ForwardSide::Deck,
-            reason,
-        );
-        let checked = self.devices.check(
-            handle,
-            handle == HELLO_USB_DEVICE,
-            device.vendor_id,
-            device.product_id,
-        );
-        if let Err(refusal @ AttachRefusal::RefusedEarlier { .. }) = &checked {
-            usb_forward::refused(
-                ForwardSide::Pier,
-                Some(usb_forward::offered_identity(&device)),
-                &refusal.to_string(),
-            );
-        }
-        let authorized = checked
-            .map_err(|refusal| refusal.to_string())
+        let authorized = usb_forward::pier_attach_request(&self.devices, handle, &device, reason)
             .and_then(|()| self.authorize(handle, &device));
         let authorized = match authorized {
             Ok(authorized) => authorized,

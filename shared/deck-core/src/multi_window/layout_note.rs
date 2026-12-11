@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! How a host showed the Deck's monitors when it could not show them as
-//! asked: a desktop another remote-desktop product laid out, which a Pier
+//! asked. A desktop another remote-desktop product laid out, which a Pier
 //! never changes (ADR 0025 §8), shows each Deck display the host monitor in
-//! its place at that monitor's own size. The Deck fits each picture into
-//! its window; this is the one line that says so.
+//! its place at that monitor's own size; a closest fit (ADR 0009, amendment
+//! 2026-12-06) shows the Deck's primary and as many others as the host can,
+//! each at the nearest size it has. The Deck fits each picture into its
+//! window; this is the one line that names every display it changed.
 
-use arcen_media::{RequestedMonitorTopology, Rotation};
-use arcen_protocol::messages::{AppliedMonitorTopologyMsg, ServerHelloMsg};
+use arcen_media::RequestedMonitorTopology;
+use arcen_protocol::messages::{ServerHelloMsg, ServerMultiMonitorMsg};
 
 /// One line naming every Deck display the host shows at another size (the
 /// picture is scaled, letterboxed when the shapes differ) or does not show
-/// at all; `None` when every display is shown exactly as asked.
+/// at all; `None` when every display is shown exactly as asked or the host
+/// applied no layout. It says "Host layout kept" for a host that keeps its
+/// desktop's own layout and "Closest fit" otherwise.
+///
+/// Both sizes are as seen on the desk: a Deck states a turned monitor at
+/// its turned size, and a host states each monitor's desktop rectangle.
 #[must_use]
 pub fn applied_layout_note(
     requested: &RequestedMonitorTopology,
-    applied: &AppliedMonitorTopologyMsg,
+    capability: &ServerMultiMonitorMsg,
 ) -> Option<String> {
+    let applied = capability.applied_topology()?;
     let mut parts = Vec::new();
     for (index, wanted) in requested.monitors().iter().enumerate() {
         let monitor = wanted.monitor();
@@ -32,12 +40,7 @@ pub fn applied_layout_note(
             continue;
         };
         let (width, height) = (shown.width_px, shown.height_px);
-        // The Deck states its native (pre-rotation) size; the host states
-        // the monitor's extent on its desktop.
-        let (deck_width, deck_height) = match monitor.rotation {
-            Rotation::Degrees90 | Rotation::Degrees270 => (monitor.height_px, monitor.width_px),
-            Rotation::Degrees0 | Rotation::Degrees180 => (monitor.width_px, monitor.height_px),
-        };
+        let (deck_width, deck_height) = (monitor.width_px, monitor.height_px);
         if (width, height) == (deck_width, deck_height) {
             continue;
         }
@@ -50,7 +53,12 @@ pub fn applied_layout_note(
             if letterboxed { ", letterboxed" } else { "" }
         ));
     }
-    (!parts.is_empty()).then(|| format!("Host layout kept: {}", parts.join("; ")))
+    let lead = if capability.fixed_topology() {
+        "Host layout kept"
+    } else {
+        "Closest fit"
+    };
+    (!parts.is_empty()).then(|| format!("{lead}: {}", parts.join("; ")))
 }
 
 /// [`applied_layout_note`] for the layout a hello says the host applied,
@@ -62,16 +70,16 @@ pub fn hello_layout_note(
 ) -> Option<String> {
     let requested = requested?;
     let capability = hello.multi_monitor_v1().ok().flatten()?;
-    applied_layout_note(requested, capability.applied_topology()?)
+    applied_layout_note(requested, &capability)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arcen_media::{Monitor, MonitorIdentity, RequestedMonitor};
+    use arcen_media::{Monitor, MonitorIdentity, RequestedMonitor, Rotation};
     use arcen_protocol::messages::{
-        AppliedMonitorDescriptorMsg, AppliedMonitorMediaPlanMsg, ClientDisplayId, CursorMode,
-        MultiMonitorCarrierMsg, RotationMsg,
+        AppliedMonitorDescriptorMsg, AppliedMonitorMediaPlanMsg, AppliedMonitorTopologyMsg,
+        ClientDisplayId, CursorMode, MultiMonitorCarrierMsg, RotationMsg, TopologyBackendKindMsg,
     };
 
     fn wanted(id: &str, x: i32, (width, height): (u32, u32), primary: bool) -> RequestedMonitor {
@@ -160,6 +168,21 @@ mod tests {
         .expect("applied topology")
     }
 
+    fn capability(
+        monitors: Vec<AppliedMonitorDescriptorMsg>,
+        host_kept_layout: bool,
+    ) -> ServerMultiMonitorMsg {
+        ServerMultiMonitorMsg::new(
+            4,
+            vec![RotationMsg::Degrees0],
+            host_kept_layout,
+            TopologyBackendKindMsg::PhysicalOutputs,
+            vec![MultiMonitorCarrierMsg::MuxedReliableStream],
+            Some(applied(monitors)),
+        )
+        .expect("capability")
+    }
+
     #[test]
     fn a_layout_shown_as_asked_needs_no_note() {
         let requested = RequestedMonitorTopology::new(vec![
@@ -167,25 +190,33 @@ mod tests {
             wanted("b", 2560, (1920, 1080), false),
         ])
         .expect("requested");
-        let applied = applied(vec![
-            shown("a", 1, 0, (2560, 1440), true),
-            shown("b", 2, 2560, (1920, 1080), false),
-        ]);
-        assert_eq!(applied_layout_note(&requested, &applied), None);
+        let shown = capability(
+            vec![
+                shown("a", 1, 0, (2560, 1440), true),
+                shown("b", 2, 2560, (1920, 1080), false),
+            ],
+            false,
+        );
+        assert_eq!(applied_layout_note(&requested, &shown), None);
     }
 
     #[test]
-    fn a_rotated_display_shown_at_its_extent_needs_no_note() {
-        let mut portrait = wanted("b", 2560, (1920, 1080), false);
+    fn a_turned_display_shown_at_the_size_it_is_seen_needs_no_note() {
+        // A Deck states a turned monitor at its turned size (the shared
+        // topology builder); a host that serves exactly that is exact.
+        let mut portrait = wanted("b", 2560, (1080, 1920), false);
         portrait.monitor.rotation = Rotation::Degrees90;
         let requested =
             RequestedMonitorTopology::new(vec![wanted("a", 0, (2560, 1440), true), portrait])
                 .expect("requested");
-        let applied = applied(vec![
-            shown("a", 1, 0, (2560, 1440), true),
-            shown("b", 2, 2560, (1080, 1920), false),
-        ]);
-        assert_eq!(applied_layout_note(&requested, &applied), None);
+        let shown = capability(
+            vec![
+                shown("a", 1, 0, (2560, 1440), true),
+                shown("b", 2, 2560, (1080, 1920), false),
+            ],
+            false,
+        );
+        assert_eq!(applied_layout_note(&requested, &shown), None);
     }
 
     #[test]
@@ -196,17 +227,41 @@ mod tests {
             wanted("c", 3840, (1920, 1080), false),
         ])
         .expect("requested");
-        let applied = applied(vec![
-            shown("a", 1, 7680, (3840, 2160), true),
-            shown("b", 2, 11520, (1920, 1200), false),
-        ]);
+        let shown = capability(
+            vec![
+                shown("a", 1, 7680, (3840, 2160), true),
+                shown("b", 2, 11520, (1920, 1200), false),
+            ],
+            true,
+        );
         assert_eq!(
-            applied_layout_note(&requested, &applied).as_deref(),
+            applied_layout_note(&requested, &shown).as_deref(),
             Some(
                 "Host layout kept: display 1: host 3840x2160 scaled to 1920x1080; \
                  display 2: host 1920x1200 scaled to 1920x1080, letterboxed; \
                  display 3: not shown (the host has fewer monitors)"
             )
+        );
+    }
+
+    #[test]
+    fn a_closest_fit_names_the_displays_it_left_out_as_a_fit() {
+        let requested = RequestedMonitorTopology::new(vec![
+            wanted("a", 0, (1920, 1080), true),
+            wanted("b", 1920, (1920, 1080), false),
+            wanted("c", 3840, (1920, 1080), false),
+        ])
+        .expect("requested");
+        let shown = capability(
+            vec![
+                shown("a", 1, 0, (1920, 1080), true),
+                shown("b", 2, 1920, (1920, 1080), false),
+            ],
+            false,
+        );
+        assert_eq!(
+            applied_layout_note(&requested, &shown).as_deref(),
+            Some("Closest fit: display 3: not shown (the host has fewer monitors)")
         );
     }
 }

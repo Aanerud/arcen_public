@@ -34,6 +34,11 @@ Security problems are the exception: please report them privately, as
      `hosts/` should be code that genuinely cannot be written portably. The
      `AGENTS.md` file in each directory says who owns it and how to validate
      it; read the one for the area you are changing.
+   - **Change as little as the fix needs.** The public release works, and
+     every difference from it must be earned. A bug fix is at most 30
+     product-code lines in 3 files, changes no function's contract, and comes
+     with the evidence and a test; bigger changes are agreed first. See
+     "Earned differences" in `AGENTS.md`.
    - **Say what you actually built and ran.** Continuous integration does not
      build the platform crates, so your description is the evidence. "Built on
      Linux, ran the Pier tests, did not try Windows" is a good pull request

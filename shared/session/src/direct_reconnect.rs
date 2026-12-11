@@ -129,6 +129,79 @@ pub fn decide_fresh_authenticated_reconnect<Principal: Eq>(
     }
 }
 
+/// What a Pier's `auth_request` does with its configured sign-in disclaimer.
+///
+/// A held session is resumed with a grant bound to the disclaimer its Deck
+/// acknowledged when it signed in, and a returning Deck refuses a resume
+/// challenge that carries a disclaimer. While a Deck can still resume the
+/// held session, the request therefore carries it only as
+/// `sign_in_disclaimer`, which a resuming Deck ignores and a signing-in
+/// Deck shows and acknowledges (#625). A sign-in that did not acknowledge
+/// it (a Deck too old to read the field) is refused; one that did is
+/// checked against the current disclaimer like any other.
+///
+/// Which field carries the disclaimer still tells a client that has not
+/// signed in that some resumable session exists (not whose): older Decks
+/// read only `disclaimer`, so it cannot be sent there during a hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeDisclaimer {
+    /// No disclaimer is configured.
+    NotConfigured,
+    /// The request carries the current disclaimer; a sign-in acknowledges it.
+    Shown,
+    /// A Deck may resume the held session: the request carries the
+    /// disclaimer for a sign-in only, and a sign-in continues only if it
+    /// acknowledged it.
+    WithheldForResume,
+}
+
+impl HandshakeDisclaimer {
+    /// Whether the `auth_request` carries the configured disclaimer.
+    #[must_use]
+    pub const fn carries_disclaimer(self) -> bool {
+        matches!(self, Self::Shown)
+    }
+
+    /// Whether the `auth_request` carries the configured disclaimer as
+    /// `sign_in_disclaimer`, for a sign-in only.
+    #[must_use]
+    pub const fn carries_sign_in_disclaimer(self) -> bool {
+        matches!(self, Self::WithheldForResume)
+    }
+
+    /// Whether a credential sign-in (not a resume) may continue on this
+    /// connection, given whether its response `acknowledged` a disclaimer.
+    /// After the disclaimer was sent for a sign-in only, a sign-in that
+    /// acknowledged none never saw it; the acknowledgement itself is then
+    /// checked against the current disclaimer as for any sign-in.
+    #[must_use]
+    pub const fn admits_fresh_sign_in(self, acknowledged: bool) -> bool {
+        acknowledged || !matches!(self, Self::WithheldForResume)
+    }
+}
+
+/// Decides what this connection's `auth_request` does with the disclaimer.
+///
+/// `resume_available` is whether a Deck can still resume the held session
+/// with a grant it holds; a Pier that cannot tell answers `false`, which
+/// shows the disclaimer (a returning Deck then refuses it, and no sign-in
+/// skips it).
+#[must_use]
+pub const fn handshake_disclaimer(configured: bool, resume_available: bool) -> HandshakeDisclaimer {
+    match (configured, resume_available) {
+        (false, _) => HandshakeDisclaimer::NotConfigured,
+        (true, false) => HandshakeDisclaimer::Shown,
+        (true, true) => HandshakeDisclaimer::WithheldForResume,
+    }
+}
+
+/// The refusal a Pier sends a credential sign-in that did not acknowledge
+/// the disclaimer sent for a sign-in only, on a connection that withheld it
+/// for a resume: a Deck too old to read `sign_in_disclaimer`
+/// ([`HandshakeDisclaimer::admits_fresh_sign_in`]).
+pub const FRESH_SIGN_IN_WITHOUT_DISCLAIMER_REFUSAL: &str =
+    "active session requires resume authentication";
+
 /// Direct-session reconnect phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconnectState {
@@ -950,6 +1023,35 @@ mod tests {
             decide_fresh_authenticated_reconnect(Some(&501), &502),
             FreshAuthenticatedReconnectDecision::RefuseDifferentPrincipal
         );
+    }
+
+    #[test]
+    fn disclaimer_is_withheld_only_while_a_resume_is_possible() {
+        let none = handshake_disclaimer(false, true);
+        assert_eq!(none, HandshakeDisclaimer::NotConfigured);
+        assert!(!none.carries_disclaimer());
+        assert!(!none.carries_sign_in_disclaimer());
+        assert!(none.admits_fresh_sign_in(false));
+        assert_eq!(
+            handshake_disclaimer(false, false),
+            HandshakeDisclaimer::NotConfigured
+        );
+
+        let shown = handshake_disclaimer(true, false);
+        assert_eq!(shown, HandshakeDisclaimer::Shown);
+        assert!(shown.carries_disclaimer());
+        assert!(!shown.carries_sign_in_disclaimer());
+        assert!(shown.admits_fresh_sign_in(true));
+
+        let withheld = handshake_disclaimer(true, true);
+        assert_eq!(withheld, HandshakeDisclaimer::WithheldForResume);
+        assert!(!withheld.carries_disclaimer());
+        // Sent for a sign-in only: a sign-in that acknowledged it continues
+        // (its acknowledgement is then checked), one that did not, an older
+        // Deck's, is refused.
+        assert!(withheld.carries_sign_in_disclaimer());
+        assert!(withheld.admits_fresh_sign_in(true));
+        assert!(!withheld.admits_fresh_sign_in(false));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arcen_media::BitDepth;
 
@@ -240,6 +240,27 @@ pub(crate) fn wide_region_options(args: &[String]) -> Result<WideRegionOptions, 
     Ok(options)
 }
 
+/// Shortest and longest sleep of a damage-driven X11 loop between two looks
+/// at its X events and controls. Every picture, keyframe and keepalive is
+/// decided at the frame deadline, where the loop drains X events first, so
+/// waking sooner only polls; the upper bound keeps stop, modeset and
+/// control commands prompt at a low frame rate.
+pub(crate) const X11_IDLE_WAIT_MIN: Duration = Duration::from_millis(1);
+pub(crate) const X11_IDLE_WAIT_MAX: Duration = Duration::from_millis(50);
+
+/// How long a damage-driven X11 loop sleeps before its next look: until its
+/// next frame deadline, within [`X11_IDLE_WAIT_MIN`]..=[`X11_IDLE_WAIT_MAX`].
+/// `side_work` (a refinement stream that pumps between pictures) keeps the
+/// one-millisecond cadence it was built for.
+pub(crate) fn x11_idle_wait(now: Instant, next_deadline: Instant, side_work: bool) -> Duration {
+    if side_work {
+        return X11_IDLE_WAIT_MIN;
+    }
+    next_deadline
+        .saturating_duration_since(now)
+        .clamp(X11_IDLE_WAIT_MIN, X11_IDLE_WAIT_MAX)
+}
+
 /// How long region pictures may follow one another before a whole frame is
 /// read again, bounding what a missed damage report could leave stale.
 pub(crate) const WIDE_FULL_REFRESH: Duration = Duration::from_secs(2);
@@ -373,6 +394,17 @@ impl RegionWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_static_x11_loop_sleeps_to_its_deadline_within_bounds() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(x11_idle_wait(now, now + ms(16), false), ms(16));
+        assert_eq!(x11_idle_wait(now, now + ms(1000), false), X11_IDLE_WAIT_MAX);
+        assert_eq!(x11_idle_wait(now, now, false), X11_IDLE_WAIT_MIN);
+        assert_eq!(x11_idle_wait(now + ms(5), now, false), X11_IDLE_WAIT_MIN);
+        assert_eq!(x11_idle_wait(now, now + ms(16), true), X11_IDLE_WAIT_MIN);
+    }
 
     fn region() -> arcen_media::video::FrameRegion {
         arcen_media::video::FrameRegion {

@@ -47,6 +47,29 @@ The pure crate performs no I/O. Windows and Linux own best-effort native
 adapters, and their failures never change authentication, session, media,
 display, or cleanup outcomes.
 
+A failed sign-in (`SESSION_AUTH_FAIL`, 1101) is named by what was observed,
+not by which Pier observed it: `session_failure::classify` turns a
+`CommonFailure` (invalid credentials, the check unavailable, throttled, no
+answer in time, the handshake deadline, a wrong or malformed answer, a
+refused video or multi-monitor setup) into one `stage` and `reason_class`,
+payload-free. Each Pier maps its native errors to it; a failure only one
+Pier can observe keeps a reviewed static class in that Pier. The Linux
+Pier (`emit_common_auth_fail`), the Windows Pier (`CheckError::failure`,
+`auth_read_record`) and the macOS Pier (`handshake_failure_class`, an
+exhaustive adapter) all call it. Where to look: the classified event is
+this record; the native detail (a PAM or `LogonUser` code, a launcher
+error) stays in that Pier's own log line, never in the event's fields.
+
+A connection that ends before its client answered the sign-in is not a
+failed sign-in: every Pier records `SESSION_PREAUTH_END` (1110) with
+`lifecycle_fields::PreauthEnd`, classified from the QUIC connection's own
+close by `arcen_transport::quic::preauth_end` in the process that owns the
+connection (the Linux Pier, the Windows broker, the macOS service). A control
+lane that failed is classified by `arcen_transport::quic::control_lane_end`:
+only a lane that ended with the connection is a departure; a lane that
+carried no session record, or failed with the connection up, is a failed
+sign-in.
+
 ## Support bundle contract
 
 `support_bundle` defines the platform-free schema-v1 manifest, validated relative

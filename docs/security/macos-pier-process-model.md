@@ -52,7 +52,7 @@ service that owns the network and a per-session agent that owns the desktop.
 | --- | --- | --- | --- | --- | --- |
 | Network service | `/Applications/Arcen Pier.app` (`pier.arcen.tech`) | launchd, at boot (`/Library/LaunchDaemons/pier.arcen.tech.service.plist`) | `_arcen` | Bind UDP 18444, read the host key, check passwords through PAM, relay an admitted Deck to an agent | See or control any desktop; it refuses to start as root |
 | Desktop agent | `/Library/PrivilegedHelperTools/Arcen Agent Helper.app` (`pier.arcen.tech.agent`) | launchd, in each Aqua session and at the login window (`/Library/LaunchAgents/pier.arcen.tech.agent.plist`) | The signed-in person; **root at the login window** | Capture, encode, inject input, use the pasteboard, and set `TZ` in its own GUI launchd domain for newly launched apps | Bind the port, read the host key, change the system timezone, or serve an account other than its own |
-| Virtual keyboard and pointer | The Pier's own executable, run as `arcen-pier-macos hid-injector` | The agent, as its child | The same account as the agent | Present one virtual HID keyboard and one absolute pointer, fed by the agent over standard input | Anything else: it has no network, no session and no policy |
+| Virtual keyboard and pointer | The Pier's own executable, run as `arcen-pier-macos hid-injector` | The agent, as its child, only while the agent's desktop holds the console (the login window, for the login window's agent) | The same account as the agent | Present one virtual HID keyboard and one absolute pointer, fed by the agent over standard input, once a release-signed child has proven the service's grant for the agent's attachment | Anything else: it has no network, no session and no policy |
 | Bridged tablet devices (lab builds, ADR 0022) | The same executable, run as `arcen-pier-macos hid-injector --bridged-usb` | The agent, as its child, per Native tablet attachment, only while the agent's account holds the console (killed the moment it does not); never at the login window | The same account as the agent | Present one `IOHIDUserDevice` per pen digitizer or vendor HID interface of a Deck's authorized tablet (never a keyboard, keypad or mouse), fed reports by the agent, and pass the host's get/set report calls back to it; exits when its input closes | Anything else: the descriptors were authorized and guarded in the agent; it has no network, no session and no policy |
 
 Where each claim is enforced:
@@ -70,18 +70,135 @@ Where each claim is enforced:
   a key with any mode other than `600` or an owner other than root or `_arcen`
   (`hosts/macos/src/tls_material.rs`).
 - **Each side verifies the other.** The service checks the connecting agent's
-  uid from the kernel, and its executable path, against the installed helper
-  (`hosts/macos/src/relay.rs`, `expected_agent_program`). The agent refuses a
-  socket served by anyone other than root or the service account (`park` in
-  the same file).
+  uid from the kernel and, as a hint, the executable path of the socket's
+  pid against the installed helper (`hosts/macos/src/relay.rs`,
+  `expected_agent_program`). A Unix socket's peer pid and audit token are
+  not an identity: XNU reads them from the socket's `last_pid`, the last
+  process to use it, at the time of the query (`LOCAL_PEERPID`,
+  `LOCAL_PEERTOKEN` in `bsd/kern/uipc_usrreq.c`; `so_update_last_owner_locked`
+  in `bsd/kern/uipc_socket.c`), so a process that forks a child to keep the
+  socket and then executes the helper passes them. A release-signed service
+  therefore gives each registering socket a fresh 128-bit nonce, and
+  registers it only once the agent has sent that nonce back as a Mach
+  message to the service's Mach service, whose audit trailer the kernel
+  fills in for the sending process at send time and which must satisfy the
+  Agent Helper's release signing requirement and run as the socket's account
+  (`hosts/macos/src/agent_identity.rs`, shared
+  `agent_relay::IdentityProofBook`). The helper proves only nonces read on
+  sockets it opened itself, and first requires the Mach service to answer as
+  the release-signed Pier service running as `_arcen`, so a name shadowed in
+  its session's bootstrap is never given a nonce. A service that is installed
+  as a development build (defined below: a developer's own install) keeps
+  only the path hint, and says so in its log. A service that cannot verify
+  its own signature (also defined below) refuses to start; so does one that
+  cannot tell which helper is installed, unless a developer running it from
+  a build tree sets `ARCEN_DAEMON_ALLOW_UNPINNED_AGENTS=1` (#712 R5-06). The
+  agent refuses a socket served by anyone other than root or the service account
+  (`park` in the same file).
 - **An agent serves only its own account.** `session_policy.serving_uid` in
   `run_agent`. A different account that authenticates is told that the screen
   belongs to someone else.
+- **A Deck's lanes are granted only after an admitted sign-in** (#712
+  R5-07). The service relay grants the attachment after the agent's
+  successful `auth_result`, which the desktop's ledger admitted, and before
+  its `server_hello`. A `server_hello` before that is refused and grants
+  nothing (`relay_lanes_handover`, `hosts/macos/src/relay.rs`). Only the
+  harness relay `relay_lanes_without_sign_in`, which no product path calls,
+  grants at the hello.
+- **A person's agent never receives another account's password** (#712
+  R5-03). Before the service forwards a Deck's `auth_response` to an agent
+  that runs as a person, `SignInGate` (`hosts/macos/src/relay.rs`, shared
+  `arcen_session::credential_route`) compares the name the Deck gave with
+  that agent's account: only its exact short name is matched locally; every
+  other name (another case, the full name, an alias) is forwarded only when
+  the directory, asked off the runtime with a timeout, resolves it to the
+  agent's uid. A full name is never matched locally, because two accounts may
+  share one and one account's full name may be another's short name. Any other account, or
+  no account, is refused by the service with the agent's own "someone else
+  is signed in" words and the `authenticate`/`not_console_owner` record; an
+  unknown name reads the same, so the refusal says nothing about which
+  accounts exist. Only the login window's agent, which runs as root, is
+  given any account's credentials, and it alone is given them again after a
+  sign-out. By default the password is still checked in the agent. With
+  `platform.service_checks_sign_in` (off until the live check that `_arcen`
+  may verify another account's password through PAM/OpenDirectory has
+  passed, #708 L26) the service checks it itself, through the same PAM
+  conversation (`check_sign_in`, `hosts/macos/src/relay.rs`), and the agent
+  never receives a credential: it is relayed the `auth_response` without
+  one, issues a fresh challenge for its attachment
+  (`AgentMessage::GrantChallenge`) on the socket it verified as the
+  service's, and admits the sign-in only with the service's
+  `ServiceMessage::AuthGranted` answering it. The shared `AuthGrant` and
+  `GrantChallenges` (`arcen_session::credential_route`, over the shared
+  `IdentityProofBook`) bind the grant to that challenge, the agent's own
+  uid and the attachment, admit it once, and read its lifetime on the
+  agent's own clock; the relay refuses the grant's type from a Deck. A
+  Deck that proves another account and can confirm a change of account is
+  handed to the hand-over by the service, which builds the candidate from
+  its own check.
+- **An unproven connection changes nothing on the desk** (#712 R5-24).
+  Displays that are asleep are not woken before the sign-in prompt: the
+  agent asks for the password first, offering the displays the Mac has
+  online, and wakes and reads them (`power::wake_displays`) only after the
+  account is proved. A Mac with no display online at all is still refused
+  before the prompt.
 - **The virtual HID child is minimal.** `hosts/macos/src/input/virtual_keyboard.rs`.
   It exists because only the `pier.arcen.tech` signature carries
   `com.apple.developer.hid.virtual.device`, while the Agent Helper holds the
   Accessibility approval the kernel also requires. If the agent goes away, the
   child's input closes and it releases every key and button before exiting.
+- **The device-owner child checks what it publishes** (#712 R5-08).
+  `hid-injector --bridged-usb [--forwarded]` (`hosts/macos/src/input/bridged_hid.rs`)
+  publishes system-wide `IOHIDUserDevice`s from a plan it reads on a pipe.
+  The session plans under the publish policy, and the child checks the plan
+  again (`admit_plan`, shared `arcen_usb_bridge::admit_publication`): every
+  device passes its mode's policy (`PenAndVendorOnly` for a tablet,
+  `GameAndVendorOnly` for a forwarded device), and the primary usage it claims
+  must be the one its report descriptor declares. The child also publishes
+  only while its own account holds the console, re-reads the console every
+  100 ms, and exits, which removes its devices, when that account leaves.
+  The session reads the console again whenever a child stops, so a child
+  that noticed first ends its devices as a console change: nothing is
+  remembered as refused, and no pen release is posted.
+  After creating its devices and before it reads a report or sends
+  `Ready`, it reads back what macOS named each one (`PrimaryUsagePage`,
+  `PrimaryUsage` and `DeviceUsagePairs` in the registry, found by a serial
+  number that carries the child's own nonce) and withdraws them all when
+  one is a mouse, keyboard, keypad, consumer or system control, or anything
+  else outside its mode's policy (shared
+  `arcen_usb_bridge::published_naming_verdict`, #785). The descriptor rules
+  decide what macOS will make of a device; this checks what it did.
+- **Every `hid-injector` child is bound to an attachment the service
+  authorized** (#777). `hosts/macos/src/hid_grant.rs`. A parent check
+  would not do: a fork-then-exec defeats it as in R5-06. The service
+  records each attachment it hands an agent, with the agent's account. The
+  agent, inside that attachment, asks the service over its Mach service for
+  a single-use grant for each child it starts; the service issues one only
+  to the release-signed Agent Helper, for a live attachment of its own
+  account. The agent writes the grant to the child's standard input, never
+  its arguments or environment, which other processes of the account can
+  read. Before it creates any device, a release-signed child first requires
+  the Mach service to answer as the release-signed Pier service, then
+  proves the grant; the service checks from the audit trailer that the
+  sender is the release-signed Pier executable of the grant's account, that
+  the attachment is still live, and that the grant was never used (shared
+  `AttachmentGrants`, beside `IdentityProofBook`). A child started without a
+  grant publishes nothing, in both the bridged and the plain mode. The
+  plain mode, the keyboard and absolute pointer, also publishes only while
+  its desktop holds the console (a user's account, or the login window for
+  the root agent's child) and exits when it leaves. The child reads its
+  own code signature first. A development build is one whose signature is
+  readable and either names no team or a team other than Arcen's release
+  team (unsigned, ad hoc, or a developer's own certificate), or is a valid
+  signature of Arcen's team whose leaf is not Developer ID (Apple
+  Development); its child publishes on its other checks alone. A child (or
+  service) that cannot verify its own signature, meaning it cannot read its
+  own code or signature, carries a Developer ID signature of Arcen's team
+  that fails the release requirement, or carries a signature of Arcen's
+  team that fails validation (its leaf cannot then be told), publishes
+  nothing: a failed check is never read as a development build.
+  A release-signed child started outside a service attachment (`serve`,
+  the lab probes) publishes nothing.
 
 ## Why a dedicated `_arcen` account
 

@@ -15,11 +15,11 @@
 
 use arcen_protocol::wire::{
     BitDepth as WireBitDepth, ChromaSubsampling as WireChroma, ColorMatrix as WireMatrix,
-    ColorRange as WireRange, VideoHeader, encode_video_header,
+    ColorRange as WireRange, REGION_VIDEO_HEADER_SIZE, VideoHeader, encode_video_header,
 };
 use arcen_protocol::{FrameType, VideoCodec as WireCodec};
 
-use crate::{BitDepth, ChromaSubsampling, ColorMatrix, ColorRange, VideoCodec};
+use crate::{BitDepth, ChromaSubsampling, ColorMatrix, ColorRange, VideoCodec, VideoConfiguration};
 
 /// A codec the video frame types can actually describe.
 ///
@@ -90,6 +90,26 @@ pub struct VideoWireProfile {
     pub range: ColorRange,
     /// The matrix used to reach YCbCr.
     pub matrix: ColorMatrix,
+}
+
+impl VideoWireProfile {
+    /// The profile of a stream encoded as `video` describes, the one every
+    /// Pier that plans with [`VideoConfiguration`] labels its frames with.
+    /// `None` for a codec with no video frame type (JPEG, VP9): such a stream
+    /// produces no frame rather than one labelled as something it is not.
+    #[must_use]
+    pub const fn for_video(video: &VideoConfiguration) -> Option<Self> {
+        let Some(codec) = FramedVideoCodec::from_codec(video.codec) else {
+            return None;
+        };
+        Some(Self {
+            codec,
+            chroma: video.chroma,
+            bit_depth: video.bit_depth,
+            range: video.range,
+            matrix: video.matrix,
+        })
+    }
 }
 
 /// Which monitor a frame belongs to, and which topology it was captured under.
@@ -191,6 +211,41 @@ pub fn video_frame_message(
     message
 }
 
+/// Bytes a reader reserves in front of an access unit so that
+/// [`video_frame_message_in_place`] can write either video header there: the
+/// longest one, a region header.
+pub const VIDEO_HEADER_ROOM: usize = REGION_VIDEO_HEADER_SIZE;
+
+/// Builds the same message as [`video_frame_message`] in the access unit's own
+/// buffer, without copying the payload into a second one.
+///
+/// `buffer` holds `header_room` reserved bytes and then the payload. A header
+/// as long as the room fills it in place; a shorter one is written at the
+/// end of the room and the unused front is removed, which moves the payload
+/// within its buffer but allocates nothing. A room too small for the header
+/// (or longer than the buffer) falls back to [`video_frame_message`].
+#[must_use]
+pub fn video_frame_message_in_place(
+    profile: VideoWireProfile,
+    route: VideoWireRoute,
+    keyframe: bool,
+    timestamp_ms: u32,
+    mut buffer: Vec<u8>,
+    header_room: usize,
+) -> Vec<u8> {
+    let header = encode_video_header(video_header(profile, route, keyframe, timestamp_ms));
+    if header_room > buffer.len() || header.len() > header_room {
+        let payload = buffer.get(header_room..).unwrap_or_default();
+        return video_frame_message(profile, route, keyframe, timestamp_ms, payload);
+    }
+    let start = header_room - header.len();
+    buffer[start..header_room].copy_from_slice(&header);
+    if start > 0 {
+        buffer.drain(..start);
+    }
+    buffer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +257,35 @@ mod tests {
         range: ColorRange::Limited,
         matrix: ColorMatrix::Bt709,
     };
+
+    #[test]
+    fn a_planned_stream_is_labelled_as_planned_and_an_unframed_codec_not_at_all() {
+        let video = VideoConfiguration {
+            codec: VideoCodec::H265,
+            chroma: ChromaSubsampling::Yuv444,
+            bit_depth: BitDepth::Ten,
+            range: ColorRange::Full,
+            matrix: ColorMatrix::Bt2020Ncl,
+            primaries: crate::ColorPrimaries::Bt2020,
+            transfer: crate::TransferCharacteristics::Pq,
+        };
+        assert_eq!(
+            VideoWireProfile::for_video(&video),
+            Some(VideoWireProfile {
+                codec: FramedVideoCodec::H265,
+                chroma: ChromaSubsampling::Yuv444,
+                bit_depth: BitDepth::Ten,
+                range: ColorRange::Full,
+                matrix: ColorMatrix::Bt2020Ncl,
+            })
+        );
+        for codec in [VideoCodec::Jpeg, VideoCodec::Vp9] {
+            assert_eq!(
+                VideoWireProfile::for_video(&VideoConfiguration { codec, ..video }),
+                None
+            );
+        }
+    }
 
     #[test]
     fn monitor_zero_is_a_legacy_frame_and_anything_else_is_a_region() {
@@ -302,5 +386,33 @@ mod tests {
         let delta = video_header(SDR, VideoWireRoute::default(), false, 0);
         assert!(key.is_keyframe());
         assert!(!delta.is_keyframe());
+    }
+
+    #[test]
+    fn a_message_built_in_place_is_the_copied_message() {
+        let payload = b"access unit";
+        for route in [
+            VideoWireRoute::default(),
+            VideoWireRoute {
+                monitor_id: 2,
+                topology_generation: 9,
+                stream_epoch: 11,
+            },
+        ] {
+            let copied = video_frame_message(SDR, route, true, 77, payload);
+            let mut buffer = vec![0xEE; VIDEO_HEADER_ROOM];
+            buffer.extend_from_slice(payload);
+            assert_eq!(
+                video_frame_message_in_place(SDR, route, true, 77, buffer, VIDEO_HEADER_ROOM),
+                copied
+            );
+            // A room too small for the header still yields the same bytes.
+            let mut short = vec![0xEE; 4];
+            short.extend_from_slice(payload);
+            assert_eq!(
+                video_frame_message_in_place(SDR, route, true, 77, short, 4),
+                copied
+            );
+        }
     }
 }

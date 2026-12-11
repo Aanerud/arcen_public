@@ -11,9 +11,10 @@
 //! paste bitmaps (Paint) take a host's image.
 //!
 //! Echoes: every write carries Arcen's origin marker in its own registered
-//! format, and the write itself does not move [`PlatformClipboard::change_token`]
-//! (the macOS Deck re-reads `changeCount` after its own write for the same
-//! reason), so the controller never reads back what it just wrote.
+//! format. [`PlatformClipboard::change_token`] is the clipboard sequence
+//! number itself, which the write moves like any copy; the controller reads
+//! the marker back and drops the write by it, so a copy that lands just
+//! after the write is never taken for Arcen's.
 //!
 //! `AddClipboardFormatListener` raises a flag (and an optional waker) on
 //! `WM_CLIPBOARDUPDATE`, so a shell can poll only when something changed.
@@ -79,11 +80,6 @@ pub struct WindowsClipboard {
     state: Arc<ListenerState>,
     origin_format: u32,
     png_format: u32,
-    /// The sequence number our own last write left behind.
-    own_write_sequence: Option<u32>,
-    /// The sequence number last observed and the token reported for it.
-    observed_sequence: u32,
-    token: u64,
     /// A read found the clipboard held open by another process.
     read_blocked: std::cell::Cell<bool>,
 }
@@ -92,7 +88,6 @@ impl std::fmt::Debug for WindowsClipboard {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("WindowsClipboard")
-            .field("token", &self.token)
             .finish_non_exhaustive()
     }
 }
@@ -120,16 +115,11 @@ impl WindowsClipboard {
         unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, raw as isize) };
         // SAFETY: `window` is a live window of this thread.
         let _ = unsafe { AddClipboardFormatListener(window) };
-        // SAFETY: no arguments.
-        let sequence = unsafe { GetClipboardSequenceNumber() };
         Some(Self {
             window,
             state,
             origin_format,
             png_format,
-            own_write_sequence: None,
-            observed_sequence: sequence,
-            token: u64::from(sequence),
             read_blocked: std::cell::Cell::new(false),
         })
     }
@@ -178,30 +168,41 @@ impl WindowsClipboard {
             max_encoded_bytes: max_encoded_bytes.min(HARD_MAX_CLIPBOARD_BYTES),
             ..ImageLimits::default()
         };
-        let _open = self.open_for_read()?;
-        if format_available(self.png_format) {
-            // Refuse rather than truncate anything larger than allowed.
-            if let Some(Ok(png)) = read_global(self.png_format, limits.max_encoded_bytes) {
-                return Some(png);
-            }
-        }
         // The largest packed DIB a legal image can be: header, masks, a
         // full colour table and 32-bit rows (rows of 24-bit images are
         // smaller), plus slack for trailing profile data.
         let max_dib = MAX_DECODED_IMAGE_BYTES.saturating_add(64 * 1024);
-        for format in [CF_DIBV5, CF_DIB] {
-            if !format_available(format) {
-                continue;
-            }
-            if let Some(Ok(mut dib)) = read_global(format, max_dib) {
-                let png = dib_to_png(&dib, limits);
-                zeroize::Zeroize::zeroize(&mut dib);
-                if let Ok(png) = png {
+        // Only copies while the clipboard is held (#716): a bitmap is
+        // encoded to PNG after it is closed again, so other applications are
+        // never kept waiting on the encode. Windows offers `CF_DIB` beside
+        // `CF_DIBV5` (it makes one from the other); the second is read, in a
+        // second short hold, only when the first does not convert.
+        let (first, format) = {
+            let _open = self.open_for_read()?;
+            if format_available(self.png_format) {
+                // Refuse rather than truncate anything larger than allowed.
+                if let Some(Ok(png)) = read_global(self.png_format, limits.max_encoded_bytes) {
                     return Some(png);
                 }
             }
+            let format = [CF_DIBV5, CF_DIB]
+                .into_iter()
+                .find(|format| format_available(*format))?;
+            (read_dib(format, max_dib), format)
+        };
+        if let Some(png) = first.and_then(|dib| dib_to_png(&dib, limits).ok()) {
+            return Some(png);
         }
-        None
+        if format != CF_DIBV5 {
+            return None;
+        }
+        let second = {
+            let _open = self.open_for_read()?;
+            format_available(CF_DIB)
+                .then(|| read_dib(CF_DIB, max_dib))
+                .flatten()
+        };
+        second.and_then(|dib| dib_to_png(&dib, limits).ok())
     }
 }
 
@@ -221,17 +222,12 @@ impl Drop for WindowsClipboard {
 }
 
 impl PlatformClipboard for WindowsClipboard {
+    /// The sequence number as it is: a plain read, so the controller may
+    /// call it again after a change's separate reads, and no write of ours
+    /// is inferred from it (the origin marker says that).
     fn change_token(&mut self) -> u64 {
         // SAFETY: no arguments.
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence != self.observed_sequence {
-            self.observed_sequence = sequence;
-            if self.own_write_sequence != Some(sequence) {
-                self.own_write_sequence = None;
-                self.token = self.token.wrapping_add(1);
-            }
-        }
-        self.token
+        u64::from(unsafe { GetClipboardSequenceNumber() })
     }
 
     fn read_origin_marker(&mut self) -> Option<Vec<u8>> {
@@ -268,50 +264,113 @@ impl PlatformClipboard for WindowsClipboard {
     }
 
     fn write(&mut self, origin_marker: &[u8], kind: ClipboardContentKind, bytes: &[u8]) -> bool {
+        self.write_prepared(origin_marker, kind, bytes, None)
+    }
+
+    /// A host image's `CF_DIBV5` comes made, by the session's image checker
+    /// from the decode that proved the PNG (#716): this thread decodes
+    /// nothing. Only an image checked before this clipboard opened arrives
+    /// without one, and is converted here, as before.
+    fn wants_image_bitmap(&self) -> bool {
+        true
+    }
+
+    fn write_prepared(
+        &mut self,
+        origin_marker: &[u8],
+        kind: ClipboardContentKind,
+        bytes: &[u8],
+        bitmap: Option<&[u8]>,
+    ) -> bool {
         if origin_marker.len() != ECHO_MARKER_BYTES {
             return false;
         }
         // Prepare everything before taking the clipboard.
-        let payloads: Vec<(u32, zeroize::Zeroizing<Vec<u8>>)> = match kind {
-            ClipboardContentKind::TextUtf8 => {
-                let Ok(text) = std::str::from_utf8(bytes) else {
-                    return false;
-                };
-                vec![(
-                    CF_UNICODETEXT,
-                    zeroize::Zeroizing::new(encode_clipboard_utf16(text)),
-                )]
-            }
-            ClipboardContentKind::ImagePng => {
-                let Ok(dib) = png_to_dibv5(bytes, ImageLimits::default()) else {
-                    return false;
-                };
-                vec![
-                    (self.png_format, zeroize::Zeroizing::new(bytes.to_vec())),
-                    (CF_DIBV5, zeroize::Zeroizing::new(dib)),
-                ]
-            }
+        let Some(payloads) = clipboard_payloads(self.png_format, kind, bytes, bitmap) else {
+            return false;
         };
-        let written = {
-            let Some(_open) = self.open_clipboard() else {
-                return false;
-            };
-            // SAFETY: the clipboard is open on this thread; emptying makes
-            // our window its owner.
-            if unsafe { EmptyClipboard() }.is_err() {
-                return false;
-            }
-            set_global(self.origin_format, origin_marker)
-                && payloads
-                    .iter()
-                    .all(|(format, payload)| set_global(*format, payload))
+        let Some(_open) = self.open_clipboard() else {
+            return false;
         };
-        // SAFETY: no arguments.
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        self.own_write_sequence = Some(sequence);
-        self.observed_sequence = sequence;
-        written
+        // SAFETY: the clipboard is open on this thread; emptying makes our
+        // window its owner.
+        if unsafe { EmptyClipboard() }.is_err() {
+            return false;
+        }
+        let Some(((primary_format, primary), auxiliary)) = payloads.split_first() else {
+            return false;
+        };
+        if !set_global(self.origin_format, origin_marker)
+            || !set_global(*primary_format, primary.bytes())
+        {
+            return false;
+        }
+        // The marker and the primary payload (the text, or the PNG) are on
+        // the clipboard: the host item is written and recognisably Arcen's,
+        // and the controller must keep suppressing it. An auxiliary format
+        // (`CF_DIBV5`) that failed is reported here, not as a failed write,
+        // which would roll the suppression back and send the host's own
+        // image back to the Pier as a local copy (R3-06).
+        for (format, payload) in auxiliary {
+            if !set_global(*format, payload.bytes()) {
+                tracing::warn!(
+                    target: arcen_deck_core::log_target::SESSION,
+                    format = *format,
+                    "host clipboard item written without an auxiliary format",
+                );
+            }
+        }
+        true
     }
+}
+
+/// One format's bytes for a clipboard write: the caller's own (the PNG, a
+/// prepared bitmap), borrowed, copied only once, into the clipboard's
+/// global memory; or made here (UTF-16 text, a fallback bitmap), owned and
+/// scrubbed on drop.
+enum Payload<'a> {
+    Borrowed(&'a [u8]),
+    Owned(zeroize::Zeroizing<Vec<u8>>),
+}
+
+impl Payload<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+/// The formats a write of `bytes` of `kind` sets, the primary one first:
+/// text as `CF_UNICODETEXT`; an image as the registered `PNG` format and
+/// then the auxiliary `CF_DIBV5`, the bitmap
+/// borrowed when the image checker made it (#716) and converted here only
+/// when it did not. `None` when the bytes cannot be written.
+fn clipboard_payloads<'a>(
+    png_format: u32,
+    kind: ClipboardContentKind,
+    bytes: &'a [u8],
+    bitmap: Option<&'a [u8]>,
+) -> Option<Vec<(u32, Payload<'a>)>> {
+    Some(match kind {
+        ClipboardContentKind::TextUtf8 => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            vec![(
+                CF_UNICODETEXT,
+                Payload::Owned(zeroize::Zeroizing::new(encode_clipboard_utf16(text))),
+            )]
+        }
+        ClipboardContentKind::ImagePng => {
+            let dib = match bitmap {
+                Some(dib) => Payload::Borrowed(dib),
+                None => Payload::Owned(zeroize::Zeroizing::new(
+                    png_to_dibv5(bytes, ImageLimits::default()).ok()?,
+                )),
+            };
+            vec![(png_format, Payload::Borrowed(bytes)), (CF_DIBV5, dib)]
+        }
+    })
 }
 
 /// Closes the clipboard when dropped; created only after `OpenClipboard`
@@ -336,6 +395,15 @@ struct TooLarge(Vec<u8>);
 
 /// Copies clipboard data of `format` (clipboard open). `Err` carries the
 /// first `maximum` bytes when the data is larger.
+/// A bitmap format's bytes, scrubbed on drop; `None` when absent, unreadable
+/// or larger than `maximum`. Call with the clipboard open.
+fn read_dib(format: u32, maximum: usize) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    match read_global(format, maximum) {
+        Some(Ok(dib)) => Some(zeroize::Zeroizing::new(dib)),
+        _ => None,
+    }
+}
+
 fn read_global(format: u32, maximum: usize) -> Option<Result<Vec<u8>, TooLarge>> {
     // SAFETY: the clipboard is open; the handle stays owned by the system.
     let handle = unsafe { GetClipboardData(format) }.ok()?;
@@ -492,6 +560,50 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    /// #716 review: a prepared bitmap and the PNG reach the clipboard's
+    /// global memory as the caller's own bytes, never as a copy made first
+    /// (a 64 MiB bitmap copied on the window thread, and an allocation that
+    /// aborts instead of refusing); only a bitmap made here is owned.
+    #[test]
+    fn a_prepared_bitmap_is_written_from_the_callers_bytes() {
+        const PNG_FORMAT: u32 = 0xC0DE;
+        // A 1x1 RGBA PNG.
+        let png = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f, 0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47,
+            0xba, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let prepared = vec![7_u8; 128];
+        let payloads = clipboard_payloads(
+            PNG_FORMAT,
+            ClipboardContentKind::ImagePng,
+            &png,
+            Some(&prepared),
+        )
+        .expect("payloads");
+        let [(png_format, png_payload), (dib_format, dib_payload)] = payloads.as_slice() else {
+            panic!("two formats");
+        };
+        assert_eq!((*png_format, *dib_format), (PNG_FORMAT, super::CF_DIBV5));
+        assert!(
+            matches!(png_payload, Payload::Borrowed(bytes) if std::ptr::eq(*bytes, png.as_slice()))
+        );
+        assert!(
+            matches!(dib_payload, Payload::Borrowed(bytes) if std::ptr::eq(*bytes, prepared.as_slice())),
+            "the prepared bitmap was copied"
+        );
+        // Without one, the bitmap is made here, owned, from the PNG.
+        let payloads = clipboard_payloads(PNG_FORMAT, ClipboardContentKind::ImagePng, &png, None)
+            .expect("payloads");
+        assert!(matches!(&payloads[1].1, Payload::Owned(dib) if dib.len() == 124 + 4));
+        assert!(
+            clipboard_payloads(PNG_FORMAT, ClipboardContentKind::ImagePng, b"not png", None)
+                .is_none()
+        );
+    }
 
     #[test]
     fn utf16_round_trips_with_emoji_and_cjk() {

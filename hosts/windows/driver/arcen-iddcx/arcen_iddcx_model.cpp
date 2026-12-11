@@ -237,6 +237,35 @@ bool LifecycleModel::CommitRemove() noexcept {
     return true;
 }
 
+SwapChainAssignment DecideSwapChainAssignment(
+    const uint32_t consecutiveFailures,
+    const bool renderAdapterMatches) noexcept {
+    if (consecutiveFailures >= MaxSwapChainAttempts) {
+        return SwapChainAssignment::AbandonAndRetire;
+    }
+    if (!renderAdapterMatches) {
+        return SwapChainAssignment::AbandonForRenderAdapter;
+    }
+    return SwapChainAssignment::Build;
+}
+
+RemoveDecision DecideRemove(const bool callerOwns,
+                            const uint32_t requestedGeneration,
+                            const uint32_t activeGeneration) noexcept {
+    if (!callerOwns) {
+        return RemoveDecision::NotOwner;
+    }
+    if (requestedGeneration != 0 && activeGeneration != 0 &&
+        requestedGeneration != activeGeneration) {
+        return RemoveDecision::StaleGeneration;
+    }
+    return RemoveDecision::Depart;
+}
+
+bool ReleasesOwner(const TopologyEnd end, const bool allDeparted) noexcept {
+    return allDeparted || end == TopologyEnd::OwnerClosed;
+}
+
 void LifecycleModel::FailApplyAndRestore(
     const uint32_t previousGeneration,
     const std::array<MonitorState,

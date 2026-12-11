@@ -59,18 +59,60 @@ the raw-HID quarantine enables; see
 ## Data path
 
 ```text
-Any pen tablet + its macOS driver
-  -> AppKit NSEvent tabletPoint / tabletProximity
-  -> clients/macos/src/tablet/monitor.rs   (main-thread AppKit local event monitor, RAII)
-  -> clients/macos/src/ui/pen_input.rs     (sends each sample as AppKit dispatches it)
-  -> clients/macos/src/tablet/mapper.rs    (pure native-sample -> arcen_input::PenEvent mapper)
-  -> arcen_input::PenForwardingDispatcher  (shared edge classification; every sample forwarded)
+Any pen tablet + its macOS driver          Any pen tablet + Windows Ink
+  -> AppKit NSEvent tabletPoint/Proximity    -> WM_POINTER + POINTER_PEN_INFO
+  -> clients/macos/src/tablet/monitor.rs     -> clients/windows/src/input/pen.rs
+  -> clients/macos/src/ui/pen_input.rs          (window procedure)
+  -> arcen_input::deck_pen::AppKitPenPoint   -> arcen_input::deck_pen::WindowsInkSample
+         \_____ arcen_input::deck_pen::DeckPenSample ______/
+  -> arcen_input::deck_pen::DeckPen + PenClock   (one pen model: proximity, tool, contact,
+                                                  pressure rule, buttons, driver clicks)
+  -> arcen_deck_core::input::pen_path            (one gate, edges via PenForwardingDispatcher,
+                                                  the pointer fallback, the wire)
+  -> DeckRegionRuntime                           (the pen holds the pointer: no window's mouse
+                                                  moves or presses it meanwhile)
   -> input/cursor lane, arcen_input::InputLaneOutbox (back-pressure: hover folds, ink kept)
   -> arcen_protocol::messages::PenEventMsg (negotiated input protocol v3; PenEventMsg::validate())
   -> Linux hosts/linux/src/input/uinput.rs "Arcen Virtual Tablet Pen" uinput device
      OR Windows hosts/windows/src/input.rs PenInjector (synthetic PT_PEN pointer device)
   -> remote creative application (Krita, GIMP, Photoshop, ...)
 ```
+
+**One pen path for every Deck** ([ED-0001](../earned-differences/ED-0001-shared-deck-pen-path.md), #948).
+The two Decks differ only in how they read their operating system's pen;
+what is sent, and when, is shared:
+
+- **Who owns the pointer.** While a pen is in range (Tablet support, or the
+  pointer fallback), the session's region runtime
+  (`DeckRegionRuntime::pen_holds_pointer`) sends no mouse motion and no
+  press of buttons 1-3 from any window — the root window, every Match My
+  Layout window, on either Deck. The mouse may still release a button it
+  holds, where the pointer already is. The wheel scrolls where the
+  fallback's pen is; while a typed pen is in range it sends nothing, since
+  the host's pointer is not where the pen is. A mouse event between pen
+  samples switches the X pointer's source device on a Linux Pier, which
+  lost pressure and clicks mid-stroke.
+- **Driver clicks.** A right or middle click while the pen is in range is
+  the tablet driver's click for a pen button: it rides on the pen
+  (`DeckPen::on_driver_click`), whether it arrives as `WM_RBUTTONDOWN`/
+  `WM_MBUTTONDOWN` on Windows or as a right/other-mouse event without
+  tablet data on a Mac (`TabletMonitorEvent::DriverClick`).
+- **The gate and the fallback.** `PenSendMode::for_session` picks typed
+  pen, the Native tablet channel, or the pointer fallback; the fallback
+  moves the pointer, its tip is the left button, the pen's right and middle
+  click are those mouse buttons (never swapped for an older Linux Pier's
+  pen layout). When the mode changes while a pen is in range,
+  `PenOutlet::set_mode` releases it on its old path first, so no button
+  stays down and the mouse is not locked out.
+- **Pressure without a pressure axis.** A pen in contact whose system
+  reports no pressure axis presses at 0.5 (`CONTACT_WITHOUT_PRESSURE`);
+  a reported pressure, zero included, is sent as it is.
+- **Stamping.** Edges are never coalescable and motion is
+  (`PenForwardingDispatcher`); the timestamp is the Unix epoch less the
+  event's dispatch age, strictly increasing (`PenClock`); the sequence is
+  the session's, taken as the sample is sent.
+- A golden test feeds one stroke through both readings and requires the
+  identical wire stream (`pen_path` tests).
 
 No vendor SDK, vendor report parsing, or proprietary dependency is used
 anywhere in this path. AppKit — not raw HID report decoding — is the capture
@@ -297,12 +339,12 @@ Linux Pier as a middle click and a driver-performed click is lost.
   pen: the Windows Deck answers every pen `WM_POINTER` message, so Windows
   promotes none to mouse messages, and `deck_pen::route_mouse_while_pen`
   sends `WM_RBUTTON*`/`WM_MBUTTON*` as the pen's right/middle click (a release
-  whose press the pen did not take stays the mouse's), a hovering
-  `WM_LBUTTON*` (a switch set to Left Click) as the mouse's left button, and
-  drops a left click in contact (the tip is the left button) and mouse
-  movement (the pen owns the pointer). The macOS Deck reads the same from
-  right/other-mouse tablet events (`driver_click_for_event`); while the driver
-  holds a click, the side switches' position bits are not read.
+  whose press the pen did not take stays the mouse's) and drops a left press
+  (the tip is the left button) and mouse movement (the pen owns the
+  pointer). The macOS Deck reads the same from right/other-mouse events,
+  with tablet data or without (`driver_click_for_event`,
+  `TabletMonitorEvent::DriverClick`); while the driver holds a click, the
+  side switches' position bits are not read.
 - **Settings** (Settings › Input › Pen, applied at once, `pen_barrel_button`,
   `pen_lower_button`, `pen_upper_button`): Right click, Middle click or Off for
   the buttons the operating system reports by position: the Windows Ink
@@ -373,9 +415,10 @@ pen-capability parts of `clients/macos/src/transport/websocket.rs`.
   build, off-main-thread call, or AppKit refusing to install) and callers
   treat that as "no typed capture this run," not an error — the
   mouse-emulation fallback stays fully functional either way.
-- `mapper.rs` (`TabletMapper`) is a pure, unit-tested function from one
-  native sample plus the current `ViewSize`/`image_rect` mapping to
-  `arcen_input::PenEvent`. `NSEvent.tilt()` reports normalized `-1.0..=1.0`
+- `mapper.rs` (`TabletMapper`) is a pure, unit-tested adapter from one
+  native sample plus the current `ViewSize`/`image_rect` mapping to the
+  shared `AppKitPenPoint`/`AppKitPenProximity` reading and the shared
+  `DeckPen`, which the Windows Deck uses too. `NSEvent.tilt()` reports normalized `-1.0..=1.0`
   axis components; the mapper's `tilt_to_degrees()` (`tilt * 90.0`, clamped)
   is original Arcen work matching the W3C PointerEvent `-90..=90` degree
   convention. `NSEvent.rotation()` is wrapped into `0.0..360.0` because Apple
@@ -403,7 +446,8 @@ pen-capability parts of `clients/macos/src/transport/websocket.rs`.
   - the session telemetry reports `input_dispatch_age_p50/p99/max_us`,
     `pen_forwarded`, `pen_forward_interval_p50_us` and
     `pen_held_for_ordering`.
-- `arcen_input::PenForwardingDispatcher` (shared, `shared/input`) classifies
+- `arcen_input::PenForwardingDispatcher` (shared, `shared/input`, run by
+  `arcen_deck_core::input::pen_path::PenOutlet` on both Decks) classifies
   edges: proximity, contact, tool and button transitions are marked not
   coalescable and never dropped; motion is marked coalescable but still
   forwarded, because pressure samples with the tip down are the ink.
@@ -436,11 +480,13 @@ pen-capability parts of `clients/macos/src/transport/websocket.rs`.
   Disabling it, losing window focus, leaving proximity, or session
   teardown/reconnect all restore ordinary mouse handling, releasing any
   mid-contact pen state with one final synthetic release. Mouse-emulation
-  duplicates are suppressed only while a real pen/eraser holds authority.
+  duplicates are suppressed while a real pen/eraser is in range, in every
+  window (see "One pen path for every Deck" above).
 - Local termination activates only when the negotiation in the previous
   section succeeds (input v3, both peers' pen capability, and this setting
-  enabled); otherwise Deck preserves ordinary mouse behavior and shows an
-  honest pressure-unavailable downgrade — it never fabricates pressure.
+  enabled); otherwise the pen is the pointer through the shared fallback
+  (`pen_path`) and the Deck shows an honest pressure-unavailable downgrade —
+  it never fabricates pressure.
 - **View > Tablet Monitor** (`ui/app.rs::paint_tablet_monitor_panel`) is the
   local-only diagnostic panel (never logged or persisted): pen-tablet
   presence, whether the runtime installed, negotiated state, current
@@ -510,10 +556,14 @@ unit-testable off Linux) and `hosts/linux/src/input/uinput.rs`
   threshold in contact (`arcen_input::virtual_device::contact_pressure`). The
   Xorg tablet's quirk sets the thresholds to `AttrPressureRange=2:1`
   (`virtual_device::PRESSURE_CONTACT_UPPER`/`LOWER`), so the floor is 2 of
-  65535 there; a pen on a native Wayland seat is read by the compositor's libinput
-  with the system quirks only, so its floor is libinput's default threshold
-  plus one (3278, `libinput_default_contact_pressure`): its lightest contact
-  reads about 4 %. Without readable system quirks the session keeps
+  65535 on an X server Arcen launched; a joined console's X server (ADR 0025)
+  and a pen on a native Wayland seat are read by a libinput with the system
+  quirks only, so their floor is libinput's default threshold plus one (3278,
+  `libinput_default_contact_pressure`, `virtual_device::x_server_contact_floor`):
+  the lightest contact reads about 4 %, and pressure above the floor passes
+  through unchanged. A joined console's pen bound to the Wacom X driver keeps
+  the same floor; that driver's own `Threshold` is lower, so contact still
+  registers. Without readable system quirks the session keeps
   libinput's defaults (the launcher warns), and Xorg contacts lighter than
   5 % are lost.
 - **Rotation is deliberately `Unavailable` on Linux.** `build_tablet_device`

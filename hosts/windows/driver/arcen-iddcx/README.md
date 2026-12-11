@@ -22,7 +22,35 @@ modified.
 
 The driver drains assigned IddCx swapchains on the exact DXGI render adapter;
 Pier remains responsible for independently capturing the resulting Windows
-outputs and encoding them. The feature is capability-gated and default-off in
+outputs and encoding them. Each drained surface reference is released at once,
+and an accepted swapchain belongs to one pump worker, which deletes it when it
+stops. A swapchain on the wrong adapter, or one whose bring-up fails, is
+abandoned so the OS assigns a fresh one; after three consecutive failures on a
+monitor the driver still abandons the swapchain (IddCx bugchecks a driver that
+fails the assignment with any other status), marks the binding failed and
+departs the monitor from a work item, outside the callback. The device lock is
+never held across a wait: a stop or a bring-up that outlasts its five-second
+bound retires the worker, which frees itself when it leaves, and every monitor
+departure (rollback, replacement, owner cleanup, adapter stop) runs after the
+device lock is released, because departing destroys the monitor's swapchain
+through the unassign callback, which takes that lock. A separate topology lock,
+which no IddCx callback takes, keeps those operations, the retire work item
+and the status reads serialized; the retire work item holds it until the
+exhausted monitor has departed, so no new monitor arrives on its connector
+first. Every departure (replacement, rollback, remove, owner cleanup,
+adapter stop, retire) takes one path: a monitor whose departure fails goes
+back to its slot with that status, however many times it fails, so the
+connector stays taken until a later apply, remove, owner cleanup or adapter
+stop departs it, and nothing arrives (neither a new topology nor a rollback
+to the previous one) until that departure succeeds. A remove keeps the
+handle's ownership until every monitor has departed, so after a failed remove
+the same handle may remove again (with its generation or 0) and closing it
+departs what is left. Closing the handle always gives up its ownership, even
+when that departure fails: the undeparted monitor stays on its connector, and
+the next apply, from any handle, departs it first. The two mode callbacks
+answer from an immutable copy of the
+descriptor in the monitor's own context, never from the reusable connector
+slot. The feature is capability-gated and default-off in
 `%ProgramData%\Arcen\pier.json`.
 
 Validation without a WDK:

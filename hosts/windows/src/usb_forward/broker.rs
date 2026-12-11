@@ -37,7 +37,8 @@ use arcen_observability::usb_forward;
 use arcen_usb_bridge::forward_trace::{ForwardRoute as TraceRoute, ForwardSide};
 use arcen_usb_bridge::windows_usbip::{
     attach_args, dacl_admin_only, detach_args, loopback_imports, parse_attached_port,
-    parse_imported_ports, port_list_args, port_of, refuse_nodes, stop_reattach_args,
+    parse_imported_ports, port_list_args, port_of, refuse_nodes, release_verdict,
+    stop_reattach_args, ImportListing,
 };
 use arcen_usb_bridge::UsbipBusId;
 use serde::{Deserialize, Serialize};
@@ -704,51 +705,46 @@ async fn release_request(leases: &Mutex<Leases>, tcp_port: u16, busid: &str) -> 
 /// endpoint (always, whatever `usbip port` lists), and checks `usbip port`
 /// no longer lists it. A lease whose hub port is unknown is found by its
 /// endpoint and bus ID; a device listed after the stop is detached again.
+/// The lease is retired only when the list was read and no longer names
+/// the device (shared `release_verdict`): a list that could not be read is
+/// not proof the import is gone (#711 R4-07).
 async fn release(lease: &Lease) -> Result<(), String> {
     let listed = || async {
-        client::run(&port_list_args())
-            .await
-            .ok()
-            .and_then(|output| {
-                port_of(&parse_imported_ports(&output), lease.tcp_port, &lease.busid)
-            })
+        let output = client::run(&port_list_args()).await;
+        if let Err(error) = &output {
+            tracing::info!(target: crate::logging::INPUT, %error, "usbip port could not be read");
+        }
+        ImportListing::read(output.as_deref().ok(), lease.tcp_port, &lease.busid)
     };
     let detach = |port: u16| async move {
         if let Err(error) = client::run(&detach_args(port)).await {
             tracing::info!(target: crate::logging::INPUT, port, %error, "usbip detach (the device may be gone already)");
         }
     };
-    let mut port = match lease.port {
-        Some(port) => Some(port),
+    let mut listing = match lease.port {
+        Some(port) => ImportListing::Present(port),
         None => listed().await,
     };
     let mut stopped = Ok(());
     for _ in 0..2 {
-        if let Some(port) = port {
+        if let ImportListing::Present(port) = listing {
             detach(port).await;
         }
         stopped = client::run(&stop_reattach_args(lease.tcp_port, &lease.busid))
             .await
             .map(|_| ());
-        port = listed().await;
-        if port.is_none() {
+        listing = listed().await;
+        if listing == ImportListing::Absent {
             break;
         }
     }
-    match (stopped, port) {
-        (Ok(()), None) => {
+    match release_verdict(stopped, listing) {
+        Ok(()) => {
             journal::remove(lease.tcp_port, &lease.busid);
             stuck::forget(lease);
             Ok(())
         }
-        (stopped, port) => {
-            let reason = match (stopped, port) {
-                (_, Some(port)) => {
-                    format!("usbip port still lists hub port {port} after the detach")
-                }
-                (Err(error), None) => format!("stopping the reconnects failed: {error}"),
-                (Ok(()), None) => String::new(),
-            };
+        Err(reason) => {
             // Kept in the journal; the caller keeps the lease and retries.
             tracing::warn!(target: crate::logging::INPUT, %reason, "the service keeps retrying the release");
             Err(reason)
@@ -931,6 +927,29 @@ mod tests {
 
     fn busid(n: u32) -> UsbipBusId {
         UsbipBusId::new(&format!("{n}-{n}")).unwrap()
+    }
+
+    /// #711 R4-07: the release reads `usbip port` as present, absent or
+    /// unknown, and retires the lease only on the shared verdict. Before,
+    /// a failed list read (`.ok()`) counted as the device being gone.
+    #[test]
+    fn a_release_retires_its_lease_only_on_the_shared_verdict() {
+        let source = include_str!("broker.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests")];
+        let release = production
+            .find("async fn release(lease: &Lease)")
+            .expect("release");
+        let body = &production[release..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        assert!(body.contains("ImportListing::read(output.as_deref().ok()"));
+        let verdict = body
+            .find("match release_verdict(stopped, listing)")
+            .expect("the shared verdict");
+        let forget = body
+            .find("stuck::forget(lease)")
+            .expect("the lease is retired");
+        assert!(verdict < forget);
+        assert_eq!(body.matches("stuck::forget(").count(), 1);
     }
 
     #[test]

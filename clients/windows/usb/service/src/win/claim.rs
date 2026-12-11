@@ -161,29 +161,83 @@ impl Journal {
         }
     }
 
-    pub(crate) fn load(&self) -> ClaimJournal {
+    /// The recorded claims. Only a journal that does not exist is empty
+    /// (#715, R6-03): one that cannot be read, or that does not parse, is
+    /// refused and left exactly as it is, so no recovery or release treats
+    /// it as one that recorded nothing (and then overwrites the only record
+    /// of the drivers to put back), and no new claim is made until it is
+    /// repaired or removed.
+    ///
+    /// # Errors
+    ///
+    /// The journal cannot be read or does not parse.
+    pub(crate) fn load(&self) -> Result<ClaimJournal, String> {
         // A journal a user could have written is not acted on.
         if self.check_trust
             && self.path.exists()
             && super::common::require_trusted(&self.path).is_err()
         {
             let _ = std::fs::rename(&self.path, self.path.with_extension("json.untrusted"));
-            return ClaimJournal::default();
+            return Ok(ClaimJournal::default());
         }
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                format!(
+                    "the claim journal {} does not parse ({error}); it is kept as it is and \
+                     not acted on, and no device is claimed until it is repaired or removed",
+                    self.path.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ClaimJournal::default())
+            }
+            Err(error) => Err(format!(
+                "the claim journal {} cannot be read ({error}); it is not acted on",
+                self.path.display()
+            )),
+        }
     }
 
-    /// Writes the journal so that a crash never leaves a half-written file.
+    /// Writes the journal so that a crash never leaves a half-written file,
+    /// and durably before the driver change it records runs: the new file's
+    /// contents are flushed, then it replaces the old one write-through.
     pub(crate) fn save(&self, journal: &ClaimJournal) -> Result<(), String> {
+        use std::io::Write as _;
         let text = serde_json::to_vec_pretty(journal).map_err(|error| error.to_string())?;
         let temporary = self.path.with_extension("json.new");
-        std::fs::write(&temporary, text)
-            .and_then(|()| std::fs::rename(&temporary, &self.path))
+        std::fs::File::create(&temporary)
+            .and_then(|mut file| {
+                file.write_all(&text)?;
+                file.sync_all()
+            })
+            .and_then(|()| replace_durably(&temporary, &self.path))
             .map_err(|error| format!("write claim journal {}: {error}", self.path.display()))
     }
+}
+
+/// Moves `from` over `to` and returns only once the move is on disk.
+fn replace_durably(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both paths are NUL-terminated wide strings that outlive the
+    // call.
+    unsafe {
+        MoveFileExW(
+            windows::core::PCWSTR(from.as_ptr()),
+            windows::core::PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
 /// How long Windows may take to restart the device on `WinUSB`.
@@ -207,7 +261,7 @@ pub(crate) fn claim(
         .and_then(devices::store_folder)
         .is_some_and(|folder| is_arcen_package(&folder));
     let hardware_ids = devices::hardware_ids(instance)?;
-    let mut state = journal.load();
+    let mut state = journal.load()?;
     state
         .begin(
             instance,
@@ -306,7 +360,7 @@ pub(crate) fn release_held(
     // No session holds it any more, whatever the outcome: a step that
     // fails is the next recovery's.
     held.0.retain(|live| !live.eq_ignore_ascii_case(instance));
-    let mut state = journal.load();
+    let mut state = journal.load()?;
     let plan = state.release_plan(instance);
     let errors = run(journal, &mut state, &plan);
     if errors.is_empty() {
@@ -331,7 +385,11 @@ pub(crate) fn recover(journal: &Journal) -> Vec<String> {
 
 /// Whether the journal records a claim no live session holds.
 pub(crate) fn has_stale_claims(held: &Exclusive, journal: &Journal) -> bool {
-    !stale_instances(&journal.load(), &held.0).is_empty()
+    // A journal that cannot be read is a recovery still to do: recovery
+    // reports it.
+    journal
+        .load()
+        .map_or(true, |state| !stale_instances(&state, &held.0).is_empty())
 }
 
 /// [`recover`] for a caller that holds the journal: with no live session it
@@ -339,7 +397,11 @@ pub(crate) fn has_stale_claims(held: &Exclusive, journal: &Journal) -> bool {
 /// are released (a live session's claim, package and trust stay).
 pub(crate) fn recover_held(held: &mut Exclusive, journal: &Journal) -> Vec<String> {
     if !held.0.is_empty() {
-        return stale_instances(&journal.load(), &held.0)
+        let state = match journal.load() {
+            Ok(state) => state,
+            Err(error) => return vec![error],
+        };
+        return stale_instances(&state, &held.0)
             .into_iter()
             .map(|instance| match release_held(held, journal, &instance) {
                 Ok(()) => format!("recovered {instance} from the claim journal"),
@@ -347,7 +409,12 @@ pub(crate) fn recover_held(held: &mut Exclusive, journal: &Journal) -> Vec<Strin
             })
             .collect();
     }
-    let mut state = journal.load();
+    // Nothing is released, saved or swept on a journal that cannot be read:
+    // which packages and drivers it records is unknown.
+    let mut state = match journal.load() {
+        Ok(state) => state,
+        Err(error) => return vec![error],
+    };
     let mut log = Vec::new();
     let plan = state.recovery_plan();
     if !plan.is_empty() {
@@ -534,6 +601,40 @@ mod tests {
         journal
     }
 
+    /// #715 R6-03: a journal that does not parse is not the empty journal.
+    /// Releasing a device against it fails and leaves the file exactly as it
+    /// was (on main the release found nothing to undo, reported success and
+    /// overwrote the only record of the driver to put back); recovery
+    /// reports it instead of acting; and only a journal that does not exist
+    /// is empty.
+    #[test]
+    fn a_journal_that_does_not_parse_is_kept_and_never_acted_on() {
+        let dir =
+            std::env::temp_dir().join(format!("arcen-claim-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        let path = dir.join("claims.json");
+        let journal = Journal {
+            path: path.clone(),
+            check_trust: false,
+        };
+        assert!(journal.load().expect("an absent journal").claims.is_empty());
+        let damaged = br#"{"claims": [{"instance_id": "USB\VID_FFFF&PID_A2D1\1", "pri"#;
+        std::fs::write(&path, damaged).expect("damaged journal");
+        assert!(journal.load().is_err());
+        let mut held = exclusive();
+        assert!(release_held(&mut held, &journal, r"USB\VID_FFFF&PID_A2D1\1").is_err());
+        assert!(has_stale_claims(&held, &journal));
+        let log = recover_held(&mut held, &journal);
+        assert!(
+            log.len() == 1 && log[0].contains("does not parse"),
+            "{log:?}"
+        );
+        drop(held);
+        assert_eq!(std::fs::read(&path).expect("kept"), damaged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Sessions on their own threads claim and give back devices at once
     /// (a tick, an untick, a disconnect): under the journal's lock no
     /// record is lost or brought back, and the live set follows them.
@@ -562,7 +663,7 @@ mod tests {
                         {
                             // What `claim` records, under the lock.
                             let mut held = exclusive();
-                            let mut state = journal.load();
+                            let mut state = journal.load().expect("journal");
                             state
                                 .begin(
                                     &id,
@@ -594,6 +695,7 @@ mod tests {
             .collect();
         let mut recorded: Vec<String> = journal
             .load()
+            .expect("journal")
             .claims
             .into_iter()
             .map(|claim| claim.instance_id)
@@ -605,12 +707,12 @@ mod tests {
         {
             let held = exclusive();
             assert!(kept.iter().all(|id| held.is_live(id)));
-            assert!(stale_instances(&journal.load(), &held.0).is_empty());
+            assert!(stale_instances(&journal.load().expect("journal"), &held.0).is_empty());
         }
         for id in &kept {
             release(&journal, id).expect("released");
         }
-        assert!(journal.load().claims.is_empty());
+        assert!(journal.load().expect("journal").claims.is_empty());
         assert!(exclusive().0.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

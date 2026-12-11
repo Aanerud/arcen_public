@@ -2294,7 +2294,14 @@ unsafe fn run_wide_encode(
             capture_counts = (0, 0, 0);
             sec = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(1));
+        // A still desktop has nothing to stage before the next deadline, where
+        // the loop drains XDamage first; sleep until then (bounded) rather
+        // than waking every millisecond.
+        std::thread::sleep(crate::linux_policy::x11_idle_wait(
+            Instant::now(),
+            next,
+            refine.is_some(),
+        ));
     }
     log("NVENC-XShm control closed; dropping encoder and capture before exit");
     0
@@ -2490,10 +2497,16 @@ struct Rgb10PipeHeader {
     /// with (`spa_video_transfer_function`, `spa_video_color_primaries`).
     spa_transfer: u32,
     spa_primaries: u32,
+    /// `stride * height`: the body that follows the header.
+    frame_bytes: usize,
 }
 
 const RGB10_PIPE_MAGIC: &[u8; 8] = b"ARGB10F1";
 const RGB10_PIPE_HEADER_BYTES: usize = 32;
+const RGB10_PIPE_MAX_EDGE: u32 = 8192;
+/// Row padding a producer may add beyond the active pixels. A header with
+/// more is refused before any body is allocated.
+const RGB10_PIPE_MAX_ROW_PADDING: u32 = 4096;
 const SPA_VIDEO_TRANSFER_SMPTE2084: u32 = 14;
 const SPA_VIDEO_COLOR_PRIMARIES_BT2020: u32 = 7;
 
@@ -2517,11 +2530,19 @@ fn parse_rgb10_pipe_header(
         1 => arcen_media::video::PackedRgb10Layout::XBGR2101010,
         other => return Err(format!("rgb10 pipe layout {other} is not XRGB/XBGR2101010")),
     };
-    if width == 0 || height == 0 || width > 8192 || height > 8192 || stride < width * 4 {
-        return Err(format!(
-            "rgb10 pipe geometry {width}x{height} stride {stride} is invalid"
-        ));
+    let invalid = || format!("rgb10 pipe geometry {width}x{height} stride {stride} is invalid");
+    if width == 0 || height == 0 || width > RGB10_PIPE_MAX_EDGE || height > RGB10_PIPE_MAX_EDGE {
+        return Err(invalid());
     }
+    // Width is at most 8192, so the row arithmetic cannot overflow `u32`.
+    let row_bytes = width * 4;
+    if stride < row_bytes || stride - row_bytes > RGB10_PIPE_MAX_ROW_PADDING {
+        return Err(invalid());
+    }
+    let frame_bytes = u64::from(stride)
+        .checked_mul(u64::from(height))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(invalid)?;
     Ok(Rgb10PipeHeader {
         width,
         height,
@@ -2529,7 +2550,38 @@ fn parse_rgb10_pipe_header(
         layout,
         spa_transfer: word(4),
         spa_primaries: word(5),
+        frame_bytes,
     })
+}
+
+#[cfg(test)]
+mod rgb10_pipe_tests {
+    use super::*;
+
+    fn header(width: u32, height: u32, stride: u32) -> [u8; RGB10_PIPE_HEADER_BYTES] {
+        let mut bytes = [0u8; RGB10_PIPE_HEADER_BYTES];
+        bytes[..8].copy_from_slice(RGB10_PIPE_MAGIC);
+        for (index, word) in [width, height, stride, 0, 14, 7].into_iter().enumerate() {
+            bytes[8 + index * 4..12 + index * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_pipe_header_bounds_stride_before_the_body_is_allocated() {
+        let parsed = parse_rgb10_pipe_header(&header(1920, 1080, 1920 * 4 + 256)).unwrap();
+        assert_eq!(parsed.frame_bytes, (1920 * 4 + 256) * 1080);
+        assert!(parse_rgb10_pipe_header(&header(1920, 1080, 1920 * 4 - 4)).is_err());
+        assert!(parse_rgb10_pipe_header(&header(
+            1920,
+            1080,
+            1920 * 4 + RGB10_PIPE_MAX_ROW_PADDING + 4
+        ))
+        .is_err());
+        // A tiny picture cannot name a gigabyte stride.
+        assert!(parse_rgb10_pipe_header(&header(2, 8192, u32::MAX)).is_err());
+        assert!(parse_rgb10_pipe_header(&header(8193, 2, 8193 * 4)).is_err());
+    }
 }
 
 /// Encodes ten-bit packed RGB frames from a colour-managed compositor capture
@@ -2575,7 +2627,17 @@ unsafe fn run_rgb10_pipe(
                 header.spa_transfer, header.spa_primaries
             ));
         }
-        frame.resize(header.stride as usize * header.height as usize, 0);
+        // Bounded by the header checks; reserved fallibly so a body the
+        // machine cannot hold is an error, not an abort.
+        if let Some(additional) = header.frame_bytes.checked_sub(frame.len()) {
+            frame.try_reserve_exact(additional).map_err(|_| {
+                format!(
+                    "reserve {} bytes for an rgb10 pipe frame",
+                    header.frame_bytes
+                )
+            })?;
+        }
+        frame.resize(header.frame_bytes, 0);
         pipe.read_exact(frame)
             .map_err(|error| format!("read rgb10 pipe frame: {error}"))?;
         Ok(Some(header))

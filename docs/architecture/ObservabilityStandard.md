@@ -257,7 +257,7 @@ input-monitoring prompt outcome (HoIP prerequisite) is an auditable event.
 
 ---
 
-### 2000–2099 · Lanes, capture admission and provider selection
+### 2000–2099 · Lanes, capture admission, provider selection and the composed desktop
 
 | ID | Stable name | Minimum profile | Required | Optional |
 |---|---|---|---|---|
@@ -267,6 +267,7 @@ input-monitoring prompt outcome (HoIP prerequisite) is an auditable event.
 | 2003 | `PRESET_ADMISSION_DECIDED` | 2 | requested_pipeline, decision | served_pipeline, reason, fallback_reason, transform, copy_path, fps_ceiling, colour_assumed |
 | 2004 | `DESKTOP_PROVIDER_SELECTED` | 0 | provider, requested | wayland_blockers |
 | 2005 | `DESKTOP_PROVIDER_UNAVAILABLE` | 0 | requested, blockers | — |
+| 2006 | `SHELL_DESKTOP_BLACK` | 1 | phase, outcome, baseline | elapsed_ms, lit_permille, shell_view |
 
 Values are the stable tokens of `arcen_protocol::lanes`,
 `arcen_transport::lanes`, `arcen_media::video::capture_admission` and

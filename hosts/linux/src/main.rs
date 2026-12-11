@@ -65,6 +65,7 @@ fn main() -> ExitCode {
             }
             "usb-bridge-ipc-self-test" => Some(arcen_pier_linux::usb_bridge::ipc_self_test_main()),
             "new-host-cert" => Some(arcen_pier_linux::host_cert::main(&args[2..])),
+            "probe-microphone" => Some(arcen_pier_linux::microphone_probe::probe_main(&args[2..])),
             "wayland" => Some(arcen_pier_linux::session::wayland::wayland_main(&args[2..])),
             #[cfg(target_os = "linux")]
             "polkit-rule" => Some(arcen_pier_linux::session::polkit_remote::cli_main(
@@ -587,6 +588,7 @@ fn print_help() {
          \x20  arcen-pier wayland qualify [--write] [--user <NAME> --password-file <FILE>]\n\
          \x20  arcen-pier repair-x11-unix-dir [--check | [--requalify] [--record PATH]]\n\
          \x20  arcen-pier diagnose displays [--json]\n\
+         \x20  arcen-pier probe-microphone [--seconds N] [--min-tone-ms MS]\n\
          \n\
          FLAGS:\n\
          \x20   -V, --version    Print version and exit\n\

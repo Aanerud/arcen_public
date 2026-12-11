@@ -40,7 +40,6 @@ use arcen_deck_core::runtime::session::{
 };
 use arcen_deck_core::runtime::tls::{CertInfo, TlsTrustConfig};
 use arcen_deck_core::screens::host_pointer::{HostPointerTexture, host_pointer_point};
-use arcen_deck_core::settings::pen_negotiation_result;
 use arcen_deck_core::settings::{ClientSettings, DisplaysMode};
 use arcen_input::cursor::DeckCursor;
 use arcen_input::deck_events::{DeckInputEvent, DeckInputSink, LedCursor};
@@ -204,8 +203,8 @@ pub(super) struct Connection {
     /// What the pen's barrel buttons click on this host (from its hello and
     /// the pen settings), for every window's input.
     pen_buttons: arcen_input::pen_buttons::PenButtonMap,
-    /// Whether the typed pen is on, as last set (`sync_pen_mode`).
-    typed_pen: Option<bool>,
+    /// Where the pen goes, as last set (`sync_pen_mode`).
+    pen_send_mode: Option<arcen_deck_core::input::pen_path::PenSendMode>,
     streaming: bool,
     /// The host's last `desk_privacy_update` this window was told of.
     desk_update_seen: Option<arcen_deck_core::session_truth::DeskPrivacyStatus>,
@@ -383,7 +382,7 @@ impl Connection {
             local_ui: OverlayPointerRegions::default(),
             host_facts: None,
             pen_buttons: arcen_input::pen_buttons::PenButtonMap::default(),
-            typed_pen: None,
+            pen_send_mode: None,
             streaming: false,
             desk_update_seen: None,
             presented: PresentedRate::default(),
@@ -639,7 +638,7 @@ impl Connection {
         self.layout_note =
             arcen_deck_core::multi_window::layout_note::hello_layout_note(requested, &hello);
         if let Some(note) = self.layout_note.as_ref() {
-            tracing::info!(target: "arcen::display", note = %note, "host kept its own layout");
+            tracing::info!(target: "arcen::display", note = %note, "the host serves a different layout from the one asked for");
         }
         if !arcen_protocol::messages::supports_region_input_v1(
             hello.input_protocol_version,
@@ -990,11 +989,9 @@ impl Connection {
         // Confirmed presents, else submitted ones, as the Mac does: frames
         // over the real time they were seen in, each counted once.
         let now = std::time::Instant::now();
-        let confirmed = self.presented.rate(now);
-        let presented_fps = if confirmed > 0.0 {
-            confirmed
-        } else {
-            self.submitted.rate(now)
+        let rates = arcen_deck_core::screens::statistics::PresentRates {
+            confirmed: self.presented.rate(now),
+            submitted_estimate: self.submitted.rate(now),
         };
         let state = self
             .media
@@ -1019,13 +1016,17 @@ impl Connection {
                 })
             },
         );
-        let mut lines = arcen_media::stats_overlay::stats_overlay_lines(
-            &arcen_media::stats_overlay::StatsOverlayInputs {
+        let decoder_refusal = state
+            .decoder_refusal
+            .as_ref()
+            .map(|refusal| format!("Decoder: {refusal}"));
+        let mut lines = arcen_deck_core::screens::statistics::stream_stats_rows(
+            arcen_deck_core::screens::statistics::StreamStatsFacts {
+                rates,
                 path: state
                     .host_health
                     .as_ref()
                     .and_then(|stats| stats.path.as_ref()),
-                presented_fps,
                 max_fps: arcen_deck_core::screens::statistics::served_max_fps(
                     state.server_hello.as_ref(),
                     self.max_fps,
@@ -1033,7 +1034,7 @@ impl Connection {
                 axes: axes.as_ref(),
                 // As on the Mac: the served-pipeline update, else the
                 // hello's active pipeline.
-                pipeline: state
+                pipeline_token: state
                     .served_pipeline
                     .as_ref()
                     .map(|served| served.served.token())
@@ -1043,11 +1044,9 @@ impl Connection {
                             .as_ref()
                             .and_then(|hello| hello.active_pipeline.as_ref())
                             .map(arcen_protocol::messages::ServedStreamPipeline::token)
-                    })
-                    .map(arcen_deck_core::screens::statistics::stream_pipeline_label),
-                refine: Some(refine.as_str()),
+                    }),
                 // The served-pipeline update's backend, else the hello's.
-                encoder: state
+                encoder_token: state
                     .served_pipeline
                     .as_ref()
                     .and_then(|served| served.encoder.as_deref())
@@ -1057,15 +1056,15 @@ impl Connection {
                             .as_ref()
                             .map(|hello| hello.encoder_backend.as_str())
                     }),
+                exact: &refine,
             },
-        )
-        .to_vec();
-        if let Some(refusal) = &state.decoder_refusal {
-            lines.push(format!("Decoder: {refusal}"));
-        }
-        lines.extend(state.decoder_behind.line());
-        lines.extend(state.canvas_status_line());
-        lines.push(self.media.decode_device_line().to_owned());
+            [
+                decoder_refusal,
+                state.decoder_behind.line(),
+                state.canvas_status_line(),
+                Some(self.media.decode_device_line().to_owned()),
+            ],
+        );
         let host_displays = state
             .host_health
             .as_ref()
@@ -1185,18 +1184,9 @@ impl Connection {
             .unwrap_or_else(PoisonError::into_inner)
             .tablet_mode_result
             .clone();
-        let typed =
-            arcen_deck_core::settings::session_pen_mode(tablet_mode, &hello, result.as_ref())
-                == TabletModeMsg::LocalTermination;
-        self.typed_pen = Some(typed);
-        self.input.set_typed_pen(
-            typed
-                && pen_negotiation_result(
-                    TabletModeMsg::LocalTermination,
-                    hello.input_protocol_version,
-                    hello.input_capabilities.pen,
-                ),
-        );
+        let mode = pen_send_mode(tablet_mode, &hello, result.as_ref());
+        self.pen_send_mode = Some(mode);
+        self.input.set_pen_mode(mode);
         // A touchpad pinch goes where the host takes gestures (the Mac rule).
         self.input
             .set_gestures(arcen_protocol::messages::supports_gestures_v1(
@@ -1218,6 +1208,7 @@ impl Connection {
             "pen buttons"
         );
         self.pen_buttons = pen_buttons;
+        self.input.set_pen_host_buttons(pen_buttons.host);
         crate::input::with_input(hwnd, |input| {
             input.set_session(Some((facts, keys)));
             input.set_pen_buttons(pen_buttons);
@@ -1265,13 +1256,20 @@ impl Connection {
         if self.input_window.is_none() {
             return;
         }
-        let Some(mode) = self.pen_mode(configured) else {
-            return;
+        let mode = {
+            let state = self
+                .media
+                .shared()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(hello) = state.server_hello.as_ref() else {
+                return;
+            };
+            pen_send_mode(configured, hello, state.tablet_mode_result.as_ref())
         };
-        let typed = mode == TabletModeMsg::LocalTermination;
-        if self.typed_pen != Some(typed) {
-            self.typed_pen = Some(typed);
-            self.input.set_typed_pen(typed);
+        if self.pen_send_mode != Some(mode) {
+            self.pen_send_mode = Some(mode);
+            self.input.set_pen_mode(mode);
         }
     }
 
@@ -1503,6 +1501,20 @@ fn publish_local_ui(
             input.set_overlay_pointer(regions.for_secondary());
         });
     }
+}
+
+/// Where the session's pen goes: the shared gate
+/// (`PenSendMode::for_session` over `session_pen_mode`), the same as the
+/// macOS Deck's.
+fn pen_send_mode(
+    configured: TabletModeMsg,
+    hello: &arcen_protocol::messages::ServerHelloMsg,
+    result: Option<&arcen_protocol::messages::TabletModeResultMsg>,
+) -> arcen_deck_core::input::pen_path::PenSendMode {
+    arcen_deck_core::input::pen_path::PenSendMode::for_session(
+        arcen_deck_core::settings::session_pen_mode(configured, hello, result),
+        arcen_deck_core::settings::host_takes_typed_pen(hello),
+    )
 }
 
 #[cfg(test)]

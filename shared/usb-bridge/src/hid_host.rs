@@ -23,7 +23,7 @@ use crate::{
     HidPublishPolicy, HidReportKind, InterfaceReportDescriptor, MAX_CONFIGURATION_DESCRIPTOR_BYTES,
     MAX_INTERFACES, MAX_TRANSFER_BYTES, PublishRefusal, SetupPacket, TransferKind, UrbId,
     UrbStatus, UsbDeviceId, declared_report_lengths, hid_report_descriptor_request,
-    parse_configuration_descriptor, parse_report_descriptor,
+    parse_configuration_descriptor, primary_usage,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -41,7 +41,9 @@ pub const HID_HOST_ENUMERATION_DEADLINE: Duration = Duration::from_secs(10);
 /// Most report requests waiting for the control pipe.
 pub const MAX_QUEUED_REPORT_REQUESTS: usize = 8;
 /// Consecutive failed interrupt transfers on one interface before the
-/// attachment is given up.
+/// attachment is given up. A transfer the Pier could not hand to the Deck
+/// ([`UrbStatus::Undelivered`]) did not fail on the device and does not
+/// count.
 pub const MAX_INTERRUPT_ERRORS: u32 = 8;
 /// Longest string property, in characters.
 pub const MAX_PROPERTY_CHARS: usize = 126;
@@ -286,6 +288,9 @@ pub struct HidHostStats {
     pub interrupt_resubmits: u64,
     /// Reports a renewed transfer brought before its cancellation landed.
     pub late_reports: u64,
+    /// Interrupt transfers the Pier could not hand to the Deck
+    /// ([`UrbStatus::Undelivered`]), resubmitted without counting as errors.
+    pub interrupts_undelivered: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -853,6 +858,10 @@ impl HidHostAdapter {
                 }
             }
             UrbStatus::Disconnected => return Err(HidHostError::Disconnected),
+            // The device never saw it: a stalled lane is not a failing
+            // device, and the relay answers only as fast as its writer
+            // drains, so the resubmit cannot spin.
+            UrbStatus::Undelivered => self.stats.interrupts_undelivered += 1,
             _ => {
                 self.stats.interrupt_errors += 1;
                 self.interrupt_errors[index] += 1;
@@ -1265,16 +1274,7 @@ impl HidHostAdapter {
             .filter(|(_, interface)| interface.published)
             .map(|(index, interface)| {
                 let (primary_usage_page, primary_usage) =
-                    parse_report_descriptor(&interface.report_descriptor)
-                        .ok()
-                        .and_then(|summary| {
-                            summary
-                                .collections
-                                .iter()
-                                .find(|collection| !collection.nested)
-                                .map(|collection| (collection.usage_page, collection.usage))
-                        })
-                        .unwrap_or((0, 0));
+                    primary_usage(&interface.report_descriptor);
                 BridgedHidDevice {
                     index: u8::try_from(index).unwrap_or(u8::MAX),
                     interface: interface.number,

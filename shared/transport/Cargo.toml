@@ -27,6 +27,12 @@ quic = [
     "dep:tokio",
     "dep:tokio-util",
 ]
+# A Pier's session socket (`quic::SessionMessageSocket`): the control lane
+# as a Stream and Sink of tungstenite session messages, which the Piers'
+# session code is written against. Only the message type; no WebSocket
+# network connection. Off by default, so neither a Deck nor a program that
+# only wanted QUIC links tungstenite through this crate.
+session-message = ["quic", "dep:tokio-tungstenite"]
 
 [dependencies]
 arcen-identity.workspace = true
@@ -49,6 +55,8 @@ subtle.workspace = true
 time = { version = "0.3.47", default-features = false, features = ["std"], optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
+# The version every Pier and arcen-deck-core already build with.
+tokio-tungstenite = { version = "0.24", default-features = false, optional = true }
 x509-parser.workspace = true
 zeroize.workspace = true
 

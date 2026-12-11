@@ -104,15 +104,19 @@ Autologon must remain disabled.
 
 ## Runtime account boundary
 
-Installer elevation does not make the later signed-in session agent elevated.
-The current automatic NVIDIA headless-display path calls
-`NvAPI_GPU_SetEDID` from that agent. Hardware validation succeeded for an
-account in the host's local Administrators group; a standard local account
-failed closed with `NVAPI_INVALID_USER_PRIVILEGE` before capture. Rerunning the
-installer does not change that runtime boundary. Until the mutation is moved
-behind a narrowly scoped LocalSystem broker operation, use an administrator
-test account for automatic NVIDIA headless HDR or provide an already attached
-HDR display.
+Installer elevation does not make the later signed-in session agent elevated,
+and the agent never runs with an administrator's elevated linked token: every
+account's agent, an administrator's or a standard account's, runs with the
+signed-in user's ordinary token. `NvAPI_GPU_SetEDID`, which NVIDIA allows only
+an administrator, is made by the Pier service (LocalSystem) on the agent's
+behalf, over a channel of the agent's own: it writes only to a GPU that
+permits EDID writes, and only a clear, an Arcen display the service generates
+itself from the size, refresh and identity the agent asks for, or exactly the
+display's own EDID read before the agent's first write (#765). The agent never
+hands the service other bytes to write. Earlier builds
+called it from the agent, so a standard account failed closed with
+`NVAPI_INVALID_USER_PRIVILEGE` before capture; that the brokered write serves
+a standard account is the open live check L21 on #708.
 
 | Operator choice | Installer behavior | Generated config |
 | --- | --- | --- |

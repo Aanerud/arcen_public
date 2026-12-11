@@ -17,11 +17,15 @@ The owning surfaces are:
 - `arcen-identity`: strict direct-resume claims, canonical signing bytes, and
   signer/verifier contracts;
 - `arcen-session`: the pure reconnect policy/state machine and current
-  generation+nonce slot;
+  generation+nonce slot, and, behind the opt-in `resume-registry` feature,
+  the resume authority itself (`resume_registry`: process key, bindings,
+  one-slot registry, decision matrix, owner notices and the checked fresh
+  sign-in takeover; #625). Both Piers use it;
 - `arcen-transport`: a direct-QUIC replacement binding over connection, stable
   host, and active-session identity;
-- Deck and each Pier: sockets, clocks, process-local key ownership, native
-  identity checks, resource lifecycle, and UI/media behavior.
+- Deck and each Pier: sockets, the owner of the held session (its mailbox,
+  reached through `resume_registry::OwnerRoute`), native identity checks,
+  resource lifecycle, and UI/media behavior.
 
 The exact wire contract is in
 [`../../shared/protocol/WIRE.md`](../../shared/protocol/WIRE.md). The resume
@@ -30,7 +34,7 @@ authority decision is [ADR 0005](../adr/0005-direct-transport-resume-authority.m
 ## Authority and bindings
 
 Each Pier process creates a fresh system-random 256-bit key and keeps it only in
-zeroizing process memory. Host adapters use ring HMAC-SHA-256 over
+zeroizing process memory. The registry signs with ring HMAC-SHA-256 over
 `arcen-identity`'s length-delimited canonical bytes with the exact domain
 `arcen-direct-quic-resume-v1`. The stable host identity is
 `spki-sha256:<validated TLS SPKI hash>`, not an address.
@@ -79,7 +83,10 @@ slot, not a token map.
 
 Old peers do not opt in: an old host never advertises `resume`, and an old Deck
 does not send the new request fields. Their existing protocol-v3 path is
-unchanged.
+unchanged. A malformed opt-in (a holder nonce without `resume_requested`, or
+`resume_requested` without exactly 64 lowercase hexadecimal characters) is
+refused before authentication on every Pier (shared
+`resume_registry::initial_resume_opt_in`); it never signs in without a grant.
 
 ## Attached refresh ordering
 
@@ -140,19 +147,44 @@ termination are terminal.
 ## Resume ordering
 
 1. Deck establishes a fresh QUIC/TLS connection and creates a fresh Session Log
-   ID. While a slot is detached, the Pier advertises `resume` without sending
-   the already-bound disclaimer.
+   ID. While a slot is detached, the Pier advertises `resume` and sends the
+   disclaimer only as `sign_in_disclaimer` (a returning Deck refuses a resume
+   challenge whose `disclaimer` is set, and reads no `sign_in_disclaimer`).
+   Every Pier takes this from the shared
+   `arcen_session::direct_reconnect::handshake_disclaimer`: a credential
+   sign-in on such a connection shows and acknowledges that disclaimer, and
+   its acknowledgement is checked against the current one; a sign-in that
+   acknowledged none (a Deck older than the field) is refused
+   (`FRESH_SIGN_IN_WITHOUT_DISCLAIMER_REFUSAL`, code `unsupported`). A
+   Windows resume refused because the held session is locked
+   (`HeldResume::SignInAgain`) leaves no Deck with a usable grant, so the
+   slot stays detached for the password sign-in and that sign-in's handshake
+   carries the current disclaimer as `disclaimer`. Which field carries the
+   disclaimer still tells a client that has not signed in that some
+   resumable session exists, not whose: older Decks read only `disclaimer`,
+   so it cannot be sent there during a hold.
 2. Deck sends `method="resume"` with empty username and credential, the holder
    nonce, opaque current grant, exact topology/time zone, and new diagnostic ID.
 3. Under the registry mutex, the Pier validates shape, HMAC, time, TLS SPKI,
    active session, native principal, holder, disclaimer, topology, and the
    current slot. It then compare-and-rotates and signs the successor before
    handing the socket to the existing owner. No failure falls back to native
-   authentication.
+   authentication. A reservation the Pier gives up instead of handing over
+   (`ResumePermit::abandon`, or a dropped permit) is settled at once: the
+   successor never left the Pier, so the session is kept detached for its
+   account's password sign-in and no longer offered for resume. A slot whose
+   generation cannot advance ends the session and tells its owner, once.
 4. The owner re-observes native state. Windows checks the same unlocked
    SID/WTS session and asks the held agent to validate its exact output. Linux
    checks launcher/agent health and active same-uid logind ownership, then takes
    the same held display resources from `SessionRegistry`.
+   The returning Deck's own desk privacy choice (`desk_privacy_request`) is
+   honoured, never replaced by the held one. Linux plans the console's desk
+   again for it when it attaches. The Windows agent keeps the desk's plan for
+   its life, so a returning Deck that asks for another plan (shared
+   `desk_privacy::HeldDeskPrivacy::returning`) is asked to sign in again, as
+   for a locked session; that sign-in takes the held desktop over and a new
+   agent plans the desk for its choice.
 5. Before media restarts, the host returns `success=true`, `resumed=true`, the
    successor grant, and the window. A response serialization/send failure
    immediately revokes resume and follows final cleanup; Linux retains the
@@ -182,6 +214,19 @@ change, agent/launcher death, Pier shutdown, known post-rotation successor
 delivery failure, or an authenticated exact predecessor on a detached slot enters one idempotent
 drain. Stale timers and repeated terminal events are no-ops.
 
+A drain ends Arcen's **attachment**, never the user's session (ADR 0025). A
+joined session (the Windows console session, a Linux GDM or console X11
+session) is locked and handed back to the desk with its monitors and input.
+A desktop Arcen created (a dedicated Xorg desktop, a headless Wayland desktop,
+a login session it started) is kept too: it is locked and disconnected, and
+the next sign-in of its account rejoins it (shared
+`direct_reconnect::created_desktop_after`, #594). Only the attachment's own
+processes and resources end: the Windows session agent, and on Linux the
+attachment's media, input and audio, plus a joined console's launcher, which
+hands the console back. A created desktop ends only when the Pier is
+stopping, its session has already ended, or the host proves the display plan
+it committed to cannot be served.
+
 1. Revoke the current resume slot first, cancel its timer, and prevent another
    handoff.
 2. Stop/reset any attachment resources and close attempted transports.
@@ -190,12 +235,22 @@ drain. Stale timers and repeated terminal events are no-ops.
    until that boundary. Only after agent exit does the broker restore the
    system-wide time zone and release `BrokerAgentLease`. Failed restores retain
    their existing journals for watchdog/recovery.
-4. Linux takes any transferred `HeldDisplayResources`, restores/releases them
-   once, then terminates the launcher, user agent, and dedicated Xorg. Confirmed
-   launcher shutdown completes the in-memory process-tree time-zone lease.
+4. Linux takes any transferred `HeldDisplayResources` and restores/releases
+   them once. A joined console's launcher hands the console back locked and
+   exits; the session continues. A created desktop is locked and disconnected,
+   kept for the next sign-in; only under one of the three exceptions above
+   are its launcher, user agent and desktop terminated. Confirmed launcher
+   shutdown completes the in-memory process-tree time-zone lease.
 5. Remove/complete the registry entry only after cleanup. Process restart or
    crash loses the HMAC key and slot and is never resumable; existing platform
    watchdog/PDEATHSIG and restore boundaries own recovery.
+
+Every step names the registration it ends, not only the desktop: issuing a
+grant returns a `Registration` (the desktop and that issue's incarnation), and
+drain, completion and the attached/detached marks take it. A late cleanup of
+an ended registration therefore never drains or removes a later one of the
+same desktop; it is refused as a session mismatch. A connection that was never
+issued a grant cleans up its own resources and leaves the registry alone.
 
 ## Diagnostics, compatibility, and non-claims
 

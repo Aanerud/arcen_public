@@ -149,9 +149,25 @@ capability truth. The host recreates absolute input geometry and obtains a
 recovery IDR before writing the accepted `display_update_result`; the queued
 IDR is released only after that control write. No old-size access unit can
 follow the result, and no backend or format fallback is allowed during resize.
-Failure after retiring the old generation is terminal.
+Failure after retiring the old generation is terminal. The writer barrier,
+retiring the old child (bounded at 5 s; never retargeted under a child that has
+not stopped) and the retarget run with the replacement beside the attachment
+loop, so a disconnect, lost privacy or service stop cancels them; the held
+display's guard still restores a retarget it interrupted, and every later write
+to the held display (the restore at teardown or on drop, the next attachment's
+settle) waits until the old child is seen to exit
+(`arcen_media::video::retired_display_write`): a bound that elapsed is not an
+exit, nor is a kill whose reap was not seen, so a restore then waits for the
+exit apart from the attachment and is given up when none is seen. The
+replacement child, like an attachment's single first capture on a display that holds a guard, is fenced the same way from its start until it is reaped, served or not; teardown waits for that stop only within the fence's bound and leaves the rest of the reap to a task that keeps the fence. A Wayland output resize drains the writer inside
+its replacement in the same way.
 
-The held display records the applied size, so a reconnected attachment resolves
+The held display records the applied size (a reconnected attachment first puts
+the screen back at it after an interrupted retarget; when that fails it
+captures the size the screen reads back at, and is refused when that cannot be
+read or the read-back shows more than the held head:
+`arcen_media::video::resumed_capture_size`,
+`arcen_outputs::console_layout::single_head_viewport`), so it resolves
 a fresh plan against that size before its new hello and IDR. A reconnect may
 select a different backend only before hello and only if the held display
 satisfies its limits; it never introduces a hidden second modeset. Windows

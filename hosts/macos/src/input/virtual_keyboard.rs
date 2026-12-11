@@ -235,21 +235,29 @@ impl std::fmt::Debug for VirtualHid {
 }
 
 impl VirtualHid {
-    /// Starts `program hid-injector` and waits for its devices.
+    /// Starts `program hid-injector` and waits for its devices. Called
+    /// inside the attachment it serves, so the child is given that
+    /// attachment's grant first (#777).
     ///
     /// # Errors
     ///
     /// Returns [`VirtualKeyboardError`] when the child cannot start, refuses,
     /// or says nothing within the readiness budget.
     pub fn spawn(program: &Path) -> Result<Self, VirtualKeyboardError> {
+        let grant = crate::hid_grant::for_child();
         let mut child = Command::new(program)
             .arg("hid-injector")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
-        let input = child.stdin.take().ok_or(VirtualKeyboardError::NotReady)?;
+        let mut input = child.stdin.take().ok_or(VirtualKeyboardError::NotReady)?;
         let mut output = child.stdout.take().ok_or(VirtualKeyboardError::NotReady)?;
+        if let Err(error) = crate::hid_grant::write_preamble(&mut input, grant) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
         let (sender, answer) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut line = Vec::new();
@@ -400,14 +408,37 @@ impl Drop for VirtualHid {
     }
 }
 
-/// Runs the injector child: creates the devices, then turns every frame read
-/// from standard input into input, speaking the shared helper contract in
-/// [`arcen_input::hid_reports`].
+/// Why the keyboard and pointer child publishes nothing, or stops: the
+/// console is not its desktop's.
+pub const KEYBOARD_CONSOLE: &str = "this Mac's console is not this desktop's, and its virtual \
+     keyboard and pointer exist only while it is on screen";
+
+/// Runs the injector child: reads its grant, creates the devices, then
+/// turns every frame read from standard input into input, speaking the
+/// shared helper contract in [`arcen_input::hid_reports`].
+///
+/// It publishes nothing unless its own desktop holds the console (a
+/// user's agent's child: that user; the login window agent's, run as root:
+/// the login window) and, when release-signed, the Pier service accepted
+/// its grant ([`crate::hid_grant::admit_this_child`], #777). It exits,
+/// which removes its devices, once the console leaves that desktop.
 ///
 /// Prints [`HELPER_READY`] once both devices exist, or one line saying why
 /// they do not.
 #[must_use]
 pub fn run_injector() -> ExitCode {
+    let mut stdin = std::io::stdin().lock();
+    let watch = crate::bridged_tablet::ConsoleWatch::for_keyboard_of_this_process();
+    let admitted = crate::hid_grant::read_preamble(&mut stdin).and_then(|grant| {
+        watch
+            .check(crate::console::console_holder())
+            .map_err(|_| KEYBOARD_CONSOLE.to_owned())?;
+        crate::hid_grant::admit_this_child(grant)
+    });
+    if let Err(reason) = admitted {
+        println!("{reason}");
+        return ExitCode::FAILURE;
+    }
     let devices =
         native::VirtualDevice::new(KEYBOARD_DESCRIPTOR, KEYBOARD_PRODUCT_ID, "Arcen Keyboard")
             .and_then(|keyboard| {
@@ -431,10 +462,14 @@ pub fn run_injector() -> ExitCode {
     // instant the device is activated is dropped: measured on the lab, the
     // first letter of a probe phrase never arrived and every later one did.
     std::thread::sleep(DEVICE_SETTLE);
+    // No `HELPER_READY` without the child's own console watch.
+    if let Err(error) = watch_console(watch) {
+        println!("this host could not watch who holds the console: {error}");
+        return ExitCode::FAILURE;
+    }
     println!("{HELPER_READY}");
     let _ = std::io::stdout().flush();
 
-    let mut stdin = std::io::stdin().lock();
     let mut report = [0_u8; arcen_input::hid_reports::MAX_REPORT_LEN];
     let exit = loop {
         let mut header = [0_u8; 2];
@@ -470,6 +505,35 @@ pub fn run_injector() -> ExitCode {
     // with the process.
     std::thread::sleep(Duration::from_millis(50));
     exit
+}
+
+/// Reads who holds the console every
+/// [`CONSOLE_POLL`](crate::bridged_tablet::CONSOLE_POLL) while the child
+/// lives, and exits the moment it is not this desktop's: the kernel removes
+/// the devices with the process, whatever its input still carries. It says
+/// why on standard error, but waits at most
+/// [`REVOKE_NOTICE`](crate::bridged_tablet::REVOKE_NOTICE) for that: a
+/// helper that stopped reading never keeps the devices alive.
+///
+/// # Errors
+///
+/// The watch thread could not start; the child must not report ready then.
+fn watch_console(watch: crate::bridged_tablet::ConsoleWatch) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("arcen-hid-console-watch".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(crate::bridged_tablet::CONSOLE_POLL);
+                if watch.check(crate::console::console_holder()).is_err() {
+                    crate::bridged_tablet::notify_within(
+                        crate::bridged_tablet::REVOKE_NOTICE,
+                        || eprintln!("hid-injector: {KEYBOARD_CONSOLE}"),
+                    );
+                    std::process::exit(1);
+                }
+            }
+        })
+        .map(|_| ())
 }
 
 #[cfg(target_os = "macos")]

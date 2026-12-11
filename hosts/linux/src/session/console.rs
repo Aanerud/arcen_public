@@ -355,6 +355,15 @@ pub(crate) fn notice_for(refusal: ConsoleRefusal, read: &SessionRead, uid: u32) 
     ConsoleNotice::naming(refusal, Some(service))
 }
 
+/// Whether a process's `/proc/<pid>/cgroup` places it in `uid`'s session
+/// `session_id`, read from the root of the hierarchy (shared
+/// [`arcen_session::login_cgroup::LoginCgroup`]), never by a suffix that a
+/// cgroup elsewhere can end with (#713 R3-08).
+fn in_session_scope(cgroup: &str, uid: u32, session_id: &str) -> bool {
+    arcen_session::login_cgroup::LoginCgroup::parse(cgroup)
+        .is_some_and(|login| login.is_in_session(uid, session_id))
+}
+
 /// One process logind assigns to a session.
 struct SessionProcess {
     pid: u32,
@@ -368,7 +377,6 @@ struct SessionProcess {
 /// can name a scope of their own manager `session-<id>.scope`, but not
 /// place it there).
 fn session_processes(session_id: &str, uid: u32) -> Vec<SessionProcess> {
-    let scope = format!("/user.slice/user-{uid}.slice/session-{session_id}.scope");
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -385,7 +393,7 @@ fn session_processes(session_id: &str, uid: u32) -> Vec<SessionProcess> {
         let Ok(cgroup) = std::fs::read_to_string(base.join("cgroup")) else {
             continue;
         };
-        if !cgroup.lines().any(|line| line.ends_with(&scope)) {
+        if !in_session_scope(&cgroup, uid, session_id) {
             continue;
         }
         let Ok(metadata) = std::fs::metadata(&base) else {
@@ -447,7 +455,21 @@ pub(crate) struct SessionDisplay {
     pub(crate) uid: Option<u32>,
 }
 
+/// Display numbers a test serves from a socket of its own, not from the
+/// system's X socket directory.
+#[cfg(test)]
+static TEST_X_SOCKETS: std::sync::Mutex<std::collections::BTreeMap<u32, PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 fn socket_path(number: u32) -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_X_SOCKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&number)
+    {
+        return path.clone();
+    }
     PathBuf::from(format!("/tmp/.X11-unix/X{number}"))
 }
 
@@ -495,21 +517,58 @@ pub(crate) fn find_session_display(
     None
 }
 
-/// Waits for the session's display to exist and answer.
+/// The local X display `display` (`:N`) as the Pier opens it for the
+/// session of `uid`: with the authority file `xauthority`, which [`connect`]
+/// proves on the opened file, and only to an X server the socket's peer
+/// credentials prove. `uid` is `None` only where no session user is known:
+/// the file's owner stands in for it then.
+///
+/// # Errors
+///
+/// When `display` is not a local display or no authority file is named.
+pub(crate) fn session_display(
+    display: &str,
+    xauthority: Option<&Path>,
+    uid: Option<u32>,
+) -> Result<SessionDisplay, String> {
+    let number = model::local_display_number(display)
+        .ok_or_else(|| format!("X display {display:?} is not a local display"))?;
+    let xauthority = xauthority
+        .ok_or_else(|| format!("X display {display:?} has no authority file"))?
+        .to_path_buf();
+    Ok(SessionDisplay {
+        display: format!(":{number}"),
+        number,
+        xauthority,
+        uid,
+    })
+}
+
+/// Waits for the session's display to exist and answer. The deadline bounds
+/// the X handshake too: each attempt runs off the runtime and is abandoned,
+/// its socket shut down, when the deadline passes.
 pub(crate) async fn wait_for_session_display(
     session_id: &str,
     uid: u32,
     home: &Path,
 ) -> Option<(SessionDisplay, u8)> {
-    let deadline = tokio::time::Instant::now() + DISPLAY_TIMEOUT;
+    wait_for_display_until(tokio::time::Instant::now() + DISPLAY_TIMEOUT, || {
+        find_session_display(session_id, uid, home)
+    })
+    .await
+}
+
+async fn wait_for_display_until(
+    deadline: tokio::time::Instant,
+    mut find: impl FnMut() -> Option<SessionDisplay>,
+) -> Option<(SessionDisplay, u8)> {
     loop {
-        if let Some(display) = find_session_display(session_id, uid, home) {
-            if let Ok(connection) = connect(&display) {
-                let depth = connection
-                    .setup()
-                    .roots
-                    .first()
-                    .map_or(24, |screen| screen.root_depth);
+        if let Some(display) = find() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            if let Ok(depth) = super::console_layout::root_depth_within(&display, remaining).await {
                 return Some((display, depth));
             }
         }
@@ -586,6 +645,44 @@ pub(crate) fn connect_reporting(
     };
     RustConnection::connect_to_stream_with_auth_info(stream, 0, name, data)
         .map_err(|error| format!("X setup: {error}"))
+}
+
+/// Writes the X authority of an X server the Pier starts: one
+/// [`model::xauthority_entry`] for display `number`, in a file created
+/// exclusively (`0600`, never through a link, never into a file already
+/// there), handed to `owner` (`uid`, `gid`) on its descriptor before the
+/// cookie is written. No helper process ever sees the cookie, and the
+/// entry's bytes are wiped once written.
+///
+/// # Errors
+///
+/// When the file exists, cannot be created or written, or cannot be handed
+/// to `owner`.
+pub(crate) fn write_xauthority(
+    path: &Path,
+    number: u32,
+    cookie: &[u8; 16],
+    owner: Option<(u32, u32)>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)?;
+    if let Some((uid, gid)) = owner {
+        nix::unistd::fchown(
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            Some(nix::unistd::Uid::from_raw(uid)),
+            Some(nix::unistd::Gid::from_raw(gid)),
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    let entry = zeroize::Zeroizing::new(model::xauthority_entry(number, cookie));
+    file.write_all(&entry)?;
+    file.sync_all()
 }
 
 /// Connects to a local socket without waiting for a listener that does not
@@ -4708,7 +4805,86 @@ impl ConsoleDesk for LiveDesk<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// R3-13 (#799): an X server that accepts the connection but never
+    /// answers the handshake cannot hold the readiness wait past its
+    /// deadline, on the launcher's single-thread runtime, and the abandoned
+    /// worker's socket is shut down.
+    #[tokio::test]
+    async fn an_x_server_that_never_answers_is_bounded_by_the_readiness_deadline() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let number = 7_900 + std::process::id() % 1_000;
+        let dir = std::env::temp_dir().join(format!("arcen-x-unanswered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("X");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let xauthority = dir.join("Xauthority");
+        std::fs::write(&xauthority, b"").unwrap();
+        std::fs::set_permissions(&xauthority, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::TEST_X_SOCKETS
+            .lock()
+            .unwrap()
+            .insert(number, socket.clone());
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            use std::io::Read as _;
+            // Accepts, never answers, and sees the client give up.
+            let (mut client, _) = listener.accept().unwrap();
+            let mut ignored = Vec::new();
+            let _ = client.read_to_end(&mut ignored);
+            let _ = closed_tx.send(());
+        });
+        let uid = nix::unistd::getuid().as_raw();
+        let display =
+            super::session_display(&format!(":{number}"), Some(&xauthority), Some(uid)).unwrap();
+
+        let started = std::time::Instant::now();
+        let answer = super::wait_for_display_until(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+            || Some(display.clone()),
+        )
+        .await;
+
+        assert!(answer.is_none(), "a display that never answered was ready");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the wait outlived its deadline: {:?}",
+            started.elapsed()
+        );
+        closed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the abandoned handshake's socket was shut down");
+        server.join().unwrap();
+        super::TEST_X_SOCKETS.lock().unwrap().remove(&number);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
+
+    /// #713 R3-08: the console's process discovery (which supplies
+    /// `DISPLAY` and `XAUTHORITY`) takes a process as the session's only by
+    /// the session's own path from the root. Before, a cgroup that merely
+    /// ended with it passed, under another hierarchy or a subtree the
+    /// account was delegated.
+    #[test]
+    fn only_the_sessions_own_scope_proves_a_console_process() {
+        let own = "0::/user.slice/user-1000.slice/session-3.scope\n";
+        assert!(in_session_scope(own, 1000, "3"));
+        assert!(in_session_scope(
+            "0::/user.slice/user-1000.slice/session-3.scope/app\n",
+            1000,
+            "3"
+        ));
+        for elsewhere in [
+            "0::/system.slice/x.service/user.slice/user-1000.slice/session-3.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/user.slice/user-1000.slice/session-3.scope\n",
+            "0::/user.slice/user-1000.slice/session-4.scope\n",
+            "0::/user.slice/user-1001.slice/session-3.scope\n",
+        ] {
+            assert!(!in_session_scope(elsewhere, 1000, "3"), "{elsewhere}");
+        }
+    }
 
     /// A session that did not lock, in front, on a host whose login screen
     /// is `login_screen`: records each request for a login screen.

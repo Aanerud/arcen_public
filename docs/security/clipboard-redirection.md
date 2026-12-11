@@ -33,6 +33,26 @@ ask for. A Linux host copy larger than the policy is refused (helper diagnostic
 `clipboard_host_item_refused`, reason `too_large`), never truncated, and the
 session goes on.
 
+One shared rule decides what crosses (`arcen_media::clipboard::relay`): a
+cheap direction/kind/size admission before anything is read or buffered,
+then the whole content check (UTF-8 text, or a PNG within 64 MiB decoded and
+8192 pixels a side) once per trust boundary, under the protocol's 20 MiB hard
+limit whatever the configured maximum says. Truncation is directional: only
+text a Deck sends automatically may arrive as a UTF-8 prefix marked
+`truncated`; a host copy above the negotiated cap is refused whole and
+logged (`clipboard_host_item_refused`, reason `too_large`, whatever the
+text's script; the shared item refuses a host copy marked truncated), images are never
+truncated, and an oversized incoming transfer is refused rather than
+shortened, on every Pier (the Windows Pier sent host text above the cap as a
+truncated UTF-8 prefix before this release).
+
+The rule binds senders. A Deck receiving a host copy still accepts text
+marked `truncated` as the UTF-8 prefix it is, checked as UTF-8 within the
+negotiated cap (`ReceivedHostItem`), because a 0.23.2 Windows Pier sends one.
+A Pier never builds a truncated host copy: a received item has no cursor and
+cannot be sent, and the contract check forbids `ReceivedHostItem` under
+`hosts/`.
+
 Text is UTF-8. Images are PNG on the wire; DIBV5 and TIFF exist only inside the
 Windows and macOS adapters. Files, HTML, RTF and delayed rendering
 are not implemented.

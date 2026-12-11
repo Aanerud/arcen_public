@@ -13,13 +13,28 @@ repository.workspace = true
 
 [features]
 default = []
+# The shared direct-resume authority (`resume_registry`, #625): process key,
+# bindings and one-slot registry. Opt-in, so the default surface stays light.
+resume-registry = [
+    "dep:arcen-protocol",
+    "dep:arcen-transport",
+    "dep:getrandom",
+    "dep:ring",
+    "dep:zeroize",
+]
 
 [dependencies]
+arcen-identity.workspace = true
+arcen-protocol = { workspace = true, optional = true }
 arcen-telemetry.workspace = true
+arcen-transport = { workspace = true, optional = true }
 arcen-usb-bridge.workspace = true
+getrandom = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
 serde.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

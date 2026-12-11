@@ -207,6 +207,30 @@ impl DeskPrivacyRefusal {
     }
 }
 
+/// A proof a Pier runs before it serves a Deck on a private desk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskProof {
+    /// The desk's keyboard and mouse are blocked.
+    InputBlocked,
+    /// No monitor at the desk shows the desktop.
+    DeskDark,
+}
+
+impl DeskProof {
+    /// What a proof that did not finish within its bound (a display or
+    /// input stack that hangs) gives: it proved nothing, so the desk is
+    /// not taken as private. The refusal goes where every other one does
+    /// ([`DeskPrivacyState::attach_failed`]): a required plan refuses the
+    /// attachment, a best-effort one records the shortfall.
+    #[must_use]
+    pub const fn unfinished(self) -> DeskPrivacyRefusal {
+        match self {
+            Self::InputBlocked => DeskPrivacyRefusal::InputBlockUnavailable,
+            Self::DeskDark => DeskPrivacyRefusal::DeskMonitorUnknown,
+        }
+    }
+}
+
 /// Whether the desk can be kept private for a session whose Deck input
 /// takes `route`.
 ///
@@ -460,6 +484,81 @@ pub fn desk_outputs_to_hide<K: Ord + Clone>(
         })
         .cloned()
         .collect()
+}
+
+/// What a host that takes the desk's monitors off the desktop (Windows)
+/// read of the outputs to hide before it does so ([`desk_detach`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskHideReading<K> {
+    /// The outputs to hide ([`desk_outputs_to_hide`]); empty when nothing
+    /// but the session's own outputs is lit.
+    Read(Vec<K>),
+    /// The read finished but could not tell which outputs are lit.
+    Unreadable,
+    /// The read did not finish within its bound: the display stack hangs.
+    Unfinished,
+}
+
+/// What the host does to the desk after [`DeskHideReading`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskDetach {
+    /// Nothing to hide: the desk shows only the session's own outputs.
+    Nothing,
+    /// Detach every monitor but the session's own outputs.
+    Detach,
+    /// Detach nothing, and the desk is not private: the refusal goes where
+    /// every other one does ([`DeskPrivacyState::attach_failed`]).
+    Unproved(DeskPrivacyRefusal),
+}
+
+/// Whether the desk's monitors are detached. Outputs that could not be read
+/// are all detached, as hiding too much is the safe side. A read that never
+/// finished means the display stack hangs, and detaching reads and changes
+/// that same stack: the host does not try it, and its desk is not private
+/// ([`DeskPrivacyRefusal::DeskDetachFailed`]).
+#[must_use]
+pub fn desk_detach<K>(reading: &DeskHideReading<K>) -> DeskDetach {
+    match reading {
+        DeskHideReading::Read(hide) if hide.is_empty() => DeskDetach::Nothing,
+        DeskHideReading::Read(_) | DeskHideReading::Unreadable => DeskDetach::Detach,
+        DeskHideReading::Unfinished => DeskDetach::Unproved(DeskPrivacyRefusal::DeskDetachFailed),
+    }
+}
+
+/// What a host that changed the displays for a Deck knows of its display
+/// stack when a required desk privacy refuses that Deck
+/// ([`refusal_rollback_wait`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedDisplayStack {
+    /// Every display read and desk proof of the setup returned.
+    Answering,
+    /// A display read or desk proof of the setup never returned: the
+    /// rollback reads and changes that same stack, and may never return
+    /// either.
+    Hung,
+}
+
+/// The longest a required desk privacy refusal waits for the display
+/// rollback, on a display stack that answers, before it locks the session
+/// and tells the Deck. A host that refuses display changes once the session
+/// is locked (Windows) puts the desk's displays back first when it can; a
+/// rollback past this goes on beside the lock, and the host's journal
+/// replay restores what it did not.
+pub const REFUSAL_ROLLBACK_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a required desk privacy refusal waits for the rollback of the
+/// session's display changes before the session is locked and the Deck is
+/// told. The rollback always runs off the refusal (on its own worker,
+/// which owns what it restores); the refusal waits for it at most
+/// [`REFUSAL_ROLLBACK_GRACE`], and not at all on a stack that already hung:
+/// a Deck is never left without its refusal, nor the desk without its lock,
+/// behind a native call that does not return.
+#[must_use]
+pub const fn refusal_rollback_wait(stack: RefusedDisplayStack) -> Duration {
+    match stack {
+        RefusedDisplayStack::Answering => REFUSAL_ROLLBACK_GRACE,
+        RefusedDisplayStack::Hung => Duration::ZERO,
+    }
 }
 
 /// Whether the desk sees nothing of the desktop on a host that cannot
@@ -1382,6 +1481,69 @@ impl DeskPrivacyPlan {
     }
 }
 
+/// The desk privacy a held desktop was attached under, on a Pier that
+/// cannot change it while the desktop is held: the Windows Pier's session
+/// agent arranges the desk's displays and input for its whole life.
+///
+/// A Pier that re-plans the desk for every attachment (Linux, in its
+/// console attach) asks [`DeskPrivacyPolicy::plan`] again instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldDeskPrivacy {
+    policy: DeskPrivacyPolicy,
+    exposure: DeskExposure,
+    plan: DeskPrivacyPlan,
+}
+
+/// What a returning Deck gets from a held desk whose privacy is fixed
+/// ([`HeldDeskPrivacy::returning`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturningDeskPrivacy {
+    /// The held plan is the one the returning Deck asks for: resume.
+    Resume,
+    /// The returning Deck asks for another plan, which the held desktop
+    /// cannot take: refuse the credential-free resume and keep holding.
+    /// The Deck's user signs in again, and that sign-in takes the held
+    /// desktop over and plans the desk for the Deck's current choice.
+    SignInAgain,
+}
+
+impl HeldDeskPrivacy {
+    /// The desk privacy of a desktop attached for a Deck that asked `deck`.
+    #[must_use]
+    pub const fn new(
+        policy: DeskPrivacyPolicy,
+        exposure: DeskExposure,
+        deck: DeckDeskPrivacy,
+    ) -> Self {
+        Self {
+            policy,
+            exposure,
+            plan: policy.plan(exposure, deck),
+        }
+    }
+
+    /// The plan the desktop is held under.
+    #[must_use]
+    pub const fn plan(self) -> DeskPrivacyPlan {
+        self.plan
+    }
+
+    /// What a returning Deck that asks `returning` gets. Its choice is
+    /// never silently replaced by the held one, in either direction: a
+    /// returning Deck that asks for privacy is never served a visible
+    /// desk, and one that turned privacy off is not kept private behind its
+    /// back (#625). The administrator's `"off"` and `"required"`, and a
+    /// desktop no desk shows, do not depend on the Deck and always resume.
+    #[must_use]
+    pub fn returning(self, returning: DeckDeskPrivacy) -> ReturningDeskPrivacy {
+        if self.policy.plan(self.exposure, returning) == self.plan {
+            ReturningDeskPrivacy::Resume
+        } else {
+            ReturningDeskPrivacy::SignInAgain
+        }
+    }
+}
+
 /// Which part of the desk a [`DeskPrivacyRefusal`] left unprotected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeskPart {
@@ -1741,6 +1903,114 @@ impl DeskPrivacyStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A proof that never finished proves nothing: a required desk refuses
+    /// the Deck for the part it was proving, a best-effort one goes on and
+    /// reports it.
+    #[test]
+    fn an_unfinished_desk_proof_is_a_shortfall_of_its_own_part() {
+        for (proof, part) in [
+            (DeskProof::InputBlocked, DeskPart::Input),
+            (DeskProof::DeskDark, DeskPart::Screens),
+        ] {
+            let refusal = proof.unfinished();
+            assert_eq!(refusal.part(), part);
+            assert_eq!(
+                DeskPrivacyState::new(DeskPrivacyPlan::Required).attach_failed(refusal),
+                Err(refusal)
+            );
+            assert_eq!(
+                DeskPrivacyState::new(DeskPrivacyPlan::BestEffort).attach_failed(refusal),
+                Ok(())
+            );
+        }
+    }
+
+    /// The desk's monitors are detached when the outputs to hide were read
+    /// or could not be told; a read that never finished detaches nothing
+    /// and leaves a required desk refused for its screens.
+    #[test]
+    fn a_hide_read_that_never_finished_detaches_nothing_and_is_a_shortfall() {
+        assert_eq!(
+            desk_detach::<u8>(&DeskHideReading::Read(Vec::new())),
+            DeskDetach::Nothing
+        );
+        assert_eq!(
+            desk_detach(&DeskHideReading::Read(vec![2_u8])),
+            DeskDetach::Detach
+        );
+        assert_eq!(
+            desk_detach::<u8>(&DeskHideReading::Unreadable),
+            DeskDetach::Detach
+        );
+        let DeskDetach::Unproved(refusal) = desk_detach::<u8>(&DeskHideReading::Unfinished) else {
+            panic!("a hung read is never detached on");
+        };
+        assert_eq!(refusal.part(), DeskPart::Screens);
+        assert_eq!(
+            DeskPrivacyState::new(DeskPrivacyPlan::Required).attach_failed(refusal),
+            Err(refusal)
+        );
+    }
+
+    /// A refusal on a display stack that hung never waits for the
+    /// rollback; one that answers waits for it, bounded.
+    #[test]
+    fn a_refusal_on_a_hung_display_stack_never_waits_for_the_rollback() {
+        assert_eq!(
+            refusal_rollback_wait(RefusedDisplayStack::Hung),
+            Duration::ZERO
+        );
+        let answering = refusal_rollback_wait(RefusedDisplayStack::Answering);
+        assert!(answering > Duration::ZERO && answering <= REFUSAL_ROLLBACK_GRACE);
+    }
+
+    /// A held desk whose privacy is fixed resumes only a Deck that asks
+    /// for the plan it holds; a changed choice signs in again, in both
+    /// directions, and a plan the Deck does not decide always resumes.
+    #[test]
+    fn a_fixed_held_desk_resumes_only_the_choice_it_holds() {
+        use DeckDeskPrivacy::{Private, Visible};
+        use ReturningDeskPrivacy::{Resume, SignInAgain};
+        let follow = DeskPrivacyPolicy::default();
+        let cases = [
+            (follow, DeskExposure::PhysicalDesk, Private, Private, Resume),
+            (follow, DeskExposure::PhysicalDesk, Visible, Visible, Resume),
+            (
+                follow,
+                DeskExposure::PhysicalDesk,
+                Visible,
+                Private,
+                SignInAgain,
+            ),
+            (
+                follow,
+                DeskExposure::PhysicalDesk,
+                Private,
+                Visible,
+                SignInAgain,
+            ),
+            (follow, DeskExposure::NotShown, Visible, Private, Resume),
+        ];
+        for (policy, exposure, held, returning, expected) in cases {
+            assert_eq!(
+                HeldDeskPrivacy::new(policy, exposure, held).returning(returning),
+                expected,
+                "{exposure:?} held {held:?}, returning {returning:?}"
+            );
+        }
+        for setting in [DeskPrivacySetting::Off, DeskPrivacySetting::Required] {
+            let policy = DeskPrivacyPolicy::resolve(Some(setting));
+            for (held, returning) in [(Visible, Private), (Private, Visible)] {
+                let desk = HeldDeskPrivacy::new(policy, DeskExposure::PhysicalDesk, held);
+                assert_eq!(desk.returning(returning), Resume, "{setting:?}");
+            }
+        }
+        assert_eq!(
+            HeldDeskPrivacy::new(follow, DeskExposure::PhysicalDesk, Visible).plan(),
+            DeskPrivacyPlan::DeckVisible
+        );
+    }
 
     #[test]
     fn a_session_the_watch_ends_reports_its_class_and_the_frames_it_sent() {

@@ -5,7 +5,9 @@ host must be usable by whoever sits at it: every display Arcen created is gone,
 every display Arcen changed is back as it was, and the windows are on a display
 the local user can see. The policy is shared
 ([`arcen_outputs::display_lease`](../../shared/outputs/src/display_lease.rs));
-each Pier keeps only the operating-system calls.
+each Pier keeps only the operating-system calls. Which of a Deck's monitors a
+session serves, and how the Deck is told, is
+[Match My Layout](match-my-layout.md).
 
 ## When the displays are returned
 
@@ -33,6 +35,13 @@ A third-party virtual display driver (for example
 [Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)),
 a dummy dongle and a monitor are all *host* displays: Arcen never removes or
 disables them. `plan_teardown` classifies, `verify_restore` judges the result.
+Within a session, restoring one served display's mode is classified by
+`display_lease::RestoreAttempts` (three attempts; an original mode Windows
+withdrew is excused only with `VerifiedWithdrawal`); the Pier makes the
+calls, pauses between them and keeps the journal. When the exact size cannot
+be set, the sizes tried next are ranked by `mode_fit` (`Calibrated` for the
+one served display, `ShapeThenFit` per display of a shown layout), and
+refresh rates are compared in whole hertz by `display_truth::rounded_hz`.
 
 ## Windows that a session stranded
 

@@ -394,6 +394,12 @@ pub struct ExportedCompletion {
     pub urb_id: UrbId,
     pub status: UrbStatus,
     pub data: Vec<u8>,
+    /// For an OUT transfer with a data stage, the bytes the device took
+    /// (#718 R1-05): the platform's own count when the backend reported one
+    /// ([`PendingCompletion::complete_written`]), else all of them for a
+    /// success and none for a failure. Never more than the transfer
+    /// declared. `None` for every other completion.
+    pub out_written: Option<u32>,
 }
 
 /// Why the exporter refused a request or stopped.
@@ -465,6 +471,8 @@ struct RawCompletion {
     urb: UrbId,
     status: BackendStatus,
     data: Vec<u8>,
+    /// The platform's OUT count, when the backend reported one.
+    written: Option<usize>,
 }
 
 /// The engine's end of every [`PendingCompletion`].
@@ -478,8 +486,34 @@ impl CompletionSink for QueueSink {
     fn complete(&self, urb: UrbId, status: BackendStatus, data: Vec<u8>) {
         // The receiver outlives every legitimate sender; after the exporter is
         // gone a late completion has nobody to tell.
-        let _ = self.sender.send(RawCompletion { urb, status, data });
+        let _ = self.sender.send(RawCompletion {
+            urb,
+            status,
+            data,
+            written: None,
+        });
         self.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn complete_written(&self, urb: UrbId, status: BackendStatus, written: usize) {
+        let _ = self.sender.send(RawCompletion {
+            urb,
+            status,
+            data: Vec::new(),
+            written: Some(written),
+        });
+        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether `submission` moves data to the device: an OUT interrupt
+/// endpoint, or a control request whose setup is host-to-device.
+fn is_out(submission: &UrbSubmission) -> bool {
+    match submission.transfer_kind {
+        TransferKind::Control => submission
+            .setup
+            .is_some_and(|setup| setup.request_type & 0x80 == 0),
+        TransferKind::Interrupt => submission.endpoint.direction() == TransferDirection::Out,
     }
 }
 
@@ -492,6 +526,9 @@ struct LedgerState {
     flags: BTreeMap<UrbId, Arc<AtomicBool>>,
     /// Cancelled transfers whose late completion has not arrived yet.
     tombstones: BTreeSet<UrbId>,
+    /// In-flight OUT transfers with a data stage: their completion carries
+    /// a written count ([`ExportedCompletion::out_written`]).
+    outs: BTreeSet<UrbId>,
     /// The forwarding counters as the device saw the traffic.
     trace: ForwardTracer,
 }
@@ -503,6 +540,7 @@ impl LedgerState {
             ledger: InFlightLedger::default(),
             flags: BTreeMap::new(),
             tombstones: BTreeSet::new(),
+            outs: BTreeSet::new(),
             trace: ForwardTracer::new(ForwardSide::Deck, device),
         }
     }
@@ -561,6 +599,9 @@ impl LedgerState {
                 _ => ExporterError::DuplicateUrb,
             })?;
         self.flags.insert(submission.urb_id, Arc::clone(cancelled));
+        if declared_length > 0 && is_out(submission) {
+            self.outs.insert(submission.urb_id);
+        }
         Ok(())
     }
 
@@ -573,6 +614,7 @@ impl LedgerState {
         self.bind_generation(generation)?;
         match self.ledger.cancel(generation, urb_id) {
             Ok(_) => {
+                self.outs.remove(&urb_id);
                 if let Some(flag) = self.flags.remove(&urb_id) {
                     flag.store(true, Ordering::Release);
                 }
@@ -597,11 +639,29 @@ impl LedgerState {
             return None;
         };
         self.flags.remove(&raw.urb);
-        // A backend may never return more than the peer asked for.
-        let (status, data) = if raw.data.len() > record.declared_length {
-            (UrbStatus::Protocol, Vec::new())
+        let out = self.outs.remove(&raw.urb);
+        // A successful OUT transfer moved its whole buffer; a backend that
+        // knows the count says so.
+        let written = out.then(|| {
+            raw.written
+                .unwrap_or(if raw.status == BackendStatus::Completed {
+                    record.declared_length
+                } else {
+                    0
+                })
+        });
+        // A backend may never return, or claim to have written, more than
+        // the peer asked for.
+        let oversized = raw.data.len() > record.declared_length
+            || written.is_some_and(|written| written > record.declared_length);
+        let (status, data, out_written) = if oversized {
+            (UrbStatus::Protocol, Vec::new(), None)
         } else {
-            (raw.status.urb_status(), raw.data)
+            (
+                raw.status.urb_status(),
+                raw.data,
+                written.and_then(|written| u32::try_from(written).ok()),
+            )
         };
         self.trace
             .complete(generation, raw.urb, status, &data, Instant::now(), false);
@@ -610,6 +670,7 @@ impl LedgerState {
             urb_id: raw.urb,
             status,
             data,
+            out_written,
         })
     }
 
@@ -620,6 +681,7 @@ impl LedgerState {
             flag.store(true, Ordering::Release);
         }
         self.flags.clear();
+        self.outs.clear();
         if let Some(generation) = self.generation {
             let _ = self.ledger.drain_generation(generation);
         }
@@ -987,6 +1049,7 @@ impl UsbExporter {
             urb_id,
             status: UrbStatus::Cancelled,
             data: Vec::new(),
+            out_written: None,
         })
     }
 

@@ -220,8 +220,10 @@ mod windows_impl {
 
         fn UnAdvise(&self) -> windows::core::Result<()> {
             crate::com::guard("ICredentialProvider::UnAdvise", || {
-                // Stop the pipe worker first (this joins it, so it can issue no
-                // further CredentialsChanged) before dropping the callback.
+                // Stop the pipe worker first. This never joins it (it may be
+                // calling CredentialsChanged into this apartment); a stopped
+                // worker arms and notifies nothing more and exits on its own,
+                // holding this DLL loaded until it has.
                 self.pipe
                     .lock()
                     .map_err(|_| Error::from_hresult(E_UNEXPECTED))?

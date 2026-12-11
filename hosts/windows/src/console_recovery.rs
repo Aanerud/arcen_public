@@ -136,6 +136,33 @@ impl ConsoleDisplayRecovery {
     }
 }
 
+/// What `restore-display --console` may trust (#711 R4-01): the account
+/// the broker bound the display journal to, and the account whose session
+/// this process runs in (`None` on the sign-in screen; an account that
+/// cannot be read refuses every record).
+pub(crate) fn privileged_replay() -> crate::recovery::PrivilegedReplay {
+    // Unknown is not "nobody": an unreadable session refuses every record.
+    let unknown = || Some(String::from("S-1-0-0"));
+    let console_account = platform::own_session_id().map_or_else(unknown, |session| {
+        match crate::windows_session::session_owner(session) {
+            Ok(owner) => owner.map(|owner| owner.sid),
+            Err(error) => {
+                tracing::warn!(
+                    target: DISPLAY,
+                    windows_session_id = session,
+                    %error,
+                    "the console session's account could not be read; only the bound account's own journal is replayed"
+                );
+                unknown()
+            }
+        }
+    });
+    crate::recovery::PrivilegedReplay {
+        bound_account: crate::recovery::journal_bound_account(),
+        console_account,
+    }
+}
+
 /// Attaches the calling thread to the console's input desktop, for the
 /// `restore-display --console` process. Returns the desktop's name
 /// (`Default` once a user is signed in, `Winlogon` at the sign-in screen).
@@ -225,6 +252,17 @@ mod platform {
         } else {
             argument.to_string()
         }
+    }
+
+    /// The WTS session this process runs in.
+    pub(super) fn own_session_id() -> Option<u32> {
+        use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        let mut session = 0u32;
+        // SAFETY: this process's id; `session` is a valid out-parameter.
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
+            .ok()
+            .map(|()| session)
     }
 
     pub(super) fn run_in_console() -> Result<u32, String> {
@@ -396,5 +434,9 @@ mod platform {
 
     pub(super) fn attach_input_desktop() -> Result<String, String> {
         Err("input desktops are only available on Windows".to_string())
+    }
+
+    pub(super) fn own_session_id() -> Option<u32> {
+        None
     }
 }

@@ -13,9 +13,8 @@ const MIN_WIDTH: u32 = 320;
 const MIN_HEIGHT: u32 = 240;
 const MAX_WIDTH: u32 = 16_384;
 const MAX_HEIGHT: u32 = 8_640;
-const RESTORE_ATTEMPTS: usize = 3;
+const RESTORE_ATTEMPTS: usize = arcen_outputs::display_lease::RESTORE_ATTEMPTS;
 const RESTORE_RETRY_DELAY: Duration = Duration::from_millis(100);
-const MAX_FALLBACK_CANDIDATES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplaySize {
@@ -24,22 +23,26 @@ pub struct DisplaySize {
 }
 
 impl DisplaySize {
+    /// A size inside the shared desktop limits with an even width (any
+    /// height: an odd height is served padded,
+    /// `arcen_outputs::requested_desktop::validate_size`).
     pub fn validate(width: u32, height: u32) -> Result<Self, String> {
-        if width < MIN_WIDTH || height < MIN_HEIGHT {
-            return Err(format!(
-                "client display {width}x{height} is below {MIN_WIDTH}x{MIN_HEIGHT}"
-            ));
-        }
-        if width > MAX_WIDTH || height > MAX_HEIGHT {
-            return Err(format!(
-                "client display {width}x{height} exceeds {MAX_WIDTH}x{MAX_HEIGHT}"
-            ));
-        }
-        if width % 2 != 0 {
-            return Err(format!(
-                "client display width {width} must be even for the native encoder"
-            ));
-        }
+        use arcen_outputs::requested_desktop::{
+            validate_size, AxisAlignment, SizeError, SizeLimits,
+        };
+        validate_size(width, height, SizeLimits::desktop(AxisAlignment::EvenWidth)).map_err(
+            |error| match error {
+                SizeError::TooSmall => {
+                    format!("client display {width}x{height} is below {MIN_WIDTH}x{MIN_HEIGHT}")
+                }
+                SizeError::TooLarge => {
+                    format!("client display {width}x{height} exceeds {MAX_WIDTH}x{MAX_HEIGHT}")
+                }
+                SizeError::OddWidth | SizeError::OddHeight => {
+                    format!("client display width {width} must be even for the native encoder")
+                }
+            },
+        )?;
         Ok(Self { width, height })
     }
 }
@@ -1243,6 +1246,12 @@ impl<B: DisplayBackend> DisplayTransaction<B> {
         result
     }
 
+    /// Whether rolling it back changes the desk: a mode, or only a UI scale
+    /// step, to put back.
+    fn has_rollback(&self) -> bool {
+        self.snapshot.is_some() || self.ui_scale_restore.is_some()
+    }
+
     fn restore_ui_scale(&mut self) {
         if let Some(restore) = self.ui_scale_restore.take() {
             restore();
@@ -1380,13 +1389,15 @@ fn resolved_refresh_hz(devmode_hz: u32, target_refresh: Option<(u32, u32)>) -> u
     if devmode_hz > 1 {
         return devmode_hz;
     }
-    match target_refresh {
-        Some((numerator, denominator)) if denominator > 0 => {
-            let hz = (u64::from(numerator) + u64::from(denominator) / 2) / u64::from(denominator);
-            u32::try_from(hz).ok().filter(|hz| *hz > 1).unwrap_or(0)
-        }
-        _ => 0,
-    }
+    // The rational's rounding is shared (`display_truth::rounded_hz`); a
+    // rounded rate of 0 or 1 is unknown here, as DEVMODE's is.
+    target_refresh
+        .and_then(|(numerator, denominator)| {
+            std::num::NonZeroU32::new(denominator)
+                .map(|denominator| arcen_outputs::display_truth::rounded_hz(numerator, denominator))
+        })
+        .filter(|hz| *hz > 1)
+        .unwrap_or(0)
 }
 
 fn restore_mismatch(restored: ModeState, original: ModeState) -> String {
@@ -1495,22 +1506,25 @@ fn restore_with_retry<B: DisplayBackend>(
     snapshot: &B::Snapshot,
     original: ModeState,
 ) -> Result<ModeState, String> {
+    use arcen_outputs::display_lease::{RestoreAction, RestoreAttempts, RestoreEvidence};
+    // How many attempts, and what each outcome means, is the shared
+    // classifier's (`display_lease::RestoreAttempts`); the calls, the
+    // pause between attempts and the journal stay here.
+    let mut attempts = RestoreAttempts::new();
     let mut last_error = String::new();
-    for attempt in 1..=RESTORE_ATTEMPTS {
-        match backend.restore(target, snapshot) {
-            Ok(mode) if mode == original => return Ok(mode),
+    loop {
+        let attempt = attempts.next_attempt();
+        let (evidence, settled) = match backend.restore(target, snapshot) {
+            Ok(mode) if mode == original => (RestoreEvidence::Exact, Some(mode)),
             Ok(mode) => {
                 last_error = format!(
                     "attempt {attempt}/{RESTORE_ATTEMPTS}: {}",
                     restore_mismatch(mode, original)
                 );
-                if attempt < RESTORE_ATTEMPTS {
-                    std::thread::sleep(RESTORE_RETRY_DELAY);
-                }
+                (RestoreEvidence::Mismatched, None)
             }
-            Err(error) => {
-                if let Some(current) = original_mode_withdrawn(backend, target, snapshot, original)
-                {
+            Err(error) => match original_mode_withdrawn(backend, target, snapshot, original) {
+                Some((proof, current)) => {
                     tracing::warn!(
                         target: DISPLAY,
                         device = %target.device_name,
@@ -1520,20 +1534,26 @@ fn restore_with_retry<B: DisplayBackend>(
                         "the display driver no longer offers the original mode; leaving the \
                          display at its current mode"
                     );
-                    return Ok(current);
+                    (RestoreEvidence::WithdrawnAndVerified(proof), Some(current))
                 }
-                last_error = format!("attempt {attempt}/{RESTORE_ATTEMPTS}: {error}");
-                if attempt < RESTORE_ATTEMPTS {
-                    std::thread::sleep(RESTORE_RETRY_DELAY);
+                None => {
+                    last_error = format!("attempt {attempt}/{RESTORE_ATTEMPTS}: {error}");
+                    (RestoreEvidence::Failed, None)
                 }
+            },
+        };
+        match (attempts.observe(evidence), settled) {
+            (RestoreAction::DoneExact | RestoreAction::DoneAtCurrentMode, Some(mode)) => {
+                return Ok(mode);
             }
+            (RestoreAction::Retry, _) => std::thread::sleep(RESTORE_RETRY_DELAY),
+            _ => return Err(last_error),
         }
     }
-    Err(last_error)
 }
 
-/// The display's current state when restoring cannot succeed because the
-/// driver has withdrawn the original mode.
+/// The display's current state, with its proof, when restoring cannot
+/// succeed because the driver has withdrawn the original mode.
 ///
 /// A virtual display driver can start at a default mode that it does not list,
 /// or have its mode list edited during a session. Windows then refuses the
@@ -1547,30 +1567,53 @@ fn restore_with_retry<B: DisplayBackend>(
 /// display primary), and accepting that stranded the local user on a dark
 /// monitor with every window on a virtual display. The topology is restored
 /// on its own first; if even that fails the restore fails and the journal
-/// stays armed.
+/// stays armed. The decision is the shared `display_lease` one
+/// (`may_try_topology_only`, `VerifiedWithdrawal`).
 fn original_mode_withdrawn<B: DisplayBackend>(
     backend: &mut B,
     target: &DisplayTarget,
     snapshot: &B::Snapshot,
     original: ModeState,
-) -> Option<ModeState> {
-    if backend.restore_owns_driver_state(snapshot) {
+) -> Option<(arcen_outputs::display_lease::VerifiedWithdrawal, ModeState)> {
+    use arcen_outputs::display_lease::{
+        may_try_topology_only, mode_offer, ModeOffer, VerifiedWithdrawal,
+    };
+    let owns_driver_state = backend.restore_owns_driver_state(snapshot);
+    // The mode list is read only for a display whose driver state this
+    // Pier did not change.
+    let offer = if owns_driver_state {
+        ModeOffer::Unknown
+    } else {
+        let listed = backend.supported_sizes(target).ok();
+        mode_offer(listed.as_deref(), &original.size)
+    };
+    if !may_try_topology_only(owns_driver_state, offer) {
         return None;
     }
-    let offered = backend.supported_sizes(target).ok()?;
-    if offered.is_empty() || offered.contains(&original.size) {
-        return None;
-    }
-    if let Err(error) = backend.restore_topology(snapshot) {
-        tracing::error!(
-            target: DISPLAY,
-            device = %target.device_name,
-            %error,
-            "the original mode was withdrawn and the pre-session topology did not come back"
-        );
-        return None;
-    }
-    backend.current(target).ok()
+    let topology_restored = match backend.restore_topology(snapshot) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::error!(
+                target: DISPLAY,
+                device = %target.device_name,
+                %error,
+                "the original mode was withdrawn and the pre-session topology did not come back"
+            );
+            false
+        }
+    };
+    let current = if topology_restored {
+        backend.current(target).ok()
+    } else {
+        None
+    };
+    let proof = VerifiedWithdrawal::new(
+        owns_driver_state,
+        offer,
+        topology_restored,
+        current.is_some(),
+    )?;
+    current.map(|current| (proof, current))
 }
 
 fn report(
@@ -1642,69 +1685,26 @@ fn require_stable_recovery_schema(version: u32, has_stable_topology: bool) -> Re
     }
 }
 
+/// The listed sizes to try after the exact one, closest first: this
+/// display's eligible sizes (`DisplaySize::validate`) ranked by the shared
+/// `arcen_outputs::mode_fit`, at most eight.
 fn fallback_candidates(requested: DisplaySize, supported: &[DisplaySize]) -> Vec<DisplaySize> {
-    let mut candidates: Vec<DisplaySize> = supported
-        .iter()
-        .copied()
-        .filter(|size| *size != requested && DisplaySize::validate(size.width, size.height).is_ok())
-        .collect();
-    candidates.sort_by_key(|size| (size.width, size.height));
-    candidates.dedup();
-
-    let mut ordered = candidates;
-    ordered.sort_by(|left, right| {
-        ranked_fallback_score(requested, *left)
-            .total_cmp(&ranked_fallback_score(requested, *right))
-            .then_with(|| {
-                (right.width as u64 * right.height as u64)
-                    .cmp(&(left.width as u64 * left.height as u64))
-            })
-    });
-    ordered.truncate(MAX_FALLBACK_CANDIDATES);
-    ordered
-}
-
-/// How much worse a mode larger than the request is treated, on the
-/// [`fallback_score`] scale.
-///
-/// A mode that fits inside the request can be presented pixel-for-pixel, so it
-/// is preferred while it stays competitive. Excluding larger modes outright was
-/// worse: on a fixed-mode host (QEMU stdvga, measured 2026-08-03) a 1792x1120
-/// request scored 1920x1200 at 0.138 and 1280x800 at 0.673, then served the
-/// 1280x800 — a desktop less than half the area — while the display was already
-/// running 1920x1200.
-///
-/// The value is calibrated so both known cases stay right, and each is pinned
-/// by a test below:
-///
-/// - it must be under 0.535, so 1920x1200 still beats 1280x800 above; and
-/// - it must be over 0.284, so a 3600x2338 request keeps preferring the fitting
-///   2560x1600 over the larger, wronger-shaped 3840x2160.
-///
-/// On the score's own scale 0.40 is roughly a 1.5x area difference: a larger
-/// mode has to be clearly closer to the request, not merely closer.
-const FALLBACK_EXCEEDS_REQUEST_PENALTY: f64 = 0.40;
-
-fn exceeds_request(requested: DisplaySize, candidate: DisplaySize) -> bool {
-    candidate.width > requested.width || candidate.height > requested.height
-}
-
-fn ranked_fallback_score(requested: DisplaySize, candidate: DisplaySize) -> f64 {
-    let penalty = if exceeds_request(requested, candidate) {
-        FALLBACK_EXCEEDS_REQUEST_PENALTY
-    } else {
-        0.0
+    let Ok(wanted) = arcen_media::AppliedSize::new(requested.width, requested.height) else {
+        return Vec::new();
     };
-    fallback_score(requested, candidate) + penalty
-}
-
-fn fallback_score(requested: DisplaySize, candidate: DisplaySize) -> f64 {
-    let requested_aspect = requested.width as f64 / requested.height as f64;
-    let candidate_aspect = candidate.width as f64 / candidate.height as f64;
-    let aspect_error = (candidate_aspect / requested_aspect).ln().abs();
-    let area_ratio = (candidate.width as f64 * candidate.height as f64)
-        / (requested.width as f64 * requested.height as f64);
-    aspect_error * 4.0 + area_ratio.ln().abs()
+    arcen_outputs::mode_fit::ranked_alternatives(
+        wanted,
+        supported
+            .iter()
+            .filter(|size| DisplaySize::validate(size.width, size.height).is_ok())
+            .filter_map(|size| arcen_media::AppliedSize::new(size.width, size.height).ok()),
+    )
+    .into_iter()
+    .map(|size| DisplaySize {
+        width: size.width(),
+        height: size.height(),
+    })
+    .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1842,6 +1842,7 @@ impl DisplayManager {
             #[cfg(windows)]
             headless: None,
             windows: session_windows,
+            transaction: crate::display_authority::Transaction::current(),
             _permit: permit,
         })
     }
@@ -2195,6 +2196,9 @@ pub struct DisplayLease {
     #[cfg(windows)]
     headless: Option<windows_backend::HeadlessOutputPreparation>,
     windows: Option<crate::window_layout::SessionWindows>,
+    /// The display transaction it was made in, whose hold its rollback
+    /// joins (#553).
+    transaction: crate::display_authority::Transaction,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -2328,6 +2332,7 @@ impl HeadlessPlanningLease {
             #[cfg(windows)]
             headless,
             windows: session_windows,
+            transaction: crate::display_authority::Transaction::current(),
             _permit: self._permit,
         })
     }
@@ -2368,6 +2373,9 @@ pub struct MultiDisplayLease {
     #[cfg(not(windows))]
     inner: (),
     windows: Option<crate::window_layout::SessionWindows>,
+    /// The display transaction it was made in, whose hold its rollback
+    /// joins (#553).
+    transaction: crate::display_authority::Transaction,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -2387,6 +2395,7 @@ impl MultiDisplayLease {
         let mut lease = Self {
             inner,
             windows: None,
+            transaction: crate::display_authority::Transaction::current(),
             _permit: permit,
         };
         if let Some(session_windows) = session_windows.as_mut() {
@@ -2556,8 +2565,13 @@ impl MultiDisplayLease {
                             "Windows laid the session desktop out again; applying the session \
                              layout again"
                         );
-                        windows_backend::reassert_physical_plan(&plan)
-                            .map_err(|error| format!("apply the session layout again: {error}"))?;
+                        // #553: a change of the session's displays like any
+                        // other.
+                        crate::display_authority::DisplayAuthority::while_held(
+                            crate::display_authority::Writer::Apply,
+                            || windows_backend::reassert_physical_plan(&plan),
+                        )
+                        .map_err(|error| format!("apply the session layout again: {error}"))?;
                         reassertions += 1;
                         reasserted = drift;
                     }
@@ -2577,6 +2591,18 @@ impl MultiDisplayLease {
     }
 }
 
+/// Runs a lease's rollback from its Drop, off the async executor's thread
+/// when it runs on one that may block.
+fn rollback_blocking<T>(rollback: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(rollback)
+    } else {
+        rollback()
+    }
+}
+
 impl Drop for MultiDisplayLease {
     fn drop(&mut self) {
         #[cfg(windows)]
@@ -2584,13 +2610,17 @@ impl Drop for MultiDisplayLease {
             MultiDisplayTransaction::Physical(inner) => inner.is_armed(),
             MultiDisplayTransaction::IddCx(inner) => inner.is_armed(),
         } {
-            let restore = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-            }) {
-                tokio::task::block_in_place(|| self.restore())
-            } else {
-                self.restore()
-            };
+            // #553: a rollback is a change of the session's displays too,
+            // inside the hold of the transaction that made the lease while
+            // that lasts.
+            let transaction = self.transaction.clone();
+            let restore = rollback_blocking(|| {
+                crate::display_authority::DisplayAuthority::while_held_in(
+                    crate::display_authority::Writer::Restore,
+                    &transaction,
+                    || self.restore(),
+                )
+            });
             if let Err(error) = restore {
                 tracing::error!(
                     target: DISPLAY,
@@ -2680,16 +2710,21 @@ impl Drop for DisplayLease {
             .is_some_and(windows_backend::HeadlessOutputPreparation::is_armed);
         #[cfg(not(windows))]
         let headless_armed = false;
-        if self.inner.snapshot.is_none() && !headless_armed {
+        if !self.inner.has_rollback() && !headless_armed {
             return;
         }
-        let restore = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        }) {
-            tokio::task::block_in_place(|| self.restore())
-        } else {
-            self.restore()
-        };
+        // #553: a rollback is a change of the session's displays too (a
+        // UI scale step put back on an unchanged mode included):
+        // inside the hold of the transaction that made the lease while that
+        // lasts, after it under the authority of its own.
+        let transaction = self.transaction.clone();
+        let restore = rollback_blocking(|| {
+            crate::display_authority::DisplayAuthority::while_held_in(
+                crate::display_authority::Writer::Restore,
+                &transaction,
+                || self.restore(),
+            )
+        });
         if let Err(error) = restore {
             tracing::error!(
                 target: DISPLAY,
@@ -3176,16 +3211,22 @@ mod windows_backend {
         journal_path: std::path::PathBuf,
         entries: Vec<crate::nvapi_headless::HeadlessEdidRecovery>,
         armed: bool,
+        /// The display transaction it was made in, whose hold a rollback
+        /// from its Drop joins (#553).
+        transaction: crate::display_authority::Transaction,
     }
 
     impl HeadlessOutputPreparation {
+        /// Gives the displays back from the journal, once. The owner calls
+        /// it under the display authority (#553); a restore that fails
+        /// disarms it all the same and leaves the journal, which the crash
+        /// watchdog or the next session replays under the authority. It is
+        /// never tried again here, by its owner's Drop or its own.
         pub(super) fn restore(&mut self) -> Result<(), String> {
-            if !self.armed {
+            if !std::mem::replace(&mut self.armed, false) {
                 return Ok(());
             }
-            restore_from_path(&self.journal_path)?;
-            self.armed = false;
-            Ok(())
+            restore_from_path(&self.journal_path).map(|_| ())
         }
 
         pub(super) const fn is_armed(&self) -> bool {
@@ -3217,7 +3258,16 @@ mod windows_backend {
             if !self.armed {
                 return;
             }
-            if let Err(error) = self.restore() {
+            // Never restored by its owner: the one attempt, under the
+            // authority of the transaction that provisioned it while that
+            // lasts, of its own after.
+            let transaction = self.transaction.clone();
+            let restored = crate::display_authority::DisplayAuthority::while_held_in(
+                crate::display_authority::Writer::Restore,
+                &transaction,
+                || self.restore(),
+            );
+            if let Err(error) = restored {
                 tracing::error!(
                     target: DISPLAY,
                     %error,
@@ -3395,6 +3445,7 @@ mod windows_backend {
             journal_path,
             entries,
             armed: true,
+            transaction: crate::display_authority::Transaction::current(),
         }))
     }
 
@@ -4590,6 +4641,20 @@ mod windows_backend {
         }
     }
 
+    /// The turn a display path reports, or `None` for one Arcen does not name.
+    fn rotation_from_display_config(
+        rotation: DISPLAYCONFIG_ROTATION,
+    ) -> Option<arcen_media::Rotation> {
+        [
+            arcen_media::Rotation::Degrees0,
+            arcen_media::Rotation::Degrees90,
+            arcen_media::Rotation::Degrees180,
+            arcen_media::Rotation::Degrees270,
+        ]
+        .into_iter()
+        .find(|named| rotation_to_display_config(*named) == rotation)
+    }
+
     fn rotation_to_display_config(rotation: arcen_media::Rotation) -> DISPLAYCONFIG_ROTATION {
         match rotation {
             arcen_media::Rotation::Degrees0 => DISPLAYCONFIG_ROTATION_IDENTITY,
@@ -5721,67 +5786,35 @@ mod windows_backend {
             .map(|monitor| monitor.adapter_name.clone())
             .collect::<Vec<_>>();
         let inventory = crate::gpu_probe::physical_output_inventory(&allowed_adapters)?;
-        if inventory.len() != plan.monitors.len() {
-            return Err(format!(
-                "applied topology exposes {} capture-capable outputs instead of {}",
-                inventory.len(),
-                plan.monitors.len()
-            ));
-        }
-        for monitor in &plan.monitors {
-            let output = inventory
-                .outputs()
-                .iter()
-                .find(|output| {
-                    output.adapter_luid == monitor.adapter_luid
-                        && output.target_id == monitor.target_id
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "applied output {} is missing after topology commit",
-                        monitor.device_name
-                    )
-                })?;
-            if (
-                output.current_x,
-                output.current_y,
-                output.current_width,
-                output.current_height,
-            ) != (monitor.x, monitor.y, monitor.width, monitor.height)
-            {
-                return Err(format!(
-                    "applied output {} geometry is {}x{}@{},{} instead of {}x{}@{},{}",
-                    monitor.device_name,
-                    output.current_width,
-                    output.current_height,
-                    output.current_x,
-                    output.current_y,
-                    monitor.width,
-                    monitor.height,
-                    monitor.x,
-                    monitor.y
-                ));
-            }
-        }
+        let outputs = inventory
+            .outputs()
+            .iter()
+            .map(|output| arcen_outputs::windows_settle::SettledOutput {
+                adapter_luid: output.adapter_luid,
+                target_id: output.target_id,
+                x: output.current_x,
+                y: output.current_y,
+                width: output.current_width,
+                height: output.current_height,
+            })
+            .collect::<Vec<_>>();
+        arcen_outputs::windows_settle::verify_settled_geometry(plan, &outputs)
+            .map_err(|mismatch| mismatch.to_string())?;
         let topology = query_active_topology()?;
-        for monitor in &plan.monitors {
-            let path = topology
-                .paths
-                .iter()
-                .find(|path| {
-                    path.targetInfo.adapterId.LowPart == monitor.adapter_luid.low_part
-                        && path.targetInfo.adapterId.HighPart == monitor.adapter_luid.high_part
-                        && path.targetInfo.id == monitor.target_id
-                })
-                .ok_or_else(|| format!("applied path {} is missing", monitor.device_name))?;
-            if path.targetInfo.rotation != rotation_to_display_config(monitor.rotation) {
-                return Err(format!(
-                    "applied output {} rotation does not match {:?}",
-                    monitor.device_name, monitor.rotation
-                ));
-            }
-        }
-        Ok(())
+        let paths = topology
+            .paths
+            .iter()
+            .map(|path| arcen_outputs::windows_settle::SettledPath {
+                adapter_luid: arcen_outputs::windows_topology::AdapterLuid {
+                    low_part: path.targetInfo.adapterId.LowPart,
+                    high_part: path.targetInfo.adapterId.HighPart,
+                },
+                target_id: path.targetInfo.id,
+                rotation: rotation_from_display_config(path.targetInfo.rotation),
+            })
+            .collect::<Vec<_>>();
+        arcen_outputs::windows_settle::verify_settled_rotations(plan, &paths)
+            .map_err(|mismatch| mismatch.to_string())
     }
 
     fn verify_restored_topology(
@@ -7715,13 +7748,14 @@ mod windows_backend {
 
         let command_line = format!(
             "{} restore-watchdog --resource {} --parent-handle {} --ready-handle {} --journal {} \
-             --session-log-id {}",
+             --session-log-id {} --generation {}",
             quote_windows_argument(executable),
             resource.as_arg(),
             inherited_parent.raw().0 as isize,
             ready_event.raw().0 as isize,
             quote_windows_argument(journal),
             quote_windows_argument(session_log_id.as_str()),
+            quote_windows_argument(crate::recovery::session_generation()),
         );
         let executable_wide: Vec<u16> = executable.encode_utf16().chain([0]).collect();
         let startup = STARTUPINFOEXW {
@@ -9902,11 +9936,30 @@ mod windows_backend {
         parent_handle_value: isize,
         ready_handle_value: isize,
         path: &std::path::Path,
+        generation: Option<&str>,
     ) -> Result<RestoreOutcome, String> {
+        // #553: only the journal of the session this watchdog watches. The
+        // next session replays a dead session's journal and arms its own at
+        // the same path; that one is never this watchdog's to replay. One it
+        // cannot read keeps it watching, but is never changed or removed.
+        let judged = || crate::recovery::watched_journal(path, generation);
+        let watching = || judged().keeps_watching();
+        let discard_unmutated = || {
+            let (authority, acquired) = crate::display_authority::DisplayAuthority::acquire(
+                crate::display_authority::Writer::Watchdog,
+                crate::display_authority::Writer::Watchdog.longest_wait(),
+            );
+            let discarded = discard_unmutated_journal(path, &judged, acquired);
+            if let Some(authority) = authority {
+                authority.release();
+            }
+            discarded
+        };
         match crate::recovery::wait_for_watchdog_parent(
             parent_handle_value,
             ready_handle_value,
-            path,
+            &watching,
+            &discard_unmutated,
         )? {
             crate::recovery::WatchdogWait::Disarmed => {
                 return Ok(RestoreOutcome::AlreadyClean);
@@ -9914,7 +9967,7 @@ mod windows_backend {
             crate::recovery::WatchdogWait::ParentExited => {}
         }
         let exit = crate::secure_desktop::own_screen().desk_exit();
-        if path.exists() && exit != arcen_session::console_session::DeskExit::RestoreOutputs {
+        if watching() && exit != arcen_session::console_session::DeskExit::RestoreOutputs {
             // An agent that ended on a secure input desktop over the
             // unlocked session: lock it before anything else (#529).
             if exit == arcen_session::console_session::DeskExit::LockThenLeave {
@@ -9932,37 +9985,104 @@ mod windows_backend {
             );
             return Ok(RestoreOutcome::LeftToService);
         }
-        if path.exists() {
+        if watching() {
             tracing::warn!(
                 target: DISPLAY,
                 journal = %path.display(),
                 "host exited with armed display recovery; watchdog is processing recovery now"
             );
-            let mut last_error = String::new();
-            for attempt in 1..=super::RESTORE_ATTEMPTS {
-                match restore_from_path(path) {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(error) => {
-                        last_error = error;
-                        tracing::warn!(
-                            target: DISPLAY,
-                            attempt,
-                            error = %last_error,
-                            "watchdog display recovery attempt failed"
-                        );
-                        if attempt < super::RESTORE_ATTEMPTS {
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                    }
-                }
+            // #553: the replay is one writer of the session's displays; a
+            // next session's apply waits for it, and it for a writer still
+            // busy. Held across every attempt.
+            let (authority, acquired) = crate::display_authority::DisplayAuthority::acquire(
+                crate::display_authority::Writer::Watchdog,
+                crate::display_authority::Writer::Watchdog.longest_wait(),
+            );
+            let replayed = replay_with_attempts(path, &judged, acquired);
+            // Released before the watchdog exits, so the next writer does
+            // not find it abandoned.
+            if let Some(authority) = authority {
+                authority.release();
             }
-            Err(format!(
-                "watchdog display recovery exhausted {} attempts: {last_error}",
-                super::RESTORE_ATTEMPTS
-            ))
+            replayed
         } else {
             Ok(RestoreOutcome::AlreadyClean)
         }
+    }
+
+    /// Removes the journal of a session process that ended before its
+    /// watchdog was ready, which never mutated anything; `acquired` is how
+    /// the watchdog holds the authority. Only a journal judged its own
+    /// under the authority is removed (#553): any other is left in place.
+    fn discard_unmutated_journal(
+        path: &std::path::Path,
+        judged: &dyn Fn() -> arcen_outputs::display_authority::WatchedJournal,
+        acquired: crate::display_authority::Acquired,
+    ) -> Result<(), String> {
+        let journal = judged();
+        if journal.may_change(acquired) {
+            return crate::recovery::remove_file(path, "unmutated recovery journal");
+        }
+        if journal != arcen_outputs::display_authority::WatchedJournal::Gone {
+            tracing::warn!(
+                target: DISPLAY,
+                journal = %path.display(),
+                judged = ?journal,
+                acquired = acquired.token(),
+                "the watchdog cannot prove the journal at its path is its session's under the display authority; it leaves it to the next session's or the service's replay (#553)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Replays the watched journal, judged again under the authority
+    /// before every attempt: a later session's journal at the path, or one
+    /// whose owner cannot be read, is left alone, and so is every journal
+    /// when the authority could not be taken (#553).
+    fn replay_with_attempts(
+        path: &std::path::Path,
+        judged: &dyn Fn() -> arcen_outputs::display_authority::WatchedJournal,
+        acquired: crate::display_authority::Acquired,
+    ) -> Result<RestoreOutcome, String> {
+        let mut last_error = String::new();
+        for attempt in 1..=super::RESTORE_ATTEMPTS {
+            let journal = judged();
+            if !journal.may_change(acquired) {
+                if journal.is_watched() {
+                    return Err(format!(
+                        "the watchdog could not take the display authority ({}); it leaves the journal to the next session's or the service's replay (#553)",
+                        acquired.token()
+                    ));
+                }
+                tracing::info!(
+                    target: DISPLAY,
+                    journal = %path.display(),
+                    attempt,
+                    judged = ?journal,
+                    "the watched session's journal is gone, unproven (unreadable, or a watchdog given no generation) or a later session's is in its place; the watchdog leaves it alone (#553)"
+                );
+                return Ok(RestoreOutcome::AlreadyClean);
+            }
+            match restore_from_path(path) {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => {
+                    last_error = error;
+                    tracing::warn!(
+                        target: DISPLAY,
+                        attempt,
+                        error = %last_error,
+                        "watchdog display recovery attempt failed"
+                    );
+                    if attempt < super::RESTORE_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "watchdog display recovery exhausted {} attempts: {last_error}",
+            super::RESTORE_ATTEMPTS
+        ))
     }
 
     #[cfg(test)]
@@ -9970,6 +10090,36 @@ mod windows_backend {
         use super::*;
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::DUPLICATE_SAME_ACCESS;
+
+        /// A headless restore that failed leaves its journal to the crash
+        /// watchdog's or the next session's replay, both under the display
+        /// authority: it is never tried again, by its owner's Drop or its
+        /// own (#553).
+        #[test]
+        fn a_failed_headless_restore_is_never_tried_again() {
+            let path = std::env::temp_dir().join(format!(
+                "arcen-headless-restore-once-{}.json",
+                std::process::id()
+            ));
+            std::fs::write(&path, b"{ not a journal").unwrap();
+            let mut preparation = HeadlessOutputPreparation {
+                original: None,
+                original_stable: None,
+                journal_path: path.clone(),
+                entries: Vec::new(),
+                armed: true,
+                transaction: crate::display_authority::Transaction::default(),
+            };
+            assert!(preparation.restore().is_err());
+            assert!(
+                !preparation.is_armed(),
+                "a failed restore leaves nothing armed to retry"
+            );
+            preparation.restore().unwrap();
+            drop(preparation);
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ not a journal");
+            crate::recovery::remove(&path).unwrap();
+        }
 
         #[test]
         fn windows_argument_quoting_preserves_spaces_quotes_and_trailing_slashes() {
@@ -9999,8 +10149,9 @@ mod windows_backend {
             assert!(error.contains("physical console"));
         }
 
-        #[test]
-        fn exited_parent_cannot_acknowledge_watchdog_readiness() {
+        /// A parent that has already exited, and a readiness event, as the
+        /// watchdog inherits them; the observer sees whether it was set.
+        fn exited_parent_handles() -> (isize, isize, OwnedHandle) {
             let mut child = std::process::Command::new("cmd.exe")
                 .args(["/C", "exit", "0"])
                 .spawn()
@@ -10041,12 +10192,23 @@ mod windows_backend {
                 )
             }
             .unwrap();
-            let ready_observer = OwnedHandle(ready_observer);
-
-            let error = watchdog(
+            (
                 parent_duplicate.0 as isize,
                 ready.0 as isize,
+                OwnedHandle(ready_observer),
+            )
+        }
+
+        #[test]
+        fn exited_parent_cannot_acknowledge_watchdog_readiness() {
+            // The watchdog takes the authority: one test at a time.
+            let _serial = crate::display_authority::test_support::serial();
+            let (parent, ready, ready_observer) = exited_parent_handles();
+            let error = watchdog(
+                parent,
+                ready,
                 std::path::Path::new(r"C:\does-not-exist\display-recovery.json"),
+                Some(crate::recovery::session_generation()),
             )
             .unwrap_err();
 
@@ -10056,6 +10218,117 @@ mod windows_backend {
                 unsafe { WaitForSingleObject(ready_observer.raw(), 0) },
                 WAIT_TIMEOUT,
                 "an exited parent must not receive a ready acknowledgment"
+            );
+        }
+
+        /// A journal at the shared path armed by another session process
+        /// than the one this watchdog watches (#553).
+        fn successor_journal(name: &str) -> (std::path::PathBuf, String) {
+            let path = std::env::temp_dir().join(format!(
+                "arcen-display-recovery-{name}-{}.json",
+                std::process::id()
+            ));
+            crate::recovery::remove(&path).unwrap();
+            let mut journal = crate::recovery::test_journal();
+            journal.generation = Some("0b7f2c9e-3a51-4d2e-9f1c-5d6e7a8b9c0d".to_string());
+            crate::recovery::write_atomic(&path, &journal).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            (path, written)
+        }
+
+        #[test]
+        fn a_watchdog_never_removes_a_later_sessions_journal_when_its_parent_is_gone() {
+            let (path, written) = successor_journal("watchdog-early-exit");
+            // The watchdog takes the authority: one test at a time.
+            let _serial = crate::display_authority::test_support::serial();
+            let (parent, ready, _observer) = exited_parent_handles();
+            let error = watchdog(
+                parent,
+                ready,
+                &path,
+                Some(crate::recovery::session_generation()),
+            )
+            .unwrap_err();
+            assert!(error.contains("parent exited before readiness"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+            crate::recovery::remove(&path).unwrap();
+        }
+
+        #[test]
+        fn a_watchdog_replay_leaves_a_later_sessions_journal_untouched() {
+            let (path, written) = successor_journal("watchdog-replay");
+            let generation = Some(crate::recovery::session_generation());
+            let judged = || crate::recovery::watched_journal(&path, generation);
+            assert!(matches!(
+                replay_with_attempts(&path, &judged, crate::display_authority::Acquired::Free),
+                Ok(RestoreOutcome::AlreadyClean)
+            ));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+            crate::recovery::remove(&path).unwrap();
+        }
+
+        /// A journal whose owner cannot be read may be the next session's:
+        /// the watchdog of a parent gone before readiness leaves it, and so
+        /// does a replay.
+        #[test]
+        fn a_watchdog_never_removes_or_replays_a_journal_it_cannot_read() {
+            let path = std::env::temp_dir().join(format!(
+                "arcen-display-recovery-unreadable-{}.json",
+                std::process::id()
+            ));
+            std::fs::write(&path, b"{ not a journal").unwrap();
+            // The watchdog takes the authority: one test at a time.
+            let _serial = crate::display_authority::test_support::serial();
+            let (parent, ready, _observer) = exited_parent_handles();
+            let generation = Some(crate::recovery::session_generation());
+            let error = watchdog(parent, ready, &path, generation).unwrap_err();
+            assert!(error.contains("parent exited before readiness"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ not a journal");
+            let judged = || crate::recovery::watched_journal(&path, generation);
+            assert!(matches!(
+                replay_with_attempts(&path, &judged, crate::display_authority::Acquired::Free),
+                Ok(RestoreOutcome::AlreadyClean)
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ not a journal");
+            crate::recovery::remove(&path).unwrap();
+        }
+
+        /// Without the authority another writer may be arming or replaying
+        /// a journal at the path: the watchdog changes nothing, even its own
+        /// session's journal, and leaves it to the next replay.
+        #[test]
+        fn a_watchdog_without_the_display_authority_leaves_its_own_journal() {
+            let path = std::env::temp_dir().join(format!(
+                "arcen-display-recovery-unordered-{}.json",
+                std::process::id()
+            ));
+            crate::recovery::remove(&path).unwrap();
+            let journal = crate::recovery::test_journal();
+            assert_eq!(
+                journal.generation.as_deref(),
+                Some(crate::recovery::session_generation())
+            );
+            crate::recovery::write_atomic(&path, &journal).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            let generation = Some(crate::recovery::session_generation());
+            let judged = || crate::recovery::watched_journal(&path, generation);
+            for unordered in [
+                crate::display_authority::Acquired::TimedOut,
+                crate::display_authority::Acquired::Unavailable,
+            ] {
+                let error = replay_with_attempts(&path, &judged, unordered).unwrap_err();
+                assert!(
+                    error.contains("could not take the display authority"),
+                    "{error}"
+                );
+                discard_unmutated_journal(&path, &judged, unordered).unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+            }
+            discard_unmutated_journal(&path, &judged, crate::display_authority::Acquired::Free)
+                .unwrap();
+            assert!(
+                !path.exists(),
+                "its own journal, proved under the authority, is removed"
             );
         }
     }
@@ -10070,7 +10343,18 @@ pub fn restore_from_journal(
     crate::input::initialize_process_dpi_awareness();
     let path = path.unwrap_or_else(crate::recovery::default_path);
     let correlation_id = crate::eventlog::random_correlation_id();
-    match windows_backend::restore_from_path(&path) {
+    // #553: run by the service (LocalSystem, in the session's console) or
+    // an operator; either way one writer of the session's displays, after a
+    // watchdog or a session still changing them.
+    let (authority, _) = crate::display_authority::DisplayAuthority::acquire(
+        crate::display_authority::Writer::ServiceReplay,
+        crate::display_authority::Writer::ServiceReplay.longest_wait(),
+    );
+    let restored = windows_backend::restore_from_path(&path);
+    if let Some(authority) = authority {
+        authority.release();
+    }
+    match restored {
         Ok(outcome) => {
             emit_cli_restore_outcome(emitter, correlation_id, outcome);
             if move_windows {
@@ -10120,11 +10404,12 @@ pub fn run_restore_watchdog(
     parent_handle: isize,
     ready_handle: isize,
     path: std::path::PathBuf,
+    generation: Option<&str>,
     correlation_id: arcen_telemetry::CorrelationId,
     emitter: &crate::LifecycleEmitter,
 ) -> Result<(), String> {
     crate::input::initialize_process_dpi_awareness();
-    match windows_backend::watchdog(parent_handle, ready_handle, &path) {
+    match windows_backend::watchdog(parent_handle, ready_handle, &path, generation) {
         Ok(outcome) => {
             let restored = matches!(outcome, windows_backend::RestoreOutcome::Restored { .. });
             emit_watchdog_restore_outcome(emitter, correlation_id, outcome);
@@ -10146,6 +10431,7 @@ pub fn run_restore_watchdog(
     _parent_handle: isize,
     _ready_handle: isize,
     _path: std::path::PathBuf,
+    _generation: Option<&str>,
     _correlation_id: arcen_telemetry::CorrelationId,
     _emitter: &crate::LifecycleEmitter,
 ) -> Result<(), String> {
@@ -12378,6 +12664,78 @@ mod tests {
         assert!(after.contains(&Call::Restore));
     }
 
+    /// A lease that changed only the desk display's UI scale step (its mode
+    /// served as it was) puts the step back from its Drop under the display
+    /// authority, as a lease that changed the mode does, never after it in
+    /// the transaction's own Drop.
+    #[cfg(windows)]
+    #[test]
+    fn a_scale_only_lease_puts_the_scale_back_under_the_authority() {
+        use crate::display_authority::test_support;
+        let _serial = test_support::serial();
+        let original = mode(size(1920, 1080), 0);
+        let target = DisplayTarget {
+            device_name: r"\\.\DISPLAY6".to_string(),
+            vendor_id: 0x10de,
+            adapter_luid: AdapterLuid::default(),
+            adapter_output_index: 0,
+        };
+        let request = DisplayRequest {
+            size: original.size,
+            refresh_hz: 60,
+            width_mm: 0.0,
+            height_mm: 0.0,
+            scale: 1.0,
+            product_id: 0,
+            serial: 0,
+            hdr10: false,
+            desired_hdr: false,
+            color: None,
+            deck_refresh_hz: 0,
+            hdr_stream_fps: 0,
+            sdr_stream_fps: 0,
+        };
+        let held_at_restore = Arc::new(Mutex::new(None));
+        let observed = Arc::clone(&held_at_restore);
+        let lease = DisplayLease {
+            inner: DisplayTransaction {
+                backend: NativeBackend::new(
+                    request,
+                    arcen_telemetry::CorrelationId::new("scale-only-lease").unwrap(),
+                    None,
+                ),
+                target: target.clone(),
+                snapshot: None,
+                original,
+                report: report(
+                    original.size,
+                    original,
+                    original,
+                    true,
+                    false,
+                    "test",
+                    "test",
+                    &target,
+                ),
+                restore_state: None,
+                ui_scale_restore: Some(Box::new(move || {
+                    *observed.lock().unwrap() = Some(test_support::held());
+                })),
+            },
+            headless: None,
+            windows: None,
+            transaction: crate::display_authority::Transaction::default(),
+            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        };
+        drop(lease);
+        assert_eq!(
+            *held_at_restore.lock().unwrap(),
+            Some(true),
+            "the scale step went back without the display authority"
+        );
+        assert!(test_support::released_within(Duration::from_secs(2)));
+    }
+
     #[test]
     fn media_fallback_retargets_an_unchanged_exact_lease_transactionally() {
         let original = isolated(size(1920, 1080));
@@ -13289,19 +13647,6 @@ mod tests {
         // whose shape is further from what was asked for.
         let ordered = fallback_candidates(size(3600, 2338), &[size(2560, 1600), size(3840, 2160)]);
         assert_eq!(ordered.first().copied(), Some(size(2560, 1600)));
-    }
-
-    #[test]
-    fn exceeding_the_request_is_penalised_but_not_forbidden() {
-        let requested = size(1792, 1120);
-        assert!(exceeds_request(requested, size(1920, 1200)));
-        assert!(!exceeds_request(requested, size(1280, 800)));
-        // The penalty is exactly the documented constant, so the ordering above
-        // is explainable rather than a tuned magic number.
-        let bare = fallback_score(requested, size(1920, 1200));
-        let ranked = ranked_fallback_score(requested, size(1920, 1200));
-        assert!((ranked - bare - FALLBACK_EXCEEDS_REQUEST_PENALTY).abs() < 1e-9);
-        assert!(ranked < ranked_fallback_score(requested, size(1280, 800)));
     }
 
     /// Issue #125, measured on a QEMU stdvga host with no NVENC (2026-08-03):

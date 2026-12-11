@@ -22,6 +22,9 @@
 //  * The capture border (Win11 yellow highlight) is disabled when the runtime
 //    allows it; failure is non-fatal.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use crate::log;
 use crate::CursorCaptureMode;
 
@@ -34,6 +37,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::RO_E_CLOSED;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -62,6 +66,9 @@ pub struct WgcCapture {
     monitor: HMONITOR,
     raw_frames_superseded: u64,
     dirty_regions_enabled: bool,
+    /// Latched by the capture item's `Closed` event: the captured output is
+    /// gone, and an empty pool no longer means an idle desktop.
+    closed: Arc<AtomicBool>,
     /// The secure-desktop bridge's picture of a consent prompt, which WGC
     /// does not capture (#449).
     secure: Option<crate::secure_feed::SecureFeed>,
@@ -166,9 +173,13 @@ impl WgcCapture {
                 }
             };
 
-        // Keep the item alive; if the monitor is removed WGC raises Closed.
+        // Keep the item alive; if the monitor is removed WGC raises Closed,
+        // which the next `acquire_into` reports as a lost source.
+        let closed = Arc::new(AtomicBool::new(false));
+        let latch = Arc::clone(&closed);
         item.Closed(&TypedEventHandler::<GraphicsCaptureItem, _>::new(
-            |_item, _| {
+            move |_item, _| {
+                latch.store(true, Ordering::Release);
                 log("WGC: capture item closed (monitor removed?)");
                 Ok(())
             },
@@ -189,6 +200,7 @@ impl WgcCapture {
             monitor,
             raw_frames_superseded: 0,
             dirty_regions_enabled,
+            closed,
             secure: crate::secure_feed::SecureFeed::from_env(
                 crate::secure_feed::output_rect_of_monitor(monitor),
             ),
@@ -260,7 +272,10 @@ impl WgcCapture {
     /// `ID3D11Texture2D` and hand it to `on_new` (which stages it into the
     /// encoder input) BEFORE closing the frame, then return true. Returns false
     /// when no frame is queued (the caller re-encodes the last staged frame to
-    /// keep the stream flowing). `dbg` = (new, timeout, cursor_only).
+    /// keep the stream flowing). A closed capture item or a failing
+    /// `TryGetNextFrame` is an error, never an idle desktop: the source is
+    /// gone and the caller ends capture visibly. `dbg` = (new, timeout,
+    /// cursor_only).
     pub unsafe fn acquire_into(
         &mut self,
         dbg: &mut (u64, u64, u64),
@@ -292,6 +307,12 @@ impl WgcCapture {
                 return Ok(new_image);
             }
         }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(windows::core::Error::new(
+                RO_E_CLOSED,
+                "WGC capture item closed: the captured output is gone",
+            ));
+        }
         let raw_policy =
             arcen_media::video::pipeline_contract(arcen_media::video::PipelineId::Auto)
                 .queue
@@ -299,7 +320,20 @@ impl WgcCapture {
         // Drain to the newest frame so we never fall behind the pool.
         let mut newest: Option<windows::Graphics::Capture::Direct3D11CaptureFrame> = None;
         let mut superseded = 0u64;
-        while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
+        loop {
+            let frame = match self.frame_pool.TryGetNextFrame() {
+                Ok(frame) => frame,
+                // An empty pool returns a null frame, which windows-rs
+                // reports as an error carrying S_OK.
+                Err(error) if error.code().is_ok() => break,
+                Err(error) => {
+                    if let Some(prev) = newest.take() {
+                        let _ = prev.Close();
+                    }
+                    log(&format!("WGC: frame pool failed: {error:?}"));
+                    return Err(error);
+                }
+            };
             if let Some(ref mut damage) = damage {
                 if !Self::merge_dirty_regions(&frame, damage) {
                     damage.mark_rect(arcen_keel::PixelRect {

@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-deck-macos"
-version = "0.23.2"
+version = "0.24.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Arcen Deck — the macOS QUIC client (egui + VideoToolbox)."
@@ -102,6 +102,8 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-cf = "0.9.3"
+# Proves this Deck to the privileged USB helper over Mach (#712 R5-09).
+mach2 = { workspace = true }
 block2 = "0.6.2"
 core-graphics = "0.25.0"
 objc2 = "0.6.4"
@@ -135,6 +137,7 @@ videotoolbox = "0.18.1"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
 [dev-dependencies]
-# The shared canvas corpus the Metal canvas executor is tested against.
-arcen-media = { workspace = true, features = ["canvas-corpus"] }
+# The shared canvas corpus the Metal canvas executor is tested against, and
+# the sized synthetic bitstreams the decoder's budget tests use.
+arcen-media = { workspace = true, features = ["canvas-corpus", "bitstream-fixtures"] }
 rcgen = "0.14.8"

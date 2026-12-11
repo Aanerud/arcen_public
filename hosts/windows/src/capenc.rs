@@ -1698,6 +1698,18 @@ async fn read_framed_v2_inner<R>(
                 if let Some(refine) = refine.as_ref().filter(|_| !prefix.is_empty()) {
                     if let Ok(mut carry) = refine.carry.lock() {
                         carry.push(seq, std::mem::take(&mut prefix));
+                        // The carry refused a record or could not keep its
+                        // bound: an invalidation is lost, so the generation
+                        // starts over.
+                        if carry.take_reset_request() {
+                            let _ = refine.control.send(
+                                arcen_media::capenc_control::CapencControlCommand::RefineReset,
+                            );
+                            tracing::info!(
+                                target: CAPENC,
+                                "refinement record refused — exact still image starts over"
+                            );
+                        }
                     }
                 }
                 let keyframe =
@@ -3125,6 +3137,86 @@ mod tests {
         );
     }
 
+    fn refine_scope() -> arcen_protocol::refine::RefineScope {
+        arcen_protocol::refine::RefineScope {
+            monitor_id: 1,
+            topology_generation: 1,
+            stream_epoch: 1,
+            generation: std::num::NonZeroU32::new(2).unwrap(),
+        }
+    }
+
+    fn refine_barrier() -> Vec<u8> {
+        arcen_protocol::refine::RefineBarrier {
+            scope: refine_scope(),
+            reason: arcen_protocol::refine::BarrierReason::Recovery,
+            contract: arcen_protocol::refine::RefineContractBytes {
+                domain: 1,
+                depth: 10,
+                transfer: 1,
+                primaries: 1,
+                matrix: 0,
+                range: 1,
+                chroma: 2,
+            },
+            source_width: 160,
+            source_height: 160,
+        }
+        .encode()
+    }
+
+    fn refine_fence(fence: u64, block: u32) -> Vec<u8> {
+        arcen_protocol::refine::RefineFence {
+            scope: refine_scope(),
+            fence,
+            block_count: 100,
+            invalidated: arcen_protocol::refine::BlockRuns::from_sorted_indices([block]),
+        }
+        .encode()
+    }
+
+    /// R1-08: a video-lane record the carry cannot use costs the
+    /// generation, and the reader asks capenc for a new one.
+    #[tokio::test]
+    async fn a_refinement_record_that_does_not_decode_asks_capenc_to_start_over() {
+        use arcen_media::capenc_stream::{encode_record, CapencRecordKind};
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let frames = Arc::new(VideoQueue::new(4));
+        let (tx, _idr_rx) = mpsc::unbounded_channel();
+        let (lane_tx, _lane_rx) = mpsc::channel(4);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let target = RefineTarget {
+            carry: Arc::new(std::sync::Mutex::new(
+                arcen_protocol::refine::carry::RefineVideoCarry::new(),
+            )),
+            lane: lane_tx,
+            control: control_tx,
+        };
+        let task = tokio::spawn(read_framed_v2(
+            reader,
+            VideoCodec::H264,
+            frames.clone(),
+            IdrRequester::new(tx),
+            Some(target),
+        ));
+        let mut truncated = refine_fence(1, 3);
+        truncated.truncate(truncated.len() - 2);
+        for record in [
+            encode_record(CapencRecordKind::RefineVideo, &truncated).unwrap(),
+            encode_record(CapencRecordKind::AccessUnit, &[0, 0, 0, 1, 0x41]).unwrap(),
+        ] {
+            writer.write_all(&record).await.unwrap();
+        }
+        drop(writer);
+        task.await.unwrap();
+        let frame = frames.pop().await.expect("frame");
+        assert!(frame.refine.expect("tagged").take().is_empty());
+        assert_eq!(
+            control_rx.try_recv().ok(),
+            Some(arcen_media::capenc_control::CapencControlCommand::RefineReset)
+        );
+    }
+
     /// A refining capenc's fences ride with the frame they precede, and a
     /// frame that was dropped downstream hands its fences to the next one
     /// written (ADR 0016 R2); tiles go to the refine queue.
@@ -3151,10 +3243,10 @@ mod tests {
             Some(target),
         ));
         let records = [
-            encode_record(CapencRecordKind::RefineVideo, &[0x0D, 1, 1]).unwrap(),
+            encode_record(CapencRecordKind::RefineVideo, &refine_barrier()).unwrap(),
             encode_record(CapencRecordKind::AccessUnit, &[0, 0, 0, 1, 0x65]).unwrap(),
             encode_record(CapencRecordKind::RefineLane, &[0x0B, 7]).unwrap(),
-            encode_record(CapencRecordKind::RefineVideo, &[0x0A, 2]).unwrap(),
+            encode_record(CapencRecordKind::RefineVideo, &refine_fence(1, 2)).unwrap(),
             encode_record(CapencRecordKind::AccessUnit, &[0, 0, 0, 1, 0x41]).unwrap(),
             encode_record(CapencRecordKind::AccessUnit, &[0, 0, 0, 1, 0x41]).unwrap(),
         ];
@@ -3166,7 +3258,7 @@ mod tests {
         let first = frames.pop().await.expect("first frame");
         assert_eq!(
             first.refine.as_ref().expect("tagged").take(),
-            vec![vec![0x0D, 1, 1]],
+            vec![refine_barrier()],
             "a barrier precedes its own frame"
         );
         assert_eq!(lane_rx.recv().await.unwrap(), vec![0x0B, 7]);
@@ -3174,7 +3266,10 @@ mod tests {
         // written carries its fence.
         let _dropped = frames.pop().await.expect("second frame");
         let third = frames.pop().await.expect("third frame");
-        assert_eq!(third.refine.expect("tagged").take(), vec![vec![0x0A, 2]]);
+        assert_eq!(
+            third.refine.expect("tagged").take(),
+            vec![refine_fence(1, 2)]
+        );
     }
 
     /// Input positions never queue for capenc's stdin: one line waits, and

@@ -8,7 +8,8 @@
 //! keyboard's timestamps and the region runtime. Keys, the host reset and
 //! committed text are built as the macOS Deck builds them; pointer, wheel
 //! and pen go through the shared [`DeckRegionRuntime`] (the region wire on
-//! a negotiated multi-monitor session, its legacy adapter otherwise).
+//! a negotiated multi-monitor session, its legacy adapter otherwise); the pen
+//! takes the one pen path every Deck shares ([`super::pen_path`]).
 //! Events the Deck keeps (the input method's composition, Deck shortcuts,
 //! the end of a pointer lock) and the host-led cursor go to the shell's own
 //! sink, never to the host.
@@ -33,6 +34,7 @@ use arcen_protocol::messages::{
     TextCommitMsg,
 };
 
+use super::pen_path::{PenOutlet, PenSend, PenSendMode, pen_wire};
 use super::pointer_drag::{DragGeometry, DragRoute, PictureSurface, PointerDragCapture};
 use super::region_runtime::{
     AppliedTopologyView, DeckRegionRuntime, DeckRegionRuntimeError, RegionViewport,
@@ -70,7 +72,10 @@ struct State {
     /// The stream size of a single-monitor (legacy wire) runtime.
     legacy_size: Option<(u32, u32)>,
     region_input_confirmed: bool,
-    typed_pen: bool,
+    /// The session's pen on its way to the wire.
+    pen: PenOutlet,
+    /// The window the pen was last in.
+    pen_monitor: Option<SessionMonitorId>,
     /// The host advertised gestures (`supports_gestures_v1`).
     gestures: bool,
     sequence: u64,
@@ -80,7 +85,6 @@ struct State {
     /// The last legacy pointer position sent: normalized and host pixels.
     last_pointer: Option<(f64, f64, i32, i32)>,
     relative: bool,
-    pen_touching: bool,
     /// The held-button drag across the session's windows.
     drag: PointerDragCapture,
     /// Where each window shows its monitor on the Deck's desktop.
@@ -126,6 +130,7 @@ impl SessionInput {
         region_input_confirmed: bool,
     ) -> Result<(), DeckRegionRuntimeError> {
         let runtime = DeckRegionRuntime::from_validated_topology(validated, requested)?;
+        self.release_pen();
         let mut state = self.lock();
         state.runtime = Some(runtime);
         state.legacy_size = None;
@@ -147,6 +152,9 @@ impl SessionInput {
     ///
     /// The size cannot form a region.
     pub fn set_legacy_frame(&self, width: u32, height: u32) -> Result<(), DeckRegionRuntimeError> {
+        if self.lock().legacy_size != Some((width, height)) {
+            self.release_pen();
+        }
         let mut state = self.lock();
         if state.runtime.is_none() || state.legacy_size != Some((width, height)) {
             state.runtime = Some(DeckRegionRuntime::legacy_primary(width, height)?);
@@ -159,10 +167,38 @@ impl SessionInput {
         Ok(())
     }
 
-    /// Whether the host takes typed pen samples (Tablet support); otherwise
-    /// the pen moves and clicks the pointer.
-    pub fn set_typed_pen(&self, typed: bool) {
-        self.lock().typed_pen = typed;
+    /// Where the session's pen goes ([`PenSendMode::for_session`]): typed
+    /// samples where the host takes them (Tablet support), the Native
+    /// tablet's channel, or the pointer.
+    pub fn set_pen_mode(&self, mode: PenSendMode) {
+        self.send_pen(|state| {
+            let metadata = arcen_input::LowLatencyMetadata {
+                sequence: 0,
+                timestamp_ns: now_epoch_ns(),
+                coalescable: false,
+            };
+            let (_, sends) = state.pen.set_mode(mode, metadata)?;
+            Some((state.pen_monitor, sends))
+        });
+    }
+
+    /// Releases a pen in range through the runtime about to be replaced,
+    /// whose emitter holds what the pen pressed; the next sample enters anew.
+    fn release_pen(&self) {
+        self.send_pen(|state| {
+            let metadata = arcen_input::LowLatencyMetadata {
+                timestamp_ns: now_epoch_ns(),
+                ..Default::default()
+            };
+            let (_, sends) = state.pen.release(metadata)?;
+            Some((state.pen_monitor, sends))
+        });
+    }
+
+    /// The host's layout of the pen's wire buttons (`PenButtonMap::host`),
+    /// which the pointer fallback undoes.
+    pub fn set_pen_host_buttons(&self, host: arcen_input::pen_buttons::HostPenButtons) {
+        self.lock().pen.set_host_buttons(host);
     }
 
     /// Whether the host takes trackpad gestures (`supports_gestures_v1`);
@@ -448,6 +484,14 @@ impl SessionInput {
             state.relative = true;
             // A locked pointer has no window to follow.
             state.drag.reset();
+            // A pen holding the pointer keeps it from the mouse's motion too.
+            if state
+                .runtime
+                .as_ref()
+                .is_some_and(DeckRegionRuntime::pen_holds_pointer)
+            {
+                return;
+            }
             state
                 .runtime
                 .as_ref()
@@ -477,50 +521,78 @@ impl SessionInput {
         self.send_value(serde_json::to_value(message));
     }
 
+    /// One pen event from the window showing `monitor`, through the shared
+    /// pen path (the same as the macOS Deck's).
     fn pen(&self, monitor: Option<SessionMonitorId>, event: PenEvent) {
-        if self.lock().typed_pen {
-            let message = {
-                let mut state = self.lock();
-                let State {
-                    runtime, sequence, ..
-                } = &mut *state;
+        self.send_pen(|state| {
+            state.pen_monitor = monitor;
+            Some((monitor, state.pen.plan(event).1))
+        });
+    }
+
+    /// What the shared pen path decides (`plan`, under the same lock, so
+    /// sends keep the order they were planned in), onto the session.
+    fn send_pen(
+        &self,
+        plan: impl FnOnce(&mut State) -> Option<(Option<SessionMonitorId>, Vec<PenSend>)>,
+    ) {
+        let mut native = Vec::new();
+        let values = {
+            let mut state = self.lock();
+            let Some((monitor, sends)) = plan(&mut state) else {
+                return;
+            };
+            let State {
+                runtime,
+                sequence,
+                region_input_confirmed,
+                last_pointer,
+                ..
+            } = &mut *state;
+            let mut values = Vec::new();
+            for send in sends {
+                if let PenSend::NativeTablet(event) = send {
+                    native.push(event);
+                    continue;
+                }
                 let Some(runtime) = runtime.as_mut() else {
-                    return;
+                    break;
                 };
                 let Some(viewport) = viewport(runtime, monitor) else {
-                    return;
+                    break;
                 };
-                *sequence = sequence.saturating_add(1);
-                let mut event = event;
-                event.metadata.sequence = *sequence;
-                runtime.pen(viewport, event)
-            };
-            match message {
-                Ok(message) => self.send_region(&[message], PointerMotionMode::Absolute),
-                Err(error) => warn_rejected(&error, "pen"),
+                match pen_wire(runtime, viewport, &send, sequence, *region_input_confirmed) {
+                    Ok(wires) => {
+                        for wire in wires {
+                            if wire.pointer_position.is_some() {
+                                *last_pointer = wire.pointer_position;
+                            }
+                            values.push(wire.value);
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        target: crate::log_target::INPUT,
+                        %error,
+                        "pen input was rejected",
+                    ),
+                }
             }
-            return;
+            values
+        };
+        for value in values {
+            self.send_value(Ok(value));
         }
-        // No typed pen on this host: the pen is the pointer, its tip the
-        // left button.
-        if !event.in_proximity {
-            let touching = std::mem::take(&mut self.lock().pen_touching);
-            if touching {
-                self.button(monitor, 1, false, (event.x, event.y));
+        for event in native {
+            if self
+                .commands
+                .send(SessionCommand::HardUsbPen(event))
+                .is_err()
+            {
+                tracing::debug!(
+                    target: crate::log_target::INPUT,
+                    "pen after the session ended; dropped"
+                );
             }
-            return;
-        }
-        let was_touching = self.lock().pen_touching;
-        self.input(
-            monitor,
-            DeckInputEvent::PointerMove {
-                x: event.x,
-                y: event.y,
-            },
-        );
-        if event.touching != was_touching {
-            self.lock().pen_touching = event.touching;
-            self.button(monitor, 1, event.touching, (event.x, event.y));
         }
     }
 
@@ -1059,12 +1131,190 @@ mod tests {
             "unmoved repeats are not sent; the tip is the left button"
         );
 
-        input.set_typed_pen(true);
+        input.set_pen_mode(PenSendMode::Typed);
         input.input(None, DeckInputEvent::Pen(pen(true, true)));
         let values = sent(&mut receiver);
         assert_eq!(values.len(), 1);
         assert_eq!(kind(&values[0]), "pen_event", "{}", values[0]);
         assert!((values[0]["pressure"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    }
+
+    /// #948: while a pen is in range no window's mouse moves the host's
+    /// pointer or presses button 1 (a Linux Pier would switch the X
+    /// pointer's source device mid-stroke); scrolling stays the mouse's
+    /// (ED-0001).
+    #[test]
+    fn no_window_moves_or_presses_the_pointer_while_a_pen_is_in_range() {
+        let (one, two) = (
+            SessionMonitorId::new(1).unwrap(),
+            SessionMonitorId::new(2).unwrap(),
+        );
+        let move_and_press = |sink: &dyn DeckInputSink| {
+            sink.input(DeckInputEvent::PointerMove { x: 0.9, y: 0.9 });
+            sink.input(DeckInputEvent::Button {
+                button: 1,
+                pressed: true,
+                x: 0.9,
+                y: 0.9,
+            });
+        };
+        let scroll = DeckInputEvent::Scroll {
+            scroll: WheelScroll {
+                dx: 0.0,
+                dy: 1.0,
+                unit: ScrollUnitMsg::Line,
+                phase: ScrollPhase::None,
+            },
+            x: 0.5,
+            y: 0.5,
+        };
+        for mode in [PenSendMode::Typed, PenSendMode::Pointer] {
+            // One window.
+            let (input, mut receiver, _) = session();
+            input.set_legacy_frame(1920, 1080).unwrap();
+            input.set_pen_mode(mode);
+            let sink = input.sink(None);
+            sink.input(DeckInputEvent::PointerMove { x: 0.1, y: 0.1 });
+            sink.input(DeckInputEvent::Pen(pen(false, true)));
+            let _ = sent(&mut receiver);
+            move_and_press(sink.as_ref());
+            assert!(sent(&mut receiver).is_empty(), "{mode:?}");
+            // The wheel never moves the pointer: the fallback's pen is the
+            // pointer, so it scrolls there; a typed pen is elsewhere, so the
+            // wheel waits for it to leave.
+            sink.input(scroll.clone());
+            let scrolled = sent(&mut receiver);
+            if mode == PenSendMode::Typed {
+                assert!(scrolled.is_empty(), "{scrolled:?}");
+            } else {
+                assert_eq!(scrolled.len(), 1, "{mode:?}: {scrolled:?}");
+                assert_eq!(kind(&scrolled[0]), "mouse_scroll", "{mode:?}");
+            }
+
+            // Two windows: the pen over the first, the mouse in the second.
+            let (input, mut receiver, _) = session();
+            input
+                .set_region_topology(&two_monitors(), None, true)
+                .unwrap();
+            input.set_pen_mode(mode);
+            let (first, second) = (input.sink(Some(one)), input.sink(Some(two)));
+            first.input(DeckInputEvent::Pen(pen(false, true)));
+            assert!(!sent(&mut receiver).is_empty(), "{mode:?}");
+            move_and_press(second.as_ref());
+            move_and_press(first.as_ref());
+            assert!(sent(&mut receiver).is_empty(), "{mode:?}");
+
+            // The pen leaves: the mouse has the pointer back.
+            first.input(DeckInputEvent::Pen(pen(false, false)));
+            let _ = sent(&mut receiver);
+            move_and_press(second.as_ref());
+            let kinds: Vec<String> = sent(&mut receiver)
+                .iter()
+                .map(|value| kind(value).to_owned())
+                .collect();
+            assert!(
+                kinds.iter().any(|kind| kind == "region_pointer_button"),
+                "{mode:?}: {kinds:?}"
+            );
+        }
+    }
+
+    /// The wheel between a typed pen's samples sends nothing (no pointer
+    /// enter, motion or scroll): the host's pointer stays with the pen, in
+    /// one window or across two (ED-0001).
+    #[test]
+    fn the_wheel_never_moves_the_pointer_between_typed_pen_samples() {
+        let (one, two) = (
+            SessionMonitorId::new(1).unwrap(),
+            SessionMonitorId::new(2).unwrap(),
+        );
+        let (input, mut receiver, _) = session();
+        input
+            .set_region_topology(&two_monitors(), None, true)
+            .unwrap();
+        input.set_pen_mode(PenSendMode::Typed);
+        let (first, second) = (input.sink(Some(one)), input.sink(Some(two)));
+        second.input(DeckInputEvent::PointerMove { x: 0.5, y: 0.5 });
+        let _ = sent(&mut receiver);
+        let scroll = |x| DeckInputEvent::Scroll {
+            scroll: WheelScroll {
+                dx: 0.0,
+                dy: 1.0,
+                unit: ScrollUnitMsg::Line,
+                phase: ScrollPhase::None,
+            },
+            x,
+            y: 0.5,
+        };
+        first.input(DeckInputEvent::Pen(pen(false, true)));
+        first.input(scroll(0.9));
+        second.input(scroll(0.5));
+        first.input(DeckInputEvent::Pen(pen(true, true)));
+        let kinds: Vec<String> = sent(&mut receiver)
+            .iter()
+            .map(|value| kind(value).to_owned())
+            .collect();
+        assert_eq!(kinds, ["region_pen_event", "region_pen_event"]);
+    }
+
+    /// A pen mode that changes under a pen (Pointer to Typed, Typed to
+    /// Native tablet) releases it on its old path: no button stays down on
+    /// the host and the mouse is not locked out.
+    #[test]
+    fn a_pen_mode_change_in_range_leaves_nothing_held() {
+        let (input, mut receiver, _) = session();
+        input.set_legacy_frame(1920, 1080).unwrap();
+        let sink = input.sink(None);
+        sink.input(DeckInputEvent::Pen(pen(true, true)));
+        let _ = sent(&mut receiver);
+        input.set_pen_mode(PenSendMode::Typed);
+        let released = sent(&mut receiver);
+        assert!(
+            released
+                .iter()
+                .any(|value| kind(value) == "mouse_button" && value["pressed"] == false),
+            "{released:?}"
+        );
+        sink.input(DeckInputEvent::Pen(pen(false, true)));
+        assert_eq!(kind(&sent(&mut receiver)[0]), "pen_event");
+        input.set_pen_mode(PenSendMode::NativeTablet);
+        let left = sent(&mut receiver);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0]["in_proximity"], false);
+        sink.input(DeckInputEvent::PointerMove { x: 0.9, y: 0.9 });
+        assert_eq!(kind(&sent(&mut receiver)[0]), "mouse_move");
+    }
+
+    /// A new runtime (a resize, a new layout) under a fallback pen whose
+    /// tip is down: the host's button is released through the old one, so
+    /// the new emitter, which never saw the press, cannot strand it.
+    #[test]
+    fn a_runtime_change_under_a_pressed_fallback_pen_releases_its_button() {
+        let (input, mut receiver, _) = session();
+        input.set_legacy_frame(1920, 1080).unwrap();
+        let sink = input.sink(None);
+        sink.input(DeckInputEvent::Pen(pen(true, true)));
+        let _ = sent(&mut receiver);
+        input.set_legacy_frame(1280, 720).unwrap();
+        sink.input(DeckInputEvent::Pen(pen(false, true)));
+        let released = sent(&mut receiver)
+            .iter()
+            .filter(|value| kind(value) == "mouse_button" && value["pressed"] == false)
+            .count();
+        assert_eq!(released, 1);
+    }
+
+    /// A pointer lock's relative motion is the mouse's: it waits while a
+    /// pen holds the pointer.
+    #[test]
+    fn relative_motion_waits_while_a_pen_holds_the_pointer() {
+        let (input, mut receiver, _) = session();
+        input.set_legacy_frame(1920, 1080).unwrap();
+        input.set_pen_mode(PenSendMode::Typed);
+        input.input(None, DeckInputEvent::Pen(pen(false, true)));
+        let _ = sent(&mut receiver);
+        input.input(None, DeckInputEvent::PointerRelative { dx: 3, dy: 4 });
+        assert!(sent(&mut receiver).is_empty());
     }
 
     #[test]

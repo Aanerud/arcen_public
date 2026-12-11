@@ -2,6 +2,13 @@
 
 **Owner role:** Windows Host
 
+> **Earned differences.** The public release (`scripts/ci/public-baseline.toml`)
+> is the baseline; review every change against it. A bug fix here is a Fix: at
+> most 30 product-code lines in 3 files, no contract change (signature, return
+> meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
+> platform build run. Anything larger stops until the maintainers agree. Rules:
+> root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+
 Own Windows capture, input injection, machine authentication integration, host
 session lifecycle, and Windows host packaging coordination in this path.
 
@@ -116,6 +123,20 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   display) keeps the full wait and `hdr_not_activated`. The multi-display
   NVAPI exact path writes an SDR EDID, which counts as the display's own.
   Degrade, never fail.
+- A session every display of which encodes in software (OpenH264: by
+  `video.encoder`, Auto without a GPU encoder, or a runtime fallback) tells
+  the Deck why a named Auto or Speed request is served as Software:
+  `served_pipeline` and every display's applied plan carry the shared
+  `AdmissionReason::software_encoder_only`, ahead of
+  `hdr_display_unsupported`, whose remedy (`HDR_DISPLAY_UNSUPPORTED_DETAIL`)
+  only it carries (`served_downgrade_reason`, #767).
+- What the broker reads before sign-in for the multi-monitor offer (the
+  physical outputs, IddCx readiness) goes through the shared
+  `arcen_session::preauth_snapshot` (`preauth_read::PreauthRead`): one read
+  at a time on a blocking worker, shared by every sign-in meanwhile, never
+  holding a prompt past its wait. Never probe per connection on the async
+  thread, and never read Media Foundation or the firmware for it
+  (`ProbeDepth::Outputs`).
 - HDR additionally requires the final HDR EDID/topology, Windows 11
   `activeColorMode=HDR`, and DXGI
   `RGB_FULL_G2084_NONE_P2020` on the exact session-bound display target.
@@ -178,18 +199,129 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   #553) just before the session changes a display (`PendingBaseline`, read
   before an earlier session's journal is replayed, since that replay is a
   display change too) and again once the displays are set, before capture
-  starts. Black means at least 99 % of samples at zero on every monitor,
-  never merely dark. Only a desktop lit before and black for the whole
-  `BLACK_SETTLE` after, with Explorer running, gets `WM_DISPLAYCHANGE` to
-  every top-level window and an `error` the field log keeps; one already
-  black before (a black wallpaper, a black full-screen app) is never acted
-  on. A lit desktop costs one monitor's sample on each side. Never loosen
-  "black" to dark, never act without a lit baseline, never restart Explorer
-  from the Pier (it holds the user's file operations), and keep the watch
-  inside `AGENT_SETUP`.
+  starts, and around its own restore as it leaves (`watch_after_restore`,
+  `restore_budget`). Black means at least 99 % of samples at zero on every
+  monitor, never merely dark. Only a desktop lit before and black for the
+  whole `BLACK_SETTLE` after, with Explorer running, is nudged:
+  `WM_DISPLAYCHANGE` to every top-level window, then, still black after
+  `AFTER_NOTIFY`, a repaint of Explorer's desktop and taskbar windows and
+  the current wallpaper set again for the session only
+  (`SPI_SETDESKWALLPAPER` with `SPIF_SENDCHANGE`, never
+  `SPIF_UPDATEINIFILE`); it is logged as an `error` and recorded as
+  `SHELL_DESKTOP_BLACK` (2006). One already black before is acted on only
+  when nothing but the shell has the foreground and the shell is set to draw
+  a wallpaper whose own pixels are lit where it covers the desktop (decoded
+  with WIC and sampled as the desktop is; placed by `IDesktopWallpaper`,
+  one picture on every monitor, a fitted or centred one only with a
+  background colour that agrees, a filled one, or one spanned over a single
+  monitor, judged only by the centred crop the monitors show, and unknown
+  on monitors of different shapes or a span over several; shared
+  `ShellBackground::of_wallpaper`, `WallpaperPlacement::visible_part`) or
+  a colour that is not black (shared
+  `Baseline::Stuck`: a shell an earlier change left black); a black
+  wallpaper, one that cannot be examined or whose placement is not known,
+  or a black full-screen app never is. The baseline read is waited for at
+  most `BASELINE_READ_DEADLINE`, then it is unknown. A restore samples the
+  desktop just before it and reads the wallpaper only after the displays
+  are back (`restore_then_baseline`). A lit desktop costs one monitor's sample on
+  each side. Never loosen "black" to dark, never act without a lit or stuck
+  baseline, never restart Explorer from the Pier (it holds the user's file
+  operations), and keep the watch inside `AGENT_SETUP`.
+- One writer of the session's displays at a time (#553, shared
+  `display_authority`, `display_authority.rs`): the agent's apply (from
+  before the journal replay to the end of the initial media setup, an
+  encoder fallback's retarget and every setup rollback included), its
+  restore (with the restore watch), a live resize and its rollback, a
+  layout put back while streaming (`hold_applied_plan`), every lease and
+  Advanced Color rollback on Drop (`DisplayAuthority::while_held_in`), the
+  crash watchdog's replay and `restore-display` (the service's LocalSystem
+  replay) all take the named mutex `Local\ArcenDisplayTopology` in the
+  session. A change that belongs to a hold's own transaction joins it with
+  a guard of its own, which keeps the hold alive until that change ends;
+  belonging is never inferred from being in the same process: a change
+  joins only the `Transaction` it was handed (a lease, the Advanced Color
+  guard and the headless preparation keep the one they were made in) or
+  the one its thread runs in (`Transaction::scope`), and every other change
+  waits for the mutex. A hold whose guards are all gone is never joined
+  again. A headless EDID restore is attempted once: a failure leaves its
+  journal to the watchdog or the next session. A replay on a bounded worker owns the guard itself
+  (`holding_authority`), so a replay past its deadline keeps it until it
+  ends. A killed holder leaves it abandoned and the next writer takes it
+  with a warning; a writer that cannot get it within `Writer::longest_wait`
+  (the apply also within `AGENT_SETUP`) goes on without it and says so,
+  except the crash watchdog, which then changes and removes nothing.
+  Never change a session's displays from a new process without taking it,
+  and release it (not merely drop it) before a process exits. The desktop
+  is judged again when the fallback served another mode than the one
+  watched.
+- Every display journal carries the generation of the agent process that
+  armed it (`recovery::session_generation`), and that process's watchdogs
+  get it on their command line (`--generation`). The journal path is
+  shared, so a watchdog replays, or removes, only a journal of its own
+  generation, judged under the authority before every attempt (shared
+  `WatchedJournal::may_change`): the next session's journal is never undone
+  by a watchdog that woke late. A journal it cannot read, any journal
+  when it could not take the authority, and every journal for a watchdog
+  given no generation, is left to the next session's or the service's
+  replay.
+- A Deck that enumerated no display is served the host's desktop at the
+  size read under the apply's authority, taken before that read and after
+  an earlier session's journal is replayed (`ApplyPrologue`), so the encoder
+  admission and the plan use the size the apply keeps, never the mode an
+  earlier session left. When the authority cannot be taken, that session is
+  refused before anything is read (shared `ApplyBasis::may_go_on`). A
+  display change of that setup before its apply (the output-selection
+  recovery) runs in the prologue's hold (`ApplyPrologue::authority_for_change`),
+  never waiting for the mutex its own holder thread owns.
+- A lease's rollback runs under the authority whenever it has anything to
+  put back, a UI scale step on an unchanged mode included
+  (`DisplayTransaction::has_rollback`).
+- Every display read of the setup is bounded (`signed_in_display_read`;
+  `optional_display_read` for one the session can do without, such as the
+  displays before the session, their EDIDs, EDID eligibility and the private
+  desk's virtual output). The desk privacy proofs (input hook, dark desk)
+  are bounded too (`bounded_desk_proof`): one that does not finish gives its
+  own refusal (shared `DeskProof::unfinished`) through the desk privacy
+  refusal. The hide set is read the same way (`detach_desk_for_privacy`,
+  shared `desk_detach`): a read that does not finish detaches nothing,
+  because the detach would run on the same hung display stack, and is a
+  `desk_detach_failed` shortfall.
+- A required desk privacy refusal never runs the display rollback on the
+  executor (`refuse_required_desk_privacy`): a blocking worker owns the
+  lease, the Advanced Color guard and the authority and restores them, and
+  the refusal waits for it as the shared `refusal_rollback_wait` decides (not
+  at all once a setup read hung, at most `REFUSAL_ROLLBACK_GRACE` otherwise,
+  since Windows refuses display changes once the session is locked). Then it
+  locks the session, releases the desk's input and tells the Deck.
 - Keep pre-provision NVIDIA EDID recovery armed for the complete display lease
   and restore it after normal attachment teardown. A remote request must not
   leave persistent display identity or HDR state behind.
+- The session agent never runs elevated, for any account (#765): it gets the
+  signed-in user's own token, never the elevated linked token. Its one call
+  that needs an administrator, `NvAPI_GPU_SetEDID`, goes to the broker over
+  the agent's EDID write channel (`nvapi_broker`, `--nvapi-edid-read` and
+  `--nvapi-edid-write`), which re-reads the display and writes only what the
+  shared `edid_provisioning::decide_edid_write` allows: a clear, an Arcen
+  display it generates itself from the typed values asked for
+  (`edid::ArcenEdid`), or exactly the display's own EDID read before the
+  agent's first write. The agent never sends bytes to be written, except
+  that restore. Never widen that channel to other NvAPI calls, or to raw
+  EDID bytes, without the same shared decision.
+- An SDR NVIDIA headless display larger than an EDID base block describes
+  (5K) gets a DisplayID extension (shared `edid::generate_extended`; the base
+  block keeps a half-size fallback; past what a range descriptor states,
+  510 Hz, 510 kHz or 2.55 GHz, such as 5K at 240 Hz, the EDID carries no
+  range limits rather than limits below its own mode, N-09); an HDR10
+  display keeps the base block's
+  limit, since its CTA-861 extension fills the 256 bytes NvAPI carries
+  (`nvapi_headless::describable`, GAP-084).
+- One Match My Layout monitor whose capenc engine exits is restarted alone
+  (#685): its route reports the end with its run, the shared
+  `MonitorRestarts` decides, the replacement starts beside the attachment
+  loop (`multi_monitor_capenc::start_replacement`) on the same spec and is
+  refused unless its `monitor_binding` is unchanged, and the monitor's queue
+  resumes from the replacement's startup IDR (`adopt_monitor_replacement`).
+  A spent budget ends every monitor together.
 - On disconnect, atomically close and discard outbound video queues before
   joining the writer so buffered frames cannot consume the reconnect window.
 - Local cursor: `cursor_watcher.rs` reads the desktop's cursor bitmaps only
@@ -197,7 +329,11 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   `arcen_input::cursor::HostCursor` and sends `CursorUpdate` records with the
   image always inline; the broker's lane relay owns the lane cache
   (`arcen_protocol::cursor::CursorRecordRelay`). Never send an agent record
-  without its image, and never strip images in the agent.
+  without its image, and never strip images in the agent. No cursor while
+  Windows withholds it itself (`CURSOR_SUPPRESSED`, or no mouse) is Keep,
+  never Hidden: `GetCursorInfo` reads an application's hide the same way
+  there, and hiding the Deck's pointer on it left a Pier without a mouse
+  pointerless after one click (PD-052).
 
 - Disconnect locks (ADR 0025): the broker's `hand_back_session` runs after
   the agent exits, in `console_session::DETACH_STEPS_OUTPUTS_FIRST` order
@@ -282,6 +418,15 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   broker never ends an agent that did not confirm the desk before the
   session locks (shared `lock_wait::agent_end`, `lock_before_ending_agent`);
   only a stop or a shutdown ends it first (#585).
+- Direct resume (#625): the authority is the shared
+  `arcen_session::resume_registry` (feature `resume-registry`): process key,
+  bindings, slot, decision matrix, the password sign-in hold
+  (`keep_for_fresh_sign_in`) and the checked takeover (`detached_owner`,
+  `retire_detached`, no retired-holder record). `resume.rs` keeps only the
+  QUIC session socket, the owner mailbox (`OwnerMailbox`, the registry's
+  `OwnerRoute`) and the Windows-only hand-off and takeover
+  (`WindowsResumeRegistry`). Never add a key, slot or resume decision there;
+  `scripts/ci/shared-contracts.toml` forbids a host key or slot.
 - A lost transport's hold (`relay_resumable_client_and_agent`) runs the shared
   `held_lock::HOLD_STEPS`: detach the agent, lock the session, then watch it
   with `observe_held` (locked or not, still the Deck's). A resume of a locked

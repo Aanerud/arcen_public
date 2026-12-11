@@ -27,6 +27,10 @@ const CHUNK_BYTES: usize =
     SAMPLE_RATE as usize * CHANNELS as usize * BYTES_PER_SAMPLE * CHUNK_MS as usize / 1000;
 const CAPTURE_GAP_THRESHOLD: Duration = Duration::from_millis(100);
 const IDLE_NOTICE_AFTER: Duration = Duration::from_millis(500);
+/// How long a helper may take to open its record stream. Until it says so
+/// (`arcen_audiocap::READY_MARKER` on stderr) or delivers audio, silence is
+/// a helper stuck connecting to the audio service, not an idle monitor.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CHILD_LIVENESS_INTERVAL: Duration = Duration::from_secs(30);
 const RESTART_DELAY_MIN: Duration = Duration::from_millis(500);
 const RESTART_DELAY_MAX: Duration = Duration::from_secs(4);
@@ -38,6 +42,7 @@ const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 #[derive(Debug, Clone, Copy)]
 struct SupervisorPolicy {
     idle_notice_after: Duration,
+    startup_timeout: Duration,
     child_liveness_interval: Duration,
     restart_delay_min: Duration,
     restart_delay_max: Duration,
@@ -47,6 +52,7 @@ struct SupervisorPolicy {
 
 const SUPERVISOR_POLICY: SupervisorPolicy = SupervisorPolicy {
     idle_notice_after: IDLE_NOTICE_AFTER,
+    startup_timeout: STARTUP_TIMEOUT,
     child_liveness_interval: CHILD_LIVENESS_INTERVAL,
     restart_delay_min: RESTART_DELAY_MIN,
     restart_delay_max: RESTART_DELAY_MAX,
@@ -264,11 +270,17 @@ async fn supervise(
     loop {
         let mut stdout = child.stdout.take().expect("audiocap stdout piped");
         let stderr = child.stderr.take().expect("audiocap stderr piped");
-        let stderr_task = tokio::spawn(read_stderr(stderr));
+        let helper_ready = Arc::new(AtomicBool::new(false));
+        let stderr_task = tokio::spawn(read_stderr(stderr, Arc::clone(&helper_ready)));
         let mut pcm = vec![0u8; CHUNK_BYTES];
         let mut last_chunk = None;
         let mut timestamp_ms: Option<u32> = None;
         let mut captured_since_spawn = false;
+        // Silence is idleness only once the helper opened its stream; before
+        // that it is bounded, so a helper hung connecting is restarted.
+        let startup = tokio::time::sleep(policy.startup_timeout);
+        tokio::pin!(startup);
+        let mut startup_settled = false;
         let restart = 'capture: loop {
             let result = {
                 let read = stdout.read_exact(&mut pcm);
@@ -303,6 +315,17 @@ async fn supervise(
                                 idle_periods,
                                 "audiocap monitor idle; waiting without restarting"
                             );
+                        }
+                        () = &mut startup, if !startup_settled => {
+                            startup_settled = true;
+                            if !captured_since_spawn && !helper_ready.load(Ordering::Acquire) {
+                                tracing::warn!(
+                                    target: target::AUDIO,
+                                    startup_timeout_ms = policy.startup_timeout.as_millis() as u64,
+                                    "audiocap did not open its capture stream in time; restarting"
+                                );
+                                break 'capture true;
+                            }
                         }
                         _ = child_liveness.tick(), if idle_reported => {
                             match child.try_wait() {
@@ -512,7 +535,7 @@ async fn finish_stderr_task(mut task: JoinHandle<()>) {
     }
 }
 
-async fn read_stderr<R>(stderr: R)
+async fn read_stderr<R>(stderr: R, ready: Arc<AtomicBool>)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -523,6 +546,12 @@ where
                 target: target::AUDIO,
                 "audiocap stderr line exceeded the bounded read limit; excess bytes discarded"
             );
+        } else if line
+            .text
+            .split_whitespace()
+            .any(|word| word == arcen_audiocap::READY_MARKER)
+        {
+            ready.store(true, Ordering::Release);
         }
         let text = crate::eventlog::bounded_diagnostic_line(&line.text);
         tracing::info!(target: target::AUDIO, "{text}");
@@ -566,8 +595,11 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), read_stderr(reader)).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_stderr(reader, Arc::new(AtomicBool::new(false))),
+        )
+        .await;
         assert!(
             result.is_ok(),
             "reading an enormous unterminated line must complete promptly, not hang"
@@ -640,6 +672,7 @@ mod tests {
     fn test_policy() -> SupervisorPolicy {
         SupervisorPolicy {
             idle_notice_after: Duration::from_millis(100),
+            startup_timeout: Duration::from_secs(30),
             child_liveness_interval: Duration::from_millis(50),
             restart_delay_min: Duration::from_millis(20),
             restart_delay_max: Duration::from_millis(80),
@@ -960,6 +993,85 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        session.shutdown().await;
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn helper_stuck_before_its_stream_opens_is_restarted() {
+        let directory = test_directory("stuck-startup");
+        let path = write_test_script(&directory, "exec sleep 999");
+        let queue = Arc::new(AudioQueue::new());
+        let policy = SupervisorPolicy {
+            startup_timeout: Duration::from_millis(100),
+            ..test_policy()
+        };
+        let (encoder, failure_tx) = test_encoder();
+        let session = spawn_with_policy(
+            AudioConfig {
+                binary: path.clone(),
+                source: None,
+                execution: None,
+                session_log_id: CorrelationId::from_uuid_v4_bytes([0; 16]),
+            },
+            queue,
+            encoder,
+            failure_tx,
+            policy,
+        )
+        .unwrap();
+        let stats = session.stats();
+
+        wait_for_counter(|| stats.restarts(), 1).await;
+        wait_for_counter(|| stats.helper_pids().len() as u64, 2).await;
+
+        session.shutdown().await;
+        assert!(stats
+            .helper_pids()
+            .into_iter()
+            .all(|pid| !process_exists(pid)));
+        assert_eq!(stats.termination_failures(), 0);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ready_silent_helper_is_kept_past_the_startup_bound() {
+        let directory = test_directory("ready-silent");
+        let path = write_test_script(
+            &directory,
+            &format!(
+                "echo '[audiocap] {} source=test' >&2\nexec sleep 999",
+                arcen_audiocap::READY_MARKER
+            ),
+        );
+        let queue = Arc::new(AudioQueue::new());
+        let policy = SupervisorPolicy {
+            startup_timeout: Duration::from_millis(200),
+            ..test_policy()
+        };
+        let (encoder, failure_tx) = test_encoder();
+        let session = spawn_with_policy(
+            AudioConfig {
+                binary: path.clone(),
+                source: None,
+                execution: None,
+                session_log_id: CorrelationId::from_uuid_v4_bytes([0; 16]),
+            },
+            queue,
+            encoder,
+            failure_tx,
+            policy,
+        )
+        .unwrap();
+        let stats = session.stats();
+
+        wait_for_counter(|| stats.idle_periods(), 1).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(stats.restarts(), 0);
+        assert_eq!(stats.helper_pids().len(), 1);
 
         session.shutdown().await;
         let _ = std::fs::remove_dir_all(directory);

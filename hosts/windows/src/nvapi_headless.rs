@@ -57,6 +57,46 @@ pub(crate) struct HeadlessDisplayContract {
     pub preferred_output_index: Option<u32>,
 }
 
+/// Whether the EDID this provider writes can describe a `width`x`height`
+/// display at `refresh_hz`. An SDR display beyond the base block's detailed
+/// timing (4095 pixels a side, a 655.35 MHz pixel clock), such as 5K, is
+/// described by a DisplayID extension (`edid::generate_extended`, GAP-084);
+/// an HDR10 display needs the CTA-861 extension in the same 256 bytes NvAPI
+/// carries, so it keeps the base block's limit. Checked before any output is
+/// touched, so such a layout is refused with the limit rather than after the
+/// session's displays were prepared.
+pub(crate) fn describable(
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    hdr10: bool,
+) -> Result<(), String> {
+    let timing = if hdr10 {
+        crate::edid::cvt_reduced_blanking(width, height, refresh_hz)
+    } else {
+        crate::edid::cvt_reduced_blanking_displayid(width, height, refresh_hz)
+    };
+    timing.map(drop).map_err(|error| {
+        format!(
+            "this host's NVIDIA headless displays cannot be {width}x{height} at \
+             {refresh_hz} Hz: {error}"
+        )
+    })
+}
+
+/// The EDID a headless display of `request` is given: HDR10's base block and
+/// CTA-861 extension, or an SDR EDID of any describable size.
+pub(crate) fn headless_edid(
+    request: crate::edid::EdidRequest,
+    hdr10: bool,
+) -> Result<Vec<u8>, String> {
+    if hdr10 {
+        crate::edid::generate_hdr10(request).map(|edid| edid.to_vec())
+    } else {
+        crate::edid::generate_extended(request)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProbeRequest {
     pub display_id: u32,
@@ -424,6 +464,20 @@ pub(crate) fn adapter_edid_provisioning(
     matching_gpu(report, adapter_name).map(|gpu| gpu_edid_provisioning(adapter_name, gpu))
 }
 
+/// The EDID provisioning class of the NVIDIA GPU at `adapter_luid`; `None`
+/// when NVAPI reports no GPU there. The broker's check of an EDID write it
+/// makes for a session agent (`nvapi_broker`, #765).
+pub(crate) fn edid_provisioning_at(
+    report: &NvapiInventoryReport,
+    adapter_luid: AdapterLuid,
+) -> Option<EdidProvisioning> {
+    report
+        .gpus
+        .iter()
+        .find(|gpu| gpu.adapter_luid == Some(adapter_luid))
+        .map(|gpu| gpu_edid_provisioning("NVIDIA GPU", gpu))
+}
+
 /// Whether the display transaction may use NVAPI's exact backend, which
 /// writes the display's EDID, on an output of the GPU at `adapter_luid`.
 ///
@@ -787,11 +841,7 @@ pub(crate) fn prepare_provisioning(
             serial: contract.serial,
             color: contract.color,
         };
-        let desired_edid = if contract.hdr10 {
-            crate::edid::generate_hdr10(request)?.to_vec()
-        } else {
-            crate::edid::generate(request)?.to_vec()
-        };
+        let desired_edid = headless_edid(request, contract.hdr10)?;
         let intended_edid_sha256 = format!("{:x}", Sha256::digest(&desired_edid));
         let recovery = HeadlessEdidRecovery {
             display_id,
@@ -1193,11 +1243,7 @@ pub(crate) fn provision_arcen_edid(
     // the HDR10 EDID makes that claim permanent, so HDR is visible and
     // selectable outside a session and can be verified independently of
     // Arcen.
-    let edid = if hdr10 {
-        crate::edid::generate_hdr10(edid_request)?.to_vec()
-    } else {
-        crate::edid::generate(edid_request)?.to_vec()
-    };
+    let edid = headless_edid(edid_request, hdr10)?;
 
     let mut driver = crate::nvapi::Nvapi::load()?;
     let mapping = driver.map_headless_display_id(display_id, adapter_luid)?;
@@ -1620,11 +1666,7 @@ pub(crate) fn probe(
     };
     // A 256-byte EDID is exactly MAX_EDID_BYTES, so the HDR10 variant is the
     // largest this path can carry and still journal a recovery entry.
-    let edid: Vec<u8> = if request.hdr10 {
-        crate::edid::generate_hdr10(edid_request)?.to_vec()
-    } else {
-        crate::edid::generate(edid_request)?.to_vec()
-    };
+    let edid: Vec<u8> = headless_edid(edid_request, request.hdr10)?;
     let intended_edid_sha256 = format!("{:x}", Sha256::digest(&edid));
 
     let mut driver = crate::nvapi::Nvapi::load()?;
@@ -1789,7 +1831,12 @@ pub(crate) fn run_restore_watchdog(
     path: PathBuf,
     correlation_id: arcen_telemetry::CorrelationId,
 ) -> Result<(), String> {
-    match crate::recovery::wait_for_watchdog_parent(parent_handle, ready_handle, &path)? {
+    match crate::recovery::wait_for_watchdog_parent(
+        parent_handle,
+        ready_handle,
+        &|| path.exists(),
+        &|| crate::recovery::remove_file(&path, "unmutated recovery journal"),
+    )? {
         crate::recovery::WatchdogWait::Disarmed => Ok(()),
         crate::recovery::WatchdogWait::ParentExited => {
             restore_from_path(&path)?;
@@ -1824,6 +1871,46 @@ mod tests {
     use crate::nvapi_inventory::{
         CallOutcome, DisplayIdFlags, DisplayIdSource, EdidProbe, OutputEntry,
     };
+
+    /// #744: a 5K display is refused before any output is touched, naming
+    /// the EDID limit; the largest modes the base block holds pass.
+    #[test]
+    fn a_display_its_edid_cannot_describe_is_named_with_the_limit() {
+        assert_eq!(
+            describable(5_120, 2_880, 60, true).unwrap_err(),
+            "this host's NVIDIA headless displays cannot be 5120x2880 at 60 Hz: 5120x2880 \
+             exceeds the EDID 1.4 detailed-timing 12-bit limit (at most 4095 pixels a side)"
+        );
+        describable(3_840, 2_160, 60, true).expect("4K describes");
+        describable(4_095, 2_160, 30, true).expect("the widest describable side");
+        // SDR reaches past the base block through a DisplayID extension.
+        describable(5_120, 2_880, 60, false).expect("5K SDR describes");
+        let edid = headless_edid(
+            crate::edid::EdidRequest {
+                width: 5_120,
+                height: 2_880,
+                refresh_hz: 60,
+                width_mm: 0.0,
+                height_mm: 0.0,
+                scale: 2.0,
+                product_id: 1,
+                serial: 1,
+                color: None,
+            },
+            false,
+        )
+        .expect("5K EDID");
+        assert!(edid.len() <= MAX_EDID_BYTES, "NvAPI carries 256 bytes");
+        let probe = crate::nvapi_inventory::summarize_edid(&edid);
+        assert_eq!(
+            (probe.preferred_width, probe.preferred_height),
+            (Some(5_120), Some(2_880)),
+            "the provisioning settle compares the DisplayID mode, not the fallback"
+        );
+        assert!(describable(70_000, 2_880, 60, false)
+            .unwrap_err()
+            .contains("DisplayID detailed-timing 16-bit limit"));
+    }
 
     fn state(connected: bool, available: &[u32]) -> ProbeState {
         ProbeState {

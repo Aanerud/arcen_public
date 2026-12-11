@@ -69,11 +69,13 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::client_telemetry::ClientTelemetry;
 use crate::decode::DecodeCapabilities;
 use crate::reconnect::ResumeAttempt;
-use crate::runtime::clipboard_session::{ClipboardItem, ClipboardSession, media_policy};
+use crate::runtime::clipboard_session::{ClipboardSession, ReceivedHostItem, deck_negotiation};
 use crate::runtime::connector::{DirectTransportKind, resolve_transport};
 use crate::runtime::frame_queue::{
-    IncomingMediaLimits, IncomingMediaReceiver, IncomingMediaSender, incoming_media_inbox,
+    IncomingMediaLimits, IncomingMediaReceiver, IncomingMediaSender, VideoRouteAdmission,
+    incoming_media_inbox,
 };
+pub use crate::runtime::session_events::{PeerEventSender, SessionEvents};
 use crate::runtime::tls::{
     CertInfo, TOFU_CAPTURE_REJECT_ERROR, TOFU_PIN_MISMATCH_ERROR, TlsTrustConfig, TlsTrustError,
     is_tofu_capture_reject_message, is_tofu_pin_mismatch_message,
@@ -83,10 +85,10 @@ use arcen_protocol::fsm::{ClientEvent, ClientFsm};
 use arcen_protocol::messages::{
     AUTH_REQUEST, AUTH_RESULT, AudioBitrateTierMsg, AuthRequest, AuthResponse, AuthResult,
     CLIPBOARD_DATA, CLIPBOARD_PROTOCOL_VERSION, ClientHelloMsg, ClientMonitor,
-    ClientNetworkSnapshotMsg, ClientVideoCapabilitiesMsg, ClipboardContentKind, ClipboardDataMsg,
-    ClipboardPolicyMsg, CursorMode, HEALTH_PONG, HealthPingMsg, HealthPongMsg,
-    InitialVideoRequestMsg, InputCapabilitiesMsg, InputCapabilityAvailability,
-    MICROPHONE_STREAM_RESULT, MicrophoneStreamConfigMsg, MicrophoneStreamReason,
+    ClientNetworkSnapshotMsg, ClientVideoCapabilitiesMsg, ClipboardDataMsg, ClipboardPolicyMsg,
+    CursorMode, HEALTH_PONG, HealthPingMsg, HealthPongMsg, InitialVideoRequestMsg,
+    InputCapabilitiesMsg, InputCapabilityAvailability, MICROPHONE_STREAM_RESULT,
+    MICROPHONE_STREAM_STOP, MicrophoneStreamConfigMsg, MicrophoneStreamReason,
     MicrophoneStreamResultMsg, MicrophoneStreamStopMsg, NetworkInterfaceKind, NetworkScopeMsg,
     QualitySettings, REGION_INPUT_PROTOCOL_VERSION, ResumeErrorCode, SERVER_HELLO, ServerHelloMsg,
     TabletModeCapabilitiesMsg, TabletModeMsg, VideoSelectionIntent, msg_type,
@@ -94,8 +96,7 @@ use arcen_protocol::messages::{
 };
 use arcen_protocol::served_layout::{LayoutRequest, served_layout};
 use arcen_protocol::wire::{
-    CLIPBOARD_CHUNK_PAYLOAD_BYTES, ClipboardChunkHeader, FrameType, MicrophoneHeader,
-    decode_clipboard_chunk, encode_clipboard_chunk, encode_microphone_header,
+    FrameType, MicrophoneHeader, decode_clipboard_chunk, encode_microphone_header,
 };
 
 mod account_switch;
@@ -1123,6 +1124,29 @@ fn activate_microphone_if_open<T>(
     Ok(())
 }
 
+/// Why a `microphone_stream_result` ends the microphone this Deck holds: a
+/// disabled one is the Pier stopping it while the session goes on (every
+/// Pier says a mid-session stop that way); an enabled one replaces it.
+const fn microphone_result_stop_reason(enabled: bool) -> &'static str {
+    if enabled {
+        "renegotiated"
+    } else {
+        "host_stopped"
+    }
+}
+
+/// Whether a Pier's `microphone_stream_stop` stops this Deck's microphone:
+/// a valid stop for the generation capturing or starting. Piers now say a
+/// mid-session stop with a disabled `microphone_stream_result`; older Linux
+/// Piers sent this instead, and any other stop is ignored.
+fn host_microphone_stop_applies(
+    stop: &MicrophoneStreamStopMsg,
+    capturing: Option<u32>,
+    starting: Option<u32>,
+) -> bool {
+    stop.is_valid_for(capturing) || stop.is_valid_for(starting)
+}
+
 fn microphone_stop_message(
     generation: u32,
     reason: MicrophoneStreamReason,
@@ -1639,7 +1663,9 @@ impl FullFrameRequestGate {
 }
 
 pub struct SessionHandle {
-    pub events: mpsc::UnboundedReceiver<SessionEvent>,
+    /// Every event of the session, in order; what the Pier drives is
+    /// bounded ([`super::session_events`]).
+    pub events: SessionEvents,
     pub event_sender: mpsc::UnboundedSender<SessionEvent>,
     pub media: IncomingMediaReceiver,
     pub commands: SessionCommandSender,
@@ -1744,6 +1770,11 @@ pub enum ConnectSmokeError {
     AccountSwitchProtocol(crate::account_switch::AccountSwitchProtocolError),
     #[error("incoming control message is {size} bytes; limit is {limit} bytes")]
     ControlMessageTooLarge { size: usize, limit: usize },
+    /// The Pier sent more session messages than this Deck had taken in
+    /// ([`super::session_events::PEER_EVENT_LIMIT`] messages or
+    /// [`super::session_events::PEER_EVENT_BYTE_LIMIT`] bytes waiting).
+    #[error("the host sent more session messages than this Deck could take in ({limit} waiting)")]
+    HostMessagesOverflow { limit: usize },
     #[error("clipboard protocol error: {0}")]
     Clipboard(&'static str),
     #[error("operating-system randomness is unavailable: {0}")]
@@ -1825,6 +1856,7 @@ async fn connect_smoke_correlated(
         AUTH_REQUEST => {
             let auth_request: AuthRequest = serde_json::from_value(first)?;
             validate_disclaimer(&auth_request)?;
+            let auth_request = sign_in_challenge(auth_request);
             if auth_request.disclaimer.is_some() {
                 return Err(ConnectSmokeError::DisclaimerRequired);
             }
@@ -1844,7 +1876,7 @@ async fn connect_smoke_correlated(
             )
             .await?;
             options.password.zeroize();
-            let auth_result: AuthResult = serde_json::from_value(
+            let auth_result = read_auth_answer(
                 recv_auth_answer(&mut ws, &SessionAuth::Legacy, options.timeout).await?,
             )?;
             if !auth_result.success {
@@ -1923,7 +1955,7 @@ fn spawn_session_with_auth(
     resume_deadline: Option<Instant>,
 ) -> SessionHandle {
     crate::support_bundle::snapshot::record_session_target(&options.host, options.port);
-    let (event_tx, events) = mpsc::unbounded_channel();
+    let (event_tx, peer_events, events) = super::session_events::session_events();
     let event_sender = event_tx.clone();
     let (command_tx, commands) = mpsc::unbounded_channel();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -1943,6 +1975,7 @@ fn spawn_session_with_auth(
             auth,
             resume_deadline,
             event_tx,
+            peer_events,
             media_tx,
             commands,
             input_rx,
@@ -1965,12 +1998,32 @@ fn spawn_session_with_auth(
     }
 }
 
+/// Hands a host message from the control lane to the media worker, in
+/// order. A Pier that keeps sending while the Deck takes none in ends the
+/// session: the control lane cannot be held back without stalling it.
+fn forward_host_message(
+    peer_events: &PeerEventSender,
+    value: Value,
+    bytes: usize,
+) -> Result<(), ConnectSmokeError> {
+    peer_events
+        .try_send(
+            super::session_events::PeerSource::ControlLane,
+            SessionEvent::Json(value),
+            bytes,
+        )
+        .map_err(|_| ConnectSmokeError::HostMessagesOverflow {
+            limit: super::session_events::PEER_EVENT_LIMIT,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     options: ConnectOptions,
     auth: SessionAuth,
     resume_deadline: Option<Instant>,
     tx: mpsc::UnboundedSender<SessionEvent>,
+    peer_events: PeerEventSender,
     media: IncomingMediaSender,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     input: mpsc::UnboundedReceiver<Value>,
@@ -2027,6 +2080,7 @@ async fn run_session(
             options,
             auth,
             tx.clone(),
+            peer_events,
             media,
             commands,
             input,
@@ -2154,6 +2208,7 @@ async fn run_session_correlated(
     mut options: ConnectOptions,
     auth: SessionAuth,
     tx: mpsc::UnboundedSender<SessionEvent>,
+    peer_events: PeerEventSender,
     media: IncomingMediaSender,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     input: mpsc::UnboundedReceiver<Value>,
@@ -2165,7 +2220,7 @@ async fn run_session_correlated(
     sign_in_screen: &mut bool,
 ) -> Result<SessionEnd, ConnectSmokeError> {
     let (mut ws, _uri, mut fsm) = cancellable_setup(
-        open_websocket(&options, Some(&tx), &session_log_id),
+        open_websocket(&options, Some(&peer_events), &session_log_id),
         &cancellation,
         &mut close_receiver,
     )
@@ -2188,6 +2243,11 @@ async fn run_session_correlated(
             );
             let auth_request: AuthRequest = serde_json::from_value(first)?;
             validate_disclaimer(&auth_request)?;
+            let auth_request = if matches!(auth, SessionAuth::Resume(_)) {
+                auth_request
+            } else {
+                sign_in_challenge(auth_request)
+            };
             if matches!(auth, SessionAuth::Resume(_)) {
                 validate_resume_request(&auth_request)?;
                 layout_request = send_resume_auth(
@@ -2276,7 +2336,7 @@ async fn run_session_correlated(
                 )
                 .await?;
             }
-            let auth_result: AuthResult = serde_json::from_value(answer)?;
+            let auth_result = read_auth_answer(answer)?;
             if !auth_result.success {
                 tracing::warn!(
                     target: crate::log_target::TRANSPORT,
@@ -2299,7 +2359,7 @@ async fn run_session_correlated(
             if let Some(authentication) =
                 validate_authentication_result(&auth, auth_result, &session_log_id)?
             {
-                let _ = tx.send(SessionEvent::Authenticated(authentication));
+                peer_events.send_latest(SessionEvent::Authenticated(authentication));
                 await_authentication_acceptance(&mut ws, &mut commands, &cancellation).await?;
             }
             tracing::info!(
@@ -2362,6 +2422,9 @@ async fn run_session_correlated(
             media.set_limits(IncomingMediaLimits::for_pipeline(
                 server_hello.active_pipeline.as_ref(),
             ));
+            // Before any video lane is read: video for a monitor this hello
+            // did not negotiate is refused at the inbox.
+            media.set_video_routes(VideoRouteAdmission::from_server_hello(&server_hello));
             validate_server_transport(&options, &server_hello)?;
             validate_server_region_input(&options, &server_hello)?;
             // What this connection captures follows from the Pier's hello
@@ -2373,7 +2436,8 @@ async fn run_session_correlated(
             {
                 let choice = forwarded_choice(&options);
                 let plan = crate::hid_devices::forward_plan(&choice, &server_hello);
-                usb_devices = crate::runtime::usb::UsbDevices::new(plan.per_device);
+                usb_devices = crate::runtime::usb::UsbDevices::new(plan.per_device)
+                    .with_out_written(server_hello.usb_out_written_v1());
                 // A tablet this Pier refused before stays here, and the
                 // hello asks for Tablet support at once (#461).
                 let refused_before = if plan.tablet {
@@ -2539,10 +2603,8 @@ async fn run_session_correlated(
         other => return Err(ConnectSmokeError::UnexpectedFirstMessage(other.to_string())),
     }
 
-    let mut outbound = None;
     let mut microphone = None;
     let mut microphone_start = None;
-    let mut latest_outbound_sequence = 0;
     let mut clipboard_expiry = tokio::time::interval(Duration::from_secs(1));
     clipboard_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
@@ -2616,8 +2678,13 @@ async fn run_session_correlated(
             "this Deck requires the QUIC lane transport".to_owned(),
         ));
     };
-    let mut workers =
-        crate::runtime::lanes::spawn_deck_lane_workers(&lanes, media.clone(), tx.clone(), input);
+    let mut workers = crate::runtime::lanes::spawn_deck_lane_workers(
+        &lanes,
+        media.clone(),
+        tx.clone(),
+        peer_events.clone(),
+        input,
+    );
     let mut microphone_lane = crate::runtime::lanes::MicrophoneLane::default();
     let mut bulk_disabled = false;
     let outcome = async {
@@ -2631,15 +2698,7 @@ async fn run_session_correlated(
                 reassembler.abort();
             }
             clipboard_reassembler = None;
-            outbound = None;
         }
-        if let Some(item) = clipboard.take_outbound()
-            && item.sequence > latest_outbound_sequence
-                && let Some(policy) = clipboard_policy
-                    && let Some(transfer) = OutboundClipboardTransfer::new(item, policy) {
-                        latest_outbound_sequence = transfer.sequence();
-                        outbound = Some(transfer);
-                    }
         tokio::select! {
             biased;
             command = commands.recv() => {
@@ -2658,6 +2717,13 @@ async fn run_session_correlated(
                         );
                     }
                     SessionCommand::Json(value) => {
+                        if msg_type(&value) == Some(arcen_protocol::messages::DISPLAY_UPDATE)
+                            && let Ok(update) = <arcen_protocol::messages::DisplayUpdateMsg as serde::Deserialize>::deserialize(&value)
+                        {
+                            // Before it leaves: the root bound covers the
+                            // new size before the Pier can send it (#781).
+                            media.note_display_request(update.width, update.height);
+                        }
                         let message = Message::Text(value.to_string());
                         if crate::runtime::lanes::message_lane(&message)
                             == Some(arcen_protocol::lanes::LaneRole::BulkAux)
@@ -2963,12 +3029,14 @@ async fn run_session_correlated(
                         // Clipboard and Hard USB are off for the rest of the
                         // session; the session itself goes on.
                         bulk_disabled = true;
+                        // Scrub the active and pending clipboard items now.
+                        clipboard.clear();
                         usb_attach_queue.clear();
                         usb_capture = None;
                         for responder in usb_devices.take_all() {
                             responder.shutdown().await;
                         }
-                        let _ = tx.send(SessionEvent::ConnectionStatusHint(Some(
+                        peer_events.send_latest(SessionEvent::ConnectionStatusHint(Some(
                             "Clipboard and USB are off for this session: their stream is unavailable"
                                 .to_owned(),
                         )));
@@ -2978,7 +3046,8 @@ async fn run_session_correlated(
                         | arcen_protocol::lanes::LaneRole::Microphone),
                     )) => {
                         // The Pier reports the disabled stream on the control
-                        // lane (`audio_stream_result`, `microphone_stream_stop`).
+                        // lane (`audio_stream_result`, a disabled
+                        // `microphone_stream_result`).
                         tracing::warn!(
                             target: crate::log_target::TRANSPORT,
                             lane = %role,
@@ -3012,6 +3081,7 @@ async fn run_session_correlated(
                                 limit: MAX_INCOMING_CONTROL_SIZE,
                             });
                         }
+                        let text_len = text.len();
                         let value: Value = serde_json::from_str(&text)?;
                         if msg_type(&value) == Some(HEALTH_PONG)
                             && let Ok(pong) = serde_json::from_value::<HealthPongMsg>(value.clone())
@@ -3028,10 +3098,10 @@ async fn run_session_correlated(
                                     last_pong_sequence = last_pong_sequence.max(pong.sequence);
                                 }
                         if msg_type(&value) == Some(AUTH_RESULT) {
-                            let result: AuthResult = serde_json::from_value(value)?;
+                            let result = read_auth_answer(value)?;
                             let refresh =
                                 validate_authentication_refresh(result, &session_log_id)?;
-                            let _ = tx.send(SessionEvent::Authenticated(refresh));
+                            peer_events.send_latest(SessionEvent::Authenticated(refresh));
                             continue;
                         }
                         if msg_type(&value)
@@ -3062,7 +3132,7 @@ async fn run_session_correlated(
                             handle_clipboard_transfer_failed(
                                 &value,
                                 clipboard_reassembler.as_mut(),
-                                &tx,
+                                &peer_events,
                             );
                             continue;
                         }
@@ -3096,7 +3166,7 @@ async fn run_session_correlated(
                                     }
                                 }
                             }
-                            let _ = tx.send(SessionEvent::Json(value));
+                            forward_host_message(&peer_events, value, text_len)?;
                             continue;
                         }
                         if msg_type(&value) == Some(arcen_protocol::messages::USB_DEVICE_RESULT) {
@@ -3117,7 +3187,42 @@ async fn run_session_correlated(
                                     responder.shutdown().await;
                                 }
                             }
-                            let _ = tx.send(SessionEvent::Json(value));
+                            forward_host_message(&peer_events, value, text_len)?;
+                            continue;
+                        }
+                        if msg_type(&value) == Some(MICROPHONE_STREAM_STOP) {
+                            let stop =
+                                serde_json::from_value::<MicrophoneStreamStopMsg>(value.clone())
+                                    .ok()
+                                    .filter(|stop| {
+                                        host_microphone_stop_applies(
+                                            stop,
+                                            microphone.as_ref().map(|runtime| runtime.generation),
+                                            microphone_start
+                                                .as_ref()
+                                                .map(|pending| pending.generation),
+                                        )
+                                    });
+                            if let Some(stop) = stop {
+                                tracing::warn!(
+                                    target: crate::log_target::AUDIO,
+                                    event = "mic_deck_capture_failure",
+                                    sid = %session_log_id,
+                                    generation = stop.generation,
+                                    reason = "host_stopped",
+                                    host_reason = ?stop.reason,
+                                    "the Pier stopped the microphone"
+                                );
+                                stop_microphone_capture(
+                                    &mut microphone,
+                                    &mut microphone_start,
+                                    Some(cancellation.cleanup_deadline()),
+                                    "host_stopped",
+                                )
+                                .await;
+                                let _ = tx.send(SessionEvent::MicrophoneActive(false));
+                            }
+                            forward_host_message(&peer_events, value, text_len)?;
                             continue;
                         }
                         if msg_type(&value) == Some(MICROPHONE_STREAM_RESULT) {
@@ -3139,22 +3244,31 @@ async fn run_session_correlated(
                                 reason = ?result.reason,
                                 "microphone negotiation completed"
                             );
-                            if let Some(runtime) = microphone.take() {
-                                stop_microphone_runtime(
-                                    runtime,
-                                    Some(cancellation.cleanup_deadline()),
-                                    "renegotiated",
-                                )
-                                .await;
+                            let held = microphone
+                                .as_ref()
+                                .map(|runtime| runtime.generation)
+                                .or_else(|| microphone_start.as_ref().map(|pending| pending.generation));
+                            let stop_reason = microphone_result_stop_reason(result.enabled);
+                            if let Some(generation) = held
+                                && stop_reason == "host_stopped"
+                            {
+                                tracing::warn!(
+                                    target: crate::log_target::AUDIO,
+                                    event = "mic_deck_capture_failure",
+                                    sid = %session_log_id,
+                                    generation,
+                                    reason = "host_stopped",
+                                    host_reason = ?result.reason,
+                                    "the Pier stopped the microphone"
+                                );
                             }
-                            if let Some(pending) = microphone_start.take() {
-                                pending
-                                    .cancel_and_join(
-                                        Some(cancellation.cleanup_deadline()),
-                                        "renegotiated",
-                                    )
-                                    .await;
-                            }
+                            stop_microphone_capture(
+                                &mut microphone,
+                                &mut microphone_start,
+                                Some(cancellation.cleanup_deadline()),
+                                stop_reason,
+                            )
+                            .await;
                             if options.microphone_enabled && result.enabled {
                                 microphone_start = result.config.and_then(|config| {
                                     PendingMicrophoneStart::spawn(
@@ -3169,10 +3283,10 @@ async fn run_session_correlated(
                                 microphone_start = None;
                             }
                             let _ = tx.send(SessionEvent::MicrophoneActive(false));
-                            let _ = tx.send(SessionEvent::Json(value));
+                            forward_host_message(&peer_events, value, text_len)?;
                             continue;
                         }
-                        let _ = tx.send(SessionEvent::Json(value));
+                        forward_host_message(&peer_events, value, text_len)?;
                     }
                     Message::Binary(bytes) => {
                         if !first_binary_observed {
@@ -3344,19 +3458,24 @@ async fn run_session_correlated(
                 }
             }
             () = clipboard.outbound_notified() => {}
-            () = clipboard_send_turn(outbound.is_some() && workers.bulk_out.capacity() > 0) => {
-                if clipboard.policy().is_none() {
-                    outbound = None;
-                    continue;
-                }
-                let mut finished = false;
-                if let Some(transfer) = outbound.as_mut() {
-                    let message = transfer.next_message()?;
-                    send_bulk(&workers.bulk_out, message, &cancellation, &mut close_receiver).await?;
-                    finished = transfer.is_finished();
-                }
-                if finished {
-                    outbound = None;
+            () = clipboard_send_turn(
+                clipboard_policy.is_some()
+                    && clipboard.has_outbound_work()
+                    && workers.bulk_out.capacity() > 0
+            ) => {
+                // One wire message per turn from the shared outbox: a newer
+                // copy preempts one in progress, never a chunk of an older one.
+                let step = clipboard
+                    .step_outbound()
+                    .map_err(|_| ConnectSmokeError::Clipboard("frame encoding"))?;
+                if let arcen_media::clipboard::relay::Step::Ready { message, .. } = step {
+                    send_bulk(
+                        &workers.bulk_out,
+                        clipboard_wire_message(message)?,
+                        &cancellation,
+                        &mut close_receiver,
+                    )
+                    .await?;
                 }
             }
             _ = canvas_tick.tick(), if canvas_requested => {
@@ -3782,7 +3901,7 @@ async fn run_session_correlated(
 
 async fn open_websocket(
     options: &ConnectOptions,
-    status_tx: Option<&mpsc::UnboundedSender<SessionEvent>>,
+    status_tx: Option<&PeerEventSender>,
     session_log_id: &CorrelationId,
 ) -> Result<(DirectSessionSocket, Url, ClientFsm), ConnectSmokeError> {
     let transport = resolve_transport(options)
@@ -3833,7 +3952,7 @@ fn map_captured_certificate_error(
 
 async fn open_quic_socket(
     options: &ConnectOptions,
-    status_tx: Option<&mpsc::UnboundedSender<SessionEvent>>,
+    status_tx: Option<&PeerEventSender>,
     session_log_id: Option<&CorrelationId>,
 ) -> Result<DirectQuicSocket, ConnectSmokeError> {
     // Lane refusals, failures and starvation reach the Deck's own log under
@@ -4058,12 +4177,9 @@ async fn open_quic_socket(
     }))
 }
 
-fn publish_reachability_hint(
-    status_tx: Option<&mpsc::UnboundedSender<SessionEvent>>,
-    hint: Option<String>,
-) {
-    if let Some(tx) = status_tx {
-        let _ = tx.send(SessionEvent::ConnectionStatusHint(hint));
+fn publish_reachability_hint(status_tx: Option<&PeerEventSender>, hint: Option<String>) {
+    if let Some(events) = status_tx {
+        events.send_latest(SessionEvent::ConnectionStatusHint(hint));
     }
 }
 
@@ -4360,24 +4476,33 @@ fn explain_untrusted_issuer(
 /// advertised (or advertised an insufficient) `multi_monitor_v1` offer, this
 /// fails the connection attempt with
 /// [`ConnectSmokeError::MultiMonitorUnsupported`] instead of `send_auth`
-/// silently reporting only the primary display — the approved product
-/// decision that Match My Layout must never silently serve a subset of the
-/// requested layout.
+/// silently reporting only the primary display. A host that offers fewer
+/// monitors than the Deck has is asked for its primary and the first others
+/// in roster order, kept in roster order
+/// ([`crate::runtime::multi_monitor::bound_to_offer`]); the returned
+/// [`LayoutRequest`] still names every local monitor, so the served layout
+/// is compared with the whole layout and the Deck's display note names the
+/// monitors left out: a subset is served only when the Deck says so (ADR
+/// 0009, amendment 2026-12-06). `None` when no sidecar is negotiated.
 fn apply_multi_monitor_negotiation(
     response: AuthResponse,
     options: &ConnectOptions,
     auth_request: &AuthRequest,
-) -> Result<AuthResponse, ConnectSmokeError> {
+) -> Result<(AuthResponse, Option<LayoutRequest>), ConnectSmokeError> {
     match &options.multi_monitor_topology {
-        Some(selection) => crate::runtime::multi_monitor::attach_multi_monitor_v1_with_quality(
+        Some(selection) => crate::runtime::multi_monitor::negotiate_multi_monitor_v1(
             response,
             auth_request,
-            &selection.topology,
-            selection.safe_area_policy,
-            &selection.full_color_display_ids,
+            selection,
         )
+        .map(|negotiated| {
+            (
+                negotiated.response,
+                Some(LayoutRequest::Monitors(negotiated.requested)),
+            )
+        })
         .map_err(|error| ConnectSmokeError::MultiMonitorUnsupported(error.to_string())),
-        None => Ok(response),
+        None => Ok((response, None)),
     }
 }
 
@@ -4410,10 +4535,11 @@ where
     response.session_log_id = Some(session_log_id.to_string());
     response.disclaimer_acceptance_sha256 =
         auth_request.disclaimer.as_deref().map(disclaimer_digest);
-    response = apply_multi_monitor_negotiation(response, options, auth_request)?;
-    response = apply_resume_opt_in(response, auth_request, session_auth);
+    let (negotiated, requested_layout) =
+        apply_multi_monitor_negotiation(response, options, auth_request)?;
+    response = apply_resume_opt_in(negotiated, auth_request, session_auth);
     response = response.with_account_switch_v1(options.account_switch.advertises());
-    let layout = LayoutRequest::from_auth_response(&response);
+    let layout = requested_layout.or_else(|| LayoutRequest::from_auth_response(&response));
     submission.clear_sensitive();
     if response.monitors.is_empty() {
         tracing::info!(
@@ -4458,15 +4584,20 @@ fn apply_resume_opt_in(
 /// original attach, fed this resume attempt's own fresh `auth_request`
 /// (carrying the host's current pre-auth multi-monitor-v1 offer). Since
 /// [`apply_multi_monitor_negotiation`]'s embedded `multi_monitor_v1` sidecar
-/// is a deterministic function of only `options`'s frozen, already-UI-scaled
-/// `multi_monitor_topology`/carriers -- never of the offer's own field
-/// values, which gate acceptance only -- this reproduces a byte-equivalent
-/// `AuthMultiMonitorRequestMsg` to the one sent on the original attach for
-/// every case where the resume's own offer still admits it, using the exact
-/// same frozen `ConnectOptions` instance `drive_reconnect` already threads
-/// through unchanged (`self.reconnect_options`'s own `credential_free_clone`).
+/// is a deterministic function of `options`'s frozen, already-UI-scaled
+/// `multi_monitor_topology`/carriers and of the offer's rotations and
+/// `max_monitors`, this reproduces a byte-equivalent
+/// `AuthMultiMonitorRequestMsg` to the one sent on the original attach
+/// whenever the resume meets the same offer, using the exact same frozen
+/// `ConnectOptions` instance `drive_reconnect` already threads through
+/// unchanged (`self.reconnect_options`'s own `credential_free_clone`). A
+/// resume that meets a different offer may ask for a different set of
+/// monitors; the host binds its grant to the whole request
+/// (`arcen_protocol::served_layout::resume_request_digest`), so it refuses
+/// that resume and the Deck signs in afresh, with a fresh decision (ADR
+/// 0009, amendment 2026-12-06, 7).
 ///
-/// If the resume's own `auth_request` no longer advertises a sufficient
+/// If the resume's own `auth_request` no longer advertises a usable
 /// multi-monitor-v1 offer (missing entirely, or now rejects the unchanged
 /// local topology), this propagates
 /// [`ConnectSmokeError::MultiMonitorUnsupported`] instead of ever falling
@@ -4505,7 +4636,9 @@ where
         AuthResponse::resume(&attempt.holder_nonce, &attempt.grant),
         options,
     );
-    response = apply_multi_monitor_negotiation(response, options, auth_request)?;
+    let (negotiated, requested_layout) =
+        apply_multi_monitor_negotiation(response, options, auth_request)?;
+    response = negotiated;
     response.session_log_id = Some(session_log_id.to_string());
     tracing::info!(
         target: crate::log_target::SESSION,
@@ -4519,7 +4652,7 @@ where
         close_receiver,
     )
     .await?;
-    Ok(LayoutRequest::from_auth_response(&response))
+    Ok(requested_layout.or_else(|| LayoutRequest::from_auth_response(&response)))
 }
 
 #[allow(clippy::result_large_err)]
@@ -4819,7 +4952,13 @@ fn auth_response_with_metadata(response: AuthResponse, options: &ConnectOptions)
 }
 
 fn validate_disclaimer(auth_request: &AuthRequest) -> Result<(), ConnectSmokeError> {
-    if let Some(disclaimer) = auth_request.disclaimer.as_deref() {
+    for disclaimer in [
+        auth_request.disclaimer.as_deref(),
+        auth_request.sign_in_disclaimer.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if disclaimer.is_empty() {
             return Err(ConnectSmokeError::InvalidDisclaimer("text is empty"));
         }
@@ -4833,6 +4972,17 @@ fn validate_disclaimer(auth_request: &AuthRequest) -> Result<(), ConnectSmokeErr
         }
     }
     Ok(())
+}
+
+/// The challenge as a sign-in reads it: a host that holds a session a Deck
+/// may resume sends its disclaimer for a sign-in only
+/// (`sign_in_disclaimer`, #625), which a sign-in shows and acknowledges as
+/// it would `disclaimer`. A resume never reads it.
+fn sign_in_challenge(mut auth_request: AuthRequest) -> AuthRequest {
+    if auth_request.disclaimer.is_none() {
+        auth_request.disclaimer = auth_request.sign_in_disclaimer.take();
+    }
+    auth_request
 }
 
 fn disclaimer_digest(text: &str) -> String {
@@ -5336,24 +5486,19 @@ fn negotiate_clipboard(
         return None;
     }
     let policy = hello.clipboard?;
-    let validated = media_policy(policy)?;
-    if !policy.is_v1()
-        || matches!(
-            validated.direction,
-            arcen_media::clipboard::ClipboardDirection::Disabled
-        )
-    {
-        return None;
-    }
+    deck_negotiation(policy)?;
     Some(policy)
 }
 
 /// The host abandoned a clipboard transfer (ADR 0014: its bulk stream had
-/// no room): discard what arrived of it and say so.
+/// no room): discard what arrived of it and say so, only when the notice
+/// cost the user a copy: partial data was discarded, or the transfer had not
+/// started here and will now be refused. A repeated or stale notice says
+/// nothing.
 fn handle_clipboard_transfer_failed(
     value: &Value,
     reassembler: Option<&mut arcen_protocol::clipboard::ClipboardReassembler>,
-    events: &mpsc::UnboundedSender<SessionEvent>,
+    events: &PeerEventSender,
 ) {
     let Ok(failed) = serde_json::from_value::<arcen_protocol::messages::ClipboardTransferFailedMsg>(
         value.clone(),
@@ -5363,17 +5508,24 @@ fn handle_clipboard_transfer_failed(
     // The notice (control lane) has no order with the transfer's offer and
     // chunks (bulk lane): only that transfer is scrubbed, a newer one is left
     // alone, and a late offer for it is refused as stale.
-    let discarded = reassembler.is_some_and(|reassembler| reassembler.abandon(failed.sequence));
+    let Some(reassembler) = reassembler else {
+        return;
+    };
+    let unseen = failed.sequence > reassembler.latest_sequence();
+    let discarded = reassembler.abandon(failed.sequence);
     tracing::warn!(
         target: crate::log_target::TRANSPORT,
         sequence = failed.sequence,
         reason = ?failed.reason,
         discarded,
+        unseen,
         "host abandoned a clipboard transfer"
     );
-    let _ = events.send(SessionEvent::ConnectionStatusHint(Some(
-        "A clipboard copy from the host could not be delivered".to_owned(),
-    )));
+    if discarded || unseen {
+        events.send_latest(SessionEvent::ConnectionStatusHint(Some(
+            "A clipboard copy from the host could not be delivered".to_owned(),
+        )));
+    }
 }
 
 fn handle_clipboard_offer(
@@ -5392,23 +5544,21 @@ fn handle_clipboard_offer(
         );
         return;
     };
-    let Some(policy) = media_policy(wire_policy) else {
+    let Some(negotiation) = deck_negotiation(wire_policy) else {
         return;
     };
-    if policy
-        .check_size(
-            arcen_media::clipboard::ClipboardFlow::HostToClient,
-            clipboard_media_kind(offer.kind),
-            usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
-        )
-        .is_err()
-    {
+    if let Err(error) = arcen_media::clipboard::relay::admit_size(
+        negotiation,
+        arcen_media::clipboard::ClipboardFlow::HostToClient,
+        offer.kind.into(),
+        usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
+    ) {
         tracing::warn!(
             target: crate::log_target::TRANSPORT,
             sequence = offer.sequence,
             kind = ?offer.kind,
             size = offer.size_bytes,
-            reason = "policy",
+            reason = error.token(),
             "rejected clipboard offer"
         );
         return;
@@ -5442,23 +5592,21 @@ fn handle_clipboard_chunk(
         );
         return;
     };
-    let Some(policy) = media_policy(wire_policy) else {
+    let Some(negotiation) = deck_negotiation(wire_policy) else {
         return;
     };
-    if policy
-        .check_size(
-            arcen_media::clipboard::ClipboardFlow::HostToClient,
-            clipboard_media_kind(header.kind),
-            usize::try_from(header.total_size).unwrap_or(usize::MAX),
-        )
-        .is_err()
-    {
+    if let Err(error) = arcen_media::clipboard::relay::admit_size(
+        negotiation,
+        arcen_media::clipboard::ClipboardFlow::HostToClient,
+        header.kind.into(),
+        usize::try_from(header.total_size).unwrap_or(usize::MAX),
+    ) {
         tracing::warn!(
             target: crate::log_target::TRANSPORT,
             sequence = header.sequence,
             kind = ?header.kind,
             size = header.total_size,
-            reason = "policy",
+            reason = error.token(),
             "rejected clipboard chunk"
         );
         reassembler.abort();
@@ -5480,51 +5628,52 @@ fn handle_clipboard_chunk(
             return;
         }
     };
-    if !validate_completed_clipboard(&completed, policy) {
-        return;
-    }
-    if let Some(item) = ClipboardItem::new(
-        completed.sequence,
-        completed.kind,
-        completed.take_bytes(),
-        completed.truncated,
-    ) {
-        let _ = session.queue_inbound(item);
+    // A host copy marked truncated is taken as its prefix: Piers never send
+    // one, but the 0.23.2 Windows Pier did. Text is checked here (a UTF-8
+    // scan); an image only passes the cheap checks here, and its PNG decode
+    // runs on the session's image checker (#716), never on this loop.
+    let kind: arcen_media::clipboard::ClipboardKind = completed.kind.into();
+    let queued = match kind {
+        arcen_media::clipboard::ClipboardKind::TextUtf8 => ReceivedHostItem::checked(
+            negotiation,
+            completed.sequence,
+            kind,
+            completed.take_bytes(),
+            completed.truncated,
+        )
+        .map(|item| session.queue_inbound(item)),
+        arcen_media::clipboard::ClipboardKind::ImagePng => {
+            arcen_media::clipboard::check::Admitted::admit_received(
+                negotiation,
+                completed.sequence,
+                kind,
+                completed.take_bytes(),
+                completed.truncated,
+            )
+            .map(|admitted| session.queue_inbound_image(admitted))
+        }
+    };
+    if let Err(error) = queued {
+        tracing::warn!(
+            target: crate::log_target::TRANSPORT,
+            sequence = completed.sequence,
+            kind = ?completed.kind,
+            reason = error.token(),
+            "rejected clipboard item"
+        );
     }
 }
 
-fn validate_completed_clipboard(
-    completed: &arcen_protocol::clipboard::CompletedClipboardData,
-    policy: arcen_media::clipboard::ClipboardPolicy,
-) -> bool {
-    if policy
-        .check_size(
-            arcen_media::clipboard::ClipboardFlow::HostToClient,
-            clipboard_media_kind(completed.kind),
-            completed.bytes.len(),
-        )
-        .is_err()
-    {
-        return false;
-    }
-    match completed.kind {
-        ClipboardContentKind::TextUtf8 => std::str::from_utf8(&completed.bytes).is_ok(),
-        ClipboardContentKind::ImagePng => arcen_media::clipboard::validate_png(
-            &completed.bytes,
-            arcen_media::clipboard::ImageLimits {
-                max_encoded_bytes: policy.max_bytes,
-                ..arcen_media::clipboard::ImageLimits::default()
-            },
-        )
-        .is_ok(),
-    }
-}
-
-fn clipboard_media_kind(kind: ClipboardContentKind) -> arcen_media::clipboard::ClipboardKind {
-    match kind {
-        ClipboardContentKind::TextUtf8 => arcen_media::clipboard::ClipboardKind::TextUtf8,
-        ClipboardContentKind::ImagePng => arcen_media::clipboard::ClipboardKind::ImagePng,
-    }
+/// Maps one shared clipboard wire message onto this transport.
+fn clipboard_wire_message(
+    message: arcen_protocol::clipboard::ClipboardWireMessage,
+) -> Result<Message, ConnectSmokeError> {
+    Ok(match message {
+        arcen_protocol::clipboard::ClipboardWireMessage::Offer(offer) => {
+            Message::Text(serde_json::to_string(&offer)?)
+        }
+        arcen_protocol::clipboard::ClipboardWireMessage::Chunk(frame) => Message::Binary(frame),
+    })
 }
 
 async fn clipboard_send_turn(ready: bool) {
@@ -5532,85 +5681,6 @@ async fn clipboard_send_turn(ready: bool) {
         tokio::task::yield_now().await;
     } else {
         std::future::pending::<()>().await;
-    }
-}
-
-struct OutboundClipboardTransfer {
-    item: ClipboardItem,
-    offer_sent: bool,
-    offset: usize,
-}
-
-impl OutboundClipboardTransfer {
-    fn new(item: ClipboardItem, wire_policy: ClipboardPolicyMsg) -> Option<Self> {
-        let policy = media_policy(wire_policy)?;
-        policy
-            .check_size(
-                arcen_media::clipboard::ClipboardFlow::ClientToHost,
-                clipboard_media_kind(item.kind),
-                item.bytes.len(),
-            )
-            .ok()?;
-        let valid = match item.kind {
-            ClipboardContentKind::TextUtf8 => std::str::from_utf8(&item.bytes).is_ok(),
-            ClipboardContentKind::ImagePng => arcen_media::clipboard::validate_png(
-                &item.bytes,
-                arcen_media::clipboard::ImageLimits {
-                    max_encoded_bytes: policy.max_bytes,
-                    ..arcen_media::clipboard::ImageLimits::default()
-                },
-            )
-            .is_ok(),
-        };
-        valid.then_some(Self {
-            item,
-            offer_sent: false,
-            offset: 0,
-        })
-    }
-
-    const fn sequence(&self) -> u64 {
-        self.item.sequence
-    }
-
-    fn next_message(&mut self) -> Result<Message, ConnectSmokeError> {
-        if !self.offer_sent {
-            self.offer_sent = true;
-            let size_bytes = u32::try_from(self.item.bytes.len())
-                .map_err(|_| ConnectSmokeError::Clipboard("payload size"))?;
-            let offer = ClipboardDataMsg::new(
-                self.item.sequence,
-                self.item.kind,
-                size_bytes,
-                self.item.truncated,
-            );
-            return Ok(Message::Text(serde_json::to_string(&offer)?));
-        }
-        let end = self
-            .offset
-            .checked_add(CLIPBOARD_CHUNK_PAYLOAD_BYTES)
-            .unwrap_or(self.item.bytes.len())
-            .min(self.item.bytes.len());
-        let total_size = u32::try_from(self.item.bytes.len())
-            .map_err(|_| ConnectSmokeError::Clipboard("payload size"))?;
-        let offset =
-            u32::try_from(self.offset).map_err(|_| ConnectSmokeError::Clipboard("offset"))?;
-        let frame = encode_clipboard_chunk(
-            ClipboardChunkHeader {
-                kind: self.item.kind,
-                sequence: self.item.sequence,
-                total_size,
-                offset,
-            },
-            &self.item.bytes[self.offset..end],
-        )
-        .map_err(|_| ConnectSmokeError::Clipboard("frame encoding"))?;
-        self.offset = end;
-        Ok(Message::Binary(frame))
-    }
-
-    const fn is_finished(&self) -> bool {
-        self.offer_sent && self.offset == self.item.bytes.len()
     }
 }
 
@@ -6591,6 +6661,7 @@ fn classify_disconnect_at(error: &ConnectSmokeError, observed_at: Instant) -> Se
         | ConnectSmokeError::UnexpectedFirstMessage(_)
         | ConnectSmokeError::NonTextMessage
         | ConnectSmokeError::ControlMessageTooLarge { .. }
+        | ConnectSmokeError::HostMessagesOverflow { .. }
         | ConnectSmokeError::ResumeProtocol(_)
         | ConnectSmokeError::AccountSwitchProtocol(_)
         | ConnectSmokeError::Microphone(_)
@@ -6686,6 +6757,22 @@ where
     answer
 }
 
+/// The host's `auth_result`, read as a relaying Pier service reads it
+/// (shared `read_auth_result`): an answer of another type is the wrong
+/// frame, never a sign-in.
+fn read_auth_answer(answer: Value) -> Result<AuthResult, ConnectSmokeError> {
+    arcen_protocol::messages::auth_result_from_value(answer).map_err(|refusal| match refusal {
+        arcen_protocol::messages::AuthResultRefusal::AnotherMessage(kind) => {
+            ConnectSmokeError::UnexpectedFirstMessage(
+                kind.unwrap_or_else(|| "<missing>".to_owned()),
+            )
+        }
+        arcen_protocol::messages::AuthResultRefusal::Malformed(error) => {
+            ConnectSmokeError::Json(error)
+        }
+    })
+}
+
 pub async fn recv_json<S>(ws: &mut S, wait: Duration) -> Result<Value, ConnectSmokeError>
 where
     S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -6766,6 +6853,9 @@ mod tests {
     }
 
     use super::*;
+    use crate::runtime::clipboard_session::ClipboardItem;
+    use arcen_protocol::messages::ClipboardContentKind;
+    use arcen_protocol::wire::CLIPBOARD_CHUNK_PAYLOAD_BYTES;
 
     /// The UI recognises this failure by prefix in order to offer an inline
     /// recovery instead of leaving the user at a dead-end error (the
@@ -7197,7 +7287,7 @@ mod tests {
 
         // What `send_auth` itself would produce on the *initial* attach,
         // using the identical shared `apply_multi_monitor_negotiation` core.
-        let initial = apply_multi_monitor_negotiation(
+        let (initial, _) = apply_multi_monitor_negotiation(
             AuthResponse::password("user", "pass"),
             &options,
             &auth_request,
@@ -7304,12 +7394,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_resume_auth_fails_closed_when_the_resume_offer_no_longer_covers_the_negotiated_topology()
-     {
-        // The resume-time offer is present but has shrunk below the
-        // originally negotiated monitor count -- still a clean resume
-        // failure (never a silent downgrade to a subset of the committed
-        // roster).
+    async fn a_resume_against_a_smaller_offer_asks_for_a_request_its_grant_does_not_cover() {
+        // The resume-time offer has shrunk below the originally negotiated
+        // monitor count. The Deck asks for the monitors it offers, but that
+        // is a different request from the one the grant was bound to, so
+        // the host refuses the resume and the Deck signs in afresh: never a
+        // resumed session quietly reduced to a subset.
         let mut options = transport_test_options();
         options.multi_monitor_topology = Some(
             crate::runtime::multi_monitor::RequestedMultiMonitorSelection {
@@ -7318,40 +7408,52 @@ mod tests {
                 full_color_display_ids: Vec::new(),
             },
         );
-        let auth_request = multi_monitor_test_auth_request()
-            .with_multi_monitor_v1_offer(
-                arcen_protocol::messages::AuthMultiMonitorOfferMsg::new(
-                    2,
-                    vec![arcen_protocol::messages::RotationMsg::Degrees0],
-                    vec![arcen_protocol::messages::MultiMonitorCarrierMsg::MuxedReliableStream],
+        let offering = |max_monitors| {
+            multi_monitor_test_auth_request()
+                .with_multi_monitor_v1_offer(
+                    arcen_protocol::messages::AuthMultiMonitorOfferMsg::new(
+                        max_monitors,
+                        vec![arcen_protocol::messages::RotationMsg::Degrees0],
+                        vec![arcen_protocol::messages::MultiMonitorCarrierMsg::MuxedReliableStream],
+                    )
+                    .expect("valid offer"),
                 )
-                .expect("valid offer"),
-            )
-            .expect("offer attaches");
+                .expect("offer attaches")
+        };
         let session_auth = SessionAuth::Resume(resume_test_attempt());
-        let (mut sink, sent) = collecting_sink();
         let session_log_id = CorrelationId::from_uuid_v4_bytes([5; 16]);
+        let mut asked = Vec::new();
+        for max_monitors in [4, 2] {
+            let (mut sink, sent) = collecting_sink();
+            let layout = send_resume_auth(
+                &mut sink,
+                &options,
+                &session_auth,
+                &offering(max_monitors),
+                &session_log_id,
+                None,
+                None,
+            )
+            .await
+            .expect("the resume asks for the monitors the offer allows");
+            assert_eq!(layout.map(|layout| layout.display_count()), Some(4));
+            asked.push(sole_sent_auth_response(&sent));
+        }
 
-        let error = send_resume_auth(
-            &mut sink,
-            &options,
-            &session_auth,
-            &auth_request,
-            &session_log_id,
-            None,
-            None,
-        )
-        .await
-        .expect_err("a since-shrunk resume-time offer must fail the resume cleanly");
-
-        assert!(matches!(
-            error,
-            ConnectSmokeError::MultiMonitorUnsupported(_)
-        ));
-        assert!(
-            sent.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
+        let count = |response: &AuthResponse| {
+            response
+                .multi_monitor_v1
+                .as_ref()
+                .expect("negotiated")
+                .requested_topology()
+                .monitors()
+                .len()
+        };
+        assert_eq!((count(&asked[0]), count(&asked[1])), (4, 2));
+        assert_ne!(
+            arcen_protocol::served_layout::resume_request_digest(&asked[1]).unwrap(),
+            arcen_protocol::served_layout::resume_request_digest(&asked[0]).unwrap(),
+            "the host must see a request other than the one its grant was bound to",
         );
     }
 
@@ -7398,6 +7500,7 @@ mod tests {
             salt: String::new(),
             auth_mode: None,
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         }
     }
@@ -7411,8 +7514,10 @@ mod tests {
         assert!(options.multi_monitor_topology.is_none());
         let auth_request = multi_monitor_test_auth_request();
         let response = AuthResponse::password("user", "pass");
-        let unchanged = apply_multi_monitor_negotiation(response.clone(), &options, &auth_request)
-            .expect("no-op negotiation cannot fail");
+        let (unchanged, layout) =
+            apply_multi_monitor_negotiation(response.clone(), &options, &auth_request)
+                .expect("no-op negotiation cannot fail");
+        assert_eq!(layout, None);
         assert_eq!(unchanged.displays_mode, response.displays_mode);
         assert_eq!(unchanged.monitors, response.monitors);
         assert!(unchanged.multi_monitor_v1.is_none());
@@ -7444,10 +7549,11 @@ mod tests {
     }
 
     #[test]
-    fn multi_monitor_negotiation_fails_closed_when_the_offer_is_insufficient() {
-        // The host offered multi-monitor-v1 but capped it below the local
-        // display count: still a hard failure, never a silent downgrade to a
-        // subset of the requested layout.
+    fn a_smaller_offer_is_asked_for_what_it_offers_and_compared_with_the_whole_layout() {
+        // The host offers two of the Deck's four monitors: the Deck asks for
+        // its primary and the next one in its roster, never above the offer,
+        // and compares the served layout with all four, so the two left out
+        // are named in its display note rather than served silently.
         let mut options = transport_test_options();
         options.multi_monitor_topology = Some(
             crate::runtime::multi_monitor::RequestedMultiMonitorSelection {
@@ -7468,12 +7574,18 @@ mod tests {
             .expect("offer attaches");
         let response = AuthResponse::password("user", "pass");
 
-        let error = apply_multi_monitor_negotiation(response, &options, &auth_request)
-            .expect_err("an offer below the local display count must still fail");
-        assert!(matches!(
-            error,
-            ConnectSmokeError::MultiMonitorUnsupported(_)
-        ));
+        let (negotiated, layout) =
+            apply_multi_monitor_negotiation(response, &options, &auth_request)
+                .expect("an offer below the local display count asks for what it offers");
+        let asked = negotiated.multi_monitor_v1.as_ref().expect("a sidecar");
+        assert_eq!(asked.requested_topology().monitors().len(), 2);
+        assert!(asked.requested_topology().primary().is_primary);
+        assert_eq!(
+            negotiated.monitors.len(),
+            2,
+            "the legacy roster follows the sidecar"
+        );
+        assert_eq!(layout.map(|layout| layout.display_count()), Some(4));
     }
 
     #[test]
@@ -7498,8 +7610,14 @@ mod tests {
             .expect("offer attaches");
         let response = AuthResponse::password("user", "pass");
 
-        let negotiated = apply_multi_monitor_negotiation(response, &options, &auth_request)
-            .expect("a sufficient host offer must succeed");
+        let (negotiated, layout) =
+            apply_multi_monitor_negotiation(response, &options, &auth_request)
+                .expect("a sufficient host offer must succeed");
+        assert_eq!(
+            layout,
+            LayoutRequest::from_auth_response(&negotiated),
+            "an offer that covers the layout is compared with exactly what was sent",
+        );
         assert_eq!(negotiated.displays_mode, "match_layout");
         assert_eq!(negotiated.monitors.len(), 4);
         assert!(negotiated.multi_monitor_v1.is_some());
@@ -7994,6 +8112,27 @@ mod tests {
             fields.as_map().get("reconnects"),
             Some(&FieldValue::Integer(1))
         );
+    }
+
+    #[test]
+    fn a_disabled_result_is_the_pier_stopping_the_microphone_not_a_renegotiation() {
+        // Every Pier stops a microphone mid-session with a disabled result;
+        // the Deck records it as the Pier's stop, as it does a legacy
+        // `microphone_stream_stop`.
+        let stop = arcen_protocol::messages::PierMicrophoneStop::Discontinuity.deck_message();
+        assert_eq!(microphone_result_stop_reason(stop.enabled), "host_stopped");
+        assert_eq!(microphone_result_stop_reason(true), "renegotiated");
+    }
+
+    #[test]
+    fn a_pier_stop_ends_only_the_microphone_it_names() {
+        let stop = MicrophoneStreamStopMsg::new(17, MicrophoneStreamReason::CaptureFailure);
+        assert!(host_microphone_stop_applies(&stop, Some(17), None));
+        assert!(host_microphone_stop_applies(&stop, None, Some(17)));
+        assert!(!host_microphone_stop_applies(&stop, Some(18), Some(19)));
+        assert!(!host_microphone_stop_applies(&stop, None, None));
+        let not_a_stop = MicrophoneStreamStopMsg::new(17, MicrophoneStreamReason::Enabled);
+        assert!(!host_microphone_stop_applies(&not_a_stop, Some(17), None));
     }
 
     #[test]
@@ -8593,6 +8732,7 @@ mod tests {
             salt: String::new(),
             auth_mode: Some("pam".to_string()),
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         }
     }
@@ -8608,6 +8748,32 @@ mod tests {
             error_code: None,
             session_setup_failed: false,
         }
+    }
+
+    /// b1 re-review R3-11: the Deck reads the host's answer to the
+    /// sign-in as a relaying Pier service does: only an `auth_result` is
+    /// one, and another message with a `success` field is the wrong frame.
+    #[test]
+    fn only_an_auth_result_answers_the_sign_in() {
+        let accepted = read_auth_answer(serde_json::json!({"type": AUTH_RESULT, "success": true}))
+            .expect("an auth_result");
+        assert!(accepted.success);
+        for (other, kind) in [
+            (
+                serde_json::json!({"type": "health_stats", "success": true}),
+                "health_stats",
+            ),
+            (serde_json::json!({"success": true}), "<missing>"),
+        ] {
+            assert!(matches!(
+                read_auth_answer(other),
+                Err(ConnectSmokeError::UnexpectedFirstMessage(read)) if read == kind
+            ));
+        }
+        assert!(matches!(
+            read_auth_answer(serde_json::json!({"type": AUTH_RESULT, "success": "true"})),
+            Err(ConnectSmokeError::Json(_))
+        ));
     }
 
     #[test]
@@ -9438,20 +9604,48 @@ mod tests {
                 false,
             ))
             .unwrap();
-        let (events, mut hints) = mpsc::unbounded_channel();
+        let (_, events, mut hints) = crate::runtime::session_events::session_events();
         handle_clipboard_transfer_failed(&transfer_failed(5), Some(&mut reassembler), &events);
         assert_eq!(reassembler.in_flight_sequence(), Some(6));
+        // Copy 5 was superseded before it began here: nothing was lost now.
+        assert!(hints.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_flood_of_clipboard_failure_notices_leaves_at_most_one_hint_waiting() {
+        let mut reassembler = arcen_protocol::clipboard::ClipboardReassembler::new(1024).unwrap();
+        let (_, events, mut hints) = crate::runtime::session_events::session_events();
+        // The same notice again and again, then ever newer ones.
+        for _ in 0..10_000 {
+            handle_clipboard_transfer_failed(&transfer_failed(3), Some(&mut reassembler), &events);
+        }
+        for sequence in 4..10_000 {
+            handle_clipboard_transfer_failed(
+                &transfer_failed(sequence),
+                Some(&mut reassembler),
+                &events,
+            );
+        }
         assert!(matches!(
             hints.try_recv(),
             Ok(SessionEvent::ConnectionStatusHint(Some(_)))
         ));
+        assert!(
+            hints.try_recv().is_err(),
+            "one hint waited, however many notices"
+        );
     }
 
     #[test]
     fn a_clipboard_failure_notice_ahead_of_its_offer_refuses_the_offer() {
         let mut reassembler = arcen_protocol::clipboard::ClipboardReassembler::new(1024).unwrap();
-        let (events, _hints) = mpsc::unbounded_channel();
+        let (_, events, mut hints) = crate::runtime::session_events::session_events();
         handle_clipboard_transfer_failed(&transfer_failed(7), Some(&mut reassembler), &events);
+        // The copy will be refused when its offer arrives: say so now.
+        assert!(matches!(
+            hints.try_recv(),
+            Ok(SessionEvent::ConnectionStatusHint(Some(_)))
+        ));
         assert_eq!(
             reassembler.begin(ClipboardDataMsg::new(
                 7,
@@ -9606,24 +9800,130 @@ mod tests {
         assert!(negotiate_clipboard(&server, true).is_none());
     }
 
+    /// The 0.23.2 Windows Pier sent host text above the cap as a UTF-8
+    /// prefix marked truncated. Piers no longer do, but a Deck still takes
+    /// it from one.
     #[test]
-    fn outbound_clipboard_schedules_offer_then_one_chunk_per_turn() {
+    fn a_truncated_host_copy_from_a_0_23_2_pier_reaches_the_deck_clipboard() {
         let policy = ClipboardPolicyMsg {
             protocol_version: CLIPBOARD_PROTOCOL_VERSION,
             direction: arcen_protocol::messages::ClipboardDirectionMsg::Both,
             content: arcen_protocol::messages::ClipboardContentMsg::All,
-            max_bytes: u32::try_from(CLIPBOARD_CHUNK_PAYLOAD_BYTES + 1).unwrap(),
+            max_bytes: 10,
         };
-        let item = ClipboardItem::new(
+        let session = ClipboardSession::new();
+        session.set_policy(Some(policy));
+        let mut reassembler = arcen_protocol::clipboard::ClipboardReassembler::new(10).unwrap();
+        // Three of four CJK characters: the prefix that fits ten bytes.
+        let prefix = "\u{6f22}\u{5b57}\u{6f22}".as_bytes().to_vec();
+        let transfer = arcen_protocol::clipboard::ClipboardTransfer::new(
+            7,
+            arcen_protocol::messages::ClipboardContentKind::TextUtf8,
+            prefix.clone(),
+        )
+        .unwrap()
+        .with_truncated(true);
+        handle_clipboard_offer(
+            serde_json::to_value(transfer.offer()).unwrap(),
+            Some(policy),
+            Some(&mut reassembler),
+        );
+        for chunk in transfer.chunks().unwrap() {
+            handle_clipboard_chunk(&chunk, Some(policy), Some(&mut reassembler), &session);
+        }
+        let item = session.take_inbound().expect("the prefix reaches the Deck");
+        assert_eq!(item.sequence(), 7);
+        assert_eq!(item.bytes(), prefix.as_slice());
+        assert!(item.truncated());
+    }
+
+    /// #716: a host image is only admitted on the session loop; its PNG
+    /// decode runs on the session's image checker, and the clipboard's
+    /// thread collects the checked item. On main the loop decoded it and the
+    /// item was in the inbound slot at once.
+    #[test]
+    fn a_host_image_is_decoded_on_the_checker_not_the_session_loop() {
+        use crate::runtime::clipboard_session::tests::PNG_1X1;
+        let policy = ClipboardPolicyMsg {
+            protocol_version: CLIPBOARD_PROTOCOL_VERSION,
+            direction: arcen_protocol::messages::ClipboardDirectionMsg::Both,
+            content: arcen_protocol::messages::ClipboardContentMsg::All,
+            max_bytes: 1024,
+        };
+        let session = ClipboardSession::new();
+        session.set_policy(Some(policy));
+        let deliver = |sequence: u64, bytes: &[u8]| {
+            let mut reassembler =
+                arcen_protocol::clipboard::ClipboardReassembler::new(1024).unwrap();
+            let transfer = arcen_protocol::clipboard::ClipboardTransfer::new(
+                sequence,
+                arcen_protocol::messages::ClipboardContentKind::ImagePng,
+                bytes.to_vec(),
+            )
+            .unwrap();
+            handle_clipboard_offer(
+                serde_json::to_value(transfer.offer()).unwrap(),
+                Some(policy),
+                Some(&mut reassembler),
+            );
+            for chunk in transfer.chunks().unwrap() {
+                handle_clipboard_chunk(&chunk, Some(policy), Some(&mut reassembler), &session);
+            }
+        };
+        let collected = |session: &ClipboardSession| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                session.collect_checked_inbound();
+                if let Some(item) = session.take_inbound() {
+                    return Some(item);
+                }
+                if std::time::Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        deliver(4, b"not a png at all");
+        deliver(5, PNG_1X1);
+        assert!(
+            session.take_inbound().is_none(),
+            "decoded on the session loop"
+        );
+        let item = collected(&session).expect("checked off the loop");
+        assert_eq!((item.sequence(), item.bytes()), (5, PNG_1X1));
+        // The malformed image was refused by the checker, or replaced by
+        // the newer one before it was checked: never written.
+        session.collect_checked_inbound();
+        assert!(session.take_inbound().is_none());
+    }
+
+    #[test]
+    fn outbound_clipboard_schedules_offer_then_one_chunk_per_turn() {
+        let session = ClipboardSession::new();
+        session.set_policy(Some(ClipboardPolicyMsg {
+            protocol_version: CLIPBOARD_PROTOCOL_VERSION,
+            direction: arcen_protocol::messages::ClipboardDirectionMsg::Both,
+            content: arcen_protocol::messages::ClipboardContentMsg::All,
+            max_bytes: u32::try_from(CLIPBOARD_CHUNK_PAYLOAD_BYTES + 1).unwrap(),
+        }));
+        let item = ClipboardItem::checked(
+            session.negotiation().unwrap(),
+            arcen_media::clipboard::ClipboardFlow::ClientToHost,
             4,
-            ClipboardContentKind::TextUtf8,
+            arcen_media::clipboard::ClipboardKind::TextUtf8,
             vec![b'x'; CLIPBOARD_CHUNK_PAYLOAD_BYTES + 1],
             false,
         )
         .unwrap();
-        let mut transfer = OutboundClipboardTransfer::new(item, policy).unwrap();
-        assert!(matches!(transfer.next_message().unwrap(), Message::Text(_)));
-        let Message::Binary(first) = transfer.next_message().unwrap() else {
+        assert!(session.queue_outbound(item));
+        let turn = || match session.step_outbound().unwrap() {
+            arcen_media::clipboard::relay::Step::Ready { message, .. } => {
+                clipboard_wire_message(message).unwrap()
+            }
+            other => panic!("expected a message, got {other:?}"),
+        };
+        assert!(matches!(turn(), Message::Text(_)));
+        let Message::Binary(first) = turn() else {
             panic!("first payload turn must be binary");
         };
         assert_eq!(
@@ -9637,12 +9937,12 @@ mod tests {
                 .len(),
             arcen_protocol::CHUNK_BYTES
         );
-        assert!(!transfer.is_finished());
-        let Message::Binary(second) = transfer.next_message().unwrap() else {
+        assert!(session.has_outbound_work());
+        let Message::Binary(second) = turn() else {
             panic!("second payload turn must be binary");
         };
         assert_eq!(second.len(), arcen_protocol::CLIPBOARD_HEADER_SIZE + 1);
-        assert!(transfer.is_finished());
+        assert!(!session.has_outbound_work());
     }
 
     #[test]
@@ -9739,6 +10039,50 @@ mod tests {
     fn rejects_oversized_control_before_json_allocation() {
         assert!(control_size_allowed(MAX_INCOMING_CONTROL_SIZE));
         assert!(!control_size_allowed(MAX_INCOMING_CONTROL_SIZE + 1));
+    }
+
+    /// A host holding a session a Deck may resume sends its disclaimer for
+    /// a sign-in only (#625): a sign-in shows and acknowledges it, a resume
+    /// is not refused for it, and it is validated like `disclaimer`.
+    #[test]
+    fn a_sign_in_disclaimer_is_shown_to_a_sign_in_and_ignored_by_a_resume() {
+        let held: AuthRequest = serde_json::from_value(serde_json::json!({
+            "type": AUTH_REQUEST,
+            "auth_methods": ["pam", "resume"],
+            "challenge": "",
+            "salt": "",
+            "auth_mode": "pam",
+            "sign_in_disclaimer": "Authorized use only."
+        }))
+        .unwrap();
+        assert!(validate_disclaimer(&held).is_ok());
+        assert!(validate_resume_request(&held).is_ok());
+
+        let sign_in = sign_in_challenge(held);
+        assert_eq!(sign_in.disclaimer.as_deref(), Some("Authorized use only."));
+        assert!(sign_in.sign_in_disclaimer.is_none());
+
+        let shown = AuthRequest {
+            disclaimer: Some("Shown".to_owned()),
+            sign_in_disclaimer: Some("Other".to_owned()),
+            ..sign_in.clone()
+        };
+        assert_eq!(
+            sign_in_challenge(shown).disclaimer.as_deref(),
+            Some("Shown")
+        );
+
+        let invalid = AuthRequest {
+            disclaimer: None,
+            sign_in_disclaimer: Some("Authorized use only.\n".to_owned()),
+            ..sign_in
+        };
+        assert!(matches!(
+            validate_disclaimer(&invalid),
+            Err(ConnectSmokeError::InvalidDisclaimer(
+                "text contains control characters"
+            ))
+        ));
     }
 
     #[test]

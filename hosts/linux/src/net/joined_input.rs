@@ -19,8 +19,10 @@
 //!   still in front every [`IN_FRONT_POLL`]; a lapse shuts the devices' gate
 //!   at once (nothing is injected, not even releases), held input is
 //!   released when the proof holds again within `JOINED_INPUT_GRACE`, and
-//!   otherwise the attachment ends with a reason the Deck shows. A withdrawn
-//!   pen stays withdrawn and the Deck is told.
+//!   otherwise the attachment ends with a reason the Deck shows. The pen
+//!   gets the same grace; past it the pen is withdrawn (the Deck is told)
+//!   and its device made anew behind the shut gate, and the Deck gets Tablet
+//!   support back once that device is proved.
 //!
 //! Glue only: the decisions are shared.
 
@@ -85,6 +87,8 @@ impl JoinedInputPlan {
 pub(crate) enum JoinedInputEvent {
     /// The pen was withdrawn; the Deck is told (Tablet support stops).
     PenWithdrawn(JoinedDeviceGap),
+    /// The withdrawn pen is proved again; the Deck is told (it resumes).
+    PenRestored,
     /// Keyboard and pointer input could not be kept to the desktop: end the
     /// attachment with this reason.
     End(String),
@@ -365,16 +369,34 @@ async fn apply(
                     tracing::warn!(target: INPUT, %error, "held input not released after the proof held again");
                 }
             }
+        } else if step.release_pen {
+            // Only the pen lapsed: keys and buttons the Deck holds stay held.
+            if let Some(PierInput::Uinput(controller)) = input.as_mut() {
+                if let Err(error) = controller.reset_pen_held() {
+                    tracing::warn!(target: INPUT, %error, "held pen state not released after its proof held again");
+                }
+            }
         }
         if step.pen_withdrawn.is_some() {
+            plan.devices
+                .retain(|(role, _)| *role != VirtualInputRole::TabletPen);
             // Destroying the device releases whatever it held to its
             // readers (release events reach nobody harmful) and takes it
             // from any reader that should not have it.
             if let Some(PierInput::Uinput(controller)) = input.as_mut() {
                 controller.release_tablet_device();
+                // Made behind the gate, which stays shut for the pen until
+                // the new device's own proof holds; each recheck reads its
+                // nodes afresh.
+                if step.pen_remade {
+                    match controller.restore_tablet_device() {
+                        Ok(()) => plan.devices.push((VirtualInputRole::TabletPen, Vec::new())),
+                        Err(error) => {
+                            tracing::warn!(target: INPUT, %error, "the typed pen device could not be made anew")
+                        }
+                    }
+                }
             }
-            plan.devices
-                .retain(|(role, _)| *role != VirtualInputRole::TabletPen);
         }
     }
     if let Some((role, gap)) = step.lapsed.as_ref() {
@@ -393,8 +415,12 @@ async fn apply(
         );
     }
     if let Some(gap) = step.pen_withdrawn {
-        tracing::warn!(target: INPUT, %gap, "the typed pen is withdrawn for the rest of the attachment");
+        tracing::warn!(target: INPUT, %gap, remade = step.pen_remade, "the typed pen stayed unproved past the grace and is withdrawn");
         let _ = events.send(JoinedInputEvent::PenWithdrawn(gap)).await;
+    }
+    if step.pen_restored {
+        tracing::info!(target: INPUT, "the typed pen is proved to reach this desktop alone again");
+        let _ = events.send(JoinedInputEvent::PenRestored).await;
     }
     if let Some(gap) = step.end {
         tracing::warn!(
@@ -1067,5 +1093,105 @@ mod tests {
         assert!(released.contains(&(30, 0)), "KEY_A up on recovery");
         drop(input);
         drop(rule);
+    }
+
+    /// The watch's glue for the pen (#949): a withdrawal drops the pen from
+    /// what is proved and tells the Deck, a restored pen tells it Tablet
+    /// support is back, and the pen's gate follows the shared guard.
+    #[tokio::test]
+    async fn pen_steps_reach_the_deck_and_the_gate() {
+        let all = VirtualInputRole::ALL.map(|role| (role, Ok(())));
+        let (guard, _) = JoinedInputGuard::start(&all).unwrap();
+        let mut plan = JoinedInputPlan {
+            guard,
+            gate: Arc::new(JoinedInputGate::new(None)),
+            devices: VirtualInputRole::ALL
+                .map(|role| (role, Vec::new()))
+                .to_vec(),
+            joined: JoinedDesktop {
+                display: 0,
+                session_id: "2".to_owned(),
+                uid: 1000,
+            },
+            reported: BTreeSet::new(),
+        };
+        let input = Mutex::new(None);
+        let (sender, mut events) = mpsc::channel(4);
+        let gap = JoinedDeviceGap::NotInFront;
+        let withdrawn = JoinedInputStep {
+            pen_withdrawn: Some(gap.clone()),
+            pen_remade: true,
+            ..JoinedInputStep::default()
+        };
+        assert!(!apply(&mut plan, withdrawn, &input, &sender).await);
+        assert_eq!(events.try_recv(), Ok(JoinedInputEvent::PenWithdrawn(gap)));
+        // No injector to make the device anew on: nothing is proved for it.
+        assert!(plan
+            .devices
+            .iter()
+            .all(|(role, _)| *role != VirtualInputRole::TabletPen));
+        let restored = JoinedInputStep {
+            pen_restored: true,
+            ..JoinedInputStep::default()
+        };
+        assert!(!apply(&mut plan, restored, &input, &sender).await);
+        assert_eq!(events.try_recv(), Ok(JoinedInputEvent::PenRestored));
+        for role in VirtualInputRole::ALL {
+            assert_eq!(plan.gate.admitted(role), plan.guard.admitted(role));
+        }
+    }
+
+    /// A pen that recovers alone releases only the pen: a button the Deck
+    /// holds stays held (#949 follow-up). Recovery of keyboard and pointers
+    /// releases everything. Writes only releases, to devices no desktop
+    /// claims.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires /dev/uinput; creates isolated virtual devices and writes only releases"]
+    async fn a_pen_recovery_releases_only_the_pen() {
+        let identity = arcen_input::virtual_device::SessionInputIdentity::for_x_display(":88")
+            .expect("test display");
+        let (controller, _) =
+            crate::input::InputController::new(1920, 1080, None, identity).expect("uinput");
+        let input = Mutex::new(Some(PierInput::Uinput(controller)));
+        let (guard, _) =
+            JoinedInputGuard::start(&VirtualInputRole::ALL.map(|role| (role, Ok(())))).unwrap();
+        let mut plan = JoinedInputPlan {
+            guard,
+            gate: Arc::new(JoinedInputGate::new(None)),
+            devices: Vec::new(),
+            joined: JoinedDesktop {
+                display: 88,
+                session_id: "2".to_owned(),
+                uid: 1000,
+            },
+            reported: BTreeSet::new(),
+        };
+        let (sender, _events) = mpsc::channel(4);
+        let held = |input: &Mutex<Option<PierInput>>| match input.lock().unwrap().as_ref() {
+            Some(PierInput::Uinput(controller)) => controller.held_button_and_pen_for_test(),
+            _ => unreachable!("uinput above"),
+        };
+        let hold = |input: &Mutex<Option<PierInput>>| {
+            if let Some(PierInput::Uinput(controller)) = input.lock().unwrap().as_mut() {
+                controller.hold_button_and_pen_for_test();
+            }
+        };
+        hold(&input);
+        assert_eq!(held(&input), (true, true));
+        let pen_only = JoinedInputStep {
+            release_pen: true,
+            ..JoinedInputStep::default()
+        };
+        apply(&mut plan, pen_only, &input, &sender).await;
+        assert_eq!(held(&input), (true, false), "the button stays held");
+        hold(&input);
+        let everything = JoinedInputStep {
+            release_held: true,
+            release_pen: true,
+            ..JoinedInputStep::default()
+        };
+        apply(&mut plan, everything, &input, &sender).await;
+        assert_eq!(held(&input), (false, false));
     }
 }

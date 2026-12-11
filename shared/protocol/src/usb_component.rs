@@ -5,6 +5,7 @@
 //! (`arcen_usb_bridge::component_session`): one codec for the macOS helper
 //! and the Windows service.
 
+use crate::wire::encode_usb_urb_out_written;
 use crate::{
     decode_usb_urb_cancel, decode_usb_urb_submit, encode_usb_urb_complete, UsbUrbCompletionHeader,
 };
@@ -51,6 +52,26 @@ impl UrbCodec for ProtocolUrbCodec {
         )
         .map_err(|error| format!("encode completion: {error:?}"))
     }
+
+    /// The OUT written count as [`crate::wire::USB_URB_COMPLETE_OUT_WRITTEN`]
+    /// form; nothing for a count of zero, which the plain completion
+    /// already says.
+    fn encode_out_written(
+        &self,
+        completion: &ExportedCompletion,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(written) = completion.out_written.filter(|written| *written > 0) else {
+            return Ok(None);
+        };
+        encode_usb_urb_out_written(UsbUrbCompletionHeader {
+            generation: completion.generation,
+            urb_id: completion.urb_id,
+            status: completion.status,
+            actual_length: written,
+        })
+        .map(Some)
+        .map_err(|error| format!("encode written count: {error:?}"))
+    }
 }
 
 #[cfg(test)]
@@ -94,6 +115,7 @@ mod tests {
                 urb_id: urb,
                 status: UrbStatus::Success,
                 data: vec![1, 2, 3],
+                out_written: None,
             })
             .expect("encodes");
         assert!(completion.ends_with(&[1, 2, 3]));

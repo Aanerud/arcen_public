@@ -17,12 +17,11 @@ use arcen_deck_core::present::{
     PresenterTelemetryDelta, VideoPresenterSink,
 };
 use arcen_deck_core::runtime::media_worker as core;
-use tokio::sync::mpsc;
 
 use crate::observability::ClientTelemetry;
 use crate::pipeline::frame_queue::IncomingMediaReceiver;
 use crate::pipeline::video_decoder::{NativePixelBuffer, NativeVideoDecoder};
-use crate::transport::websocket::{SessionCommandSender, SessionEvent};
+use crate::transport::websocket::{SessionCommandSender, SessionEvents};
 use crate::ui::video_metal_layer::{
     current_host_time, DedicatedEightBitLayerFrame, DedicatedEightBitPresentationStatus,
     DedicatedEightBitVideoPresenter, DedicatedLayerFrame, DedicatedLayerOutcome,
@@ -67,7 +66,7 @@ impl VideoDecoderFactory for VideoToolboxDecoders {
 /// Starts the media worker for one connection attempt with the VideoToolbox
 /// decoder and the CoreAudio player.
 pub(crate) fn spawn_media_worker(
-    events: mpsc::UnboundedReceiver<SessionEvent>,
+    events: SessionEvents,
     media: IncomingMediaReceiver,
     commands: SessionCommandSender,
     shared: Arc<Mutex<SharedMediaState>>,

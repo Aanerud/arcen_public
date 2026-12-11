@@ -42,10 +42,11 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use arcen_session::console_session::lock_wait::WaitingDesk;
 use arcen_session::console_session::owner_death::{
     guard_end, lock_after_owner, service_startup_recovery, AttachmentRecord, GuardEnd,
-    OwnerGoneHost, OwnerGoneOutcome, RecordAccount, ServiceStartupRecovery, GUARD_ARMED,
-    GUARD_READ_LIMIT,
+    OwnerDeathCover, OwnerGoneHost, OwnerGoneOutcome, RecordAccount, ServiceStartupRecovery,
+    GUARD_ARMED, GUARD_READ_LIMIT,
 };
 
 use crate::logging::SESSION;
@@ -151,18 +152,22 @@ pub(crate) struct OwnerGuard {
     record: Option<(PathBuf, AttachmentRecord)>,
     guard: Option<platform::GuardProcess>,
     lock_on_drop: bool,
+    /// The attached logon (its authentication LUID), when it was read.
+    logon_id: Option<u64>,
 }
 
 impl OwnerGuard {
     /// Records the attachment of `session_id`, which must belong to `sid`,
     /// and starts its guard. Failures are logged and leave whichever half
     /// did start: the record alone still has a restarted broker lock the
-    /// session. Blocks for up to [`ARMED_TIMEOUT`].
+    /// session. [`Self::cover`] says what armed; the caller refuses the
+    /// session when neither did. Blocks for up to [`ARMED_TIMEOUT`].
     pub(crate) fn arm(session_id: u32, sid: &str, lock_on_drop: bool) -> Self {
         let mut armed = Self {
             record: None,
             guard: None,
             lock_on_drop,
+            logon_id: None,
         };
         let owner = match crate::windows_session::session_owner(session_id) {
             Ok(Some(owner)) if owner.sid.eq_ignore_ascii_case(sid) => owner,
@@ -184,6 +189,7 @@ impl OwnerGuard {
                 return armed;
             }
         };
+        armed.logon_id = Some(owner.logon_id);
         match platform::boot_session()
             .and_then(|boot| {
                 record_for(session_id, &owner, &boot)
@@ -225,6 +231,18 @@ impl OwnerGuard {
             ),
         }
         armed
+    }
+
+    /// What covers the session if this broker dies (shared
+    /// `OwnerDeathCover`): the guard, the record, both or neither.
+    pub(crate) fn cover(&self) -> OwnerDeathCover {
+        OwnerDeathCover::new(self.guard.is_some(), self.record.is_some())
+    }
+
+    /// The logon this attachment was armed for: a lock or disconnect of the
+    /// session acts only while that logon holds it.
+    pub(crate) const fn logon_id(&self) -> Option<u64> {
+        self.logon_id
     }
 
     /// Whether dropping the guard without [`Self::release`] leaves the
@@ -300,7 +318,11 @@ impl OwnerGoneHost for WtsOwnerGoneHost {
     fn keep_private(&mut self) {}
 
     fn lock(&mut self) -> bool {
-        match crate::windows_session::lock_session(self.session_id, &self.owner.sid) {
+        match crate::windows_session::lock_session(
+            self.session_id,
+            &self.owner.sid,
+            Some(self.owner.logon_id),
+        ) {
             Ok(LockOutcome::Elsewhere) => {
                 self.elsewhere = true;
                 false
@@ -355,7 +377,12 @@ fn lock_left_session(
     display_wait: Duration,
 ) {
     wait_for_display_restore(display_wait);
-    let outcome = lock_after_owner(&mut WtsOwnerGoneHost::new(session_id, owner), false);
+    // The displays are already back (above): nothing of the desk is held
+    // private while the lock is asked for.
+    let outcome = lock_after_owner(
+        &mut WtsOwnerGoneHost::new(session_id, owner),
+        WaitingDesk::Live,
+    );
     if outcome == OwnerGoneOutcome::GaveBackUnlocked {
         tracing::error!(
             target: SESSION,
@@ -1025,6 +1052,16 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_guard_that_armed_nothing_is_uncovered_and_refused() {
+        // No WTS session has this id: neither the record nor the guard can
+        // describe it, so nothing would lock it if the broker died.
+        let armed = OwnerGuard::arm(0xFFFF_FFF0, SID, false);
+        assert_eq!(armed.cover(), OwnerDeathCover::Uncovered);
+        assert!(armed.cover().admit().is_err());
+        armed.release();
     }
 
     #[test]

@@ -263,6 +263,7 @@ impl StreamError {
             Self::Capture(CaptureError::StreamStopped(stop)) => {
                 capture_stop_cause(&stop.domain, stop.code)
             }
+            Self::Capture(CaptureError::DisplayMirrored { .. }) => StreamEndCause::DisplayMirrored,
             Self::Capture(_) | Self::Encode(_) => StreamEndCause::MediaFailed,
             Self::PeerGone(_) => StreamEndCause::PeerGone,
             Self::WriteTimeout | Self::Input(_) | Self::Clipboard(_) | Self::Protocol(_) => {
@@ -414,59 +415,39 @@ fn clipboard_wire_message(
     }
 }
 
-/// One host-to-client clipboard transfer, yielded one wire message per turn.
+/// Host-to-client clipboard, one wire message per turn, from the worker's
+/// shared outbox: a newer copy preempts one in progress at the next turn.
 struct ClipboardSender {
-    active: Option<arcen_protocol::clipboard::ClipboardCursor>,
+    outbox: Option<std::sync::Arc<arcen_media::clipboard::relay::SharedOutbox>>,
 }
 
 impl ClipboardSender {
     const fn new() -> Self {
-        Self { active: None }
+        Self { outbox: None }
     }
 
     fn poll_latest(&mut self, clipboard: Option<&crate::clipboard_session::ClipboardWorker>) {
-        let Some(clipboard) = clipboard else {
-            return;
-        };
-        let Ok(mut slot) = clipboard.outgoing.lock() else {
-            return;
-        };
-        let Some(item) = slot.take() else {
-            return;
-        };
-        if self
-            .active
-            .as_ref()
-            .is_none_or(|active| item.sequence > active.transfer().sequence())
-        {
-            self.active = Some(item.payload.into_cursor());
+        if self.outbox.is_none() {
+            self.outbox = clipboard.map(|worker| std::sync::Arc::clone(&worker.outgoing));
         }
     }
 
-    const fn has_work(&self) -> bool {
-        self.active.is_some()
+    fn has_work(&self) -> bool {
+        self.outbox.as_ref().is_some_and(|outbox| outbox.has_work())
     }
 
     async fn send_one(
         &mut self,
         writer: &tokio::sync::mpsc::Sender<Message>,
     ) -> Result<(), StreamError> {
-        let Some(active) = self.active.as_mut() else {
+        let Some(outbox) = self.outbox.as_ref() else {
             return Ok(());
         };
-        let Some(message) = active
-            .next_message()
-            .transpose()
-            .map_err(|error| StreamError::Clipboard(error.to_string()))?
-        else {
-            self.active = None;
-            return Ok(());
-        };
-        let finished = active.finished();
-        let message = clipboard_wire_message(message)?;
-        enqueue(writer, message).await?;
-        if finished {
-            self.active = None;
+        let step = outbox
+            .step()
+            .map_err(|error| StreamError::Clipboard(error.to_string()))?;
+        if let arcen_media::clipboard::relay::Step::Ready { message, .. } = step {
+            enqueue(writer, clipboard_wire_message(message)?).await?;
         }
         Ok(())
     }
@@ -1002,6 +983,10 @@ enum Incoming {
         /// The Deck's QoS and network facts, when it sent any.
         telemetry: Option<arcen_protocol::messages::ClientTelemetrySnapshotMsg>,
     },
+    /// The microphone must stop while the session goes on.
+    StopMicrophone(arcen_protocol::messages::PierMicrophoneStop),
+    /// The Deck's `microphone_stream_stop` (`None`: it did not parse).
+    ClientMicrophoneStop(Option<arcen_protocol::messages::MicrophoneStreamStopMsg>),
     /// The client is gone.
     PeerLeft,
 }
@@ -1019,15 +1004,23 @@ fn handle_control(
     full_frame_requests: Option<&mut arcen_media::video::FullFrameRequestCoalescer>,
     refine: Option<&std::sync::mpsc::SyncSender<arcen_protocol::refine::RefineControlMsg>>,
 ) -> Option<Incoming> {
-    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    match value.get("type").and_then(serde_json::Value::as_str)? {
+    // Read the type as the service's relay reads it (shared
+    // `classify_session_text`): a message that is not a plain object with
+    // one `type` is no control message here, so one the relay would have
+    // refused as a service message can never be taken for one.
+    let arcen_protocol::lanes::SessionText::Typed(kind) =
+        arcen_protocol::lanes::classify_session_text(text)
+    else {
+        return None;
+    };
+    match kind.as_ref() {
         // Exact still image controls (the Deck's, or the relay's own when its
         // refine backlog overflowed). Ignored when this session does not
         // refine: never counted as input.
         "refine_reset" | "refine_control" => {
             if let (Some(refine), Ok(command)) = (
                 refine,
-                serde_json::from_value::<arcen_protocol::refine::RefineControlMsg>(value),
+                serde_json::from_str::<arcen_protocol::refine::RefineControlMsg>(text),
             ) {
                 let _ = refine.try_send(command);
             }
@@ -1035,7 +1028,7 @@ fn handle_control(
         }
         arcen_protocol::messages::HEALTH_PING => {
             let health_ping =
-                serde_json::from_value::<arcen_protocol::messages::HealthPingMsg>(value).ok()?;
+                serde_json::from_str::<arcen_protocol::messages::HealthPingMsg>(text).ok()?;
             let health_reply = arcen_protocol::messages::HealthPongMsg {
                 msg_type: arcen_protocol::messages::HEALTH_PONG.to_owned(),
                 ping_timestamp_ms: health_ping.timestamp_ms,
@@ -1051,7 +1044,7 @@ fn handle_control(
                 })
         }
         "path_signal" | "video_released" => {
-            serde_json::from_value::<arcen_session::agent_relay::ServiceMessage>(value)
+            serde_json::from_str::<arcen_session::agent_relay::ServiceMessage>(text)
                 .ok()
                 .and_then(|message| match message {
                     arcen_session::agent_relay::ServiceMessage::PathSignal { signal, .. } => {
@@ -1063,6 +1056,9 @@ fn handle_control(
                     _ => None,
                 })
         }
+        arcen_protocol::messages::MICROPHONE_STREAM_STOP => Some(Incoming::ClientMicrophoneStop(
+            serde_json::from_str::<arcen_protocol::messages::MicrophoneStreamStopMsg>(text).ok(),
+        )),
         arcen_protocol::messages::REQUEST_FULL_FRAME => {
             stats.full_frame_requests += 1;
             let request_keyframe = full_frame_requests
@@ -1198,7 +1194,18 @@ fn handle_incoming(
                 // follows: contiguity, sequence order, size and expiry are its
                 // rules, not this host's.
                 (Some(offer), Some(reassembler)) => {
-                    if reassembler.begin(offer).is_err() {
+                    // The negotiated direction, kind and size are checked
+                    // before a reassembly starts, not when it completes.
+                    let admitted = worker.is_some_and(|worker| {
+                        arcen_media::clipboard::relay::admit_size(
+                            worker.negotiation(),
+                            arcen_media::clipboard::ClipboardFlow::ClientToHost,
+                            offer.kind.into(),
+                            usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
+                        )
+                        .is_ok()
+                    });
+                    if !admitted || reassembler.begin(offer).is_err() {
                         stats.clipboard_rejected += 1;
                     }
                 }
@@ -1229,6 +1236,8 @@ fn handle_incoming(
             match dispatch_binary(&bytes, reassembler.zip(worker), microphone) {
                 BinaryOutcome::Handled => {}
                 BinaryOutcome::Rejected => stats.clipboard_rejected += 1,
+                BinaryOutcome::MicrophoneRefused => {}
+                BinaryOutcome::MicrophoneStop(stop) => return Ok(Incoming::StopMicrophone(stop)),
                 BinaryOutcome::Unsupported(kind) => {
                     stats.unsupported_binary += 1;
                     stats.last_unsupported_binary = Some(kind);
@@ -2658,7 +2667,7 @@ pub async fn stream(
         let mut clipboard_tick = tokio::time::interval(CLIPBOARD_POLL);
         let mut clipboard_send_tick = tokio::time::interval(CLIPBOARD_SEND_TICK);
         let mut audio_tick = tokio::time::interval(AUDIO_POLL);
-        let mut microphone_tick = tokio::time::interval(AUDIO_POLL);
+        let mut microphone_tick = microphone_playout_clock().await;
         let mut audio_clock = AudioTimeline::default();
         let mut clipboard_sender = ClipboardSender::new();
         let mut full_frame_requests =
@@ -2745,6 +2754,35 @@ pub async fn stream(
                             enqueue(&priority, Message::Text(reply)).await?;
                             continue;
                         }
+                        Incoming::StopMicrophone(stop) => {
+                            if let Some(ingress) = microphone.as_deref_mut() {
+                                stop_microphone_mid_session(&priority, ingress, stop).await?;
+                            }
+                        }
+                        Incoming::ClientMicrophoneStop(stop) => {
+                            let generation = microphone.as_deref().map(
+                                crate::microphone_input::MicrophoneIngress::generation,
+                            );
+                            match (stop, microphone.as_deref_mut()) {
+                                (Some(stop), Some(ingress)) if stop.is_valid_for(generation) => {
+                                    // Its own teardown record says how the
+                                    // stop went; the session goes on.
+                                    unverified_microphone_cleanup(
+                                        ingress.shutdown_wait("client_stop").await,
+                                    )?;
+                                    tracing::info!(
+                                        target: arcen_telemetry::names::target::MEDIA,
+                                        reason = ?stop.reason,
+                                        "client stopped microphone publication"
+                                    );
+                                }
+                                _ => {
+                                    return Err(StreamError::Protocol(
+                                        "invalid microphone_stream_stop for this session".to_owned(),
+                                    ));
+                                }
+                            }
+                        }
                         Incoming::PeerLeft => break,
                     }
                 }
@@ -2782,9 +2820,24 @@ pub async fn stream(
                     }
                     continue;
                 }
-                _ = microphone_tick.tick(), if microphone.is_some() => {
-                    if let Some(ingress) = microphone.as_deref_mut() {
-                        ingress.playout_tick().map_err(|error| StreamError::Protocol(format!("microphone playout: {error:?}")))?;
+                _ = microphone_tick.tick(), if microphone.as_deref().is_some_and(
+                    crate::microphone_input::MicrophoneIngress::is_open,
+                ) => {
+                    if let Some(ingress) = microphone.as_deref_mut()
+                        && let Err(error) = ingress.playout_tick()
+                    {
+                        tracing::warn!(
+                            target: arcen_telemetry::names::target::MEDIA,
+                            generation = ingress.generation(),
+                            reason = ?error,
+                            "macOS microphone playout failed; the microphone stops and the session goes on"
+                        );
+                        stop_microphone_mid_session(
+                            &priority,
+                            ingress,
+                            arcen_protocol::messages::PierMicrophoneStop::Playout,
+                        )
+                        .await?;
                     }
                     continue;
                 }
@@ -3549,6 +3602,8 @@ pub async fn stream_multi(
                             enqueue(&priority, Message::Text(reply)).await?;
                             continue;
                         }
+                        // This loop carries no microphone: nothing to stop.
+                        Incoming::StopMicrophone(_) | Incoming::ClientMicrophoneStop(_) => continue,
                         Incoming::PeerLeft => break,
                     }
                 }
@@ -5810,7 +5865,7 @@ fn produce_multi(
     let mut capture = crate::multi_capture::MultiDisplayCapture::start_configured(
         monitors.iter().map(|monitor| monitor.capture).collect(),
     )
-    .map_err(|error| StreamError::Capture(CaptureError::StartFailed(error.to_string())))?;
+    .map_err(|error| StreamError::Capture(error.into_capture_error()))?;
     health.register_sources(capture.source_reports());
     let mut encoders =
         make_region_encoders(&monitors, codec, motion_priority, served_pipeline.as_ref())?;
@@ -5877,6 +5932,10 @@ enum BinaryOutcome {
     Handled,
     /// The frame was a clipboard chunk this host refused.
     Rejected,
+    /// The microphone refused the frame; its own counters record why.
+    MicrophoneRefused,
+    /// The frame stops the microphone (counted by the microphone).
+    MicrophoneStop(arcen_protocol::messages::PierMicrophoneStop),
     /// The frame names a capability this host has not built yet.
     Unsupported(UnsupportedBinary),
 }
@@ -5900,6 +5959,52 @@ pub enum UnsupportedBinary {
     Video,
     /// A frame type this build does not recognise at all.
     Unknown,
+}
+
+/// A mid-session microphone teardown whose cleanup could not be verified
+/// ends the session, as on Windows: the session must not go on beside a HAL
+/// sender it could not prove stopped. A timeout or a removed device is a
+/// verified end (the teardown record says which); the session goes on.
+fn unverified_microphone_cleanup(
+    teardown: Result<(), crate::microphone_input::MicrophoneIngressError>,
+) -> Result<(), StreamError> {
+    match teardown {
+        Err(crate::microphone_input::MicrophoneIngressError::Device(error))
+            if error.is_fatal_cleanup() =>
+        {
+            Err(StreamError::Protocol(format!(
+                "microphone cleanup could not be verified: {error:?}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Stops the microphone while the session goes on, as every Pier does: the
+/// HAL sender is cleared and stopped under its own deadlines (its teardown
+/// record says how), and the Deck is told with the disabled result every
+/// Deck honours. The session's end then finds the teardown already done.
+async fn stop_microphone_mid_session(
+    writer: &tokio::sync::mpsc::Sender<Message>,
+    ingress: &mut crate::microphone_input::MicrophoneIngress<
+        crate::microphone_input::NativeMicrophoneDevice,
+    >,
+    stop: arcen_protocol::messages::PierMicrophoneStop,
+) -> Result<(), StreamError> {
+    unverified_microphone_cleanup(ingress.shutdown_wait(stop.label()).await)?;
+    let notice = serde_json::to_string(&stop.deck_message())
+        .map_err(|error| StreamError::Protocol(format!("microphone result: {error}")))?;
+    enqueue(writer, Message::Text(notice)).await
+}
+
+/// The microphone's 20 ms playout clock, the same on every Pier: primed, so
+/// the first tick is a full period away, and skipping missed ticks rather
+/// than bursting to catch up after a stall.
+async fn microphone_playout_clock() -> tokio::time::Interval {
+    let mut clock = tokio::time::interval(AUDIO_POLL);
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    clock.tick().await;
+    clock
 }
 
 /// Routes one binary message from the client to whatever owns it.
@@ -5943,7 +6048,13 @@ fn dispatch_binary(
                 Ok(Some(mut completed)) => {
                     let sequence = completed.sequence;
                     let completed_kind = completed.kind;
-                    clipboard.apply_remote(sequence, completed_kind, completed.take_bytes());
+                    let truncated = completed.truncated;
+                    clipboard.apply_remote(
+                        sequence,
+                        completed_kind,
+                        completed.take_bytes(),
+                        truncated,
+                    );
                     BinaryOutcome::Handled
                 }
                 Ok(None) => BinaryOutcome::Handled,
@@ -5960,10 +6071,14 @@ fn dispatch_binary(
             let Some(microphone) = microphone else {
                 return BinaryOutcome::Unsupported(UnsupportedBinary::Microphone);
             };
-            if microphone.ingest(bytes).is_ok() {
-                BinaryOutcome::Handled
-            } else {
-                BinaryOutcome::Rejected
+            match microphone.ingest(bytes) {
+                Ok(crate::microphone_input::IngressEvent::Observed(_)) => BinaryOutcome::Handled,
+                Ok(crate::microphone_input::IngressEvent::Stop(
+                    crate::microphone_input::StopCause::Discontinuity,
+                )) => BinaryOutcome::MicrophoneStop(
+                    arcen_protocol::messages::PierMicrophoneStop::Discontinuity,
+                ),
+                Err(_) => BinaryOutcome::MicrophoneRefused,
             }
         }
         FrameType::HidDeviceAdded | FrameType::HidDeviceRemoved | FrameType::HidReport => {
@@ -5983,13 +6098,9 @@ fn dispatch_binary(
 /// Returns `None` for any other control message, which is what lets the input
 /// session see everything that is not a clipboard announcement.
 fn read_clipboard_offer(text: &str) -> Option<arcen_protocol::messages::ClipboardDataMsg> {
-    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    if value.get("type").and_then(serde_json::Value::as_str)
-        != Some(arcen_protocol::messages::CLIPBOARD_DATA)
-    {
-        return None;
-    }
-    serde_json::from_value(value).ok()
+    arcen_protocol::lanes::plain_session_message(text, |kind| {
+        kind == arcen_protocol::messages::CLIPBOARD_DATA
+    })
 }
 
 /// Frame counts are far below the range where `f64` loses integer precision.
@@ -6856,14 +6967,29 @@ mod tests {
     #[tokio::test]
     async fn clipboard_sender_emits_only_one_wire_message_per_turn() {
         let bytes = vec![b'z'; arcen_protocol::CHUNK_BYTES + 1];
-        let transfer = arcen_protocol::clipboard::ClipboardTransfer::new(
-            1,
-            arcen_protocol::messages::ClipboardContentKind::TextUtf8,
-            bytes,
+        let negotiation = arcen_media::clipboard::ClipboardNegotiation::resolve(
+            arcen_media::clipboard::ClipboardPolicy::default(),
+            true,
+            arcen_media::clipboard::ClipboardRequest {
+                protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
+                text: arcen_media::clipboard::ClipboardDirections::both(),
+                image: arcen_media::clipboard::ClipboardDirections::both(),
+            },
         )
-        .expect("transfer");
+        .expect("negotiation");
+        let outbox = std::sync::Arc::new(arcen_media::clipboard::relay::SharedOutbox::new());
+        let item = arcen_media::clipboard::relay::ClipboardItem::checked(
+            negotiation,
+            arcen_media::clipboard::ClipboardFlow::HostToClient,
+            1,
+            arcen_media::clipboard::ClipboardKind::TextUtf8,
+            bytes,
+            false,
+        )
+        .expect("item");
+        let _ = outbox.offer(item);
         let mut sender = ClipboardSender {
-            active: Some(transfer.into_cursor()),
+            outbox: Some(outbox),
         };
         // Collected from the writer queue rather than a sink: the clipboard
         // sender hands messages to the writer now, like everything else that
@@ -6909,6 +7035,19 @@ mod tests {
         assert_eq!(error.end_cause(), StreamEndCause::MediaFailed);
         assert_eq!(
             StreamError::Capture(CaptureError::StreamEnded).end_cause(),
+            StreamEndCause::MediaFailed
+        );
+        // A created display that capture found mirrored is named (#842).
+        assert_eq!(
+            StreamError::Capture(CaptureError::DisplayMirrored {
+                display_id: 20,
+                master: 3
+            })
+            .end_cause(),
+            StreamEndCause::DisplayMirrored
+        );
+        assert_eq!(
+            StreamError::Capture(CaptureError::DisplayNotFound(20)).end_cause(),
             StreamEndCause::MediaFailed
         );
         assert_eq!(
@@ -7661,6 +7800,228 @@ mod tests {
     }
 
     #[test]
+    fn microphone_frames_are_handled_or_refused_by_the_microphone() {
+        // Every decoded disposition, a wrong generation included, counts as
+        // handled; a frame the microphone refuses is the microphone's to
+        // count, never the clipboard's; an implausible ordering jump stops
+        // the microphone (and only the microphone).
+        use crate::microphone_input::{
+            MicrophoneSessionBinding, NativeMicrophoneDevice, PreparedMicrophone,
+        };
+        let frame = |sequence: u32, generation: u32| {
+            let header =
+                arcen_protocol::encode_microphone_header(arcen_protocol::MicrophoneHeader {
+                    codec: arcen_protocol::AudioCodec::Pcm,
+                    sequence,
+                    timestamp_ms: (sequence - 1) * 20,
+                    generation,
+                })
+                .unwrap();
+            [
+                header.as_slice(),
+                &[0; arcen_protocol::MICROPHONE_PCM_BYTES],
+            ]
+            .concat()
+        };
+        let mut ingress = PreparedMicrophone::new(
+            MicrophoneSessionBinding::new(7).unwrap(),
+            arcen_media::audio::ResolvedMicrophoneStream {
+                codec: Some(arcen_protocol::AudioCodec::Pcm),
+                bitrate: arcen_media::audio::AudioBitrateTier::Off,
+                generation: 7,
+                reason: arcen_protocol::messages::MicrophoneStreamReason::Enabled,
+            },
+        )
+        .unwrap()
+        .attach(
+            NativeMicrophoneDevice::scripted_for_test(Ok(()), Ok(())),
+            arcen_telemetry::CorrelationId::new("test-session").unwrap(),
+        );
+        let mut stats = StreamStats::default();
+        let mut malformed = frame(42, 7);
+        malformed.pop();
+        for bytes in [frame(1, 7), frame(41, 8), malformed] {
+            assert!(matches!(
+                handle_incoming(
+                    Some(Ok(Message::Binary(bytes))),
+                    &mut stats,
+                    None,
+                    Some(&mut ingress),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Ok(Incoming::Continue)
+            ));
+        }
+        assert!(matches!(
+            handle_incoming(
+                Some(Ok(Message::Binary(frame(40, 7)))),
+                &mut stats,
+                None,
+                Some(&mut ingress),
+                None,
+                None,
+                None,
+                None,
+            ),
+            Ok(Incoming::StopMicrophone(
+                arcen_protocol::messages::PierMicrophoneStop::Discontinuity
+            ))
+        ));
+        assert_eq!(stats.clipboard_rejected, 0);
+        assert_eq!(stats.unsupported_binary, 0);
+        let microphone = ingress.take_interval_stats();
+        assert_eq!(microphone.received_frames, 4);
+        assert_eq!(microphone.accepted_frames, 1);
+        assert_eq!(microphone.rejected_discontinuities, 1);
+        assert_eq!(microphone.decoder_resets, 0);
+        assert_eq!(microphone.wrong_generation_frames, 1);
+        assert_eq!(microphone.decoder_errors, 1);
+
+        assert!(matches!(
+            handle_incoming(
+                Some(Ok(Message::Binary(frame(1, 7)))),
+                &mut stats,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            Ok(Incoming::Continue)
+        ));
+        assert_eq!(stats.unsupported_binary, 1);
+        assert_eq!(
+            stats.last_unsupported_binary,
+            Some(UnsupportedBinary::Microphone)
+        );
+        assert_eq!(stats.clipboard_rejected, 0);
+    }
+
+    #[test]
+    fn a_mid_session_stop_tears_down_once_and_tells_the_deck() {
+        let _records = crate::microphone_input::TEARDOWN_RECORD_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(mid_session_stop());
+    }
+
+    async fn mid_session_stop() {
+        use crate::microphone_input::{
+            MicrophoneDeviceError, MicrophoneIngressError, MicrophoneSessionBinding,
+            NativeMicrophoneDevice, PreparedMicrophone,
+        };
+        let mut ingress = PreparedMicrophone::new(
+            MicrophoneSessionBinding::new(7).unwrap(),
+            arcen_media::audio::ResolvedMicrophoneStream {
+                codec: Some(arcen_protocol::AudioCodec::Pcm),
+                bitrate: arcen_media::audio::AudioBitrateTier::Off,
+                generation: 7,
+                reason: arcen_protocol::messages::MicrophoneStreamReason::Enabled,
+            },
+        )
+        .unwrap()
+        .attach(
+            NativeMicrophoneDevice::scripted_for_test(
+                Ok(()),
+                Err(MicrophoneDeviceError::DeviceRemoved),
+            ),
+            arcen_telemetry::CorrelationId::new("test-session").unwrap(),
+        );
+        let (writer, mut sent) = tokio::sync::mpsc::channel(4);
+        stop_microphone_mid_session(
+            &writer,
+            &mut ingress,
+            arcen_protocol::messages::PierMicrophoneStop::Discontinuity,
+        )
+        .await
+        .unwrap();
+        assert!(!ingress.is_open());
+        let Some(Message::Text(text)) = sent.recv().await else {
+            panic!("the Deck is told with a text control message");
+        };
+        let result: arcen_protocol::messages::MicrophoneStreamResultMsg =
+            serde_json::from_str(text.as_ref()).unwrap();
+        assert!(!result.enabled);
+        assert_eq!(
+            result.reason,
+            arcen_protocol::messages::MicrophoneStreamReason::CaptureFailure
+        );
+        // The session's end returns the first teardown's result without
+        // touching the device again: a second native stop would find the
+        // scripted worker gone and fail differently.
+        let removed = Err(MicrophoneIngressError::Device(
+            MicrophoneDeviceError::DeviceRemoved,
+        ));
+        assert_eq!(ingress.shutdown_wait("session_end").await, removed);
+        assert_eq!(ingress.take_interval_stats().backend_failures, 1);
+    }
+
+    #[test]
+    fn only_an_unverified_microphone_cleanup_ends_the_session() {
+        use crate::microphone_input::{MicrophoneDeviceError, MicrophoneIngressError};
+        assert!(unverified_microphone_cleanup(Ok(())).is_ok());
+        for verified in [
+            MicrophoneDeviceError::Timeout,
+            MicrophoneDeviceError::DeviceRemoved,
+        ] {
+            assert!(
+                unverified_microphone_cleanup(Err(MicrophoneIngressError::Device(verified)))
+                    .is_ok()
+            );
+        }
+        for unverified in [
+            MicrophoneDeviceError::FatalCleanup,
+            MicrophoneDeviceError::WorkerFailed,
+        ] {
+            assert!(matches!(
+                unverified_microphone_cleanup(Err(MicrophoneIngressError::Device(unverified))),
+                Err(StreamError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn the_deck_s_microphone_stop_reaches_the_session_loop() {
+        let mut stats = StreamStats::default();
+        let stop = serde_json::to_string(&arcen_protocol::messages::MicrophoneStreamStopMsg::new(
+            7,
+            arcen_protocol::messages::MicrophoneStreamReason::DisabledByClient,
+        ))
+        .unwrap();
+        assert!(matches!(
+            handle_control(&stop, &mut stats, None, None, None),
+            Some(Incoming::ClientMicrophoneStop(Some(stop))) if stop.is_valid_for(Some(7))
+        ));
+        let malformed = r#"{"type":"microphone_stream_stop","generation":"seven"}"#;
+        assert!(matches!(
+            handle_control(malformed, &mut stats, None, None, None),
+            Some(Incoming::ClientMicrophoneStop(None))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_microphone_clock_is_primed_and_skips_after_a_stall() {
+        let started = tokio::time::Instant::now();
+        let mut clock = microphone_playout_clock().await;
+        clock.tick().await;
+        assert_eq!(started.elapsed(), AUDIO_POLL);
+        // A 100 ms stall yields one late tick, then the 20 ms grid again.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        clock.tick().await;
+        let late = tokio::time::Instant::now();
+        clock.tick().await;
+        assert!(tokio::time::Instant::now() - late >= Duration::from_millis(10));
+    }
+
+    #[test]
     fn the_relay_s_release_count_reaches_the_rate_loop() {
         let mut stats = StreamStats::default();
         let report =
@@ -7673,6 +8034,24 @@ mod tests {
             handle_control(&report, &mut stats, None, None, None),
             Some(Incoming::VideoReleased(3))
         ));
+    }
+
+    /// The agent reads a control message's type as the service's relay
+    /// does: a repeated `type` or an array is no control message, so a Deck
+    /// cannot get a forged release past the relay's check (#753 review).
+    #[test]
+    fn a_control_message_is_read_only_from_a_plain_object() {
+        let mut stats = StreamStats::default();
+        for forged in [
+            r#"{"type":"health_ping","type":"video_released","session":1,"released":99}"#,
+            r#"["video_released",1,99]"#,
+            r#"{"type":"health_ping","type":"path_signal","session":1,"signal":{}}"#,
+        ] {
+            assert!(
+                handle_control(forged, &mut stats, None, None, None).is_none(),
+                "{forged}"
+            );
+        }
     }
 
     #[test]

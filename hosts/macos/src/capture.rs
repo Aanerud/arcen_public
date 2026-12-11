@@ -1160,6 +1160,9 @@ pub enum CaptureError {
     ContentUnavailable(String),
     /// The requested display is not currently capturable.
     DisplayNotFound(u32),
+    /// The display this Pier created for the Deck is not capturable because
+    /// it mirrors `master` (#842, shared `display_mirror`).
+    DisplayMirrored { display_id: u32, master: u32 },
     /// `ScreenCaptureKit` refused to attach the frame consumer.
     OutputRejected(String),
     /// The stream did not start.
@@ -1204,6 +1207,10 @@ impl std::fmt::Display for CaptureError {
                 write!(formatter, "shareable content unavailable: {detail}")
             }
             Self::DisplayNotFound(id) => write!(formatter, "display {id} is not capturable"),
+            Self::DisplayMirrored { display_id, master } => write!(
+                formatter,
+                "display {display_id} is not capturable: it mirrors display {master}"
+            ),
             Self::OutputRejected(detail) => {
                 write!(formatter, "stream output rejected: {detail}")
             }
@@ -1258,6 +1265,55 @@ pub fn shareable_content() -> Result<Retained<SCShareableContent>, CaptureError>
         Err(RecvTimeoutError::Disconnected) => Err(CaptureError::ContentUnavailable(
             "completion handler dropped".to_owned(),
         )),
+    }
+}
+
+/// Why `ScreenCaptureKit` does not list `display_id`: a display this Pier
+/// created that mirrors another one is named as such (#842), so the Deck is
+/// told what to change; anything else is not capturable.
+fn not_listed(display_id: u32) -> CaptureError {
+    match crate::display_mirror::role(display_id) {
+        arcen_outputs::display_mirror::MirrorRole::Mirrors { master }
+            if crate::display_mirror::is_pier_display(display_id) =>
+        {
+            CaptureError::DisplayMirrored { display_id, master }
+        }
+        _ => CaptureError::DisplayNotFound(display_id),
+    }
+}
+
+/// Waits until `ScreenCaptureKit` lists `display_id` among the displays this
+/// process may capture, for at most `within` (plus one query's own bound).
+///
+/// A display just created is published by the window server
+/// asynchronously, and [`CaptureSession::start`] on one that is not listed yet
+/// fails as `DisplayNotFound`. Asking replaces a fixed settle: a display
+/// that is ready early is used at once, one that is late is waited for up
+/// to the deadline. Returns whether it was seen; a refused query (no Screen
+/// Recording grant) answers `false` at once, since waiting cannot change it.
+#[must_use]
+pub fn wait_until_capturable(display_id: u32, within: Duration) -> bool {
+    const POLL: Duration = Duration::from_millis(100);
+    let deadline = Instant::now() + within;
+    loop {
+        match shareable_content() {
+            Ok(content) => {
+                // SAFETY: reading properties of a live shareable-content object.
+                let displays = unsafe { content.displays() };
+                if (0..displays.count())
+                    .map(|index| displays.objectAtIndex(index))
+                    .any(|display| unsafe { display.displayID() } == display_id)
+                {
+                    return true;
+                }
+            }
+            Err(CaptureError::ContentUnavailable(_)) => return false,
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -1461,7 +1517,7 @@ impl CaptureSession {
         let display = (0..displays.count())
             .map(|index| displays.objectAtIndex(index))
             .find(|display| unsafe { display.displayID() } == config.display_id)
-            .ok_or(CaptureError::DisplayNotFound(config.display_id))?;
+            .ok_or_else(|| not_listed(config.display_id))?;
 
         let excluded = if test_excludes_application_windows() {
             // Every application window except the Dock's (the wallpaper and

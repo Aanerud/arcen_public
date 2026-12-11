@@ -2632,6 +2632,59 @@ impl SessionLauncher {
     }
 }
 
+#[cfg(test)]
+impl SessionLauncher {
+    /// A joined console's launcher for a test of what the Pier sends it:
+    /// its process is a `sleep`, and every line its link would write to the
+    /// console launcher goes to `lines`.
+    pub(crate) fn joined_console_for_test(
+        identity: UserIdentity,
+        lines: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Self {
+        let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel::<ConsoleRequest>();
+        let writer = tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let _ = lines.send(console_command_line(request.command, request.plan));
+            }
+        });
+        let environment =
+            SessionEnvironment::build(&identity, ":0", None, "gnome", None, Vec::new());
+        Self {
+            identity,
+            environment,
+            wayland: None,
+            x11_desktop_depth: None,
+            audio: None,
+            agent_pid: 0,
+            child: Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("a stand-in launcher"),
+            stdin: None,
+            stderr_task: tokio::spawn(async {}),
+            _pam_permit: Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("a permit"),
+            session_log_id: Arc::new(Mutex::new(CorrelationId::from_uuid_v4_bytes([7; 16]))),
+            #[cfg(target_os = "linux")]
+            seat_pen: None,
+            console: Some(ConsoleLink { commands, writer }),
+            console_origin: None,
+            console_service: None,
+            #[cfg(target_os = "linux")]
+            _console_gate: None,
+            console_layout_applied: true,
+            console_guest: false,
+            console_shown_outputs: None,
+            #[cfg(target_os = "linux")]
+            console_shown: None,
+            console_desk: None,
+            desk_privacy: Default::default(),
+        }
+    }
+}
+
 impl Drop for SessionLauncher {
     fn drop(&mut self) {
         if let Some(link) = self.console.take() {
@@ -2839,8 +2892,13 @@ fn agent_pid_matches(pid: u32, expected_uid: u32, expected_session_id: &str) -> 
         return false;
     }
     let uid_matches = agent_pid_is_users(pid, expected_uid);
-    let cgroup_matches = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|cgroup| cgroup.contains(&format!("session-{expected_session_id}.scope")));
+    // The session's own scope from the root, never a path that merely
+    // contains its name (#713 R3-08).
+    let cgroup_matches =
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|cgroup| {
+            arcen_session::login_cgroup::LoginCgroup::parse(&cgroup)
+                .is_some_and(|login| login.is_in_session(expected_uid, expected_session_id))
+        });
     uid_matches && cgroup_matches
 }
 
@@ -2980,10 +3038,87 @@ const fn pam_status(code: pam_client2::ErrorCode) -> arcen_session::credential_c
     }
 }
 
+/// The launcher's PAM conversation. It answers the password prompt only
+/// until the sign-in's checks are done ([`Self::forget_secret`]): the PAM
+/// context lives on with an open session for the desktop's whole life, and
+/// must not keep the password with it (#799 R3-07).
+#[cfg(target_os = "linux")]
+struct SecretConversation {
+    username: String,
+    /// `None` once the authentication and account checks are done.
+    password: Option<Zeroizing<String>>,
+    /// What the PAM modules said (an access-control module's reason),
+    /// bounded, for the log only.
+    messages: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl SecretConversation {
+    fn new(username: String, password: Zeroizing<String>) -> Self {
+        Self {
+            username,
+            password: Some(password),
+            messages: Vec::new(),
+        }
+    }
+
+    /// Wipes the password; every later secret prompt is refused.
+    fn forget_secret(&mut self) {
+        self.password = None;
+    }
+
+    fn note(&mut self, message: &std::ffi::CStr) {
+        if self.messages.len() < 8 {
+            let text: String = message
+                .to_string_lossy()
+                .chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                })
+                .take(200)
+                .collect();
+            self.messages.push(text);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl pam_client2::ConversationHandler for SecretConversation {
+    fn init(&mut self, default_user: Option<&str>) {
+        if self.username.is_empty() {
+            if let Some(default_user) = default_user {
+                self.username = default_user.to_string();
+            }
+        }
+    }
+    fn prompt_echo_on(
+        &mut self,
+        _prompt: &std::ffi::CStr,
+    ) -> Result<std::ffi::CString, pam_client2::ErrorCode> {
+        std::ffi::CString::new(self.username.as_str()).map_err(|_| pam_client2::ErrorCode::CONV_ERR)
+    }
+    fn prompt_echo_off(
+        &mut self,
+        _prompt: &std::ffi::CStr,
+    ) -> Result<std::ffi::CString, pam_client2::ErrorCode> {
+        let password = self
+            .password
+            .as_ref()
+            .ok_or(pam_client2::ErrorCode::CONV_ERR)?;
+        std::ffi::CString::new(password.as_str()).map_err(|_| pam_client2::ErrorCode::CONV_ERR)
+    }
+    fn text_info(&mut self, message: &std::ffi::CStr) {
+        self.note(message);
+    }
+    fn error_msg(&mut self, message: &std::ffi::CStr) {
+        self.note(message);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
-    use pam_client2::{Context, ConversationHandler, ErrorCode, Flag};
-    use std::ffi::{CStr, CString};
+    use pam_client2::{Context, ErrorCode, Flag};
 
     if !nix::unistd::Uid::effective().is_root() {
         return Err(LauncherError::RootRequired);
@@ -3064,51 +3199,6 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
         return Err(LauncherError::Protocol);
     }
 
-    struct SecretConversation {
-        username: String,
-        password: Zeroizing<String>,
-        /// What the PAM modules said (an access-control module's reason),
-        /// bounded, for the log only.
-        messages: Vec<String>,
-    }
-    impl SecretConversation {
-        fn note(&mut self, message: &CStr) {
-            if self.messages.len() < 8 {
-                let text: String = message
-                    .to_string_lossy()
-                    .chars()
-                    .filter(|c| {
-                        !c.is_control()
-                            && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-                    })
-                    .take(200)
-                    .collect();
-                self.messages.push(text);
-            }
-        }
-    }
-    impl ConversationHandler for SecretConversation {
-        fn init(&mut self, default_user: Option<&str>) {
-            if self.username.is_empty() {
-                if let Some(default_user) = default_user {
-                    self.username = default_user.to_string();
-                }
-            }
-        }
-        fn prompt_echo_on(&mut self, _prompt: &CStr) -> Result<CString, ErrorCode> {
-            CString::new(self.username.as_str()).map_err(|_| ErrorCode::CONV_ERR)
-        }
-        fn prompt_echo_off(&mut self, _prompt: &CStr) -> Result<CString, ErrorCode> {
-            CString::new(self.password.as_str()).map_err(|_| ErrorCode::CONV_ERR)
-        }
-        fn text_info(&mut self, message: &CStr) {
-            self.note(message);
-        }
-        fn error_msg(&mut self, message: &CStr) {
-            self.note(message);
-        }
-    }
-
     // A headless Wayland desktop hands the login password to its own
     // keyring (see `session::wayland::keyring`); nothing else keeps a copy.
     let keyring_password = wayland.then(|| Zeroizing::new(auth.password.as_bytes().to_vec()));
@@ -3117,11 +3207,10 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
     // launcher unlocks the login keyring with it (`login_keyring`).
     let console_keyring_password =
         (!wayland).then(|| Zeroizing::new(auth.password.as_bytes().to_vec()));
-    let conversation = SecretConversation {
-        username: auth.username.clone(),
-        password: Zeroizing::new(std::mem::take(&mut auth.password)),
-        messages: Vec::new(),
-    };
+    let conversation = SecretConversation::new(
+        auth.username.clone(),
+        Zeroizing::new(std::mem::take(&mut auth.password)),
+    );
     let mut context = Context::new(&pam_service, Some(&auth.username), conversation)
         .map_err(|_| LauncherError::PamInitialization)?;
     if wayland {
@@ -3163,7 +3252,11 @@ pub async fn run_launcher(args: &[String]) -> Result<(), LauncherError> {
         write_response(&LauncherResponse::error("rejected"))?;
         return Err(LauncherError::Rejected);
     }
-    if let Err(error) = context.acct_mgmt(Flag::NONE) {
+    let account = context.acct_mgmt(Flag::NONE);
+    // The password has served its last prompt: the context lives on with
+    // the open session and keeps no copy of it from here.
+    context.conversation_mut().forget_secret();
+    if let Err(error) = account {
         // The password was right; the account check refused. Access
         // control (a domain's Group Policy logon right through SSSD,
         // pam_access, an HBAC rule) answers "permission denied": the Deck
@@ -6095,7 +6188,7 @@ impl DedicatedXorg {
     ///
     /// Runs `/usr/bin/xrandr --query` against this session's private
     /// display/`XAUTHORITY` (hardcoded, matching the existing
-    /// `/usr/bin/xdpyinfo`/`/usr/bin/xauth` convention in this file rather
+    /// `/usr/bin/xdpyinfo` convention in this file rather
     /// than introducing a new configurable binary path), reads the NVIDIA
     /// driver's own `DFP-N` → `RandR` output names from the same X server
     /// over NV-CONTROL (`console_layout::nv_randr_names`, on a connection
@@ -6315,33 +6408,20 @@ impl Drop for DedicatedXorg {
     }
 }
 
+/// The dedicated X server's authority: a fresh cookie for `display` in a
+/// file of the session user's, written directly (R3-02, #713: never on a
+/// helper's command line, where other accounts could read it).
 #[cfg(target_os = "linux")]
 fn create_xauthority(
     path: &Path,
     display: &str,
     identity: &UserIdentity,
 ) -> Result<(), LauncherError> {
-    let mut cookie = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut cookie)?;
-    let cookie = cookie
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let status = std::process::Command::new("/usr/bin/xauth")
-        .args(["-f", path.to_str().ok_or(LauncherError::XorgConfig)?, "add"])
-        .arg(display)
-        .args([".", &cookie])
-        .status()?;
-    if !status.success() {
-        return Err(LauncherError::XorgConfig);
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    nix::unistd::chown(
-        path,
-        Some(nix::unistd::Uid::from_raw(identity.uid)),
-        Some(nix::unistd::Gid::from_raw(identity.gid)),
-    )
-    .map_err(std::io::Error::other)?;
+    let number = arcen_session::console_session::local_display_number(display)
+        .ok_or(LauncherError::XorgConfig)?;
+    let mut cookie = Zeroizing::new([0u8; 16]);
+    std::fs::File::open("/dev/urandom")?.read_exact(cookie.as_mut())?;
+    super::console::write_xauthority(path, number, &cookie, Some((identity.uid, identity.gid)))?;
     Ok(())
 }
 
@@ -7141,7 +7221,8 @@ async fn validate_logind_ownership(
     let cgroup = std::fs::read_to_string("/proc/self/cgroup")?;
     if !values.contains(&uid.as_str())
         || !values.contains(&pid.as_str())
-        || !cgroup.contains(&format!("session-{session_id}.scope"))
+        || !arcen_session::login_cgroup::LoginCgroup::parse(&cgroup)
+            .is_some_and(|login| login.is_in_session(identity.uid, session_id))
     {
         return Err(LauncherError::LogindSession);
     }
@@ -7477,6 +7558,98 @@ pub fn launcher_main(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// R3-07 (#799): the PAM conversation answers the password prompt only
+    /// until the sign-in's checks are done; afterwards it holds no password
+    /// and refuses any further secret prompt, though the context lives on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pam_conversation_forgets_the_password_after_the_checks() {
+        use pam_client2::{ConversationHandler as _, ErrorCode};
+
+        let mut conversation = super::SecretConversation::new(
+            "artist".to_owned(),
+            zeroize::Zeroizing::new("correct horse".to_owned()),
+        );
+        let prompt = c"Password: ";
+        assert_eq!(
+            conversation.prompt_echo_off(prompt).expect("answered"),
+            c"correct horse".to_owned()
+        );
+        conversation.forget_secret();
+        assert!(conversation.password.is_none());
+        assert_eq!(
+            conversation.prompt_echo_off(prompt),
+            Err(ErrorCode::CONV_ERR)
+        );
+        assert_eq!(
+            conversation.prompt_echo_on(c"login: ").expect("username"),
+            c"artist".to_owned()
+        );
+    }
+
+    /// R3-02 (#713): the dedicated X server's authority is written by the
+    /// Pier itself (no `xauth` command line carries the cookie), into a
+    /// file created for it alone: `0600`, the session user's, holding one
+    /// cookie for its display. A file or link already at the path is
+    /// neither merged into nor followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_dedicated_x_authority_is_created_once_for_the_session_user() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!(".arcen-xauth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let current = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .unwrap()
+            .expect("current user");
+        let user = if nix::unistd::Uid::effective().is_root() {
+            nix::unistd::User::from_name("nobody")
+                .unwrap()
+                .or_else(|| nix::unistd::User::from_name("nfsnobody").unwrap())
+                .expect("root test host needs an unprivileged account")
+        } else {
+            current
+        };
+        let identity = super::UserIdentity {
+            username: user.name,
+            uid: user.uid.as_raw(),
+            gid: user.gid.as_raw(),
+            supplementary_groups: vec![user.gid.as_raw()],
+            home: user.dir,
+            shell: user.shell,
+        };
+
+        let path = root.join("Xauthority");
+        super::create_xauthority(&path, ":42", &identity).expect("written");
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.uid(), identity.uid);
+        let cookie =
+            arcen_session::console_session::mit_magic_cookie(&std::fs::read(&path).unwrap(), 42)
+                .expect("a cookie for :42");
+        assert_eq!(cookie.len(), 16);
+
+        let planted = root.join("planted");
+        std::fs::write(&planted, b"").unwrap();
+        assert!(super::create_xauthority(&planted, ":42", &identity).is_err());
+        assert!(
+            std::fs::read(&planted).unwrap().is_empty(),
+            "a file already at the path was written into"
+        );
+        let target = root.join("elsewhere");
+        std::fs::write(&target, b"").unwrap();
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        assert!(super::create_xauthority(&linked, ":42", &identity).is_err());
+        assert!(
+            std::fs::read(&target).unwrap().is_empty(),
+            "the link was followed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_session_x_server_gets_the_system_quirks_plus_the_virtual_pens() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

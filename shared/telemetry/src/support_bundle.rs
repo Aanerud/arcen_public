@@ -176,6 +176,21 @@ pub struct BundleComponent {
     pub arch: String,
 }
 
+impl BundleComponent {
+    /// The component `name` at `version`, as built for this process: its
+    /// operating-system family and architecture are the build target's
+    /// (`std::env::consts`), so no product spells them out.
+    #[must_use]
+    pub fn this_build(name: &str, version: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+        }
+    }
+}
+
 /// Allowlisted source category for an archive entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

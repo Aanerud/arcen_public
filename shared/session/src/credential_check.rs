@@ -132,6 +132,65 @@ pub const fn pam_authenticate_failure(status: PamStatus) -> CheckFailure {
     }
 }
 
+/// One message a PAM module sends a Pier's conversation, by its style.
+/// Styles 1 to 4 are numbered alike in Linux-PAM and `OpenPAM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PamPrompt {
+    /// `PAM_PROMPT_ECHO_OFF`: a hidden answer, the password.
+    EchoOff,
+    /// `PAM_PROMPT_ECHO_ON`: a visible answer, which a module asks for the
+    /// account's name.
+    EchoOn,
+    /// `PAM_ERROR_MSG`: text for the user; nothing is answered.
+    ErrorMsg,
+    /// `PAM_TEXT_INFO`: text for the user; nothing is answered.
+    TextInfo,
+    /// Anything else (a binary or radio prompt): a conversation no Pier
+    /// can hold.
+    Other,
+}
+
+impl PamPrompt {
+    /// The prompt of style `style`.
+    #[must_use]
+    pub const fn from_style(style: i32) -> Self {
+        match style {
+            1 => Self::EchoOff,
+            2 => Self::EchoOn,
+            3 => Self::ErrorMsg,
+            4 => Self::TextInfo,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a Pier's PAM conversation answers a [`PamPrompt`] with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PamAnswer {
+    /// The password: only to a hidden prompt.
+    Password,
+    /// The account's name, which is not secret.
+    Username,
+    /// No answer.
+    Nothing,
+    /// End the conversation, failed (`PAM_CONV_ERR`).
+    Refuse,
+}
+
+/// The conversation every Pier holds with PAM: the password goes only to a
+/// hidden prompt, never to a visible one, where a module may treat the
+/// answer as text it can show or log; a visible prompt is answered with the
+/// account's name; any other interaction is refused.
+#[must_use]
+pub const fn pam_answer(prompt: PamPrompt) -> PamAnswer {
+    match prompt {
+        PamPrompt::EchoOff => PamAnswer::Password,
+        PamPrompt::EchoOn => PamAnswer::Username,
+        PamPrompt::ErrorMsg | PamPrompt::TextInfo => PamAnswer::Nothing,
+        PamPrompt::Other => PamAnswer::Refuse,
+    }
+}
+
 /// What a failed `LogonUserW` means, by its Win32 error. Windows could not
 /// reach or trust a domain controller, or ran out of resources:
 /// [`CheckFailure::Unavailable`]. Anything else, `ERROR_LOGON_FAILURE`
@@ -166,6 +225,27 @@ pub const fn windows_logon_failure(win32_error: u32) -> CheckFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_password_answers_only_a_hidden_prompt() {
+        let answers: Vec<PamAnswer> = (0..9)
+            .map(|style| pam_answer(PamPrompt::from_style(style)))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                PamAnswer::Refuse,
+                PamAnswer::Password,
+                PamAnswer::Username,
+                PamAnswer::Nothing,
+                PamAnswer::Nothing,
+                PamAnswer::Refuse,
+                PamAnswer::Refuse,
+                PamAnswer::Refuse,
+                PamAnswer::Refuse,
+            ]
+        );
+    }
 
     #[test]
     fn only_a_service_that_could_not_check_is_unavailable() {

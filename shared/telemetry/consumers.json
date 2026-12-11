@@ -230,12 +230,12 @@
     {
       "package": "arcen-media",
       "dependency_kind": "normal",
-      "contracts": ["crate", "health", "path_signal", "stream_stats"]
+      "contracts": ["crate", "encoder_admission", "health", "microphone", "path_signal", "stream_stats"]
     },
     {
       "package": "arcen-observability",
       "dependency_kind": "normal",
-      "contracts": ["crate", "health", "lifecycle", "log_policy", "names", "schema"]
+      "contracts": ["crate", "encoder_admission", "health", "lifecycle", "log_policy", "names", "schema"]
     },
     {
       "package": "arcen-outputs",
@@ -254,7 +254,30 @@
         "network",
         "path_signal",
         "schema",
-        "support_bundle"
+        "support_bundle",
+        "session_failure"
+      ],
+      "production_uses": [
+        {
+          "id": "linux-fps-reduced-fields",
+          "symbol": "encoder_admission_fps_reduced",
+          "reason": "ENCODER_ADMISSION_FPS_REDUCED carries the fields its schema declares, built once for every Pier."
+        },
+        {
+          "id": "linux-bundle-component",
+          "symbol": "this_build",
+          "reason": "The support bundle names this Pier's component with the shared constructor; the operating-system family and architecture come from the build target, never spelled out by the Pier."
+        },
+        {
+          "id": "network-path-fields",
+          "symbol": "NetworkPathChange",
+          "reason": "Both Piers build the NETWORK_PATH_* event fields from one snapshot through the shared builder (#633 F1); no host serializes them itself."
+        },
+        {
+          "id": "linux-sign-in-failure-names",
+          "symbol": "classify",
+          "reason": "A failed sign-in this Pier observes the same way as every Pier (wrong password, check unavailable, throttled, prompt timeout, wrong or unreadable answer, setup refusals) is logged under the shared session_failure name (#632 B2); its own failures keep reviewed static classes."
+        }
       ],
       "paths": [
         {
@@ -370,11 +393,20 @@
         "lifecycle",
         "lifecycle_fields",
         "log_policy",
+        "microphone",
         "names",
         "path_signal",
         "schema",
         "stream_stats",
-        "support_bundle"
+        "support_bundle",
+        "session_failure"
+      ],
+      "production_uses": [
+        {
+          "id": "macos-sign-in-failure-names",
+          "symbol": "classify",
+          "reason": "A failed sign-in this Pier observes the same way as every Pier (wrong password, check unavailable, throttled, prompt timeout, wrong or unreadable answer, setup refusals) is logged under the shared session_failure name (#632 B2) through an exhaustive adapter of its handshake errors; its own failures keep reviewed static classes."
+        }
       ],
       "paths": [
         {
@@ -469,11 +501,35 @@
         "health",
         "lifecycle",
         "log_policy",
+        "microphone",
         "names",
         "network",
         "path_signal",
         "schema",
-        "support_bundle"
+        "support_bundle",
+        "session_failure"
+      ],
+      "production_uses": [
+        {
+          "id": "windows-fps-reduced-fields",
+          "symbol": "encoder_admission_fps_reduced",
+          "reason": "ENCODER_ADMISSION_FPS_REDUCED carries the fields its schema declares, built once for every Pier."
+        },
+        {
+          "id": "windows-bundle-component",
+          "symbol": "this_build",
+          "reason": "The support bundle names this Pier's component with the shared constructor; the operating-system family and architecture come from the build target, never spelled out by the Pier."
+        },
+        {
+          "id": "network-path-fields",
+          "symbol": "NetworkPathChange",
+          "reason": "Both Piers build the NETWORK_PATH_* event fields from one snapshot through the shared builder (#633 F1); no host serializes them itself."
+        },
+        {
+          "id": "windows-sign-in-failure-names",
+          "symbol": "classify",
+          "reason": "A failed sign-in this Pier observes the same way as every Pier (wrong password, check unavailable, throttled, a refused video request, and the session agent's refused Match My Layout request recorded by the broker; from B3 the prompt timeout and a wrong or unreadable answer, read typed by the broker) is logged under the shared session_failure name (#632 B2, B3), with no user name before the password is proved; its own failures keep reviewed static classes."
+        }
       ],
       "paths": [
         {
@@ -576,7 +632,7 @@
     {
       "package": "arcen-session",
       "dependency_kind": "normal",
-      "contracts": ["health", "log_policy", "path_signal"]
+      "contracts": ["health", "log_policy", "path_signal", "session_failure"]
     },
     {
       "package": "arcen-transport",
@@ -604,6 +660,29 @@
           "build_profiles": ["linux-pier-installer"],
           "validation": ["linux-pier-installer-build"],
           "owner": "Linux Host"
+        }
+      ]
+    },
+    {
+      "package": "arcen-pier-windows-installer",
+      "dependency_kind": "normal",
+      "contracts": ["log_policy"],
+      "production_uses": [
+        {
+          "id": "windows-purge-log-names",
+          "symbol": "is_session_agent_log_name",
+          "reason": "--purge takes an archived Pier log or a session agent's log from a shared logs folder only when the Pier's own log maintenance recognises its name through the same shared rule, so a name the Pier would never write or rotate is kept (R5-03)."
+        }
+      ],
+      "paths": [
+        {
+          "id": "windows-installer",
+          "entry_points": [
+            "packaging/windows/installer/src/purge_scope.rs"
+          ],
+          "build_profiles": ["windows-pier-installer"],
+          "validation": ["windows-pier-installer-build"],
+          "owner": "Windows Host"
         }
       ]
     },

@@ -33,19 +33,23 @@
 //! [`arcen_outputs::FairRoster`], never a second implementation of that
 //! policy.
 //!
-//! Ending: whichever half of the session (`net::server`) first learns that
-//! any one monitor's pipeline has ended — a pump crash, or a deliberate
-//! whole-session shutdown — must call [`MonitorMux::close_and_clear_all`],
-//! never a plain `FrameQueue::close` on just that one queue. That is the
+//! Ending: one monitor's pipeline that ends is restarted alone (#685): its
+//! queue is paused (`FrameQueue::begin_generation`) until the replacement's
+//! keyframe, while the other queues keep being served. Whichever half of
+//! the session (`net::server`) ends the set — a spent restart budget, the
+//! desktop gone, or a deliberate whole-session shutdown — must call
+//! [`MonitorMux::close_and_clear_all`], never a plain `FrameQueue::close` on
+//! just one queue. That is the
 //! atomic-teardown mechanism: it closes *and clears any buffered frames in*
 //! every queue this mux routes, so every one of them reports "closed and
 //! empty" at once and [`MonitorMux::dequeue`] returns `None` immediately —
 //! not "eventually, once a sibling monitor's already-buffered frames have
 //! drained and the round-robin happens to reach the closed queue's turn"
 //! (see that method's doc comment for the exact ordering hazard this
-//! avoids). This matches this tranche's atomic policy that a multi-monitor
-//! session never continues serving a subset of its planned monitors, even
-//! for one more already-encoded frame.
+//! avoids). A set that ends never continues serving a subset of its planned
+//! monitors, even for one more already-encoded frame; a monitor being
+//! restarted is paused for a bounded time, with a logged reason, not
+//! dropped.
 
 use std::sync::Arc;
 

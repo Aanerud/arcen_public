@@ -24,6 +24,11 @@ mod service_outcome;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod scm_state;
 
+/// Not `#[cfg(windows)]` for the same reason as `acl`: `--purge` must not
+/// delete what is not the Pier's.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod purge_scope;
+
 /// Pure Windows SAN producer from discovered machine facts.
 ///
 /// Kept outside the Windows-only installer module so migration comparisons are
@@ -107,7 +112,11 @@ mod quic_config_migration;
 fn main() {
     if let Err(error) = windows_main() {
         eprintln!("install-arcen-pier failed: {error}");
-        std::process::exit(1);
+        std::process::exit(if error.starts_with(imp::AUTOSTART_NOT_CONFIGURED) {
+            imp::EXIT_AUTOSTART_NOT_CONFIGURED
+        } else {
+            1
+        });
     }
 }
 
@@ -136,12 +145,239 @@ mod imp {
 
     use crate::acl::{AclClass, assert_acl_sddl};
     use crate::diagnosis::is_tls_failure;
-    use crate::scm_state::{ScmState, parse_state};
+    use crate::scm_state::{BeforeReplace, ServiceQuery};
     use crate::service_outcome::{ServiceOutcome, finish_install};
     use arcen_session::install_lifecycle::{
-        InstallEvent, InstallTransaction, ServiceStartFailure, ServiceStartPolicy,
-        ServiceStartStanding, ServiceStartVerdict, ServiceStartWatch, ServiceStatusReading,
+        InstallEvent, InstallTransaction, ReplacedFile, RestoreStep, ServiceStartFailure,
+        ServiceStartPolicy, ServiceStartStanding, ServiceStartVerdict, ServiceStartWatch,
+        ServiceStatusReading,
     };
+
+    /// How a registration that did not read back as written starts its
+    /// error, so the failed install does not start that service again.
+    const REGISTRATION_NOT_AS_WRITTEN: &str = "registration did not read back as written:";
+
+    /// How the failure of an otherwise successful install starts when the
+    /// service could not be set to start automatically: the Pier is
+    /// installed and running, but would not return at the next reboot. Not
+    /// a plain success, and not rolled back: the service is healthy.
+    pub(crate) const AUTOSTART_NOT_CONFIGURED: &str =
+        "installed, but not configured to start at boot:";
+
+    /// The process exit code of [`AUTOSTART_NOT_CONFIGURED`], apart from the
+    /// `1` of an install that failed.
+    pub(crate) const EXIT_AUTOSTART_NOT_CONFIGURED: i32 = 3;
+
+    thread_local! {
+        /// Every installed file this install replaced or created, in order,
+        /// so a failed upgrade can put the previous version back (#711 R4-11).
+        static REPLACED: std::cell::RefCell<Vec<ReplacedFile<PathBuf>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Records that `live` was replaced (its file moved to `previous`) or
+    /// created (`previous: None`).
+    fn record_replaced(live: &Path, previous: Option<&Path>) {
+        REPLACED.with_borrow_mut(|replaced| {
+            replaced.push(ReplacedFile {
+                live: live.to_path_buf(),
+                previous: previous.map(Path::to_path_buf),
+            });
+        });
+    }
+
+    /// The files this install replaced or created so far, and forgets them.
+    fn take_replaced() -> Vec<ReplacedFile<PathBuf>> {
+        REPLACED.with_borrow_mut(std::mem::take)
+    }
+
+    /// What a failed install did about the version it replaced.
+    #[derive(Debug, PartialEq, Eq)]
+    enum UpgradeRecovery {
+        /// It replaced nothing it had found (a first install, or one whose
+        /// files were all unchanged): its files stay for a retry.
+        NothingToRestore,
+        /// The service could not be stopped, so nothing was swapped back:
+        /// the replaced files are still in `rollback\`.
+        NotStopped(String),
+        /// The service was stopped and every restore step was tried: each
+        /// step's description and outcome, in the order they ran.
+        Restored(Vec<(String, Result<(), String>)>),
+    }
+
+    impl UpgradeRecovery {
+        /// Whether the previous version is back whole, so it may be started.
+        fn complete(&self) -> bool {
+            matches!(self, Self::Restored(steps) if steps.iter().all(|(_, outcome)| outcome.is_ok()))
+        }
+    }
+
+    /// The start type an install leaves the service with (#771 review).
+    /// The install holds an existing service at demand start from before
+    /// the first file is replaced (so a killed installer leaves nothing that
+    /// starts at the next reboot), and decides at the end:
+    ///
+    /// - a successful install sets automatic start, and only it does;
+    /// - a failure whose files could not be made one release (the service
+    ///   would not stop, or the restore is incomplete) keeps demand start;
+    /// - a registration that did not read back as written keeps demand
+    ///   start: restoring files does not undo `sc config`;
+    /// - any other failure puts back the start type the install found
+    ///   (`found`), so a service an earlier failure held stays held even
+    ///   when this run's own restore is complete.
+    ///
+    /// `None`: there was no service before, and the one this install
+    /// created keeps the demand start it was created with.
+    fn start_type_after(
+        succeeded: bool,
+        found: Option<crate::scm_state::StartType>,
+        recovery: &UpgradeRecovery,
+        registration_wrong: bool,
+    ) -> Option<crate::scm_state::StartType> {
+        use crate::scm_state::StartType;
+        if succeeded {
+            return Some(StartType::Auto);
+        }
+        if registration_wrong {
+            return Some(StartType::Demand);
+        }
+        match recovery {
+            UpgradeRecovery::NotStopped(_) => Some(StartType::Demand),
+            UpgradeRecovery::Restored(_) if !recovery.complete() => Some(StartType::Demand),
+            UpgradeRecovery::NothingToRestore | UpgradeRecovery::Restored(_) => found,
+        }
+    }
+
+    /// Puts back the version a failed install replaced (shared
+    /// `restore_previous_version`). The service is stopped first, whatever
+    /// state it is in (a new version still starting holds its executable);
+    /// if it cannot be stopped, nothing is swapped. Every step is then tried
+    /// and reported (#711 R4-11). The start type is decided afterwards
+    /// ([`start_type_after`]).
+    fn recover_failed_upgrade(
+        replaced: &[ReplacedFile<PathBuf>],
+        stop: impl FnOnce() -> Result<(), String>,
+        mut apply: impl FnMut(&RestoreStep<PathBuf>) -> Result<(), String>,
+    ) -> UpgradeRecovery {
+        let Some(steps) = arcen_session::install_lifecycle::restore_previous_version(replaced)
+        else {
+            return UpgradeRecovery::NothingToRestore;
+        };
+        if let Err(error) = stop() {
+            return UpgradeRecovery::NotStopped(error);
+        }
+        let steps: Vec<(String, Result<(), String>)> = steps
+            .iter()
+            .map(|step| {
+                let described = match step {
+                    RestoreStep::PutBack { previous, live } => {
+                        format!("put back {} from {}", live.display(), previous.display())
+                    }
+                    RestoreStep::Remove { live } => format!("remove {}", live.display()),
+                };
+                (described, apply(step))
+            })
+            .collect();
+        UpgradeRecovery::Restored(steps)
+    }
+
+    /// Sets the service's start type (`sc config <name> start= <type>`).
+    fn set_start_type(opts: &Options, start: crate::scm_state::StartType) -> Result<(), String> {
+        run_or_print(
+            opts,
+            Command::new("sc.exe")
+                .arg("config")
+                .arg(&opts.service_name)
+                .arg("start=")
+                .arg(start.sc_value()),
+        )
+    }
+
+    /// Says how a failed install left the service's start type.
+    fn report_start_type(
+        opts: &Options,
+        start: crate::scm_state::StartType,
+        applied: &Result<(), String>,
+    ) {
+        match (start, applied) {
+            (crate::scm_state::StartType::Demand, Ok(())) => println!(
+                "{} is set to start on demand, so it will not start at the next reboot; a \
+                 successful run of the installer sets it back to start automatically.",
+                opts.service_name
+            ),
+            (crate::scm_state::StartType::Demand, Err(error)) => println!(
+                "warning: {} could not be set to start on demand ({error}); it may start at the \
+                 next reboot. Set it with `sc config {} start= demand` until the installer has \
+                 run again.",
+                opts.service_name, opts.service_name
+            ),
+            (start, Ok(())) => {
+                if verbose() {
+                    println!(
+                        "service {} start type put back to {}",
+                        opts.service_name,
+                        start.sc_value()
+                    );
+                }
+            }
+            (start, Err(error)) => println!(
+                "warning: {} could not be set back to start {} ({error})",
+                opts.service_name,
+                start.sc_value()
+            ),
+        }
+    }
+
+    /// One restore step on the file system.
+    fn apply_restore_step(step: &RestoreStep<PathBuf>) -> Result<(), String> {
+        match step {
+            RestoreStep::PutBack { previous, live } => {
+                remove_if_present(live)?;
+                fs::rename(previous, live).map_err(|error| {
+                    format!(
+                        "move {} back to {}: {error}",
+                        previous.display(),
+                        live.display()
+                    )
+                })
+            }
+            RestoreStep::Remove { live } => remove_if_present(live),
+        }
+    }
+
+    /// Says what [`recover_failed_upgrade`] did, file by file.
+    fn report_recovery(opts: &Options, recovery: &UpgradeRecovery) {
+        match recovery {
+            UpgradeRecovery::NothingToRestore => {}
+            UpgradeRecovery::NotStopped(error) => {
+                println!(
+                    "install failed, and {} could not be stopped ({error}), so nothing was put \
+                     back: the replaced files are in {}. Stop {} and run the installer again.",
+                    opts.service_name,
+                    opts.programdata.join("rollback").display(),
+                    opts.service_name
+                );
+            }
+            UpgradeRecovery::Restored(steps) => {
+                if recovery.complete() {
+                    println!("install failed; the previous version is back:");
+                } else {
+                    println!(
+                        "install failed, and the previous version could not be put back whole; \
+                         {} is not started rather than run a mix of two releases. Run the \
+                         installer again:",
+                        opts.service_name
+                    );
+                }
+                for (step, outcome) in steps {
+                    match outcome {
+                        Ok(()) => println!("  {step}: done"),
+                        Err(error) => println!("  {step}: FAILED ({error})"),
+                    }
+                }
+            }
+        }
+    }
 
     /// Set by `--verbose`. Off by default, so an administrator sees what
     /// changed, not every icacls and reg.exe line behind it.
@@ -428,56 +664,208 @@ mod imp {
             opts.prefix.display(),
             opts.programdata.display()
         );
-        // Windows will not let anyone replace a running executable, so an
-        // upgrade must stop the service first. Refusing and telling the
-        // operator to do it by hand made every upgrade fail for anyone who did
-        // not already know the service name — and this installer is aimed at
-        // people who do not run services for a living. Stop it here, once, and
-        // put it back at the end exactly as it was found.
-        //
-        // Deliberately before the first `create_dir`: the guard that produced
-        // "refusing to replace ... without stopping it first" fires deep inside
-        // the file writes, after directories and ACLs have already been
-        // changed, which left a half-configured machine behind every time.
-        let restart_service = if opts.dry_run {
-            let running = service_running(&opts.service_name).unwrap_or(false);
-            if running {
+        // Before anything is stopped or replaced: a service under this name
+        // that is not the Arcen Pier is never touched (#711 R4-20).
+        let found_start = check_existing_service(opts)?;
+        run_install(&mut LiveInstall { opts }, found_start)
+    }
+
+    /// The machine operations [`run_install`] orders, apart so the order
+    /// itself is tested (#771 review).
+    trait InstallSteps {
+        fn service_name(&self) -> &str;
+        fn dry_run(&self) -> bool;
+        fn query(&mut self) -> ServiceQuery;
+        fn stop(&mut self) -> Result<(), String>;
+        fn set_start(&mut self, start: crate::scm_state::StartType) -> Result<(), String>;
+        fn install_files(&mut self) -> Result<(), String>;
+        fn take_replaced(&mut self) -> Vec<ReplacedFile<PathBuf>>;
+        fn apply(&mut self, step: &RestoreStep<PathBuf>) -> Result<(), String>;
+        fn coming_up(&mut self) -> bool;
+        fn start(&mut self) -> Result<ServiceOutcome, String>;
+        fn report_recovery(&mut self, recovery: &UpgradeRecovery);
+        fn report_start_type(
+            &mut self,
+            start: crate::scm_state::StartType,
+            applied: &Result<(), String>,
+        );
+    }
+
+    /// [`InstallSteps`] on this machine.
+    struct LiveInstall<'a> {
+        opts: &'a Options,
+    }
+
+    impl InstallSteps for LiveInstall<'_> {
+        fn service_name(&self) -> &str {
+            &self.opts.service_name
+        }
+        fn dry_run(&self) -> bool {
+            self.opts.dry_run
+        }
+        fn query(&mut self) -> ServiceQuery {
+            query_service(&self.opts.service_name)
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            stop_service_and_wait(self.opts)
+        }
+        fn set_start(&mut self, start: crate::scm_state::StartType) -> Result<(), String> {
+            set_start_type(self.opts, start)
+        }
+        fn install_files(&mut self) -> Result<(), String> {
+            take_replaced();
+            install_files(self.opts)
+        }
+        fn take_replaced(&mut self) -> Vec<ReplacedFile<PathBuf>> {
+            take_replaced()
+        }
+        fn apply(&mut self, step: &RestoreStep<PathBuf>) -> Result<(), String> {
+            apply_restore_step(step)
+        }
+        fn coming_up(&mut self) -> bool {
+            service_coming_up(&self.opts.service_name)
+        }
+        fn start(&mut self) -> Result<ServiceOutcome, String> {
+            start_service(self.opts)
+        }
+        fn report_recovery(&mut self, recovery: &UpgradeRecovery) {
+            report_recovery(self.opts, recovery);
+        }
+        fn report_start_type(
+            &mut self,
+            start: crate::scm_state::StartType,
+            applied: &Result<(), String>,
+        ) {
+            report_start_type(self.opts, start, applied);
+        }
+    }
+
+    /// Stops a live service (any state but stopped or absent), replaces the
+    /// files, and on failure puts the previous version back and decides how
+    /// the service starts ([`start_type_after`]). `found`: the existing
+    /// service's start type (`None`: no service, or a preview).
+    ///
+    /// Windows will not let anyone replace a running executable, so an
+    /// upgrade stops the service first, here, once, and puts it back at the
+    /// end as it was found. Deliberately before the first `create_dir`: the
+    /// guard that produced "refusing to replace ... without stopping it
+    /// first" fires deep inside the file writes, after directories and ACLs
+    /// have already been changed.
+    fn run_install(
+        steps: &mut dyn InstallSteps,
+        found: Option<crate::scm_state::StartType>,
+    ) -> Result<(), String> {
+        let dry_run = steps.dry_run();
+        let name = steps.service_name().to_owned();
+        // Nothing is replaced until the service reads stopped or absent:
+        // a service starting, stopping or paused may hold its executable as
+        // surely as a running one, and one whose state cannot be read may be
+        // running. Whether it is started again after a failure is a separate
+        // question (`restart`).
+        let restart_service = if dry_run {
+            if let Ok(BeforeReplace::Stop { restart, .. }) =
+                crate::scm_state::before_replace(&steps.query())
+            {
                 println!(
-                    "dry-run: stop service {} for the upgrade, then start it again",
-                    opts.service_name
+                    "dry-run: stop service {name} for the upgrade{}",
+                    if restart { ", then start it again" } else { "" }
                 );
             }
             false
-        } else if service_running(&opts.service_name)? {
-            println!(
-                "service {} is running; stopping it to replace the installed files",
-                opts.service_name
-            );
-            println!("any connected session will be disconnected");
-            stop_service_and_wait(opts)?;
-            true
         } else {
-            false
+            match crate::scm_state::before_replace(&steps.query()).map_err(|error| {
+                format!("service {name}: {error}; stop it and retry. Nothing was replaced")
+            })? {
+                BeforeReplace::Replace => false,
+                BeforeReplace::Stop { state, restart } => {
+                    println!(
+                        "service {name} is {state:?}; stopping it to replace the installed files"
+                    );
+                    println!("any connected session will be disconnected");
+                    steps.stop()?;
+                    restart
+                }
+            }
         };
-        let outcome = install_files(opts);
+        // From before the first file is replaced until the install has
+        // succeeded, an existing service starts only on demand, so a killed
+        // or failed install never leaves a reboot starting a mix of releases
+        // (#771 review). Set only once the stop succeeded: a stop that fails
+        // above has changed nothing, start type included.
+        if found.is_some() && !dry_run {
+            if let Err(error) = steps.set_start(crate::scm_state::StartType::Demand) {
+                if restart_service {
+                    let _ = steps.start();
+                }
+                return Err(format!(
+                    "hold {name} at demand start for the install: {error}; nothing was replaced"
+                ));
+            }
+        }
+        let outcome = steps.install_files();
+        let replaced = steps.take_replaced();
+        // A failed upgrade puts the version it replaced back before anything
+        // starts again, so the service that comes back is the Pier that was
+        // serving, not a mix of two releases (#711 R4-11).
+        let recovery = if outcome.is_err() && !dry_run {
+            let steps = std::cell::RefCell::new(&mut *steps);
+            recover_failed_upgrade(
+                &replaced,
+                || steps.borrow_mut().stop(),
+                |step| steps.borrow_mut().apply(step),
+            )
+        } else {
+            UpgradeRecovery::NothingToRestore
+        };
+        steps.report_recovery(&recovery);
+        // A registration that did not read back as written is neither
+        // started nor left to start at the next reboot: what it would run
+        // is not what the installer wrote, and the file restore does not
+        // undo `sc config`.
+        let registration_wrong = outcome
+            .as_ref()
+            .is_err_and(|error| error.starts_with(REGISTRATION_NOT_AS_WRITTEN));
+        if !dry_run {
+            if let Some(start) =
+                start_type_after(outcome.is_ok(), found, &recovery, registration_wrong)
+            {
+                let applied = steps.set_start(start);
+                if outcome.is_err() {
+                    steps.report_start_type(start, &applied);
+                } else if let Err(error) = applied {
+                    // The files and the running service are fine, so nothing
+                    // is undone or stopped; the install just must not read
+                    // as plain success while a reboot would not start it.
+                    return Err(format!(
+                        "{AUTOSTART_NOT_CONFIGURED} {name} is installed and running, but \
+                         could not be set to start automatically ({error}); it will not start \
+                         at the next reboot. Set it with `sc config {name} start= auto`"
+                    ));
+                }
+            }
+        }
         // A successful install starts the service itself, at the end of
         // `install_files`. This only has to repair the failure case: leaving a
         // machine that was serving sessions with a stopped service, because an
-        // unrelated later step failed, is a worse outcome than the failure.
-        if restart_service && outcome.is_err() && !service_coming_up(&opts.service_name) {
-            println!(
-                "install failed; restarting service {} as it was found",
-                opts.service_name
-            );
-            match start_service(opts) {
-                Ok(ServiceOutcome::Running | ServiceOutcome::NotRequested) => {}
+        // unrelated later step failed, is a worse outcome than the failure,
+        // but starting a mix of two releases is worse still.
+        let restart = restart_service
+            && outcome.is_err()
+            && !registration_wrong
+            && match &recovery {
+                UpgradeRecovery::NothingToRestore => !steps.coming_up(),
+                UpgradeRecovery::Restored(_) => recovery.complete(),
+                UpgradeRecovery::NotStopped(_) => false,
+            };
+        if restart {
+            println!("install failed; restarting service {name} as it was found");
+            match steps.start() {
+                Ok(ServiceOutcome::Running) => println!("service {name} is running again"),
+                Ok(ServiceOutcome::NotRequested) => {}
                 Ok(ServiceOutcome::NotRunning(failure)) => println!(
-                    "warning: {} did not come back after the failed install ({failure})",
-                    opts.service_name
+                    "warning: {name} did not come back after the failed install ({failure})"
                 ),
-                Err(error) => {
-                    println!("warning: could not restart {}: {error}", opts.service_name);
-                }
+                Err(error) => println!("warning: could not restart {name}: {error}"),
             }
         }
         outcome
@@ -713,6 +1101,7 @@ mod imp {
         let preserved = config.with_extension(format!("json.unreadable-{stamp}"));
         fs::rename(config, &preserved)
             .map_err(|error| format!("preserve {}: {error}", config.display()))?;
+        record_replaced(config, Some(&preserved));
         println!("existing config cannot be read by this build: {reason}");
         println!("preserved it as {}", preserved.display());
 
@@ -862,53 +1251,79 @@ mod imp {
             println!("dry-run: would stop {}", opts.service_name);
             return Ok(());
         }
-        let query = |name: &str| {
-            Command::new("sc.exe")
-                .arg("query")
-                .arg(name)
-                .output()
-                .ok()
-                .and_then(|output| parse_state(&String::from_utf8_lossy(&output.stdout)))
-        };
         // A service that is still starting refuses a stop request (1052) and
         // does not read as RUNNING, so stopping it straight away deleted a
-        // service whose binary was still in use. Wait out the start first,
-        // for as long as the SCM itself allows a start to take.
-        let mut state = query(&opts.service_name);
-        for _ in 0..60 {
-            if !state.is_some_and(ScmState::is_transitional) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            state = query(&opts.service_name);
-        }
-        if matches!(state, None | Some(ScmState::Stopped)) {
-            return Ok(());
-        }
-        let _ = Command::new("sc.exe")
-            .arg("stop")
-            .arg(&opts.service_name)
-            .stdout(std::process::Stdio::null())
-            .status();
-        for _ in 0..60 {
-            state = query(&opts.service_name);
-            if matches!(state, None | Some(ScmState::Stopped)) {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        Err(format!(
-            "{} did not stop within 30 seconds (state: {state:?}); stop it and retry",
-            opts.service_name
-        ))
+        // service whose binary was still in use. `stop_and_wait` waits out
+        // the start first, for as long as the SCM itself allows a start to
+        // take. Only a service read as stopped or absent counts as stopped: a
+        // query that failed leaves its state unknown, and a failed upgrade
+        // must not swap files under a Pier that may still run.
+        crate::scm_state::stop_and_wait(
+            || query_service(&opts.service_name),
+            || {
+                let _ = Command::new("sc.exe")
+                    .arg("stop")
+                    .arg(&opts.service_name)
+                    .stdout(std::process::Stdio::null())
+                    .status();
+            },
+            || std::thread::sleep(std::time::Duration::from_millis(500)),
+            60,
+        )
+        .map_err(|state| match state {
+            ServiceQuery::Failed(error) => format!(
+                "{} is not known to have stopped: its state could not be read ({error}); \
+                 stop it and retry",
+                opts.service_name
+            ),
+            state => format!(
+                "{} did not stop within 30 seconds (state: {state:?}); stop it and retry",
+                opts.service_name
+            ),
+        })
     }
 
     fn uninstall(opts: &Options) -> Result<(), String> {
+        // Before anything is stopped or deleted: a --purge whose data
+        // directory is not recognisably the Pier's is refused (R3-10). The
+        // directory judged is pinned here and held until purge ends, so the
+        // one judged is the one whose configuration is preserved and whose
+        // entries are purged (R6-04).
+        let purge_root = if opts.purge {
+            pin_purge_root(opts)
+                .map_err(|error| format!("{error}. Nothing was stopped or removed"))?
+        } else {
+            None
+        };
+        // R7-06: a purge whose data directory was absent at preflight holds
+        // no pin, so no step reads that path: one that appears meanwhile was
+        // never judged.
+        let unpinned_purge = opts.purge && !opts.dry_run && purge_root.is_none();
         // Uninstall must tolerate any partial prior state. A previous run that
         // stopped halfway leaves the service already deleted, and treating
         // "service does not exist" as fatal aborts before the files are
         // removed, so retrying can never converge.
         if opts.dry_run || service_exists(&opts.service_name)? {
+            // Before the first stop or delete: a service under this name
+            // that is not this prefix's Arcen Pier is never stopped or
+            // deleted (R2-16, R3-04).
+            if opts.dry_run {
+                println!(
+                    "dry-run: stop and delete {} only if it starts {}{}",
+                    opts.service_name,
+                    opts.prefix.join("arcen-pier.exe").display(),
+                    if opts.purge {
+                        format!(
+                            " and the configuration it reads (its --config, or the default) is {}",
+                            opts.programdata.join("pier.json").display()
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
+            } else {
+                refuse_foreign_service_on_uninstall(opts)?;
+            }
             stop_service_and_wait(opts)?;
             if opts.dry_run {
                 println!("dry-run: sc.exe delete {}", opts.service_name);
@@ -934,13 +1349,19 @@ mod imp {
         } else {
             println!("service {} is not registered", opts.service_name);
         }
-        if let Err(error) = unregister_eventlog_source(opts) {
+        if let Err(error) = unregister_eventlog_source(opts, unpinned_purge) {
             eprintln!(
                 "warning: ArcenPier Event Log source removal failed; preserving the registry \
                  entry and continuing uninstall: {error}"
             );
         }
-        if let Err(error) = uninstall_usbip_win2(opts) {
+        if unpinned_purge {
+            println!(
+                "usbip-win2: {} was absent before uninstall began, so it holds no Arcen install \
+                 marker; left as it is",
+                opts.programdata.display()
+            );
+        } else if let Err(error) = uninstall_usbip_win2(opts) {
             eprintln!("warning: usbip-win2 was not removed; continuing uninstall: {error}");
         }
         if !opts.staging() || opts.force {
@@ -961,17 +1382,56 @@ mod imp {
         // configuration survived and broke the following install, while the
         // operator had every reason to believe the machine was now clean.
         let credential_provider = remove_credential_provider_file(opts, &opts.prefix.join(CP_DLL));
-        if credential_provider.is_ok() {
-            if opts.purge {
-                remove_installer_leftovers(opts)?;
-            }
-            remove_prefix_if_empty(opts)?;
+        if credential_provider.is_ok() && opts.purge {
+            remove_installer_leftovers(opts)?;
         }
         if opts.purge {
-            preserve_config_before_purge(opts)?;
-            purge_programdata(opts)?;
+            // R7-06: a data directory absent at preflight is not pinned;
+            // one that appeared since is neither read nor reported purged.
+            // Nothing to preserve from a directory that was absent.
+            if unpinned_purge {
+                refuse_unpinned_purge_root(opts)?;
+            } else {
+                preserve_config_before_purge(opts)?;
+            }
+            purge_programdata(opts, credential_provider.is_err(), purge_root)?;
+        }
+        if credential_provider.is_ok() {
+            remove_prefix_then_purged_root(opts)?;
         }
         credential_provider
+    }
+
+    /// Removes the emptied prefix and its `Arcen` folder
+    /// ([`remove_prefix_if_empty`]) only once purge has let go of the data
+    /// directory: a `--programdata` that is that folder (or above it)
+    /// cannot be removed while its pin denies deletion (R7-05). After a
+    /// purge it then retries the data directory, which a prefix inside it
+    /// kept from being removed (R8-03); only an empty one goes.
+    fn remove_prefix_then_purged_root(opts: &Options) -> Result<(), String> {
+        remove_prefix_if_empty(opts)?;
+        if opts.purge {
+            remove_dir_if_empty(opts, &opts.programdata)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses to go on when `--programdata`, absent when uninstall pinned
+    /// nothing ([`pin_purge_root`]), now exists, or cannot be read as
+    /// absent: it was never judged, so nothing in it is read or removed and
+    /// the purge is not reported done (R7-06).
+    fn refuse_unpinned_purge_root(opts: &Options) -> Result<(), String> {
+        if opts.dry_run {
+            return Ok(());
+        }
+        match fs::symlink_metadata(&opts.programdata) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(format!(
+                "{} appeared during uninstall after --purge found it absent; nothing in it was \
+                 read or removed. Rerun --uninstall --purge to purge it",
+                opts.programdata.display()
+            )),
+        }
     }
 
     /// What other Arcen products keep in `%ProgramData%\Arcen`: the Windows
@@ -980,48 +1440,230 @@ mod imp {
     /// the Pier's state, never theirs.
     const OTHER_PRODUCTS_PROGRAMDATA: [&str; 2] = ["USB", "usb-component-uninstall.txt"];
 
-    /// Deletes the Pier's state under ProgramData, and the directory itself
-    /// once nothing else is left in it.
-    fn purge_programdata(opts: &Options) -> Result<(), String> {
-        if opts.dry_run {
-            println!("dry-run: purge {}", opts.programdata.display());
+    /// Refuses a `--purge` whose `--programdata` is a drive root,
+    /// `%ProgramData%` itself, or a directory neither named `Arcen` nor
+    /// holding the Pier's configuration or guide
+    /// ([`crate::purge_scope::purge_root_refusal`]), or one that is, or
+    /// lies under, a junction or link (R4-04). A `--programdata` that no
+    /// longer exists is already purged: a rerun after a restart goes on to
+    /// the prefix and the credential provider (R4-09).
+    fn refuse_ambiguous_purge_root(opts: &Options) -> Result<(), String> {
+        crate::secure_fs::refuse_reparse_chain(&opts.programdata)
+            .map_err(|error| format!("refusing --purge: {error}"))?;
+        if fs::symlink_metadata(&opts.programdata)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
             return Ok(());
         }
+        let system_programdata = default_programdata()
+            .parent()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        // A marker is a plain file, never a link to one (R5-02).
+        let marked = crate::purge_scope::PURGE_MARKERS.iter().any(|marker| {
+            fs::symlink_metadata(opts.programdata.join(marker))
+                .is_ok_and(|metadata| metadata.is_file())
+        });
+        match crate::purge_scope::purge_root_refusal(
+            &opts.programdata.display().to_string(),
+            &system_programdata,
+            marked,
+        ) {
+            Some(reason) => Err(format!(
+                "refusing --purge: {reason}; pass the --programdata the Pier was \
+                 installed with"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Pins `--programdata`, if it exists, and judges it while held
+    /// ([`refuse_ambiguous_purge_root`]), before uninstall does anything
+    /// irreversible (R6-04). The handle does not share deletion, so the
+    /// folder judged, and every folder above it, stays in place until
+    /// [`purge_programdata`] lets go. `None`: a dry run, or a data
+    /// directory that is already gone (R4-09).
+    fn pin_purge_root(opts: &Options) -> Result<Option<crate::secure_fs::Pinned>, String> {
+        if opts.dry_run {
+            refuse_ambiguous_purge_root(opts)?;
+            return Ok(None);
+        }
+        crate::secure_fs::refuse_reparse_chain(&opts.programdata)
+            .map_err(|error| format!("refusing --purge: {error}"))?;
+        if fs::symlink_metadata(&opts.programdata)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        let held = crate::secure_fs::Pinned::directory(&opts.programdata)
+            .map_err(|error| format!("refusing --purge: {error}"))?;
+        refuse_ambiguous_purge_root(opts)?;
+        Ok(Some(held))
+    }
+
+    /// Deletes only the Pier's own entries under `--programdata`
+    /// ([`crate::purge_scope::is_pier_owned`]), takes only the Pier's files
+    /// from the folders an operator's directory may share (R4-03), keeps
+    /// everything else, and removes the directory itself only once it is
+    /// then empty (R3-10). The directory is opened as a plain folder at its
+    /// own path and held, so neither it nor a folder above it can be
+    /// swapped for a junction while it is judged and its entries are
+    /// deleted (R4-04, R5-04). Every entry must be of the kind the Pier
+    /// writes under its name (R5-02), and a link is never followed.
+    /// `prefix_pending`: the credential provider is still in the prefix,
+    /// so one marker stays for the rerun the restart calls for (R4-09).
+    /// `held`: the directory as [`pin_purge_root`] pinned and judged it
+    /// before uninstall began (R6-04); `None` when it was already gone.
+    fn purge_programdata(
+        opts: &Options,
+        prefix_pending: bool,
+        held: Option<crate::secure_fs::Pinned>,
+    ) -> Result<(), String> {
+        if opts.dry_run {
+            refuse_ambiguous_purge_root(opts)?;
+            println!(
+                "dry-run: purge the Pier's own entries in {}, keep anything else there, and \
+                 remove it only if it is then empty",
+                opts.programdata.display()
+            );
+            return Ok(());
+        }
+        let Some(held) = held else {
+            return refuse_unpinned_purge_root(opts);
+        };
+        // R5-04: judged again while held, so the folder judged is the one
+        // purged.
+        refuse_ambiguous_purge_root(opts)?;
         let entries = match fs::read_dir(&opts.programdata) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("read {}: {error}", opts.programdata.display())),
         };
-        let mut kept = false;
+        // The marker files go last: they are what lets a rerun of an
+        // interrupted purge recognise a data directory not named `Arcen`.
+        let mut markers = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| format!("read {}: {e}", opts.programdata.display()))?;
+            let path = entry.path();
             let name = entry.file_name();
-            let other_product = OTHER_PRODUCTS_PROGRAMDATA
-                .iter()
-                .any(|other| name.to_string_lossy().eq_ignore_ascii_case(other));
-            if other_product {
-                println!(
-                    "purge: kept {} (another Arcen product)",
-                    entry.path().display()
-                );
-                kept = true;
+            let name = name.to_string_lossy();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("inspect {}: {e}", path.display()))?;
+            if file_type.is_symlink() {
+                println!("purge: kept {} (a link, not followed)", path.display());
                 continue;
             }
-            let path = entry.path();
-            let directory = entry
-                .file_type()
-                .map_err(|e| format!("inspect {}: {e}", path.display()))?
-                .is_dir();
-            if directory {
+            let is_dir = file_type.is_dir();
+            if !is_dir
+                && crate::purge_scope::PURGE_MARKERS
+                    .iter()
+                    .any(|marker| name.eq_ignore_ascii_case(marker))
+            {
+                markers.push(path);
+                continue;
+            }
+            if !crate::purge_scope::is_pier_owned(&name, is_dir, &[USBIP_WIN2_ASSET]) {
+                let owner = if OTHER_PRODUCTS_PROGRAMDATA
+                    .iter()
+                    .any(|other| name.eq_ignore_ascii_case(other))
+                {
+                    "another Arcen product"
+                } else {
+                    "not the Pier's"
+                };
+                println!("purge: kept {} ({owner})", path.display());
+                continue;
+            }
+            if is_dir && crate::purge_scope::is_shared_folder(&name) {
+                purge_shared_folder(opts, &path, &[&*name])?;
+            } else if is_dir {
                 remove_dir_all(opts, &path)?;
             } else {
                 remove_file(opts, &path)?;
             }
         }
-        if !kept {
-            remove_dir_all(opts, &opts.programdata)?;
+        // R4-09: while LogonUI still pins the credential provider, the
+        // rerun after the restart must still recognise a data directory
+        // not named `Arcen`. The guide stays in preference to the
+        // configuration, which must not outlive the purge.
+        let named_arcen = opts
+            .programdata
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Arcen"));
+        if prefix_pending && !named_arcen {
+            markers.sort_by_key(|marker| {
+                marker
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pier-administration.md"))
+            });
+            if let Some(kept) = markers.pop() {
+                println!(
+                    "purge: kept {} until the credential provider is removed; rerun after the \
+                     restart",
+                    kept.display()
+                );
+            }
         }
-        Ok(())
+        for marker in &markers {
+            remove_file(opts, marker)?;
+        }
+        drop(held);
+        remove_dir_if_empty(opts, &opts.programdata)
+    }
+
+    /// Takes the Pier's files from `path`, the shared folder `folder` below
+    /// `--programdata`, and from its Pier subfolders
+    /// ([`crate::purge_scope::in_shared_folder`]), keeps everything else and
+    /// any link, and removes the folder only once it is then empty (R4-03).
+    /// The folder is opened as itself, never through a link, and held until
+    /// its entries are deleted, so neither it nor a folder above it can be
+    /// swapped meanwhile (R5-04).
+    fn purge_shared_folder(opts: &Options, path: &Path, folder: &[&str]) -> Result<(), String> {
+        if fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        let held = crate::secure_fs::Pinned::directory(path)
+            .map_err(|error| format!("refusing --purge: {error}"))?;
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read {}: {e}", path.display()))?;
+            let child = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("inspect {}: {e}", child.display()))?;
+            if file_type.is_symlink() {
+                println!("purge: kept {} (a link, not followed)", child.display());
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            match crate::purge_scope::in_shared_folder(
+                folder,
+                &name,
+                file_type.is_dir(),
+                &[USBIP_WIN2_ASSET],
+            ) {
+                crate::purge_scope::SharedEntry::Remove => remove_file(opts, &child)?,
+                crate::purge_scope::SharedEntry::Descend => {
+                    let mut below: Vec<&str> = folder.to_vec();
+                    below.push(&*name);
+                    purge_shared_folder(opts, &child, &below)?;
+                }
+                crate::purge_scope::SharedEntry::Keep => {
+                    println!("purge: kept {} (not the Pier's)", child.display());
+                }
+            }
+        }
+        // The held handle does not share deletion: let go before removing.
+        drop(held);
+        remove_dir_if_empty(opts, path)
     }
 
     /// Copy `pier.json` clear of the tree `--purge` is about to delete.
@@ -1046,7 +1688,8 @@ mod imp {
             );
             return Ok(());
         }
-        if !config.exists() {
+        // A plain file in the pinned root, never a link's target (R6-04).
+        if !fs::symlink_metadata(&config).is_ok_and(|metadata| metadata.is_file()) {
             return Ok(());
         }
         let backup = parent.join(format!("arcen-pier.json.purged-{}", timestamp()));
@@ -1156,12 +1799,16 @@ mod imp {
             detail!("unchanged: {}", path.display());
             return apply_acl(opts, path, acl_class).map(|()| Payload::Unchanged);
         }
-        if executable && service_running(&opts.service_name)? {
-            return Err(format!(
-                "service {} is running; refusing to replace {} without stopping it first",
-                opts.service_name,
-                path.display()
-            ));
+        if executable {
+            let state = query_service(&opts.service_name);
+            if !state.stopped_or_absent() {
+                return Err(format!(
+                    "service {} is not known to be stopped ({state:?}); refusing to replace {} \
+                     without stopping it first",
+                    opts.service_name,
+                    path.display()
+                ));
+            }
         }
         let parent = path
             .parent()
@@ -1215,6 +1862,9 @@ mod imp {
                 )
             })?;
             detail!("rollback backup: {}", backup.display());
+            record_replaced(path, Some(&backup));
+        } else {
+            record_replaced(path, None);
         }
         fs::rename(&tmp, path).map_err(|e| format!("publish {}: {e}", path.display()))?;
         apply_acl(opts, path, acl_class).map(|()| Payload::Written)
@@ -1727,12 +2377,12 @@ mod imp {
     /// transaction cannot recover it.
     const LEGACY_HELPER_JOURNAL: &str = "host-cert.transaction.json";
 
-    /// `%ProgramData%\Arcen`, the installer's own data root.
+    /// `%ProgramData%\Arcen`, the installer's own data root and the one the
+    /// Pier reads when its command line names none: resolved from HKLM as
+    /// the Pier resolves it (`hosts/windows/src/paths.rs`), never from the
+    /// installer's environment (R5-05).
     fn default_programdata() -> PathBuf {
-        std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-            .join("Arcen")
+        crate::secure_fs::program_data().join("Arcen")
     }
 
     /// An exclusive hold on `<tls>\.arcen-cert.lock` for the whole
@@ -2082,6 +2732,65 @@ mod imp {
         Ok(sddl)
     }
 
+    /// Refuses a service under the Pier's name that is not the Arcen Pier,
+    /// before the install stops or replaces anything, and names a Pier set
+    /// to run as another account, which `register_service` repairs. Returns
+    /// the existing Pier's start type (`None`: no service, or a preview).
+    fn check_existing_service(
+        opts: &Options,
+    ) -> Result<Option<crate::scm_state::StartType>, String> {
+        if opts.dry_run || !service_exists(&opts.service_name)? {
+            return Ok(None);
+        }
+        let identity = crate::scm_state::native::Service::identity(&opts.service_name)?;
+        match crate::scm_state::existing_service(&identity) {
+            crate::scm_state::ExistingService::Pier => Ok(Some(identity.start_type)),
+            crate::scm_state::ExistingService::PierUnderAccount { account } => {
+                println!(
+                    "service {} runs as {account}; the Pier must run as LocalSystem to read \
+                     the signed-in users' sessions, so this install sets it back",
+                    opts.service_name
+                );
+                Ok(Some(identity.start_type))
+            }
+            crate::scm_state::ExistingService::Foreign { image } => Err(format!(
+                "a service named {} already exists and starts {image}, not the Arcen Pier; \
+                 this installer will not change it. Remove that service, or install the Pier \
+                 under another name with --service-name",
+                opts.service_name
+            )),
+        }
+    }
+
+    /// Refuses to uninstall a service under the Pier's name that is not this
+    /// uninstall's Pier: something else, or a Pier whose executable is not
+    /// `<prefix>\arcen-pier.exe` (another prefix's Pier, R3-04), or, with
+    /// `--purge`, one whose configuration is not `<programdata>\pier.json`
+    /// ([`crate::scm_state::uninstall_target`]). A Pier set to run as another
+    /// account is still the Pier and is removed.
+    fn refuse_foreign_service_on_uninstall(opts: &Options) -> Result<(), String> {
+        let identity = crate::scm_state::native::Service::identity(&opts.service_name)?;
+        let image = opts.prefix.join("arcen-pier.exe").display().to_string();
+        let config = opts
+            .purge
+            .then(|| opts.programdata.join("pier.json").display().to_string());
+        // R4-05: the file the Pier reads when its command line names none
+        // (`hosts/windows/src/paths.rs`).
+        let default_config = default_programdata()
+            .join("pier.json")
+            .display()
+            .to_string();
+        crate::scm_state::uninstall_target(&identity, &image, config.as_deref(), &default_config)
+            .map_err(|reason| {
+                format!(
+                    "the service {} {reason}; uninstall will not stop or delete it, and removed \
+                     nothing. Pass the --prefix and --programdata that Pier was installed with, \
+                     or its own --service-name, or remove that service yourself",
+                    opts.service_name
+                )
+            })
+    }
+
     fn register_service(opts: &Options, config: &Path) -> Result<(), String> {
         let binary_path = format!(
             "\"{}\" service --config \"{}\"",
@@ -2089,6 +2798,9 @@ mod imp {
             config.display()
         );
         if service_exists(&opts.service_name)? {
+            // `check_existing_service` refused anything but the Pier. A
+            // repair also sets its account back to LocalSystem: an existing
+            // service kept whatever account it was given (#711 R4-20).
             run_or_print(
                 opts,
                 Command::new("sc.exe")
@@ -2096,8 +2808,8 @@ mod imp {
                     .arg(&opts.service_name)
                     .arg("binPath=")
                     .arg(&binary_path)
-                    .arg("start=")
-                    .arg("auto"),
+                    .arg("obj=")
+                    .arg("LocalSystem"),
             )?;
         } else {
             run_or_print(
@@ -2108,7 +2820,7 @@ mod imp {
                     .arg("binPath=")
                     .arg(&binary_path)
                     .arg("start=")
-                    .arg("auto")
+                    .arg("demand")
                     .arg("obj=")
                     .arg("LocalSystem"),
             )?;
@@ -2118,7 +2830,32 @@ mod imp {
             opts.service_name,
             binary_path
         );
+        if !opts.dry_run {
+            registration_read_back(
+                &opts.service_name,
+                crate::scm_state::native::Service::identity(&opts.service_name),
+                &binary_path,
+            )?;
+        }
         set_preshutdown_timeout(opts)
+    }
+
+    /// Checks the registration this install just wrote against what the
+    /// service control manager reads back. A readback that failed is as
+    /// unverified as one that read back wrong: both start with
+    /// [`REGISTRATION_NOT_AS_WRITTEN`], so a failed upgrade keeps the
+    /// service at demand start and does not start it again.
+    fn registration_read_back(
+        service_name: &str,
+        registered: Result<crate::scm_state::ServiceIdentity, String>,
+        binary_path: &str,
+    ) -> Result<(), String> {
+        registered
+            .map_err(|error| format!("it could not be read back: {error}"))
+            .and_then(|identity| crate::scm_state::verify_registered(&identity, binary_path))
+            .map_err(|error| {
+                format!("{REGISTRATION_NOT_AS_WRITTEN} service {service_name}: {error}")
+            })
     }
 
     /// Gives the service the shared shutdown grant as its preshutdown
@@ -2355,14 +3092,17 @@ mod imp {
         run_eventlog_source_script(opts, script, EventLogSourceAction::Install)
     }
 
-    fn unregister_eventlog_source(opts: &Options) -> Result<(), String> {
+    /// `unpinned_purge`: the data directory was absent when a purge began,
+    /// so its installed script is never run; this installer's own is
+    /// (R7-06).
+    fn unregister_eventlog_source(opts: &Options, unpinned_purge: bool) -> Result<(), String> {
         if opts.staging() && !opts.force {
             println!("staging mode: skipped live ArcenPier Event Log source registry removal");
             return Ok(());
         }
         let installed_script = opts.programdata.join(EVENTLOG_SOURCE_SCRIPT_NAME);
         // A preview reads nothing below the data directory.
-        if opts.dry_run || installed_script.is_file() {
+        if !unpinned_purge && (opts.dry_run || installed_script.is_file()) {
             return run_eventlog_source_script(
                 opts,
                 &installed_script,
@@ -2460,23 +3200,27 @@ mod imp {
             .success())
     }
 
-    fn service_exists(name: &str) -> Result<bool, String> {
-        Ok(Command::new("sc.exe")
-            .arg("query")
-            .arg(name)
-            .output()
-            .map_err(|e| format!("query service {name}: {e}"))?
-            .status
-            .success())
+    /// One `sc.exe query` of `name` ([`crate::scm_state::classify_query`]).
+    fn query_service(name: &str) -> ServiceQuery {
+        match Command::new("sc.exe").arg("query").arg(name).output() {
+            Ok(output) => crate::scm_state::classify_query(
+                output.status.code(),
+                &String::from_utf8_lossy(&output.stdout),
+            ),
+            Err(error) => ServiceQuery::Failed(format!("run sc.exe query: {error}")),
+        }
     }
 
-    fn service_running(name: &str) -> Result<bool, String> {
-        let output = Command::new("sc.exe")
-            .arg("query")
-            .arg(name)
-            .output()
-            .map_err(|e| format!("query service {name}: {e}"))?;
-        Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("RUNNING"))
+    /// Whether a service named `name` exists. Only
+    /// `ERROR_SERVICE_DOES_NOT_EXIST` is "no": any other failed query is an
+    /// error, so an unreadable service is never mistaken for a free name and
+    /// the foreign-service check is never skipped.
+    fn service_exists(name: &str) -> Result<bool, String> {
+        match query_service(name) {
+            ServiceQuery::Present(_) => Ok(true),
+            ServiceQuery::Absent => Ok(false),
+            ServiceQuery::Failed(error) => Err(format!("query service {name}: {error}")),
+        }
     }
 
     fn run_or_print(opts: &Options, cmd: &mut Command) -> Result<(), String> {
@@ -2643,7 +3387,7 @@ mod imp {
             assert!(LEGAL_FILES.iter().all(|(_, text)| !text.trim().is_empty()));
         }
 
-        /// `--purge` deletes ProgramData outright, and the configuration is the
+        /// `--purge` deletes the Pier's state in ProgramData, and the configuration is the
         /// one thing there the installer cannot rebuild: adapter exclusions,
         /// monitor layout and transport tuning are site facts.
         #[test]
@@ -2676,8 +3420,9 @@ mod imp {
                 usbip_win2: true,
             };
 
+            let held = pin_purge_root(&opts).expect("pin");
             preserve_config_before_purge(&opts).expect("preserve config");
-            purge_programdata(&opts).expect("purge programdata");
+            purge_programdata(&opts, false, held).expect("purge programdata");
 
             assert!(
                 !programdata.exists(),
@@ -2735,7 +3480,8 @@ mod imp {
                 usbip_win2: true,
             };
 
-            purge_programdata(&opts).expect("purge programdata");
+            let held = pin_purge_root(&opts).expect("pin");
+            purge_programdata(&opts, false, held).expect("purge programdata");
 
             let mut left: Vec<_> = fs::read_dir(&programdata)
                 .expect("ProgramData\\Arcen stays while the Deck's state is in it")
@@ -2746,6 +3492,223 @@ mod imp {
             assert_eq!(left, ["USB", "usb-component-uninstall.txt"]);
             assert!(programdata.join("USB").join("state.json").exists());
             assert!(programdata.join("USB").join("packages").exists());
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// R3-10: purge takes only the Pier's entries, keeps an operator's
+        /// file and the directory it is in, and refuses a data directory
+        /// that is not recognisably the Pier's before it deletes anything.
+        #[test]
+        fn purge_takes_only_the_piers_entries_from_a_recognised_root() {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let root = std::env::temp_dir().join(format!(
+                "arcen-windows-installer-purge-scope-{}-{unique}",
+                std::process::id()
+            ));
+            let options = |programdata: PathBuf| Options {
+                prefix: root.join("prefix"),
+                programdata,
+                dry_run: false,
+                uninstall: true,
+                purge: true,
+                version: false,
+                force: false,
+                adopt_legacy: false,
+                renew: false,
+                tls_only: false,
+                service_name: SERVICE_NAME.to_string(),
+                extra_sans: Vec::new(),
+                usbip_win2: true,
+            };
+
+            let shared = root.join("Shared");
+            fs::create_dir_all(shared.join("logs")).expect("create shared");
+            fs::write(shared.join("notes.txt"), b"x").expect("write notes");
+            assert!(
+                pin_purge_root(&options(shared.clone()))
+                    .is_err_and(|error| error.contains("not named Arcen"))
+            );
+            assert!(
+                shared.join("logs").exists(),
+                "a refused purge deletes nothing"
+            );
+
+            fs::write(shared.join("pier.json"), b"{}").expect("write config");
+            fs::write(shared.join(".pier.json.new-77"), b"{}").expect("write stray");
+            let marked = options(shared.clone());
+            let held = pin_purge_root(&marked).expect("pin");
+            purge_programdata(&marked, false, held).expect("purge a marked root");
+            let left: Vec<_> = fs::read_dir(&shared)
+                .expect("the directory stays while it holds another file")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(left, ["notes.txt"]);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// R4-03, R4-09: a shared `logs` gives up only the Pier's logs; a
+        /// purge whose credential provider is still pinned keeps the guide
+        /// for the rerun, and that rerun, and one after the directory is
+        /// gone, completes.
+        #[test]
+        fn purge_keeps_an_operators_logs_and_a_marker_for_the_rerun() {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let root = std::env::temp_dir().join(format!(
+                "arcen-windows-installer-purge-rerun-{}-{unique}",
+                std::process::id()
+            ));
+            let shared = root.join("Shared");
+            fs::create_dir_all(shared.join("logs").join("sessions")).expect("create logs");
+            fs::write(shared.join("logs").join("backup.log"), b"x").expect("write own log");
+            fs::write(shared.join("logs").join("arcen-pier.log"), b"x").expect("write pier log");
+            fs::write(
+                shared
+                    .join("logs")
+                    .join("sessions")
+                    .join("arcen-session-agent-01234567-89ab-cdef-8123-456789abcdef.log"),
+                b"x",
+            )
+            .expect("write agent log");
+            fs::write(shared.join("pier.json"), b"{}").expect("write config");
+            fs::write(shared.join("pier-administration.md"), b"x").expect("write guide");
+            let opts = Options {
+                prefix: root.join("prefix"),
+                programdata: shared.clone(),
+                dry_run: false,
+                uninstall: true,
+                purge: true,
+                version: false,
+                force: false,
+                adopt_legacy: false,
+                renew: false,
+                tls_only: false,
+                service_name: SERVICE_NAME.to_string(),
+                extra_sans: Vec::new(),
+                usbip_win2: true,
+            };
+
+            let held = pin_purge_root(&opts).expect("pin");
+            purge_programdata(&opts, true, held).expect("purge with the provider pinned");
+            let mut left: Vec<_> = fs::read_dir(&shared)
+                .expect("read shared")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            left.sort();
+            assert_eq!(left, ["logs", "pier-administration.md"]);
+            let logs: Vec<_> = fs::read_dir(shared.join("logs"))
+                .expect("read logs")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(logs, ["backup.log"]);
+
+            let held = pin_purge_root(&opts).expect("pin the rerun");
+            purge_programdata(&opts, false, held).expect("the rerun after the restart");
+            assert!(!shared.join("pier-administration.md").exists());
+            assert!(shared.join("logs").join("backup.log").exists());
+
+            let gone = Options {
+                programdata: root.join("Gone"),
+                ..opts
+            };
+            refuse_ambiguous_purge_root(&gone).expect("an absent directory is already purged");
+            let held = pin_purge_root(&gone).expect("an absent directory pins nothing");
+            assert!(held.is_none());
+            purge_programdata(&gone, false, held).expect("nothing left to purge");
+            // R7-06: one that appears after the absent preflight is never
+            // reported purged.
+            fs::create_dir_all(gone.programdata.join("logs")).expect("reappear");
+            assert!(
+                purge_programdata(&gone, false, None).is_err_and(|error| error.contains("Rerun"))
+            );
+            assert!(gone.programdata.join("logs").exists());
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// R7-05: a `--programdata` that is the prefix's `Arcen` folder is
+        /// removed with the prefix once purge has let go of its pin, in
+        /// the order `uninstall` runs them.
+        #[test]
+        fn a_data_directory_that_holds_the_prefix_goes_after_purge() {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let root = std::env::temp_dir().join(format!(
+                "arcen-windows-installer-purge-vendor-{}-{unique}",
+                std::process::id()
+            ));
+            let programdata = root.join("Arcen");
+            fs::create_dir_all(programdata.join("Pier")).expect("create prefix");
+            fs::write(programdata.join("pier.json"), b"{}").expect("write config");
+            let opts = Options {
+                prefix: programdata.join("Pier"),
+                programdata: programdata.clone(),
+                dry_run: false,
+                uninstall: true,
+                purge: true,
+                version: false,
+                force: false,
+                adopt_legacy: false,
+                renew: false,
+                tls_only: false,
+                service_name: SERVICE_NAME.to_string(),
+                extra_sans: Vec::new(),
+                usbip_win2: true,
+            };
+
+            let held = pin_purge_root(&opts).expect("pin");
+            purge_programdata(&opts, false, held).expect("purge");
+            remove_prefix_if_empty(&opts).expect("remove the prefix and its Arcen folder");
+            assert!(!programdata.exists());
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// R8-03: a marked data directory not named `Arcen` that holds the
+        /// prefix goes once the prefix has; a rerun would refuse it,
+        /// emptied of its markers.
+        #[test]
+        fn a_marked_data_directory_that_holds_the_prefix_goes_after_it() {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let root = std::env::temp_dir().join(format!(
+                "arcen-windows-installer-purge-tail-{}-{unique}",
+                std::process::id()
+            ));
+            let programdata = root.join("PierData");
+            fs::create_dir_all(programdata.join("Pier")).expect("create prefix");
+            fs::write(programdata.join("pier.json"), b"{}").expect("write config");
+            let opts = Options {
+                prefix: programdata.join("Pier"),
+                programdata: programdata.clone(),
+                dry_run: false,
+                uninstall: true,
+                purge: true,
+                version: false,
+                force: false,
+                adopt_legacy: false,
+                renew: false,
+                tls_only: false,
+                service_name: SERVICE_NAME.to_string(),
+                extra_sans: Vec::new(),
+                usbip_win2: true,
+            };
+
+            let held = pin_purge_root(&opts).expect("pin");
+            purge_programdata(&opts, false, held).expect("purge");
+            assert!(programdata.exists(), "the prefix keeps it until it goes");
+            remove_prefix_then_purged_root(&opts).expect("remove the prefix, then the root");
+            assert!(!programdata.exists());
+
             let _ = fs::remove_dir_all(&root);
         }
 
@@ -2848,6 +3811,501 @@ mod imp {
             let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
             assert!(args.contains(&"-NoProfile".into()));
             assert!(args.contains(&"-NonInteractive".into()));
+        }
+
+        /// #711 R4-11: a failed upgrade puts the files it replaced back, and
+        /// removes the ones it added, before anything starts again. Before,
+        /// the replaced files stayed in `rollback\` and the half-installed
+        /// version was restarted.
+        #[test]
+        fn a_failed_upgrade_puts_the_previous_files_back() -> Result<(), Box<dyn std::error::Error>>
+        {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let root = std::env::temp_dir().join(format!(
+                "arcen-windows-installer-restore-{}-{unique}",
+                std::process::id()
+            ));
+            let prefix = root.join("prefix");
+            let programdata = root.join("programdata");
+            fs::create_dir_all(&prefix)?;
+            fs::create_dir_all(programdata.join("rollback"))?;
+            let opts = Options {
+                prefix: prefix.clone(),
+                programdata: programdata.clone(),
+                dry_run: false,
+                uninstall: false,
+                purge: false,
+                version: false,
+                force: false,
+                adopt_legacy: false,
+                renew: false,
+                tls_only: false,
+                service_name: "invalid\0service".to_string(),
+                extra_sans: Vec::new(),
+                usbip_win2: true,
+            };
+            let kept = prefix.join("pier-administration.md");
+            let added = prefix.join("NOTICE");
+            fs::write(&kept, b"previous guide")?;
+
+            take_replaced();
+            atomic_write_with_acl(&opts, &kept, b"new guide", false, AclClass::PublicFile)?;
+            atomic_write_with_acl(&opts, &added, b"new notice", false, AclClass::PublicFile)?;
+            let replaced = take_replaced();
+            assert_eq!(replaced.len(), 2, "{replaced:?}");
+            assert_eq!(fs::read(&kept)?, b"new guide");
+
+            let recovery = recover_failed_upgrade(&replaced, || Ok(()), apply_restore_step);
+            assert!(recovery.complete(), "{recovery:?}");
+            assert_eq!(fs::read(&kept)?, b"previous guide");
+            assert!(!added.exists(), "a file the upgrade added is removed");
+            assert_eq!(
+                fs::read_dir(programdata.join("rollback"))?.count(),
+                0,
+                "the moved-aside file went back"
+            );
+            // A first install found nothing to put back.
+            assert_eq!(
+                recover_failed_upgrade(
+                    &[ReplacedFile {
+                        live: added.clone(),
+                        previous: None,
+                    }],
+                    || Ok(()),
+                    apply_restore_step,
+                ),
+                UpgradeRecovery::NothingToRestore
+            );
+            let _ = fs::remove_dir_all(&root);
+            Ok(())
+        }
+
+        /// #771 review: only a successful install sets automatic start. A
+        /// failure whose files are not one release keeps demand start; any
+        /// other failure puts back the start type it found, so a service an
+        /// earlier failure held at demand start stays held when this run's
+        /// own restore is complete (its unchanged files were never recorded).
+        #[test]
+        fn only_a_successful_install_sets_automatic_start() {
+            use crate::scm_state::StartType;
+            let complete = UpgradeRecovery::Restored(vec![("remove NOTICE".to_owned(), Ok(()))]);
+            let partial = UpgradeRecovery::Restored(vec![(
+                "put back arcen-pier.exe".to_owned(),
+                Err("Access is denied.".to_owned()),
+            )]);
+            let not_stopped = UpgradeRecovery::NotStopped("still starting".to_owned());
+            for found in [None, Some(StartType::Auto), Some(StartType::Demand)] {
+                for recovery in [&UpgradeRecovery::NothingToRestore, &complete, &partial] {
+                    assert_eq!(
+                        start_type_after(true, found, recovery, false),
+                        Some(StartType::Auto)
+                    );
+                }
+                assert_eq!(
+                    start_type_after(false, found, &not_stopped, false),
+                    Some(StartType::Demand)
+                );
+                assert_eq!(
+                    start_type_after(false, found, &partial, false),
+                    Some(StartType::Demand)
+                );
+            }
+            // The re-run case: an earlier failure held the service; this run
+            // fails after registration with a complete restore of its own.
+            assert_eq!(
+                start_type_after(false, Some(StartType::Demand), &complete, false),
+                Some(StartType::Demand)
+            );
+            assert_eq!(
+                start_type_after(
+                    false,
+                    Some(StartType::Demand),
+                    &UpgradeRecovery::NothingToRestore,
+                    false
+                ),
+                Some(StartType::Demand)
+            );
+            assert_eq!(
+                start_type_after(false, Some(StartType::Auto), &complete, false),
+                Some(StartType::Auto),
+                "a working Pier whose restore is complete starts as before"
+            );
+            assert_eq!(
+                start_type_after(false, None, &complete, false),
+                None,
+                "a service this install created keeps its demand start"
+            );
+            // A registration that did not read back as written: the file
+            // restore does not undo `sc config`, so it never starts again.
+            for recovery in [&UpgradeRecovery::NothingToRestore, &complete] {
+                assert_eq!(
+                    start_type_after(false, Some(StartType::Auto), recovery, true),
+                    Some(StartType::Demand)
+                );
+            }
+        }
+
+        /// A recorded [`InstallSteps`] for [`run_install`]: what each step
+        /// answers, and the order the steps ran in.
+        struct FakeInstall {
+            name: String,
+            state: ServiceQuery,
+            stop: Result<(), String>,
+            install: Result<(), String>,
+            set_auto: Result<(), String>,
+            replaced: Vec<ReplacedFile<PathBuf>>,
+            calls: Vec<String>,
+        }
+
+        impl FakeInstall {
+            fn new(install: Result<(), String>) -> Self {
+                Self {
+                    name: "ArcenPier".to_owned(),
+                    state: ServiceQuery::Present(Some(crate::scm_state::ScmState::Running)),
+                    stop: Ok(()),
+                    install,
+                    set_auto: Ok(()),
+                    replaced: Vec::new(),
+                    calls: Vec::new(),
+                }
+            }
+        }
+
+        impl InstallSteps for FakeInstall {
+            fn service_name(&self) -> &str {
+                &self.name
+            }
+            fn dry_run(&self) -> bool {
+                false
+            }
+            fn query(&mut self) -> ServiceQuery {
+                self.calls.push("query".to_owned());
+                self.state.clone()
+            }
+            fn stop(&mut self) -> Result<(), String> {
+                self.calls.push("stop".to_owned());
+                self.stop.clone()
+            }
+            fn set_start(&mut self, start: crate::scm_state::StartType) -> Result<(), String> {
+                self.calls.push(format!("start={}", start.sc_value()));
+                match start {
+                    crate::scm_state::StartType::Auto => self.set_auto.clone(),
+                    _ => Ok(()),
+                }
+            }
+            fn install_files(&mut self) -> Result<(), String> {
+                self.calls.push("install".to_owned());
+                self.install.clone()
+            }
+            fn take_replaced(&mut self) -> Vec<ReplacedFile<PathBuf>> {
+                std::mem::take(&mut self.replaced)
+            }
+            fn apply(&mut self, _step: &RestoreStep<PathBuf>) -> Result<(), String> {
+                self.calls.push("restore".to_owned());
+                Ok(())
+            }
+            fn coming_up(&mut self) -> bool {
+                false
+            }
+            fn start(&mut self) -> Result<ServiceOutcome, String> {
+                self.calls.push("service-start".to_owned());
+                Ok(ServiceOutcome::Running)
+            }
+            fn report_recovery(&mut self, _recovery: &UpgradeRecovery) {}
+            fn report_start_type(
+                &mut self,
+                _start: crate::scm_state::StartType,
+                _applied: &Result<(), String>,
+            ) {
+            }
+        }
+
+        /// #771 review: a stop that fails changes nothing, start type
+        /// included; the hold comes only after the stop succeeded, before
+        /// any file is replaced.
+        #[test]
+        fn a_failed_stop_leaves_the_start_type_alone() {
+            use crate::scm_state::StartType;
+            let mut install = FakeInstall::new(Ok(()));
+            install.stop = Err("did not stop within 30 seconds".to_owned());
+            assert!(run_install(&mut install, Some(StartType::Auto)).is_err());
+            assert_eq!(install.calls, ["query", "stop"]);
+
+            let mut install = FakeInstall::new(Ok(()));
+            install.state = ServiceQuery::Failed("sc query failed".to_owned());
+            assert!(run_install(&mut install, Some(StartType::Auto)).is_err());
+            assert_eq!(install.calls, ["query"]);
+
+            let mut install = FakeInstall::new(Ok(()));
+            assert_eq!(run_install(&mut install, Some(StartType::Auto)), Ok(()));
+            assert_eq!(
+                install.calls,
+                ["query", "stop", "start=demand", "install", "start=auto"],
+                "held after the stop, automatic only after success"
+            );
+        }
+
+        /// R2-03: a service starting, stopping or paused is stopped before
+        /// any file is replaced, like a running one; one whose state cannot
+        /// be read stops the install before anything changes. Only a service
+        /// that was running or coming up is started again after a failure.
+        #[test]
+        fn every_live_state_is_stopped_before_files_are_replaced() {
+            use crate::scm_state::{ScmState, StartType};
+            for state in [
+                ScmState::StartPending,
+                ScmState::StopPending,
+                ScmState::Paused,
+            ] {
+                let mut install = FakeInstall::new(Ok(()));
+                install.state = ServiceQuery::Present(Some(state));
+                assert_eq!(run_install(&mut install, Some(StartType::Auto)), Ok(()));
+                assert_eq!(
+                    install.calls,
+                    ["query", "stop", "start=demand", "install", "start=auto"],
+                    "{state:?}"
+                );
+            }
+
+            let mut install = FakeInstall::new(Ok(()));
+            install.state = ServiceQuery::Present(None);
+            assert!(run_install(&mut install, Some(StartType::Auto)).is_err());
+            assert_eq!(install.calls, ["query"], "unreadable: nothing changed");
+
+            let mut install = FakeInstall::new(Ok(()));
+            install.state = ServiceQuery::Present(Some(ScmState::Stopped));
+            assert_eq!(run_install(&mut install, Some(StartType::Auto)), Ok(()));
+            assert_eq!(
+                install.calls,
+                ["query", "start=demand", "install", "start=auto"],
+                "a stopped service is not stopped again"
+            );
+
+            for (state, restarted) in [
+                (ScmState::StartPending, true),
+                (ScmState::StopPending, false),
+            ] {
+                let mut install = FakeInstall::new(Err("write failed".to_owned()));
+                install.state = ServiceQuery::Present(Some(state));
+                assert!(run_install(&mut install, Some(StartType::Auto)).is_err());
+                assert_eq!(
+                    install
+                        .calls
+                        .last()
+                        .is_some_and(|call| call == "service-start"),
+                    restarted,
+                    "{state:?}: {:?}",
+                    install.calls
+                );
+            }
+        }
+
+        /// A successful install whose final `start= auto` fails is a
+        /// distinct failure, not success: the service is installed and
+        /// running but would not start at the next reboot. Nothing is
+        /// stopped, restored or started again afterwards.
+        #[test]
+        fn a_failed_automatic_start_is_a_distinct_failure_that_leaves_the_service_running() {
+            use crate::scm_state::StartType;
+            let mut install = FakeInstall::new(Ok(()));
+            install.set_auto = Err("sc config failed: access denied".to_owned());
+            let error = run_install(&mut install, Some(StartType::Auto))
+                .err()
+                .unwrap_or_default();
+            assert!(error.starts_with(AUTOSTART_NOT_CONFIGURED), "{error}");
+            assert!(error.contains("access denied"), "{error}");
+            assert!(error.contains("sc config ArcenPier start= auto"), "{error}");
+            assert_eq!(
+                install.calls,
+                ["query", "stop", "start=demand", "install", "start=auto"],
+                "the healthy service is left as the install started it"
+            );
+        }
+
+        /// #771 review: a registration that did not read back as written is
+        /// not restarted and is left at demand start, though the files went
+        /// back whole.
+        #[test]
+        fn a_registration_not_as_written_stays_at_demand_start() {
+            use crate::scm_state::StartType;
+            let mut install = FakeInstall::new(Err(format!(
+                "{REGISTRATION_NOT_AS_WRITTEN} service ArcenPier: it runs as \".\\\\artist\""
+            )));
+            install.replaced = replaced_by_an_upgrade();
+            assert!(run_install(&mut install, Some(StartType::Auto)).is_err());
+            assert_eq!(
+                install.calls,
+                [
+                    "query",
+                    "stop",
+                    "start=demand",
+                    "install",
+                    "stop",
+                    "restore",
+                    "restore",
+                    "restore",
+                    "start=demand"
+                ],
+                "restored, held, not started"
+            );
+
+            let mut install = FakeInstall::new(Err("validate kept config: invalid".to_owned()));
+            install.replaced = replaced_by_an_upgrade();
+            assert!(run_install(&mut install, Some(StartType::Auto)).is_err());
+            assert_eq!(
+                install.calls[install.calls.len() - 2..],
+                ["start=auto", "service-start"],
+                "any other failure with a complete restore runs as found"
+            );
+        }
+
+        /// B3: a registration that could not be read back is unverified,
+        /// like one that read back wrong: held at demand start, not started.
+        #[test]
+        fn a_registration_that_could_not_be_read_back_stays_at_demand_start() {
+            use crate::scm_state::StartType;
+            let error = registration_read_back(
+                "ArcenPier",
+                Err("QueryServiceConfigW failed: access denied".to_owned()),
+                "\"C:\\Program Files\\Arcen\\arcen-pier.exe\" service",
+            )
+            .err()
+            .unwrap_or_default();
+            assert!(error.starts_with(REGISTRATION_NOT_AS_WRITTEN), "{error}");
+            assert!(error.contains("could not be read back"), "{error}");
+            assert!(error.contains("access denied"), "{error}");
+
+            let mut install = FakeInstall::new(Err(error));
+            install.replaced = replaced_by_an_upgrade();
+            assert!(run_install(&mut install, Some(StartType::Auto)).is_err());
+            assert_eq!(
+                install.calls[install.calls.len() - 2..],
+                ["restore", "start=demand"],
+                "restored, held, not started"
+            );
+        }
+
+        /// #771 review: no registration sets automatic start; a new service
+        /// is created at demand start, and only `start_type_after` sets it.
+        #[test]
+        fn registration_never_sets_automatic_start() -> Result<(), String> {
+            let source = include_str!("main.rs");
+            let production =
+                &source[..source.find("#[cfg(test)]\n    mod tests").ok_or("tests")?];
+            let register = production
+                .find("fn register_service(opts: &Options, config: &Path)")
+                .ok_or("register_service")?;
+            let body = &production[register..];
+            let body = &body[..body.find("\n    }\n").ok_or("its end")?];
+            assert!(!body.contains(".arg(\"auto\")"), "{body}");
+            assert!(body.contains(".arg(\"demand\")"), "{body}");
+            Ok(())
+        }
+
+        /// The files a failed upgrade replaced, as `install_files` records
+        /// them: the Pier and its config moved aside, a document added.
+        fn replaced_by_an_upgrade() -> Vec<ReplacedFile<PathBuf>> {
+            vec![
+                ReplacedFile {
+                    live: PathBuf::from(r"C:\Arcen\arcen-pier.exe"),
+                    previous: Some(PathBuf::from(r"C:\Data\rollback\arcen-pier.exe.pre-1")),
+                },
+                ReplacedFile {
+                    live: PathBuf::from(r"C:\Data\pier.json"),
+                    previous: Some(PathBuf::from(r"C:\Data\rollback\pier.json.pre-1")),
+                },
+                ReplacedFile {
+                    live: PathBuf::from(r"C:\Data\NOTICE"),
+                    previous: None,
+                },
+            ]
+        }
+
+        /// #771 review: a service that cannot be stopped (a new version
+        /// stuck starting holds its executable) gets no file swapped back,
+        /// and stays at demand start (`start_type_after`).
+        #[test]
+        fn an_upgrade_whose_service_cannot_be_stopped_swaps_nothing() {
+            let mut applied = 0;
+            let recovery = recover_failed_upgrade(
+                &replaced_by_an_upgrade(),
+                || Err("ArcenPier did not stop within 30 seconds".to_owned()),
+                |_| {
+                    applied += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(applied, 0, "nothing is swapped under a running service");
+            assert_eq!(
+                recovery,
+                UpgradeRecovery::NotStopped("ArcenPier did not stop within 30 seconds".to_owned())
+            );
+            assert!(!recovery.complete());
+            assert_eq!(
+                start_type_after(
+                    false,
+                    Some(crate::scm_state::StartType::Auto),
+                    &recovery,
+                    false
+                ),
+                Some(crate::scm_state::StartType::Demand)
+            );
+        }
+
+        /// #771 review: a new version still starting is stopped before any
+        /// file is put back, every step is tried, and a step that fails is
+        /// reported, leaving the restore incomplete: nothing restarts, and
+        /// the service stays at demand start.
+        #[test]
+        fn a_pending_start_is_stopped_before_the_previous_version_goes_back() {
+            let order = std::cell::RefCell::new(Vec::new());
+            let recovery = recover_failed_upgrade(
+                &replaced_by_an_upgrade(),
+                || {
+                    order.borrow_mut().push("stop".to_owned());
+                    Ok(())
+                },
+                |step| {
+                    order.borrow_mut().push(format!("{step:?}"));
+                    Ok(())
+                },
+            );
+            let order = order.into_inner();
+            assert_eq!(order.len(), 4, "{order:?}");
+            assert_eq!(order[0], "stop");
+            assert!(
+                order[1].starts_with("Remove"),
+                "last change first: {order:?}"
+            );
+            assert!(recovery.complete());
+
+            let mut calls = 0;
+            let partial = recover_failed_upgrade(
+                &replaced_by_an_upgrade(),
+                || Ok(()),
+                |step| {
+                    calls += 1;
+                    match step {
+                        RestoreStep::PutBack { live, .. } if live.ends_with("arcen-pier.exe") => {
+                            Err("Access is denied. (os error 5)".to_owned())
+                        }
+                        _ => Ok(()),
+                    }
+                },
+            );
+            assert_eq!(calls, 3, "every step is tried");
+            let UpgradeRecovery::Restored(steps) = &partial else {
+                panic!("{partial:?}");
+            };
+            assert_eq!(steps.len(), 3, "every step is tried");
+            assert_eq!(
+                steps.iter().filter(|(_, outcome)| outcome.is_err()).count(),
+                1
+            );
+            assert!(steps[2].0.contains("arcen-pier.exe"), "{steps:?}");
+            assert!(!partial.complete());
         }
 
         #[test]

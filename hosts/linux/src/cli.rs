@@ -212,9 +212,10 @@ pub struct Config {
     pub software_cpu_share: arcen_media::canvas::CpuShare,
     pub requested_pipeline: Option<arcen_media::video::PipelineId>,
     /// This sign-in's headless Wayland desktop serves a committed
-    /// multi-monitor topology: the record's wide-composition proof is a
-    /// single-output one, so Grading and HDR are served as Auto
-    /// (`fidelity_multi_output_unqualified`).
+    /// multi-monitor topology: the record's wide-composition proof and its
+    /// Speed rates are single-output ones, so Grading and HDR
+    /// (`fidelity_multi_output_unqualified`) and Speed
+    /// (`speed_multi_output_unqualified`) are served as Auto.
     pub wayland_multi_output: bool,
     /// `video.x11_desktop_depth`: the depth a new Xorg desktop is created
     /// at. Fixed for that desktop's whole life.
@@ -460,35 +461,19 @@ impl Config {
     }
 
     pub(crate) fn requested_encode_intent(&self) -> arcen_media::EncodeIntent {
-        if let Some(active) = self.active_pipeline.as_ref() {
-            if let Some(pipeline) = arcen_media::video::PipelineId::from_served_wire(active) {
-                return arcen_media::video::pipeline_contract(pipeline).intent;
-            }
-        } else if let Some(pipeline) = self.requested_pipeline {
-            return arcen_media::video::pipeline_contract(pipeline).intent;
-        }
-        self.auth_video_request
-            .as_ref()
-            .and_then(|request| {
-                arcen_media::EncodeIntent::from_token(&request.quality.encode_intent)
-            })
-            .unwrap_or_default()
+        arcen_media::video::session_encode_intent(
+            self.active_pipeline.as_ref(),
+            self.requested_pipeline,
+            self.auth_video_request.as_ref(),
+        )
     }
 
     pub(crate) fn requested_motion_priority(&self) -> arcen_media::video::MotionPriority {
-        if let Some(active) = self.active_pipeline.as_ref() {
-            if let Some(pipeline) = arcen_media::video::PipelineId::from_served_wire(active) {
-                return arcen_media::video::pipeline_contract(pipeline).priority;
-            }
-        } else if let Some(pipeline) = self.requested_pipeline {
-            return arcen_media::video::pipeline_contract(pipeline).priority;
-        }
-        self.auth_video_request
-            .as_ref()
-            .and_then(|request| {
-                arcen_media::video::MotionPriority::from_token(&request.quality.motion_priority)
-            })
-            .unwrap_or_default()
+        arcen_media::video::session_motion_priority(
+            self.active_pipeline.as_ref(),
+            self.requested_pipeline,
+            self.auth_video_request.as_ref(),
+        )
     }
 
     pub fn exact_pins_allow_software_h264(&self) -> bool {
@@ -1223,6 +1208,14 @@ impl Config {
                         .to_owned(),
                 )
             }
+            // The record's Speed rates are single-output ones.
+            Some(PipelineId::Speed) if self.wayland_multi_output => (
+                PipelineId::Speed,
+                PipelineId::Auto,
+                AdmissionReason::SpeedMultiOutputUnqualified
+                    .token()
+                    .to_owned(),
+            ),
             Some(PipelineId::Grading) if !proven(facts.map(|facts| facts.grading)) => (
                 PipelineId::Grading,
                 PipelineId::Auto,
@@ -1265,10 +1258,13 @@ impl Config {
             served = served_pipeline.token(),
             decision = "downgrade",
             reason = %reason,
-            detail = self
-                .wayland_fidelity_proof()
-                .and_then(|proof| proof.detail.as_deref())
-                .unwrap_or("the host's qualification record proves no Wayland wide composition"),
+            detail = if requested == PipelineId::Speed {
+                "the host's qualification record proves Speed rates for one output only"
+            } else {
+                self.wayland_fidelity_proof()
+                    .and_then(|proof| proof.detail.as_deref())
+                    .unwrap_or("the host's qualification record proves no Wayland wide composition")
+            },
             requested_variant = %arcen_media::video::VideoVariant::new(resolved.video).id(),
             served_variant = %arcen_media::video::VideoVariant::new(served.video).id(),
             fps = served.max_fps,
@@ -1486,14 +1482,26 @@ impl Config {
         // names what is finally served (HDR held to Grading by the record,
         // then Grading to Auto by an SDR desktop, is `desktop_composed_sdr`).
         let (resolved, composition_downgrade) = self.fixed_composition_fallback(resolved);
-        let mut served_downgrade = composition_downgrade.or(wayland_downgrade).or_else(|| {
-            desktop_depth_downgraded.then(|| {
-                ServedDowngrade::new(
-                    arcen_media::video::AdmissionReason::EightBitSource.token(),
-                    Some(arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL),
-                )
-            })
-        });
+        // A host that encodes in software only serves Software, whatever
+        // else held the request back (a multi-output Speed served as Auto,
+        // Grading on a desktop that proves no wide route): its reason names
+        // what is finally served, so it comes first. The Deck is told why,
+        // not left with `reason=-`.
+        let software_only = (self.session_encoder() == EncoderSelection::SoftwareH264)
+            .then(|| arcen_media::video::AdmissionReason::software_encoder_only(resolved.pipeline))
+            .flatten()
+            .map(|reason| ServedDowngrade::new(reason.token(), None));
+        let mut served_downgrade = software_only
+            .or(composition_downgrade)
+            .or(wayland_downgrade)
+            .or_else(|| {
+                desktop_depth_downgraded.then(|| {
+                    ServedDowngrade::new(
+                        arcen_media::video::AdmissionReason::EightBitSource.token(),
+                        Some(arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL),
+                    )
+                })
+            });
         self.auth_video_request = Some(request.clone());
         self.requested_pipeline = resolved.pipeline;
         // The lab pipe carries compositor-tagged PQ, so it vouches for itself,
@@ -3675,9 +3683,13 @@ mod tests {
                 None
             );
         }
-        // The proof covers one output: a multi-monitor desktop serves
-        // Grading and HDR as Auto, eight-bit.
-        for pipeline in [PipelineId::Grading, PipelineId::Hdr] {
+        // The proofs cover one output: a multi-monitor desktop serves
+        // Grading, HDR and Speed as Auto, eight-bit, and says why.
+        for (pipeline, reason) in [
+            (PipelineId::Grading, "fidelity_multi_output_unqualified"),
+            (PipelineId::Hdr, "fidelity_multi_output_unqualified"),
+            (PipelineId::Speed, "speed_multi_output_unqualified"),
+        ] {
             let multi = Config {
                 wayland_multi_output: true,
                 ..session(proven.clone(), pipeline)
@@ -3686,7 +3698,7 @@ mod tests {
             assert_eq!(served.pipeline, Some(PipelineId::Auto), "{pipeline:?}");
             assert_eq!(
                 downgrade.map(|downgrade| downgrade.reason),
-                Some("fidelity_multi_output_unqualified".to_owned()),
+                Some(reason.to_owned()),
                 "{pipeline:?}: the Deck is told why"
             );
             assert_eq!(
@@ -3694,6 +3706,11 @@ mod tests {
                 pipeline_contract(PipelineId::Auto).colour.bit_depth
             );
         }
+        // One output: Speed is the capture admission's to decide.
+        let (single, downgrade) = session(proven.clone(), PipelineId::Speed)
+            .wayland_fidelity_downgrade(requested(PipelineId::Speed));
+        assert_eq!(single.pipeline, Some(PipelineId::Speed));
+        assert_eq!(downgrade, None);
         // Only Grading proven: HDR is served as Grading on the same route.
         let grading_only = record(
             CapabilityFact::Available,
@@ -3838,6 +3855,85 @@ mod tests {
                 srgb_transfer: false,
             },
             pipeline: None,
+        }
+    }
+
+    /// #743 follow-up: a host that encodes in software only serves Auto and
+    /// Speed as Software, and the Deck is told why with a shared reason
+    /// (it saw `reason=-`). A hardware host has nothing to explain.
+    #[test]
+    fn a_software_only_host_says_why_it_serves_a_named_contract_as_software() {
+        use arcen_protocol::messages::StreamPipeline;
+        let request = |pipeline: Option<StreamPipeline>| {
+            let mut request = initial_video(
+                VideoSelectionIntent::AdaptivePerformance,
+                "h265",
+                "yuv420",
+                "8",
+                "limited",
+            );
+            request.pipeline = pipeline;
+            request
+        };
+        let software = |pipeline| {
+            let mut config = Config {
+                encoder: EncoderSelection::SoftwareH264,
+                ..Config::default()
+            };
+            config
+                .apply_initial_video_request(&request(pipeline))
+                .unwrap();
+            config.served_downgrade.map(|downgrade| downgrade.reason)
+        };
+        for pipeline in [StreamPipeline::Auto, StreamPipeline::Speed] {
+            assert_eq!(
+                software(Some(pipeline.clone())),
+                Some("software_encoder_only".to_owned()),
+                "{pipeline:?}"
+            );
+        }
+        let mut hardware = Config {
+            encoder: EncoderSelection::NativeNvenc,
+            ..Config::default()
+        };
+        hardware
+            .apply_initial_video_request(&request(Some(StreamPipeline::Auto)))
+            .unwrap();
+        assert_eq!(hardware.served_downgrade, None);
+
+        // A software-only Wayland Pier: Speed on several outputs, and
+        // Grading on a desktop that proves no wide route, are both held to
+        // Auto first, but what is served is Software, and so is the reason.
+        let mut speed = initial_video(
+            VideoSelectionIntent::AdaptivePerformance,
+            "h265",
+            "yuv420",
+            "8",
+            "limited",
+        );
+        speed.pipeline = Some(StreamPipeline::Speed);
+        let mut grading = initial_video(
+            VideoSelectionIntent::ColorFidelity,
+            "h265",
+            "yuv444",
+            "10",
+            "full",
+        );
+        grading.pipeline = Some(StreamPipeline::Grading);
+        for (request, multi_output) in [(&speed, true), (&grading, false)] {
+            let mut wayland = Config {
+                encoder: EncoderSelection::SoftwareH264,
+                desktop_provider: arcen_session::desktop_provider::DesktopProvider::Wayland,
+                wayland_multi_output: multi_output,
+                ..Config::default()
+            };
+            wayland.apply_initial_video_request(request).unwrap();
+            assert_eq!(
+                wayland.served_downgrade.map(|downgrade| downgrade.reason),
+                Some("software_encoder_only".to_owned()),
+                "{:?}",
+                request.pipeline
+            );
         }
     }
 
@@ -5470,6 +5566,17 @@ mod tests {
             configured.disclaimer.as_ref().unwrap().text(),
             "Authorized use only."
         );
+
+        // Every Deck refuses a line break, a trailing newline included.
+        std::fs::write(disclaimer_dir.join("en_US.txt"), b"Authorized use only.\n")
+            .expect("multi-line disclaimer");
+        assert!(parse(&[
+            "--config".to_string(),
+            path.display().to_string(),
+            "--auth-mode".to_string(),
+            "pam".to_string(),
+        ])
+        .is_err());
 
         std::fs::remove_file(disclaimer_dir.join("en_US.txt")).expect("remove disclaimer");
         assert!(parse(&[

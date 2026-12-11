@@ -4,4 +4,4 @@
 //! R2). It lives in [`arcen_protocol::refine::carry`] so the lane relay of a
 //! split Pier, which does not depend on this crate, applies the same rule.
 
-pub use arcen_protocol::refine::carry::{MAX_CARRIED_RECORDS, RefineVideoCarry};
+pub use arcen_protocol::refine::carry::{MAX_CARRIED_BYTES, MAX_CARRIED_RECORDS, RefineVideoCarry};

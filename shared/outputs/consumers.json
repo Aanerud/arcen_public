@@ -37,7 +37,9 @@
       "contracts": [
         "admission",
         "applied",
+        "applied_topology",
         "atomic_start",
+        "closest_fit",
         "desk_layout",
         "display_truth",
         "edid",
@@ -47,12 +49,48 @@
         "provider::capability",
         "provider::error",
         "provider::transaction",
+        "requested_desktop",
         "ui_scale",
         "virtual_topology",
         "xorg_gpu",
         "xorg_screen"
       ],
       "production_uses": [
+        {
+          "id": "linux-wayland-virtual-topology",
+          "symbol": "arcen_outputs::plan_virtual_topology",
+          "reason": "A Mutter desktop's Match My Layout is planned onto one virtual output per monitor by the shared planner, whose placement is the one the macOS Pier uses (place_virtual_roster, RosterOrder::Requested) (#632 A2)."
+        },
+        {
+          "id": "linux-multi-monitor-admission",
+          "symbol": "admit_offered",
+          "reason": "The sidecar is admitted in the shared order over the offer this connection sent (gates, the shared negotiation, planning, media policy); the Pier supplies its gates, wording, planner and encoder policy (#626)."
+        },
+        {
+          "id": "linux-requested-resolution",
+          "symbol": "validate_size",
+          "reason": "The NV-CONTROL route's requested size is checked against the shared desktop limits, both edges even (#632); the width-to-four alignment and (0,0) as no resize stay this Pier's."
+        },
+        {
+          "id": "linux-console-refresh-cap",
+          "symbol": "rounded_hz",
+          "reason": "A joined console's served rate is capped by each shown output's refresh, its RandR millihertz rounded to whole hertz by the shared rule (#631); a missing refresh is still no cap."
+        },
+        {
+          "id": "linux-multi-monitor-closest-fit",
+          "symbol": "closest_fit_planned",
+          "reason": "When the Deck's layout cannot be planned whole on a dedicated Xorg desktop or a joined console (a monitor it cannot show, fewer heads, or a screen too large for all of them), the one alternative is the shared closest fit: the Deck's primary and as many other monitors as plan whole, roster order deciding ties (ADR 0009, amendment 2026-12-06). Wayland stays exact."
+        },
+        {
+          "id": "linux-xorg-applied-topology",
+          "symbol": "compare_applied_topology",
+          "reason": "A dedicated Xorg desktop proves its applied layout before the hello with the shared comparison (#629): RandR's outputs keyed by the planned head the NVIDIA driver names, every observation counted, the exact screen and RandR's order as the NvFBC capture ordinals."
+        },
+        {
+          "id": "linux-console-applied-topology",
+          "symbol": "compare_console_crtcs",
+          "reason": "A joined Xorg console proves its applied layout with the same shared comparison (#629): the active outputs in the planned capture order, every observation counted, each head's place, extent and turn; the screen's containment, the native-only transform check and settling stay this Pier's."
+        },
         {
           "id": "linux-xorg-session-screen",
           "gate": 8,
@@ -123,7 +161,7 @@
         },
         {
           "id": "linux-session",
-          "entry_points": ["hosts/linux/src/session/launcher.rs", "hosts/linux/src/cli.rs"],
+          "entry_points": ["hosts/linux/src/session/launcher.rs", "hosts/linux/src/cli.rs", "hosts/linux/src/net/server.rs", "hosts/linux/src/display/nvctrl.rs"],
           "build_profiles": ["linux-pier"],
           "validation": ["linux-pier-test"],
           "owner": "Linux Host"
@@ -132,6 +170,8 @@
           "id": "linux-multi-monitor",
           "entry_points": [
             "hosts/linux/src/session/multi_monitor.rs",
+            "hosts/linux/src/session/randr_verify.rs",
+            "hosts/linux/src/session/console_layout.rs",
             "hosts/linux/src/session/output_provider.rs",
             "hosts/linux/src/display/nvidia_discovery.rs"
           ],
@@ -179,7 +219,54 @@
     {
       "package": "arcen-pier-macos",
       "dependency_kind": "normal",
-      "contracts": ["display_truth", "edid"],
+      "contracts": ["display_truth", "display_mirror", "edid", "admission", "closest_fit", "requested_desktop", "virtual_topology", "applied_topology"],
+      "production_uses": [
+        {
+          "id": "macos-multi-monitor-offer",
+          "symbol": "offer_max_monitors",
+          "reason": "The pre-authentication offer's monitor count is the shared least of capture ceiling, operator ceiling and four (#626)."
+        },
+        {
+          "id": "macos-multi-monitor-closest-fit",
+          "symbol": "closest_fit",
+          "reason": "When the session's virtual displays cannot be created as asked, the Pier tries exactly one smaller set, and only after the failed set is proved gone (RestoreCheck): the shared closest fit without the display WindowServer refused, else the Deck's primary alone; an HDR proof that failed is refused, never fitted (ADR 0009, amendment 2026-12-06)."
+        },
+        {
+          "id": "macos-requested-desktop",
+          "symbol": "fit_capture",
+          "reason": "The Deck's single-display request is the shared RequestedDesktop (a zero or absurd edge leaves the choice to the host), the host display is kept only when choose_display says so, and the capture keeps the desktop's shape and never scales up (#632)."
+        },
+        {
+          "id": "macos-owned-layout-proof",
+          "symbol": "compare_applied_topology",
+          "reason": "Before the hello, the Match My Layout displays the session owns are read back from CoreGraphics (each active, at its planned pixel mode, placed relative to the Deck's primary as planned, one common translation allowed) and compared by the shared comparison; a layout not read back as planned is refused, never published (#629)."
+        },
+        {
+          "id": "macos-requested-desktop-ceiling",
+          "symbol": "from_legacy_ceiling",
+          "reason": "The single-display auth fields are read by the shared legacy rule: a zero or absurd edge leaves the choice to the host and is never an auth error (#632 A1)."
+        },
+        {
+          "id": "macos-virtual-display-placement",
+          "symbol": "place_virtual_roster",
+          "reason": "Match My Layout's virtual displays are placed by the shared walk from the Deck's primary (RosterOrder::PrimaryFirst): primary-first numbering, signed pixel places, each monitor's logical origin for the display child; the shown set is translated by the shared origin rule (#632)."
+        },
+        {
+          "id": "macos-arranged-refresh",
+          "symbol": "arranged_hz",
+          "reason": "Every display this Pier creates, single or Match My Layout, refreshes at the shared cadence arithmetic for this Pier's ARRANGED_CADENCE (60 to 120 Hz, two vsyncs per captured frame, at least the Deck display's own rate for a monitor); the capture ceiling is that cadence's max_capture_fps (#632)."
+        },
+        {
+          "id": "macos-panel-facts",
+          "symbol": "panel_facts",
+          "reason": "The panel a created display presents (millimetres from the Deck or derived from the served pixels and scale, trimmed name, colour) comes from the shared panel facts for both the single display and Match My Layout; the virtual serial stays this Pier's (#632)."
+        },
+        {
+          "id": "macos-display-mirror",
+          "symbol": "MirrorRepair",
+          "reason": "A display the Pier created is never another display's mirror: before capture and while a session runs it is taken out of a saved mirror set, read back, at most three times; a single-display set-up that cannot is refused with display_mirrored (Match My Layout's as multi_monitor_refused naming display_mirrored), a running session reports it and carries on (#842)."
+        }
+      ],
       "paths": [
         {
           "id": "macos-pier-auto",
@@ -200,6 +287,13 @@
           "entry_points": ["hosts/macos/src/session.rs"],
           "build_profiles": ["macos-pier"],
           "validation": ["macos-pier-test", "macos-pier-grading-lab"],
+          "owner": "macOS Host"
+        },
+        {
+          "id": "macos-pier-hdr",
+          "entry_points": ["hosts/macos/src/session.rs", "hosts/macos/src/multi_monitor.rs"],
+          "build_profiles": ["macos-pier"],
+          "validation": ["macos-pier-test", "macos-pier-hdr-lab"],
           "owner": "macOS Host"
         },
         {
@@ -224,23 +318,89 @@
       "contracts": [
         "admission",
         "applied",
+        "applied_topology",
         "atomic_start",
         "composed_desktop",
+        "display_authority",
         "display_lease",
         "display_truth",
         "edid",
         "edid_provisioning",
+        "mode_fit",
         "fairness",
         "provider",
         "provider::capability",
         "provider::error",
         "provider::transaction",
+        "requested_desktop",
         "windows_advanced_colour",
         "windows_multi_monitor",
         "windows_served_outputs",
+        "windows_settle",
         "windows_topology"
       ],
       "production_uses": [
+        {
+          "id": "windows-privileged-journal-replay",
+          "gate": 4,
+          "symbol": "record_replay",
+          "reason": "The LocalSystem console restore (restore-display --console) replays the agent-written display journal and window record only when the shared rule admits them: the broker-bound account's own (or the service's) file that no other account may change, in that account's session or on the sign-in screen (#711 R4-01)."
+        },
+        {
+          "id": "windows-multi-monitor-before-created-outputs",
+          "symbol": "negotiate_offered",
+          "reason": "A provider that creates the outputs it plans on (NVIDIA headless, IddCx) runs the shared gates and negotiation against the offer this connection sent before it creates any (#626)."
+        },
+        {
+          "id": "windows-shown-outputs",
+          "symbol": "ShownOutputs",
+          "reason": "Whether the applied capability says the host keeps its layout (fixed_topology) and how it names the outputs follow from the provider's OutputSurface and whether it made the outputs for the request; the Pier only says which provider served (#739)."
+        },
+        {
+          "id": "windows-multi-monitor-admission",
+          "symbol": "admit_offered",
+          "reason": "The sidecar is admitted in the shared order over the offer this connection sent (gates, the shared negotiation, planning, media policy); the Pier supplies its gates, wording, planner and encoder policy (#626)."
+        },
+        {
+          "id": "windows-display-mode-fallback",
+          "symbol": "ranked_alternatives",
+          "reason": "When the Deck's exact size cannot be set on the one served display, the listed sizes tried next are ranked by the shared mode_fit (shape, area, a penalty for exceeding the request, at most eight); eligibility and the exact attempt stay the Pier's (#631)."
+        },
+        {
+          "id": "windows-requested-display-size",
+          "symbol": "validate_size",
+          "reason": "The single served display's requested size is checked against the shared desktop limits with an even width and any height (#632); the auth/monitor consistency checks stay this Pier's."
+        },
+        {
+          "id": "windows-display-refresh",
+          "symbol": "rounded_hz",
+          "reason": "A display's refresh is DEVMODE's when above 1, else the active CCD rational rounded by the shared rule (#631); a rounded rate of 0 or 1 is unknown and never a cap."
+        },
+        {
+          "id": "windows-strict-settle-geometry",
+          "symbol": "verify_settled_geometry",
+          "reason": "After a multi-display commit the Pier polls the shared applied_topology comparison (#629): the capture-capable outputs on the plan's adapters, keyed by adapter and target, exactly the plan's at its rectangles, in any order; the inventory read, the polling and the read-back after a timeout stay this Pier's."
+        },
+        {
+          "id": "windows-drift-applied-topology",
+          "symbol": "topology_drift",
+          "reason": "After a commit and while a session holds its plan, every active output is read back and compared through the shared applied_topology comparison by adapter and target (#629): an output listed twice is unplanned, never matched through its first listing; the one reassertion and the served or re-plan model stay as before."
+        },
+        {
+          "id": "windows-strict-settle-rotation",
+          "symbol": "verify_settled_rotations",
+          "reason": "Each planned output's display path must be turned as planned, or the commit has not settled: right geometry never hides a wrong or unnamed turn (#629). The CCD read stays this Pier's."
+        },
+        {
+          "id": "windows-display-restore-attempts",
+          "symbol": "RestoreAttempts",
+          "reason": "An in-session restore of the served display's mode is classified by the shared display_lease rule (#631): three attempts in all, exact or mismatched or failed, and a withdrawn original mode excused only with VerifiedWithdrawal (no owned driver state, the topology restored, the current mode read); the calls, pauses and journal stay this Pier's."
+        },
+        {
+          "id": "windows-multi-monitor-closest-fit",
+          "symbol": "plan_shown_topology",
+          "reason": "When the Deck's layout cannot be applied exactly on attached outputs, the one alternative the Pier serves is the shared closest fit (closest_fit through windows_topology::plan_shown_topology): the Deck's primary and as many other monitors as the outputs can show, roster order deciding ties; an output that can show no monitor is passed over instead of refusing the layout (ADR 0009, amendment 2026-12-06)."
+        },
         {
           "id": "windows-multi-monitor-adapter-selection",
           "gate": 2,
@@ -265,7 +425,7 @@
         },
         {
           "id": "windows-session",
-          "entry_points": ["hosts/windows/src/session.rs", "hosts/windows/src/main.rs", "hosts/windows/src/composed_desktop.rs"],
+          "entry_points": ["hosts/windows/src/session.rs", "hosts/windows/src/main.rs", "hosts/windows/src/composed_desktop.rs", "hosts/windows/src/display_authority.rs", "hosts/windows/src/display.rs"],
           "build_profiles": ["windows-pier"],
           "validation": ["windows-pier-test"],
           "owner": "Windows Host"

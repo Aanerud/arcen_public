@@ -6,6 +6,1068 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-11
+
+A hardening release. Match My Layout serves your primary display and as
+many of the others as the host can show, on every Pier, and names the
+displays left out. Sign-ins share the host's display read instead of
+queuing, and a Deck can resume a held session with a disclaimer set. The
+Linux Pier ends several displays together instead of freezing and its
+installer keeps the configuration and removes nothing while the service
+runs; a failed Windows Pier upgrade puts the previous version back; the
+macOS Pier serves Match My Layout again, passes double-clicks and gives
+the desk its arrangement back. Both Decks release held keys after a
+stall and bound what a Pier can make them allocate.
+The pen behaves the same from either Deck, light strokes register on a
+joined desktop, the Linux installer presents the pen as a Wacom stylus
+when the Wacom X driver is installed, and Native tablet can be turned off
+on any Pier.
+
+### Windows Pier
+
+- `usb.native_tablet = "disabled"` in `pier.json` now turns Native tablet
+  off: a Deck that forwards its tablet is told the administrator turned it
+  off and uses Tablet support. Before, the setting was accepted and ignored.
+- `--uninstall --purge` reads the service's configuration from the
+  arguments the Pier itself receives, split by Windows' quoting rules. A
+  quoted `"--config"` switch no longer blocks the purge, and a path that
+  only contains `--config` is no longer taken for the switch. A service
+  with `--config` twice, `--no-config`, or both is still refused.
+- `--uninstall --purge` splits the service's whole command line once, as the
+  Pier receives it. An executable followed by a tab is recognised, and a
+  purge is refused unless `service` is the first argument (missing, another
+  command, `SERVICE` or anything before it), since only then does the Pier
+  run as the service and read that configuration (A3-10).
+- `--uninstall --purge` no longer treats a Pier service started with
+  `--no-config` as reading the default `pier.json`: it refuses to purge for it.
+- `--uninstall --purge` now also removes a data directory that held the install
+  prefix, and no longer reads a data directory that was absent when it began.
+- `--uninstall --purge` now removes a data directory that also holds the install
+  prefix, and stops with a rerun instruction when the data directory appears
+  during the uninstall instead of reporting it purged.
+- `--uninstall --purge` holds the data directory from its first check to the
+  end of the purge, and removes only archived logs named exactly as the Pier
+  writes them.
+- `--purge` deletes an entry only when its type and name format match what
+  the Pier writes, keeps non-Pier files in `recovery` and `rollback` in every
+  data directory, and resolves `%ProgramData%` from HKLM, as the Pier does.
+- `--uninstall --purge` takes only the Pier's files from `logs`, `Support`
+  and `disclaimers`, refuses a `--programdata` through a junction and holds
+  it while deleting, checks a service's default `pier.json` when it names no
+  `--config`, and completes on the rerun after a credential-provider reboot.
+- `install-arcen-pier --uninstall` removes only the service that starts the
+  Pier in its own `--prefix`, and `--purge` deletes only the Pier's own files
+  in the data directory, keeps the directory while anything else is in it,
+  and refuses a drive root, `C:\ProgramData` itself or a folder that is not
+  the Pier's before it removes anything.
+- `install-arcen-pier` reads a service's state only from the `sc query`
+  state field (number and name agreeing), never from its name; an upgrade
+  replaces files only once the service reads stopped or absent, stopping one
+  found starting, stopping or paused, and refusing one whose state cannot be
+  read; and uninstall refuses to stop or delete a service under the Pier's
+  name that is not the Arcen Pier.
+- Desk input hooks enter their message loop only after the Pier accepts
+  them; a hook thread whose start timed out unhooks and exits instead of
+  swallowing local input with no owner.
+- `install-arcen-pier` treats only `ERROR_SERVICE_DOES_NOT_EXIST` (1060) as
+  "no service": any other failed `sc query` stops the install before the
+  foreign-service check is skipped, and a service whose state cannot be read
+  is no longer taken as stopped, so a failed upgrade swaps no files back
+  under a Pier that may still run.
+- `install-arcen-pier` no longer reports success when the service could not
+  be set to start automatically after the install. It leaves the healthy
+  running service alone, prints that it is installed but will not start at
+  the next reboot with the `sc config` command to fix it, and exits with
+  status 3 instead of 0. Before, it printed a warning and exited 0, so an
+  unattended install or upgrade could pass and the Pier not return after a
+  reboot (a regression against 0.23.2, where `start= auto` was part of the
+  checked registration).
+- A failed upgrade whose new service registration could not be read back
+  now treats it as unverified, like one that read back wrong: the service
+  stays at demand start and is not started again. Before, a readback error
+  let recovery restore automatic start and restart the service.
+- The Pier service writes an NVIDIA display's EDID for the session agent
+  only as a clear, an Arcen display it generates itself from the size,
+  refresh and identity the agent asks for, or exactly the display's own EDID
+  back. Before, it wrote whatever bytes the agent sent once their header,
+  checksums and manufacturer looked like Arcen's. The agent and the service
+  change their channel together (version 2).
+- An Arcen EDID no longer states range limits below its own preferred mode.
+  A refresh whose line rate passes 255 kHz (1920x1080 at 240 Hz) now uses
+  the EDID 1.4 range offsets. A mode past anything a range descriptor can
+  state (5120x2880 at 240 Hz) gets an EDID with no range limits, which is
+  valid because Arcen's displays are not continuous-frequency. Before, its
+  stated maxima were below its own preferred mode.
+- A monitor removed or a capture failing under Windows.Graphics.Capture now
+  ends capture with the cause logged, instead of streaming the last frame or
+  black as if the desktop were idle.
+- The Media Foundation hardware path rewrites a pooled NV12 texture only
+  after the encoder has released every sample of it, and waits (draining the
+  encoder, at most two seconds) when none is free, instead of overwriting a
+  picture the encoder might still read.
+- A GPU-input NVENC stream no longer allocates an unused host copy of the
+  latest frame (about 50 MB per encoder for 4K Grading or HDR).
+- The optional IddCx virtual-display driver releases every surface it drains
+  and deletes each swapchain it accepted; asks the OS for a fresh swapchain
+  after a recoverable bring-up failure (up to three in a row) instead of
+  failing the driver; and never waits while holding its device lock.
+- Support bundles made by a Windows Pier now record their entries as
+  private (`0600`), as on every other Pier. Before, each entry was written
+  with MS-DOS attributes, so extracting the bundle on Linux or macOS left
+  its files group-writable and world-readable (`0664`).
+- A connection that ends abnormally while it holds a resumable session (its
+  task fails before its cleanup finishes) no longer leaves that desktop
+  refusing every later resumable sign-in until the Pier restarts: its
+  registration is released when the connection's task ends.
+- Deciding whether to keep or renew the Pier's certificate now reads the
+  certificate, its ownership marker and its pin files only up to a size
+  limit, and only when each is a regular file. An oversized or unexpected
+  file stops the install or `new-host-cert` with that file named, instead
+  of being read whole or taken as a lost ownership claim.
+- A forwarded USB device no longer waits forever for a transfer the Pier
+  could not pass to the Deck (its queue full, or the Deck's bulk lane not
+  back within five seconds): the Pier answers that transfer as failed, so
+  the device's driver tries again instead of the device going silent. The
+  answer waits until the queue has room, so a driver that retries at once
+  is paced by the queue instead of spinning against it.
+- A USB device forwarded from a Deck now reports how many bytes each write
+  to it took. Before, every write was reported as zero bytes, which some
+  device drivers treat as a failed write. It needs a Deck of this release.
+- Exact still image: the record of what changed on screen, kept for the
+  Deck while video frames are dropped, now has a hard size limit. A damaged
+  record, or more than the limit can hold, makes the Pier start the exact
+  image over instead of growing the record or passing on an incomplete one.
+- A repair or upgrade now checks the existing Pier service before it
+  changes anything. A service under the Pier's name that is not the Arcen
+  Pier is left alone and the install stops with that reason; a Pier service
+  set to run as another account is set back to LocalSystem, which it needs
+  to serve the signed-in users. The installer reads the service back
+  afterwards and fails if its command line or account is not what it set.
+- The Pier no longer offers token sign-in, which it never supported: it
+  offers the account's password (and resuming a held session) only, as
+  the Linux and macOS Piers do, and refuses any other sign-in method before
+  it checks a password or counts a failed sign-in.
+- Grading and HDR sessions no longer convert every frame the desktop draws.
+  A captured frame is now converted only when it is due to be sent, and
+  only the newest one, so a desktop that redraws faster than the stream's
+  frame rate no longer costs a full colour conversion per redraw. Auto and
+  Speed are unchanged.
+- An upgrade that fails part-way now puts the previous version's files
+  back (the Pier, the credential provider, the configuration and the
+  documents it had replaced) and removes the files it added, before it
+  starts the service again, so the Pier that comes back is the one that was
+  serving rather than a mix of two releases. While an upgrade runs, the
+  service starts only on demand, and only a successful install sets it to
+  start automatically again. When the installer cannot stop the service or
+  put every file back, it does not start the service, and the service will
+  not start at the next reboot either until an install succeeds.
+- When a session the Deck left will not lock, the Pier takes it off the
+  console only while it is still the same sign-in: it reads the session's
+  sign-in again right before disconnecting it, and leaves alone a session
+  another sign-in took over meanwhile, or one it cannot read.
+- A Pier without hardware encode that refuses a display needing full
+  colour now says it encodes with OpenH264 and cannot serve a full-colour
+  display. Before, it reported the display as exceeding an "operator
+  hardware ceiling 0".
+- A forwarded USB device whose hand-back could not be confirmed, because
+  the Pier could not read usbip-win2's list of imported devices, is no
+  longer taken as gone: the Pier keeps it and retries the release, as it
+  does for a device still listed.
+- A Match My Layout request the Pier cannot serve on the displays it
+  creates (NVIDIA headless, IddCx) is now refused before any display is
+  created, with the same reason the Linux Pier gives. An exact H.264
+  session with a 5K display is refused because H.264 on NVENC stops at
+  4096x4096, and a display larger than an NVIDIA headless display can be
+  described (at most 4095 pixels a side) is refused with that limit,
+  rather than signing the Deck in and then failing while the displays were
+  prepared. The Deck offers Primary Display Only, as for any refused
+  layout.
+- A Deck with more displays than a Windows Pier serving Match My Layout
+  on NVIDIA headless or IddCx displays can offer is now told the host's
+  limit for the display left out (`host_max_monitors=2`), not that the
+  host kept its own layout. The Pier now says it keeps its layout only when
+  the layout is shown on the host's own attached outputs, and IddCx
+  displays are named virtual outputs.
+- A sign-in that asks for a display mode the Pier does not know is refused
+  with a fixed message; the Pier no longer repeats what the Deck sent in
+  its reply or its log.
+- A sign-in that lists more than 16 of the Deck's displays is refused as
+  malformed while it is read, and only the first 16 display refresh rates
+  are read. A Deck with up to 16 displays signs in as before.
+- A large image pasted from the Deck no longer holds up the session while
+  the Pier checks it, and the PC's clipboard is no longer held open while
+  the image is converted: the Pier checks and converts the picture in one
+  pass beside the session, then writes it to the clipboard at once.
+- Many connections ending or refused at once no longer each keep a closing
+  task waiting for the Deck: past a limit they close at once, and a Deck
+  that keeps sending while its session closes is cut off after 1 MiB.
+- The sign-in screen can no longer hang when it lets go of Arcen's
+  credential provider (UnAdvise). The provider's pipe worker is now
+  stopped by an event its overlapped pipe I/O also waits on, at any moment
+  (before, a worker still opening the pipe missed the stop and blocked
+  until the broker gave up), and UnAdvise no longer waits for a worker
+  that may be calling back into the sign-in screen. The worker alone owns
+  its pipe handle, arms and notifies nothing once stopped, and keeps the
+  provider loaded until it has exited.
+- The Pier service no longer applies display settings that another
+  account could have written. The display journal and window record the
+  session agent writes are now created so that only their own account,
+  the service and administrators can change them, and the service, which
+  restores displays behind the lock screen or when the console changes
+  hands, replays them only when they are the account's own that the
+  service started the agent for, in that account's session or on the
+  sign-in screen. Any other journal is left for its own account's next
+  session, which restores it as before. A journal written before this
+  update is restored by its account's next session, not by the service.
+- The service no longer removes or rewrites anything by path in the
+  runtime directory when it restores displays: it opens the display
+  journal and window record without following links, checks they are the
+  very files it expects, and deletes them through that handle; a journal
+  it refuses is left where it is. The installer now lets signed-in
+  accounts only add files and folders to `%ProgramData%\Arcen\runtime`,
+  not delete, rename or re-permission the directory itself; an upgrade
+  replaces the earlier rule.
+- A connection that has not started its session when the Pier's admission
+  deadline passes is now closed. Before, it could stay open, kept alive by
+  the Deck, after its place had been given up.
+- A session is refused, and a session the sign-in unlocked is locked
+  again, when the broker could arm neither of the two things that lock it
+  if the broker dies: its session guard and its attachment record. Before,
+  such a session was served unprotected. The Deck is told the host could
+  not make sure the session locks if its service stops; the Pier logs
+  `SESSION_AUTH_FAIL` with `owner_guard_unarmed`. Every served session now
+  logs what covers it (`cover`: `guard_and_record`, `guard_only` or
+  `record_only`).
+- A credential provider that stops answering after a remote sign-in's
+  password was pushed to it no longer blocks every later remote sign-in
+  and unlock. The provider now has 30 seconds to acknowledge the push;
+  past that the Pier stops waiting and treats the push as unconfirmed (the
+  late sign-in protection still runs), and the next sign-in can proceed. The password
+  is also dropped as soon as it is sealed, not after the acknowledgement,
+  and a provider takes only the one push it was given.
+- A sign-in disclaimer with a line break, including a final newline, or
+  another control character is refused, with the reason, when the Pier
+  starts and by `validate-config`. Every Deck refused such a disclaimer, so
+  no one could sign in.
+- With a sign-in disclaimer configured, a Deck that lost its connection can
+  resume its held session again: the Pier no longer sends the disclaimer to
+  a returning Deck, which refused to resume. A password sign-in, including
+  the one a locked held session asks for, is still shown the current
+  disclaimer and must acknowledge it.
+- On a Windows Pier without a mouse, the Deck's pointer no longer
+  disappears after the first click. Windows shows no cursor on such a host
+  and names one only while a button is held; the Pier took the release for
+  an application hiding the pointer. Where Windows cannot tell its own
+  hiding from an application's (no mouse, or after pen or touch input) the
+  Deck now keeps its pointer; with a mouse an application that hides the
+  pointer still hides it on the Deck.
+- A Deck that returns to a held session with a different "Keep the host's
+  desk private" setting is asked to sign in again, and that sign-in
+  applies the new setting. Before, the session resumed with the desk as the
+  Deck had left it, which could leave the desk showing the session after
+  the Deck had asked to keep it private.
+- A sign-in whose request to resume the session later is malformed is
+  refused, as on the Linux Pier, instead of signing in without a way to
+  resume.
+- When the Deck's microphone audio arrives badly out of order, the Pier
+  stops the microphone for the rest of the session and the Deck turns its
+  microphone off, instead of carrying on from the out-of-order audio.
+- Text copied on the PC that is larger than the clipboard limit is no
+  longer sent to the Deck cut short: like the Linux and macOS Piers, the
+  Pier now leaves it out and logs `clipboard_host_item_refused` with reason
+  `too_large`, and the session goes on. Text with many non-Latin
+  characters, such as Chinese or Japanese, reaches the limit sooner than
+  its length suggests. Raise `clipboard.max_bytes` to send larger copies.
+
+- Match My Layout on the PC's own monitors no longer refuses the whole
+  layout when one monitor cannot show one of your displays (for example a
+  dummy plug that lists only an odd-sized mode). The Pier shows your
+  primary display and as many of the others as its monitors can, tries
+  another monitor for a display before leaving it out, and your Deck names
+  every display left out.
+- With a sign-in disclaimer configured, a password sign-in is possible
+  while the Pier holds a session for its Deck's resume: the sign-in is
+  shown the current disclaimer and must acknowledge it, and may take the
+  held session over. Before, every sign-in was refused until the resume
+  window ended (180 s by default). A Deck older than this release is still
+  refused until then.
+- On several displays, a codec the host was asked to use that cannot
+  encode a display's size (for example H.264 on a 5K display, which NVENC
+  stops at 4096 pixels) is refused before the session starts, naming the
+  codec and the size, as on the Linux Pier. Before, the Pier tried it and
+  reported that the encoder could not keep up.
+- The log lines about measuring the encoders of several displays
+  (`aggregate encoder admission ...`) now use the `arcen::media` target and
+  carry an `event` field (for example `encoder_admission_decision`), as on
+  the Linux Pier. A failed probe is logged one line per display, with the
+  failure's kind and detail, instead of one line listing every failure.
+  The encode and queue latencies (`p50_encode_ms`, `p95_encode_ms`,
+  `p50_queue_ms`, `p95_queue_ms`) are now numbers in the JSON log, not
+  strings.
+- A Pier that encodes a session in software only (`video.encoder:
+  "software-h264"`, Auto on a host with no GPU encoder, or a GPU encoder
+  that was unavailable for the session) now tells the Deck why an Auto or
+  Speed request is served as Software (`software_encoder_only`), as the
+  Linux Pier does. Before, the Deck saw the downgrade with no reason. A
+  session on several displays where only some fell back keeps naming each
+  of those displays' own reason.
+- Sign-ins no longer each read the GPUs and displays before their password
+  prompt. The read the multi-monitor offer needs now skips the Media
+  Foundation encoder inventory and the firmware fingerprint, runs one at a
+  time off the connection's thread, and is shared by every sign-in that
+  arrives meanwhile. A sign-in waits for it at most three seconds, then is
+  offered the last reading from the past minute, or the offer stands and
+  the signed-in session reads the displays itself. The IddCx readiness
+  check is shared the same way and, when it does not answer in time,
+  withholds the offer for that sign-in instead of holding its prompt.
+
+### Linux Pier
+
+- The installer drives Arcen's virtual tablet pen with the Wacom X driver
+  when that driver is installed (`/etc/X11/xorg.conf.d/95-arcen-virtual-pen-wacom.conf`,
+  matched by Arcen's pen name, press threshold at the pen's contact floor),
+  so on X11 the pen appears as a Wacom stylus and eraser, as a local tablet
+  does. Without the driver nothing is written; a file of that name that is
+  not Arcen's is kept; uninstall removes Arcen's. In Autodesk Flame set the
+  tablet's pointer margins to 0 (#946).
+- On a joined console's X server, which reads none of Arcen's pen
+  settings, a light pen stroke now makes contact: the Pier raises pressure
+  below libinput's default threshold to just above it, and firmer pressure
+  passes through unchanged. A pen whose in-front check fails gets the same
+  5-second grace as keyboard and mouse; still failing after it, the pen is
+  withdrawn, its device made anew behind the shut gate, and Tablet support
+  resumes once the new device passes its own check (at most three times an
+  attachment). Before, one failed check withdrew the pen for the session
+  (#949).
+- A joined console whose Deck leaves without a resume hold (a closed Deck,
+  a displaced one, the end of an attachment that is not held) is handed
+  back locked as the Deck leaves, before the Pier waits for its encoders to
+  stop; the console stays this attachment's, and no new attachment can
+  start, until they have. Before, the lock waited for that stop, with no
+  limit for a multi-monitor set (A3-04).
+- A monitor replacement refused before it is served (another contract, no
+  frame stream, another binding, no keyframe) whose capture does not stop
+  within the retirement bound now ends every monitor together at that
+  bound, its stop going on, on its own. Before, the attachment waited for
+  that stop with no limit, and while it waited neither monitor's end was
+  seen, so both Deck windows froze (A3-03).
+- No new attachment can start encoders while a child of the previous
+  multi-monitor attachment may still hold its slot, on every way that
+  attachment ends: a Deck gone during the hello, a setup refused after the
+  set started, a set whose second monitor failed to start, and a monitor
+  taken out for its restart whose old capture outlived the restart's bound
+  or whose restart a disconnect cancelled. Every child of the set now
+  carries the attachment's evidence until it is seen to exit, and the
+  attachment gives back the display and the session only then. A child
+  whose exit cannot be seen is reported as such. Before, these ends gave
+  everything back after five seconds, or at once (A3-01, A3-02).
+- A monitor restart whose ended capture is still not reaped after the
+  retirement bound now ends every monitor together, its stop going on, on
+  its own, instead of waiting for it with no limit. Before, such a wait left
+  the other monitor's end unreported and both windows frozen (A1-05).
+- After a monitor replacement refused at adoption, the monitor's next try
+  starts only once that replacement was seen to exit; one not seen to exit
+  within the retirement bound ends every monitor together (F-04).
+- A multi-monitor attachment whose encoders are still stopping when it ends
+  now waits for them, once the desktop is locked, before it gives back the
+  display and the session, also when the Deck's connection is held for a
+  resume. Before, after five seconds a returning Deck could start its
+  encoders while the old ones still held the GPU's encoder slots, and its
+  set failed to start (A1-02).
+- A Wayland output resize whose old capture, or refused replacement, was not
+  seen to exit now ends the attachment (the desktop is kept) instead of
+  restoring the previous size beside it (F-04).
+- A monitor replacement refused after it started (another binding, no frame
+  stream, no keyframe) whose capture was not seen to exit now ends every
+  monitor together instead of retrying beside it (F-04).
+- A monitor restart whose ended capture, or refused replacement, was not seen
+  to exit now ends every monitor together instead of starting another
+  encoder on the same output (F-04).
+- A multi-monitor start that fails stops every monitor already started at
+  once and waits for them within one bound, and a restart or Speed-fallback
+  replacement that is not served is retired within the same bound; one
+  capture that does not stop no longer holds back the others or the hand-back.
+- A capenc that fails or misses READY is waited for within the same bound,
+  then reaped on its own, so a multi-monitor start's rollback is not held.
+- A capenc that fails its start and is not seen to exit within that bound
+  now ends the start: Auto's codec fallback and the resize retry no longer
+  start a second encoder beside it.
+- A Wayland output resize whose capenc fails that way now ends the
+  attachment instead of restoring the previous size and starting another.
+- A quality change whose colour capenc has no conversion for (BT.709 with
+  Display-P3 primaries on a ten-bit SDR desktop) keeps the current plan
+  instead of ending the stream; an automatic capture restart or Speed
+  fallback ends the attachment when the old capture was not seen to exit,
+  and an attachment that ends before streaming stops its capture within
+  the teardown bound.
+- A Deck's later quality change now reaches capenc with the transfer and
+  primaries the desktop serves it (an HDR ask on a declared PQ desktop is
+  PQ/BT.2020, not BT.709) and only after the old capture was seen to exit,
+  within its bound; one that does not exit ends the attachment instead of
+  running beside its replacement.
+- A single display's capture that is replaced (after its capenc ended,
+  after Speed fell below its floor, or for a resize) now starts and waits
+  for its first keyframe beside the attachment. A disconnect, a lost desk
+  privacy or a service stop is handled at once and stops the half-started
+  capture. Before, the attachment waited for capenc, up to its READY and
+  keyframe timeouts, before it noticed.
+- An X11 resize now also stops the old capture and retargets the screen
+  beside the attachment. A disconnect, a lost desk privacy or a service
+  stop during them is handled at once. The old capture gets at most 5
+  seconds to stop; the screen is never retargeted under a capture that has
+  not stopped, and the Deck is told why. A retarget that was interrupted
+  is still restored at the end of the session, and a resumed attachment
+  first puts the screen back at the size it was served at. Before, the
+  attachment waited up to about 7 seconds for these, longer if the old
+  capture's process did not go away after it was killed.
+- An X11 resize also waits for the writer to send the old size's last
+  frames beside the attachment, so a disconnect, a lost desk privacy or a
+  service stop no longer waits up to 10 seconds behind it. When the
+  attachment ends during a resize, the desk's screen is restored, or handed
+  to the next attachment, only once the old capture has stopped (at most 5
+  seconds). A resumed attachment whose screen cannot be put back at the
+  size it was served at captures the size the screen reads back at, and is
+  refused when that cannot be read; before, it captured the old size
+  regardless.
+- When the old capture of a resize outlives its 5-second bound, the desk's
+  screen is restored only once that capture has actually exited (within a
+  minute), and is left as it is when it never does; before, the screen
+  was restored at the bound while the killed capture might still hold it.
+  The same holds when an attachment's display is dropped instead of handed
+  over. A screen read back after an unfinished resize counts only when it
+  shows one head; a second head makes the resumed attachment refused
+  rather than captured at the wrong size. A Wayland output resize also
+  waits for the writer beside the attachment, as the X11 resize does.
+- The screen is also not restored under the capture a resize had just
+  started: a resize cancelled while that capture waited for READY restores
+  only once it has exited. A capture that was killed but never seen to exit
+  no longer counts as exited, and a deferred restore cancelled with its
+  runtime is given up instead of written.
+- That capture stays fenced once it serves: the screen is restored after a
+  disconnect, a service stop or an aborted attachment only once it has
+  exited, and is left as it is when its exit is not seen. Before, the
+  restore no longer waited for it once its first keyframe was served.
+  An attachment's first capture is fenced the same way from its start, so
+  the screen is no longer restored while that capture is still being
+  reaped either. A disconnect whose capture does not stop within 5 seconds
+  now ends the attachment anyway, and the screen is restored once that
+  capture has exited (within a minute); before, the attachment waited for
+  it and held the session's slot. A session that holds no display guard
+  (Wayland, or an X11 session that was not resized) no longer fences its
+  first capture, so its resume is not refused because of it.
+- The screen is no longer restored under a capture that replaced the first
+  one: a capture restarted after it ended, the Auto capture that follows a
+  Speed shortfall, and the capture respawned for a client's codec request
+  are fenced like the first, so a disconnect that does not stop them
+  within 5 seconds restores the screen only once they have exited. Before,
+  only the capture they replaced counted.
+- A multi-monitor Wayland desktop whose compositor replaced its streams
+  while one monitor's capture was restarted now moves input to the new
+  streams too, as a single display already did.
+- A session that asked for Auto or Speed and is served as Software because
+  NVENC was unavailable at start now tells the Deck why
+  (`software_encoder_only`), as a Pier configured for the software encoder
+  already did.
+- Deciding whether to keep or renew the Pier's certificate now reads the
+  certificate, its ownership marker and its pin files only up to a size
+  limit, and only when each is a regular file. An oversized or unexpected
+  file stops the install or `new-host-cert` with that file named, instead
+  of being read whole or taken as a lost ownership claim.
+- A certificate or key path that names a FIFO is now refused as "not a
+  regular file" at once. Before, loading or reloading the TLS material
+  could wait forever for a writer.
+- A GNOME (Wayland) desktop: a captured frame whose producer marks only part
+  of it as the picture (a crop) is now refused rather than encoded whole, so
+  padding or content outside that part can never reach the Deck. Monitor
+  streams, which carry no crop, are unchanged.
+- The Wayland software encoder accepts a frame whose last row has no
+  padding, as PipeWire allows; before, such a frame ended the stream. It
+  also copies only the parts of the screen the desktop reported changed,
+  instead of every pixel of every frame.
+- Each encoded video frame is no longer copied a second time to put its
+  header in front of it.
+- The audio helper is restarted when it is still connecting to the sound
+  service after ten seconds; a connected but silent desktop is still left
+  alone.
+- Xorg Grading and software sessions no longer wake every millisecond on a
+  still desktop; they sleep until the next frame is due.
+- An XShm segment the X server hands over is checked to be as large as the
+  picture before it is mapped; a short one falls back to `XGetImage`
+  instead of crashing the encoder. The experimental ten-bit capture pipe
+  refuses a frame header whose row stride or size is out of bounds.
+- `install_arcen_pier --uninstall` and `deploy-pier.sh --uninstall` now
+  remove nothing until the Pier service is proven stopped (no main process
+  left). A stop that fails, or a state systemd cannot report, stops the
+  uninstall with nothing removed and says how to stop the service; before,
+  the files, unit and (with `--purge`) state went while the service could
+  still run, and the uninstall reported success.
+- `deploy-pier.sh` keeps an existing `/etc/arcen/pier.json` and
+  `/etc/arcen/xorg.conf` on update, and installs nothing if the kept
+  configuration does not validate with the new build. `--replace-config`
+  restores the packaged defaults after a copy that keeps owner and mode.
+- The installer no longer makes a hardened configuration world-readable:
+  a QUIC migration, its rollback copy, the login-display move and
+  `--force` keep `pier.json`'s owner and never widen its mode, a linked
+  `pier.json` is refused instead of being followed, and `/etc/arcen` is
+  never widened. Every file the installer writes has its final mode from
+  creation.
+- After a password sign-in to a dedicated desktop, the sign-in's PAM
+  conversation forgets the password once the account checks are done,
+  instead of keeping it for the desktop's whole life.
+- A joined console's sign-in no longer waits past its 15-second display
+  deadline for an X server that accepts the connection but never answers:
+  the handshake is bounded by the deadline and the sign-in is refused with
+  the desk given back.
+- A connection that ends abnormally while it holds a resumable session no
+  longer leaves that desktop refusing every later resumable sign-in until
+  the Pier restarts, as on the Windows Pier.
+- A connection attempt the Pier answers with an address check (a QUIC
+  Retry) or refuses before TLS no longer starts a connection task first;
+  the decision is made where the attempt is accepted, as on the Windows
+  and macOS Piers.
+- On a GNOME Wayland desktop, a one-display session that the capture
+  itself serves as another pipeline now tells the Deck why, whatever the
+  reason. Before, the Deck saw such a downgrade with no reason. Examples:
+  Speed at a size the host has not measured Speed for, served as Auto
+  (`copy_path_not_rate_qualified`); HDR on an output whose HDR state is not
+  proven, served as Grading (`hdr_output_not_proven`). A reason the plan
+  already gave still comes first, and a Match My Layout session is
+  unchanged. Speed that falls below its floor mid-session is still
+  reported by the runtime guard (`speed_runtime_below_floor`), as before. A display resized mid-session to a size with no
+  Speed rate now reports the shared `copy_path_not_rate_qualified`.
+- A USB device forwarded from a Deck now reports how many bytes each write
+  to it took. Before, every write was reported as zero bytes, which some
+  device drivers treat as a failed write. It needs a Deck of this release.
+- Exact still image: the record of what changed on screen, kept for the
+  Deck while video frames are dropped, now has a hard size limit. A damaged
+  record, or more than the limit can hold, makes the Pier start the exact
+  image over instead of growing the record or passing on an incomplete one.
+- A Pier set to the software encoder (`video.encoder: "software-h264"`)
+  now serves Match My Layout on two or more displays for an Auto or Speed
+  request: every display gets OpenH264's H.264 4:2:0, eight-bit, at up to
+  60 FPS. Before, it tried to encode the session's H.265 on OpenH264 and the
+  session was refused (`encoder capacity admission rejected`). A display
+  that needs full colour is now refused on such a Pier, as on Windows,
+  instead of being served 4:2:0, with a reason that says the Pier encodes
+  with OpenH264 and cannot serve a full-colour display. The NVENC session
+  limit and software fallback setting no longer apply to a Pier that has
+  no NVENC.
+- A Pier set to the software encoder now tells the Deck why an Auto or
+  Speed request is served as Software (`software_encoder_only`). Before,
+  the Deck saw the downgrade with no reason.
+- Sign-ins no longer queue behind each other for the read of the console's
+  displays that the multi-monitor offer needs. One read runs at a time and
+  every sign-in that arrives meanwhile shares it; a sign-in waits for it at
+  most three seconds, then is offered the last reading from the past
+  minute, or the configured displays. A read that hangs (a directory
+  service that does not answer) is given up after fifteen seconds. A slow
+  directory service or a busy multi-session host could hold every sign-in
+  before.
+- On a GNOME Wayland desktop, a Deck that asks for Speed on two or more
+  displays is now told why it gets Auto: the reason
+  `speed_multi_output_unqualified` arrives with the stream and on each
+  display's media plan, as `fidelity_multi_output_unqualified` already did
+  for Grading and HDR. Before, the Deck saw the downgrade with no reason.
+  Speed stays a one-display contract on Wayland until the host's
+  qualification proves Speed rates for several displays at once.
+- A sign-in that asks for a display mode the Pier does not know is refused
+  with a fixed message; the Pier no longer repeats what the Deck sent in
+  its reply or its log.
+- A sign-in answer the Pier cannot read is logged by the kind of error and
+  where it occurred only. Before, the log line quoted the value the Deck
+  sent, which could be any text and, in a malformed answer, the password.
+- Many connections ending or refused at once no longer each keep a closing
+  task waiting for the Deck: past a limit they close at once, and a Deck
+  that keeps sending while its session closes is cut off after 1 MiB.
+- A sign-in that lists more than 16 of the Deck's displays is refused as
+  malformed while it is read, and only the first 16 display refresh rates
+  are read. A Deck with up to 16 displays signs in as before.
+- A connection that has not started its session when the Pier's admission
+  deadline passes is now closed. Before, it could stay open, kept alive by
+  the Deck, after its place had been given up.
+- Typed text and the input clean-up at the end of a session open an X11
+  desktop's X server the way the rest of the Pier does: only with the
+  session's own authority file, checked when it is opened, and only to an
+  X server proved to be the session's. A session without an authority
+  file types by key position only.
+- A large image copied either way no longer holds up the session while
+  the Pier checks it: the check (a full decode of the picture) runs beside
+  the session, and a copy that repeats the one just sent is not decoded
+  again.
+- On several displays in a ten-bit full-colour session (Grading or HDR), a
+  display marked to save bandwidth is now served full colour, and its
+  media plan says why (`chroma_420_outside_full_color_contract`), as on
+  the Windows Pier. Before, it was served 4:2:0. A display moved to the
+  software encoder beside NVENC displays now says why on its own media
+  plan (for example `hardware_encoder_ceiling`), as on the Windows Pier.
+- When the hardware encoder limit leaves one display without an NVENC
+  session, the display that the software encoder cannot take (for
+  example a portrait 2160x3840 one) keeps NVENC and the others move to
+  software, as on the Windows Pier. Before, the primary display kept
+  NVENC and the session was refused. Among displays the software encoder
+  can take, a larger secondary display now keeps NVENC ahead of a
+  secondary listed earlier; the primary still comes first. So on a session
+  that was already served a different display may now be the one on the
+  software encoder, at up to 30 FPS. A requested codec
+  that cannot encode the display kept on NVENC (for example H.264 on a
+  5K display) is refused at sign-in, naming the codec and the size.
+- The log lines about measuring the encoders of several displays
+  (`aggregate encoder admission ...`) now use the `arcen::media` target
+  instead of `arcen::capenc` and carry an `event` field (for example
+  `encoder_admission_decision`), as on the Windows Pier. A candidate that
+  did not keep up is now also logged as a warning naming the thresholds it
+  missed.
+  The encode and queue latencies (`p50_encode_ms`, `p95_encode_ms`,
+  `p50_queue_ms`, `p95_queue_ms`) are now numbers in the JSON log, not
+  strings.
+- The cookie of the private X server the Pier starts for a sign-in no
+  longer appears on a command line, where other accounts on the host
+  could read it while the desktop started. The Pier writes the authority
+  file itself, and the installer no longer requires `xauth`.
+- When a Deck asks for Native tablet without offering a captured tablet,
+  the Linux and macOS Piers now say so, as the Windows Pier already did,
+  instead of blaming the host's USB support. The modes served are
+  unchanged. The macOS Pier's refusal of Tablet support to a Deck without
+  a pen now reads "local termination unavailable", as on the other Piers,
+  instead of "local tablet termination unavailable".
+- Typed text (an input method, Characters or Paste as Keystrokes) on an
+  X11 desktop stops at once when someone at the desk switches to a text
+  console while it is being typed, instead of typing the rest at that
+  console's login prompt.
+- A sign-in disclaimer with a line break, including a final newline, or
+  another control character is refused when the Pier starts, with the
+  reason. Every Deck refused such a disclaimer, so no one could sign in.
+- With a sign-in disclaimer configured, a password sign-in is possible
+  while the Pier holds a session for its Deck's resume: the sign-in is
+  shown the current disclaimer and must acknowledge it, and may take the
+  held session over. Before, every sign-in was refused until the resume
+  window ended (180 s by default). A Deck older than this release is still
+  refused until then.
+
+- Match My Layout on an Xorg desktop no longer falls back to one picture
+  when the whole layout does not fit, for example four 2560-pixel-wide
+  displays on a desktop limited to 8192 pixels. The Pier serves your
+  primary display and as many of the others as fit, in your order, and
+  your Deck names every display left out. Wayland desktops are unchanged.
+- When the microphone helper fails or the microphone stream cannot recover,
+  the Deck now turns its microphone off. Before, the Deck ignored the
+  Pier's request and kept capturing until the session ended.
+- `arcen-pier probe-microphone` records the Deck's microphone as the
+  signed-in user's applications hear it and checks it for the headless
+  Deck smoke's test tone, as the Windows and macOS Piers already do. It
+  needs `parec` (PulseAudio utilities) and changes no device or default.
+
+### macOS Pier
+
+- `usb.native_tablet = "disabled"` in `pier.json` now turns Native tablet
+  off: a Deck that forwards its tablet is told the administrator turned it
+  off and uses Tablet support. Before, the setting was accepted and ignored.
+- When a Deck leaves a shown desk, giving the desk displays their own mirror
+  sets back is read back and made again up to three times. A give-back that
+  still fails no longer throws away the mirror sets kept for it: the lock
+  guard gives them back, as after an agent that died, before another Deck
+  can be served, and that recovery now also restores a desk display that
+  the Deck's departed display left mirroring nothing. Before, one failed
+  transaction (seen in the lab as `CGCompleteDisplayConfiguration` 1014)
+  was logged and the mirror sets were lost (A3-07).
+- A shown desk is arranged only once the mirror sets its displays had are
+  kept beside the attachment record, written whole; when they cannot be
+  written, the desk is left as it is and the Deck is still served. Before,
+  the write failure was only logged, and a recovery after the agent died
+  had no mirror set to give back (A3-06). The mirror sets kept and given
+  back are read when the desk is arranged, not before the Deck's hello: a
+  desk display a person took out of a mirror set during the sign-in is no
+  longer put back into it when the Deck leaves (A3-08).
+- Two user-activity declarations at the same moment (two passwords
+  submitted at the lock screen at once) renew one power assertion. Each
+  could read that none was held yet and ask for a new one, and only the
+  last one's id was renewed after that (A3-11).
+- With Match My Layout on a shown desk, input takes the displays' new places
+  after the desk is arranged only when every one of them reads back, read
+  again for up to a second. A display whose place did not read kept its place
+  from before the arrangement while the others moved, so its clicks landed on
+  the wrong screen; now the desk is given back to the places proved before
+  instead (A3-09).
+- A shown desk is arranged around the Deck only after the last step that
+  may still refuse the session (desk privacy, sound, the results the Deck is
+  sent). A refusal in between let the lock guard and the attachment record go
+  while the desk's displays still mirrored the Deck's primary, so an agent
+  that died before giving them back left nothing to restore a person's own
+  mirror set (A3-05).
+- A display removal that never finishes after a Deck leaves (the mirror watch
+  stuck in a display transaction) no longer keeps every later Deck out. After
+  30 s the agent is replaced as for any stuck hand-back step, its lock guard
+  still armed, and launchd starts a fresh one; a removal that finishes late
+  still holds the session slot until it does (A1-01).
+- A shown desk is arranged around the Deck (its displays mirroring the Deck's
+  primary) only once the lock guard is armed and the attachment recorded, not
+  during the sign-in. An agent that died between the two left a desk display
+  that mirrored another desk display with no recovery to give its mirror set
+  back; now nothing at the desk has changed by then. Without a record the
+  desk is left as it is (A1-03).
+- Match My Layout is served again. Its displays were refused before the hello
+  as "not read back as planned: … has no current mode", because macOS gives
+  the long-running agent no mode for a display made after it started. The
+  mode is now only logged, as v0.23.2 never read it; the displays' places
+  and extents are still read back and proved (#920).
+- Declaring user activity (a Deck arriving at sleeping displays, a password
+  submitted at the lock screen) now renews one power assertion instead of
+  adding one each time. With display sleep off, every one of them stayed
+  listed in `pmset -g assertions` for as long as the Pier ran (LF-708-07).
+- A sign-in refused before its password is proved, because it names another
+  account or no account, no longer tells the Deck who is signed in at the Mac:
+  it says only that another account is, the same for an account that does not
+  exist. The console owner is named only after the password is proved, as in
+  v0.23.2 (#921).
+- Match My Layout at the lock screen is served on the Mac's main display as it
+  is once the session slot is held, not looked up by the display ID read
+  before the sign-in. A Deck that reconnected while the leaving attachment's
+  panel was still main was refused with "the session's main display could not
+  be read" (A1-04).
+- A Deck that reconnects at once is served the Mac's main display as it is
+  once its session slot is held, not the leaving attachment's display read
+  before the sign-in, which failed with `capture_start_failed` (LF-M02).
+- A private desk is left as it is again, as in v0.23.2: it stays the main
+  display and dark, and the Pier no longer tries to make the Deck's display
+  main, which failed every private attachment after 3 s with an error
+  (LF-M01).
+- After an agent that arranged the desk dies, a desk display goes back into
+  the mirror set it had before the attachment (another desk display), not to
+  none: the arrangement keeps those mirror sets beside the attachment record
+  until it gives them back (F-03).
+- A display tear-down still running after the hand-back's 20 s wait now
+  keeps the session's admission until it finishes. Before, the next Deck could
+  be admitted and the late give-back overwrote its desk arrangement (F-02).
+- A shown desk whose attachment record cannot be written or read is served
+  again, as in v0.23.2: its lock guard arms and only locks, without reading
+  the record path. Every sign-in was refused as uncovered while the record
+  folder stayed unreadable. A private desk's guard still has to identify the
+  record before it arms (A1-06).
+- A lock guard started after its agent could not write the attachment record
+  now only locks: it no longer adopts a record already at that path, so it
+  never removes another attachment's record or releases a mirror set (F-06).
+- A private desk is no longer mirrored to the Deck's primary display when the
+  Deck's displays are arranged. The arrangement comes before desk privacy is
+  armed, so the mirror showed the session on the lit desk until then (F-01).
+  The Deck's primary is still the main display.
+- `remove_record` is `#[must_use]`, so the shared strict lint gate passes again.
+- A lock guard reads the record again right before removing it, never replaces a
+  held record it cannot read, is marked fired before its pipe closes, takes no
+  directory for a record. A desk whose ownership stays unknown is left dark: a
+  session that reads locked after Fast User Switching may not hold the console.
+- A lock guard notes its record's file when armed and reads nothing after its
+  agent dies before the first lock attempt, and a record it cannot read is
+  not taken for a newer attachment's: the desk's tables are kept and retried.
+- A required desk whose sidecar cannot be written is not recorded, a lock
+  guard gives nothing back to (and removes no record of) a newer attachment,
+  and a Deck leaving before its hello is reported locked only when confirmed.
+- After an agent dies, a `privacy.desk = "required"` desk stays dark through
+  an inconclusive console reading, a restarted agent keeps it required from
+  a sidecar beside the attachment record rather than the configuration it
+  reads now, and the
+  lock guard retries a give-back that left a display dark before it exits.
+- An agent whose watchdog thread cannot start now exits for launchd to
+  replace it before admitting a Deck, and a Deck that leaves before its
+  hello is locked out before anything is written to stdout.
+- A dead agent's lock guard (and a restarted agent) keeps a
+  `privacy.desk = "required"` desk dark until the session locks instead of
+  giving it back unlocked after 60 s, and a desk display whose darkened
+  table could not be read back is still verified, or keeps its saved
+  tables, on hand-back.
+- A hand-back step stuck for 30 s now replaces the agent with its lock
+  guard armed, which locks the session and gives the desk back; a failed
+  sound or microphone result is logged only after the hand-back.
+- A driver that binds later to one interface of a bridged HID device now
+  revokes every interface of it at once, before the session is told
+  (within 250 ms), and the child exits. Before, sibling interfaces kept
+  taking reports and a stalled session kept them alive.
+
+- A Match My Layout display that stays mirrored now refuses the layout by name (`display_mirrored`, also at capture start) instead of serving a smaller one, the mirror watch is stopped and joined before the desk is given back, and an unreadable display list refuses the desk arrangement instead of proving it empty (#842, #843).
+- A HID child no longer reports ready without its driver recheck and console
+  watch running, leaves on console loss without blocking on its notice, and
+  refuses a forwarded device whose drivers it could not read whole instead of
+  reading that as "no driver".
+- A Mac where someone once set the Arcen display to Mirror serves sessions
+  again: the Pier sets its own display back to Extended before capture and
+  whenever it is mirrored during a session, and a display it cannot set
+  back is named to the Deck (`display_mirrored`) instead of the generic
+  capture failure (#842).
+- With a physical display attached, the Deck's primary display is now the
+  Mac's main display while the Deck is connected (menu bar, Dock and new
+  windows appear on the Deck), and the physical display mirrors it: dark
+  with desk privacy on, lit with it off. The Mac's own arrangement comes
+  back when the Deck leaves (#843).
+- Double- and triple-clicks from a Deck reach applications as such. Each
+  posted press and release, and each drag, carries its click count, counted
+  with the Mac's own double-click speed; moving the pointer away or
+  changing modifier keys between presses starts a new click, as on a Mac,
+  and a drag with any button, a side button included, carries that
+  button's count. Before, every press reached applications as a single
+  click (#845).
+- Deciding whether to keep or renew the Pier's certificate now reads the
+  certificate, its ownership marker and its pin files only up to a size
+  limit, and only when each is a regular file. An oversized or unexpected
+  file stops the install or `new-host-cert` with that file named, instead
+  of being read whole or taken as a lost ownership claim.
+- A certificate or key path that names a FIFO is now refused as "not a
+  regular file" at once. Before, loading or reloading the TLS material
+  could wait forever for a writer.
+- The process that publishes a bridged tablet's or forwarded device's HID
+  devices now checks each device itself before it exists: only the kinds
+  the Pier publishes (pens and the tablet's own interfaces; game
+  controllers and vendor interfaces for a forwarded device), with the
+  usage its report descriptor declares, and only while the account it runs
+  as holds the console. It removes the devices if that account leaves the
+  console. Before, it published whatever the Pier's session handed it. A
+  tablet interface that holds a mouse inside its pen or vendor collection,
+  reports relative motion, or has pointer axes, a wheel or buttons outside
+  its pen collection, is no longer published either.
+- The process that publishes the Pier's virtual keyboard, pointer, tablet
+  and forwarded devices now publishes them only for a Deck the Pier service
+  handed to that desktop: a signed Pier's process started any other way
+  publishes nothing, and so does one that cannot verify its own signature.
+  The virtual keyboard and pointer also exist only while their desktop is
+  on the Mac's screen.
+- A Pier service that cannot verify its own signature now refuses to start.
+  Before, it read the failed check as a developer build and accepted any
+  agent started from the installed Agent Helper's path.
+- After publishing a tablet's or forwarded device's HID devices, the Pier
+  reads back what macOS made of each one and removes them all, before any
+  input reaches them, if macOS treats one as a mouse, keyboard or anything
+  else the Pier does not publish.
+- A Deck that connects while the Mac's displays are asleep is asked for its
+  password first; the displays wake only once the account is proved. Before,
+  any connection woke them, password or not. A Mac with no display that
+  wakes now refuses the Deck after its sign-in, saying it has no display it
+  can serve.
+- A session is refused, with a reason the Deck shows, when the Pier could
+  neither start the process that locks the session if the Pier stops nor
+  record the attachment for the next start. Before, the session was served
+  with nothing to lock it. The Windows Pier already refused it.
+- When the Pier cannot read whether the Mac's session is locked, it now
+  asks again and, if it still cannot tell, serves the Deck the lock screen
+  on the existing display instead of making new displays, which a locked
+  session would keep until it is unlocked. Once the session reads as
+  unlocked, the Deck moves to the desktop with its whole layout, as after a
+  sign-in at the lock screen.
+- A Deck connecting no longer makes the Pier check its microphone driver
+  on the thread that serves the other sessions: nothing is checked when the
+  microphone is turned off, the check runs beside the sessions, its answer
+  is reused for a few seconds, and a check that hangs counts as "no
+  microphone" after half a second.
+- A sign-in that lists more than 16 of the Deck's displays is refused as
+  malformed while it is read, and only the first 16 display refresh rates
+  are read. A Deck with up to 16 displays signs in as before.
+- When the Mac's Arcen microphone fails during a session, only the
+  microphone stops and the Deck turns it off; the session goes on. Before,
+  the whole session ended.
+- When the Deck's microphone fails or loses its permission during a
+  session, the Arcen microphone on the Mac now stops at once, as it does on
+  the other Piers.
+- When the Deck's microphone audio arrives badly out of order, the Pier
+  stops the microphone for the rest of the session, as the Linux Pier
+  already did, instead of carrying on from the out-of-order audio.
+- The Pier reads from the Mac's clipboard only what the session may send.
+  With images only, a copy that holds both text and an image is sent as
+  the image without its text being read; with clipboard set to receive
+  only, the Mac's clipboard is not read at all. An image copied on the Mac
+  is checked as a PNG before it is sent, as on the other Piers.
+- The installer replaces the Pier's TLS key when a person could once have
+  read it (a Mac an earlier build gave the support folder to). Each Deck
+  must then pin the Pier again, after checking that the certificate
+  SHA-256 it shows matches the one the installer printed.
+- An operator's own key and certificate are never replaced. If such a pair
+  could have been read, the install stops until it is removed, or replaced
+  and accepted with `arcen_accept_identity` (see `hosts/macos/PACKAGING.md`).
+- A password for another account than the one signed in at the Mac no
+  longer reaches that account's Arcen agent. The Pier refuses it before
+  checking it, with the same "someone else is signed in" message as
+  before, so the Deck now sees that message even when the password was
+  wrong. A Deck signing in as the account at the Mac, by its short name,
+  full name or another name the directory gives it, signs in as before.
+
+### macOS Pier (preview)
+
+- Desk privacy reads its input filter back every 100 ms and ends a `required` session (reports live input otherwise) when the window server keeps it disabled; a timed-out filter start is never joined and blocks further starts until it returns; a filter whose run-loop source cannot be made is refused instead of crashing; hand-back joins run off the agent's shared executor; kept display tables survive an unproved give-back; and the owner-death lock guard writes nothing to stderr until its lock is decided.
+- A Deck that leaves while its sound or microphone result is sent now locks
+  the session through the ordinary hand-back before desk privacy and the lock
+  guard are given up, the mirror watch starts only once nothing before the
+  stream can return, and a finished native job no longer waits for an
+  unrelated job that took its slot.
+- Desk privacy whose input filter does not start within two seconds is now
+  refused at once (`required`) instead of waiting for the stuck filter, and
+  a filter that starts late is removed at once (within about a quarter of a
+  second).
+- The process that publishes a bridged device's HID devices exits promptly
+  once the console leaves its account, even when the session has stopped
+  reading it, and no longer announces its devices ready when it could not
+  start that console watch. Before, a stalled session could keep the
+  devices alive, and a failed watch went unnoticed.
+- A forwarded USB device no longer waits forever for a transfer the Pier
+  could not pass to the Deck (its queue full, or the Deck's bulk lane not
+  back within five seconds): the Pier answers that transfer as failed, so
+  the device's driver tries again instead of the device going silent. The
+  answer waits until the queue has room, and a bridged tablet does not
+  count it as a tablet error, so a stalled lane no longer ends the tablet.
+- Match My Layout no longer refuses the session when macOS will not
+  create one of its displays. Once the failed displays are proved gone,
+  the Pier tries one smaller layout: all your displays except the one
+  macOS refused, or your primary display alone when macOS does not say
+  which one failed. Your Deck names every display left out. A display
+  whose HDR could not be proved still refuses the layout.
+- Match My Layout's displays are now read back from macOS before the
+  session starts: each must be on, at its planned size, and placed beside
+  your primary as your Deck will show it. A layout macOS does not keep is
+  not reported as served; the Pier tries your primary display alone, and
+  your Deck names the displays left out. Displays for a Deck monitor with
+  a scale other than 1x are now placed side by side at their full pixel
+  size, as the Deck is told, instead of at the Deck's own point positions,
+  where a scaled neighbour overlapped them.
+- If the helper that holds Match My Layout's displays reports a different
+  number of displays than were asked for, or the same display twice, the
+  Pier now treats that set as failed instead of serving a layout with
+  displays missing or repeated.
+
+### macOS Deck and Windows Deck
+
+- Both Decks now send the pen through one shared path, so the same pen
+  input reaches the Pier as the same messages from either Deck. While a pen
+  is in range, no window's mouse moves or presses the pointer; on a
+  two-display Mac Deck the second window's mouse used to slip between pen
+  samples and break pressure. A right or middle click that the tablet driver
+  sends as a plain mouse click is now the pen's button on the Mac, where it
+  was lost. When the Pier takes the pen as a mouse, the pen's right and
+  middle clicks work on both Decks and mean the same buttons on an older
+  Linux Pier. A pen mode change while the pen is in range releases it first,
+  and while the pen is held as a pen the wheel no longer scrolls (#948).
+- A Deck that reconnects to another host reads a local copy again when
+  another application held the clipboard at its first read. The look-again
+  budget spent on the previous host was carried over, so that copy was given
+  up at once and never sent (A1-08).
+- Neither Deck sends a read the clipboard changed under, however long it
+  keeps changing (it looks at it at most every two seconds, and sends it once
+  it holds still), and the Windows Deck no longer sends a host image back
+  when only its auxiliary `CF_DIBV5` copy failed to publish.
+- The Windows Deck, like the macOS Deck, no longer sends a copy mixed with
+  one made while it was reading it, and neither Deck skips a local copy made
+  just after it pasted a host item: the item is recognised by Arcen's origin
+  marker, not by the clipboard's change count after the write.
+- The macOS Deck no longer sends a copied image mixed with a copy made
+  while it was reading it, and no longer copies a whole large PNG or
+  converted TIFF before checking its size.
+- The Windows Deck's video decoder reuses its compressed-picture buffer
+  from picture to picture instead of allocating new ones for every
+  picture and slice, and an idle presenter no longer wakes 125 times a
+  second when it has nothing to report.
+- The Windows Deck's USB component runs forwarded-device transfers on a
+  few reused worker threads instead of starting a thread for each
+  transfer, and a waiting read no longer wakes 20 times a second; a
+  cancelled transfer is woken at once. Connecting to the component no
+  longer blocks one of the Deck's async workers while the pipe is busy.
+- A USB device you forward now reports how many bytes each write to it
+  took. Before, every write was reported as zero bytes, which some device
+  drivers on the Pier treat as a failed write. It needs a Pier of this
+  release; an older Pier gets the report it always did.
+- The macOS Deck's privileged USB helper no longer captures anything for a
+  connection that stays silent. Before, such a connection was given the
+  first attached tablet, the behaviour kept for Decks from before device
+  requests. The current Deck always names the device it wants; an older
+  Deck is now refused with a message to update it, unless the helper is
+  started with `--allow-unnamed-capture`. A program of the person at the
+  console that sends an explicit device request is still served: binding a
+  capture to the signed Deck is the next step.
+- The macOS Deck's privileged USB helper now captures a device only for
+  the signed Arcen Deck. Before, any program of the signed-in user could ask
+  it for a tablet. The Deck now proves itself to the helper through the
+  operating system's code signing. This helper refuses a Deck from before
+  this release; the Deck and its helper install together. A helper that
+  cannot verify its own signature captures nothing.
+- The macOS Deck's USB helper now releases the port rights and memory of an
+  identity proof the system delivered only in part, and never takes such a
+  message as a proof. Before, they stayed held by the helper.
+- The Windows Deck's USB service no longer treats a claim journal it
+  cannot read as an empty one. Before, giving a tablet back with such a
+  journal reported success and overwrote the only record of the driver to
+  put back. Now the journal is kept as it is, nothing is claimed or given
+  back against it, and the service says so until it is repaired or
+  removed. The journal is also written to disk before each driver change.
+- The Windows Deck's USB service no longer captures anything for a
+  connection that names no device; an older Deck is refused with a message
+  to update it, unless an administrator puts the file
+  `allow-unnamed-capture` in the component's folder. A signed service now
+  also serves only a Deck signed by the same publisher; Arcen's own
+  Windows builds are unsigned, so they still check the user and the
+  installed path only.
+- The Windows Deck's USB service no longer waits without limit for a Deck
+  that stalls while asking for a device, and a session that loses its
+  permission while the device is being taken gives it back at once. A Deck
+  that went away before asking is no longer treated as one that asked for
+  nothing.
+- A Deck makes no decoder for a picture larger than the one the Pier
+  negotiated for that display (beyond one block of alignment), and the
+  Windows Deck checks a stream against its colour contract before it
+  allocates anything for it. A faulty or hostile Pier can no longer make a
+  Deck reserve video memory for pictures it never agreed to.
+- A video stream whose header states an impossible bit depth or picture
+  order size is refused as malformed. Before, such a value could wrap
+  around and be read as a plausible one.
+- A host that keeps changing its audio stream while the Deck's audio
+  playback is busy no longer makes the Deck queue every change: only the
+  latest waits, with the audio that belongs to it.
+- When the connection stalls for more than two seconds, or more than 512
+  inputs wait, the Deck no longer replays the old keys and clicks once it
+  recovers: it drops them and releases every key and button held on the
+  host instead. The pointer keeps working on every display afterwards:
+  the Deck enters the display it is on again, so the host does not ignore
+  the next move or click.
+- A large image copied either way no longer holds up the session or the
+  Deck's window while it is checked: the check (a full decode of the
+  picture) runs beside them. An image copied on the Deck was decoded three
+  times on the macOS Deck's main thread and twice on the Windows Deck's
+  window; now it is decoded once, beside the window. The Windows Deck no
+  longer keeps the PC's clipboard open while it converts a copied bitmap.
+- An image pasted from the host is decoded once on the Windows Deck, beside
+  its window: the bitmap Windows applications read is made from the same
+  decode that checks the picture, instead of again on the Deck's window.
+- The Windows Deck no longer frees a session window's input while one of
+  its own calls is still using it. A window torn down from inside an input
+  call (a nested message, or a shell action run on the input) could
+  corrupt the Deck's memory and skipped releasing the keys held on the
+  host; now the input releases them exactly once, when that call ends.
+- The Deck refuses video for a display the host did not set up for the
+  session, and keeps the video waiting for all displays together within
+  one memory limit. Before, a host could make the Deck keep video in
+  memory for any number of displays while decoding fell behind.
+- A Deck whose connection could not open its session lane closes that
+  connection at once. Before, it could stay open, kept alive in the
+  background, after the Deck had reported the failure.
+- While video decoding falls behind, the Deck keeps only the host's newest
+  pointer position and holds back the host's cursor images and messages
+  within a limit, instead of queuing all of them in memory. A host that
+  keeps sending session messages the Deck cannot take in ends the session
+  with a message that says so.
+- Paste as Keystrokes on the macOS Deck no longer reads the Mac's
+  clipboard when the host's administrator does not allow its text, and a
+  host clipboard policy the Deck does not understand now refuses typed
+  paste instead of allowing it. A host that announces no policy (an older
+  Pier) still allows it.
+- When the host turns the clipboard off for the session, a copy that was
+  still being sent to it is dropped at once.
+- A Deck signing in to a Pier that holds a session for a resume shows the
+  Pier's sign-in disclaimer and acknowledges it, so it can sign in and take
+  the held session over (Linux and Windows Piers from this release).
+- Match My Layout no longer stops when a host offers fewer displays than
+  the Deck has. The Deck asks for its primary and then its other displays
+  in order, up to the host's limit, and the session's display note names
+  every display left out. A host that offers one display gets your primary
+  display as a one-display layout. The display note also no longer calls a
+  turned display "scaled" when the host serves it at exactly the size you
+  see. A strict smoke still fails a layout with displays left out unless
+  it is run with `--accept-host-layout`.
+- When a Linux Pier from 0.23.2 or earlier stops the microphone during a
+  session, the Deck now turns its microphone off instead of capturing until
+  the session ends.
+
 ## [0.23.2] — 2026-12-06
 
 A fix release. On a Windows Pier, Match My Layout works on two or more
@@ -2558,7 +3620,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.23.2...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/Aanerud/arcen_public/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/Aanerud/arcen_public/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/Aanerud/arcen_public/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/Aanerud/arcen_public/compare/v0.22.3...v0.23.0

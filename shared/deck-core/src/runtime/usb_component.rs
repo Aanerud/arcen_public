@@ -18,7 +18,7 @@ use arcen_protocol::messages::{UsbHardDeviceMsg, UsbHidReportDescriptorMsg};
 use arcen_protocol::{UsbUrbSubmitHeader, encode_usb_urb_cancel, encode_usb_urb_submit};
 use arcen_usb_bridge::component_ipc::{
     self, CaptureKind, CaptureRequest, ComponentInfo, TAG_CANCEL, TAG_COMPLETE, TAG_ERROR,
-    TAG_HELD, TAG_HELLO, TAG_HOLD, TAG_INFO, TAG_SELECT, TAG_SUBMIT,
+    TAG_HELD, TAG_HELLO, TAG_HOLD, TAG_INFO, TAG_OUT_WRITTEN, TAG_PROVE, TAG_SELECT, TAG_SUBMIT,
 };
 use arcen_usb_bridge::{AttachmentGeneration, UrbId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -42,6 +42,13 @@ pub const COMPONENT_OUTDATED: &str =
 /// How long [`ComponentClient::hold`] waits for the component's answer.
 pub const HOLD_WAIT: Duration = Duration::from_secs(3);
 
+/// Proves this Deck's identity for a component's [`TAG_PROVE`] nonce
+/// (macOS: a Mach message the helper checks; #712 R5-09). Returns once the
+/// proof is sent; the component decides.
+pub type ComponentProver = std::sync::Arc<
+    dyn Fn([u8; component_ipc::PROOF_NONCE_BYTES]) -> Result<(), String> + Send + Sync,
+>;
+
 /// One connected component session: the tablet stays captured until it is
 /// dropped or [`ComponentClient::shutdown`].
 pub struct ComponentClient<S> {
@@ -58,6 +65,9 @@ pub struct ComponentClient<S> {
     rx: Vec<u8>,
     /// What the component said in its info frame.
     info: Option<ComponentInfo>,
+    /// The OUT written count ([`TAG_OUT_WRITTEN`]) for the completion that
+    /// follows it; in the struct for the same reason as `rx`.
+    written: Option<Vec<u8>>,
 }
 
 impl<S> std::fmt::Debug for ComponentClient<S> {
@@ -82,9 +92,43 @@ where
     ///
     /// The component refused (its own reason), went away, or sent a
     /// malformed hello.
-    pub async fn handshake(mut stream: S, peer: &'static str) -> Result<Self, String> {
+    pub async fn handshake(stream: S, peer: &'static str) -> Result<Self, String> {
+        Self::handshake_proving(stream, peer, None).await
+    }
+
+    /// [`Self::handshake`], answering a component's [`TAG_PROVE`] with
+    /// `prover`. Without one, a component that asks for a proof ends the
+    /// handshake.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::handshake`]; or the proof could not be given.
+    pub async fn handshake_proving(
+        mut stream: S,
+        peer: &'static str,
+        prover: Option<&ComponentProver>,
+    ) -> Result<Self, String> {
         let mut rx = Vec::new();
-        let (tag, payload) = read_frame(&mut stream, &mut rx, peer).await?;
+        let mut answered_proof = false;
+        let (tag, payload) = loop {
+            let (tag, payload) = read_frame(&mut stream, &mut rx, peer).await?;
+            if tag != TAG_PROVE {
+                break (tag, payload);
+            }
+            // One proof per connection, and only with a prover.
+            if answered_proof {
+                return Err(format!("{peer} asked for a second identity proof"));
+            }
+            let Some(prover) = prover else {
+                return Err(format!(
+                    "{peer} asks for a proof of this Deck's identity that this Deck cannot give"
+                ));
+            };
+            let nonce = component_ipc::decode_prove(&payload)
+                .ok_or_else(|| format!("{peer} sent a malformed identity proof request"))?;
+            prover(nonce).map_err(|error| format!("prove this Deck to the {peer}: {error}"))?;
+            answered_proof = true;
+        };
         match tag {
             TAG_HELLO => {}
             TAG_ERROR => {
@@ -104,6 +148,7 @@ where
             device,
             rx,
             info,
+            written: None,
         };
         client.device.serial_number = client.info.as_ref().and_then(|info| info.serial.clone());
         Ok(client)
@@ -122,9 +167,24 @@ where
     /// device that is not the one asked for (given back at once); or the
     /// handshake's error.
     pub async fn request(
+        stream: S,
+        peer: &'static str,
+        request: &CaptureRequest,
+    ) -> Result<Self, String> {
+        Self::request_proving(stream, peer, request, None).await
+    }
+
+    /// [`Self::request`], answering a component's [`TAG_PROVE`] with
+    /// `prover`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::request`].
+    pub async fn request_proving(
         mut stream: S,
         peer: &'static str,
         request: &CaptureRequest,
+        prover: Option<&ComponentProver>,
     ) -> Result<Self, String> {
         write_frame(
             &mut stream,
@@ -133,13 +193,15 @@ where
             peer,
         )
         .await?;
-        let client = Self::handshake(stream, peer).await.map_err(|error| {
-            // Keep the component's own `in use:` refusal recognisable.
-            error
-                .strip_prefix(&format!("{peer} refused: "))
-                .filter(|reason| reason.starts_with(component_ipc::IN_USE_PREFIX))
-                .map_or(error.clone(), str::to_owned)
-        })?;
+        let client = Self::handshake_proving(stream, peer, prover)
+            .await
+            .map_err(|error| {
+                // Keep the component's own `in use:` refusal recognisable.
+                error
+                    .strip_prefix(&format!("{peer} refused: "))
+                    .filter(|reason| reason.starts_with(component_ipc::IN_USE_PREFIX))
+                    .map_or(error.clone(), str::to_owned)
+            })?;
         if !client.info.as_ref().is_some_and(|info| info.select) {
             client.shutdown().await;
             return Err(COMPONENT_OUTDATED.to_owned());
@@ -183,6 +245,7 @@ where
             return false;
         }
         let peer = self.peer;
+        self.written = None;
         let wait = async {
             loop {
                 match take_frame(&mut self.rx, peer)? {
@@ -263,7 +326,20 @@ where
             // single read can deliver several frames.
             if let Some((tag, payload)) = take_frame(&mut self.rx, self.peer)? {
                 match tag {
-                    TAG_COMPLETE => return Ok(payload),
+                    TAG_COMPLETE => {
+                        return Ok(match self.written.take() {
+                            Some(written) => {
+                                arcen_protocol::wire::usb_urb_out_written_merge(&written, payload)
+                            }
+                            None => payload,
+                        });
+                    }
+                    // Kept for the completion of the same URB that follows.
+                    TAG_OUT_WRITTEN
+                        if payload.len() == arcen_protocol::USB_URB_COMPLETE_HEADER_SIZE =>
+                    {
+                        self.written = Some(payload);
+                    }
                     TAG_ERROR => {
                         return Err(format!(
                             "{} error: {}",
@@ -354,7 +430,7 @@ where
 /// As [`ComponentClient::request`]; for another device from an older
 /// component, [`crate::session_devices::CAPTURE_UNSUPPORTED`].
 pub async fn open_component<S, F, Fut>(
-    mut open: F,
+    open: F,
     peer: &'static str,
     request: &CaptureRequest,
 ) -> Result<ComponentClient<S>, String>
@@ -363,7 +439,27 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<S, String>>,
 {
-    match ComponentClient::request(open().await?, peer, request).await {
+    open_component_proving(open, peer, request, None).await
+}
+
+/// [`open_component`], answering a component's [`TAG_PROVE`] with `prover`
+/// (#712 R5-09).
+///
+/// # Errors
+///
+/// As [`open_component`].
+pub async fn open_component_proving<S, F, Fut>(
+    mut open: F,
+    peer: &'static str,
+    request: &CaptureRequest,
+    prover: Option<ComponentProver>,
+) -> Result<ComponentClient<S>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<S, String>>,
+{
+    match ComponentClient::request_proving(open().await?, peer, request, prover.as_ref()).await {
         Err(error) if error == COMPONENT_OUTDATED => {
             tracing::warn!(
                 target: crate::log_target::USB,
@@ -373,7 +469,8 @@ where
             if request.kind == CaptureKind::Device {
                 return Err(crate::session_devices::CAPTURE_UNSUPPORTED.to_owned());
             }
-            let legacy = ComponentClient::handshake(open().await?, peer).await?;
+            let legacy =
+                ComponentClient::handshake_proving(open().await?, peer, prover.as_ref()).await?;
             let device = legacy.device();
             // An older component reports no serial number: the ids decide.
             if request.names_reported(device.vendor_id, device.product_id, device.serial()) {
@@ -612,6 +709,51 @@ mod tests {
         );
     }
 
+    /// A component that asks for an identity proof gets the nonce proved
+    /// once, then the handshake goes on; a Deck without a prover, or a
+    /// second request, ends it (#712 R5-09).
+    #[tokio::test]
+    async fn a_proof_request_is_answered_once_by_the_prover_and_refused_without_one() {
+        let nonce = [9_u8; component_ipc::PROOF_NONCE_BYTES];
+        let mut sent = wire(TAG_PROVE, &component_ipc::encode_prove(nonce));
+        sent.extend(wire(TAG_HELLO, &IDENTITY));
+        sent.extend(wire(TAG_INFO, b"backend=iousbhost"));
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        let prover: ComponentProver = std::sync::Arc::new(move |nonce| {
+            record.lock().unwrap().push(nonce);
+            Ok(())
+        });
+        let (mut component, deck) = duplex(64 * 1024);
+        component.write_all(&sent).await.expect("write");
+        let client = ComponentClient::handshake_proving(deck, PEER, Some(&prover))
+            .await
+            .expect("proved, then the hello");
+        assert_eq!(client.device().product_id, 0x0317);
+        assert_eq!(*seen.lock().unwrap(), vec![nonce]);
+
+        let (refused, _component) = connected(&sent).await;
+        assert!(
+            refused.expect_err("no prover").contains("cannot give"),
+            "a Deck without a prover ends the handshake"
+        );
+
+        let mut twice = wire(TAG_PROVE, &component_ipc::encode_prove(nonce));
+        twice.extend(wire(TAG_PROVE, &component_ipc::encode_prove(nonce)));
+        let (mut component, deck) = duplex(64 * 1024);
+        component.write_all(&twice).await.expect("write");
+        let second = ComponentClient::handshake_proving(deck, PEER, Some(&prover)).await;
+        assert!(second.expect_err("second proof").contains("second"));
+
+        let failing: ComponentProver =
+            std::sync::Arc::new(|_| Err("the helper's Mach service is absent".to_owned()));
+        let (mut component, deck) = duplex(64 * 1024);
+        component.write_all(&sent).await.expect("write");
+        let failed = ComponentClient::handshake_proving(deck, PEER, Some(&failing)).await;
+        assert!(failed.expect_err("failed proof").contains("absent"));
+    }
+
     #[tokio::test]
     async fn a_hostile_header_after_the_hello_stops_the_info_wait_at_once() {
         let mut sent = wire(TAG_HELLO, &IDENTITY);
@@ -666,6 +808,65 @@ mod tests {
             client.next_completion().await.expect("completion"),
             b"pen-report"
         );
+    }
+
+    /// #718 R1-05, both directions. A current component sends an OUT
+    /// transfer's written count before its plain completion. A current Deck
+    /// forwards the count to a Pier that reads it, and the plain completion
+    /// (byte for byte what a Deck sent before) to an older Pier. A count for
+    /// another URB, or one left over from a held device, is never used.
+    #[tokio::test]
+    async fn a_written_count_reaches_a_pier_that_reads_it_and_no_other() {
+        use crate::runtime::usb::UsbDevices;
+        use arcen_protocol::wire::{
+            encode_usb_urb_out_written, usb_urb_completion_has_out_written,
+        };
+        use arcen_protocol::{
+            UsbUrbCompletionHeader, decode_usb_urb_complete, encode_usb_urb_complete,
+        };
+        use arcen_usb_bridge::UrbStatus;
+        use std::num::{NonZeroU32, NonZeroU64};
+        let header = |urb: u32, actual_length: u32| UsbUrbCompletionHeader {
+            generation: AttachmentGeneration::new(NonZeroU64::new(5).expect("non-zero")),
+            urb_id: UrbId::new(NonZeroU32::new(urb).expect("non-zero")),
+            status: UrbStatus::Success,
+            actual_length,
+        };
+        let plain = |urb: u32| encode_usb_urb_complete(header(urb, 0), &[]).expect("encodes");
+        let written = |urb: u32| encode_usb_urb_out_written(header(urb, 7)).expect("encodes");
+        let component_sends = || {
+            let mut sent = wire(TAG_HELLO, &IDENTITY);
+            sent.extend(wire(TAG_OUT_WRITTEN, &written(3)));
+            sent.extend(wire(TAG_COMPLETE, &plain(3)));
+            // A count for URB 4 before URB 5's completion is ignored.
+            sent.extend(wire(TAG_OUT_WRITTEN, &written(4)));
+            sent.extend(wire(TAG_COMPLETE, &plain(5)));
+            sent
+        };
+        for (reads_it, expected_three) in [(true, written(3)), (false, plain(3))] {
+            let (client, _component) = connected(&component_sends()).await;
+            let mut devices = UsbDevices::new(false).with_out_written(reads_it);
+            devices.insert_hello(Box::new(client.expect("handshake")));
+            let first = devices.next_completion().await.expect("completion");
+            assert_eq!(first, expected_three, "Pier reads counts: {reads_it}");
+            let (decoded, payload) = decode_usb_urb_complete(&first).expect("decodes");
+            assert!(payload.is_empty());
+            assert_eq!(decoded.actual_length, if reads_it { 7 } else { 0 });
+            assert_eq!(
+                devices.next_completion().await.expect("completion"),
+                plain(5)
+            );
+        }
+
+        // An older component sends no count: its completions pass through.
+        let mut sent = wire(TAG_HELLO, &IDENTITY);
+        sent.extend(wire(TAG_COMPLETE, &plain(3)));
+        let (client, _component) = connected(&sent).await;
+        let mut devices = UsbDevices::new(false).with_out_written(true);
+        devices.insert_hello(Box::new(client.expect("handshake")));
+        let only = devices.next_completion().await.expect("completion");
+        assert_eq!(only, plain(3));
+        assert!(!usb_urb_completion_has_out_written(&only));
     }
 
     #[tokio::test]

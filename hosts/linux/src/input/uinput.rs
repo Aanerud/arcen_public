@@ -88,6 +88,28 @@ fn switches_terminal(held: &HashSet<u16>, code: u16) -> bool {
         && ALT.iter().any(|key| held.contains(key))
 }
 
+#[cfg(test)]
+impl InputController {
+    /// Records a held left button and a pen tip down without writing
+    /// anything, as a lapse would leave them.
+    pub(crate) fn hold_button_and_pen_for_test(&mut self) {
+        self.held_buttons.insert(KeyCode::BTN_LEFT.0);
+        self.pen_state = PenToolState {
+            tool: Some(PenToolMsg::Tip),
+            touching: true,
+            ..PenToolState::default()
+        };
+    }
+
+    /// Whether a button and the pen's state are still held.
+    pub(crate) fn held_button_and_pen_for_test(&self) -> (bool, bool) {
+        (
+            !self.held_buttons.is_empty(),
+            self.pen_state != PenToolState::default(),
+        )
+    }
+}
+
 pub struct InputController {
     absolute_device: GatedDevice,
     relative_device: GatedDevice,
@@ -98,6 +120,9 @@ pub struct InputController {
     // mouse pointer is expected. `None` when the probe/create attempt in
     // `new` failed; mouse/keyboard stay fully usable in that case.
     tablet_device: Option<GatedDevice>,
+    identity: SessionInputIdentity,
+    /// Least device pressure the X server's libinput takes as contact.
+    pen_libinput_contact_floor: i32,
     width: u32,
     height: u32,
     region_input: Option<RegionInputAdapter>,
@@ -118,9 +143,11 @@ pub struct InputController {
     /// Committed text, typed through this keyboard on the session's own X
     /// server; `None` until attached (or when it could not connect).
     x11_text: Option<Box<super::x11_text::X11Text>>,
-    /// The X display (and its authority file) committed text was attached
-    /// to, kept even when that failed: teardown turns the devices off there.
-    x_target: Option<(String, Option<std::path::PathBuf>)>,
+    /// The X display (and its authority file and user) committed text was
+    /// attached to, kept even when that failed: teardown turns the devices
+    /// off there, over a connection of its own (sharing committed text's
+    /// lock could hang teardown on a hung server).
+    x_target: Option<crate::session::console::SessionDisplay>,
     /// Refuses key presses while the kernel's console would read them.
     console: super::console_guard::ConsoleGuard,
     /// Text results for the Deck: the sender, and the receiver until the
@@ -267,6 +294,8 @@ impl InputController {
                 relative_device: GatedDevice::new(relative_device, VirtualInputRole::Relative),
                 tablet_device: tablet_device
                     .map(|device| GatedDevice::new(device, VirtualInputRole::TabletPen)),
+                identity,
+                pen_libinput_contact_floor: pen::XORG_TABLET_CONTACT_FLOOR,
                 width,
                 height,
                 region_input,
@@ -419,7 +448,7 @@ impl InputController {
     /// Releases every held tablet-tool bit (proximity/touch/buttons) on the
     /// separate pen device, if one was created. Idempotent: a no-op when
     /// nothing is currently held or the pen backend is unavailable.
-    fn reset_pen_held(&mut self) -> Result<(), InputError> {
+    pub(crate) fn reset_pen_held(&mut self) -> Result<(), InputError> {
         let codes = self.pen_state.held_codes();
         if let Some(tablet_device) = self.tablet_device.as_mut() {
             if !codes.is_empty() {
@@ -655,7 +684,7 @@ impl InputController {
             message,
             self.width,
             self.height,
-            pen::XORG_TABLET_CONTACT_FLOOR,
+            self.pen_libinput_contact_floor,
         );
         let (edges, new_state) = pen::plan_pen_edges(self.pen_state, message);
         self.inject_pen(PenInjection {
@@ -683,7 +712,7 @@ impl InputController {
             &mapped.sample,
             mapped.position.x,
             mapped.position.y,
-            pen::XORG_TABLET_CONTACT_FLOOR,
+            self.pen_libinput_contact_floor,
         );
         self.pen_buttons.observe(
             mapped.sample.buttons,
@@ -873,6 +902,9 @@ impl InputController {
         if let Some(device) = self.tablet_device.as_mut() {
             device.gate = Some(Arc::clone(gate));
         }
+        // A joined console's X server reads no Arcen libinput quirk.
+        self.pen_libinput_contact_floor =
+            arcen_input::virtual_device::x_server_contact_floor(true, pen::PRESSURE_MAX);
     }
 
     /// Whether a real tablet-tool device can deliver the advertised pen axes.
@@ -925,6 +957,18 @@ impl InputController {
         true
     }
 
+    /// Makes the tablet-tool device anew after [`Self::release_tablet_device`],
+    /// behind the gate the other devices pass: a joined console's pen is
+    /// admitted only once its own proof holds.
+    pub fn restore_tablet_device(&mut self) -> Result<(), InputError> {
+        let device = build_tablet_device(self.width, self.height, self.identity)?;
+        let mut device = GatedDevice::new(device, VirtualInputRole::TabletPen);
+        device.gate.clone_from(&self.absolute_device.gate);
+        self.tablet_device = Some(device);
+        self.pen_proximity_timeout = Default::default();
+        Ok(())
+    }
+
     /// Whether this attachment owns the shared region-to-Xorg adapter.
     ///
     /// This is runtime truth used by `ServerHello` and by the control
@@ -934,24 +978,20 @@ impl InputController {
         self.region_input.is_some()
     }
 
-    /// Connects committed text to the session's X server (`display`, with
-    /// the `xauthority` cookie), so the hello can offer it.
+    /// Connects committed text to the session's X server (`target`, opened
+    /// through the proving connector), so the hello can offer it.
     ///
     /// # Errors
     ///
     /// When the X server cannot be reached; the session then types key
     /// positions only, as before.
-    pub fn attach_x11_text(
+    pub(crate) fn attach_x11_text(
         &mut self,
-        display: &str,
-        xauthority: Option<&std::path::Path>,
+        target: crate::session::console::SessionDisplay,
     ) -> Result<(), String> {
-        self.x_target = Some((
-            display.to_owned(),
-            xauthority.map(std::path::Path::to_path_buf),
-        ));
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
-        let text = super::x11_text::X11Text::connect(display, xauthority, sender.clone())?;
+        let target = self.x_target.insert(target);
+        let text = super::x11_text::X11Text::connect(target, sender.clone())?;
         // The X server's Caps Lock outlives a connection (a reattached
         // desktop, a joined console's desk): start from it, not from off.
         if let Some(sample) = text.caps_sample() {
@@ -1002,30 +1042,34 @@ impl InputController {
         };
         let keys_held = !self.keyboard.held.is_empty();
         let device = &mut self.absolute_device;
-        // Keys this commit pressed and has not let go yet, and whether the
-        // gate refused an edge: a joined console's terminal can leave the
-        // front while a long commit is typed.
-        let mut down: HashSet<u16> = HashSet::new();
-        let mut refused = false;
-        let mut caps_presses = 0_u32;
-        let mut emit = |(code, pressed): super::x11_text::KeyEdge| match device
-            .emit(&[InputEvent::new(EventType::KEY.0, code, i32::from(pressed))])
-        {
-            Ok(()) => {
-                if pressed {
-                    down.insert(code);
-                    caps_presses += u32::from(code == LOCK_CODES[0]);
-                } else {
-                    down.remove(&code);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                refused |= matches!(error, InputError::NotConfined);
-                Err(error.to_string())
-            }
+        let stats = &self.stats;
+        // Keys this commit pressed and has not let go yet, and whether an
+        // edge was refused: a joined console's gate can shut, or someone at
+        // the desk can switch to a text console, while a long commit is
+        // typed. The console is read at every press, not once per commit.
+        let mut keys = CommitKeys::new(&mut self.console, |(code, pressed)| {
+            device.emit(&[InputEvent::new(EventType::KEY.0, code, i32::from(pressed))])
+        });
+        let mut emit = |edge: super::x11_text::KeyEdge| {
+            keys.edge(edge, super::console_guard::console_keyboard)
         };
         let typed = text.type_text(&message.text, keys_held, &mut emit);
+        // The console in front reads keyboards now, and its shift state is
+        // shared by every keyboard: let go at once what the commit holds,
+        // never leave a Shift or AltGr held for the desk.
+        if keys.console_refused {
+            keys.release_down();
+        }
+        let CommitKeys {
+            down,
+            refused,
+            console_refused,
+            caps_presses,
+            ..
+        } = keys;
+        if console_refused {
+            stats.console_refused.fetch_add(1, Ordering::Relaxed);
+        }
         let interrupted = typed.is_err() && refused;
         // A Caps Lock the commit turned off and could not turn on again is
         // known as off, so the next key event's lock states set it.
@@ -1037,10 +1081,17 @@ impl InputController {
                 .wrote(std::time::Instant::now(), keyboard.locks[0]);
         }
         if interrupted {
-            // Not an X server that went away: committed text stays, and the
-            // keys left down are released with the rest once input resumes
-            // (a Caps Lock among them restarts the settle window then).
+            // Not an X server that went away: committed text stays. A key the
+            // commit could not let go (a shut gate) is released with the rest
+            // once input resumes (a Caps Lock among them restarts the settle
+            // window then).
             keyboard.held.extend(down);
+            if console_refused {
+                // Refusing started inside the commit: every key the Deck
+                // holds is let go now, as when refusing starts between key
+                // messages (`admit_keys`).
+                let _ = self.reset_keyboard_held();
+            }
             return Err(InputError::NotConfined);
         }
         let report = match typed {
@@ -1367,7 +1418,7 @@ impl InputController {
     /// with it. Turned off first, the last one off unregisters the
     /// descriptor itself and destroying them moves nothing.
     fn turn_off_in_x(&mut self) {
-        let Some((display, xauthority)) = x_turn_off_target(self.x_target.as_ref()) else {
+        let Some(target) = self.x_target.as_ref() else {
             return;
         };
         let mut nodes = Vec::new();
@@ -1387,7 +1438,7 @@ impl InputController {
                 );
             }
         }
-        match super::x11_text::turn_off_devices(display, xauthority, nodes, X_TURN_OFF_BUDGET) {
+        match super::x11_text::turn_off_devices(target, nodes, X_TURN_OFF_BUDGET) {
             Ok(devices) => tracing::info!(
                 target: "input",
                 devices,
@@ -1402,15 +1453,84 @@ impl InputController {
     }
 }
 
-/// The X server teardown turns the devices off in: the display (and its
-/// authority file) committed text was attached to, reached over a
-/// connection of its own whether or not committed text is still attached
-/// (sharing its lock could hang teardown on a hung server); none when this
-/// session never named an X display.
-fn x_turn_off_target(
-    target: Option<&(String, Option<std::path::PathBuf>)>,
-) -> Option<(&str, Option<&std::path::Path>)> {
-    target.map(|(display, xauthority)| (display.as_str(), xauthority.as_deref()))
+/// Committed text's key edges on their way to the session's keyboard
+/// (R3-03, #713). Before every press the foreground console is read again:
+/// a commit is long enough for someone at the desk to switch to a text
+/// console, whose login prompt would read the rest. The first refused press
+/// interrupts the commit and nothing more is pressed; releases still go out,
+/// and every key the commit still holds is let go at once
+/// ([`Self::release_down`]), as when key input stops
+/// ([`super::console_guard`]): the console's shift state is shared by all
+/// keyboards. A key a shut device gate kept down is handed back for the
+/// keyboard's own release once input resumes.
+struct CommitKeys<'a, E> {
+    console: &'a mut super::console_guard::ConsoleGuard,
+    emit: E,
+    down: HashSet<u16>,
+    /// An edge was refused (the console, or the device's own gate).
+    refused: bool,
+    /// The console refused a press.
+    console_refused: bool,
+    caps_presses: u32,
+}
+
+impl<'a, E> CommitKeys<'a, E>
+where
+    E: FnMut(super::x11_text::KeyEdge) -> Result<(), InputError>,
+{
+    fn new(console: &'a mut super::console_guard::ConsoleGuard, emit: E) -> Self {
+        Self {
+            console,
+            emit,
+            down: HashSet::new(),
+            refused: false,
+            console_refused: false,
+            caps_presses: 0,
+        }
+    }
+
+    /// Releases every key the commit still holds, whatever the console:
+    /// a release types nothing. A key whose release fails stays in `down`.
+    fn release_down(&mut self) {
+        let mut down = std::mem::take(&mut self.down)
+            .into_iter()
+            .collect::<Vec<_>>();
+        down.sort_unstable();
+        for code in down {
+            if (self.emit)((code, false)).is_err() {
+                self.down.insert(code);
+            }
+        }
+    }
+
+    fn edge(
+        &mut self,
+        (code, pressed): super::x11_text::KeyEdge,
+        console: impl FnOnce() -> super::console_guard::ConsoleKeyboard,
+    ) -> Result<(), String> {
+        if pressed && (self.refused || !self.console.admit_with(console())) {
+            self.refused = true;
+            self.console_refused = true;
+            return Err(
+                "key input refused: the foreground virtual terminal reads keyboards".into(),
+            );
+        }
+        match (self.emit)((code, pressed)) {
+            Ok(()) => {
+                if pressed {
+                    self.down.insert(code);
+                    self.caps_presses += u32::from(code == LOCK_CODES[0]);
+                } else {
+                    self.down.remove(&code);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.refused |= matches!(error, InputError::NotConfined);
+                Err(error.to_string())
+            }
+        }
+    }
 }
 
 /// Builds the separate virtual tablet-tool device: a distinct kernel device
@@ -1550,20 +1670,42 @@ fn relative_motion_events(dx: i32, dy: i32) -> [InputEvent; 2] {
 mod tests {
     use super::*;
 
+    /// R3-03 (#713): committed text reads the console at every press. A
+    /// switch to a text console between two edges stops the commit at the
+    /// next press; nothing more is pressed, the releases of keys already
+    /// down still go out, and nothing the commit pressed stays held. This
+    /// holds for a borrowed key's edges as for a layout key's.
     #[test]
-    fn teardown_reaches_the_display_committed_text_was_attached_to() {
-        let target = (
-            ":7".to_owned(),
-            Some(std::path::PathBuf::from("/run/arcen/sessions/7/Xauthority")),
-        );
-        assert_eq!(
-            x_turn_off_target(Some(&target)),
-            Some((
-                ":7",
-                Some(std::path::Path::new("/run/arcen/sessions/7/Xauthority"))
-            ))
-        );
-        assert_eq!(x_turn_off_target(None), None);
+    fn a_commit_stops_pressing_once_the_console_reads_keyboards() {
+        use super::super::console_guard::{ConsoleGuard, ConsoleKeyboard};
+        const SHIFT: u16 = 42;
+        const A: u16 = 30;
+        const BORROWED: u16 = 183;
+        let mut guard = ConsoleGuard::default();
+        let mut sent = Vec::new();
+        let mut keys = CommitKeys::new(&mut guard, |edge| {
+            sent.push(edge);
+            Ok(())
+        });
+        let off = || ConsoleKeyboard::Off;
+        let text = || ConsoleKeyboard::Reads(3);
+        // Shift+a, then the desk switches to a text console.
+        assert!(keys.edge((SHIFT, true), off).is_ok());
+        assert!(keys.edge((A, true), off).is_ok());
+        assert!(keys.edge((A, false), text).is_ok(), "a release goes out");
+        assert!(keys.edge((BORROWED, true), text).is_err());
+        // Back at the session's terminal mid-commit: the commit stays
+        // interrupted, its remaining presses are not typed.
+        assert!(keys.edge((A, true), off).is_err());
+        // The interrupted commit lets go of everything it still holds, so
+        // no Shift stays held in the console's shared shift state.
+        assert!(keys.console_refused);
+        keys.release_down();
+        let CommitKeys { down, refused, .. } = keys;
+        assert!(refused);
+        assert!(down.is_empty(), "{down:?} left held");
+        assert_eq!(sent, [(SHIFT, true), (A, true), (A, false), (SHIFT, false)]);
+        assert!(guard.refusing());
     }
 
     #[test]
@@ -1797,6 +1939,12 @@ mod tests {
         assert!(!controller.release_tablet_device());
         assert_eq!(input.pen_capabilities(), PenCapabilityTruth::UNAVAILABLE);
         assert!(!input.pen_available());
+        // A joined console's withdrawn pen is made anew (#949).
+        let super::super::PierInput::Uinput(controller) = &mut input else {
+            unreachable!("constructed uinput above");
+        };
+        controller.restore_tablet_device().expect("made anew");
+        assert!(input.pen_available());
     }
 
     /// Proves this module's portable, evdev-independent `pen::BTN_*`

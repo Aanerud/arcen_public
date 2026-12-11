@@ -10,8 +10,25 @@
 //! planned ([`arcen_usb_bridge::HidHostAdapter`]), hands every input report it
 //! is given to its device, and passes the host's get/set report calls back
 //! to the session, which turns them into USB control transfers on the bridged
-//! device. It owns the devices and nothing else: the plan, the policy and the
-//! network stay in the session.
+//! device. It owns the devices and nothing else: the plan and the network
+//! stay in the session. It checks the plan itself before publishing
+//! ([`admit_plan`], #712 R5-08): it, not the session, holds the right to
+//! publish a system-wide device, so every device must pass the publish
+//! policy of its mode, with the primary usage its descriptor declares, and
+//! only while this account holds the console (`watch_console` ends it
+//! when the account leaves). A release-signed child also publishes only
+//! with a grant the Pier service issued for a live attachment of its
+//! account, proven over Mach before any device exists
+//! ([`crate::hid_grant`], #777).
+//!
+//! After creating its devices, and before it sends `Ready` or reads a
+//! report, it reads back what macOS named each one (the registry's
+//! `PrimaryUsagePage`/`PrimaryUsage` and `DeviceUsagePairs`) and withdraws
+//! them all when one is a mouse, a keyboard, or anything else outside its
+//! mode's policy (shared [`arcen_usb_bridge::published_naming_verdict`],
+//! #785): the descriptor rules decide what macOS will make of a device,
+//! and this checks what it did. Every device's serial number carries this
+//! child's random nonce ([`unique_serial`]), so it reads its own.
 //!
 //! When its input closes — the session ended, the agent exited or crashed —
 //! it cancels every device and exits; the kernel removes a device with the
@@ -27,7 +44,8 @@
 //! `Refused`. It sends `Ready` only once every device is kept, the session
 //! starts reading the device's input only after `Ready`, and every report
 //! still passes the gate. While the devices exist it reads again every
-//! [`DRIVER_RECHECK`]; a driver that binds later stops them at once.
+//! [`DRIVER_RECHECK`]; a driver that binds later to any interface revokes
+//! every device at once, and the child tells the session and exits.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -37,11 +55,15 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use arcen_session::agent_relay::ConsoleHolder;
 use arcen_usb_bridge::hid_device_ipc::HidDeviceFrame;
 use arcen_usb_bridge::{
-    BridgedHidDevice, DriverGate, DriverRead, DriverVerdict, HID_HOST_CONTROL_DEADLINE, HeldReport,
-    MAX_INTERFACES,
+    BridgedHidDevice, DriverGate, DriverRead, DriverVerdict, ForwardRoute,
+    HID_HOST_CONTROL_DEADLINE, HeldReport, HidPublishPolicy, MAX_INTERFACES, PublishedNaming,
+    admit_publication, published_naming_verdict,
 };
+
+use crate::bridged_tablet::{CONSOLE_POLL, ConsoleWatch, REVOKE_NOTICE, notify_within};
 
 /// How long a get/set report call waits for the session's answer.
 pub const REPORT_CALL_TIMEOUT: Duration = HID_HOST_CONTROL_DEADLINE;
@@ -58,6 +80,10 @@ pub const DRIVER_MATCH_WAIT: Duration = Duration::from_millis(200);
 pub const DRIVER_POLL: Duration = Duration::from_millis(250);
 /// How often a forwarded device's drivers are read again while it exists.
 pub const DRIVER_RECHECK: Duration = Duration::from_secs(1);
+/// How long macOS has to name a published device before it is withdrawn.
+pub const NAMING_DEADLINE: Duration = Duration::from_millis(1500);
+/// How often the names are read while they are pending.
+pub const NAMING_POLL: Duration = Duration::from_millis(50);
 
 /// Whether the child checks the drivers bound to what it published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,12 +94,97 @@ pub enum DriverCheck {
     BoundDrivers,
 }
 
+impl DriverCheck {
+    /// What this child may publish: what the session planned under. A
+    /// tablet's devices are pens and the tablet's own vendor interfaces
+    /// (ADR 0022 §5); a forwarded device's, game controllers and vendor
+    /// interfaces (ADR 0030 decision 6).
+    #[must_use]
+    pub const fn publish_policy(self) -> HidPublishPolicy {
+        match self {
+            Self::Off => crate::bridged_tablet::PUBLISH_POLICY,
+            Self::BoundDrivers => ForwardRoute::MacosHidUserDevice.publish_policy(),
+        }
+    }
+}
+
+/// Whether this child may publish `plan` while `holder` holds the console
+/// (#712 R5-08). The child, not the session, holds the right to publish a
+/// system-wide device, and its plan arrives over a pipe, so it checks the
+/// plan itself: every device passes the publish policy of its mode, with
+/// the primary usage its descriptor declares
+/// ([`arcen_usb_bridge::admit_publication`]), and only for the account
+/// whose desktop is on the console (ADR 0022 §6), as the session checks.
+///
+/// # Errors
+///
+/// Why not, in words a Deck shows its user.
+pub fn admit_plan(
+    plan: &[BridgedHidDevice],
+    check: DriverCheck,
+    watch: ConsoleWatch,
+    holder: ConsoleHolder,
+) -> Result<(), String> {
+    for device in plan {
+        admit_publication(check.publish_policy(), device).map_err(|refusal| refusal.to_string())?;
+    }
+    watch.check(holder).map_err(str::to_owned)
+}
+
 /// Reads which drivers macOS bound to a published device; a fake in tests.
 pub trait DriverRegistry {
     /// Every driver or service bound to the device published with
     /// `location_id`, and whether macOS had finished matching it. A device
-    /// not in the registry yet reads as still matching.
+    /// not in the registry yet reads as still matching, and as incomplete:
+    /// so does a list that could not be read whole.
     fn read(&self, device: &BridgedHidDevice) -> DriverRead;
+}
+
+/// Reads what macOS named a device this child published; a fake in tests.
+pub trait NamingRegistry {
+    /// The primary usage and usage pairs of the device published as
+    /// `device`, or `None` while it is not in the registry exactly once
+    /// with both.
+    fn naming(&self, device: &BridgedHidDevice) -> Option<PublishedNaming>;
+}
+
+/// Waits until macOS named every device in `plan`, then judges each under
+/// `policy` (shared [`published_naming_verdict`], #785). A device not named
+/// within [`NAMING_DEADLINE`] is refused too.
+///
+/// # Errors
+///
+/// The first refusal, naming the interface, in words a Deck shows its user.
+pub fn settle_naming(
+    plan: &[BridgedHidDevice],
+    policy: HidPublishPolicy,
+    registry: &impl NamingRegistry,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), String> {
+    let deadline = now() + NAMING_DEADLINE;
+    for device in plan {
+        let naming = loop {
+            if let Some(naming) = registry.naming(device) {
+                break naming;
+            }
+            if now() >= deadline {
+                return Err(format!(
+                    "interface {}: this host did not say what it made of the device, so it was \
+                     withdrawn",
+                    device.interface
+                ));
+            }
+            sleep(NAMING_POLL);
+        };
+        published_naming_verdict(policy, &naming).map_err(|refusal| {
+            format!(
+                "interface {}: {refusal}; it was withdrawn",
+                device.interface
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Which published device a registry read is for.
@@ -109,9 +220,9 @@ pub fn select_published<T>(
     found
 }
 
-/// A forwarded device's published serial number: the session's, with this
-/// child's random nonce, so its registry entry is told apart from every
-/// other device's.
+/// A published device's serial number: the session's, with this child's
+/// random nonce, so its registry entry is told apart from every other
+/// device's.
 #[must_use]
 pub fn unique_serial(serial: &str, nonce: u64) -> String {
     format!("{serial}-{nonce:016x}")
@@ -126,6 +237,8 @@ pub type Gates = Arc<Mutex<Vec<DriverGate>>>;
 /// # Errors
 ///
 /// The first refusal, naming the interface, in words a Deck shows its user.
+/// Every gate of the set is refused before the lock is released, so no
+/// report reaches any sibling interface once this returns it.
 pub fn observe_drivers(
     plan: &[BridgedHidDevice],
     registry: &impl DriverRegistry,
@@ -134,14 +247,22 @@ pub fn observe_drivers(
 ) -> Result<bool, String> {
     let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
     let mut kept = true;
+    let mut refused = None;
     for (device, gate) in plan.iter().zip(gates.iter_mut()) {
         match gate.observe(&registry.read(device), now) {
             DriverVerdict::Keep => {}
             DriverVerdict::Pending => kept = false,
             DriverVerdict::Refused(refusal) => {
-                return Err(format!("interface {}: {refusal}", device.interface));
+                refused = Some((device.interface, refusal.clone()));
+                break;
             }
         }
+    }
+    if let Some((interface, refusal)) = refused {
+        for gate in gates.iter_mut() {
+            gate.revoke(refusal.clone());
+        }
+        return Err(format!("interface {interface}: {refusal}"));
     }
     Ok(kept)
 }
@@ -333,22 +454,23 @@ pub fn serve(
         match HidDeviceFrame::read_from(input).map_err(|error| error.to_string())? {
             None => return Ok(()),
             Some(HidDeviceFrame::Report { index, report }) if usize::from(index) < count => {
+                let Some(gates) = gates else {
+                    devices.report(index, &report)?;
+                    continue;
+                };
                 // A forwarded device's report passes its driver gate: held
-                // while pending, never delivered once refused.
-                let step = gates.map(|gates| {
-                    let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
-                    let gate = &mut gates[usize::from(index)];
-                    let step = gate.report(index, report.clone());
-                    (step, gate.release())
-                });
-                match step {
-                    None => devices.report(index, &report)?,
-                    Some((HeldReport::Dropped, _)) => {
+                // while pending, never delivered once refused. The lock is
+                // held through delivery, so a revocation of the set by
+                // `observe_drivers` is final the moment it returns.
+                let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
+                let gate = &mut gates[usize::from(index)];
+                match gate.report(index, report) {
+                    HeldReport::Dropped => {
                         return Err("a driver took a forwarded device after its check".to_owned());
                     }
-                    Some((HeldReport::Held, _)) => {}
-                    Some((HeldReport::Deliver(report), held)) => {
-                        for (held_index, held) in held {
+                    HeldReport::Held => {}
+                    HeldReport::Deliver(report) => {
+                        for (held_index, held) in gate.release() {
                             devices.report(held_index, &held)?;
                         }
                         devices.report(index, &report)?;
@@ -366,26 +488,35 @@ pub fn serve(
 pub fn run_bridged_injector(check: DriverCheck) -> ExitCode {
     let uplink = Uplink::new(Box::new(std::io::stdout()));
     let mut input = std::io::stdin().lock();
-    let mut plan = match read_plan(&mut input) {
-        Ok(plan) => plan,
+    let read = crate::hid_grant::read_preamble(&mut input)
+        .and_then(|grant| read_plan(&mut input).map(|plan| (grant, plan)));
+    let (grant, mut plan) = match read {
+        Ok(read) => read,
         Err(reason) => {
             eprintln!("hid-injector: {reason}");
             return ExitCode::FAILURE;
         }
     };
-    if check == DriverCheck::BoundDrivers {
-        let mut nonce = [0_u8; 8];
-        if getrandom::getrandom(&mut nonce).is_err() {
-            let _ = uplink.send(&HidDeviceFrame::Refused {
-                reason: "this host could not draw a random value to tell its devices apart"
-                    .to_owned(),
-            });
-            return ExitCode::FAILURE;
-        }
-        let nonce = u64::from_le_bytes(nonce);
-        for device in &mut plan {
-            device.serial = unique_serial(&device.serial, nonce);
-        }
+    let watch = ConsoleWatch::for_this_process();
+    // The plan and the console first, then the service's grant: nothing is
+    // created before all three pass (#712 R5-08, #777).
+    let admitted = admit_plan(&plan, check, watch, crate::console::console_holder())
+        .and_then(|()| crate::hid_grant::admit_this_child(grant));
+    if let Err(reason) = admitted {
+        eprintln!("hid-injector: {reason}");
+        let _ = uplink.send(&HidDeviceFrame::Refused { reason });
+        return ExitCode::FAILURE;
+    }
+    let mut nonce = [0_u8; 8];
+    if getrandom::getrandom(&mut nonce).is_err() {
+        let _ = uplink.send(&HidDeviceFrame::Refused {
+            reason: "this host could not draw a random value to tell its devices apart".to_owned(),
+        });
+        return ExitCode::FAILURE;
+    }
+    let nonce = u64::from_le_bytes(nonce);
+    for device in &mut plan {
+        device.serial = unique_serial(&device.serial, nonce);
     }
     let devices = match native::Devices::create(&plan, &uplink) {
         Ok(devices) => devices,
@@ -395,6 +526,20 @@ pub fn run_bridged_injector(check: DriverCheck) -> ExitCode {
         }
     };
     std::thread::sleep(DEVICE_SETTLE);
+    // What macOS made of each device, before any report reaches one: no
+    // frame after the plan is read before `Ready`.
+    if let Err(reason) = settle_naming(
+        &plan,
+        check.publish_policy(),
+        &native::Registry,
+        std::time::Instant::now,
+        std::thread::sleep,
+    ) {
+        drop(devices);
+        eprintln!("hid-injector: {reason}");
+        let _ = uplink.send(&HidDeviceFrame::Refused { reason });
+        return ExitCode::FAILURE;
+    }
     let gates = (check == DriverCheck::BoundDrivers).then(|| {
         let now = std::time::Instant::now();
         Arc::new(Mutex::new(
@@ -403,7 +548,7 @@ pub fn run_bridged_injector(check: DriverCheck) -> ExitCode {
                 .collect::<Vec<_>>(),
         ))
     });
-    if let Some(gates) = &gates {
+    let rechecking = if let Some(gates) = &gates {
         if let Err(reason) = settle_drivers(
             &plan,
             &native::Registry,
@@ -415,7 +560,25 @@ pub fn run_bridged_injector(check: DriverCheck) -> ExitCode {
             let _ = uplink.send(&HidDeviceFrame::Refused { reason });
             return ExitCode::FAILURE;
         }
-        recheck_drivers(plan.clone(), Arc::clone(gates), uplink.clone());
+        recheck_drivers(plan.clone(), Arc::clone(gates), uplink.clone())
+    } else {
+        Ok(())
+    };
+    // No `Ready` without the driver recheck a gated child relies on.
+    if let Err(error) = rechecking {
+        drop(devices);
+        let reason = format!("this host could not keep checking the device's drivers: {error}");
+        eprintln!("hid-injector: {reason}");
+        let _ = uplink.send(&HidDeviceFrame::Refused { reason });
+        return ExitCode::FAILURE;
+    }
+    // No `Ready` without the child's own console watch.
+    if let Err(error) = watch_console(watch, uplink.clone()) {
+        drop(devices);
+        let reason = format!("this host could not watch who holds the console: {error}");
+        eprintln!("hid-injector: {reason}");
+        let _ = uplink.send(&HidDeviceFrame::Refused { reason });
+        return ExitCode::FAILURE;
     }
     let ready = HidDeviceFrame::Ready {
         devices: u8::try_from(plan.len()).unwrap_or(u8::MAX),
@@ -434,11 +597,52 @@ pub fn run_bridged_injector(check: DriverCheck) -> ExitCode {
     }
 }
 
-/// Reads the drivers again every [`DRIVER_RECHECK`] while the child lives;
-/// the first refusal closes the gate (no report passes it again) and tells
-/// the session, which then ends the device owner.
-fn recheck_drivers(plan: Vec<BridgedHidDevice>, gates: Gates, uplink: Uplink) {
-    let _ = std::thread::Builder::new()
+/// Reads who holds the console every [`CONSOLE_POLL`] while the child
+/// lives. When it leaves this account, the child exits: the kernel removes
+/// its devices with it, whatever its input still carries. It tries to tell
+/// the session first, but waits at most [`REVOKE_NOTICE`] for that: a
+/// stalled session never keeps the devices alive. The session reads the
+/// console too and normally ends the child first; this holds without it.
+///
+/// # Errors
+///
+/// The watch thread could not start; the child must not publish then.
+fn watch_console(watch: ConsoleWatch, uplink: Uplink) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("arcen-hid-console-watch".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(CONSOLE_POLL);
+                if let Err(reason) = watch.check(crate::console::console_holder()) {
+                    let refused = HidDeviceFrame::Refused {
+                        reason: reason.to_owned(),
+                    };
+                    notify_within(REVOKE_NOTICE, move || {
+                        eprintln!("hid-injector: {reason}");
+                        let _ = uplink.send(&refused);
+                    });
+                    std::process::exit(1);
+                }
+            }
+        })
+        .map(|_| ())
+}
+
+/// Reads the drivers again every [`DRIVER_RECHECK`] while the child lives.
+/// The first refusal revokes every device of the set at once (no report
+/// passes any gate again), then tells the session, waiting at most
+/// [`REVOKE_NOTICE`] for that, and exits: the kernel removes the devices
+/// with the child, whatever a stalled session does.
+///
+/// # Errors
+///
+/// The recheck thread could not start; the child must not publish then.
+fn recheck_drivers(
+    plan: Vec<BridgedHidDevice>,
+    gates: Gates,
+    uplink: Uplink,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
         .name("arcen-hid-driver-recheck".to_owned())
         .spawn(move || {
             loop {
@@ -446,11 +650,18 @@ fn recheck_drivers(plan: Vec<BridgedHidDevice>, gates: Gates, uplink: Uplink) {
                 if let Err(reason) =
                     observe_drivers(&plan, &native::Registry, &gates, std::time::Instant::now())
                 {
-                    let _ = uplink.send(&HidDeviceFrame::Refused { reason });
-                    return;
+                    let refused = HidDeviceFrame::Refused {
+                        reason: reason.clone(),
+                    };
+                    notify_within(REVOKE_NOTICE, move || {
+                        eprintln!("hid-injector: {reason}");
+                        let _ = uplink.send(&refused);
+                    });
+                    std::process::exit(1);
                 }
             }
-        });
+        })
+        .map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
@@ -467,7 +678,7 @@ mod native {
     use objc2_foundation::{NSData, NSDictionary, NSNumber, NSString};
 
     use super::{REQUEST_TIMEOUT_MICROS, ReportCall, Uplink};
-    use arcen_usb_bridge::{BoundDriver, BridgedHidDevice, DriverRead};
+    use arcen_usb_bridge::{BoundDriver, BridgedHidDevice, DriverRead, PublishedNaming};
 
     const K_IO_RETURN_SUCCESS: i32 = 0;
     #[allow(clippy::cast_possible_wrap)]
@@ -684,6 +895,8 @@ mod native {
             existing: *mut IoObject,
         ) -> i32;
         fn IOIteratorNext(iterator: IoObject) -> IoObject;
+        fn IOIteratorIsValid(iterator: IoObject) -> i32;
+        fn IOIteratorReset(iterator: IoObject);
         fn IOObjectRelease(object: IoObject) -> i32;
         fn IOObjectGetClass(object: IoObject, class_name: *mut std::ffi::c_char) -> i32;
         fn IOObjectConformsTo(object: IoObject, class_name: *const std::ffi::c_char) -> i32;
@@ -705,6 +918,11 @@ mod native {
         fn CFGetTypeID(object: *const c_void) -> usize;
         fn CFNumberGetTypeID() -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
         fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> bool;
         fn CFStringGetCString(
             string: *const c_void,
@@ -715,6 +933,32 @@ mod native {
     }
     const K_CF_NUMBER_SINT64: isize = 4;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    /// More usage pairs than any device this child publishes has: a longer
+    /// array is not read, and the device is withdrawn.
+    const MAX_USAGE_PAIRS: isize = 64;
+    /// More children than a published device or its interface carries: a
+    /// longer list is not read, and its drivers are not ruled out.
+    const MAX_CHILDREN: usize = 64;
+    /// Walks started over after a child attached or left during one (an
+    /// app opening the device), before the list counts as unread.
+    const CHILD_WALK_RETRIES: usize = 3;
+
+    /// The value of a Core Foundation number, or `None` for anything else.
+    ///
+    /// # Safety
+    ///
+    /// `value` is null or a live Core Foundation object.
+    unsafe fn number_of(value: *const c_void) -> Option<i64> {
+        // SAFETY: a live CF value (the caller's promise); the type is
+        // checked before reading.
+        unsafe {
+            if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
+                return None;
+            }
+            let mut number = 0_i64;
+            CFNumberGetValue(value, K_CF_NUMBER_SINT64, (&raw mut number).cast()).then_some(number)
+        }
+    }
 
     /// One registry object, released on drop.
     struct Object(IoObject);
@@ -767,7 +1011,11 @@ mod native {
             }
         }
 
-        fn children(&self) -> Vec<Object> {
+        /// Every child in the service plane, or `None` when they could not
+        /// all be read: the iterator failed, the registry changed under it
+        /// on every one of [`CHILD_WALK_RETRIES`] more walks, or there are
+        /// more than [`MAX_CHILDREN`].
+        fn children(&self) -> Option<Vec<Object>> {
             let mut iterator: IoObject = 0;
             // SAFETY: a live entry, a NUL-terminated plane name and an out
             // pointer.
@@ -775,16 +1023,28 @@ mod native {
                 IORegistryEntryGetChildIterator(self.0, c"IOService".as_ptr(), &raw mut iterator)
             } != 0
             {
-                return Vec::new();
+                return None;
             }
             let iterator = Object(iterator);
-            std::iter::from_fn(|| {
-                // SAFETY: a live iterator; 0 ends it.
-                let next = unsafe { IOIteratorNext(iterator.0) };
-                if next == 0 { None } else { Some(Object(next)) }
-            })
-            .take(64)
-            .collect()
+            for _ in 0..=CHILD_WALK_RETRIES {
+                // One more than kept, to tell a full list from a cut one.
+                let children: Vec<Object> = std::iter::from_fn(|| {
+                    // SAFETY: a live iterator; 0 ends it.
+                    let next = unsafe { IOIteratorNext(iterator.0) };
+                    if next == 0 { None } else { Some(Object(next)) }
+                })
+                .take(MAX_CHILDREN + 1)
+                .collect();
+                // SAFETY: a live iterator.
+                if unsafe { IOIteratorIsValid(iterator.0) } != 0 {
+                    return (children.len() <= MAX_CHILDREN).then_some(children);
+                }
+                // A child attached or left during the walk: walk again.
+                // SAFETY: a live iterator; a reset makes it valid again,
+                // starting from the first child.
+                unsafe { IOIteratorReset(iterator.0) };
+            }
+            None
         }
 
         /// The class a driver is known by: a driver extension's own class
@@ -810,14 +1070,42 @@ mod native {
 
     impl Property {
         fn number(&self) -> Option<i64> {
-            // SAFETY: a live CF value; the type is checked before reading.
+            // SAFETY: a live CF value.
+            unsafe { number_of(self.0) }
+        }
+
+        /// An array of `{DeviceUsagePage, DeviceUsage}` dictionaries, as
+        /// `DeviceUsagePairs` holds: `None` when anything in it is not.
+        fn usage_pairs(&self) -> Option<Vec<(i64, i64)>> {
+            let page_key = NSString::from_str("DeviceUsagePage");
+            let usage_key = NSString::from_str("DeviceUsage");
+            let page_key = Retained::as_ptr(&page_key).cast::<c_void>();
+            let usage_key = Retained::as_ptr(&usage_key).cast::<c_void>();
+            // SAFETY: a live CF value whose type is checked before it is read
+            // as an array; each element is checked before it is read as a
+            // dictionary; values got from them are borrowed, never released;
+            // the keys are `NSString`s, toll-free bridged to `CFString`, that
+            // outlive the calls.
             unsafe {
-                if CFGetTypeID(self.0) != CFNumberGetTypeID() {
+                if CFGetTypeID(self.0) != CFArrayGetTypeID() {
                     return None;
                 }
-                let mut value = 0_i64;
-                CFNumberGetValue(self.0, K_CF_NUMBER_SINT64, (&raw mut value).cast())
-                    .then_some(value)
+                let count = CFArrayGetCount(self.0);
+                if !(0..=MAX_USAGE_PAIRS).contains(&count) {
+                    return None;
+                }
+                (0..count)
+                    .map(|index| {
+                        let pair = CFArrayGetValueAtIndex(self.0, index);
+                        if pair.is_null() || CFGetTypeID(pair) != CFDictionaryGetTypeID() {
+                            return None;
+                        }
+                        Some((
+                            number_of(CFDictionaryGetValue(pair, page_key))?,
+                            number_of(CFDictionaryGetValue(pair, usage_key))?,
+                        ))
+                    })
+                    .collect()
             }
         }
 
@@ -876,14 +1164,39 @@ mod native {
         super::select_published(candidates, device.location_id, &device.serial)
     }
 
+    impl super::NamingRegistry for Registry {
+        fn naming(&self, device: &BridgedHidDevice) -> Option<PublishedNaming> {
+            let super::Published::One(entry) = published(device) else {
+                return None;
+            };
+            let number = |key: &str| entry.property(key).and_then(|property| property.number());
+            // A value outside 32 bits is kept out of range, and refused.
+            let usage = |value: i64| u32::try_from(value).unwrap_or(u32::MAX);
+            let primary = (
+                usage(number("PrimaryUsagePage")?),
+                usage(number("PrimaryUsage")?),
+            );
+            let pairs = entry.property("DeviceUsagePairs")?.usage_pairs()?;
+            Some(PublishedNaming {
+                primary,
+                pairs: pairs
+                    .into_iter()
+                    .map(|(page, value)| (usage(page), usage(value)))
+                    .collect(),
+            })
+        }
+    }
+
     impl super::DriverRegistry for Registry {
         fn read(&self, device: &BridgedHidDevice) -> DriverRead {
-            // Not this child's alone (none yet, or several): not settled,
-            // so the gate refuses at its deadline unless it clears.
+            // Not this child's alone (none yet, or several): not settled and
+            // not read, so the gate refuses a kept device at once and a
+            // pending one at its deadline unless it clears.
             let super::Published::One(device) = published(device) else {
                 return DriverRead {
                     drivers: Vec::new(),
                     quiet: false,
+                    complete: false,
                 };
             };
             let mut wait = MachTimespec {
@@ -895,16 +1208,21 @@ mod native {
             // The device's interface nubs carry the drivers; a user client
             // (an app or the HID system reading the device) is not one.
             // Anything else directly on the device counts as a driver.
+            // A list that could not be read whole rules nothing out.
+            let children = device.children();
+            let mut complete = children.is_some();
             let mut drivers = Vec::new();
-            for child in device.children() {
+            for child in children.unwrap_or_default() {
                 if child.conforms_to(c"IOUserClient") {
                     continue;
                 }
                 if child.conforms_to(c"IOHIDInterface") {
+                    let Some(nub) = child.children() else {
+                        complete = false;
+                        continue;
+                    };
                     drivers.extend(
-                        child
-                            .children()
-                            .iter()
+                        nub.iter()
                             .filter(|driver| !driver.conforms_to(c"IOUserClient"))
                             .map(Object::driver),
                     );
@@ -912,7 +1230,11 @@ mod native {
                     drivers.push(child.driver());
                 }
             }
-            DriverRead { drivers, quiet }
+            DriverRead {
+                drivers,
+                quiet,
+                complete,
+            }
         }
     }
 
@@ -1016,6 +1338,47 @@ mod tests {
             input_endpoint: EndpointAddress(0x81),
             input_length: 16,
         }
+    }
+
+    /// The child checks the plan it is handed itself, whoever hands it
+    /// (#712 R5-08): no keyboard, no usage its descriptor does not declare,
+    /// and only for the account on the console.
+    #[test]
+    fn the_child_publishes_only_what_its_mode_allows_for_the_console_account() {
+        use crate::bridged_tablet::{CONSOLE_TO_LOGIN_WINDOW, CONSOLE_TO_OTHER_USER};
+        let watch = ConsoleWatch::for_uid(501);
+        let here = ConsoleHolder::User(501);
+        let tablet = [device(0)];
+        assert_eq!(admit_plan(&tablet, DriverCheck::Off, watch, here), Ok(()));
+
+        let mut keyboard = device(1);
+        keyboard.report_descriptor = arcen_usb_bridge::descriptor_fixtures::BOOT_KEYBOARD.to_vec();
+        keyboard.primary_usage_page = 0x01;
+        keyboard.primary_usage = 0x06;
+        for check in [DriverCheck::Off, DriverCheck::BoundDrivers] {
+            let refusal = admit_plan(&[device(0), keyboard.clone()], check, watch, here)
+                .expect_err("a keyboard is never published");
+            assert!(
+                refusal.starts_with("interface 1 is not published"),
+                "{refusal}"
+            );
+        }
+
+        let mut claims_keyboard = device(0);
+        claims_keyboard.primary_usage_page = 0x01;
+        claims_keyboard.primary_usage = 0x06;
+        let refusal = admit_plan(&[claims_keyboard], DriverCheck::Off, watch, here)
+            .expect_err("the claim must be the descriptor's");
+        assert!(refusal.contains("claims usage 0x0001:0x06"), "{refusal}");
+
+        assert_eq!(
+            admit_plan(&tablet, DriverCheck::Off, watch, ConsoleHolder::User(502)),
+            Err(CONSOLE_TO_OTHER_USER.to_owned())
+        );
+        assert_eq!(
+            admit_plan(&tablet, DriverCheck::Off, watch, ConsoleHolder::LoginWindow),
+            Err(CONSOLE_TO_LOGIN_WINDOW.to_owned())
+        );
     }
 
     fn frames(frames: &[HidDeviceFrame]) -> Vec<u8> {
@@ -1161,6 +1524,7 @@ mod tests {
                     DriverRead {
                         drivers: Vec::new(),
                         quiet: false,
+                        complete: false,
                     },
                     |(_, classes, quiet)| DriverRead {
                         drivers: classes
@@ -1170,6 +1534,7 @@ mod tests {
                             })
                             .collect(),
                         quiet: *quiet,
+                        complete: true,
                     },
                 )
         }
@@ -1275,6 +1640,70 @@ mod tests {
         assert_eq!(devices.0.lock().unwrap().len(), 2);
     }
 
+    /// A driver that binds later to one interface revokes the whole set:
+    /// a sibling interface's gate, still kept on its own reads, passes no
+    /// report again.
+    #[test]
+    fn a_refused_interface_revokes_every_sibling_before_any_further_report() {
+        let devices = Recorded::default();
+        let uplink = Uplink::new(Box::new(Sink::default()));
+        let start = std::time::Instant::now();
+        let mut second = device(1);
+        second.location_id += 1;
+        let plan = vec![device(0), second];
+        let (first, second) = (plan[0].location_id, plan[1].location_id);
+        let gate = gates(2, start);
+        let inert = Fixed(vec![(first, &[], true), (second, &[], true)]);
+        observe_drivers(&plan, &inert, &gate, start).unwrap();
+        assert_eq!(
+            observe_drivers(&plan, &inert, &gate, start + DRIVER_SETTLE),
+            Ok(true)
+        );
+        let event = Fixed(vec![
+            (first, &[], true),
+            (second, &["IOHIDEventDriver"], true),
+        ]);
+        let refusal = observe_drivers(&plan, &event, &gate, start + DRIVER_SETTLE * 2);
+        assert!(refusal.unwrap_err().starts_with("interface 1: "));
+        let report = HidDeviceFrame::Report {
+            index: 0,
+            report: vec![1],
+        };
+        assert!(
+            serve(
+                &mut frames(&[report]).as_slice(),
+                &devices,
+                2,
+                &uplink,
+                Some(&gate)
+            )
+            .is_err()
+        );
+        assert!(devices.0.lock().unwrap().is_empty());
+    }
+
+    /// A kept device the registry no longer reads whole is refused, never
+    /// read as having no driver.
+    #[test]
+    fn a_kept_device_whose_drivers_cannot_be_read_is_refused() {
+        let start = std::time::Instant::now();
+        let gate = gates(1, start);
+        let kept = Fixed(vec![(device(0).location_id, &[], true)]);
+        observe_drivers(&[device(0)], &kept, &gate, start).unwrap();
+        assert_eq!(
+            observe_drivers(&[device(0)], &kept, &gate, start + DRIVER_SETTLE),
+            Ok(true)
+        );
+        let refusal = observe_drivers(
+            &[device(0)],
+            &Fixed(Vec::new()),
+            &gate,
+            start + DRIVER_SETTLE * 2,
+        )
+        .unwrap_err();
+        assert!(refusal.contains("could not read every driver"), "{refusal}");
+    }
+
     #[test]
     fn only_this_childs_device_is_read_and_a_shared_location_is_not_settled() {
         let mine = unique_serial("arcen-51-0", 0x0123_4567_89ab_cdef);
@@ -1314,5 +1743,76 @@ mod tests {
             ),
             Published::Many
         );
+    }
+
+    /// Names keyed by interface; an interface absent is not named yet.
+    struct Names(Vec<(u8, PublishedNaming)>);
+
+    impl NamingRegistry for Names {
+        fn naming(&self, device: &BridgedHidDevice) -> Option<PublishedNaming> {
+            self.0
+                .iter()
+                .find(|(interface, _)| *interface == device.interface)
+                .map(|(_, naming)| naming.clone())
+        }
+    }
+
+    /// What macOS named each published device decides whether the child
+    /// keeps them all; a device it never names is withdrawn at the
+    /// deadline (#785).
+    #[test]
+    fn a_device_macos_names_a_mouse_or_keyboard_is_withdrawn_before_any_report() {
+        let named = |primary: (u32, u32), pairs: &[(u32, u32)]| PublishedNaming {
+            primary,
+            pairs: pairs.to_vec(),
+        };
+        let settle = |plan: &[BridgedHidDevice], check: DriverCheck, names: &Names| {
+            let start = std::time::Instant::now();
+            let clock = std::cell::Cell::new(start);
+            let result = settle_naming(
+                plan,
+                check.publish_policy(),
+                names,
+                || clock.get(),
+                |step| clock.set(clock.get() + step),
+            );
+            (result, clock.get() - start)
+        };
+        let pen = named((0xff0d, 1), &[(0xff0d, 1)]);
+        let tablet = [device(0), device(1)];
+
+        let (kept, waited) = settle(
+            &tablet,
+            DriverCheck::Off,
+            &Names(vec![(0, pen.clone()), (1, pen.clone())]),
+        );
+        assert_eq!(kept, Ok(()));
+        assert_eq!(waited, Duration::ZERO);
+
+        let mouse = named((0xff0d, 1), &[(0xff0d, 1), (0x01, 0x02)]);
+        let (refused, _) = settle(
+            &tablet,
+            DriverCheck::Off,
+            &Names(vec![(0, pen.clone()), (1, mouse)]),
+        );
+        let refused = refused.expect_err("a mouse is withdrawn");
+        assert!(
+            refused.starts_with("interface 1: this host named it a 0x0001:0x02 device"),
+            "{refused}"
+        );
+
+        let keyboard = named((0x01, 0x06), &[(0x01, 0x06)]);
+        for check in [DriverCheck::Off, DriverCheck::BoundDrivers] {
+            let (refused, _) = settle(&tablet[..1], check, &Names(vec![(0, keyboard.clone())]));
+            assert!(refused.is_err(), "{check:?}");
+        }
+
+        let (refused, waited) = settle(&tablet, DriverCheck::Off, &Names(vec![(0, pen)]));
+        assert!(
+            refused
+                .expect_err("never named")
+                .starts_with("interface 1:")
+        );
+        assert!(waited >= NAMING_DEADLINE);
     }
 }

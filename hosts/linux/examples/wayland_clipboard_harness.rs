@@ -233,9 +233,11 @@ mod harness {
         kind: ClipboardContentKind,
         bytes: &[u8],
     ) {
-        let mut cursor = ClipboardTransfer::new(sequence, kind, bytes.to_vec())
-            .unwrap()
-            .into_cursor();
+        // shared-contract local-clipboard-writer: a test harness playing the
+        // Pier's side of the helper link, one item at a time.
+        let transfer = ClipboardTransfer::new(sequence, kind, bytes.to_vec()).unwrap();
+        // shared-contract local-clipboard-writer: the same harness transfer.
+        let mut cursor = transfer.into_cursor();
         while let Some(message) = cursor.next_message() {
             let message = match message.unwrap() {
                 ClipboardWireMessage::Offer(offer) => {
@@ -460,6 +462,16 @@ mod harness {
                     .send(Message::Text(message.to_string().into()))
                     .await
                     .unwrap();
+                let negotiation = arcen_media::clipboard::ClipboardNegotiation::resolve(
+                    policy,
+                    true,
+                    arcen_media::clipboard::ClipboardRequest {
+                        protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
+                        text: arcen_media::clipboard::ClipboardDirections::both(),
+                        image: arcen_media::clipboard::ClipboardDirections::both(),
+                    },
+                )
+                .unwrap();
                 let mut link =
                     ClipboardBridgeLink::new(websocket, ClipboardBridgeKind::WaylandSession);
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -472,9 +484,11 @@ mod harness {
                     // streams out through the link's own writer.
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     assert!(link.offer(
-                        ClipboardItem::new(
+                        ClipboardItem::checked(
+                            negotiation,
+                            arcen_media::clipboard::ClipboardFlow::ClientToHost,
                             9,
-                            ClipboardContentKind::TextUtf8,
+                            arcen_media::clipboard::ClipboardKind::TextUtf8,
                             deck_big.clone(),
                             false
                         )

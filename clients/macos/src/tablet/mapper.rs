@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
-//! Pure AppKit-sample → [`arcen_input::PenEvent`] mapper.
+//! Pure AppKit-sample → [`arcen_input::PenEvent`] adapter.
 //!
 //! This is deliberately free of any AppKit/objc2 dependency so it can be unit
 //! tested with synthetic samples — no display, tablet, or `NSApplication`
 //! required. [`super::monitor`] (macOS only) is the only caller that touches
 //! live `NSEvent`s; it fills in [`super::sample::NativeTabletPoint`] and
-//! [`super::sample::NativeTabletProximity`] and hands them to this mapper.
+//! [`super::sample::NativeTabletProximity`] and hands them to this adapter.
 //!
-//! Established tablet behavior: pointer type selects pen vs. eraser, tip
-//! contact/proximity are tracked independently of pressure alone, and a
-//! proximity leave/enter transition is always surfaced even when no point
-//! sample accompanies it. Field-level unit conversions (tilt, rotation) are
-//! justified in the doc comments below.
+//! What a sample means (tool, contact, pressure, buttons, proximity, the
+//! unit conversions) is shared with the Windows Deck
+//! (`arcen_input::deck_pen`, ED-0001); this module only places a sample in
+//! the window's video rectangle.
 #![forbid(unsafe_code)]
 
+use arcen_input::deck_pen::{AppKitPenPoint, AppKitPenProximity, DeckPen, ImageRect};
+use arcen_input::pen_buttons::PenButtonMap;
 use arcen_input::{LowLatencyMetadata, PenEvent, PenTool};
 
-use super::sample::{NativeTabletPoint, NativeTabletProximity, NativeTabletTool, TabletButtonMask};
-use arcen_input::pen_buttons::{DriverClick, PenButtonMap, PenButtonsHeld};
+use super::sample::{NativeTabletPoint, NativeTabletProximity, NativeTabletTool};
 
 /// The target area a native AppKit window-space point is normalized into.
 ///
@@ -83,6 +83,15 @@ impl ViewSize {
         }
     }
 
+    /// Whether an AppKit window point (bottom-left origin) is on the
+    /// picture.
+    #[must_use]
+    pub fn contains(self, window_x: f64, window_y: f64) -> bool {
+        let top_left_y = self.window_height - window_y;
+        (self.image_left..=self.image_left + self.image_width).contains(&window_x)
+            && (self.image_top..=self.image_top + self.image_height).contains(&top_left_y)
+    }
+
     fn is_valid(self) -> bool {
         self.window_height.is_finite()
             && self.window_height > 0.0
@@ -95,35 +104,32 @@ impl ViewSize {
     }
 }
 
-/// Stateful, pure AppKit-sample → `PenEvent` mapper.
-///
-/// Holds only the minimal state a single native sample cannot carry by
-/// itself: which tool is currently in proximity (from the last proximity
-/// sample) and whether we are in proximity at all. The caller supplies
-/// sequencing/timestamp metadata explicitly, so this type has no wall-clock
-/// or global-counter dependency and stays fully deterministic in tests.
-///
-/// Barrel buttons go through the session's [`PenButtonMap`]: the lower and
-/// upper side switch by position (`buttonMask`), and a right or middle click
-/// the tablet driver performs (`NativeTabletPoint::driver_click`), held
-/// until the driver releases it or the pen leaves proximity.
-#[derive(Debug, Clone, Copy)]
-pub struct TabletMapper {
-    tool: PenTool,
-    in_proximity: bool,
-    buttons: PenButtonMap,
-    held: PenButtonsHeld,
-}
-
-impl Default for TabletMapper {
-    fn default() -> Self {
-        Self {
-            tool: PenTool::Tip,
-            in_proximity: false,
-            buttons: PenButtonMap::default(),
-            held: PenButtonsHeld::default(),
+impl ViewSize {
+    /// `image_rect` in the window's top-left-origin point space.
+    const fn image_rect(self) -> ImageRect {
+        ImageRect {
+            left: self.image_left,
+            top: self.image_top,
+            width: self.image_width,
+            height: self.image_height,
         }
     }
+}
+
+/// The macOS Deck's adapter onto the shared pen model: it reads one native
+/// sample into the shared `AppKit` reading
+/// ([`arcen_input::deck_pen::AppKitPenPoint`],
+/// [`arcen_input::deck_pen::AppKitPenProximity`]) and hands it to
+/// [`DeckPen`], the pen model the Windows Deck uses too (ED-0001). The
+/// caller supplies sequencing/timestamp metadata, so this type has no
+/// wall-clock or global-counter dependency and stays deterministic in tests.
+///
+/// Only a pen or an eraser is a pen: cursor/puck and unknown sources
+/// (including macOS trackpad tablet-shaped events) are refused rather than
+/// mislabeled as a pen and taking input authority.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TabletMapper {
+    pen: DeckPen,
 }
 
 impl TabletMapper {
@@ -136,120 +142,82 @@ impl TabletMapper {
     #[must_use]
     pub fn with_button_map(buttons: PenButtonMap) -> Self {
         Self {
-            buttons,
-            ..Self::default()
+            pen: DeckPen::with_button_map(buttons),
         }
     }
 
     /// The session's pen-button mapping.
     pub const fn set_button_map(&mut self, buttons: PenButtonMap) {
-        self.buttons = buttons;
+        self.pen.set_button_map(buttons);
     }
 
     #[must_use]
     pub const fn in_proximity(&self) -> bool {
-        self.in_proximity
+        self.pen.in_proximity()
     }
 
     #[must_use]
     pub const fn tool(&self) -> PenTool {
-        self.tool
+        self.pen.tool()
     }
 
-    /// Handle a proximity transition (`NSEventTypeTabletProximity`).
-    ///
-    /// Always attempts to produce a `PenEvent` (even on leave-proximity) so a
-    /// proximity edge is never silently dropped: the later bounded input
-    /// dispatcher (todo 4) may coalesce superseded hover/move samples, but
-    /// proximity/tool edges must survive. Returns `None` only when the
-    /// sample cannot be placed (degenerate view size) or fails contract
-    /// validation (non-finite/out-of-range input) — an explicit rejection,
-    /// never a synthesized fallback value.
+    /// The shared pen model, for the session's driver clicks and leaves.
+    pub const fn pen_mut(&mut self) -> &mut DeckPen {
+        &mut self.pen
+    }
+
+    /// A proximity transition (`NSEventTypeTabletProximity`): a clean zeroed
+    /// sample on enter and on leave. `None` when it cannot be placed or is
+    /// not a pen, or for a leave with nothing in range.
     pub fn on_proximity(
         &mut self,
         sample: NativeTabletProximity,
         view: ViewSize,
         metadata: LowLatencyMetadata,
     ) -> Option<PenEvent> {
-        let (x, y) = normalize(sample.window_x, sample.window_y, view)?;
-
-        let tool = pen_tool(sample.tool)?;
-        self.in_proximity = sample.entering;
-        self.tool = tool;
-        self.held = PenButtonsHeld::default();
-
-        // A proximity transition carries no pressure/tilt/rotation/button
-        // payload of its own (those only arrive on `NSEventTypeTabletPoint`).
-        // Report a clean zeroed sample on both enter and leave rather than
-        // carrying over stale point-sample state from before the transition.
-        let event = PenEvent {
-            x,
-            y,
-            pressure: 0.0,
-            tilt_x_degrees: 0.0,
-            tilt_y_degrees: 0.0,
-            rotation_degrees: 0.0,
-            tool: self.tool,
-            in_proximity: self.in_proximity,
-            touching: false,
-            buttons: 0,
-            metadata,
+        let reading = AppKitPenProximity {
+            window_x: sample.window_x,
+            window_y: sample.window_y,
+            entering: sample.entering,
+            tool: pen_tool(sample.tool)?,
         };
-        event.validate().ok()?;
-        Some(event)
+        if !view.is_valid() {
+            return None;
+        }
+        self.pen.on_sample(
+            reading.deck_sample(view.window_height),
+            view.image_rect(),
+            metadata,
+        )
     }
 
-    /// Handle a point/motion sample (`NSEventTypeTabletPoint`).
-    ///
-    /// `NSEventTypeTabletPoint` is only ever delivered by AppKit while a tool
-    /// is already in proximity, so receiving one is treated as authoritative
-    /// proof of proximity even if an entering-proximity sample was somehow
-    /// missed (self-healing state, not a synthesized value: the very
-    /// existence of the point event is the proof).
+    /// A point/motion sample (`NSEventTypeTabletPoint`, or a mouse event
+    /// carrying one), which `AppKit` only delivers in proximity.
     pub fn on_point(
         &mut self,
         sample: NativeTabletPoint,
         view: ViewSize,
         metadata: LowLatencyMetadata,
     ) -> Option<PenEvent> {
-        let (x, y) = normalize(sample.window_x, sample.window_y, view)?;
-
-        let tool = pen_tool(sample.tool)?;
-        self.in_proximity = true;
-        self.tool = tool;
-
-        let pressure = normalize_pressure(sample.pressure);
-        let tilt_x_degrees = tilt_to_degrees(sample.tilt_x);
-        let tilt_y_degrees = appkit_tilt_y_to_degrees(sample.tilt_y);
-        let rotation_degrees = normalize_rotation(sample.rotation_degrees);
-        // The tip button bit is contact, not a barrel button; pressure > 0 is
-        // an additional signal some drivers only expose through pressure.
-        let touching = sample.buttons.tip_down() || pressure > 0.0;
-        let side = sample.buttons.barrel_bits();
-        self.held.lower = side & TabletButtonMask::LOWER_SIDE != 0;
-        self.held.upper = side & TabletButtonMask::UPPER_SIDE != 0;
-        match sample.driver_click {
-            Some((DriverClick::Right, held)) => self.held.driver_right = held,
-            Some((DriverClick::Middle, held)) => self.held.driver_middle = held,
-            None => {}
-        }
-        let buttons = self.buttons.wire_buttons(self.held);
-
-        let event = PenEvent {
-            x,
-            y,
-            pressure,
-            tilt_x_degrees,
-            tilt_y_degrees,
-            rotation_degrees,
-            tool: self.tool,
-            in_proximity: true,
-            touching,
-            buttons,
-            metadata,
+        let reading = AppKitPenPoint {
+            window_x: sample.window_x,
+            window_y: sample.window_y,
+            pressure: sample.pressure,
+            tilt_x: sample.tilt_x,
+            tilt_y: sample.tilt_y,
+            rotation_degrees: sample.rotation_degrees,
+            button_mask: sample.buttons.0,
+            driver_click: sample.driver_click,
+            tool: pen_tool(sample.tool)?,
         };
-        event.validate().ok()?;
-        Some(event)
+        if !view.is_valid() {
+            return None;
+        }
+        self.pen.on_sample(
+            reading.deck_sample(view.window_height),
+            view.image_rect(),
+            metadata,
+        )
     }
 }
 
@@ -264,103 +232,11 @@ fn pen_tool(native: NativeTabletTool) -> Option<PenTool> {
     }
 }
 
-/// Normalize an AppKit window-space point (origin bottom-left, Y increasing
-/// upward) into Deck's `0.0..=1.0` coordinate space (origin top-left, Y
-/// increasing downward — the same convention `ui/app.rs::normalized_pointer`
-/// already uses for mouse input), mapped through `view`'s `image_rect`
-/// sub-rectangle rather than the whole window. Returns `None` for a
-/// degenerate view size or a non-finite result rather than guessing a value.
-///
-/// Two steps, in order:
-/// 1. Flip AppKit's bottom-left-origin `window_y` into the same
-///    top-left-origin space `image_rect` is expressed in
-///    (`view.window_height - window_y`).
-/// 2. Normalize against `image_rect`'s bounds exactly like
-///    `ui/app.rs::normalized_pointer` normalizes a mouse position against
-///    the same rectangle, so a pen sample and a mouse sample at the same
-///    physical spot always resolve to the same normalized coordinate —
-///    including while letterboxed and across a fullscreen transition, since
-///    `image_rect` is recomputed every frame from the current window/video
-///    geometry.
-fn normalize(window_x: f64, window_y: f64, view: ViewSize) -> Option<(f64, f64)> {
-    if !view.is_valid() {
-        return None;
-    }
-    let top_left_y = view.window_height - window_y;
-    let x = ((window_x - view.image_left) / view.image_width).clamp(0.0, 1.0);
-    let y = ((top_left_y - view.image_top) / view.image_height).clamp(0.0, 1.0);
-    if !x.is_finite() || !y.is_finite() {
-        return None;
-    }
-    Some((x, y))
-}
-
-/// Clamp AppKit's `0.0..=1.0` pressure through the shared vendor-neutral
-/// normalisation. AppKit already scales every tablet's own pressure range
-/// (1024, 2048, 8192, 16384 levels...) to this unit range, so no device
-/// maximum is assumed here. Non-finite input is passed through unchanged so
-/// `PenEvent::validate` rejects it instead of this function inventing `0.0`.
-fn normalize_pressure(raw: f32) -> f32 {
-    if raw.is_finite() {
-        arcen_input::pen_axes::clamp_pressure(f64::from(raw))
-    } else {
-        raw
-    }
-}
-
-/// Convert AppKit's normalized `-1.0..=1.0` tilt axis into the `-90.0..=90.0`
-/// degree range `arcen_input::PenEvent` validates, via the shared
-/// `arcen_input::pen_axes::tilt_unit_to_degrees`.
-///
-/// AppKit's `tilt` property is explicitly documented as a normalized `-1..1`
-/// value, not degrees. The `* 90` scaling matches the W3C Pointer Events
-/// `tiltX`/`tiltY` convention (`-90..=90`, 0 = perpendicular), which several
-/// browser engines apply for exactly this native-to-web conversion — it is
-/// an established convention, not an invented one. Non-finite input is
-/// passed through so validation rejects it.
-fn tilt_to_degrees(raw: f32) -> f32 {
-    if raw.is_finite() {
-        arcen_input::pen_axes::tilt_unit_to_degrees(f64::from(raw))
-    } else {
-        raw
-    }
-}
-
-/// `-[NSEvent tilt].y` as wire degrees: tablet drivers report it positive
-/// away from the user, the wire (W3C `tiltY`) toward the user, so it is
-/// reversed (`arcen_input::pen_axes::appkit_tilt_y_degrees`; Chromium and Qt
-/// reverse it the same way). Non-finite input is passed through so
-/// validation rejects it.
-fn appkit_tilt_y_to_degrees(raw: f32) -> f32 {
-    if raw.is_finite() {
-        arcen_input::pen_axes::appkit_tilt_y_degrees(f64::from(raw))
-    } else {
-        raw
-    }
-}
-
-/// Normalize `-[NSEvent rotation]` into `0.0..360.0` via the shared
-/// `arcen_input::pen_axes::wrap_rotation_degrees`.
-///
-/// Apple's documentation for the degrees this reports does not commit to a
-/// `0..360` vs. `-180..180` sign convention across tablet drivers. Rather
-/// than assume one, this wraps any finite value into `0..360` (a full
-/// rotation reads the same regardless of which sign convention the driver
-/// used). Non-finite input is passed through unchanged so
-/// `PenEvent::validate` rejects it explicitly instead of this function
-/// silently inventing `0.0`.
-fn normalize_rotation(raw: f32) -> f32 {
-    if raw.is_finite() {
-        arcen_input::pen_axes::wrap_rotation_degrees(f64::from(raw))
-    } else {
-        raw
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tablet::sample::TabletButtonMask;
+    use arcen_input::pen_buttons::DriverClick;
 
     fn metadata(sequence: u64) -> LowLatencyMetadata {
         LowLatencyMetadata {
@@ -689,38 +565,52 @@ mod tests {
             .is_none());
     }
 
+    fn axes(tilt_x: f32, tilt_y: f32, rotation: f32) -> PenEvent {
+        let mut sample = point(0.0, 0.0, 0.1, 0);
+        sample.tilt_x = tilt_x;
+        sample.tilt_y = tilt_y;
+        sample.rotation_degrees = rotation;
+        TabletMapper::new()
+            .on_point(sample, view(), metadata(1))
+            .expect("valid point sample maps")
+    }
+
     #[test]
     fn tilt_extremes_map_to_plus_minus_ninety_degrees() {
-        assert_eq!(tilt_to_degrees(-1.0), -90.0);
-        assert_eq!(tilt_to_degrees(1.0), 90.0);
-        assert_eq!(tilt_to_degrees(0.0), 0.0);
+        assert_eq!(axes(-1.0, 0.0, 0.0).tilt_x_degrees, -90.0);
+        assert_eq!(axes(1.0, 0.0, 0.0).tilt_x_degrees, 90.0);
+        assert_eq!(axes(0.0, 0.0, 0.0).tilt_x_degrees, 0.0);
     }
 
     #[test]
     fn appkit_tilt_y_toward_the_top_is_negative_wire_tilt() {
-        assert_eq!(appkit_tilt_y_to_degrees(0.5), -45.0);
-        assert_eq!(appkit_tilt_y_to_degrees(-1.0), 90.0);
-        assert_eq!(appkit_tilt_y_to_degrees(0.0), 0.0);
-        assert!(appkit_tilt_y_to_degrees(f32::NAN).is_nan());
+        assert_eq!(axes(0.0, 0.5, 0.0).tilt_y_degrees, -45.0);
+        assert_eq!(axes(0.0, -1.0, 0.0).tilt_y_degrees, 90.0);
+        assert_eq!(axes(0.0, 0.0, 0.0).tilt_y_degrees, 0.0);
+        let mut sample = point(0.0, 0.0, 0.1, 0);
+        sample.tilt_y = f32::NAN;
+        assert!(TabletMapper::new()
+            .on_point(sample, view(), metadata(1))
+            .is_none());
     }
 
     #[test]
     fn tilt_beyond_documented_range_is_clamped() {
-        assert_eq!(tilt_to_degrees(-2.0), -90.0);
-        assert_eq!(tilt_to_degrees(2.0), 90.0);
+        assert_eq!(axes(-2.0, 0.0, 0.0).tilt_x_degrees, -90.0);
+        assert_eq!(axes(2.0, 0.0, 0.0).tilt_x_degrees, 90.0);
     }
 
     #[test]
     fn rotation_wraps_negative_values_into_0_360() {
-        assert_eq!(normalize_rotation(-90.0), 270.0);
-        assert_eq!(normalize_rotation(-1.0), 359.0);
-        assert_eq!(normalize_rotation(0.0), 0.0);
-        assert_eq!(normalize_rotation(359.0), 359.0);
+        assert_eq!(axes(0.0, 0.0, -90.0).rotation_degrees, 270.0);
+        assert_eq!(axes(0.0, 0.0, -1.0).rotation_degrees, 359.0);
+        assert_eq!(axes(0.0, 0.0, 0.0).rotation_degrees, 0.0);
+        assert_eq!(axes(0.0, 0.0, 359.0).rotation_degrees, 359.0);
     }
 
     #[test]
     fn rotation_wraps_a_full_360_back_to_zero() {
-        assert_eq!(normalize_rotation(360.0), 0.0);
+        assert_eq!(axes(0.0, 0.0, 360.0).rotation_degrees, 0.0);
     }
 
     #[test]

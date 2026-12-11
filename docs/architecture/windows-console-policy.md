@@ -109,7 +109,12 @@ session agent stays, keeping the desk dark with its keyboard and mouse blocked,
 until the session is locked or disconnected; then it exits, and the displays it
 can no longer restore from the locked session are restored behind the lock
 screen by `restore-display --console`, which runs as LocalSystem on the
-console's input desktop. A session that refuses both is asked again every 5
+console's input desktop. LocalSystem applies only a journal the session's own
+account wrote (the broker binds the journal to the account whose agent it
+starts), that no other account may change (the agent creates it so), and only
+in that account's session or on the sign-in screen
+(`arcen_outputs::display_lease::record_replay`, #711); any other journal waits
+for its account's next session, whose agent restores it. A session that refuses both is asked again every 5
 seconds for a minute and then every 30 seconds, and its desk stays dark and
 blocked meanwhile: `required` never gives the desk back unlocked. The session
 agent applies the same rule however its attachment ends (a desk check that

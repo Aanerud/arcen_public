@@ -11,7 +11,14 @@
 /// One complete encoded frame, ready to be wire-framed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessUnit {
+    /// `header_room` reserved bytes, then the encoded frame
+    /// ([`Self::payload`]).
     pub data: Vec<u8>,
+    /// Bytes reserved at the front of `data` for the wire header, so framing
+    /// writes the header in place instead of copying the frame behind it
+    /// (`arcen_media::video::video_frame_message_in_place`). Zero for a
+    /// canvas record, which is already a whole wire frame.
+    pub header_room: usize,
     pub is_keyframe: bool,
     /// When the Pier read this frame from the encoder. The wire timestamp is
     /// taken from it, so every host-side wait before the network counts in
@@ -30,7 +37,15 @@ impl AccessUnit {
     /// A frame read from the encoder now.
     #[must_use]
     pub fn new(data: Vec<u8>, is_keyframe: bool) -> Self {
+        Self::with_header_room(data, 0, is_keyframe)
+    }
+
+    /// A frame read from the encoder now into `data` after `header_room`
+    /// reserved bytes (clamped to `data`).
+    #[must_use]
+    pub fn with_header_room(data: Vec<u8>, header_room: usize, is_keyframe: bool) -> Self {
         Self {
+            header_room: header_room.min(data.len()),
             data,
             is_keyframe,
             read_at: std::time::Instant::now(),
@@ -54,5 +69,11 @@ impl AccessUnit {
             canvas: true,
             ..Self::new(data, reset)
         })
+    }
+
+    /// The encoded frame, without the reserved header room.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        &self.data[self.header_room..]
     }
 }

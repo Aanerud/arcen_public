@@ -92,7 +92,6 @@ pub struct WindowInput {
     /// and the connection bar does not have the keyboard); otherwise winit
     /// and egui do, which switch it on only for a focused text field.
     owns_input_method: bool,
-    epoch: Instant,
     host_cursor: Option<arcen_input::cursor::DeckCursor>,
     bridged_pen: bool,
     cursor_scale: f32,
@@ -133,7 +132,6 @@ impl WindowInput {
             modal_keys: ModalKeys::default(),
             ui_buttons: 0,
             owns_input_method: false,
-            epoch: Instant::now(),
             host_cursor: None,
             bridged_pen: false,
             cursor_scale: 1.0,
@@ -719,12 +717,10 @@ impl WindowInput {
 
     fn handle_pen(&mut self, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
         let image = self.image?;
-        let epoch = self.epoch;
         let sink = &self.sink;
-        self.pen
-            .handle(self.hwnd, msg, wparam, image, epoch, |event| {
-                sink.input(InputEvent::Pen(event));
-            })
+        self.pen.handle(self.hwnd, msg, wparam, image, |event| {
+            sink.input(InputEvent::Pen(event));
+        })
     }
 
     fn handle_mouse(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -810,7 +806,7 @@ impl WindowInput {
             // While the pen is in range it owns the pointer, and a click its
             // tablet driver performs for a pen button is the pen's.
             let sink = &self.sink;
-            if let Some(result) = self.pen.mouse_message(msg, self.epoch, |event| {
+            if let Some(result) = self.pen.mouse_message(msg, |event| {
                 sink.input(InputEvent::Pen(event));
             }) {
                 return Some(result);
@@ -896,7 +892,7 @@ impl WindowInput {
         self.mouse.release_buttons(|event| sink.input(event));
         self.ui_buttons = 0;
         self.consumed_buttons = 0;
-        if let Some(event) = self.pen.leave(self.epoch) {
+        if let Some(event) = self.pen.leave() {
             self.sink.input(InputEvent::Pen(event));
         }
         if self.mouse.unlock() {
@@ -1134,7 +1130,7 @@ mod modal_tests {
     use super::{HostInputFacts, InputEvent, InputSink, WindowInput};
 
     #[derive(Clone, Default)]
-    struct Sent(Arc<Mutex<Vec<InputEvent>>>);
+    pub(super) struct Sent(Arc<Mutex<Vec<InputEvent>>>);
 
     impl InputSink for Sent {
         fn input(&self, event: InputEvent) {
@@ -1143,7 +1139,7 @@ mod modal_tests {
     }
 
     impl Sent {
-        fn take(&self) -> Vec<InputEvent> {
+        pub(super) fn take(&self) -> Vec<InputEvent> {
             std::mem::take(&mut *self.0.lock().unwrap())
         }
     }
@@ -1168,7 +1164,7 @@ mod modal_tests {
 
     /// A session window's input on a hidden popup (destroyed when the
     /// returned guard drops), its picture filling the window.
-    struct TestWindow(windows::Win32::Foundation::HWND);
+    pub(super) struct TestWindow(pub(super) windows::Win32::Foundation::HWND);
 
     impl Drop for TestWindow {
         fn drop(&mut self) {
@@ -1177,7 +1173,7 @@ mod modal_tests {
         }
     }
 
-    fn session_input() -> (TestWindow, WindowInput, Sent) {
+    pub(super) fn session_input() -> (TestWindow, WindowInput, Sent) {
         // SAFETY: a plain hidden popup of the system's static class, on this
         // thread, destroyed by the guard.
         let hwnd = unsafe {

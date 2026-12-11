@@ -40,13 +40,18 @@ use arcen_telemetry::{
 };
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use zip::{CompressionMethod, System, ZipWriter};
 
 mod native_identity;
+pub mod pier;
 pub mod seal;
 mod source;
 pub mod summary;
 
+pub use pier::{
+    LogListingError, PIER_CONFIG_ARCHIVE_PATH, PierLogListing, pier_archive_name,
+    write_pier_archive, write_pier_bundle,
+};
 pub use seal::{BundleSealer, SealedArchive, write_sealed_archive};
 pub use source::{
     ContainerFacts, FileIdentity, IdentityScheme, LinkFacts, OpenedSource, Owner, SourceFacts,
@@ -248,7 +253,11 @@ pub struct Collector<W: Write + Seek> {
 impl<W: Write + Seek> Collector<W> {
     /// Starts a bundle in `writer`. Every entry is deflated, private
     /// (`0600` when extracted on Unix) and stamped with `generated_at`, so
-    /// a fixed time, key and content give a byte-identical archive.
+    /// a fixed time, key and content give a byte-identical archive. Entries
+    /// are marked as made on Unix on every OS: the `zip` crate defaults to
+    /// MS-DOS attributes on Windows, which carry no mode, so a bundle built
+    /// by a Windows Pier would otherwise extract as `0664` and differ in
+    /// bytes from the same bundle built elsewhere.
     pub fn new(
         writer: W,
         component: BundleComponent,
@@ -265,6 +274,7 @@ impl<W: Write + Seek> Collector<W> {
             options: SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .unix_permissions(0o600)
+                .system(System::Unix)
                 .last_modified_time(zip_time(generated_at)),
             total_bytes: 0,
             omission_count: 0,

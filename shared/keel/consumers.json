@@ -9,6 +9,18 @@
       "package": "arcen-capenc",
       "dependency_kind": "normal",
       "contracts": ["activity", "cadence", "damage", "external", "grid", "hash", "scenario"],
+      "production_uses": [
+        {
+          "id": "windows-wide-convert-at-submission",
+          "symbol": "ConvertAtSubmission",
+          "reason": "The Windows NVENC wide (FP16) capture, GPU shader or CPU route, is landed when it arrives and converted only when a submission is due, for the newest landing, by the shared rule: a desktop redrawing faster than the stream costs one conversion per submitted frame (#717 R4-16). The eight-bit fast path is untouched."
+        },
+        {
+          "id": "linux-wayland-software-packed-copy",
+          "symbol": "copy_bgra_into_packed",
+          "reason": "The Linux Wayland software runner copies a leased PipeWire frame into its retained picture by the shared row rule: a last row without padding is accepted, and once the retained picture is whole only the producer's accumulated damage is patched (#799 R3-17, R3-19). The eight-bit NvFBC path is untouched."
+        }
+      ],
       "paths": [
         {
           "id": "linux-xorg-auto",

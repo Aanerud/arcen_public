@@ -133,8 +133,9 @@ pub use hid_host::{
 pub use hid_publish::{
     APPLE_COLLECTION_USAGES, APPLE_EVENT_PAGES, APPLE_VENDOR_PAGE, BoundDriver, BoundDriverRefusal,
     DRIVER_DEADLINE, DRIVER_SETTLE, DriverGate, DriverRead, DriverRefusal, DriverVerdict,
-    HeldReport, HidPublishPolicy, INERT_DRIVER_CLASSES, MAX_HELD_REPORTS, PublishRefusal,
-    bound_driver_verdict, publishable,
+    HeldReport, HidPublishPolicy, INERT_DRIVER_CLASSES, MAX_HELD_REPORTS, NamingRefusal,
+    PublicationRefusal, PublishRefusal, PublishedNaming, admit_publication, bound_driver_verdict,
+    primary_usage, publishable, published_naming_verdict,
 };
 pub use hid_view::{
     HidView, HidViewError, HiddenTarget, InterfaceNumbering, MAX_RAW_INTERFACE_DESCRIPTORS,

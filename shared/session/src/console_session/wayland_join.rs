@@ -493,17 +493,13 @@ fn compositor_of_session(
     session: &str,
     user_display: Option<&str>,
 ) -> bool {
-    let slice = format!("/user.slice/user-{uid}.slice/");
-    let cgroup = process.cgroup.trim();
-    let normal = cgroup
-        .split('/')
-        .skip(1)
-        .all(|part| !part.is_empty() && part != "." && part != "..");
-    if !normal || !cgroup.starts_with(&slice) {
+    let Some(login) = crate::login_cgroup::LoginCgroup::from_path(process.cgroup.trim()) else {
+        return false;
+    };
+    if login.uid() != uid {
         return false;
     }
-    let scope = format!("{slice}session-{session}.scope");
-    if cgroup == scope {
+    if login.is_in_session(uid, session) {
         return true;
     }
     match process.session_id.as_deref() {

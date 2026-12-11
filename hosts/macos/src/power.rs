@@ -18,6 +18,25 @@ pub fn declare_user_activity() -> bool {
     native::declare_user_activity()
 }
 
+/// Wakes sleeping displays for a Deck whose account is proved, so the
+/// handshake can read them: a sleeping display is not an active one.
+///
+/// Only once the account is proved (`crate::session`'s deferred offer,
+/// #712 R5-24): a connection that has given no password changes nothing on
+/// the desk. And only when no display is awake: declaring activity over an
+/// awake display would postpone its idle sleep, and with it a "require
+/// password after the display turns off" lock.
+pub async fn wake_displays() {
+    let asleep = || crate::displays::probe().is_ok_and(|displays| displays.is_empty());
+    if !asleep() || !declare_user_activity() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while asleep() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// An `IOPMAssertion` that keeps the Mac from idle sleep while it is held;
 /// released on drop. The display may still sleep by the user's settings
 /// (a remote session is not looking at it); the machine does not.
@@ -101,9 +120,18 @@ mod native {
             let text = std::ffi::CString::new(text).ok()?;
             // SAFETY: a NUL-terminated UTF-8 string and the default allocator;
             // the result follows the create rule and is released on drop.
-            let string =
-                unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8) };
-            (!string.is_null()).then_some(Self(string))
+            Self::owned(unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8) })
+        }
+
+        /// Takes a Create-rule string; `None` for null. Not `then_some`: an
+        /// eager `Self(null)` would be dropped, and CFRelease(NULL) aborts
+        /// the process.
+        fn owned(string: CFTypeRef) -> Option<Self> {
+            if string.is_null() {
+                None
+            } else {
+                Some(Self(string))
+            }
         }
     }
 
@@ -114,18 +142,40 @@ mod native {
         }
     }
 
+    /// The id of the last declared activity, passed back on the next
+    /// declaration so it renews that assertion (`IOPMLib.h`: "track the
+    /// returned value for assertionID, and pass it in"). A fresh id each
+    /// time added an assertion per declaration, and with display sleep off
+    /// none of them ever lapsed (LF-708-07).
+    ///
+    /// Held across the read, the declaration and the store, so two first
+    /// declarations at once cannot both pass zero and allocate two (A3-11).
+    static USER_ACTIVITY: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+
     pub(super) fn declare_user_activity() -> bool {
         let Some(name) = CfString::new("Arcen Deck connecting") else {
             return false;
         };
-        let mut assertion = 0_u32;
-        // SAFETY: a live name and a writable id. A declared activity lasts
-        // as long as the user's display-sleep setting and then lapses by
-        // itself, so the id is not kept.
-        let status = unsafe {
-            IOPMAssertionDeclareUserActivity(name.0, USER_ACTIVE_LOCAL, &raw mut assertion)
-        };
-        status == 0
+        renew(&USER_ACTIVITY, |assertion| {
+            // SAFETY: a live name and a writable id. A declared activity
+            // lasts as long as the user's display-sleep setting and then
+            // lapses by itself; a lapsed id passed back gets a new one.
+            unsafe { IOPMAssertionDeclareUserActivity(name.0, USER_ACTIVE_LOCAL, assertion) }
+        })
+    }
+
+    /// Declares with the id `held` keeps, and keeps the id declared; one
+    /// caller at a time, the id unchanged when the declaration fails.
+    fn renew(held: &std::sync::Mutex<u32>, declare: impl FnOnce(*mut u32) -> i32) -> bool {
+        let mut id = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut assertion = *id;
+        let declared = declare(&raw mut assertion) == 0;
+        if declared {
+            *id = assertion;
+        }
+        declared
     }
 
     pub(super) fn prevent_idle_sleep(reason: &str) -> Option<u32> {
@@ -143,6 +193,125 @@ mod native {
     pub(super) fn release(assertion: u32) {
         // SAFETY: an id `prevent_idle_sleep` created and nobody released.
         let _ = unsafe { IOPMAssertionRelease(assertion) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{CFRelease, CFStringCreateWithCString, CFTypeRef, CfString, UTF8, c_void};
+
+        /// A string Core Foundation could not make (bytes that are not
+        /// UTF-8) is never released (night review N-10).
+        #[test]
+        fn a_string_that_cannot_be_made_is_never_released() {
+            // SAFETY: a NUL-terminated byte string and the default allocator.
+            let string =
+                unsafe { CFStringCreateWithCString(std::ptr::null(), c"\xff\xfe".as_ptr(), UTF8) };
+            assert!(CfString::owned(string).is_none());
+            assert!(CfString::new("Arcen Deck connecting").is_some());
+        }
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFNumberCreate(allocator: CFTypeRef, kind: isize, value: *const c_void)
+            -> CFTypeRef;
+            fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+            fn CFArrayGetCount(array: CFTypeRef) -> isize;
+            fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
+            fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
+        }
+
+        #[link(name = "IOKit", kind = "framework")]
+        unsafe extern "C" {
+            fn IOPMCopyAssertionsByProcess(by_process: *mut CFTypeRef) -> i32;
+        }
+
+        /// `kCFNumberSInt32Type`.
+        const SINT32: isize = 3;
+
+        /// How many of this process's power assertions are named `name`.
+        fn own_assertions_named(name: &str) -> usize {
+            let name = CfString::new(name).expect("assertion name");
+            let name_key = CfString::new("AssertName").expect("key");
+            let pid = i32::try_from(std::process::id()).expect("pid");
+            let mut by_process: CFTypeRef = std::ptr::null();
+            // SAFETY: a writable out-pointer; the copy is released below.
+            assert_eq!(
+                unsafe { IOPMCopyAssertionsByProcess(&raw mut by_process) },
+                0
+            );
+            assert!(!by_process.is_null());
+            // SAFETY: a live `i32` read as `kCFNumberSInt32Type`; released below.
+            let pid_key =
+                unsafe { CFNumberCreate(std::ptr::null(), SINT32, (&raw const pid).cast()) };
+            assert!(!pid_key.is_null());
+            let mut count = 0;
+            // SAFETY: a live dictionary and keys; what the get rule returns is
+            // borrowed from `by_process`, which outlives this block.
+            unsafe {
+                let assertions = CFDictionaryGetValue(by_process, pid_key);
+                if !assertions.is_null() {
+                    for index in 0..CFArrayGetCount(assertions) {
+                        let entry = CFArrayGetValueAtIndex(assertions, index);
+                        let entry_name = CFDictionaryGetValue(entry, name_key.0);
+                        if !entry_name.is_null() && CFEqual(entry_name, name.0) != 0 {
+                            count += 1;
+                        }
+                    }
+                }
+                CFRelease(pid_key);
+                CFRelease(by_process);
+            }
+            count
+        }
+
+        /// Two first declarations at once allocate one assertion, and a
+        /// declaration that fails keeps the id (A3-11). The allocator is a
+        /// stand-in, slow enough for the two callers to overlap.
+        #[test]
+        fn simultaneous_first_declarations_allocate_one_assertion() {
+            use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+            let held = std::sync::Mutex::new(0);
+            let allocated = AtomicU32::new(0);
+            let start = std::sync::Barrier::new(2);
+            let declare = |assertion: *mut u32| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                // SAFETY: `renew` passes a live, writable id.
+                let id = unsafe { &mut *assertion };
+                if *id == 0 {
+                    *id = allocated.fetch_add(1, SeqCst) + 1;
+                }
+                0
+            };
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        start.wait();
+                        assert!(super::renew(&held, declare));
+                    });
+                }
+            });
+            assert_eq!(allocated.load(SeqCst), 1);
+            // SAFETY: as above.
+            assert!(!super::renew(&held, |id| unsafe {
+                *id = 99;
+                1
+            }));
+            let held = held
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(held, 1);
+        }
+
+        /// Repeated declarations renew one assertion; a fresh one per call
+        /// never lapsed with display sleep off (LF-708-07). Wakes this Mac's
+        /// displays, as a Deck arriving does.
+        #[test]
+        fn repeated_user_activity_renews_one_assertion() {
+            for _ in 0..3 {
+                assert!(super::declare_user_activity());
+            }
+            assert_eq!(own_assertions_named("Arcen Deck connecting"), 1);
+        }
     }
 }
 

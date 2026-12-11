@@ -582,8 +582,8 @@ pub fn convert_bgra_to_i420_rows(
     )
 }
 
-/// Fewer converted rows than this stay on the calling thread: a thread costs
-/// more than a few block rows of conversion.
+/// Fewer converted rows than this stay on the calling thread: starting or
+/// waking a thread costs more than a few block rows of conversion.
 const PARALLEL_MIN_ROWS: usize = 128;
 
 /// Convert the even, full-width row `ranges` of `source` to I420 under
@@ -591,9 +591,12 @@ const PARALLEL_MIN_ROWS: usize = 128;
 ///
 /// Each worker owns a band of whole 16-row block rows of the destination
 /// and converts the parts of `ranges` inside it, so the result is the same
-/// as [`convert_bgra_to_i420_rows`] over each range. Small jobs (under 128
-/// rows in total) and `workers <= 1` stay on the calling thread. The
-/// conversion allocates no memory.
+/// as [`convert_bgra_to_i420_rows`] over each range; a band outside every
+/// range starts no thread. Small jobs (under 128 rows in total) and
+/// `workers <= 1` stay on the calling thread. The conversion allocates no
+/// memory for the planes. A caller that converts every frame lends a
+/// persistent pool to `convert_bgra_to_i420_rows_on_pool` (feature
+/// `conversion-pool`) instead of starting threads per call.
 ///
 /// # Errors
 ///
@@ -606,12 +609,129 @@ pub fn convert_bgra_to_i420_rows_parallel(
     transform: ColorTransform,
     workers: usize,
 ) -> Result<(), ConversionError> {
+    let Some(mut bands) = i420_bands(source, destination, ranges, transform, workers)? else {
+        return Ok(());
+    };
+    let Some(local) = bands.next() else {
+        return Ok(());
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = bands
+            .map(|band| scope.spawn(move || band.convert()))
+            .collect();
+        let local_result = local.convert();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or(Err(ConversionError::GeometryMismatch))
+            })
+            .chain(std::iter::once(local_result))
+            .collect::<Result<(), ConversionError>>()
+    })
+}
+
+/// Convert the even, full-width row `ranges` of `source` to I420 under
+/// `transform`, spread over the threads of `pool`.
+///
+/// The same bands as [`convert_bgra_to_i420_rows_parallel`] with one band
+/// per pool thread, run as the pool's jobs: the result is the same as
+/// [`convert_bgra_to_i420_rows`] over each range, a band outside every
+/// range costs nothing, and small jobs (under 128 rows in total) and a
+/// one-thread pool stay on the calling thread. The conversion writes no
+/// memory outside the ranges and starts no thread.
+///
+/// # Errors
+///
+/// Rejects geometry mismatch and invalid row ranges before converting
+/// anything.
+#[cfg(feature = "conversion-pool")]
+pub fn convert_bgra_to_i420_rows_on_pool(
+    source: BgraFrame<'_>,
+    destination: &mut I420FrameMut<'_>,
+    ranges: &[Range<usize>],
+    transform: ColorTransform,
+    pool: &super::ConversionPool,
+) -> Result<(), ConversionError> {
+    let Some(bands) = i420_bands(source, destination, ranges, transform, pool.threads())? else {
+        return Ok(());
+    };
+    pool.run(bands.map(|band| move || band.convert()))
+        .map_err(|error| match error {
+            super::ConversionJobError::Failed(error) => error,
+            super::ConversionJobError::Panicked => ConversionError::GeometryMismatch,
+        })
+}
+
+/// One band of whole 16-row block rows of an I420 destination and the parts
+/// of the dirty ranges inside it.
+struct I420Band<'a> {
+    pixels: &'a [u8],
+    stride: usize,
+    width: usize,
+    start: usize,
+    end: usize,
+    ranges: &'a [Range<usize>],
+    y: &'a mut [u8],
+    y_stride: usize,
+    u: &'a mut [u8],
+    u_stride: usize,
+    v: &'a mut [u8],
+    v_stride: usize,
+    transform: ColorTransform,
+}
+
+impl I420Band<'_> {
+    fn convert(self) -> Result<(), ConversionError> {
+        let (start, end) = (self.start, self.end);
+        let band = BgraFrame::new(
+            &self.pixels[start * self.stride..],
+            self.width,
+            end - start,
+            self.stride,
+        )
+        .map_err(|_| ConversionError::GeometryMismatch)?;
+        for rows in self.ranges {
+            let (from, to) = (rows.start.max(start), rows.end.min(end));
+            if from < to {
+                convert_rows(
+                    band,
+                    self.width,
+                    from - start..to - start,
+                    &mut *self.y,
+                    self.y_stride,
+                    ChromaPlanes::I420 {
+                        u: &mut *self.u,
+                        u_stride: self.u_stride,
+                        v: &mut *self.v,
+                        v_stride: self.v_stride,
+                    },
+                    self.transform,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates `ranges`, then either converts them on the calling thread
+/// (`Ok(None)`: one thread, or too few rows to split) or cuts the
+/// destination into `threads` bands and returns those that hold part of a
+/// range.
+fn i420_bands<'a>(
+    source: BgraFrame<'a>,
+    destination: &'a mut I420FrameMut<'_>,
+    ranges: &'a [Range<usize>],
+    transform: ColorTransform,
+    threads: usize,
+) -> Result<Option<impl Iterator<Item = I420Band<'a>>>, ConversionError> {
     let (width, height) = (destination.width, destination.height);
     for rows in ranges {
         validate_rows(source, width, height, rows)?;
     }
     let total: usize = ranges.iter().map(ExactSizeIterator::len).sum();
-    if workers <= 1 || total < PARALLEL_MIN_ROWS {
+    if threads <= 1 || total < PARALLEL_MIN_ROWS {
         for rows in ranges {
             convert_rows(
                 source,
@@ -628,69 +748,48 @@ pub fn convert_bgra_to_i420_rows_parallel(
                 transform,
             )?;
         }
-        return Ok(());
+        return Ok(None);
     }
-    let band_rows = height.div_ceil(workers).next_multiple_of(16);
+    let band_rows = height.div_ceil(threads).next_multiple_of(16);
     let (y_stride, u_stride, v_stride) = (
         destination.y_stride,
         destination.u_stride,
         destination.v_stride,
     );
-    let stride = source.stride();
-    let pixels = source.pixels();
+    let (stride, pixels) = (source.stride(), source.pixels());
     let y_bands = destination.y.chunks_mut(band_rows * y_stride);
     let u_bands = destination.u.chunks_mut(band_rows / 2 * u_stride);
     let v_bands = destination.v.chunks_mut(band_rows / 2 * v_stride);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut local_result = Ok(());
-        for (index, ((y, u), v)) in y_bands.zip(u_bands).zip(v_bands).enumerate() {
-            let start = index * band_rows;
-            if start >= height {
-                break;
-            }
-            let end = (start + band_rows).min(height);
-            let band = BgraFrame::new(&pixels[start * stride..], width, end - start, stride)
-                .map_err(|_| ConversionError::GeometryMismatch);
-            let mut work = move || -> Result<(), ConversionError> {
-                let band = band?;
-                for rows in ranges {
-                    let (from, to) = (rows.start.max(start), rows.end.min(end));
-                    if from < to {
-                        convert_rows(
-                            band,
-                            width,
-                            from - start..to - start,
-                            &mut *y,
-                            y_stride,
-                            ChromaPlanes::I420 {
-                                u: &mut *u,
-                                u_stride,
-                                v: &mut *v,
-                                v_stride,
-                            },
-                            transform,
-                        )?;
-                    }
+    Ok(Some(
+        y_bands
+            .zip(u_bands)
+            .zip(v_bands)
+            .enumerate()
+            .map(move |(index, ((y, u), v))| {
+                let start = index * band_rows;
+                I420Band {
+                    pixels,
+                    stride,
+                    width,
+                    start,
+                    end: (start + band_rows).min(height),
+                    ranges,
+                    y,
+                    y_stride,
+                    u,
+                    u_stride,
+                    v,
+                    v_stride,
+                    transform,
                 }
-                Ok(())
-            };
-            if end == height {
-                local_result = work();
-            } else {
-                handles.push(scope.spawn(work));
-            }
-        }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or(Err(ConversionError::GeometryMismatch))
             })
-            .chain(std::iter::once(local_result))
-            .collect::<Result<(), ConversionError>>()
-    })
+            .take_while(move |band| band.start < height)
+            .filter(|band| {
+                band.ranges
+                    .iter()
+                    .any(|rows| rows.start.max(band.start) < rows.end.min(band.end))
+            }),
+    ))
 }
 
 /// Convert a complete checked BGRA frame to 8-bit planar 4:4:4.
@@ -2358,9 +2457,19 @@ mod tests {
     use super::*;
     use crate::video::{I420FrameMut, I444FrameMut, I444P16FrameMut, Nv12FrameMut};
 
-    #[test]
-    #[allow(clippy::single_range_in_vec_init)]
-    fn parallel_i420_bands_match_the_serial_conversion() {
+    type I420Planes = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+    /// A 96x400 noise picture and the I420 planes `run` converts its
+    /// `ranges` into, from planes that start at 7.
+    fn convert_i420_noise(
+        ranges: &[Range<usize>],
+        run: impl FnOnce(
+            BgraFrame<'_>,
+            &mut I420FrameMut<'_>,
+            &[Range<usize>],
+            ColorTransform,
+        ) -> Result<(), ConversionError>,
+    ) -> Result<I420Planes, ConversionError> {
         let (width, height) = (96_usize, 400_usize);
         let mut state = 0x9e37_79b9_u32;
         let pixels: Vec<u8> = (0..width * height * 4)
@@ -2372,52 +2481,101 @@ mod tests {
             })
             .collect();
         let source = BgraFrame::new(&pixels, width, height, width * 4).expect("frame");
-        let transform = ColorTransform::legacy_bt709_limited();
-        let convert = |ranges: &[Range<usize>], workers: usize| {
-            let (mut y, mut u, mut v) = (
-                vec![7_u8; width * height],
-                vec![7_u8; width * height / 4],
-                vec![7_u8; width * height / 4],
-            );
-            let mut destination = I420FrameMut::new(
-                width as u32,
-                height as u32,
-                &mut y,
-                width,
-                &mut u,
-                width / 2,
-                &mut v,
-                width / 2,
-            )
-            .expect("destination");
-            convert_bgra_to_i420_rows_parallel(
-                source,
-                &mut destination,
-                ranges,
-                transform,
-                workers,
-            )
-            .expect("conversion");
-            (y, u, v)
-        };
-        for ranges in [
-            vec![0..height],
+        let (mut y, mut u, mut v) = (
+            vec![7_u8; width * height],
+            vec![7_u8; width * height / 4],
+            vec![7_u8; width * height / 4],
+        );
+        let mut destination = I420FrameMut::new(
+            width as u32,
+            height as u32,
+            &mut y,
+            width,
+            &mut u,
+            width / 2,
+            &mut v,
+            width / 2,
+        )
+        .expect("destination");
+        run(
+            source,
+            &mut destination,
+            ranges,
+            ColorTransform::legacy_bt709_limited(),
+        )?;
+        Ok((y, u, v))
+    }
+
+    #[allow(clippy::single_range_in_vec_init)]
+    fn i420_test_ranges() -> [Vec<Range<usize>>; 4] {
+        [
+            vec![0..400],
             vec![0..16, 48..208, 384..400],
             vec![16..32],
             vec![],
-        ] {
-            let serial = convert(&ranges, 1);
-            for workers in [2, 3, 4, 7, 64] {
-                assert_eq!(convert(&ranges, workers), serial, "{ranges:?} on {workers}");
+        ]
+    }
+
+    /// The published entry point keeps its `workers` count and needs no
+    /// feature (b1 review B-13).
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn parallel_i420_bands_match_the_serial_conversion() {
+        for ranges in i420_test_ranges() {
+            let serial = convert_i420_noise(&ranges, |source, destination, ranges, transform| {
+                for rows in ranges {
+                    convert_bgra_to_i420_rows(source, destination, rows.clone(), transform)?;
+                }
+                Ok(())
+            })
+            .expect("serial");
+            for workers in [0, 1, 2, 3, 4, 7, 64] {
+                let parallel = convert_i420_noise(&ranges, |source, destination, ranges, t| {
+                    convert_bgra_to_i420_rows_parallel(source, destination, ranges, t, workers)
+                })
+                .expect("conversion");
+                assert_eq!(parallel, serial, "{ranges:?} on {workers}");
             }
         }
-        let (mut y, mut u, mut v) = (vec![0; 96 * 400], vec![0; 96 * 100], vec![0; 96 * 100]);
-        let mut destination =
-            I420FrameMut::new(96, 400, &mut y, 96, &mut u, 48, &mut v, 48).expect("destination");
-        assert!(matches!(
-            convert_bgra_to_i420_rows_parallel(source, &mut destination, &[0..401], transform, 4),
+        assert_eq!(
+            convert_i420_noise(&[0..401], |source, destination, ranges, transform| {
+                convert_bgra_to_i420_rows_parallel(source, destination, ranges, transform, 4)
+            }),
             Err(ConversionError::InvalidRowRange)
-        ));
+        );
+    }
+
+    #[cfg(feature = "conversion-pool")]
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn pooled_i420_bands_match_the_threaded_conversion() {
+        use crate::video::ConversionPool;
+        let pools: Vec<ConversionPool> = [2, 3, 4, 7, 64]
+            .into_iter()
+            .map(|threads| ConversionPool::new(threads, "i420-test").expect("pool"))
+            .collect();
+        for ranges in i420_test_ranges() {
+            let threaded = convert_i420_noise(&ranges, |source, destination, ranges, transform| {
+                convert_bgra_to_i420_rows_parallel(source, destination, ranges, transform, 4)
+            })
+            .expect("threaded");
+            for pool in pools.iter().chain([&ConversionPool::serial()]) {
+                // Twice: the second frame reuses the same workers.
+                for _ in 0..2 {
+                    let pooled = convert_i420_noise(&ranges, |source, destination, ranges, t| {
+                        convert_bgra_to_i420_rows_on_pool(source, destination, ranges, t, pool)
+                    })
+                    .expect("conversion");
+                    assert_eq!(pooled, threaded, "{ranges:?} on {pool:?}");
+                }
+            }
+        }
+        assert_eq!(
+            convert_i420_noise(&[0..401], |source, destination, ranges, transform| {
+                convert_bgra_to_i420_rows_on_pool(source, destination, ranges, transform, &pools[2])
+            }),
+            Err(ConversionError::InvalidRowRange)
+        );
     }
 
     #[allow(

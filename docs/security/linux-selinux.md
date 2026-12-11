@@ -19,7 +19,7 @@ spawns without a transition, as `system_u:system_r:unconfined_service_t:s0`.
 | --- | --- | --- |
 | Pier (`arcen-pier`) | root | `system_u:system_r:unconfined_service_t:s0` |
 | Session launcher (`arcen-pier session-launcher`) | root | the Pier's |
-| Launcher's own helpers: `loginctl`, `busctl`, Xorg, `xauth`, `xrandr`, `xdpyinfo` | root | the launcher's |
+| Launcher's own helpers: `loginctl`, `busctl`, Xorg, `xrandr`, `xdpyinfo` | root | the launcher's |
 | Session agent and everything it starts (GNOME Shell or Mutter, the private D-Bus, PipeWire, WirePlumber, the AT-SPI bus launcher and registry) | the user | the context PAM assigned, by default `unconfined_u:unconfined_r:unconfined_t:s0` (D-Bus then enters `unconfined_dbusd_t` by the policy's own rules) |
 | The compositor's Xwayland (X11 applications, `platform.session.wayland_x11_apps`) | the user | `unconfined_u:unconfined_r:xserver_t:s0`: the policy's own transition from `unconfined_t` on `/usr/bin/Xwayland` (`xserver_exec_t`); its `/tmp/.X11-unix/X<n>` sockets and `/tmp/.X<n>-lock` files are `user_tmp_t`. Arcen's module adds nothing for it |
 | Release helpers (`fusermount`, `rm` of the private runtime directory) | the user | the context PAM assigned |
@@ -40,7 +40,7 @@ sessions to be executed in the user context".
 
 The launcher's next `execve` is not the user's session. After PAM opens the
 session it still runs root helpers (`loginctl` to prove the logind session,
-`busctl`, Xorg, `xauth`). So, synchronously after `pam_open_session` returns
+`busctl`, Xorg). So, synchronously after `pam_open_session` returns
 and before it spawns anything (`hosts/linux/src/session/selinux.rs`):
 
 1. It reads the exec context PAM set and clears it from its thread, so its
@@ -199,7 +199,8 @@ test user, `dontaudit` disabled:
 
 The Xorg launcher shares the same code path. The Rocky 10 lab has no Xorg,
 so its run reached the PAM session, the context take-over and the root
-`xauth` `execve` (which failed `ENOENT`, not `EACCES`); the Rocky 9 Xorg
+`xauth` `execve` that launcher still made (which failed `ENOENT`, not
+`EACCES`; the Pier now writes the X authority itself and runs no `xauth`); the Rocky 9 Xorg
 lab runs with SELinux disabled, where nothing changes.
 
 ### The accessibility bus in a headless Wayland session

@@ -1,4 +1,29 @@
 {
+  "about": [
+    "Match My Layout as each Pier decides it today (v0.23.2), pinned before #626 shares the decision.",
+    "One case is one set of facts. Each Pier's test turns the facts into its own inputs, runs its real",
+    "functions, and must produce exactly the token in its column. 'n/a: ...' means the fact does not exist",
+    "on that Pier; every case still names every Pier, so a new case cannot skip one silently.",
+    "A column that differs from another is today's behaviour, not a target: #626 changes it in a later,",
+    "separately reviewed PR, which updates the token here with the reason.",
+    "Linux is a dedicated Xorg desktop, or Wayland where a case gives virtual_outputs. The encoder is the configured",
+    "value (default auto), parsed and resolved as each Pier's configuration does; a value a Pier rejects is n/a there.",
+    "Every Pier builds its own offer from the case facts with the function its handshake uses, so no Pier is",
+    "fed an offer it could not have sent. A request is any wire-valid sidecar, including ones a current Deck",
+    "would not send (it asks a smaller offer for what it offers, and unsupported rotations upright).",
+    "A token #626 changed carries 'changed': the step and why, as the accepted ADR 0009 amendment of 2026-12-06 has it.",
+    "Phases: preauth = the offer sent before sign-in; admission = the decision on the Deck's sidecar;",
+    "served = what the signed-in session serves (Windows serve_on_attached_outputs; Linux serves the",
+    "admitted plan, exact or its closest fit, or one legacy stream; macOS lock-screen route).",
+    "Tokens: 'offer max=N rotations=all|upright', 'withheld', 'withheld (Reason)'; 'not_requested',",
+    "'degraded:Reason(Detail)', 'refused:Reason(Detail)', 'planned ids=a=1,b=2' (plan order, client",
+    "display id = session monitor id), 'admitted ids=...'; served: 'exact ids=...', 'shown ids=...",
+    "exact_refusal=Detail', 'single_stream after degraded:...', 'primary_only ids=...'.",
+    "Reason(Detail) is the variant path of the Pier's typed reason, without its fields.",
+    "'offer' and 'outcomes' are the earlier Linux/Windows gate-order baseline; 'cases' is the cross-Pier one.",
+    "Tests: match_my_layout_decisions_match_the_cross_pier_baseline in hosts/linux/src/session/multi_monitor.rs,",
+    "hosts/windows/src/multi_monitor_gate.rs and hosts/macos/src/multi_monitor.rs."
+  ],
   "offer": {
     "max_monitors": 4,
     "supported_rotations": [
@@ -20,5 +45,634 @@
     "no_common_carrier",
     "planning_failed",
     "planned_carrier_a"
+  ],
+  "outcome_differences": {
+    "linux": [
+      {
+        "index": 6,
+        "outcome": "planned_carrier_a",
+        "changed": "#626 step 5 (Linux): two monitors on one head was planning_failed. The Linux Pier now plans the closest fit (arcen_outputs::closest_fit, the primary on the one head) and the Deck names the other; the Windows exact admission in this row still fails planning."
+      }
+    ]
+  },
+  "rosters": {
+    "one": [
+      {
+        "id": "primary",
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": true
+      }
+    ],
+    "two": [
+      {
+        "id": "primary",
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": true
+      },
+      {
+        "id": "secondary",
+        "x": 1920,
+        "y": 0,
+        "w": 1280,
+        "h": 720,
+        "rot": 0,
+        "primary": false
+      }
+    ],
+    "three": [
+      {
+        "id": "primary",
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": true
+      },
+      {
+        "id": "right",
+        "x": 1920,
+        "y": 0,
+        "w": 1280,
+        "h": 720,
+        "rot": 0,
+        "primary": false
+      },
+      {
+        "id": "far",
+        "x": 3200,
+        "y": 0,
+        "w": 1280,
+        "h": 720,
+        "rot": 0,
+        "primary": false
+      }
+    ],
+    "four": [
+      {
+        "id": "a",
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": true
+      },
+      {
+        "id": "b",
+        "x": 1920,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": false
+      },
+      {
+        "id": "c",
+        "x": 3840,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": false
+      },
+      {
+        "id": "d",
+        "x": 5760,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": false
+      }
+    ],
+    "primary_second": [
+      {
+        "id": "left",
+        "x": -1920,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": false
+      },
+      {
+        "id": "primary",
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": true
+      }
+    ],
+    "primary_off_origin": [
+      {
+        "id": "side",
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": false
+      },
+      {
+        "id": "primary",
+        "x": 1920,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "rot": 0,
+        "primary": true
+      }
+    ],
+    "portrait_secondary": [
+      {
+        "id": "primary",
+        "x": 0,
+        "y": 0,
+        "w": 2560,
+        "h": 1600,
+        "rot": 0,
+        "primary": true
+      },
+      {
+        "id": "portrait",
+        "x": 2560,
+        "y": 0,
+        "w": 1200,
+        "h": 1920,
+        "rot": 90,
+        "primary": false
+      }
+    ],
+    "oversize_one": [
+      {
+        "id": "primary",
+        "x": 0,
+        "y": 0,
+        "w": 5120,
+        "h": 3200,
+        "rot": 0,
+        "primary": true
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "preauth_operator_disabled",
+      "phase": "preauth",
+      "facts": {
+        "operator_enabled": false
+      },
+      "expect": {
+        "linux": "withheld",
+        "windows": "withheld",
+        "macos": "withheld (OperatorDisabled)"
+      }
+    },
+    {
+      "name": "preauth_four_outputs",
+      "phase": "preauth",
+      "facts": {
+        "outputs": 4
+      },
+      "expect": {
+        "linux": "offer max=4 rotations=all",
+        "windows": "offer max=4 rotations=all",
+        "macos": "offer max=4 rotations=all"
+      }
+    },
+    {
+      "name": "preauth_two_outputs",
+      "phase": "preauth",
+      "facts": {
+        "outputs": 2
+      },
+      "expect": {
+        "linux": "offer max=2 rotations=all",
+        "windows": "offer max=4 rotations=all",
+        "macos": "offer max=4 rotations=all"
+      }
+    },
+    {
+      "name": "preauth_operator_ceiling_two",
+      "phase": "preauth",
+      "facts": {
+        "outputs": 4,
+        "operator_ceiling": 2
+      },
+      "expect": {
+        "linux": "offer max=2 rotations=all",
+        "windows": "offer max=2 rotations=all",
+        "macos": "offer max=2 rotations=all"
+      }
+    },
+    {
+      "name": "preauth_outputs_read_empty",
+      "phase": "preauth",
+      "facts": {
+        "outputs": 0
+      },
+      "expect": {
+        "linux": "withheld",
+        "windows": "withheld",
+        "macos": "n/a: an empty display list refuses the whole handshake (HandshakeError::NoDisplays in advertise_with_config) before any offer is built"
+      }
+    },
+    {
+      "name": "preauth_outputs_unreadable",
+      "phase": "preauth",
+      "facts": {
+        "outputs": "unreadable"
+      },
+      "expect": {
+        "linux": "n/a: the offer reads configured or discovered heads, never a refused topology read",
+        "windows": "offer max=4 rotations=all",
+        "macos": "n/a: WindowServer's display list is always readable to the agent that builds the offer"
+      }
+    },
+    {
+      "name": "preauth_nvidia_headless_provider_without_outputs",
+      "phase": "preauth",
+      "facts": {
+        "outputs": 0,
+        "nvidia_headless": true
+      },
+      "expect": {
+        "linux": "n/a: no Pier-created NVIDIA headless outputs",
+        "windows": "offer max=2 rotations=all",
+        "macos": "n/a: no Pier-created NVIDIA headless outputs"
+      }
+    },
+    {
+      "name": "preauth_encoder_auto",
+      "phase": "preauth",
+      "facts": {
+        "encoder": "auto"
+      },
+      "expect": {
+        "linux": "offer max=4 rotations=all",
+        "windows": "offer max=4 rotations=all",
+        "macos": "n/a: one native encoder (VideoToolbox)"
+      }
+    },
+    {
+      "name": "preauth_encoder_software_h264",
+      "phase": "preauth",
+      "facts": {
+        "encoder": "software_h264"
+      },
+      "expect": {
+        "linux": "offer max=4 rotations=all",
+        "windows": "offer max=4 rotations=all",
+        "macos": "n/a: one native encoder (VideoToolbox)"
+      }
+    },
+    {
+      "name": "preauth_encoder_media_foundation",
+      "phase": "preauth",
+      "facts": {
+        "encoder": "media_foundation_hardware"
+      },
+      "expect": {
+        "linux": "n/a: not an accepted video.encoder value (parse_encoder_selection), and rejected with multi-monitor at config load",
+        "windows": "withheld",
+        "macos": "n/a: one native encoder (VideoToolbox)"
+      }
+    },
+    {
+      "name": "preauth_virtual_outputs_four",
+      "phase": "preauth",
+      "facts": {
+        "virtual_outputs": 4
+      },
+      "expect": {
+        "linux": "offer max=4 rotations=upright",
+        "windows": "n/a: no compositor virtual outputs",
+        "macos": "n/a: CGVirtualDisplay is not offer-bounded by a proven output count"
+      }
+    },
+    {
+      "name": "preauth_virtual_outputs_one",
+      "phase": "preauth",
+      "facts": {
+        "virtual_outputs": 1
+      },
+      "expect": {
+        "linux": "withheld",
+        "windows": "n/a: no compositor virtual outputs",
+        "macos": "n/a: CGVirtualDisplay is not offer-bounded by a proven output count"
+      }
+    },
+    {
+      "name": "admission_no_request",
+      "phase": "admission",
+      "request": null,
+      "expect": {
+        "linux": "not_requested",
+        "windows": "not_requested",
+        "macos": "not_requested"
+      }
+    },
+    {
+      "name": "admission_request_without_an_offer",
+      "phase": "admission",
+      "facts": {
+        "encoder": "media_foundation_hardware"
+      },
+      "request": "two",
+      "expect": {
+        "linux": "n/a: every encoder Linux accepts serves multi-monitor, so only a closed gate withholds its offer, and admission meets that gate first",
+        "windows": "degraded:NotAdvertised",
+        "macos": "n/a: one native encoder (VideoToolbox); its offer is withheld only with the operator switch off (admission_operator_disabled)"
+      }
+    },
+    {
+      "name": "admission_operator_disabled",
+      "phase": "admission",
+      "facts": {
+        "operator_enabled": false
+      },
+      "request": "two",
+      "expect": {
+        "linux": "degraded:GateDisabled",
+        "windows": "degraded:GateDisabled",
+        "macos": "refused:NotAdvertised"
+      }
+    },
+    {
+      "name": "admission_no_outputs",
+      "phase": "admission",
+      "facts": {
+        "outputs": 0
+      },
+      "request": "two",
+      "expect": {
+        "linux": "degraded:NoInventoryConfigured",
+        "windows": "degraded:GateDisabled",
+        "macos": "n/a: an empty display list refuses the whole handshake (HandshakeError::NoDisplays)"
+      }
+    },
+    {
+      "name": "admission_count_exceeds_offer",
+      "phase": "admission",
+      "facts": {
+        "operator_ceiling": 1
+      },
+      "request": "two",
+      "expect": {
+        "linux": "degraded:ExceedsAdvertisedOffer(RequestedMonitorCountExceedsMax)",
+        "windows": "degraded:ExceedsAdvertisedOffer(RequestedMonitorCountExceedsMax)",
+        "macos": "refused:Offer(RequestedMonitorCountExceedsMax)"
+      }
+    },
+    {
+      "name": "admission_output_listing_only_an_odd_mode",
+      "phase": "admission",
+      "facts": {
+        "outputs": 2,
+        "odd_mode_only_output": 1
+      },
+      "request": "two",
+      "expect": {
+        "linux": "n/a: the Linux gate carries heads, not their mode lists",
+        "windows": "degraded:PlanningFailed(NoMatchingMode)",
+        "macos": "n/a: each virtual display is created at the size asked for"
+      }
+    },
+    {
+      "name": "admission_no_common_carrier",
+      "phase": "admission",
+      "request": "one",
+      "carriers": [
+        "per_monitor_reliable_stream"
+      ],
+      "expect": {
+        "linux": "degraded:ExceedsAdvertisedOffer(NoCommonAuthCarrier)",
+        "windows": "degraded:ExceedsAdvertisedOffer(NoCommonAuthCarrier)",
+        "macos": "refused:Offer(NoCommonAuthCarrier)"
+      }
+    },
+    {
+      "name": "admission_client_lists_an_unoffered_carrier_first",
+      "phase": "admission",
+      "request": "two",
+      "carriers": [
+        "per_monitor_reliable_stream",
+        "muxed_reliable_stream"
+      ],
+      "expect": {
+        "linux": "planned ids=primary=1,secondary=2",
+        "windows": "planned ids=primary=1,secondary=2",
+        "macos": "admitted ids=primary=1,secondary=2"
+      }
+    },
+    {
+      "name": "admission_exact_two_on_two_outputs",
+      "phase": "admission",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "two",
+      "expect": {
+        "linux": "planned ids=primary=1,secondary=2",
+        "windows": "planned ids=primary=1,secondary=2",
+        "macos": "admitted ids=primary=1,secondary=2"
+      }
+    },
+    {
+      "name": "admission_four_on_four_outputs",
+      "phase": "admission",
+      "facts": {
+        "outputs": 4
+      },
+      "request": "four",
+      "expect": {
+        "linux": "planned ids=a=1,b=2,c=3,d=4",
+        "windows": "planned ids=a=1,b=2,c=3,d=4",
+        "macos": "admitted ids=a=1,b=2,c=3,d=4"
+      }
+    },
+    {
+      "name": "admission_three_on_two_outputs",
+      "phase": "admission",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "three",
+      "expect": {
+        "linux": "degraded:ExceedsAdvertisedOffer(RequestedMonitorCountExceedsMax)",
+        "windows": "degraded:PlanningFailed(InsufficientOutputs)",
+        "macos": "admitted ids=primary=1,right=2,far=3"
+      }
+    },
+    {
+      "name": "admission_primary_listed_second",
+      "phase": "admission",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "primary_second",
+      "expect": {
+        "linux": "planned ids=left=1,primary=2",
+        "windows": "planned ids=left=1,primary=2",
+        "macos": "admitted ids=primary=1,left=2"
+      }
+    },
+    {
+      "name": "admission_primary_off_the_logical_origin",
+      "phase": "admission",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "primary_off_origin",
+      "expect": {
+        "linux": "planned ids=side=1,primary=2",
+        "windows": "degraded:PlanningFailed(PrimaryNotAtLogicalOrigin)",
+        "macos": "admitted ids=primary=1,side=2"
+      }
+    },
+    {
+      "name": "admission_quarter_turned_secondary",
+      "phase": "admission",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "portrait_secondary",
+      "expect": {
+        "linux": "planned ids=primary=1,portrait=2",
+        "windows": "planned ids=primary=1,portrait=2",
+        "macos": "admitted ids=primary=1,portrait=2"
+      }
+    },
+    {
+      "name": "admission_software_h264_geometry_it_would_clamp",
+      "phase": "admission",
+      "facts": {
+        "encoder": "software_h264"
+      },
+      "request": "oversize_one",
+      "expect": {
+        "linux": "degraded:EncoderPolicyRejected(SoftwareGeometryWouldClamp)",
+        "windows": "planned ids=primary=1",
+        "macos": "n/a: one native encoder (VideoToolbox)"
+      }
+    },
+    {
+      "name": "served_exact_two_on_two_outputs",
+      "phase": "served",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "two",
+      "expect": {
+        "linux": "exact ids=primary=1,secondary=2",
+        "windows": "exact ids=primary=1,secondary=2",
+        "macos": "n/a: an unlocked session creates its virtual displays (native, lab only)"
+      }
+    },
+    {
+      "name": "served_three_on_two_outputs",
+      "phase": "served",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "three",
+      "expect": {
+        "linux": "single_stream after degraded:ExceedsAdvertisedOffer(RequestedMonitorCountExceedsMax)",
+        "windows": "shown ids=primary=1,right=2 exact_refusal=InsufficientOutputs",
+        "macos": "n/a: an unlocked session creates its virtual displays (native, lab only)"
+      }
+    },
+    {
+      "name": "served_two_on_one_output",
+      "phase": "served",
+      "facts": {
+        "outputs": 1
+      },
+      "request": "two",
+      "expect": {
+        "linux": "single_stream after degraded:ExceedsAdvertisedOffer(RequestedMonitorCountExceedsMax)",
+        "windows": "shown ids=primary=1 exact_refusal=InsufficientOutputs",
+        "macos": "n/a: an unlocked session creates its virtual displays (native, lab only)"
+      }
+    },
+    {
+      "name": "served_no_outputs",
+      "phase": "served",
+      "facts": {
+        "outputs": 0
+      },
+      "request": "two",
+      "expect": {
+        "linux": "single_stream after degraded:NoInventoryConfigured",
+        "windows": "refused:GateDisabled",
+        "macos": "n/a: an empty display list refuses the whole handshake (HandshakeError::NoDisplays)"
+      }
+    },
+    {
+      "name": "served_unreadable_before_sign_in_then_no_outputs",
+      "phase": "served",
+      "facts": {
+        "preauth_outputs": "unreadable",
+        "outputs": 0
+      },
+      "request": "two",
+      "expect": {
+        "linux": "n/a: the offer and the admission read the same heads",
+        "windows": "refused:NoInventoryAvailable",
+        "macos": "n/a: an empty display list refuses the whole handshake (HandshakeError::NoDisplays)"
+      }
+    },
+    {
+      "name": "served_secondary_on_an_output_listing_only_an_odd_mode",
+      "phase": "served",
+      "facts": {
+        "outputs": 2,
+        "odd_mode_only_output": 1
+      },
+      "request": "two",
+      "expect": {
+        "linux": "n/a: the Linux gate carries heads, not their mode lists",
+        "windows": "shown ids=primary=1 exact_refusal=NoMatchingMode",
+        "macos": "n/a: an unlocked session creates its virtual displays (native, lab only)"
+      },
+      "changed": "#626 step 5 (Windows): was refused:PlanningFailed(NoMatchingMode). The shown layout is the closest fit (arcen_outputs::closest_fit): an output that can show no monitor no longer refuses the layout; the primary is shown and the secondary is left out for the Deck to name."
+    },
+    {
+      "name": "served_primary_off_the_logical_origin",
+      "phase": "served",
+      "facts": {
+        "outputs": 2
+      },
+      "request": "primary_off_origin",
+      "expect": {
+        "linux": "exact ids=side=1,primary=2",
+        "windows": "shown ids=side=1,primary=2 exact_refusal=PrimaryNotAtLogicalOrigin",
+        "macos": "n/a: an unlocked session creates its virtual displays (native, lab only)"
+      }
+    },
+    {
+      "name": "served_locked_session",
+      "phase": "served",
+      "facts": {
+        "locked": true
+      },
+      "request": "two",
+      "expect": {
+        "linux": "n/a: a locked console is joined or refused before admission; no lock-screen layout route",
+        "windows": "n/a: the lock screen is Windows' own; the layout is planned in the signed-in session",
+        "macos": "primary_only ids=primary=1"
+      }
+    }
   ]
 }

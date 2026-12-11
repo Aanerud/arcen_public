@@ -8,7 +8,8 @@
 //! session is built from:
 //!
 //! 1. **Before the change** ([`bind_plan_targets`]): every planned display
-//!    path must be active. A path that is not, but whose monitor Windows
+//!    path must be active and show the planned monitor (the same device
+//!    path, when the plan recorded one). A path that is not, but whose monitor Windows
 //!    still shows under a new adapter LUID or target id (an indirect display
 //!    driver restarting its adapter, Windows renumbering its sources) is
 //!    rebound by the monitor's device path. A monitor that is gone is never
@@ -80,19 +81,36 @@ pub enum TargetBinding {
 /// current `\\.\DISPLAYn` name; its DXGI ordinals are refreshed from a
 /// fresh inventory with [`with_current_selectors`] before anything reads
 /// them.
+///
+/// A path active under the planned ids is the planned display only when it
+/// shows the same monitor: a monitor replaced on the same adapter and target
+/// id, or one Windows can no longer read, is not bound by its ids. That
+/// display is rebound by its device path when Windows shows it elsewhere,
+/// and stale otherwise. A plan recorded without a monitor device path has
+/// only its ids.
 #[must_use]
 pub fn bind_plan_targets(plan: &WindowsTopologyPlan, active: &[ActiveTarget]) -> TargetBinding {
-    let is_active = |adapter_luid: AdapterLuid, target_id: u32| {
-        active
-            .iter()
-            .any(|target| target.adapter_luid == adapter_luid && target.target_id == target_id)
+    let is_bound = |adapter_luid: AdapterLuid, target_id: u32, planned: Option<&str>| {
+        active.iter().any(|target| {
+            target.adapter_luid == adapter_luid
+                && target.target_id == target_id
+                && match (planned, target.monitor_path.as_deref()) {
+                    (Some(planned), Some(current)) => planned == current,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+        })
     };
     let mut rebound = plan.clone();
     let mut stale = Vec::new();
     let mut changed = false;
     for index in 0..rebound.monitors.len() {
         let monitor = &rebound.monitors[index];
-        if is_active(monitor.adapter_luid, monitor.target_id) {
+        if is_bound(
+            monitor.adapter_luid,
+            monitor.target_id,
+            monitor.monitor_path.as_deref(),
+        ) {
             continue;
         }
         let Some(path) = monitor.monitor_path.as_deref() else {
@@ -657,11 +675,54 @@ mod tests {
     #[test]
     fn a_device_path_another_planned_monitor_holds_is_never_taken() {
         let plan = two_virtual_displays();
-        // Monitor b's path now shows on the target monitor a is bound to.
+        // Monitor b's path now shows on the target monitor a was planned
+        // on, so a's target shows another monitor and a is stale too.
         let active = [target(7, 256, Some(VDD2))];
         assert_eq!(
             bind_plan_targets(&plan, &active),
+            TargetBinding::Stale(vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    // R2-11: a monitor replaced on the same adapter and target id between
+    // planning and apply is not the planned display.
+    #[test]
+    fn planned_ids_showing_another_monitor_are_not_bound() {
+        const OTHER: &str =
+            r"\?\DISPLAY#DEL4242#5&1&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let plan = two_virtual_displays();
+        assert_eq!(
+            bind_plan_targets(
+                &plan,
+                &[target(7, 256, Some(VDD)), target(7, 257, Some(OTHER))]
+            ),
             TargetBinding::Stale(vec!["b".to_string()])
+        );
+        assert_eq!(
+            bind_plan_targets(&plan, &[target(7, 256, Some(VDD)), target(7, 257, None)]),
+            TargetBinding::Stale(vec!["b".to_string()])
+        );
+        // The planned monitor moved to a new target: rebound there.
+        let TargetBinding::Rebound(rebound) = bind_plan_targets(
+            &plan,
+            &[
+                target(7, 256, Some(VDD)),
+                target(7, 257, Some(OTHER)),
+                target(7, 258, Some(VDD2)),
+            ],
+        ) else {
+            panic!("expected a rebind");
+        };
+        assert_eq!(rebound.monitors[1].target_id, 258);
+        // A plan recorded without an identity has only its ids.
+        let mut nameless = plan.clone();
+        nameless.monitors[1].monitor_path = None;
+        assert_eq!(
+            bind_plan_targets(
+                &nameless,
+                &[target(7, 256, Some(VDD)), target(7, 257, Some(OTHER))]
+            ),
+            TargetBinding::Bound
         );
     }
 
@@ -749,6 +810,23 @@ mod tests {
             read_back(&plan, &[placed(&plan, 0), placed(&plan, 1), desk]),
             ReadBack::Replan(PlanVsReality::Desktop(_))
         ));
+    }
+
+    /// A display Windows lists twice, the second time elsewhere, is never
+    /// served from its first listing: the reading is planned again.
+    #[test]
+    fn a_display_listed_twice_is_planned_again_not_served_from_its_first_listing() {
+        let plan = two_virtual_displays();
+        let moved_twin = ActiveOutputPlacement {
+            x: 1_000,
+            ..placed(&plan, 1)
+        };
+        let ReadBack::Replan(PlanVsReality::Desktop(drift)) =
+            read_back(&plan, &[placed(&plan, 0), placed(&plan, 1), moved_twin])
+        else {
+            panic!("a repeated display must be planned again");
+        };
+        assert_eq!(drift.unplanned, vec![moved_twin]);
     }
 
     #[test]

@@ -798,6 +798,36 @@ impl ResolvedMediaPlan {
         }
     }
 
+    /// One display's `multi_monitor_v1` applied media plan, as the Piers
+    /// that resolve their media through this plan publish it: what the
+    /// encoder resolved (backend, class, codec, chroma, picture size, rate,
+    /// cursor) beside what the Pier joined for the display (its stream epoch
+    /// and negotiated budget, `arcen_outputs::applied`) and the degradation
+    /// it names. Which reason a display names stays the Pier's.
+    #[must_use]
+    pub fn applied_media_plan_msg(
+        self,
+        stream_epoch: u64,
+        bitrate_kbps: u32,
+        degraded: bool,
+        degradation_reason: &str,
+    ) -> arcen_protocol::messages::AppliedMonitorMediaPlanMsg {
+        arcen_protocol::messages::AppliedMonitorMediaPlanMsg {
+            stream_epoch,
+            encoder_backend: self.backend.ready_token().to_owned(),
+            encoder_class: self.backend.accelerator_class().token().to_owned(),
+            codec: self.codec_token().to_owned(),
+            chroma: self.chroma_token().to_owned(),
+            width_px: self.width,
+            height_px: self.height,
+            fps: self.fps,
+            bitrate_kbps,
+            cursor_mode: self.cursor_mode,
+            degraded,
+            degradation_reason: degradation_reason.to_owned(),
+        }
+    }
+
     /// The `SESSION_STREAM_START` fields for this plan, as every Pier with a
     /// resolved plan states them: what was encoded (encoder label, codec,
     /// chroma, size, rate and colour identity), the served pipeline, the

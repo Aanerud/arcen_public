@@ -26,6 +26,7 @@
 //! labs and the release gate compare one format on every Pier.
 
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 
 use arcen_media::Rotation;
 
@@ -81,7 +82,35 @@ impl ModeTruth {
     /// The refresh rounded to whole hertz (`0`: unknown).
     #[must_use]
     pub const fn refresh_hz(self) -> u32 {
-        self.refresh_mhz.saturating_add(500) / 1000
+        rounded_hz(self.refresh_mhz, MILLIHERTZ)
+    }
+}
+
+/// Millihertz per hertz, as a [`rounded_hz`] denominator.
+pub const MILLIHERTZ: NonZeroU32 = match NonZeroU32::new(1000) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+
+/// A refresh rational (`numerator / denominator` hertz) rounded to whole
+/// hertz, half up, with no overflow: 60000/1001 is 60 and 59500/1000 is 60.
+/// Arithmetic only: which source a Pier reads (DEVMODE, a CCD rational,
+/// `RandR` millihertz) and what a zero or one means there stay the Pier's,
+/// and a 1 Hz input stays 1.
+#[must_use]
+pub const fn rounded_hz(numerator: u32, denominator: NonZeroU32) -> u32 {
+    let denominator = denominator.get() as u64;
+    let hz = (numerator as u64 + denominator / 2) / denominator;
+    if hz > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "checked against u32::MAX just above"
+        )]
+        {
+            hz as u32
+        }
     }
 }
 
@@ -763,15 +792,20 @@ pub enum DisplayTruthReason {
     /// The display could not be created at the requested size, so the
     /// host's own display is served at the size it has.
     DisplayNotCreated,
+    /// A display the Pier created for the Deck stayed another display's
+    /// mirror after the Pier took it out of the mirror set
+    /// ([`crate::display_mirror`]): it has no picture of its own to serve.
+    DisplayMirrored,
 }
 
 impl DisplayTruthReason {
     /// Every reason, for references and tests.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::RestorePending,
         Self::RestoreIncomplete,
         Self::ModeUnavailable,
         Self::DisplayNotCreated,
+        Self::DisplayMirrored,
     ];
 
     /// Stable token.
@@ -782,6 +816,7 @@ impl DisplayTruthReason {
             Self::RestoreIncomplete => "display_restore_incomplete",
             Self::ModeUnavailable => "display_mode_unavailable",
             Self::DisplayNotCreated => "display_not_created",
+            Self::DisplayMirrored => "display_mirrored",
         }
     }
 
@@ -795,6 +830,26 @@ impl DisplayTruthReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refresh_rational_rounds_half_up_without_overflow() {
+        let per = |value| NonZeroU32::new(value).expect("nonzero");
+        assert_eq!(rounded_hz(60_000, per(1001)), 60);
+        assert_eq!(rounded_hz(144, per(1)), 144);
+        assert_eq!(rounded_hz(59_500, MILLIHERTZ), 60);
+        assert_eq!(rounded_hz(59_499, MILLIHERTZ), 59);
+        assert_eq!(rounded_hz(30_000, per(60_000)), 1);
+        assert_eq!(rounded_hz(29_999, per(60_000)), 0);
+        assert_eq!(rounded_hz(0, per(1)), 0);
+        assert_eq!(rounded_hz(1, per(1)), 1);
+        assert_eq!(rounded_hz(u32::MAX, per(1)), u32::MAX);
+        assert_eq!(rounded_hz(u32::MAX, per(u32::MAX)), 1);
+        assert_eq!(
+            ModeTruth::at_hz(1920, 1080, 0).refresh_hz(),
+            0,
+            "an unknown refresh stays unknown"
+        );
+    }
 
     fn output(id: &str) -> OutputTruth {
         OutputTruth {

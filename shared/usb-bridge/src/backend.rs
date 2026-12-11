@@ -196,6 +196,14 @@ impl ControlOperation {
 /// platform completes them.
 pub trait CompletionSink: Send + Sync {
     fn complete(&self, urb: UrbId, status: BackendStatus, data: Vec<u8>);
+
+    /// Completes an OUT transfer with the count of bytes the device took
+    /// (#718 R1-05). A sink that does not keep counts completes it as
+    /// [`Self::complete`] with no data.
+    fn complete_written(&self, urb: UrbId, status: BackendStatus, written: usize) {
+        let _ = written;
+        self.complete(urb, status, Vec::new());
+    }
 }
 
 /// The obligation to complete one admitted transfer exactly once.
@@ -250,6 +258,16 @@ impl PendingCompletion {
     pub fn complete(mut self, status: BackendStatus, data: Vec<u8>) {
         if let Some(sink) = self.sink.take() {
             sink.complete(self.urb, status, data);
+        }
+    }
+
+    /// Reports an OUT transfer's terminal outcome with the count of bytes the
+    /// device took, as the platform reported it. A backend that completes an
+    /// OUT transfer with [`Self::complete`] instead reports no count; the
+    /// exporter then takes a successful transfer as having written it all.
+    pub fn complete_written(mut self, status: BackendStatus, written: usize) {
+        if let Some(sink) = self.sink.take() {
+            sink.complete_written(self.urb, status, written);
         }
     }
 

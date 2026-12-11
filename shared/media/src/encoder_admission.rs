@@ -14,6 +14,20 @@ use crate::{
     RegionMediaRoster, SessionMonitorId,
 };
 
+mod candidates;
+mod planning;
+
+pub use candidates::{
+    CandidateCompat, CandidateLayout, CandidatePlanError, CandidatePolicy, CandidateRegion,
+    CandidateVideo, CodecChoice, HardwareEncoder, RegionAssignment, SlotPlanError, SoftwareFit,
+    SoftwareOnly, candidate_zero_codec, plan_candidate_layouts, preflight_candidate_zero,
+    software_fitted_size, software_stream_supported,
+};
+pub use planning::{
+    BoundEncoderPlan, BoundEncoderSet, DefaultWorkloadError, ProbeBindingError, WorkloadRegion,
+    default_activity_profiles,
+};
+
 const BASIS_POINTS: u32 = 10_000;
 const BASIS_POINTS_U16: u16 = 10_000;
 const MILLIFPS_SCALE: u128 = 1_000;
@@ -616,6 +630,84 @@ pub enum EncoderSetDecision {
 }
 
 impl EncoderSetDecision {
+    /// Every candidate's measurement or failure and the decision, in the
+    /// order a Pier writes them (`arcen_observability::encoder_admission`).
+    #[must_use]
+    pub fn admission_records(&self) -> Vec<arcen_telemetry::encoder_admission::AdmissionRecord> {
+        use arcen_telemetry::encoder_admission::{AdmissionLatencies, AdmissionRecord};
+
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let mut records = Vec::new();
+        for attempt in self.attempts() {
+            let candidate = attempt.candidate_index;
+            match &attempt.outcome {
+                EncoderSetAttemptOutcome::Passed(measurements)
+                | EncoderSetAttemptOutcome::ThresholdFailed { measurements, .. } => {
+                    records.push(AdmissionRecord::Measurement {
+                        candidate,
+                        passed: attempt.outcome.passed(),
+                        latencies: AdmissionLatencies {
+                            p50_encode_ms: millis(measurements.p50_encode_latency),
+                            p95_encode_ms: millis(measurements.p95_encode_latency),
+                            p50_queue_ms: millis(measurements.p50_queue_age),
+                            p95_queue_ms: millis(measurements.p95_queue_age),
+                        },
+                        delivered_millifps: measurements.delivered_millifps,
+                        fairness_basis_points: measurements.fairness_basis_points,
+                    });
+                    records.extend(measurements.per_region.iter().map(|region| {
+                        AdmissionRecord::RegionMeasurement {
+                            candidate,
+                            monitor_id: region.session_monitor_id.get(),
+                            latencies: AdmissionLatencies {
+                                p50_encode_ms: millis(region.p50_encode_latency),
+                                p95_encode_ms: millis(region.p95_encode_latency),
+                                p50_queue_ms: millis(region.p50_queue_age),
+                                p95_queue_ms: millis(region.p95_queue_age),
+                            },
+                            delivered_millifps: region.delivered_millifps,
+                            delivery_ratio_basis_points: region.delivery_ratio_basis_points,
+                        }
+                    }));
+                }
+                EncoderSetAttemptOutcome::ProbeFailed { failures } => {
+                    records.push(AdmissionRecord::ProbeFailed {
+                        candidate,
+                        failures: failures.len(),
+                    });
+                    // Without the per-region cause a rejected candidate is
+                    // indistinguishable from a slow one in the field.
+                    records.extend(failures.iter().map(|failure| {
+                        AdmissionRecord::RegionProbeFailed {
+                            candidate,
+                            monitor_id: failure.session_monitor_id.get(),
+                            kind: format!("{:?}", failure.failure.kind),
+                            detail: failure.failure.detail.clone(),
+                        }
+                    }));
+                }
+            }
+            if let EncoderSetAttemptOutcome::ThresholdFailed { violations, .. } = &attempt.outcome {
+                records.push(AdmissionRecord::ThresholdFailed {
+                    candidate,
+                    violations: format!("{violations:?}"),
+                });
+            }
+        }
+        records.push(AdmissionRecord::Decision {
+            decision: match self {
+                Self::Accept { .. } => "accept",
+                Self::Reassign { .. } => "reassign",
+                Self::StepDown { .. } => "step_down",
+                Self::Reject { .. } => "reject",
+            },
+            selected_candidate: self.selected_candidate_index(),
+            admitted_fps: self.fps_stepdown().map(|step| step.admitted_fps),
+            requested_fps: self.fps_stepdown().map(|step| step.requested_fps),
+        });
+        records
+    }
+
     #[must_use]
     pub const fn selected_candidate_index(&self) -> Option<usize> {
         match self {
@@ -1514,7 +1606,7 @@ fn jains_fairness_basis_points(values: &[u16]) -> u16 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1691,7 +1783,7 @@ mod tests {
         }
     }
 
-    fn sid(value: u16) -> SessionMonitorId {
+    pub(super) fn sid(value: u16) -> SessionMonitorId {
         SessionMonitorId::new(value).expect("monitor id")
     }
 
@@ -1732,7 +1824,9 @@ mod tests {
         }
     }
 
-    fn candidate(backends: &[(EncoderBackend, ChromaSubsampling, u32)]) -> EncoderSetCandidate {
+    pub(super) fn candidate(
+        backends: &[(EncoderBackend, ChromaSubsampling, u32)],
+    ) -> EncoderSetCandidate {
         let plans = backends
             .iter()
             .enumerate()
@@ -1767,7 +1861,7 @@ mod tests {
             .expect("candidate")
     }
 
-    fn thresholds() -> EncoderAdmissionThresholds {
+    pub(super) fn thresholds() -> EncoderAdmissionThresholds {
         EncoderAdmissionThresholds {
             measurement_window: Duration::from_secs(1),
             max_probe_duration: Duration::from_secs(10),
@@ -1780,7 +1874,7 @@ mod tests {
         }
     }
 
-    fn healthy_trace(request: &EncoderProbeRequest) -> EncoderProbeTrace {
+    pub(super) fn healthy_trace(request: &EncoderProbeRequest) -> EncoderProbeTrace {
         EncoderProbeTrace {
             elapsed: request.measurement_window,
             samples: request
@@ -2120,6 +2214,30 @@ mod tests {
         assert_eq!(decision.fps_stepdown(), None);
         assert!(matches!(decision, EncoderSetDecision::Reject { .. }));
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+        // Logged as the failure count, the failing region's own kind and
+        // detail, then the decision; nothing measured is reported.
+        use arcen_telemetry::encoder_admission::AdmissionRecord;
+        assert_eq!(
+            decision.admission_records(),
+            [
+                AdmissionRecord::ProbeFailed {
+                    candidate: 0,
+                    failures: 1,
+                },
+                AdmissionRecord::RegionProbeFailed {
+                    candidate: 0,
+                    monitor_id: 2,
+                    kind: "ContextOpen".to_owned(),
+                    detail: "synthetic context open failed".to_owned(),
+                },
+                AdmissionRecord::Decision {
+                    decision: "reject",
+                    selected_candidate: None,
+                    admitted_fps: None,
+                    requested_fps: None,
+                },
+            ]
+        );
     }
 
     #[test]

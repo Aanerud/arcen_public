@@ -139,14 +139,24 @@ pub async fn framed(stream: PierStream) -> PierSocket {
 }
 
 /// Serves an accepted Deck's lanes to a session in this process: starts the
-/// lane relay on one end of a local byte stream and frames the other.
+/// lane relay on one end of a local byte stream and frames the other. The
+/// lanes are granted after the session's successful sign-in.
 pub async fn serve_in_process(deck: SessionLaneSocket) -> PierSocket {
+    serve_in_process_with(deck, true).await
+}
+
+async fn serve_in_process_with(deck: SessionLaneSocket, sign_in: bool) -> PierSocket {
     let connection = deck.lanes().connection().clone();
     let (session_end, relay_end) = tokio::io::duplex(IN_PROCESS_BUFFER);
     tokio::spawn(async move {
-        match crate::relay::relay_lanes(deck, relay_end, 0, None, false, crate::refine::COMPILED)
-            .await
-        {
+        let relayed = if sign_in {
+            crate::relay::relay_lanes(deck, relay_end, 0, None, false, crate::refine::COMPILED)
+                .await
+        } else {
+            crate::relay::relay_lanes_without_sign_in(deck, relay_end, crate::refine::COMPILED)
+                .await
+        };
+        match relayed {
             Ok(stats) => tracing::debug!(target: "arcen::net", ?stats, "lane relay ended"),
             Err(error) => tracing::debug!(target: "arcen::net", %error, "lane relay ended"),
         }
@@ -365,6 +375,20 @@ impl Listener {
         Ok((serve_in_process(deck).await, peer))
     }
 
+    /// [`Self::accept`] for a session that greets the Deck without asking
+    /// for a password: its lanes are granted at its `server_hello`
+    /// ([`crate::relay::relay_lanes_without_sign_in`]). Never a product
+    /// path; for harnesses, such as the end-to-end tests, that stream
+    /// without PAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServeError::Accept`] only when the endpoint is closed.
+    pub async fn accept_without_sign_in(&self) -> Result<(PierSocket, SocketAddr), ServeError> {
+        let (deck, peer) = self.accept_raw().await?;
+        Ok((serve_in_process_with(deck, false).await, peer))
+    }
+
     /// Waits for one Deck and returns its lanes (the control lane as the
     /// session socket), for a service that relays the session to an agent.
     /// A Deck that speaks the pre-lane single stream is closed with the
@@ -441,7 +465,10 @@ impl Listener {
         };
         let peer = connection.remote_address();
         if let Err(error) = wait_for_tls(&connection, deadline).await {
-            connection.close(0_u32.into(), b"admission deadline exceeded");
+            connection.close(
+                0_u32.into(),
+                arcen_transport::quic::ADMISSION_DEADLINE_CLOSE_REASON,
+            );
             tracing::debug!(
                 target: "arcen::net",
                 %peer,
@@ -450,7 +477,6 @@ impl Listener {
             );
             return None;
         }
-        let close_on_timeout = connection.clone();
         let remaining = deadline.saturating_duration_since(TokioInstant::now());
         let opened = arcen_transport::quic::accept_session_lanes(
             connection,
@@ -461,7 +487,8 @@ impl Listener {
         match opened {
             Ok((lanes, control)) => Some((SessionLaneSocket::new(lanes, control), peer)),
             Err(SessionLaneSetupError::Timeout) => {
-                close_on_timeout.close(0_u32.into(), b"admission deadline exceeded");
+                // The shared setup closed the connection with
+                // `ADMISSION_DEADLINE_CLOSE_REASON`.
                 tracing::debug!(
                     target: "arcen::net",
                     %peer,

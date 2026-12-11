@@ -561,12 +561,16 @@ fn state_summary(states: &[AdvancedColorState]) -> String {
 #[derive(Debug, Clone)]
 pub(crate) struct AdvancedColorSessionGuard {
     entries: Vec<AdvancedColorRecoveryEntry>,
+    /// The display transaction it was made in, whose hold its rollback
+    /// joins (#553).
+    transaction: crate::display_authority::Transaction,
 }
 
 impl AdvancedColorSessionGuard {
     pub(crate) fn empty() -> Self {
         Self {
             entries: Vec::new(),
+            transaction: crate::display_authority::Transaction::current(),
         }
     }
 
@@ -586,7 +590,14 @@ impl Drop for AdvancedColorSessionGuard {
         if self.entries.is_empty() {
             return;
         }
-        if let Err(error) = self.restore() {
+        // #553: a rollback is a change of the session's displays too.
+        let transaction = self.transaction.clone();
+        let restored = crate::display_authority::DisplayAuthority::while_held_in(
+            crate::display_authority::Writer::Restore,
+            &transaction,
+            || self.restore(),
+        );
+        if let Err(error) = restored {
             tracing::error!(
                 target: DISPLAY,
                 %error,
@@ -649,7 +660,10 @@ pub(crate) fn apply_for_session(
         let clear = rollback_restored(&restore).then(clear_recovery_entries);
         return Err(failure_after_rollback(error, restore, clear));
     }
-    Ok(AdvancedColorSessionGuard { entries })
+    Ok(AdvancedColorSessionGuard {
+        entries,
+        transaction: crate::display_authority::Transaction::current(),
+    })
 }
 
 /// How long [`prove_held`] waits for a mode change Windows has in progress.

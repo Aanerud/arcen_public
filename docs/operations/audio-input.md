@@ -95,6 +95,22 @@ zeros its audio; it never changes the user's audio preferences.
 If driver I/O cannot be cancelled before the lifecycle deadline, the session
 agent ends rather than reattaching with a detached feeder.
 
+## When the microphone stops during a session
+
+A Pier stops the microphone, and only the microphone, when the Deck's frames
+jump implausibly in order, when its virtual microphone or helper fails, or
+when the microphone stream exhausts its recovery. The teardown record names
+why in `stop_reason` (`discontinuity`, `playout_failure`, `helper_failure`,
+`lane_unavailable`, or `client_stop` when the Deck stopped it). When the
+Pier stopped it, the Deck turns its microphone off: it logs `mic_negotiation` with `enabled=false` and
+the reason (`capture_failure`, or `backend_unavailable` for a failed virtual
+microphone). Video and input go on. Before this release a Linux Pier asked
+the Deck to stop in a form the Deck ignored, so the Deck kept capturing
+until the session ended; a macOS Pier ended the whole session when its
+microphone failed; and the macOS and Windows Piers rebased on an ordering
+jump instead of stopping. A Deck now also honours that older Linux request
+and logs `mic_deck_capture_failure` with `reason=host_stopped`.
+
 ## Lifecycle events
 
 The stable microphone lifecycle events to correlate by `sid` are:
@@ -105,11 +121,19 @@ The stable microphone lifecycle events to correlate by `sid` are:
 | Deck | `mic_deck_permission`, `mic_deck_capture_start`, `mic_deck_capture_active`, `mic_deck_capture_stopped`, `mic_deck_capture_failure` |
 | Linux | `mic_linux_backend_probe`, `mic_linux_recovery_started`, `mic_linux_recovery_completed`, `mic_linux_recovery_failure`, `mic_linux_helper_started`, `mic_linux_helper_ready`, `mic_linux_source_ready`, `mic_linux_helper_stopped`, `mic_linux_source_restored`, `mic_linux_restore_failure`, `mic_linux_helper_failure` |
 | Windows | `mic_windows_endpoint_probe`, `mic_windows_feeder_started`, `mic_windows_feeder_stopped`, `mic_windows_feeder_timeout`, `mic_windows_device_removed`, `mic_windows_feeder_failure` |
+| macOS | `mic_macos_feeder_stopped`, `mic_macos_feeder_timeout`, `mic_macos_device_removed`, `mic_macos_feeder_failure` |
 | Typed rejection | `mic_frame_rejected` |
 
 Inspect the rate-limited `mic_deck_stats`, `mic_linux_transport_stats`,
 `mic_linux_stats`, and `mic_windows_stats` events and their final
-`*_teardown_summary`/`mic_windows_feeder_stopped` snapshots. Repeated typed
+`*_teardown_summary`/`mic_windows_feeder_stopped`/`mic_macos_feeder_stopped`
+snapshots. The Windows and macOS teardown summaries are one shared record
+(`arcen_telemetry::microphone`): a clean stop at info, a timeout, removed
+device or other failure as its own event at warn with `cleanup_verified` and
+the native `reason`, and the teardown fault counted once with any met while
+playing out. In every final snapshot `jitter_depth` is the depth when the stop
+began; the Linux helper's final snapshot read it after the clear (always zero)
+before this release. Repeated typed
 `mic_frame_rejected` warnings include `suppressed_since_last` and are bounded
 to one event per rejection class per statistics interval. The useful fields
 are `captured_frames`, `encoded_frames`, `sent_frames`, `received_frames`,
@@ -125,6 +149,23 @@ the driver exposes a verified signal; mailbox pressure and generic device
 failures are reported separately. Persistent growth in drops, underflow,
 timeouts, resets, fallback events, telemetry loss, or unverified
 restore/cleanup points to a fault, not a warning to ignore.
+
+## Checking the microphone end to end
+
+Stream the deterministic tone from a Deck
+(`arcen-client media-smoke <pier> --microphone-tone ...`, no real
+microphone and no permission prompt) and read the Pier's microphone back as
+a recording application does:
+
+| Pier | Command, run in the served user's session |
+| --- | --- |
+| Linux | `arcen-pier probe-microphone --seconds 10`, as the signed-in user with their `XDG_RUNTIME_DIR` (for example `sudo -u alice XDG_RUNTIME_DIR=/run/user/1000 arcen-pier probe-microphone`); needs `parec` |
+| Windows | `arcen-pier probe-microphone --seconds 10`, in the user's desktop session |
+| macOS | `arcen-pier-macos probe-microphone --seconds 10`, in the served Aqua session; the recording process needs the Microphone permission |
+
+Each prints one `probe-microphone endpoint=... verdict=...` line and exits
+0 when it heard the tone, 3 for silence, 4 for other sound and 2 when it
+could not record. The probe only reads; it changes no device or default.
 
 ## For contributors
 

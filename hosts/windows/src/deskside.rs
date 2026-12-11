@@ -588,11 +588,12 @@ fn firmware_fingerprint_from_raw_smbios(raw: &[u8]) -> Result<String, String> {
         system.ok_or_else(|| "SMBIOS system identity is missing".to_string())?;
     let (chassis_manufacturer, chassis_type) =
         chassis.ok_or_else(|| "SMBIOS chassis identity is missing".to_string())?;
-    if chassis_type <= 2
-        || invalid_firmware_fact(&system_manufacturer)
-        || invalid_firmware_fact(&product)
-        || invalid_firmware_fact(&chassis_manufacturer)
-    {
+    if !arcen_session::deskside::firmware_identity_is_physical(
+        &system_manufacturer,
+        &product,
+        &chassis_manufacturer,
+        chassis_type,
+    ) {
         return Err("SMBIOS physical chassis evidence is unknown or virtual".to_string());
     }
     let normalized = format!(
@@ -622,26 +623,6 @@ fn smbios_string(strings: &[u8], index: u8) -> Result<String, String> {
         .filter(|value| !value.is_empty() && value.len() <= 128 && value.is_ascii())
         .map(|value| String::from_utf8_lossy(value).into_owned())
         .ok_or_else(|| "required SMBIOS string is invalid".to_string())
-}
-
-fn invalid_firmware_fact(value: &str) -> bool {
-    const MARKERS: [&str; 13] = [
-        "QEMU",
-        "KVM",
-        "VMWARE",
-        "VIRTUALBOX",
-        "XEN",
-        "HYPER-V",
-        "PARALLELS",
-        "BOCHS",
-        "TO BE FILLED",
-        "DEFAULT STRING",
-        "SYSTEM PRODUCT",
-        "UNKNOWN",
-        "NONE",
-    ];
-    let upper = value.trim().to_ascii_uppercase();
-    upper.is_empty() || MARKERS.iter().any(|marker| upper.contains(marker))
 }
 
 fn sha256_hex(value: &[u8]) -> String {
@@ -1479,7 +1460,12 @@ impl InputHookGuard {
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let thread_active = Arc::clone(&active);
         let thread_shutdown = Arc::clone(&shutdown_requested);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        // Zero capacity: the hook thread's send completes only when this
+        // thread receives it, so the thread never reaches its message loop
+        // (and keeps swallowing desk input) unless ownership was accepted.
+        // After a timeout `ready_rx` is dropped and the send fails, which
+        // makes the thread uninstall its hooks and exit.
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let join = std::thread::Builder::new()
             .name("arcen-deskside-hooks".to_string())
             .spawn(move || hook_thread(thread_active, thread_shutdown, ready_tx))
@@ -1491,6 +1477,7 @@ impl InputHookGuard {
                 return Err(error);
             }
             Err(error) => {
+                drop(ready_rx);
                 return Err(format!(
                     "deskside hook thread did not become ready within {}ms: {error}",
                     HOOK_START_TIMEOUT.as_millis()
@@ -1725,13 +1712,19 @@ fn hook_thread(
             return Err(error);
         }
     };
-    let _hooks = Hooks { keyboard, mouse };
+    let hooks = Hooks { keyboard, mouse };
     active.store(true, Ordering::Release);
+    // `ready` is a rendezvous channel: this send returns Ok only once the
+    // installer has received the thread id and owns the guard. If it timed
+    // out, its receiver is gone and the hooks must come out now rather than
+    // keep swallowing desk input with nobody to stop them.
     // SAFETY: this returns the numeric identifier of the calling thread.
     if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_err() {
         active.store(false, Ordering::Release);
+        drop(hooks);
         return Err("deskside hook startup receiver closed".to_string());
     }
+    let _hooks = hooks;
 
     loop {
         // SAFETY: message is writable and this thread owns its message queue.

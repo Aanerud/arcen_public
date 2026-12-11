@@ -2,6 +2,13 @@
 
 **Owner role:** Release/Security
 
+> **Earned differences.** The public release (`scripts/ci/public-baseline.toml`)
+> is the baseline; review every change against it. A bug fix here is a Fix: at
+> most 30 product-code lines in 3 files, no contract change (signature, return
+> meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
+> platform build run. Anything larger stops until the maintainers agree. Rules:
+> root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+
 Own installer, package, container, signing, provenance, artifact retention, and
 release metadata under `packaging/`. Platform owners co-own their corresponding
 subdirectory.

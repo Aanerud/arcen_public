@@ -1339,7 +1339,9 @@ and ≤ 65,536 slots) and refuses it without `delta-zstd1`, without a surface
 or with a canvas smaller than one block. `ServerHelloMsg.canvas`
 (`{state: "on"|"off", reason?, tile_codec?, cache_bytes?, cache_slots?,
 max_surfaces_per_monitor?, monitors: [{monitor_id, state, reason?}]}`) is sent
-only to a Deck that asked; terms never exceed the Deck's, at most 16 distinct
+only to a Deck that asked; terms never exceed the Deck's, and the Deck enforces
+the ones stated (an omitted term is the Deck's offer, a zero cache budget or
+zero slots is no cache: `CanvasStatusMsg::effective_terms`); at most 16 distinct
 monitors are listed, reasons are lowercase tokens of at most 32 bytes
 (`CanvasStatusMsg::validate`); an unknown `state` reads as off. Canvas
 records arrive only for a monitor listed `on`. No lane role is added.

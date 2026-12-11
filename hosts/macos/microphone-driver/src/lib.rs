@@ -1168,7 +1168,7 @@ fn write_plugin_property(
         }
         K_AUDIO_OBJECT_PROPERTY_IDENTIFY => write_value(0_u32, data_size, out_size, out_data),
         K_AUDIO_OBJECT_PROPERTY_SERIAL_NUMBER | K_AUDIO_OBJECT_PROPERTY_FIRMWARE_VERSION => {
-            write_cf_string("0.23.2", data_size, out_size, out_data)
+            write_cf_string("0.24.0", data_size, out_size, out_data)
         }
         K_AUDIO_OBJECT_PROPERTY_CUSTOM_PROPERTY_INFO_LIST => {
             write_array::<u8>(&[], data_size, out_size, out_data)
@@ -1262,7 +1262,7 @@ fn write_device_property(
         }
         K_AUDIO_OBJECT_PROPERTY_IDENTIFY => write_value(0_u32, data_size, out_size, out_data),
         K_AUDIO_OBJECT_PROPERTY_SERIAL_NUMBER | K_AUDIO_OBJECT_PROPERTY_FIRMWARE_VERSION => {
-            write_cf_string("0.23.2", data_size, out_size, out_data)
+            write_cf_string("0.24.0", data_size, out_size, out_data)
         }
         K_AUDIO_OBJECT_PROPERTY_CUSTOM_PROPERTY_INFO_LIST
         | K_AUDIO_OBJECT_PROPERTY_CONTROL_LIST => {
@@ -1407,7 +1407,7 @@ fn write_stream_property(
         }
         K_AUDIO_OBJECT_PROPERTY_IDENTIFY => write_value(0_u32, data_size, out_size, out_data),
         K_AUDIO_OBJECT_PROPERTY_SERIAL_NUMBER | K_AUDIO_OBJECT_PROPERTY_FIRMWARE_VERSION => {
-            write_cf_string("0.23.2", data_size, out_size, out_data)
+            write_cf_string("0.24.0", data_size, out_size, out_data)
         }
         K_AUDIO_OBJECT_PROPERTY_CUSTOM_PROPERTY_INFO_LIST => {
             write_array::<u8>(&[], data_size, out_size, out_data)
@@ -1854,6 +1854,40 @@ fn destroy_failed_register_rights(header: &mut mach_msg_header_t) {
     header.msgh_local_port = MACH_PORT_NULL;
 }
 
+/// A Mach receive buffer of `N` bytes, aligned for the message header the
+/// kernel writes at its start. A `[u8; N]` guarantees alignment 1 only, so
+/// passing its pointer to `mach_msg` as a header relied on the stack layout.
+/// The agent's hub receives into the same shape.
+#[repr(C, align(8))]
+struct ReceiveEnvelope<const N: usize> {
+    bytes: [u8; N],
+}
+
+const _: () = assert!(align_of::<ReceiveEnvelope<0>>() >= align_of::<mach_msg_header_t>());
+
+/// The driver's receive buffer: the largest message plus its audit trailer.
+type DriverReceiveEnvelope =
+    ReceiveEnvelope<{ size_of::<FrameMessage>() + size_of::<mach_msg_audit_trailer_t>() + 8 }>;
+
+impl<const N: usize> ReceiveEnvelope<N> {
+    const fn new() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn len_u32(&self) -> u32 {
+        u32::try_from(self.bytes.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The start of the buffer as the header `mach_msg` receives into.
+    fn header(&mut self) -> *mut mach_msg_header_t {
+        self.bytes.as_mut_ptr().cast::<mach_msg_header_t>()
+    }
+}
+
 fn receiver_thread() {
     let mut receive_port: mach_port_t = MACH_PORT_NULL;
     // SAFETY: mach_task_self is the current task port; receive_port points to writable storage.
@@ -1893,15 +1927,16 @@ fn receiver_thread() {
             registered = true;
         }
 
-        let mut buffer =
-            [0_u8; size_of::<FrameMessage>() + size_of::<mach_msg_audit_trailer_t>() + 8];
-        // SAFETY: buffer is writable and large enough for the largest message plus trailer.
+        let mut buffer = DriverReceiveEnvelope::new();
+        let capacity = buffer.len_u32();
+        // SAFETY: the envelope is writable, header-aligned, and large enough
+        // for the largest message plus trailer.
         let received: mach_msg_return_t = unsafe {
             mach_msg(
-                buffer.as_mut_ptr().cast::<mach_msg_header_t>(),
+                buffer.header(),
                 MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_TRAILER_AUDIT_OPTIONS,
                 0,
-                u32::try_from(buffer.len()).unwrap_or(u32::MAX),
+                capacity,
                 receive_port,
                 REGISTER_RETRY_MS,
                 MACH_PORT_NULL,
@@ -1911,21 +1946,40 @@ fn receiver_thread() {
             registered = false;
             continue;
         }
-        let Some(received_frame) = parse_received_frame(&buffer, buffer.len()) else {
+        // On any other failure no message was delivered into the buffer; a
+        // message too large for it was dequeued and destroyed by the kernel.
+        if received != MACH_MSG_SUCCESS {
             continue;
-        };
-        let message = received_frame.message;
-        if received != MACH_MSG_SUCCESS || !valid_driver_message(&message) {
-            continue;
+        }
+        handle_received_message(&mut buffer);
+    }
+}
+
+/// Acts on one successfully received message and releases every port right
+/// and out-of-line region it still carries, whether it is accepted or
+/// rejected. Only a clear's reply right survives, moved into its ack.
+fn handle_received_message(buffer: &mut DriverReceiveEnvelope) {
+    let bytes = buffer.as_bytes();
+    let accepted = parse_received_frame(bytes, bytes.len())
+        .map(|frame| frame.message)
+        .filter(valid_driver_message);
+    if let Some(message) = accepted {
+        if message.header.msgh_id == MACH_MSG_CLEAR {
+            RING.clear();
+            TIMESTAMP_SEED.fetch_add(1, Ordering::AcqRel);
+            // The ack moves the reply right (or destroys it if the send
+            // fails); a valid clear is not complex and carries no voucher.
+            send_clear_ack(&message);
+            return;
         }
         if message.header.msgh_id == MACH_MSG_FRAME {
             RING.push_samples(&message.samples);
-        } else if message.header.msgh_id == MACH_MSG_CLEAR {
-            RING.clear();
-            TIMESTAMP_SEED.fetch_add(1, Ordering::AcqRel);
-            send_clear_ack(&message);
         }
     }
+    // SAFETY: mach_msg returned MACH_MSG_SUCCESS into this header-aligned
+    // envelope, so it holds a complete kernel-written message whose rights
+    // and out-of-line memory now belong to this task and are released once.
+    unsafe { mach_msg_destroy(buffer.header()) };
 }
 
 pub fn mach_strerror(code: i32) -> String {
@@ -2309,22 +2363,23 @@ mod tests {
         };
         assert_eq!(sent, MACH_MSG_SUCCESS);
 
-        let mut buffer =
-            [0_u8; size_of::<FrameMessage>() + size_of::<mach_msg_audit_trailer_t>() + 8];
-        // SAFETY: this is the driver's actual receive option mix; buffer is large enough for the audit trailer.
+        let mut buffer = DriverReceiveEnvelope::new();
+        let capacity = buffer.len_u32();
+        // SAFETY: this is the driver's actual receive option mix; the envelope is header-aligned and large enough for the audit trailer.
         let received = unsafe {
             mach_msg(
-                buffer.as_mut_ptr().cast::<mach_msg_header_t>(),
+                buffer.header(),
                 MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_TRAILER_AUDIT_OPTIONS,
                 0,
-                u32::try_from(buffer.len()).unwrap(),
+                capacity,
                 port,
                 100,
                 MACH_PORT_NULL,
             )
         };
         assert_eq!(received, MACH_MSG_SUCCESS);
-        let parsed = parse_received_frame(&buffer, buffer.len()).expect("audit trailer");
+        let bytes = buffer.as_bytes();
+        let parsed = parse_received_frame(bytes, bytes.len()).expect("audit trailer");
         assert_eq!(parsed.message.sequence, 33);
         assert_eq!(parsed.message.generation, 44);
         assert_eq!(parsed.message.token, 55);
@@ -2437,5 +2492,174 @@ mod tests {
             let _ = mach2::mach_port::mach_port_destroy(mach_task_self(), service);
             let _ = mach2::mach_port::mach_port_destroy(mach_task_self(), driver);
         }
+    }
+
+    fn receive_port_with_send_right() -> mach_port_t {
+        let mut port = MACH_PORT_NULL;
+        // SAFETY: the current task port is valid and port points to writable storage.
+        let allocated = unsafe {
+            mach2::mach_port::mach_port_allocate(
+                mach_task_self(),
+                MACH_PORT_RIGHT_RECEIVE,
+                &mut port,
+            )
+        };
+        assert_eq!(allocated, mach2::kern_return::KERN_SUCCESS);
+        // SAFETY: inserts a send right for the receive right just allocated in this task.
+        let inserted = unsafe {
+            mach2::mach_port::mach_port_insert_right(
+                mach_task_self(),
+                port,
+                port,
+                MACH_MSG_TYPE_MAKE_SEND,
+            )
+        };
+        assert_eq!(inserted, mach2::kern_return::KERN_SUCCESS);
+        port
+    }
+
+    /// Sends `header` (and the `size` bytes that start with it) to `port`,
+    /// receives it with the driver's options, hands it to the driver's
+    /// handler, and returns the send references left on `carried`.
+    fn deliver_and_handle(
+        port: mach_port_t,
+        header: *mut mach_msg_header_t,
+        carried: mach_port_t,
+    ) -> u32 {
+        // SAFETY: header starts an initialized message of msgh_size bytes owned by the caller.
+        let sent = unsafe {
+            mach_msg(
+                header,
+                MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                (*header).msgh_size,
+                0,
+                MACH_PORT_NULL,
+                100,
+                MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(sent, MACH_MSG_SUCCESS);
+        let mut buffer = DriverReceiveEnvelope::new();
+        let capacity = buffer.len_u32();
+        // SAFETY: the driver's receive option mix into a header-aligned envelope.
+        let received = unsafe {
+            mach_msg(
+                buffer.header(),
+                MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_TRAILER_AUDIT_OPTIONS,
+                0,
+                capacity,
+                port,
+                100,
+                MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(received, MACH_MSG_SUCCESS);
+        assert_eq!(
+            send_refs(carried),
+            1,
+            "the received message gave this task the right"
+        );
+        handle_received_message(&mut buffer);
+        send_refs(carried)
+    }
+
+    fn destroy_ports(ports: &[mach_port_t]) {
+        for &port in ports {
+            // SAFETY: each port is a receive right allocated in this task by the test.
+            unsafe {
+                let _ = mach2::mach_port::mach_port_destroy(mach_task_self(), port);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_message_releases_its_reply_right() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let port = receive_port_with_send_right();
+        let carried = receive_port_with_send_right();
+        // SAFETY: drops the test's own send right; the message carries a made one.
+        unsafe {
+            let _ = mach2::mach_port::mach_port_deallocate(mach_task_self(), carried);
+        }
+        let mut message = DriverRegisterMessage {
+            header: mach_msg_header_t {
+                msgh_bits: MACH_MSGH_BITS(
+                    mach2::message::MACH_MSG_TYPE_COPY_SEND,
+                    MACH_MSG_TYPE_MAKE_SEND,
+                ),
+                msgh_size: u32::try_from(size_of::<DriverRegisterMessage>()).unwrap(),
+                msgh_remote_port: port,
+                msgh_local_port: carried,
+                msgh_voucher_port: MACH_PORT_NULL,
+                msgh_id: MACH_MSG_REGISTER_DRIVER,
+            },
+        };
+        assert_eq!(deliver_and_handle(port, &mut message.header, carried), 0);
+        destroy_ports(&[port, carried]);
+    }
+
+    #[test]
+    fn rejected_complex_message_releases_its_body_rights() {
+        #[repr(C)]
+        struct PortCarrier {
+            header: mach_msg_header_t,
+            body: mach2::message::mach_msg_body_t,
+            port: mach2::message::mach_msg_port_descriptor_t,
+        }
+        let _guard = TEST_LOCK.lock().unwrap();
+        let port = receive_port_with_send_right();
+        let carried = receive_port_with_send_right();
+        // SAFETY: drops the test's own send right; the descriptor carries a made one.
+        unsafe {
+            let _ = mach2::mach_port::mach_port_deallocate(mach_task_self(), carried);
+        }
+        let mut message = PortCarrier {
+            header: mach_msg_header_t {
+                msgh_bits: MACH_MSGH_BITS(mach2::message::MACH_MSG_TYPE_COPY_SEND, 0)
+                    | mach2::message::MACH_MSGH_BITS_COMPLEX,
+                msgh_size: u32::try_from(size_of::<PortCarrier>()).unwrap(),
+                msgh_remote_port: port,
+                msgh_local_port: MACH_PORT_NULL,
+                msgh_voucher_port: MACH_PORT_NULL,
+                msgh_id: MACH_MSG_FRAME,
+            },
+            body: mach2::message::mach_msg_body_t {
+                msgh_descriptor_count: 1,
+            },
+            port: mach2::message::mach_msg_port_descriptor_t::new(carried, MACH_MSG_TYPE_MAKE_SEND),
+        };
+        assert_eq!(deliver_and_handle(port, &mut message.header, carried), 0);
+        destroy_ports(&[port, carried]);
+    }
+
+    #[test]
+    fn accepted_frame_releases_an_unused_reply_right() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let port = receive_port_with_send_right();
+        let carried = receive_port_with_send_right();
+        // SAFETY: drops the test's own send right; the message carries a made one.
+        unsafe {
+            let _ = mach2::mach_port::mach_port_deallocate(mach_task_self(), carried);
+        }
+        let mut frame = FrameMessage {
+            header: mach_msg_header_t {
+                msgh_bits: MACH_MSGH_BITS(
+                    mach2::message::MACH_MSG_TYPE_COPY_SEND,
+                    MACH_MSG_TYPE_MAKE_SEND,
+                ),
+                msgh_size: u32::try_from(size_of::<FrameMessage>()).unwrap(),
+                msgh_remote_port: port,
+                msgh_local_port: carried,
+                msgh_voucher_port: MACH_PORT_NULL,
+                msgh_id: MACH_MSG_FRAME,
+            },
+            sequence: 1,
+            generation: 1,
+            token: 1,
+            samples: [0; FRAME_SAMPLES],
+        };
+        assert_eq!(deliver_and_handle(port, &mut frame.header, carried), 0);
+        RING.clear();
+        destroy_ports(&[port, carried]);
     }
 }

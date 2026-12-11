@@ -25,6 +25,7 @@ use arcen_protocol::refine::{BlockRuns, CODEC_DELTA_ZSTD1};
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 const WIDTH: u32 = 96;
 const HEIGHT: u32 = 64;
@@ -444,14 +445,17 @@ impl Rig {
                 alive: Rc::clone(&alive),
             }
         };
+        let sink = Mutex::new(std::mem::take(&mut self.sink));
         let mut env = CanvasEnv {
             now: self.now,
             decoders: &decoders,
             tiles: &mut ResidualTiles,
-            sink: Some(&mut self.sink),
+            sink: Some(&sink),
             timing: NOW,
         };
-        self.canvas.apply(bytes, &mut env)
+        let applied = self.canvas.apply(bytes, &mut env);
+        self.sink = sink.into_inner().expect("sink");
+        applied
     }
 
     fn apply_without_sink(&mut self, bytes: &[u8]) -> CanvasApplied {
@@ -827,6 +831,52 @@ fn each_surface_gets_its_own_decoder_and_at_most_two_per_monitor() {
 }
 
 #[test]
+fn the_host_s_lower_limits_are_enforced_on_every_canvas() {
+    // The Deck offers two surfaces and a cache; the host uses one surface
+    // and no cache.
+    let mut rig = Rig::new(&[0]);
+    rig.canvas.on_hello(Some(&CanvasStatusMsg {
+        cache_bytes: Some(0),
+        cache_slots: Some(0),
+        max_surfaces_per_monitor: Some(1),
+        ..status(&[0])
+    }));
+    let open = |surface| CanvasCommand::SurfaceOpen {
+        surface,
+        codec: SURFACE_CODEC_H264,
+        width: 32,
+        height: 32,
+    };
+    let store = CanvasCommand::CacheStore {
+        slot: 0,
+        rect: rect(0, 0, 16, 16),
+    };
+    let s = scope(0, 1);
+    assert_eq!(
+        rig.apply(&reset(s, WIDTH, HEIGHT)),
+        CanvasApplied::Presented
+    );
+    assert_eq!(
+        rig.apply(&frame(s, 1, WIDTH, HEIGHT, vec![open(0)])),
+        CanvasApplied::Presented
+    );
+    assert_eq!(
+        rig.apply(&frame(s, 2, WIDTH, HEIGHT, vec![open(1)])),
+        CanvasApplied::Lost("surface_limit")
+    );
+    // The reset that recovers the canvas keeps the host's limits.
+    let s = scope(0, 2);
+    assert_eq!(
+        rig.apply(&reset(s, WIDTH, HEIGHT)),
+        CanvasApplied::Presented
+    );
+    assert!(matches!(
+        rig.apply(&frame(s, 1, WIDTH, HEIGHT, vec![store])),
+        CanvasApplied::Lost(_)
+    ));
+}
+
+#[test]
 fn the_cache_budget_is_enforced_at_its_floor() {
     let mut rig = Rig::with_cache(&[0], 1);
     let s = scope(0, 1);
@@ -1023,13 +1073,13 @@ fn a_sink_without_an_executor_refuses_and_the_deck_stops_asking() {
     let decoders = || FakeDecoder {
         alive: Rc::clone(&alive),
     };
-    let mut sink = StubSink;
+    let sink = Mutex::new(StubSink);
     let now = Instant::now();
     let mut env = CanvasEnv {
         now,
         decoders: &decoders,
         tiles: &mut ResidualTiles,
-        sink: Some(&mut sink),
+        sink: Some(&sink),
         timing: NOW,
     };
     assert_eq!(

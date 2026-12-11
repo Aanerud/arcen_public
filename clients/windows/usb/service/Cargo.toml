@@ -15,6 +15,7 @@ description = "Arcen USB component service for the Windows Deck (LocalSystem; Wi
 # A privileged process: no UI, transport, media, GPU or async runtime crate
 # (scripts/ci/check-workspace-boundaries.sh checks the whole graph).
 [dependencies]
+arcen-identity.workspace = true
 arcen-protocol.workspace = true
 arcen-usb-bridge.workspace = true
 serde_json.workspace = true
@@ -30,6 +31,9 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_EventLog",

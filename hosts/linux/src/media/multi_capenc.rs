@@ -17,8 +17,9 @@
 //!
 //! Startup is atomic: [`MultiCapencSupervisor::start`] spawns pipelines in
 //! plan order and, the moment any one child fails to start/reach READY,
-//! shuts down every pipeline started so far before returning an error. No
-//! partial multi-monitor session is ever left running.
+//! stops every pipeline started so far (all at once, waited for within one
+//! bound) before returning an error. No partial multi-monitor session is
+//! ever left serving.
 //!
 //! # Carrier gate
 //!
@@ -46,13 +47,17 @@ use std::path::PathBuf;
 
 #[cfg(test)]
 use arcen_media::video::EncoderBackend;
-use arcen_media::SessionMonitorId;
+use arcen_media::{
+    candidate_zero_codec, preflight_candidate_zero, software_fitted_size, CandidateCompat,
+    CandidateRegion, CodecChoice, HardwareEncoder, SessionMonitorId, SlotPlanError, SoftwareFit,
+    SoftwareOnly,
+};
 use arcen_outputs::{start_all_or_rollback, RollbackFailure};
-use arcen_protocol::messages::{CursorMode, MonitorQualityIntentMsg};
+use arcen_protocol::messages::CursorMode;
 use arcen_telemetry::CorrelationId;
 use thiserror::Error;
 
-use crate::display::topology::{LinuxTopologyBackend, LinuxTopologyPlan};
+use crate::display::topology::{LinuxMonitorPlan, LinuxTopologyBackend, LinuxTopologyPlan};
 use crate::logging::target;
 use crate::session::identity::UserExecution;
 
@@ -145,14 +150,17 @@ pub struct MonitorCaptureBinding {
 impl MonitorPipelineTemplate {
     /// The rate `client_display_id`'s pipeline encodes at: its own entry in
     /// [`Self::monitor_fps`], never above [`Self::fps`].
-    fn fps_for(&self, client_display_id: &str) -> u32 {
+    pub(crate) fn fps_for(&self, client_display_id: &str) -> u32 {
         self.monitor_fps
             .iter()
             .find(|(id, _)| id == client_display_id)
             .map_or(self.fps, |(_, fps)| (*fps).clamp(1, self.fps.max(1)))
     }
 
-    fn qp_map_for_config(&self, config: &CapencConfig) -> arcen_media::video::QpMapPolicy {
+    pub(crate) fn qp_map_for_config(
+        &self,
+        config: &CapencConfig,
+    ) -> arcen_media::video::QpMapPolicy {
         if config.encoder == EncoderSelection::SoftwareH264 {
             return arcen_media::video::QpMapPolicy::Off;
         }
@@ -241,9 +249,28 @@ pub enum MultiCapencConfigError {
     )]
     FullColorExceedsNvencLimit { required: usize, limit: usize },
     #[error(
+        "display {} requires full color, but this Pier encodes with OpenH264 (H.264 4:2:0) and cannot serve a full-colour display",
+        session_monitor_id.get()
+    )]
+    FullColorRequiresHardwareEncoder {
+        session_monitor_id: SessionMonitorId,
+    },
+    #[error(
         "requested {requested} monitors but host policy allows only {limit} NVENC session(s) and software fallback is disabled"
     )]
     SoftwareFallbackDisabled { requested: usize, limit: usize },
+    #[error(
+        "the requested {codec} cannot encode a {width}x{height} monitor on NVENC (at most \
+         {max_width}x{max_height}); an exact request keeps its codec, Auto would climb to one \
+         that fits"
+    )]
+    CodecExceedsEncoder {
+        codec: String,
+        width: u32,
+        height: u32,
+        max_width: u32,
+        max_height: u32,
+    },
 }
 
 /// Admission-time (pre-spawn), pure preflight for this experimental v1's
@@ -508,116 +535,185 @@ pub fn build_pipeline_specs(
         .collect()
 }
 
-fn nvenc_monitor_ids(
+/// The released Linux candidate rule, as named shared policies (#627 step 4).
+///
+/// Each field is a 0.23.2 behaviour kept so moving onto the shared generator
+/// changes no decision; #627 step 5 resolves them (`scripts/ci/platform-differences.toml`).
+/// `ceiling` is the operator's NVENC session ceiling, which a software-only
+/// roster is still checked against.
+pub(crate) const fn released_candidate_compat(ceiling: Option<u8>) -> CandidateCompat {
+    CandidateCompat {
+        software_fit: SoftwareFit::UnchangedByResolver,
+        software_fps_cap: Some(30),
+        software_only: SoftwareOnly::SessionVideo { ceiling },
+    }
+}
+
+/// The candidate rule of a Linux Pier whose multi-monitor encoder is
+/// OpenH264: the shared checked all-software set, as on the Windows Pier
+/// (GAP-077). Every display gets OpenH264's own contract (H.264 4:2:0,
+/// eight-bit, at most its 60 FPS) whatever video the session asked for, a
+/// full-colour display is refused, and no NVENC ceiling or fallback
+/// permission applies to a host that has no hardware encode. Only the
+/// software fit keeps the released Linux rule (GAP-074).
+pub(crate) const fn software_only_candidate_compat() -> CandidateCompat {
+    CandidateCompat {
+        software_fit: SoftwareFit::UnchangedByResolver,
+        software_fps_cap: None,
+        software_only: SoftwareOnly::CheckedAllSoftware,
+    }
+}
+
+/// The hardware a multi-monitor roster with `encoder` encodes on, and the
+/// candidate rule it plans under: OpenH264 alone for a software-only
+/// roster, NVENC under the released Linux rule otherwise (the only other
+/// encoder a multi-monitor roster admits, [`validate_uniform_exact_encoder_policy`]).
+pub(crate) const fn roster_hardware(
+    encoder: EncoderSelection,
+    ceiling: Option<u8>,
+) -> (HardwareEncoder, CandidateCompat) {
+    match encoder {
+        EncoderSelection::SoftwareH264 => (HardwareEncoder::None, software_only_candidate_compat()),
+        _ => (
+            HardwareEncoder::Present {
+                backend: arcen_media::video::EncoderBackend::NativeNvenc,
+                ceiling,
+            },
+            released_candidate_compat(ceiling),
+        ),
+    }
+}
+
+/// One committed monitor as the shared candidate generator sees it: its
+/// committed geometry is both the footprint and the stream.
+pub(crate) fn candidate_region(monitor: &LinuxMonitorPlan, fps: u32) -> CandidateRegion {
+    CandidateRegion {
+        session_monitor_id: monitor.session_monitor_id,
+        primary: monitor.primary,
+        quality_intent: monitor.quality_intent,
+        footprint: (monitor.width, monitor.height),
+        stream: (monitor.width, monitor.height),
+        fps,
+    }
+}
+
+impl From<SlotPlanError> for MultiCapencConfigError {
+    fn from(error: SlotPlanError) -> Self {
+        match error {
+            SlotPlanError::FullColorExceedsHardwareCeiling { required, ceiling } => {
+                Self::FullColorExceedsNvencLimit {
+                    required,
+                    limit: ceiling,
+                }
+            }
+            SlotPlanError::FullColorWithoutHardwareEncoder { session_monitor_id } => {
+                Self::FullColorRequiresHardwareEncoder { session_monitor_id }
+            }
+            SlotPlanError::SoftwareFallbackDisabled { requested, ceiling } => {
+                Self::SoftwareFallbackDisabled {
+                    requested,
+                    limit: ceiling,
+                }
+            }
+            SlotPlanError::SoftwareGeometryUnsupported {
+                session_monitor_id,
+                width,
+                height,
+            } => {
+                let (fitted_width, fitted_height) = software_fitted_size((width, height));
+                Self::SoftwareGeometryWouldClamp {
+                    session_monitor_id,
+                    width,
+                    height,
+                    fitted_width,
+                    fitted_height,
+                }
+            }
+            SlotPlanError::CodecExceedsEncoder {
+                codec,
+                width,
+                height,
+                max_width,
+                max_height,
+            } => Self::CodecExceedsEncoder {
+                codec: codec.token().to_owned(),
+                width,
+                height,
+                max_width,
+                max_height,
+            },
+        }
+    }
+}
+
+/// The NVENC codec attachment-time candidate zero asks of its hardware
+/// displays, for the auth-time preflight: the session's codec when exact, or
+/// the first rung of an adaptive roster's ladder for these displays, as
+/// [`crate::media::encoder_admission::plan_encoder_sets`] chooses it. `None`
+/// when the session's multi-monitor encoder is not NVENC (no hardware codec
+/// to check) or its codec token is unknown.
+#[must_use]
+pub fn candidate_zero_nvenc_codec(
     plan: &LinuxTopologyPlan,
-    nvenc_session_limit: Option<u8>,
-    allow_software_fallback: bool,
-) -> Result<std::collections::BTreeSet<SessionMonitorId>, MultiCapencConfigError> {
-    let limit = nvenc_session_limit
-        .map_or(plan.monitors.len(), usize::from)
-        .min(plan.monitors.len());
-    let required = plan
+    encoder: EncoderSelection,
+    codec: &str,
+    video_selection: arcen_protocol::messages::VideoSelectionIntent,
+    client_video: Option<arcen_protocol::messages::ClientVideoCapabilitiesMsg>,
+) -> Option<arcen_media::VideoCodec> {
+    if encoder != EncoderSelection::NativeNvenc {
+        return None;
+    }
+    let preferred = arcen_media::VideoCodec::from_token(codec)?;
+    let choice =
+        if video_selection == arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance {
+            CodecChoice::AdaptiveRoster {
+                client: client_video,
+            }
+        } else {
+            CodecChoice::Exact
+        };
+    let regions = plan
         .monitors
         .iter()
-        .filter(|monitor| monitor.quality_intent == MonitorQualityIntentMsg::FullColorRequired)
-        .count();
-    if required > limit {
-        return Err(MultiCapencConfigError::FullColorExceedsNvencLimit { required, limit });
-    }
-    if plan.monitors.len() > limit && !allow_software_fallback {
-        return Err(MultiCapencConfigError::SoftwareFallbackDisabled {
-            requested: plan.monitors.len(),
-            limit,
-        });
-    }
-
-    let mut indices = (0..plan.monitors.len()).collect::<Vec<_>>();
-    indices.sort_by_key(|index| {
-        let monitor = &plan.monitors[*index];
-        (
-            monitor.quality_intent != MonitorQualityIntentMsg::FullColorRequired,
-            !monitor.primary,
-            *index,
-        )
-    });
-    let selected = indices
-        .into_iter()
-        .take(limit)
-        .map(|index| plan.monitors[index].session_monitor_id)
-        .collect::<std::collections::BTreeSet<_>>();
-
-    for monitor in &plan.monitors {
-        if selected.contains(&monitor.session_monitor_id) {
-            continue;
-        }
-        let (fitted_width, fitted_height) = capenc::fit_to_encoder_limits(
-            EncoderSelection::SoftwareH264,
-            monitor.width,
-            monitor.height,
-        );
-        if fitted_width != monitor.width || fitted_height != monitor.height {
-            return Err(MultiCapencConfigError::SoftwareGeometryWouldClamp {
-                session_monitor_id: monitor.session_monitor_id,
-                width: monitor.width,
-                height: monitor.height,
-                fitted_width,
-                fitted_height,
-            });
-        }
-    }
-    Ok(selected)
+        .map(|monitor| candidate_region(monitor, 1))
+        .collect::<Vec<_>>();
+    Some(candidate_zero_codec(
+        &regions,
+        arcen_media::video::EncoderBackend::NativeNvenc,
+        preferred,
+        choice,
+    ))
 }
 
+/// Auth-time admission of a committed topology for the session's
+/// multi-monitor `encoder`: what attachment-time planning refuses for
+/// candidate zero (the shared [`preflight_candidate_zero`] under the rule
+/// [`roster_hardware`] gives it), before any Xorg is committed. On NVENC that
+/// is the operator's ceiling and fallback permission and, with candidate
+/// zero's NVENC codec ([`candidate_zero_nvenc_codec`]), a display kept on
+/// NVENC that codec cannot encode, with the same codec-and-size reason
+/// attachment gives. On OpenH264 it is the checked all-software set's
+/// refusals (a full-colour display, a stream OpenH264 cannot take).
 pub fn validate_monitor_resource_policy(
     plan: &LinuxTopologyPlan,
+    encoder: EncoderSelection,
     nvenc_session_limit: Option<u8>,
     allow_software_fallback: bool,
+    hardware_codec: Option<arcen_media::VideoCodec>,
 ) -> Result<(), MultiCapencConfigError> {
-    nvenc_monitor_ids(plan, nvenc_session_limit, allow_software_fallback).map(drop)
-}
-
-pub fn build_pipeline_specs_with_resources(
-    plan: &LinuxTopologyPlan,
-    template: &MonitorPipelineTemplate,
-    nvenc_session_limit: Option<u8>,
-    allow_software_fallback: bool,
-) -> Result<Vec<MonitorPipelineSpec>, MultiCapencConfigError> {
-    if template.encoder != EncoderSelection::NativeNvenc {
-        return build_pipeline_specs(plan, template);
-    }
-    let nvenc = nvenc_monitor_ids(plan, nvenc_session_limit, allow_software_fallback)?;
-    let mut specs = build_pipeline_specs(plan, template)?;
-    for (monitor, spec) in plan.monitors.iter().zip(&mut specs) {
-        if nvenc.contains(&monitor.session_monitor_id) {
-            spec.config.yuv444 = match monitor.quality_intent {
-                MonitorQualityIntentMsg::FullColorRequired => true,
-                MonitorQualityIntentMsg::BandwidthOptimized => false,
-                MonitorQualityIntentMsg::HostDefault => template.yuv444,
-            };
-        } else {
-            spec.config.encoder = EncoderSelection::SoftwareH264;
-            spec.config.codec = "h264".to_string();
-            spec.config.yuv444 = false;
-            spec.config.qp_map = arcen_media::video::QpMapPolicy::Off;
-            spec.config.fps = spec.config.fps.min(30);
-            // Colour must be degraded with the codec, not left at the
-            // template's. OpenH264 is 8-bit 4:2:0 BT.709 only, and
-            // `RegionMediaPlan::new` validates geometry and fps but not the
-            // video config against the backend contract — so a host
-            // configured for 10-bit would plan, publish and probe an
-            // "OpenH264 at 10 bits" region that cannot exist. It fails closed
-            // at pipeline start, but late and with an error that names the
-            // wrong cause. Windows already guards exactly this in
-            // `multi_monitor_capenc::resolve_pipeline_specs`.
-            spec.config.bit_depth = arcen_media::BitDepth::Eight;
-            if spec.config.color_matrix.is_identity() {
-                // Identity needs 4:4:4, which this monitor just lost.
-                spec.config.color_matrix = arcen_media::ColorMatrix::Bt709;
-            }
-        }
-        spec.config.qp_map = template.qp_map_for_config(&spec.config);
-    }
-    Ok(specs)
+    let regions = plan
+        .monitors
+        .iter()
+        .map(|monitor| candidate_region(monitor, 1))
+        .collect::<Vec<_>>();
+    let (hardware, compat) = roster_hardware(encoder, nvenc_session_limit);
+    Ok(preflight_candidate_zero(
+        &regions,
+        hardware,
+        allow_software_fallback,
+        &compat,
+        hardware_codec,
+    )?)
 }
 
 /// Typed rejection from [`MultiCapencSupervisor::start`].
@@ -684,15 +780,221 @@ pub struct CapencPipelineHandle {
 /// Supervises one `capenc` child per applied monitor for one session.
 ///
 /// Construction is atomic (see [`arcen_outputs::start_all_or_rollback`]); once built, every
-/// pipeline in [`Self::pipelines`] is independently running and READY. Any
-/// caller that needs to restart a single monitor's transient failure must do
-/// so on the *same* output/backend the pipeline already started with — no
-/// hidden backend switch or subset restart is implemented here, matching this
-/// tranche's transient-restart constraint; a full session-wide failure must
-/// instead call [`Self::shutdown`] and restart every pipeline from a fresh
-/// [`MultiCapencSupervisor::start`].
+/// pipeline in [`Self::pipelines`] is independently running and READY. One
+/// monitor whose pipeline ended is restarted alone: [`Self::begin_restart`]
+/// takes it out of the set with the spec it was started with (the same
+/// output, encoder request and geometry), [`MonitorRestart::start`] starts
+/// the replacement without holding the supervisor, and [`Self::adopt`] puts
+/// it back once it is proven. Whether it may be, and whether the replacement
+/// came up on the same binding, is the shared
+/// [`arcen_media::video::MonitorRestarts`] decision (#685). A set that cannot
+/// be kept whole calls [`Self::shutdown`]: never a subset left running.
 pub struct MultiCapencSupervisor {
     pipelines: Vec<MonitorPipeline<CapencPipelineHandle>>,
+    /// Every monitor's launch spec, in start order, for a restart on the
+    /// same binding.
+    specs: Vec<MonitorPipelineSpec>,
+    /// What each monitor was first served with (its video contract and
+    /// cursor authority), which every replacement must serve again.
+    served: Vec<(SessionMonitorId, ResolvedMediaPlan)>,
+    /// The attachment's retirement fence: every child of this set, each
+    /// replacement too, is started under it and keeps it until it is seen
+    /// to exit, however its stop ends (bounded, cancelled or dropped), so
+    /// the attachment's caller gives nothing back before every one is gone.
+    retirement: capenc::ChildFence,
+}
+
+/// One monitor's restart, taken out of its supervisor: the ended child (to
+/// reap) and what its replacement is started from and must serve. Dropping
+/// it kills the ended child.
+pub struct MonitorRestart {
+    ended: Option<CapencSession>,
+    spec: MonitorPipelineSpec,
+    served: ResolvedMediaPlan,
+    retirement: capenc::ChildFence,
+}
+
+/// A restarted monitor pipeline that is not serving yet: the caller checks
+/// its binding, pumps its frames from a keyframe, then
+/// [adopts](MultiCapencSupervisor::adopt) it. Dropping it kills the child.
+pub struct StartedReplacement {
+    session: CapencSession,
+    spec: MonitorPipelineSpec,
+    frames: Option<tokio::sync::mpsc::Receiver<crate::media::annexb::AccessUnit>>,
+    plan: ResolvedMediaPlan,
+    binding: arcen_media::video::MonitorBinding,
+}
+
+/// Why a monitor's replacement pipeline did not start.
+#[derive(Debug, Error)]
+pub enum MonitorReplaceError {
+    #[error("monitor {0:?} is not part of this session's topology")]
+    UnknownMonitor(SessionMonitorId),
+    #[error("the replacement pipeline failed to start: {0}")]
+    Start(#[source] CapencStartError),
+    #[error("the replacement pipeline gave no frame stream")]
+    NoFrames,
+    #[error("the replacement pipeline would serve another contract ({})", .0.token())]
+    ContractChanged(arcen_media::video::BindingMismatch),
+}
+
+/// A replacement serves what its monitor was served, or nothing: another
+/// video contract or cursor authority is refused, never shown to the Deck
+/// it was not negotiated with.
+fn check_served_contract(
+    served: &ResolvedMediaPlan,
+    replacement: &ResolvedMediaPlan,
+) -> Result<(), MonitorReplaceError> {
+    match arcen_media::video::served_contract_mismatch(served, replacement) {
+        Some(mismatch) => Err(MonitorReplaceError::ContractChanged(mismatch)),
+        None => Ok(()),
+    }
+}
+
+/// A restart's child that was not seen to exit: terminal, as a failed start
+/// not seen to exit is, so no encoder is started beside it (F-04).
+fn unreaped(reason: &'static str) -> MonitorReplaceError {
+    MonitorReplaceError::Start(CapencStartError::StartAbandoned(Box::new(
+        CapencStartError::PipelineRefused(reason),
+    )))
+}
+
+/// A restart's reap of the child it replaces, waited for only within
+/// [`capenc::FENCED_REAP_BOUND`]: past it the stop goes on, owning the
+/// child, on its own task, and the restart is abandoned as for an exit not
+/// seen, so a reap that never ends cannot hold the attachment's other
+/// monitors' ends back.
+async fn reap_ended(stops: Vec<tokio::task::JoinHandle<bool>>) -> Result<(), MonitorReplaceError> {
+    if stops_within(stops, capenc::FENCED_REAP_BOUND).await {
+        Ok(())
+    } else {
+        Err(unreaped("the ended capenc's exit was not seen"))
+    }
+}
+impl MonitorRestart {
+    /// Reaps the ended child, then starts a replacement on the same output
+    /// with the same encoder request. `rebound` carries a virtual output's
+    /// current hand-off when its stream was replaced; the connector it names
+    /// is checked by the caller against the original binding. A replacement
+    /// that would serve another video contract or cursor authority is
+    /// stopped and refused. Otherwise `idr` (with every clone of it, the
+    /// monitor's queue's and its bitrate requester's included) follows the
+    /// new child.
+    ///
+    /// # Errors
+    ///
+    /// When the replacement fails to start or serves another contract;
+    /// nothing of the replacement is left running. When the ended child was
+    /// not seen to exit within [`capenc::FENCED_REAP_BOUND`] (its stop goes
+    /// on, on its own task), or a refused replacement was not seen to exit
+    /// within that bound (its stop goes on the same way), the error is the
+    /// terminal [`CapencStartError::StartAbandoned`] and nothing else is
+    /// started on the output.
+    pub async fn start(
+        self,
+        rebound: Option<&MonitorCaptureBinding>,
+        idr: &IdrRequester,
+    ) -> Result<StartedReplacement, MonitorReplaceError> {
+        let Self {
+            ended,
+            mut spec,
+            served,
+            retirement,
+        } = self;
+        reap_ended(begin_stops(ended)).await?;
+        if let Some(binding) = rebound {
+            spec.virtual_output = Some(binding.connector.clone());
+            spec.config.execution = Some(binding.execution.clone());
+        }
+        let (mut session, plan) = capenc::spawn_fenced(spec.config.clone(), &retirement)
+            .await
+            .map_err(MonitorReplaceError::Start)?;
+        if let Err(refused) = check_served_contract(&served, &plan) {
+            if !stops_within(begin_stops([session]), capenc::FENCED_REAP_BOUND).await {
+                return Err(unreaped("a refused replacement's exit was not seen"));
+            }
+            return Err(refused);
+        }
+        let Some(frames) = session.take_frames() else {
+            if !stops_within(begin_stops([session]), capenc::FENCED_REAP_BOUND).await {
+                return Err(unreaped("a frameless replacement's exit was not seen"));
+            }
+            return Err(MonitorReplaceError::NoFrames);
+        };
+        idr.retarget(&session);
+        let binding = monitor_binding(&spec, &plan);
+        Ok(StartedReplacement {
+            session,
+            spec,
+            frames: Some(frames),
+            plan,
+            binding,
+        })
+    }
+}
+
+impl StartedReplacement {
+    /// What the replacement is bound to, for the shared restart check.
+    #[must_use]
+    pub const fn binding(&self) -> &arcen_media::video::MonitorBinding {
+        &self.binding
+    }
+
+    /// The replacement's resolved media plan.
+    #[must_use]
+    pub const fn plan(&self) -> ResolvedMediaPlan {
+        self.plan
+    }
+
+    /// The replacement's access-unit stream, once.
+    pub fn take_frames(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::Receiver<crate::media::annexb::AccessUnit>> {
+        self.frames.take()
+    }
+
+    /// Stops a replacement that is not adopted. Returns whether its child
+    /// was seen to exit, as [`CapencSession::shutdown`] does.
+    #[must_use]
+    pub async fn shutdown(self) -> bool {
+        self.session.shutdown().await
+    }
+
+    /// A replacement around `session`, bound as the tests' first monitor.
+    #[cfg(test)]
+    pub(crate) fn around(session: CapencSession) -> Self {
+        let spec = tests::spec(1, 0);
+        let plan = tests::resolved_plan(EncoderBackend::NativeNvenc, 1920, 1080);
+        let binding = monitor_binding(&spec, &plan);
+        Self {
+            session,
+            spec,
+            frames: None,
+            plan,
+            binding,
+        }
+    }
+}
+
+/// What a monitor pipeline is bound to, for the shared restart decision: the
+/// output it captures (the `NvFBC` ordinal, and the connector of a virtual
+/// output or the `RandR` output of a shown console) and what it encodes.
+fn monitor_binding(
+    spec: &MonitorPipelineSpec,
+    plan: &ResolvedMediaPlan,
+) -> arcen_media::video::MonitorBinding {
+    arcen_media::video::MonitorBinding {
+        output_ordinal: spec.output_index,
+        connector: spec
+            .virtual_output
+            .clone()
+            .or_else(|| spec.config.output_name.clone()),
+        adapter: None,
+        backend: plan.backend,
+        codec: plan.video.codec,
+        width: plan.width,
+        height: plan.height,
+    }
 }
 
 impl MultiCapencSupervisor {
@@ -703,20 +1005,36 @@ impl MultiCapencSupervisor {
     /// Returns [`MultiCapencStartError::CarrierNotYetEnabled`] unconditionally
     /// while [`MULTI_MONITOR_CARRIER_READY`] is `false` (today, always), or
     /// [`MultiCapencStartError::PipelineStartFailed`] when any child fails to
-    /// spawn or reach READY — in which case every previously started child in
-    /// this call has already been shut down before the error is returned.
-    pub async fn start(specs: Vec<MonitorPipelineSpec>) -> Result<Self, MultiCapencStartError> {
+    /// spawn or reach READY. The failing child itself is killed and waited
+    /// for within [`capenc::FENCED_REAP_BOUND`] (past it, reaped on its own)
+    /// before its start returns, so the rollback begins without waiting on
+    /// it; every previously started child in this call has then been told
+    /// to stop, all at once, and waited for within
+    /// [`capenc::FENCED_REAP_BOUND`] before the error is returned; a child
+    /// still running past that bound goes on being stopped and reaped on a
+    /// task of its own. Every child is started under `retirement`, the
+    /// attachment's fence, which it keeps until it is seen to exit.
+    pub async fn start(
+        specs: Vec<MonitorPipelineSpec>,
+        retirement: capenc::ChildFence,
+    ) -> Result<Self, MultiCapencStartError> {
         if !MULTI_MONITOR_CARRIER_READY {
             return Err(MultiCapencStartError::CarrierNotYetEnabled);
         }
-        let pipelines = start_all_or_rollback(
+        let restart_specs = specs.clone();
+        // A sibling's rollback only begins its stop: every stop runs at once,
+        // each on a task that keeps the child until it is reaped, and the
+        // group is waited for within one bound below.
+        let mut stops = Vec::new();
+        let started = start_all_or_rollback(
             specs,
             |spec| {
                 let session_monitor_id = spec.session_monitor_id;
                 let head = spec.head.clone();
                 let output_index = spec.output_index;
+                let retirement = retirement.clone();
                 async move {
-                    capenc::spawn(spec.config)
+                    capenc::spawn_fenced(spec.config, &retirement)
                         .await
                         .map(|(session, plan)| MonitorPipeline {
                             session_monitor_id,
@@ -727,37 +1045,163 @@ impl MultiCapencSupervisor {
                         .map_err(|source| (session_monitor_id, head, output_index, source))
                 }
             },
-            |pipeline: MonitorPipeline<CapencPipelineHandle>| async move {
+            |pipeline: MonitorPipeline<CapencPipelineHandle>| {
                 tracing::warn!(
                     target: target::CAPENC,
                     head = pipeline.head,
                     output_index = pipeline.output_index,
                     "rolling back monitor pipeline after a sibling pipeline failed to start"
                 );
-                pipeline.handle.session.shutdown().await;
-                Ok::<(), std::convert::Infallible>(())
+                stops.extend(begin_stops([pipeline.handle.session]));
+                std::future::ready(Ok::<(), std::convert::Infallible>(()))
             },
         )
-        .await
-        .map_err(|failure| {
-            let failure_index = failure.index();
-            let rollback_failures = failure.rollback_failures().to_vec();
-            let (session_monitor_id, head, output_index, source) = failure.into_start_error();
-            MultiCapencStartError::PipelineStartFailed {
-                session_monitor_id,
-                head,
-                output_index,
-                failure_index,
-                source,
-                rollback_failures,
+        .await;
+        let pipelines = match started {
+            Ok(pipelines) => pipelines,
+            Err(failure) => {
+                if !stops_within(stops, capenc::FENCED_REAP_BOUND).await {
+                    tracing::warn!(
+                        target: target::CAPENC,
+                        "a rolled-back monitor pipeline was not seen to exit within its bound; its stop goes on"
+                    );
+                }
+                let failure_index = failure.index();
+                let rollback_failures = failure.rollback_failures().to_vec();
+                let (session_monitor_id, head, output_index, source) = failure.into_start_error();
+                return Err(MultiCapencStartError::PipelineStartFailed {
+                    session_monitor_id,
+                    head,
+                    output_index,
+                    failure_index,
+                    source,
+                    rollback_failures,
+                });
             }
-        })?;
+        };
         tracing::info!(
             target: target::CAPENC,
             monitors = pipelines.len(),
             "multi-monitor capenc pipelines started"
         );
-        Ok(Self { pipelines })
+        let served = pipelines
+            .iter()
+            .map(|pipeline| (pipeline.session_monitor_id, pipeline.handle.plan))
+            .collect();
+        Ok(Self {
+            pipelines,
+            specs: restart_specs,
+            served,
+            retirement,
+        })
+    }
+
+    /// The shared restart state for this set, every monitor on the binding
+    /// it started with, fenced to `generation`.
+    #[must_use]
+    pub fn restart_state(
+        &self,
+        generation: arcen_media::TopologyGeneration,
+    ) -> arcen_media::video::MonitorRestarts {
+        arcen_media::video::MonitorRestarts::new(
+            generation,
+            self.pipelines.iter().filter_map(|pipeline| {
+                let spec = self
+                    .specs
+                    .iter()
+                    .find(|spec| spec.session_monitor_id == pipeline.session_monitor_id)?;
+                Some((
+                    pipeline.session_monitor_id,
+                    monitor_binding(spec, &pipeline.handle.plan),
+                ))
+            }),
+        )
+    }
+
+    /// Takes one monitor's restart out of the set: its ended child (when it
+    /// is still in the set) and the spec and served plan its replacement
+    /// starts from. The other monitors keep running.
+    ///
+    /// # Errors
+    ///
+    /// When the monitor is not in this topology.
+    pub fn begin_restart(
+        &mut self,
+        session_monitor_id: SessionMonitorId,
+    ) -> Result<MonitorRestart, MonitorReplaceError> {
+        let spec = self
+            .specs
+            .iter()
+            .find(|spec| spec.session_monitor_id == session_monitor_id)
+            .cloned()
+            .ok_or(MonitorReplaceError::UnknownMonitor(session_monitor_id))?;
+        let served = self
+            .served
+            .iter()
+            .find(|(monitor, _)| *monitor == session_monitor_id)
+            .map(|(_, plan)| *plan)
+            .ok_or(MonitorReplaceError::UnknownMonitor(session_monitor_id))?;
+        let ended = self
+            .pipelines
+            .iter()
+            .position(|pipeline| pipeline.session_monitor_id == session_monitor_id)
+            .map(|position| self.pipelines.remove(position).handle.session);
+        Ok(MonitorRestart {
+            ended,
+            spec,
+            served,
+            retirement: self.retirement.clone(),
+        })
+    }
+
+    /// Puts a proven replacement back into the set, in start order, as its
+    /// monitor's pipeline; its spec (with a virtual output's new hand-off)
+    /// is the one a later restart starts from.
+    pub fn adopt(&mut self, replacement: StartedReplacement) {
+        let StartedReplacement {
+            session,
+            spec,
+            plan,
+            ..
+        } = replacement;
+        let session_monitor_id = spec.session_monitor_id;
+        let Some(spec_index) = self
+            .specs
+            .iter()
+            .position(|known| known.session_monitor_id == session_monitor_id)
+        else {
+            // Not part of this topology: never served.
+            tokio::spawn(session.shutdown());
+            return;
+        };
+        if let Some(position) = self
+            .pipelines
+            .iter()
+            .position(|pipeline| pipeline.session_monitor_id == session_monitor_id)
+        {
+            let stale = self.pipelines.remove(position);
+            tokio::spawn(stale.handle.session.shutdown());
+        }
+        let position = self
+            .pipelines
+            .iter()
+            .filter(|pipeline| {
+                self.specs
+                    .iter()
+                    .position(|spec| spec.session_monitor_id == pipeline.session_monitor_id)
+                    .is_some_and(|index| index < spec_index)
+            })
+            .count();
+        self.pipelines.insert(
+            position,
+            MonitorPipeline {
+                session_monitor_id,
+                head: spec.head.clone(),
+                output_index: spec.output_index,
+                handle: CapencPipelineHandle { session, plan },
+            },
+        );
+        self.specs[spec_index] = spec;
     }
 
     /// Returns the session monitor ids and NvFBC output indices of every
@@ -852,12 +1296,49 @@ impl MultiCapencSupervisor {
 
     /// Shuts down every pipeline. Always terminates every child even if one
     /// shutdown observes an error internally (each `CapencSession::shutdown`
-    /// call is itself already best-effort/idempotent-safe).
-    pub async fn shutdown(self) {
-        for pipeline in self.pipelines {
-            pipeline.handle.session.shutdown().await;
+    /// call is itself already best-effort/idempotent-safe). Returns whether
+    /// every child was seen to exit.
+    ///
+    /// Every child's stop begins at once ([`begin_stops`]), so one child
+    /// that does not stop never holds back another's.
+    pub async fn shutdown(self) -> bool {
+        let mut reaped = true;
+        for stop in begin_stops(
+            self.pipelines
+                .into_iter()
+                .map(|pipeline| pipeline.handle.session),
+        ) {
+            reaped &= stop.await.unwrap_or(false);
         }
+        reaped
     }
+}
+
+/// Begins every session's stop at once, each on a task of its own that
+/// keeps the child (and any fence it holds) until it is reaped, so one
+/// child that does not stop never holds back another's.
+fn begin_stops(
+    sessions: impl IntoIterator<Item = CapencSession>,
+) -> Vec<tokio::task::JoinHandle<bool>> {
+    sessions
+        .into_iter()
+        .map(|session| tokio::spawn(session.shutdown()))
+        .collect()
+}
+
+/// Whether every stop begun by [`begin_stops`] saw its child exit, the
+/// whole group waited for within one `bound`: past it the stops go on, on
+/// their own tasks, and the group is reported as not seen to exit.
+async fn stops_within(
+    stops: Vec<tokio::task::JoinHandle<bool>>,
+    bound: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut reaped = true;
+    for stop in stops {
+        reaped &= matches!(tokio::time::timeout_at(deadline, stop).await, Ok(Ok(true)));
+    }
+    reaped
 }
 
 /// One running monitor pipeline's frame source, extracted from a
@@ -967,9 +1448,26 @@ impl CapencHandle {
         }
     }
 
+    /// Why a single capture serves another pipeline than it was asked for,
+    /// when it decided that itself (the Wayland provider), whatever the
+    /// reason: Speed with no qualified rate on this copy path or at this
+    /// size (#769), HDR on an output whose HDR state is not proven, a
+    /// software fallback. `None` for a capture
+    /// that serves what it was asked, or decided nothing. A multi-monitor
+    /// set is `None`, so its served pipeline names only the plan-time
+    /// reason, as before #769.
+    #[must_use]
+    pub fn admission_downgrade(&self) -> Option<arcen_media::video::AdmissionReason> {
+        match self {
+            Self::Single(session) => session.capture_admission()?.admission.downgrade_reason(),
+            Self::Multi(_) => None,
+        }
+    }
+
     /// Shuts down the active backend: the single child, or every running
-    /// monitor pipeline in the supervisor.
-    pub async fn shutdown(self) {
+    /// monitor pipeline in the supervisor. Returns whether every child was
+    /// seen to exit.
+    pub async fn shutdown(self) -> bool {
         match self {
             Self::Single(session) => session.shutdown().await,
             Self::Multi(supervisor) => supervisor.shutdown().await,
@@ -980,7 +1478,7 @@ impl CapencHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display::topology::LinuxMonitorPlan;
+    use arcen_protocol::messages::MonitorQualityIntentMsg;
     use std::sync::{Arc, Mutex};
 
     /// Validated test-builder for a nonzero [`SessionMonitorId`], centralizing
@@ -1031,7 +1529,7 @@ mod tests {
         }
     }
 
-    fn spec(session_monitor_id: u16, output_index: u32) -> MonitorPipelineSpec {
+    pub(super) fn spec(session_monitor_id: u16, output_index: u32) -> MonitorPipelineSpec {
         MonitorPipelineSpec {
             virtual_output: None,
             session_monitor_id: sid(session_monitor_id),
@@ -1235,7 +1733,11 @@ mod tests {
         }
     }
 
-    fn resolved_plan(backend: EncoderBackend, width: u32, height: u32) -> ResolvedMediaPlan {
+    pub(super) fn resolved_plan(
+        backend: EncoderBackend,
+        width: u32,
+        height: u32,
+    ) -> ResolvedMediaPlan {
         ResolvedMediaPlan {
             backend,
             video: arcen_media::VideoConfiguration::legacy_h264(),
@@ -1249,6 +1751,68 @@ mod tests {
             cursor_mode: CursorMode::Local,
             cursor_in_video: false,
         }
+    }
+
+    /// F-04: an ended child whose exit was not seen ends the restart as
+    /// terminal; no replacement is spawned on the same output.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unreaped_ended_child_abandons_the_restart_without_a_replacement() {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        let pid = nix::unistd::Pid::from_raw(
+            i32::try_from(child.id().expect("a running fixture")).expect("pid"),
+        );
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill fixture");
+        nix::sys::wait::waitpid(pid, None).expect("reap fixture elsewhere");
+        let restart = MonitorRestart {
+            ended: Some(capenc::test_support::session_around(child)),
+            spec: spec(1, 0),
+            served: resolved_plan(EncoderBackend::NativeNvenc, 1920, 1080),
+            retirement: capenc::ChildFence::new().0,
+        };
+        let (idr, _rx) = capenc::test_support::fake_idr();
+        // The spec's binary does not exist: a spawn would fail with `Spawn`.
+        assert!(matches!(
+            restart.start(None, &idr).await,
+            Err(MonitorReplaceError::Start(
+                CapencStartError::StartAbandoned(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_replacement_with_another_cursor_authority_or_contract_is_refused() {
+        let served = ResolvedMediaPlan {
+            cursor_mode: CursorMode::Host,
+            cursor_in_video: true,
+            ..resolved_plan(EncoderBackend::NativeNvenc, 1920, 1080)
+        };
+        assert!(check_served_contract(&served, &served).is_ok());
+        // Same output, backend, codec and geometry (the binding check
+        // passes) but the replacement no longer draws the pointer.
+        let local = ResolvedMediaPlan {
+            cursor_mode: CursorMode::Local,
+            cursor_in_video: false,
+            ..served
+        };
+        assert!(matches!(
+            check_served_contract(&served, &local),
+            Err(MonitorReplaceError::ContractChanged(
+                arcen_media::video::BindingMismatch::CursorAuthority
+            ))
+        ));
+        let mut ten_bit = served;
+        ten_bit.video.bit_depth = arcen_media::BitDepth::Ten;
+        assert!(matches!(
+            check_served_contract(&served, &ten_bit),
+            Err(MonitorReplaceError::ContractChanged(
+                arcen_media::video::BindingMismatch::VideoContract
+            ))
+        ));
     }
 
     fn frame_source(
@@ -1516,14 +2080,33 @@ mod tests {
             .all(|spec| spec.config.intent == arcen_media::EncodeIntent::Quality));
     }
 
+    /// Candidate zero of the shared planner for one NVENC session: the specs
+    /// the resource policy assigns at that ceiling.
+    fn candidate_zero_specs(
+        plan: &LinuxTopologyPlan,
+        template: &MonitorPipelineTemplate,
+        nvenc_session_limit: Option<u8>,
+    ) -> Vec<MonitorPipelineSpec> {
+        let mut template = template.clone();
+        template.display = Some(":99".to_owned());
+        crate::media::encoder_admission::plan_encoder_sets(
+            plan,
+            &template,
+            nvenc_session_limit,
+            true,
+        )
+        .expect("candidate zero")
+        .primary_specs()
+        .to_vec()
+    }
+
     #[test]
     fn resource_policy_assigns_primary_nvenc_and_exact_secondary_software() {
         let mut plan = two_head_plan_sized(1920, 1080);
         plan.monitors[1].width = 1800;
         plan.monitors[1].height = 1130;
         plan.monitors[1].mode_token = "1800x1130".to_string();
-        let specs = build_pipeline_specs_with_resources(&plan, &template(), Some(1), true)
-            .expect("exact mixed plan");
+        let specs = candidate_zero_specs(&plan, &template(), Some(1));
 
         assert_eq!(specs[0].config.encoder, EncoderSelection::NativeNvenc);
         assert!(!specs[0].config.yuv444);
@@ -1539,12 +2122,25 @@ mod tests {
         plan.monitors[1].quality_intent = MonitorQualityIntentMsg::FullColorRequired;
         let mut template = template();
         template.codec = "h265".to_string();
-        let specs = build_pipeline_specs_with_resources(&plan, &template, Some(1), true)
-            .expect("quality-prioritized mixed plan");
+        template.yuv444 = true;
+        let specs = candidate_zero_specs(&plan, &template, Some(1));
 
         assert_eq!(specs[0].config.encoder, EncoderSelection::SoftwareH264);
         assert_eq!(specs[1].config.encoder, EncoderSelection::NativeNvenc);
         assert!(specs[1].config.yuv444);
+
+        // #627 step 5b, the shared `region_chroma` rule: a full-colour
+        // display in a 4:2:0 session is refused (0.23.2 served it 4:4:4 by
+        // intent). A session served as 4:2:0 relaxes full-colour marks
+        // before planning (`plan_under_served_contract`).
+        template.yuv444 = false;
+        template.display = Some(":99".to_owned());
+        assert!(matches!(
+            crate::media::encoder_admission::plan_encoder_sets(&plan, &template, Some(1), true),
+            Err(crate::media::encoder_admission::LinuxEncoderAdmissionError::FullColorRequiresYuv444 {
+                monitor_id: 2
+            })
+        ));
     }
 
     /// Mirrors Windows' `resolve_pipeline_specs_degrades_mf_depth_and_identity_matrix`.
@@ -1559,8 +2155,7 @@ mod tests {
         template.codec = "h265".to_string();
         template.bit_depth = arcen_media::BitDepth::Ten;
         template.color_matrix = arcen_media::ColorMatrix::Identity;
-        let specs = build_pipeline_specs_with_resources(&plan, &template, Some(1), true)
-            .expect("mixed hardware/software plan");
+        let specs = candidate_zero_specs(&plan, &template, Some(1));
 
         assert_eq!(specs[0].config.encoder, EncoderSelection::NativeNvenc);
         assert_eq!(
@@ -1586,7 +2181,13 @@ mod tests {
     fn resource_policy_rejects_overflow_without_software_fallback() {
         let plan = two_head_plan_sized(1920, 1080);
         assert!(matches!(
-            validate_monitor_resource_policy(&plan, Some(1), false),
+            validate_monitor_resource_policy(
+                &plan,
+                EncoderSelection::NativeNvenc,
+                Some(1),
+                false,
+                None
+            ),
             Err(MultiCapencConfigError::SoftwareFallbackDisabled {
                 requested: 2,
                 limit: 1
@@ -1829,6 +2430,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stuck_rollback_stop_does_not_hold_the_group_past_its_bound() {
+        let stuck = tokio::spawn(std::future::pending::<bool>());
+        let stopped = tokio::spawn(async { true });
+        let started = std::time::Instant::now();
+        assert!(!stops_within(vec![stuck, stopped], std::time::Duration::from_millis(50)).await);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let first = tokio::spawn(async { true });
+        let second = tokio::spawn(async { true });
+        assert!(stops_within(vec![first, second], std::time::Duration::from_secs(5)).await);
+    }
+
+    /// A restart's reap of the ended child that never completes abandons the
+    /// restart, terminal, at its bound; it does not hold the restart (and
+    /// with it the attachment's other monitors' ends) for as long as the
+    /// child is not reaped.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_whose_reap_never_completes_is_abandoned_at_its_bound() {
+        let never = tokio::spawn(std::future::pending::<bool>());
+        let started = tokio::time::Instant::now();
+        let reaped = tokio::time::timeout(capenc::FENCED_REAP_BOUND * 12, reap_ended(vec![never]))
+            .await
+            .expect("a reap that never completes must not hold the restart");
+        assert!(matches!(
+            reaped,
+            Err(MonitorReplaceError::Start(
+                CapencStartError::StartAbandoned(_)
+            ))
+        ));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= capenc::FENCED_REAP_BOUND);
+        assert!(elapsed < capenc::FENCED_REAP_BOUND * 2);
+    }
+
+    /// A3-03: a replacement refused for its contract, its stop held, is
+    /// abandoned at the retirement bound (terminal: every monitor closes),
+    /// not waited for; it keeps the attachment's retirement fence, and with
+    /// it the session slot, until it is seen to exit.
+    #[tokio::test]
+    async fn a_refused_replacement_whose_stop_is_held_is_abandoned_at_its_bound() {
+        let (directory, binary) = capenc::test_support::ready_stub("a3-03-contract", "local");
+        let release = capenc::test_support::hold_stops(&directory);
+        let (retirement, mut retiring) = capenc::ChildFence::new();
+        let mut spec = spec(1, 0);
+        spec.config.binary = binary;
+        let served = ResolvedMediaPlan {
+            cursor_mode: CursorMode::Host,
+            cursor_in_video: true,
+            ..resolved_plan(EncoderBackend::NativeNvenc, 1920, 1080)
+        };
+        let restart = MonitorRestart {
+            ended: None,
+            spec,
+            served,
+            retirement,
+        };
+        let (idr, _rx) = capenc::test_support::fake_idr();
+        let refusing = std::time::Instant::now();
+        let refused =
+            tokio::time::timeout(capenc::FENCED_REAP_BOUND * 4, restart.start(None, &idr))
+                .await
+                .expect("a refused replacement's held stop must not hold the restart");
+        assert!(matches!(
+            refused,
+            Err(MonitorReplaceError::Start(
+                CapencStartError::StartAbandoned(_)
+            ))
+        ));
+        assert!(refusing.elapsed() >= capenc::FENCED_REAP_BOUND);
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&slot).try_acquire_owned().expect("the slot");
+        let ending = tokio::spawn(async move {
+            let exited = retiring
+                .wait_for(|state| *state == arcen_media::video::RetiredCapture::Exited)
+                .await
+                .is_ok();
+            drop(permit);
+            exited
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            Arc::clone(&slot).try_acquire_owned().is_err(),
+            "a second reservation is refused while the refused replacement's stop is pending"
+        );
+        release.send_replace(true);
+        assert!(
+            ending.await.expect("the end"),
+            "the replacement was seen to exit"
+        );
+        assert!(
+            Arc::clone(&slot).try_acquire_owned().is_ok(),
+            "a second reservation is taken once it was reaped"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
     async fn start_now_attempts_a_real_spawn_since_the_carrier_gate_is_open() {
         // MULTI_MONITOR_CARRIER_READY is `true` now that Carrier A is fully
         // wired, so `start` no longer fails fast with
@@ -1837,7 +2535,7 @@ mod tests {
         // real, independently-tested shared atomic-failure
         // path is what surfaces the error here instead.
         let specs = vec![spec(1, 0)];
-        let result = MultiCapencSupervisor::start(specs).await;
+        let result = MultiCapencSupervisor::start(specs, capenc::ChildFence::new().0).await;
         assert!(matches!(
             result
                 .err()
@@ -1872,5 +2570,87 @@ mod tests {
         assert_eq!(set_admitted_epoch(&[speed, speed]), Some(speed));
         // One monitor below the others: the set serves Auto.
         assert_eq!(set_admitted_epoch(&[speed, auto, speed]), Some(auto));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+
+    use arcen_media::video::EncoderBackend;
+
+    use super::{MultiCapencSupervisor, ResolvedMediaPlan};
+
+    /// A set of one monitor whose pipeline has ended (nothing of it runs),
+    /// restarted from a spec that launches `binary`, and the plan it was
+    /// served with.
+    pub(crate) fn supervisor_with_ended_monitor(
+        session_monitor_id: u16,
+        binary: PathBuf,
+    ) -> (MultiCapencSupervisor, ResolvedMediaPlan) {
+        supervisor_with_ended_monitor_under(
+            session_monitor_id,
+            binary,
+            &crate::media::capenc::ChildFence::new().0,
+        )
+    }
+
+    /// [`supervisor_with_ended_monitor`] under the attachment's
+    /// `retirement` fence.
+    pub(crate) fn supervisor_with_ended_monitor_under(
+        session_monitor_id: u16,
+        binary: PathBuf,
+        retirement: &crate::media::capenc::ChildFence,
+    ) -> (MultiCapencSupervisor, ResolvedMediaPlan) {
+        let mut spec = super::tests::spec(session_monitor_id, 1);
+        spec.config.binary = binary;
+        let served = super::tests::resolved_plan(EncoderBackend::NativeNvenc, 1920, 1080);
+        let supervisor = MultiCapencSupervisor {
+            pipelines: Vec::new(),
+            served: vec![(spec.session_monitor_id, served)],
+            specs: vec![spec],
+            retirement: retirement.clone(),
+        };
+        (supervisor, served)
+    }
+
+    /// A monitor's spec, as the tests' own, that launches `binary`: its
+    /// request is the one [`crate::media::capenc::test_support::ready_stub`]
+    /// says READY to.
+    pub(crate) fn spec_launching(
+        session_monitor_id: u16,
+        output_index: u32,
+        binary: PathBuf,
+    ) -> super::MonitorPipelineSpec {
+        let mut spec = super::tests::spec(session_monitor_id, output_index);
+        spec.config.binary = binary;
+        spec
+    }
+
+    /// A set of one running monitor per session, for a test of the set's
+    /// stop, under the attachment's `retirement` fence.
+    pub(crate) fn supervisor_around(
+        sessions: Vec<super::CapencSession>,
+        retirement: &crate::media::capenc::ChildFence,
+    ) -> MultiCapencSupervisor {
+        let pipelines = sessions
+            .into_iter()
+            .zip(1u16..)
+            .map(|(session, id)| super::MonitorPipeline {
+                session_monitor_id: super::SessionMonitorId::new(id).expect("nonzero monitor id"),
+                head: format!("HEAD-{id}"),
+                output_index: u32::from(id),
+                handle: super::CapencPipelineHandle {
+                    session,
+                    plan: super::tests::resolved_plan(EncoderBackend::NativeNvenc, 1920, 1080),
+                },
+            })
+            .collect();
+        MultiCapencSupervisor {
+            pipelines,
+            specs: Vec::new(),
+            served: Vec::new(),
+            retirement: retirement.clone(),
+        }
     }
 }

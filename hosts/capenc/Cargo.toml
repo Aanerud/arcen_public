@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-capenc"
-version = "0.23.2"
+version = "0.24.0"
 edition = "2021"
 description = "Arcen capture+encode engine — NvFBC/DXGI/WGC -> NVENC (zero-copy). Emits Annex-B to stdout. Spawned by both Arcen Piers."
 publish.workspace = true
@@ -35,8 +35,13 @@ arcen-telemetry.workspace = true
 [target.'cfg(windows)'.dependencies]
 # The secure-desktop feed (issue #449): shared `console_session::secure_prompt`.
 arcen-session.workspace = true
+# windows-core is a direct dependency because the `#[implement]` macro (the
+# Media Foundation tracked-sample callback in `mf_encoder`) expands to
+# `::windows_core` paths; it must resolve by that crate name.
+windows-core = "0.58"
 # windows-rs: DXGI + D3D11. Feature-gated to keep the build lean.
 windows = { version = "0.58", features = [
+    "implement",                            # IMFAsyncCallback_Impl + #[implement]
     "Win32_Foundation",
     "Win32_Security",                       # the secure-desktop feed's owner check
     "Win32_Security_Authorization",         # GetSecurityInfo
@@ -97,8 +102,9 @@ arcen-observability = { workspace = true, optional = true }
 
 [features]
 # Guards the NVENC module so the capture-only skeleton still builds during
-# incremental bring-up.
-nvenc = []
+# incremental bring-up. Its CPU conversions (Windows FP16 fallback, Linux
+# RGB10 staging) run on the shared persistent conversion pool.
+nvenc = ["arcen-media/conversion-pool"]
 # Media Foundation hardware encoder (Alpha): a GPU vendor's hardware encoder
 # MFT (Intel Quick Sync, AMD AMF, any vendor that registers one) fed NV12
 # textures from the DDA/WGC capture device. It shares the NVENC path's

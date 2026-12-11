@@ -56,12 +56,11 @@
 //! socket, its control lane and the relay.
 
 use std::collections::{HashSet, VecDeque};
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arcen_protocol::cursor::CursorRecordRelay;
+use arcen_protocol::cursor::{CursorRecordRelay, PreparedRelayRecord};
 use arcen_protocol::cursor_position::CursorPositionRelay;
 use arcen_protocol::lanes::{
     LaneRole, SessionRecord, clipboard_transfer_sequence, is_usb_bridge_session_text,
@@ -69,7 +68,7 @@ use arcen_protocol::lanes::{
 };
 use arcen_protocol::messages::{
     AudioStreamReason, AudioStreamResultMsg, ClipboardTransferFailedMsg, ClipboardTransferFailure,
-    KeyResetModifiersMsg, MicrophoneStreamReason, MicrophoneStreamStopMsg, RequestFullFrameMsg,
+    KeyResetModifiersMsg, PierMicrophoneStop, RequestFullFrameMsg,
 };
 use arcen_protocol::refine::RefineControlMsg;
 use arcen_protocol::refine::carry::RefineVideoCarry;
@@ -111,6 +110,9 @@ const REFINE_RESET_SPACING: Duration = Duration::from_secs(1);
 const REFINED_MONITOR: u16 = 1;
 /// Reason token of a relay-requested refinement restart.
 pub const RELAY_REFINE_RESET_REASON: &str = "relay_refine_backlog";
+/// Reason token of the restart the relay asks for when its fence carry
+/// refused a record or could not keep its bound.
+pub const RELAY_REFINE_CARRY_RESET_REASON: &str = "relay_refine_carry";
 /// Deck input records waiting for the agent.
 pub const RELAY_INPUT_BACKLOG: usize = 256;
 /// Deck microphone frames waiting for the agent.
@@ -182,9 +184,12 @@ pub struct LaneRelayStats {
     /// USB bridge records queued for the bulk lane.
     pub usb_records: u64,
     /// USB bridge records dropped (their own backlog full, or no bulk lane
-    /// within the write timeout). The host adapter's watchdog renews what
-    /// was lost.
+    /// within the write timeout).
     pub usb_dropped: u64,
+    /// Dropped URB submits the relay settled itself: a transport-failure
+    /// completion went back to the agent, so the URB's owner answers its
+    /// host instead of waiting for a completion that cannot come.
+    pub usb_submits_failed: u64,
     /// Deck input records forwarded to the agent.
     pub input_records: u64,
     /// Deck microphone frames forwarded to the agent.
@@ -213,6 +218,7 @@ struct Counters {
     clipboard_failed: AtomicU64,
     usb_records: AtomicU64,
     usb_dropped: AtomicU64,
+    usb_submits_failed: AtomicU64,
     input_records: AtomicU64,
     microphone_frames: AtomicU64,
     microphone_dropped: AtomicU64,
@@ -240,6 +246,7 @@ impl Counters {
             clipboard_failed: read(&self.clipboard_failed),
             usb_records: read(&self.usb_records),
             usb_dropped: read(&self.usb_dropped),
+            usb_submits_failed: read(&self.usb_submits_failed),
             input_records: read(&self.input_records),
             microphone_frames: read(&self.microphone_frames),
             microphone_dropped: read(&self.microphone_dropped),
@@ -354,15 +361,21 @@ pub struct PierLaneRelay {
     video_released: Arc<watch::Sender<u64>>,
     audio: mpsc::Sender<Bytes>,
     bulk: mpsc::Sender<BulkRecord>,
-    usb: mpsc::Sender<Bytes>,
+    usb: mpsc::Sender<UsbRecord>,
     failed_clipboard: Option<u64>,
     input_slot: LaneSenderSlot,
     pending_cursor: Option<Bytes>,
     cursor_records: CursorRecordRelay,
+    /// A cursor record the full lane refused, framed, kept for the retry
+    /// while [`CursorRecordRelay::is_current`] holds.
+    framed_cursor_record: Option<(PreparedRelayRecord, Bytes)>,
     cursor_positions: CursorPositionRelay,
     cursor_retry: tokio::time::Interval,
     resync: VideoResync,
     owed: VecDeque<LaneRelayEvent>,
+    /// Answers to URB submits the full USB backlog refused, held until the
+    /// backlog has room again ([`PierLaneRelay::next_event`]).
+    refused_usb: VecDeque<SessionRecord>,
     events: mpsc::Receiver<TaskEvent>,
     input: mpsc::Receiver<SessionRecord>,
     microphone: mpsc::Receiver<SessionRecord>,
@@ -486,10 +499,12 @@ impl PierLaneRelay {
             input_slot,
             pending_cursor: None,
             cursor_records: CursorRecordRelay::default(),
+            framed_cursor_record: None,
             cursor_positions: CursorPositionRelay::default(),
             cursor_retry,
             resync: VideoResync::default(),
             owed: VecDeque::new(),
+            refused_usb: VecDeque::new(),
             events: events_rx,
             input: input_rx,
             microphone: microphone_rx,
@@ -658,13 +673,31 @@ impl PierLaneRelay {
 
     /// A fence or barrier from the agent: kept for the next video frame
     /// (ADR 0016 R2), never dropped while the attachment carries
-    /// refinement.
+    /// refinement. A record that does not decode is dropped, and the agent
+    /// is asked for a new generation.
     fn route_refine_video(&mut self, record: Vec<u8>) -> RelayRoute {
         let Some(refine) = self.refine.as_mut() else {
             bump(&self.counters.refine_dropped);
             return RelayRoute::Dropped(LaneRole::Refine);
         };
+        let rejected = refine.carry.rejected_records();
         refine.carry.push(refine.next_seq, [record]);
+        // A record the carry refused, or a bound it could not keep, cost the
+        // generation: the agent starts a new one (once per loss; nothing
+        // passes until its barrier).
+        if refine.carry.take_reset_request()
+            && let Some(reset) = refine_control(&RefineControlMsg::RefineReset {
+                monitor_id: REFINED_MONITOR,
+                stream_epoch: 0,
+                reason: RELAY_REFINE_CARRY_RESET_REASON.to_owned(),
+            })
+        {
+            self.owed.push_back(LaneRelayEvent::ToSession(reset));
+        }
+        if refine.carry.rejected_records() > rejected {
+            bump(&self.counters.refine_dropped);
+            return RelayRoute::Dropped(LaneRole::Refine);
+        }
         bump(&self.counters.refine_records);
         RelayRoute::Queued(LaneRole::Video)
     }
@@ -786,32 +819,67 @@ impl PierLaneRelay {
     }
 
     /// Writes the newest cursor image state when the input lane has room,
-    /// and the current one again on a reopened lane.
+    /// and the current one again on a reopened lane. A record the full lane
+    /// refused is sent again as framed until a newer state, a commit or a
+    /// reopened lane makes it obsolete.
     fn flush_cursor_record(&mut self) {
         let Some(sender) = self.input_slot.current() else {
             return;
         };
-        let Some(prepared) = self
-            .cursor_records
-            .prepare(u64::from(sender.lane_generation().get()))
-        else {
-            return;
+        let lane = u64::from(sender.lane_generation().get());
+        let cached = self
+            .framed_cursor_record
+            .take()
+            .filter(|(prepared, _)| self.cursor_records.is_current(prepared, lane));
+        let (prepared, record) = if let Some(cached) = cached {
+            cached
+        } else {
+            let Some(mut prepared) = self.cursor_records.prepare(lane) else {
+                return;
+            };
+            let bytes = std::mem::take(&mut prepared.bytes);
+            (
+                prepared,
+                session_record_bytes(&SessionRecord::Binary(bytes)),
+            )
         };
-        let record = session_record_bytes(&SessionRecord::Binary(prepared.bytes.clone()));
-        if sender.try_send(record).is_ok() {
-            bump(&self.counters.cursor_records);
-            self.cursor_records.commit(prepared);
+        match sender.try_send(record) {
+            Ok(()) => {
+                bump(&self.counters.cursor_records);
+                self.cursor_records.commit(prepared);
+            }
+            Err(error) => {
+                self.framed_cursor_record = error.into_record().map(|record| (prepared, record));
+            }
         }
     }
 
     fn route_bulk(&mut self, record: &SessionRecord) -> RelayRoute {
         if is_usb_bridge_record(record) {
-            if self.usb.try_send(session_record_bytes(record)).is_ok() {
-                bump(&self.counters.usb_records);
-                return RelayRoute::Queued(LaneRole::BulkAux);
+            let usb = UsbRecord {
+                bytes: session_record_bytes(record),
+                undelivered: undelivered_usb_answer(record),
+            };
+            match self.usb.try_send(usb) {
+                Ok(()) => {
+                    bump(&self.counters.usb_records);
+                    return RelayRoute::Queued(LaneRole::BulkAux);
+                }
+                Err(
+                    mpsc::error::TrySendError::Full(usb) | mpsc::error::TrySendError::Closed(usb),
+                ) => {
+                    bump(&self.counters.usb_dropped);
+                    if let Some(answer) = usb.undelivered {
+                        bump(&self.counters.usb_submits_failed);
+                        // Not at once: an owner that resubmits on the answer
+                        // would find the backlog still full and spin.
+                        if self.refused_usb.len() < RELAY_USB_BACKLOG {
+                            self.refused_usb.push_back(answer);
+                        }
+                    }
+                    return RelayRoute::Dropped(LaneRole::BulkAux);
+                }
             }
-            bump(&self.counters.usb_dropped);
-            return RelayRoute::Dropped(LaneRole::BulkAux);
         }
         let clipboard = clipboard_transfer_sequence(record);
         if clipboard.is_some() && clipboard == self.failed_clipboard {
@@ -850,12 +918,17 @@ impl PierLaneRelay {
     /// The next thing the caller must do. Cancel-safe.
     ///
     /// Input is served first, then the relay's own events, microphone and
-    /// bulk; none waits for another.
+    /// bulk; none waits for another. The answer to a URB submit the full
+    /// USB backlog refused comes only once the backlog has room again, one
+    /// answer per call, so an owner that resubmits on it is paced by the
+    /// bulk writer instead of looping against a full queue.
     pub async fn next_event(&mut self) -> LaneRelayEvent {
         loop {
             if let Some(owed) = self.owed.pop_front() {
                 return owed;
             }
+            // A sender of its own: the wait for room must not hold `self`.
+            let refused_room = (!self.refused_usb.is_empty()).then(|| self.usb.clone());
             tokio::select! {
                 biased;
                 Some(record) = self.input.recv() => return LaneRelayEvent::ToSession(record),
@@ -866,6 +939,18 @@ impl PierLaneRelay {
                 }
                 Some(record) = self.microphone.recv() => return LaneRelayEvent::ToSession(record),
                 Some(record) = self.bulk_in.recv() => return LaneRelayEvent::ToSession(record),
+                room = async { refused_room.as_ref()?.reserve().await.ok().map(drop) },
+                    if refused_room.is_some() =>
+                {
+                    if room.is_none() {
+                        // The writer has stopped: no answer could pace a
+                        // resubmit any more, so owners keep their own
+                        // timeouts, as for a record lost with the lane.
+                        self.refused_usb.clear();
+                    } else if let Some(answer) = self.refused_usb.pop_front() {
+                        return LaneRelayEvent::ToSession(answer);
+                    }
+                }
                 // An active cursor image relay also follows lane reopens.
                 _ = self.cursor_retry.tick(),
                     if self.pending_cursor.is_some()
@@ -910,6 +995,28 @@ enum TaskEvent {
     ClipboardUndelivered(u64),
     /// The refine lane asks the agent to start over or to stop.
     Refine(RefineControlMsg),
+}
+
+/// One USB bridge record for the bulk lane, and the answer its owner gets
+/// if it cannot be delivered ([`undelivered_usb_answer`]).
+#[derive(Debug)]
+struct UsbRecord {
+    bytes: Bytes,
+    undelivered: Option<SessionRecord>,
+}
+
+/// What the agent is owed for a USB bridge record the relay could not hand
+/// to the Deck (#718 R1-06): a URB submit is settled with a transport
+/// failure of the same URB (`usb_urb_undelivered_completion`), so its owner
+/// answers its host (a lost interrupt-IN is resubmitted, not left silent).
+/// A cancel, a completion or a USB session text is owed nothing: a
+/// cancelled URB is still answered by the Deck, and the device session's
+/// own messages are renewed by its attachment.
+fn undelivered_usb_answer(record: &SessionRecord) -> Option<SessionRecord> {
+    let SessionRecord::Binary(frame) = record else {
+        return None;
+    };
+    arcen_protocol::wire::usb_urb_undelivered_completion(frame).map(SessionRecord::Binary)
 }
 
 /// One bulk record and the clipboard transfer it belongs to, if any.
@@ -1122,7 +1229,7 @@ async fn audio_stopped(terminal: LaneTerminal, events: &mpsc::Sender<TaskEvent>)
 
 async fn bulk_writer(
     mut records: mpsc::Receiver<BulkRecord>,
-    mut usb: mpsc::Receiver<Bytes>,
+    mut usb: mpsc::Receiver<UsbRecord>,
     slot: LaneSenderSlot,
     events: mpsc::Sender<TaskEvent>,
     counters: Arc<Counters>,
@@ -1133,9 +1240,15 @@ async fn bulk_writer(
         // polling must not wait behind a multi-megabyte clipboard transfer.
         let record = tokio::select! {
             biased;
-            Some(bytes) = usb.recv() => {
-                if !send_on_slot(&slot, bytes, RELAY_BULK_WRITE_TIMEOUT).await {
+            Some(record) = usb.recv() => {
+                if !send_on_slot(&slot, record.bytes, RELAY_BULK_WRITE_TIMEOUT).await {
                     bump(&counters.usb_dropped);
+                    if let Some(answer) = record.undelivered {
+                        bump(&counters.usb_submits_failed);
+                        let _ = events
+                            .send(TaskEvent::Relay(LaneRelayEvent::ToSession(answer)))
+                            .await;
+                    }
                 }
                 continue;
             }
@@ -1249,9 +1362,18 @@ async fn input_reader(
     }
 }
 
+/// What tells the Deck its microphone stopped when the relay's microphone
+/// lane exhausted its recovery: the disabled result every Deck honours,
+/// once the Deck has sent a microphone frame.
+fn microphone_lane_disabled_notice(frames_seen: bool) -> Option<SessionRecord> {
+    frames_seen
+        .then(|| session_text_record(&PierMicrophoneStop::LaneUnavailable.deck_message()))
+        .flatten()
+}
+
 /// Deck microphone frames to the agent. A full backlog drops the frame (the
 /// agent's jitter buffer conceals it); a disabled lane stops capture
-/// visibly with the generation the frames carried.
+/// visibly.
 async fn microphone_reader(
     lanes: LaneConnection,
     microphone: mpsc::Sender<SessionRecord>,
@@ -1259,7 +1381,7 @@ async fn microphone_reader(
     counters: Arc<Counters>,
 ) {
     let mut reader = PeerLaneReader::new(&lanes, LaneRole::Microphone);
-    let mut generation: Option<NonZeroU32> = None;
+    let mut frames_seen = false;
     loop {
         match reader.next().await {
             Ok(PeerLaneEvent::Opened { .. } | PeerLaneEvent::Lost { .. }) => {}
@@ -1269,7 +1391,7 @@ async fn microphone_reader(
                     continue;
                 }
                 if let Ok((header, _)) = decode_microphone_frame(&frame) {
-                    generation = NonZeroU32::new(header.generation).or(generation);
+                    frames_seen |= header.generation != 0;
                 }
                 match microphone.try_send(SessionRecord::Binary(frame.to_vec())) {
                     Ok(()) => bump(&counters.microphone_frames),
@@ -1280,13 +1402,8 @@ async fn microphone_reader(
                 }
             }
             Err(LaneTerminal::Disabled(_)) => {
-                if let Some(stop) = generation.and_then(|generation| {
-                    session_text_record(&MicrophoneStreamStopMsg::new(
-                        generation.get(),
-                        MicrophoneStreamReason::CaptureFailure,
-                    ))
-                }) {
-                    report(&events, LaneRelayEvent::ToDeckControl(stop)).await;
+                if let Some(notice) = microphone_lane_disabled_notice(frames_seen) {
+                    report(&events, LaneRelayEvent::ToDeckControl(notice)).await;
                 }
                 return;
             }
@@ -1387,6 +1504,26 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_microphone_lane_stops_the_deck_with_the_result_every_deck_honours() {
+        use super::{SessionRecord, microphone_lane_disabled_notice};
+        assert!(microphone_lane_disabled_notice(false).is_none());
+        let Some(SessionRecord::Text(text)) = microphone_lane_disabled_notice(true) else {
+            panic!("the notice is a control text record");
+        };
+        let result: arcen_protocol::messages::MicrophoneStreamResultMsg =
+            serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            result.msg_type,
+            arcen_protocol::messages::MICROPHONE_STREAM_RESULT
+        );
+        assert!(!result.enabled);
+        assert_eq!(
+            result.reason,
+            arcen_protocol::messages::MicrophoneStreamReason::CaptureFailure
+        );
+    }
+
+    #[test]
     fn a_dropped_frame_holds_every_known_monitor_until_its_keyframe() {
         let mut resync = VideoResync::default();
         let start = Instant::now();
@@ -1424,10 +1561,12 @@ mod tests {
             input_slot: LaneSenderSlot::new(LaneRole::InputCursor),
             pending_cursor: None,
             cursor_records: CursorRecordRelay::default(),
+            framed_cursor_record: None,
             cursor_positions: arcen_protocol::cursor_position::CursorPositionRelay::default(),
             cursor_retry: tokio::time::interval(Duration::from_millis(20)),
             resync: VideoResync::default(),
             owed: std::collections::VecDeque::new(),
+            refused_usb: std::collections::VecDeque::new(),
             events,
             input,
             microphone,
@@ -1507,11 +1646,11 @@ mod tests {
             );
         }
         assert_eq!(
-            usb_rx.recv().await.unwrap(),
+            usb_rx.recv().await.unwrap().bytes,
             super::session_record_bytes(&SessionRecord::Text(result))
         );
         assert_eq!(
-            usb_rx.recv().await.unwrap(),
+            usb_rx.recv().await.unwrap().bytes,
             super::session_record_bytes(&SessionRecord::Binary(urb))
         );
         assert!(bulk_rx.recv().await.unwrap().clipboard.is_none());
@@ -1521,6 +1660,192 @@ mod tests {
         assert!(!super::is_usb_bridge_record(&SessionRecord::Text(
             r#"{"type":"cursor_shape"}"#.to_owned()
         )));
+    }
+
+    /// An interrupt-IN submit (generation 3, URB 9, endpoint 0x81) as the
+    /// agent sends it.
+    fn interrupt_submit() -> Vec<u8> {
+        let mut frame = vec![arcen_protocol::wire::FrameType::UsbBridgeUrbSubmit as u8];
+        frame.extend_from_slice(&3_u64.to_le_bytes());
+        frame.extend_from_slice(&9_u32.to_le_bytes());
+        frame.extend_from_slice(&[0x81, 1, 0, 0]);
+        frame.extend_from_slice(&500_u32.to_le_bytes());
+        frame.extend_from_slice(&8_u32.to_le_bytes());
+        frame.extend_from_slice(&[0; 8]);
+        frame
+    }
+
+    /// The completion an undelivered [`interrupt_submit`] is settled with.
+    fn failed_interrupt_submit() -> super::SessionRecord {
+        let answer =
+            arcen_protocol::usb_urb_undelivered_completion(&interrupt_submit()).expect("a submit");
+        let (completion, payload) =
+            arcen_protocol::decode_usb_urb_complete(&answer).expect("decodes");
+        assert_eq!((completion.urb_id.get(), payload.len()), (9, 0));
+        super::SessionRecord::Binary(answer)
+    }
+
+    /// #718 R1-06: a URB submit that finds the USB backlog full is settled
+    /// with an undelivered failure for the agent, so its owner answers its
+    /// host; a cancel is owed nothing. Before, both only bumped a counter.
+    ///
+    /// #784 review: the answer waits for room in the backlog, so an owner
+    /// that resubmits on every answer is paced by the bulk writer: while
+    /// the backlog stays full it gets nothing back, and each record the
+    /// writer drains releases at most one answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_submit_the_usb_backlog_refuses_is_answered_once_it_has_room() {
+        use super::{LaneRelayEvent, LaneRole, RelayRoute, SessionRecord, mpsc};
+        let mut relay = stopped_relay();
+        let (usb, mut usb_rx) = mpsc::channel(1);
+        relay.usb = usb;
+        let cancel = vec![
+            arcen_protocol::wire::FrameType::UsbBridgeUrbCancel as u8,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            9,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(
+            relay.route_to_deck(SessionRecord::Binary(cancel.clone())),
+            RelayRoute::Queued(LaneRole::BulkAux),
+            "fills the one-record backlog"
+        );
+        assert_eq!(
+            relay.route_to_deck(SessionRecord::Binary(interrupt_submit())),
+            RelayRoute::Dropped(LaneRole::BulkAux)
+        );
+        assert_eq!(
+            relay.route_to_deck(SessionRecord::Binary(cancel.clone())),
+            RelayRoute::Dropped(LaneRole::BulkAux)
+        );
+        assert!(
+            relay.owed.is_empty(),
+            "nothing is answered while it is full"
+        );
+        assert_eq!(relay.refused_usb.len(), 1, "a cancel is owed nothing");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), relay.next_event())
+                .await
+                .is_err(),
+            "a stall that lasts gets no answer to spin on"
+        );
+
+        // A busy forwarded device takes every slot the writer frees, and the
+        // owner resubmits on every answer: one answer per drained record.
+        let mut answers = 0;
+        for _ in 0..100 {
+            usb_rx.recv().await.expect("the queued record");
+            let event = tokio::time::timeout(Duration::from_secs(1), relay.next_event())
+                .await
+                .expect("answered once there is room");
+            assert_eq!(event, LaneRelayEvent::ToSession(failed_interrupt_submit()));
+            answers += 1;
+            assert_eq!(
+                relay.route_to_deck(SessionRecord::Binary(cancel.clone())),
+                RelayRoute::Queued(LaneRole::BulkAux)
+            );
+            assert_eq!(
+                relay.route_to_deck(SessionRecord::Binary(interrupt_submit())),
+                RelayRoute::Dropped(LaneRole::BulkAux)
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), relay.next_event())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(answers, 100);
+
+        // Once the writer catches up, the resubmit is delivered.
+        usb_rx.recv().await.expect("the queued record");
+        assert_eq!(
+            relay.next_event().await,
+            LaneRelayEvent::ToSession(failed_interrupt_submit())
+        );
+        assert_eq!(
+            relay.route_to_deck(SessionRecord::Binary(interrupt_submit())),
+            RelayRoute::Queued(LaneRole::BulkAux)
+        );
+        let stats = relay.counters.snapshot();
+        assert_eq!((stats.usb_dropped, stats.usb_submits_failed), (102, 101));
+    }
+
+    /// A refused answer is not held for a writer that has stopped: nothing
+    /// would ever make room, and releasing it at once would let an owner
+    /// spin against the closed queue.
+    #[tokio::test]
+    async fn refused_answers_are_dropped_when_the_writer_has_stopped() {
+        use super::{LaneRelayEvent, LaneRole, LaneTerminal, RelayRoute, SessionRecord, mpsc};
+        let mut relay = stopped_relay();
+        let (usb, usb_rx) = mpsc::channel(1);
+        relay.usb = usb;
+        drop(usb_rx);
+        assert_eq!(
+            relay.route_to_deck(SessionRecord::Binary(interrupt_submit())),
+            RelayRoute::Dropped(LaneRole::BulkAux)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), relay.next_event())
+                .await
+                .expect("answers at once"),
+            LaneRelayEvent::Ended(LaneTerminal::ConnectionLost(None))
+        );
+        assert!(relay.refused_usb.is_empty());
+    }
+
+    /// #718 R1-06: a URB submit the bulk lane does not take within the
+    /// write timeout is settled the same way, from the writer.
+    #[tokio::test(start_paused = true)]
+    async fn a_submit_no_bulk_lane_takes_is_failed_back_to_its_owner() {
+        use super::{
+            Counters, LaneRelayEvent, LaneRole, LaneSenderSlot, SessionRecord, TaskEvent,
+            UsbRecord, mpsc,
+        };
+        let counters = std::sync::Arc::new(Counters::default());
+        let (_bulk, bulk_rx) = mpsc::channel(1);
+        let (usb, usb_rx) = mpsc::channel(1);
+        let (events, mut events_rx) = mpsc::channel(4);
+        let writer = tokio::spawn(super::bulk_writer(
+            bulk_rx,
+            usb_rx,
+            LaneSenderSlot::new(LaneRole::BulkAux),
+            events,
+            std::sync::Arc::clone(&counters),
+        ));
+        let record = SessionRecord::Binary(interrupt_submit());
+        usb.send(UsbRecord {
+            bytes: super::session_record_bytes(&record),
+            undelivered: super::undelivered_usb_answer(&record),
+        })
+        .await
+        .expect("queued");
+        let event = tokio::time::timeout(
+            super::RELAY_BULK_WRITE_TIMEOUT + Duration::from_secs(1),
+            events_rx.recv(),
+        )
+        .await
+        .expect("answered after the write timeout")
+        .expect("an event");
+        assert!(
+            matches!(
+                event,
+                TaskEvent::Relay(LaneRelayEvent::ToSession(ref answer))
+                    if *answer == failed_interrupt_submit()
+            ),
+            "{event:?}"
+        );
+        let stats = counters.snapshot();
+        assert_eq!((stats.usb_dropped, stats.usb_submits_failed), (1, 1));
+        writer.abort();
     }
 
     #[test]

@@ -825,3 +825,219 @@ fn a_relative_source_path_climbs_from_the_current_folder() {
     assert_eq!(contents, "relative\n");
     std::fs::remove_dir_all(root).ok();
 }
+
+fn notices(manifest: &SupportBundleManifest) -> Vec<(String, NoticeKind, NoticeCode)> {
+    manifest
+        .notices
+        .iter()
+        .map(|notice| (notice.source.as_str().to_owned(), notice.kind, notice.code))
+        .collect()
+}
+
+/// The Pier recipe (#633 D): TLS material is noted as excluded, a log
+/// listing that failed or was cut is noted, a missing config is a notice,
+/// a present one is carried redacted, and a crash opt-in without a source
+/// says so.
+#[test]
+fn a_pier_bundle_notes_its_exclusions_logs_and_config() {
+    let root = scratch("pier-recipe");
+    let config = root.join("pier.json");
+    let mut bundle = Collector::new_pier(
+        Cursor::new(Vec::new()),
+        component(),
+        1_794_726_245,
+        BundlePseudonymKey::from_bytes([0x11; 32]),
+    );
+    assert_eq!(bundle.limits(), BundleLimits::PIER);
+    bundle.note_pier_tls_exclusions().expect("tls notices");
+    bundle
+        .collect_pier_logs(Err(LogListingError::PermissionDenied))
+        .expect("denied");
+    bundle.collect_pier_config(&config).expect("missing config");
+    bundle
+        .crash_report_choice(true, false)
+        .expect("crash choice");
+    let (_, manifest, _) = bundle.finish().expect("archive");
+    let noted = notices(&manifest);
+    for expected in [
+        (
+            "config/tls/key".to_owned(),
+            NoticeKind::Omitted,
+            NoticeCode::PrivateKeyExcluded,
+        ),
+        (
+            "config/tls/cert".to_owned(),
+            NoticeKind::Omitted,
+            NoticeCode::CertificateExcluded,
+        ),
+        (
+            "logs".to_owned(),
+            NoticeKind::PermissionDenied,
+            NoticeCode::SourcePermissionDenied,
+        ),
+    ] {
+        assert!(noted.contains(&expected), "{expected:?} in {noted:?}");
+    }
+    assert!(
+        noted
+            .iter()
+            .any(|(source, _, _)| source == PIER_CONFIG_ARCHIVE_PATH),
+        "a missing config is noted: {noted:?}"
+    );
+    assert!(manifest.entries.is_empty());
+
+    std::fs::write(
+        &config,
+        br#"{"tls":{"key":"/etc/arcen/host.key","minimum_version":"TLS1.3"}}"#,
+    )
+    .expect("config");
+    let mut bundle = Collector::new_pier(
+        Cursor::new(Vec::new()),
+        component(),
+        1_794_726_245,
+        BundlePseudonymKey::from_bytes([0x11; 32]),
+    );
+    bundle
+        .collect_pier_logs(Ok(PierLogListing {
+            logs: Vec::new(),
+            truncated: true,
+            legacy: true,
+        }))
+        .expect("listing");
+    bundle
+        .collect_pier_logs(Err(LogListingError::Unavailable))
+        .expect("unavailable");
+    bundle.collect_pier_config(&config).expect("config");
+    let (writer, manifest, _) = bundle.finish().expect("archive");
+    let noted = notices(&manifest);
+    for expected in [
+        (
+            "logs".to_owned(),
+            NoticeKind::Advisory,
+            NoticeCode::LegacyLogMode,
+        ),
+        (
+            "logs".to_owned(),
+            NoticeKind::Truncated,
+            NoticeCode::LogCandidateLimit,
+        ),
+        (
+            "logs".to_owned(),
+            NoticeKind::Unavailable,
+            NoticeCode::SourceUnavailable,
+        ),
+    ] {
+        assert!(noted.contains(&expected), "{expected:?} in {noted:?}");
+    }
+    let mut archive = zip::ZipArchive::new(writer).expect("ZIP");
+    let mut text = String::new();
+    archive
+        .by_name(PIER_CONFIG_ARCHIVE_PATH)
+        .expect("config entry")
+        .read_to_string(&mut text)
+        .expect("read");
+    let document: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(document["tls"]["key"], REDACTED_VALUE);
+    assert_eq!(document["tls"]["minimum_version"], "TLS1.3");
+    assert!(text.contains('\n'), "pretty-printed");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Two Pier bundles in the same second by the same process get distinct
+/// names; neither leaves a partial file behind.
+#[test]
+fn pier_archives_in_one_second_get_distinct_names() {
+    let root = scratch("pier-names");
+    assert_eq!(
+        pier_archive_name(1_794_726_245, 42, ""),
+        "arcen-support-1794726245-42.zip"
+    );
+    let write = || {
+        write_pier_archive(&root, 1_794_726_245, 42, |mut file| {
+            file.write_all(b"bundle")?;
+            Ok((file, ()))
+        })
+        .expect("archive")
+        .0
+    };
+    let first = write();
+    let second = write();
+    assert_eq!(
+        first.file_name().and_then(|name| name.to_str()),
+        Some("arcen-support-1794726245-42.zip")
+    );
+    assert_eq!(
+        second.file_name().and_then(|name| name.to_str()),
+        Some("arcen-support-1794726245-42-1.zip")
+    );
+    let names: Vec<String> = std::fs::read_dir(&root)
+        .expect("folder")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        names.iter().all(|name| !name.ends_with(".partial")),
+        "{names:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_pier_bundle_is_stamped_now_and_keyed_by_the_piers_own_entropy() {
+    use arcen_telemetry::{BundleIdentityKind, BundlePseudonymizer};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+    };
+    let root = scratch("pier-bundle");
+    let before = now();
+    let mut stamped = None;
+    let (path, omitted) = write_pier_bundle(
+        &root,
+        |buffer| {
+            assert_eq!(*buffer, [0; 32], "the key starts empty");
+            buffer.fill(7);
+            true
+        },
+        |file, generated_at, key| {
+            let pseudonym =
+                BundlePseudonymizer::new(key).pseudonymize(BundleIdentityKind::User, "alice");
+            stamped = Some((generated_at, pseudonym));
+            Ok((file, 2))
+        },
+    )
+    .expect("bundle written");
+    let (generated_at, pseudonym) = stamped.expect("build ran");
+    assert!((before..=now()).contains(&generated_at));
+    assert_eq!(
+        pseudonym,
+        BundlePseudonymizer::new(BundlePseudonymKey::from_bytes([7; 32]))
+            .pseudonymize(BundleIdentityKind::User, "alice"),
+        "the Pier's entropy keys the bundle"
+    );
+    assert_eq!(omitted, 2);
+    assert_eq!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(pier_archive_name(generated_at, std::process::id(), "").as_str())
+    );
+
+    // No entropy: no bundle, and the build never runs.
+    let keyless = scratch("pier-bundle-no-key");
+    let refused = write_pier_bundle(&keyless, |_| false, |_, _, _| panic!("built without a key"));
+    assert_eq!(
+        refused,
+        Err("generate support-bundle pseudonymization key".to_string())
+    );
+    assert_eq!(std::fs::read_dir(&keyless).expect("folder").count(), 0);
+    std::fs::remove_dir_all(keyless).ok();
+    std::fs::remove_dir_all(root).ok();
+}

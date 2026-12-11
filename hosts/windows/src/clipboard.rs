@@ -2,24 +2,24 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! User-session Win32 clipboard adapter and bounded transport queues.
 
+use arcen_media::clipboard::check::WithDib;
+use arcen_media::clipboard::latest::LatestClipboard;
+use arcen_media::clipboard::relay::admit_size;
 use arcen_media::clipboard::{
-    dibv5_to_png, png_to_dibv5, ClipboardContent, ClipboardDirection, ClipboardFlow, ClipboardKind,
-    ClipboardPolicy, EchoMarker, EchoSuppressor, EchoToken, ImageLimits, RepeatedCopyFilter,
+    ClipboardFlow, ClipboardKind, EchoMarker, EchoSuppressor, EchoToken, RepeatedCopyFilter,
     MAX_DECODED_IMAGE_BYTES,
 };
-use arcen_protocol::clipboard::{ClipboardCursor, ClipboardTransfer, ClipboardWireMessage};
-use arcen_protocol::messages::{
-    ClientHelloMsg, ClipboardContentKind, ClipboardContentMsg, ClipboardDataMsg,
-    ClipboardDirectionMsg, ClipboardPolicyMsg, CLIPBOARD_PROTOCOL_VERSION,
-};
-use arcen_protocol::CHUNK_BYTES;
 use std::collections::HashMap;
-use std::fmt::{Debug, Formatter};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use tokio::sync::Notify;
-use tokio_tungstenite::tungstenite::Message;
-use zeroize::Zeroize;
+
+use crate::clipboard_queue::{
+    admit_native_read, host_dib_png, host_text_read_bound, NativeReadRefusal,
+};
+pub use crate::clipboard_queue::{
+    host_text_item, negotiate, policy_message, ClipboardItem, ClipboardNegotiation,
+    ClipboardWriterQueue,
+};
 
 const CF_UNICODETEXT_VALUE: u32 = 13;
 const CF_DIBV5_VALUE: u32 = 17;
@@ -27,296 +27,14 @@ const WM_ARCEN_CLIPBOARD_WAKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM
 const WM_ARCEN_CLIPBOARD_STOP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x432;
 const OPEN_RETRY_DELAYS_MS: [u64; 8] = [5, 10, 20, 40, 80, 80, 80, 80];
 
-/// Host policy intersected with exact Deck v1 capability bits.
-#[derive(Debug, Clone, Copy)]
-pub struct ClipboardNegotiation {
-    policy: ClipboardPolicy,
-    text_c2h: bool,
-    text_h2c: bool,
-    image_c2h: bool,
-    image_h2c: bool,
-}
-
-impl ClipboardNegotiation {
-    #[must_use]
-    pub fn from_client(policy: ClipboardPolicy, hello: &ClientHelloMsg) -> Option<Self> {
-        if hello.clipboard_protocol_version != CLIPBOARD_PROTOCOL_VERSION
-            || matches!(policy.direction, ClipboardDirection::Disabled)
-        {
-            return None;
-        }
-        let negotiated = Self {
-            policy,
-            text_c2h: hello.clipboard_text_c2s,
-            text_h2c: hello.clipboard_text_s2c,
-            image_c2h: hello.clipboard_image_c2s,
-            image_h2c: hello.clipboard_image_s2c,
-        };
-        (negotiated.allows(ClipboardFlow::ClientToHost, ClipboardContentKind::TextUtf8)
-            || negotiated.allows(ClipboardFlow::ClientToHost, ClipboardContentKind::ImagePng)
-            || negotiated.allows(ClipboardFlow::HostToClient, ClipboardContentKind::TextUtf8)
-            || negotiated.allows(ClipboardFlow::HostToClient, ClipboardContentKind::ImagePng))
-        .then_some(negotiated)
-    }
-
-    #[must_use]
-    pub const fn policy(self) -> ClipboardPolicy {
-        self.policy
-    }
-
-    #[must_use]
-    pub fn allows(self, flow: ClipboardFlow, kind: ClipboardContentKind) -> bool {
-        if !self.policy.allows(flow, media_kind(kind)) {
-            return false;
-        }
-        match (flow, kind) {
-            (ClipboardFlow::ClientToHost, ClipboardContentKind::TextUtf8) => self.text_c2h,
-            (ClipboardFlow::HostToClient, ClipboardContentKind::TextUtf8) => self.text_h2c,
-            (ClipboardFlow::ClientToHost, ClipboardContentKind::ImagePng) => self.image_c2h,
-            (ClipboardFlow::HostToClient, ClipboardContentKind::ImagePng) => self.image_h2c,
-        }
-    }
-}
-
-#[must_use]
-pub fn policy_message(policy: ClipboardPolicy) -> ClipboardPolicyMsg {
-    ClipboardPolicyMsg {
-        protocol_version: CLIPBOARD_PROTOCOL_VERSION,
-        direction: match policy.direction {
-            ClipboardDirection::Both => ClipboardDirectionMsg::Both,
-            ClipboardDirection::ClientToHost => ClipboardDirectionMsg::ClientToHost,
-            ClipboardDirection::HostToClient => ClipboardDirectionMsg::HostToClient,
-            ClipboardDirection::Disabled => ClipboardDirectionMsg::Disabled,
-        },
-        content: match policy.content {
-            ClipboardContent::All => ClipboardContentMsg::All,
-            ClipboardContent::Text => ClipboardContentMsg::Text,
-            ClipboardContent::Image => ClipboardContentMsg::Image,
-        },
-        max_bytes: u32::try_from(policy.max_bytes)
-            .expect("validated clipboard policy always fits u32"),
-    }
-}
-
-fn media_kind(kind: ClipboardContentKind) -> ClipboardKind {
-    match kind {
-        ClipboardContentKind::TextUtf8 => ClipboardKind::TextUtf8,
-        ClipboardContentKind::ImagePng => ClipboardKind::ImagePng,
-    }
-}
-
-/// One owned clipboard payload. Debug output exposes metadata only.
-pub struct ClipboardItem {
-    pub sequence: u64,
-    pub kind: ClipboardContentKind,
-    pub bytes: Vec<u8>,
-    pub truncated: bool,
-}
-
-impl ClipboardItem {
-    #[must_use]
-    pub fn new(
-        sequence: u64,
-        kind: ClipboardContentKind,
-        bytes: Vec<u8>,
-        truncated: bool,
-    ) -> Option<Self> {
-        if sequence == 0
-            || bytes.is_empty()
-            || u32::try_from(bytes.len()).is_err()
-            || (truncated && kind != ClipboardContentKind::TextUtf8)
-        {
-            return None;
-        }
-        Some(Self {
-            sequence,
-            kind,
-            bytes,
-            truncated,
-        })
-    }
-
-    fn scrub(&mut self) {
-        self.bytes.zeroize();
-        self.bytes.clear();
-    }
-
-    /// Converts this item into the shared transfer that knows how to send it.
-    ///
-    /// Takes the bytes rather than copying them so the payload exists once:
-    /// the shared transfer scrubs it on drop exactly as this item does, and a
-    /// second copy would be one this host could not scrub.
-    ///
-    /// Returns `None` only for a payload the wire cannot describe, which
-    /// [`Self::new`] has already ruled out.
-    fn into_transfer(mut self) -> Option<ClipboardTransfer> {
-        let bytes = std::mem::take(&mut self.bytes);
-        let truncated = self.truncated;
-        ClipboardTransfer::new(self.sequence, self.kind, bytes)
-            .ok()
-            .map(|transfer| transfer.with_truncated(truncated))
-    }
-}
-
-impl Debug for ClipboardItem {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ClipboardItem")
-            .field("sequence", &self.sequence)
-            .field("kind", &self.kind)
-            .field("bytes", &self.bytes.len())
-            .field("truncated", &self.truncated)
-            .finish()
-    }
-}
-
-impl Drop for ClipboardItem {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
-    }
-}
-
-/// One clipboard transfer in flight, as a cursor over its wire messages.
-///
-/// The ordering, the chunk boundary and the offset arithmetic live in
-/// [`ClipboardCursor`], beside the reassembly that has to accept them. This
-/// host only decides how the two message kinds reach its socket.
-type OutboundTransfer = ClipboardCursor;
-
-/// Maps one shared clipboard message onto this host's transport.
-fn wire_message(message: ClipboardWireMessage) -> Result<Message, String> {
-    match message {
-        ClipboardWireMessage::Offer(offer) => serde_json::to_string(&offer)
-            .map(|text| Message::Text(text.into()))
-            .map_err(|error| format!("serialize clipboard offer: {error}")),
-        ClipboardWireMessage::Chunk(frame) => Ok(Message::Binary(frame.into())),
-    }
-}
-
-#[derive(Default)]
-struct WriterState {
-    latest_sequence: u64,
-    pending: Option<ClipboardItem>,
-    active: Option<OutboundTransfer>,
-    closed: bool,
-}
-
-impl Drop for WriterState {
-    fn drop(&mut self) {
-        if let Some(mut item) = self.pending.take() {
-            item.scrub();
-        }
-        self.active = None;
-    }
-}
-
-/// One active transfer plus one replaceable pending item.
-pub struct ClipboardWriterQueue {
-    state: Mutex<WriterState>,
-    ready: Notify,
-}
-
-impl ClipboardWriterQueue {
-    #[must_use]
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(WriterState::default()),
-            ready: Notify::new(),
-        })
-    }
-
-    pub fn enqueue(&self, mut item: ClipboardItem) -> bool {
-        let mut state = self.lock_state();
-        if state.closed || item.sequence <= state.latest_sequence {
-            item.scrub();
-            return false;
-        }
-        state.latest_sequence = item.sequence;
-        if let Some(mut pending) = state.pending.take() {
-            pending.scrub();
-        }
-        state.pending = Some(item);
-        drop(state);
-        self.ready.notify_one();
-        true
-    }
-
-    pub async fn pop(&self) -> Result<Option<Message>, String> {
-        loop {
-            {
-                let mut state = self.lock_state();
-                if state
-                    .pending
-                    .as_ref()
-                    .zip(state.active.as_ref())
-                    .is_some_and(|(pending, active)| {
-                        pending.sequence > active.transfer().sequence()
-                    })
-                {
-                    state.active = None;
-                }
-                if state.active.is_none() {
-                    state.active = state
-                        .pending
-                        .take()
-                        .and_then(ClipboardItem::into_transfer)
-                        .map(ClipboardTransfer::into_cursor);
-                }
-                if let Some(active) = state.active.as_mut() {
-                    let next = active
-                        .next_message()
-                        .transpose()
-                        .map_err(|error| format!("frame clipboard transfer: {error}"))?;
-                    if let Some(message) = next {
-                        let message = wire_message(message)?;
-                        if active.finished() {
-                            state.active = None;
-                        }
-                        return Ok(Some(message));
-                    }
-                    state.active = None;
-                    continue;
-                }
-                if state.closed {
-                    return Ok(None);
-                }
-            }
-            self.ready.notified().await;
-        }
-    }
-
-    pub fn close(&self) {
-        let mut state = self.lock_state();
-        state.closed = true;
-        if let Some(mut pending) = state.pending.take() {
-            pending.scrub();
-        }
-        state.active = None;
-        drop(state);
-        self.ready.notify_one();
-    }
-
-    #[cfg(test)]
-    fn bounded_counts(&self) -> (usize, usize) {
-        let state = self.lock_state();
-        (
-            usize::from(state.active.is_some()),
-            usize::from(state.pending.is_some()),
-        )
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, WriterState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
 struct ThreadState {
     negotiation: ClipboardNegotiation,
-    policy: ClipboardPolicy,
     outbound: Arc<ClipboardWriterQueue>,
-    inbound: Mutex<Option<ClipboardItem>>,
+    /// The newest Deck item waiting for injection, checked and with its
+    /// image's `CF_DIBV5` already made on the session's clipboard checker;
+    /// its high-water mark survives the take, so an older item is refused
+    /// after a newer one.
+    inbound: Mutex<LatestClipboard<WithDib<ClipboardItem>>>,
     hwnd: AtomicPtr<std::ffi::c_void>,
     marker_format: AtomicU32,
     next_sequence: AtomicU64,
@@ -348,23 +66,11 @@ impl ThreadState {
         }
     }
 
-    fn replace_inbound(&self, mut item: ClipboardItem) -> bool {
-        let mut inbound = self
-            .inbound
+    fn replace_inbound(&self, prepared: WithDib<ClipboardItem>) -> bool {
+        self.inbound
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inbound
-            .as_ref()
-            .is_some_and(|pending| pending.sequence >= item.sequence)
-        {
-            item.scrub();
-            return false;
-        }
-        if let Some(mut pending) = inbound.take() {
-            pending.scrub();
-        }
-        *inbound = Some(item);
-        true
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer(prepared.item().sequence(), prepared)
     }
 }
 
@@ -390,9 +96,8 @@ impl WindowsClipboardRuntime {
             .map_err(|error| format!("clipboard origin randomness: {error}"))?;
         let state = Arc::new(ThreadState {
             negotiation,
-            policy: negotiation.policy(),
             outbound,
-            inbound: Mutex::new(None),
+            inbound: Mutex::new(LatestClipboard::new()),
             hwnd: AtomicPtr::new(std::ptr::null_mut()),
             marker_format: AtomicU32::new(0),
             next_sequence: AtomicU64::new(1),
@@ -425,11 +130,13 @@ impl WindowsClipboardRuntime {
         }
     }
 
-    pub fn inject(&self, item: ClipboardItem) -> bool {
+    /// Hands a checked Deck item to the clipboard thread, which writes it
+    /// without decoding anything (an image's bitmap is already made).
+    pub fn inject(&self, prepared: WithDib<ClipboardItem>) -> bool {
         if self.state.stopping.load(Ordering::Acquire) {
             return false;
         }
-        if !self.state.replace_inbound(item) {
+        if !self.state.replace_inbound(prepared) {
             return false;
         }
         if self.state.wake_pending.swap(true, Ordering::AcqRel) {
@@ -492,9 +199,7 @@ impl WindowsClipboardRuntime {
         }
         self.state.outbound.close();
         if let Ok(mut inbound) = self.state.inbound.lock() {
-            if let Some(mut item) = inbound.take() {
-                item.scrub();
-            }
+            inbound.clear();
         }
     }
 }
@@ -731,49 +436,45 @@ fn observe_local_clipboard(hwnd: windows::Win32::Foundation::HWND, state: &Threa
 fn enqueue_unless_repeat(
     repeats: &Mutex<RepeatedCopyFilter>,
     outbound: &ClipboardWriterQueue,
-    mut item: ClipboardItem,
+    item: ClipboardItem,
     now: std::time::Instant,
 ) -> bool {
     let repeat = repeats
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_repeat(media_kind(item.kind), &item.bytes, now);
+        .is_repeat(item.kind(), item.bytes(), now);
     if repeat {
         tracing::debug!(
             target: crate::logging::SESSION,
-            sequence = item.sequence,
-            kind = ?item.kind,
-            size = item.bytes.len(),
+            sequence = item.sequence(),
+            kind = ?item.kind(),
+            size = item.bytes().len(),
             "clipboard update repeats the copy just sent; not sent again"
         );
-        item.scrub();
         return false;
     }
     outbound.enqueue(item)
 }
 
 fn inject_remote_clipboard(hwnd: windows::Win32::Foundation::HWND, state: &ThreadState) {
-    let item = state
+    let prepared = state
         .inbound
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let Some(mut item) = item else {
+        .take()
+        .map(|slot| slot.payload);
+    let Some(prepared) = prepared else {
         return;
     };
-    if !state
-        .negotiation
-        .allows(ClipboardFlow::ClientToHost, item.kind)
-        || state
-            .policy
-            .check_size(
-                ClipboardFlow::ClientToHost,
-                media_kind(item.kind),
-                item.bytes.len(),
-            )
-            .is_err()
+    let item = prepared.item();
+    if admit_size(
+        state.negotiation,
+        ClipboardFlow::ClientToHost,
+        item.kind(),
+        item.bytes().len(),
+    )
+    .is_err()
     {
-        item.scrub();
         return;
     }
     if !open_clipboard_with_retries(
@@ -783,13 +484,11 @@ fn inject_remote_clipboard(hwnd: windows::Win32::Foundation::HWND, state: &Threa
         },
         std::thread::sleep,
     ) {
-        item.scrub();
         return;
     }
     let _close = ClipboardCloseGuard;
     // SAFETY: clipboard is open on this thread.
     if unsafe { windows::Win32::System::DataExchange::EmptyClipboard() }.is_err() {
-        item.scrub();
         return;
     }
     state
@@ -801,15 +500,14 @@ fn inject_remote_clipboard(hwnd: windows::Win32::Foundation::HWND, state: &Threa
         .suppressor
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .mark_injected(item.sequence);
+        .mark_injected(item.sequence());
     let marker_format = state.marker_format.load(Ordering::Acquire);
     if marker.is_none_or(|marker| set_clipboard_bytes(marker_format, &marker.encode()).is_err()) {
-        item.scrub();
         return;
     }
-    let result = match item.kind {
-        ClipboardContentKind::TextUtf8 => {
-            let text = std::str::from_utf8(&item.bytes).map_err(|_| "clipboard text is not UTF-8");
+    let result = match item.kind() {
+        ClipboardKind::TextUtf8 => {
+            let text = std::str::from_utf8(item.bytes()).map_err(|_| "clipboard text is not UTF-8");
             text.and_then(|text| {
                 let mut wide = text.encode_utf16().collect::<Vec<_>>();
                 wide.push(0);
@@ -824,27 +522,23 @@ fn inject_remote_clipboard(hwnd: windows::Win32::Foundation::HWND, state: &Threa
                 set_clipboard_bytes(CF_UNICODETEXT_VALUE, bytes)
             })
         }
-        ClipboardContentKind::ImagePng => png_to_dibv5(
-            &item.bytes,
-            ImageLimits {
-                max_encoded_bytes: state.policy.max_bytes,
-                ..ImageLimits::default()
-            },
-        )
-        .map_err(|_| "clipboard PNG conversion failed")
-        .and_then(|dib| set_clipboard_bytes(CF_DIBV5_VALUE, &dib)),
+        // Made from the one decode that checked the PNG, before the
+        // clipboard was opened: nothing is decoded while it is held.
+        ClipboardKind::ImagePng => prepared
+            .dib()
+            .ok_or("clipboard image has no bitmap")
+            .and_then(|dib| set_clipboard_bytes(CF_DIBV5_VALUE, dib)),
     };
     if result.is_err() {
         tracing::warn!(
             target: crate::logging::SESSION,
-            sequence = item.sequence,
-            kind = ?item.kind,
-            size = item.bytes.len(),
+            sequence = item.sequence(),
+            kind = ?item.kind(),
+            size = item.bytes().len(),
             reason = "native_write",
             "clipboard injection rejected"
         );
     }
-    item.scrub();
 }
 
 struct ClipboardCloseGuard;
@@ -860,45 +554,81 @@ fn read_local_item(sequence: u64, negotiation: ClipboardNegotiation) -> Option<C
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 
     let policy = negotiation.policy();
-    if negotiation.allows(ClipboardFlow::HostToClient, ClipboardContentKind::TextUtf8)
+    if negotiation.allows(ClipboardFlow::HostToClient, ClipboardKind::TextUtf8)
         // SAFETY: format availability has no pointer arguments.
         && unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_VALUE) }.is_ok()
     {
-        if let Some(text) = read_unicode_text(policy.max_bytes) {
-            let prepared = policy.prepare_text(ClipboardFlow::HostToClient, &text);
-            if !prepared.text.is_empty() {
-                return ClipboardItem::new(
-                    sequence,
-                    ClipboardContentKind::TextUtf8,
-                    prepared.text.as_bytes().to_vec(),
-                    prepared.truncated,
-                );
+        match read_unicode_text(policy.max_bytes) {
+            Ok(Some(text)) if !text.is_empty() => {
+                // Text above the cap is refused whole, as on every Pier;
+                // it is never sent as a prefix.
+                return host_text_item(negotiation, sequence, text)
+                    .map_err(|error| refuse_host_copy(error.token()))
+                    .ok();
+            }
+            Ok(_) => {}
+            Err(refusal) => {
+                // Above the UTF-16 read bound the text is above the cap in
+                // any script: refused before it is read, and said so.
+                if let Some(reason) = refusal.host_copy_reason() {
+                    refuse_host_copy(reason);
+                    return None;
+                }
             }
         }
     }
-    if negotiation.allows(ClipboardFlow::HostToClient, ClipboardContentKind::ImagePng)
+    if negotiation.allows(ClipboardFlow::HostToClient, ClipboardKind::ImagePng)
         // SAFETY: format availability has no pointer arguments.
         && unsafe { IsClipboardFormatAvailable(CF_DIBV5_VALUE) }.is_ok()
     {
         let maximum = MAX_DECODED_IMAGE_BYTES.checked_add(124)?;
-        let dib = read_clipboard_bytes(CF_DIBV5_VALUE, maximum)?;
-        let png = dibv5_to_png(
-            &dib,
-            ImageLimits {
-                max_encoded_bytes: policy.max_bytes,
-                ..ImageLimits::default()
-            },
+        let dib = match read_clipboard_bytes(CF_DIBV5_VALUE, maximum) {
+            Ok(dib) => dib,
+            Err(refusal) => {
+                if let Some(reason) = refusal.host_copy_reason() {
+                    refuse_host_copy(reason);
+                }
+                return None;
+            }
+        };
+        let png = match host_dib_png(&dib, policy.max_bytes) {
+            Ok(png) => png,
+            Err(refusal) => {
+                if let Some(reason) = refusal.host_copy_reason() {
+                    refuse_host_copy(reason);
+                }
+                return None;
+            }
+        };
+        return ClipboardItem::checked(
+            negotiation,
+            ClipboardFlow::HostToClient,
+            sequence,
+            ClipboardKind::ImagePng,
+            png,
+            false,
         )
-        .ok()?;
-        return ClipboardItem::new(sequence, ClipboardContentKind::ImagePng, png, false);
+        .map_err(|error| refuse_host_copy(error.token()))
+        .ok();
     }
     None
 }
 
-fn read_unicode_text(maximum_utf8: usize) -> Option<String> {
-    let maximum_wide = maximum_utf8.checked_mul(2)?.checked_add(2)?;
+fn refuse_host_copy(reason: &'static str) {
+    tracing::warn!(
+        target: crate::logging::SESSION,
+        event = "clipboard_host_item_refused",
+        reason,
+        "host clipboard item not sent"
+    );
+}
+
+/// Host text of at most `maximum_utf8` UTF-8 bytes. `Ok(None)` is text that
+/// is not strict UTF-16; `Err` is no text, or text above the read bound.
+fn read_unicode_text(maximum_utf8: usize) -> Result<Option<String>, NativeReadRefusal> {
+    let maximum_wide = host_text_read_bound(maximum_utf8).ok_or(NativeReadRefusal::Absent)?;
     let bytes = read_clipboard_bytes(CF_UNICODETEXT_VALUE, maximum_wide)?;
-    decode_strict_utf16(&bytes)
+    Ok(decode_strict_utf16(&bytes))
 }
 
 fn decode_strict_utf16(bytes: &[u8]) -> Option<String> {
@@ -918,41 +648,39 @@ fn decode_strict_utf16(bytes: &[u8]) -> Option<String> {
 
 fn read_marker(format: u32) -> Option<EchoMarker> {
     (format != 0)
-        .then(|| read_clipboard_bytes(format, arcen_media::clipboard::ECHO_MARKER_BYTES))
+        .then(|| read_clipboard_bytes(format, arcen_media::clipboard::ECHO_MARKER_BYTES).ok())
         .flatten()
         .and_then(|bytes| EchoMarker::decode(&bytes))
 }
 
-fn read_clipboard_bytes(format: u32, maximum: usize) -> Option<Vec<u8>> {
+/// The bytes of one clipboard format, sized before they are copied.
+fn read_clipboard_bytes(format: u32, maximum: usize) -> Result<Vec<u8>, NativeReadRefusal> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::GetClipboardData;
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     // SAFETY: clipboard is open on this thread; returned HANDLE remains system-owned.
-    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    let handle = unsafe { GetClipboardData(format) }.map_err(|_| NativeReadRefusal::Absent)?;
     let global = HGLOBAL(handle.0);
     // SAFETY: global is the clipboard's movable-memory handle.
-    let size = unsafe { GlobalSize(global) };
-    if size == 0 || size > maximum {
-        return None;
-    }
+    let size = admit_native_read(unsafe { GlobalSize(global) }, maximum)?;
     // SAFETY: global is valid while clipboard remains open.
     let pointer = unsafe { GlobalLock(global) };
     if pointer.is_null() {
-        return None;
+        return Err(NativeReadRefusal::Absent);
     }
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(size).is_err() {
         // SAFETY: balances the successful GlobalLock above.
         let _ = unsafe { GlobalUnlock(global) };
-        return None;
+        return Err(NativeReadRefusal::Absent);
     }
     // SAFETY: GlobalSize bounded the readable allocation and the lock pins it.
     bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) });
     // SAFETY: balances the successful GlobalLock above; an unlocked result may
     // report ERROR_NOT_LOCKED when the lock count reaches zero, which is benign.
     let _ = unsafe { GlobalUnlock(global) };
-    Some(bytes)
+    Ok(bytes)
 }
 
 fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), &'static str> {
@@ -1003,71 +731,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn policy() -> ClipboardPolicy {
-        ClipboardPolicy::new(
-            ClipboardDirection::Both,
-            ClipboardContent::All,
-            2 * 1024 * 1024,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn exact_v1_and_capability_bits_gate_negotiation() {
-        let mut hello = ClientHelloMsg {
-            clipboard_protocol_version: CLIPBOARD_PROTOCOL_VERSION,
-            clipboard_text_c2s: true,
-            clipboard_text_s2c: false,
-            ..ClientHelloMsg::default()
-        };
-        let negotiated = ClipboardNegotiation::from_client(policy(), &hello).unwrap();
-        assert!(negotiated.allows(ClipboardFlow::ClientToHost, ClipboardContentKind::TextUtf8));
-        assert!(!negotiated.allows(ClipboardFlow::HostToClient, ClipboardContentKind::TextUtf8));
-        hello.clipboard_protocol_version = 0;
-        assert!(ClipboardNegotiation::from_client(policy(), &hello).is_none());
-    }
-
-    #[tokio::test]
-    async fn writer_queue_is_one_active_one_pending_and_chunks_one_at_a_time() {
-        let queue = ClipboardWriterQueue::new();
-        assert!(queue.enqueue(
-            ClipboardItem::new(
-                1,
-                ClipboardContentKind::TextUtf8,
-                vec![b'a'; CHUNK_BYTES + 1],
-                false
-            )
-            .unwrap()
-        ));
-        assert!(matches!(queue.pop().await.unwrap(), Some(Message::Text(_))));
-        assert_eq!(queue.bounded_counts(), (1, 0));
-        assert!(queue.enqueue(
-            ClipboardItem::new(2, ClipboardContentKind::TextUtf8, b"new".to_vec(), false).unwrap()
-        ));
-        assert_eq!(queue.bounded_counts(), (1, 1));
-        assert!(matches!(queue.pop().await.unwrap(), Some(Message::Text(_))));
-        let Some(Message::Binary(frame)) = queue.pop().await.unwrap() else {
-            panic!("new transfer chunk");
-        };
-        assert_eq!(frame.len(), arcen_protocol::CLIPBOARD_HEADER_SIZE + 3);
-        assert_eq!(queue.bounded_counts(), (0, 0));
-    }
+    use arcen_media::clipboard::ClipboardPolicy;
+    use tokio_tungstenite::tungstenite::Message;
 
     #[tokio::test]
     async fn one_copy_announced_twice_reaches_the_deck_once() {
         let queue = ClipboardWriterQueue::new();
         let repeats = Mutex::new(RepeatedCopyFilter::new());
         let copied = std::time::Instant::now();
-        let item = |sequence| {
-            ClipboardItem::new(
-                sequence,
-                ClipboardContentKind::TextUtf8,
-                b"copied once".to_vec(),
-                false,
-            )
-            .unwrap()
-        };
+        let negotiation = negotiate(
+            ClipboardPolicy::default(),
+            &arcen_protocol::messages::ClientHelloMsg {
+                clipboard_protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
+                clipboard_text_s2c: true,
+                ..arcen_protocol::messages::ClientHelloMsg::default()
+            },
+        )
+        .unwrap();
+        let item = |sequence| host_text_item(negotiation, sequence, "copied once".into()).unwrap();
         assert!(enqueue_unless_repeat(&repeats, &queue, item(1), copied));
         // OleFlushClipboard re-places the same data under a new sequence.
         assert!(!enqueue_unless_repeat(
@@ -1081,7 +762,6 @@ mod tests {
             queue.pop().await.unwrap(),
             Some(Message::Binary(_))
         ));
-        assert_eq!(queue.bounded_counts(), (0, 0));
         // A Deck item replaced the clipboard: the same local copy is new again.
         repeats.lock().unwrap().clear();
         assert!(enqueue_unless_repeat(
@@ -1114,19 +794,5 @@ mod tests {
         assert!(decode_strict_utf16(&[0, 0, b'B', 0]).is_none());
         assert!(decode_strict_utf16(&[0, 0, 0]).is_none());
         assert!(decode_strict_utf16(&[0x00, 0xd8, 0, 0]).is_none());
-    }
-
-    #[test]
-    fn policy_message_is_exact_and_never_logs_payload() {
-        let message = policy_message(policy());
-        assert_eq!(message.protocol_version, CLIPBOARD_PROTOCOL_VERSION);
-        let item = ClipboardItem::new(
-            3,
-            ClipboardContentKind::TextUtf8,
-            b"private text".to_vec(),
-            false,
-        )
-        .unwrap();
-        assert!(!format!("{item:?}").contains("private text"));
     }
 }

@@ -52,13 +52,24 @@ pub const fn handover_schedule_span() -> Duration {
     FIRST_RECONNECT_DELAY.saturating_add(RETRY_DELAY.saturating_mul(retries))
 }
 
+/// How many times a host reads whether the session is locked before it
+/// decides an attachment ([`serves_lock_screen`]), [`LOCK_READING_RETRY`]
+/// apart: a reading that fails once is asked again.
+pub const LOCK_READING_ATTEMPTS: u8 = 3;
+
+/// The wait between two of the [`LOCK_READING_ATTEMPTS`].
+pub const LOCK_READING_RETRY: Duration = Duration::from_millis(50);
+
 /// Whether an attachment is served at the lock screen: a signed-in user's
-/// session (`signed_in_user`; not the login window, not a hand run) read as
-/// locked. A failed reading (`None`) is served as before, as the desktop,
-/// which the ordinary hand-back locks when the Deck leaves.
+/// session (`signed_in_user`; not the login window, not a hand run) that is
+/// not read as unlocked. A reading that failed every attempt (`None`) is
+/// served there too: the session may be locked, and a display made while
+/// it is locked outlives the attachment, so none is made until the session
+/// is proved unlocked. The lock screen's [`UnlockWatch`] then reads again
+/// and hands an unlocked session over to its desktop (#712 R5-23).
 #[must_use]
 pub const fn serves_lock_screen(signed_in_user: bool, locked: Option<bool>) -> bool {
-    signed_in_user && matches!(locked, Some(true))
+    signed_in_user && !matches!(locked, Some(false))
 }
 
 /// Watches an attachment served at the lock screen for the unlock.
@@ -165,10 +176,11 @@ mod tests {
     fn only_a_signed_in_session_read_as_locked_is_served_at_its_lock_screen() {
         assert!(serves_lock_screen(true, Some(true)));
         assert!(!serves_lock_screen(true, Some(false)));
-        // A failed reading serves the desktop, which the hand-back locks.
-        assert!(!serves_lock_screen(true, None));
+        // A failed reading makes no display: the session may be locked.
+        assert!(serves_lock_screen(true, None));
         // The login window and a hand run have no lock screen of their own.
         assert!(!serves_lock_screen(false, Some(true)));
+        assert!(!serves_lock_screen(false, None));
     }
 
     #[test]

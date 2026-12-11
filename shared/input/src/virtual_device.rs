@@ -79,6 +79,53 @@ pub fn libinput_quirks() -> String {
     )
 }
 
+/// System-wide Xorg configuration that drives Arcen's virtual tablet pen with
+/// the Wacom X driver ([`xorg_wacom_pen_conf`]).
+pub const XORG_WACOM_PEN_PATH: &str = "/etc/X11/xorg.conf.d/95-arcen-virtual-pen-wacom.conf";
+
+/// Identifier of the Xorg class in [`XORG_WACOM_PEN_PATH`].
+pub const XORG_WACOM_PEN_CLASS: &str = "arcen-virtual-pen-wacom";
+
+/// Xorg class that drives Arcen's virtual tablet pen with the Wacom X driver
+/// (`xf86-input-wacom`) instead of libinput.
+///
+/// The pen then appears as a Wacom stylus and eraser (`xsetwacom`), as a
+/// local tablet does, for applications and tools that look for the Wacom
+/// driver's devices. The pen keeps Arcen's own identifiers; the class
+/// matches its name, never a vendor.
+///
+/// An application can now change the driver's area for the pen: Autodesk
+/// Flame's pointer margin shrinks it and scales a pen that reports screen
+/// positions, so Flame's margins must be 0 (issue #946).
+///
+/// The client decided contact, so the driver's press threshold sits at the
+/// pen's contact floor ([`PRESSURE_CONTACT_UPPER`]); its default (about
+/// 1.3 % of the range) drops a light stroke. Only for an X server that has
+/// the driver: the class names it, and Xorg cannot fall back to libinput.
+#[must_use]
+pub fn xorg_wacom_pen_conf() -> String {
+    format!(
+        concat!(
+            "# Arcen: drive Arcen's virtual tablet pen with the Wacom X driver, so it\n",
+            "# appears as a Wacom stylus and eraser, as a local tablet does. In Autodesk\n",
+            "# Flame set the tablet's pointer margins to 0: a margin scales the pen.\n",
+            "# Installed by the Arcen Pier installer and removed by its uninstall.\n",
+            "Section \"InputClass\"\n",
+            "    Identifier \"{class}\"\n",
+            "    MatchProduct \"{name}\"\n",
+            "    MatchDevicePath \"/dev/input/event*\"\n",
+            "    MatchIsTablet \"true\"\n",
+            "    Driver \"wacom\"\n",
+            "    # The client decided contact: press at the pen's contact floor.\n",
+            "    Option \"Threshold\" \"{threshold}\"\n",
+            "EndSection\n"
+        ),
+        class = XORG_WACOM_PEN_CLASS,
+        name = VirtualInputRole::TabletPen.base_name(),
+        threshold = PRESSURE_CONTACT_UPPER,
+    )
+}
+
 /// The smallest pressure, on a `0..=maximum` axis, that libinput's default
 /// contact threshold (5 % of the range, `axis_range_percentage`) admits, with
 /// one unit of margin. For a virtual tablet whose libinput reads no Arcen
@@ -91,6 +138,19 @@ pub const fn libinput_default_contact_pressure(maximum: i32) -> i32 {
         maximum
     } else {
         threshold
+    }
+}
+
+/// The contact floor ([`contact_pressure`]) of the virtual tablet on an X
+/// server: one Arcen launched reads [`libinput_quirks`]; a joined console's
+/// (ADR 0025) reads only the system's, so libinput's default threshold
+/// decides contact there.
+#[must_use]
+pub const fn x_server_contact_floor(joined_console: bool, maximum: i32) -> i32 {
+    if joined_console {
+        libinput_default_contact_pressure(maximum)
+    } else {
+        PRESSURE_CONTACT_UPPER
     }
 }
 
@@ -368,6 +428,24 @@ mod tests {
     }
 
     #[test]
+    fn xorg_wacom_pen_class_binds_only_the_virtual_pen_at_its_contact_floor() {
+        let conf = xorg_wacom_pen_conf();
+        assert!(XORG_WACOM_PEN_PATH.starts_with("/etc/X11/xorg.conf.d/"));
+        assert!(conf.contains(&format!("Identifier \"{XORG_WACOM_PEN_CLASS}\"\n")));
+        assert!(conf.contains("MatchProduct \"Arcen Virtual Tablet Pen\"\n"));
+        assert!(conf.contains("MatchIsTablet \"true\"\n"));
+        assert!(conf.contains("Driver \"wacom\"\n"));
+        assert!(conf.contains(&format!(
+            "Option \"Threshold\" \"{PRESSURE_CONTACT_UPPER}\"\n"
+        )));
+        // Matched by Arcen's own name, never by impersonating Wacom's ids.
+        assert!(!conf.contains("056a"));
+        assert!(!conf.contains("MatchUSBID"));
+        assert_eq!(conf.matches("Section \"InputClass\"").count(), 1);
+        assert!(conf.ends_with("EndSection\n"));
+    }
+
+    #[test]
     fn libinput_quirks_turn_off_smoothing_only_for_the_virtual_pen() {
         let quirks = libinput_quirks();
         assert!(LIBINPUT_QUIRKS_FILE_NAME.ends_with(".quirks"));
@@ -413,6 +491,33 @@ mod tests {
         assert!(libinput_default_contact_pressure(65_535) > libinput_hi);
         assert_eq!(libinput_default_contact_pressure(65_535), 3_278);
         assert_eq!(libinput_default_contact_pressure(10), 2);
+    }
+
+    /// A joined console's X server reads no Arcen quirk: a light touch is
+    /// raised over libinput's default threshold there, while a desktop
+    /// Arcen launched keeps the bottom of the range (#949). Pressure stays
+    /// monotonic either way and passes through above the floor.
+    #[test]
+    fn a_joined_x_server_gets_libinputs_default_contact_floor() {
+        assert_eq!(
+            x_server_contact_floor(false, 65_535),
+            PRESSURE_CONTACT_UPPER
+        );
+        assert_eq!(x_server_contact_floor(true, 65_535), 3_278);
+        assert!(
+            x_server_contact_floor(true, 65_535) > 65_535 / 20,
+            "above 5 %"
+        );
+        for joined in [false, true] {
+            let floor = x_server_contact_floor(joined, 65_535);
+            let mut last = contact_pressure(0, true, floor);
+            for pressure in (0..=65_535).step_by(97) {
+                let mapped = contact_pressure(pressure, true, floor);
+                assert!(mapped >= last, "{pressure}");
+                assert_eq!(mapped, pressure.max(floor));
+                last = mapped;
+            }
+        }
     }
 
     #[test]

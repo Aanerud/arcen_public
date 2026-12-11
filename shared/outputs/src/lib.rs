@@ -16,14 +16,37 @@
 //!   formatted string.
 //! - [`atomic_start`]: the generic all-or-reverse-rollback start policy that
 //!   both hosts hand-wrote as `spawn_all_or_rollback`.
+//! - [`mode_fit`]: which listed display size to try, in order, when the size
+//!   a Deck asked for cannot be set, in one of two named profiles
+//!   (`Calibrated` for the one served display, `ShapeThenFit` per display of
+//!   a shown layout); eligibility and the exact attempt stay with the caller.
+//! - [`requested_desktop`]: the desktop a Deck asked for, kept apart from
+//!   the mode a display can show and the picture a Pier captures: request
+//!   classification, a route's size limits, keep-or-arrange, and the
+//!   shape-keeping capture fit.
 //! - [`fairness`]: the validated per-region roster plus the deterministic
 //!   round-robin service order and close-one-clear-all teardown policy that
 //!   both hosts hand-wrote in their video multiplexers.
 //! - [`admission`]: the gate ordering, degrade attribution, and carrier
 //!   intersection policy that both hosts hand-wrote in their multi-monitor
-//!   admission gates, plus the frozen multi-region order (offer, carrier,
-//!   request conversion, planning, media policy) behind
-//!   [`admission::RegionAdmissionPolicy`].
+//!   admission gates, plus the frozen multi-region order over the offer a
+//!   connection sent (the shared negotiation, planning, media policy) behind
+//!   [`admission::OfferedRegionPolicy`].
+//! - [`closest_fit`]: which of a Deck's monitors a host shows, on which
+//!   outputs, when it cannot apply the whole layout: the primary always,
+//!   then as many others as fit, the Deck's roster order deciding ties.
+//! - [`applied_topology`]: whether the operating system applied the
+//!   layout a Pier committed to: one comparison of a committed plan with a
+//!   fresh observation (roster, capture order, screen, place, extent, turn,
+//!   primary), evidence only; what to do about a mismatch stays the Pier's.
+//!   It is the first of three proof layers: the Pier's read-back, the
+//!   applied layout in the hello, and the Deck's own verdict on that hello
+//!   and its decoded frames (`arcen_protocol::served_layout`). The Linux
+//!   Pier's Xorg and joined-console verifies, the Windows Pier's settle and
+//!   drift and the macOS Pier's proof before the hello call it; the Linux
+//!   Pier on Mutter checks its virtual outputs with its own shared check
+//!   (`arcen_session::wayland_session::verify_virtual_outputs`) (ADR 0010,
+//!   amendment 2026-12-06).
 //! - [`applied`]: the planned-region/resolved-media/negotiated-budget join,
 //!   the applied origin translation, and the "publish the negotiated bitrate
 //!   budget verbatim" rule that both hosts hand-wrote when assembling their
@@ -31,17 +54,25 @@
 //! - [`display_lease`]: what a session leaves behind — when its display
 //!   changes are returned, which displays are removed or restored (never a
 //!   display Arcen did not create), and which windows move back to a
-//!   display the local user can see.
+//!   display the local user can see; and whether an in-session restore of a
+//!   served display's mode succeeded and may be tried again
+//!   (`RestoreAttempts`), the calls and pauses staying the Pier's.
 //! - [`display_truth`]: what a Pier's displays are as the OS reads them
 //!   back, and the three-part display contract judged on it: a Deck's
 //!   departure leaves exactly what was there before it attached, a display
 //!   is reused only when it already serves the request (refresh included),
-//!   and HDR is claimed only on outputs that read back HDR.
+//!   and HDR is claimed only on outputs that read back HDR; refresh rates in
+//!   whole hertz (`rounded_hz`).
 //! - [`composed_desktop`]: whether a session's desktop is composed at all
 //!   after a display change, judged from the Pier's own sample of it, and
 //!   when a desktop that stays black is reported and the shell notified.
+//! - [`display_authority`]: one writer of a session's display topology at a
+//!   time, across the processes that may change it (apply, restore, crash
+//!   watchdog, privileged replay), and what a writer that cannot get it in
+//!   time does.
 //! - [`virtual_topology`]: placement of a requested topology onto virtual
-//!   outputs a compositor creates on demand (no head inventory).
+//!   outputs a compositor or the OS creates on demand (no head inventory),
+//!   and the refresh cadence and panel facts of a created display.
 //! - [`ui_scale`]: the desktop UI scale for one virtual output, decided from
 //!   the client display's facts among the scales the compositor supports.
 //! - [`windows_topology`] and [`windows_recovery`]: the Windows Pier's
@@ -49,6 +80,9 @@
 //!   inventory, keyed by adapter LUID and CCD target id) and the versioned
 //!   full-topology recovery model. The Pier keeps only the CCD, NVAPI and
 //!   `IddCx` calls that enumerate and apply.
+//! - [`windows_settle`]: whether Windows has settled on a committed
+//!   multi-display plan (the capture-capable outputs at their rectangles,
+//!   each planned path at its turn), over [`applied_topology`].
 //! - [`windows_advanced_colour`]: when a Windows session display's colour
 //!   state (SDR, WCG or HDR composition and the user's HDR toggle) admits
 //!   capture, which HDR toggle to change, and what to restore. The Pier
@@ -82,23 +116,30 @@
 
 pub mod admission;
 pub mod applied;
+pub mod applied_topology;
 pub mod atomic_start;
+pub mod closest_fit;
 pub mod composed_desktop;
 pub mod console_layout;
 pub mod desk_layout;
+pub mod display_authority;
 pub mod display_lease;
+pub mod display_mirror;
 pub mod display_truth;
 pub mod edid;
 pub mod edid_provisioning;
 pub mod fairness;
+pub mod mode_fit;
 pub mod nvidia_heads;
 pub mod provider;
+pub mod requested_desktop;
 pub mod ui_scale;
 pub mod virtual_topology;
 pub mod windows_advanced_colour;
 pub mod windows_multi_monitor;
 pub mod windows_recovery;
 pub mod windows_served_outputs;
+pub mod windows_settle;
 pub mod windows_topology;
 pub mod xorg_gpu;
 pub mod xorg_screen;
@@ -107,21 +148,24 @@ pub mod xorg_screen;
 mod block_on;
 
 pub use admission::{
-    AdmissionGates, AdmissionOutcome, AdmissionRejection, AdmissionStage, CarrierMismatch,
-    DegradeReason, GateClosed, OfferEncoder, OfferPolicy, OfferWithheld, RegionAdmissionPolicy,
-    admit, admit_regions, offer_max_monitors, select_carrier,
+    AdmissionGates, AdmissionOutcome, AdmissionRejection, AdmissionStage, Availability,
+    CarrierMismatch, DegradeReason, GateClosed, NegotiationEvidence, NegotiationStage,
+    OfferEncoder, OfferPolicy, OfferWithheld, OfferedRegionPolicy, admit, admit_offered,
+    negotiate_offered, offer_max_monitors, select_carrier,
 };
 pub use applied::{
     AppliedRegion, AppliedRegionAssembler, OriginTranslation, OriginTranslationOverflow,
-    assemble_applied_regions,
+    RegionReason, RegionReasons, assemble_applied_regions, published_region_reason,
 };
 pub use atomic_start::{
     AtomicStartFailure, RollbackFailure, start_all_concurrently_or_rollback, start_all_or_rollback,
 };
 pub use edid::{
-    DetailedTiming, EDID_HDR10_LEN, EDID_MANUFACTURER_ID, EdidRequest,
-    HDR10_MAX_TMDS_CHARACTER_RATE_MHZ, MONITOR_NAME, cvt_reduced_blanking, generate,
-    generate_hdr10, generate_named, hdr10_link_fits, hdr10_refresh_hz, validate,
+    ArcenEdid, ArcenEdidKind, DetailedTiming, EDID_DISPLAYID_LEN, EDID_HDR10_LEN,
+    EDID_MANUFACTURER_ID, EdidRequest, HDR10_MAX_TMDS_CHARACTER_RATE_MHZ, MONITOR_NAME,
+    cvt_reduced_blanking, cvt_reduced_blanking_displayid, generate, generate_extended,
+    generate_hdr10, generate_named, hdr10_link_fits, hdr10_refresh_hz, preferred_size, validate,
+    validate_extended,
 };
 pub use fairness::{FairRoster, RosterError, ServiceOrder};
 pub use nvidia_heads::{
@@ -132,7 +176,7 @@ pub use nvidia_heads::{
 pub use provider::{
     BindFailure, CapabilityMismatch, CapabilityRangeError, CommittedOutput, OutputCapabilities,
     OutputContext, OutputDemand, OutputProvider, OutputStage, OutputSurface, OutputTransaction,
-    OutputTransactionError, OutputTransactionState, RollbackGuarantee, admits,
+    OutputTransactionError, OutputTransactionState, RollbackGuarantee, ShownOutputs, admits,
 };
 pub use ui_scale::{
     OutputScaleChoice, OutputScaleFacts, ScaleBasis, WINDOWS_UI_SCALE_PERCENTS, WindowsUiScale,

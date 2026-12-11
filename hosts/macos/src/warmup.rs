@@ -23,8 +23,10 @@
 //! stays stuck, or whose executor stopped after Core Audio restarted under
 //! it, with `_exit`, because the stuck thread may hold the locks an orderly
 //! exit's handlers take. Only the agent starts it, because launchd starts a
-//! fresh agent; `serve` has nothing that would restart it, so its Decks are
-//! told that someone has to ([`recovery`]).
+//! fresh agent, and an agent whose watchdog cannot start is replaced before
+//! it admits a Deck ([`replace_without_watchdog`]); `serve` has nothing that
+//! would restart it, so its Decks are told that someone has to
+//! ([`recovery`]).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,13 +184,55 @@ pub fn spawn_watchdog() -> std::io::Result<()> {
     spawned
 }
 
-fn replace(replacement: Replacement) -> ! {
-    eprintln!("agent: {replacement}; exiting now so launchd starts a fresh agent");
+/// Replaces an agent whose watchdog thread could not be started, before it
+/// admits any Deck: without the watchdog a stuck hand-back step would wait
+/// forever (R4-07). Only for the agent, which launchd starts again.
+pub fn replace_without_watchdog(error: &std::io::Error) -> ! {
+    // Logged here too: the thread `exit_for_replacement` logs from may fail
+    // to start for the same reason, and a tracing event only queues.
     tracing::error!(
         target: arcen_telemetry::names::target::SESSION,
-        reason = %replacement,
-        "the agent replaces itself"
+        %error,
+        "the agent watchdog could not be started; exiting for replacement"
     );
+    exit_for_replacement(format!("the agent watchdog could not be started: {error}"))
+}
+
+fn replace(replacement: Replacement) -> ! {
+    exit_for_replacement(replacement.to_string())
+}
+
+/// Replaces an agent whose hand-back step `step` has not finished in
+/// `waited`, through the same exit as a stalled warm-up: launchd starts a
+/// fresh agent, and the lock guard, still armed, locks the session and gives
+/// the desk back when this one is gone (ADR 0025). Returns `false`, and the
+/// caller keeps waiting, when nothing would restart this process: only the
+/// agent runs the watchdog ([`recovery`]).
+#[must_use]
+pub fn replace_for_stuck_hand_back(step: &str, waited: Duration) -> bool {
+    if recovery() != Recovery::SelfReplacing {
+        return false;
+    }
+    exit_for_replacement(format!(
+        "the hand-back step {step} has not finished in {} s",
+        waited.as_secs()
+    ))
+}
+
+fn exit_for_replacement(reason: String) -> ! {
+    // The diagnostic is written on a thread of its own: a stderr nobody
+    // reads, or a writer stuck behind the wedged thread, must not hold up the
+    // exit (R3-01). Without that thread the agent exits unlogged.
+    let _ = std::thread::Builder::new()
+        .name("arcen-agent-replace-log".to_owned())
+        .spawn(move || {
+            tracing::error!(
+                target: arcen_telemetry::names::target::SESSION,
+                %reason,
+                "the agent replaces itself"
+            );
+            eprintln!("agent: {reason}; exiting now so launchd starts a fresh agent");
+        });
     // A moment for the structured log's writer thread.
     std::thread::sleep(Duration::from_millis(250));
     // SAFETY: `_exit` takes a plain status and never returns. It is chosen

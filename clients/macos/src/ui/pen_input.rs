@@ -5,10 +5,13 @@
 //! AppKit dispatches each tablet event to the local monitor in
 //! `tablet/monitor.rs`, which offers it here at once. [`PenInput`] routes the
 //! sample through the geometry the last UI pass published ([`PenRoute`]),
-//! maps it, classifies it with the shared
-//! [`arcen_input::PenForwardingDispatcher`], and hands it to the session's
-//! input lane in the same call — stamped with the event's own time, not the
-//! time a later pass happened to look at it. The UI pass only publishes
+//! maps it with the shared pen model (`arcen_input::deck_pen::DeckPen`), and
+//! sends it through the pen path every Deck shares
+//! (`arcen_deck_core::input::pen_path`: the gate, edges, the pointer
+//! fallback, the wire; ED-0001) in the same call — stamped with the event's
+//! own time, not the time a later pass happened to look at it. A right or
+//! middle click the tablet driver posts without tablet data while the pen
+//! is in range is the pen's ([`TabletMonitorEvent::DriverClick`]). The UI pass only publishes
 //! geometry and session state ([`PenLink`]) and drains anything the monitor
 //! had to queue while this state was busy.
 //!
@@ -30,11 +33,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use arcen_input::{LowLatencyMetadata, PenEvent, PenForwardingDispatcher, PenTool};
+use arcen_deck_core::input::pen_path::{pen_wire, PenOutlet, PenSend, PenSendMode};
+use arcen_input::deck_pen::PenClock;
+use arcen_input::pen_buttons::DriverClick;
+use arcen_input::{LowLatencyMetadata, PenEvent, PenForwardingDispatcher};
 use arcen_media::SessionMonitorId;
 
 use crate::observability::ClientTelemetry;
-use crate::protocol::messages::{PenEventMsg, PenToolMsg, PointerMotionMode, TabletModeMsg};
+use crate::protocol::messages::TabletModeMsg;
+#[cfg(test)]
+use crate::protocol::messages::{PenEventMsg, PenToolMsg};
 use crate::tablet::{
     RawTabletSample, TabletCapabilityProbe, TabletMapper, TabletMonitorEvent, ViewSize,
 };
@@ -122,10 +130,19 @@ impl PenForwardStats {
     }
 }
 
+/// What waits behind an ordering barrier, in order.
+#[derive(Debug, Clone, Copy)]
+enum HeldInput {
+    Sample(RawTabletSample),
+    DriverClick(DriverClick, bool),
+}
+
 /// Pen capture, routing and forwarding state. See the module docs.
 pub(crate) struct PenInput {
     pub(crate) mapper: TabletMapper,
-    pub(crate) dispatcher: PenForwardingDispatcher,
+    /// The shared pen path to the wire: the gate, edges, the pointer
+    /// fallback (`arcen_deck_core::input::pen_path`, ED-0001).
+    outlet: PenOutlet,
     pub(crate) probe: TabletCapabilityProbe,
     pub(crate) last_event: Option<PenEvent>,
     pub(crate) last_error: Option<String>,
@@ -138,8 +155,8 @@ pub(crate) struct PenInput {
     sequence: SharedInputSequence,
     route_fresh: bool,
     barrier: bool,
-    held: VecDeque<(RawTabletSample, u64)>,
-    last_timestamp_ns: u64,
+    held: VecDeque<(HeldInput, u64)>,
+    clock: PenClock,
     pending_status: Option<String>,
     last_input_sent: Option<(&'static str, Instant)>,
     activity: bool,
@@ -155,7 +172,7 @@ impl PenInput {
     pub(crate) fn new(region_runtime: SharedRegionRuntime, sequence: SharedInputSequence) -> Self {
         Self {
             mapper: TabletMapper::with_button_map(arcen_input::pen_buttons::PenButtonMap::default()),
-            dispatcher: PenForwardingDispatcher::new(),
+            outlet: PenOutlet::new(),
             probe: TabletCapabilityProbe::default(),
             last_event: None,
             last_error: None,
@@ -169,7 +186,7 @@ impl PenInput {
             route_fresh: false,
             barrier: false,
             held: VecDeque::new(),
-            last_timestamp_ns: 0,
+            clock: PenClock::default(),
             pending_status: None,
             last_input_sent: None,
             activity: false,
@@ -183,13 +200,12 @@ impl PenInput {
         }
     }
 
-    /// Runs after a pen edge (proximity, contact, tool, button) so the UI
-    /// updates mouse-emulation suppression; plain motion never wakes the UI.
     /// The session's pen-button mapping (its host's layout and this Deck's
     /// pen settings); a pen in range keeps its state.
     pub(crate) fn set_button_map(&mut self, buttons: arcen_input::pen_buttons::PenButtonMap) {
         self.buttons = buttons;
         self.mapper.set_button_map(buttons);
+        self.outlet.set_host_buttons(buttons.host);
     }
 
     /// New pen settings for the session's host.
@@ -203,8 +219,21 @@ impl PenInput {
         });
     }
 
+    /// Runs after a pen edge (proximity, contact, tool, button) so the UI
+    /// updates mouse-emulation suppression; plain motion never wakes the UI.
     pub(crate) fn set_edge_wake(&mut self, wake: impl Fn() + 'static) {
         self.edge_wake = Some(Box::new(wake));
+    }
+
+    /// The shared edge classifier: what was last sent, and its counters.
+    pub(crate) const fn dispatcher(&self) -> &PenForwardingDispatcher {
+        self.outlet.dispatcher()
+    }
+
+    /// The shared edge classifier, to set up a state in tests.
+    #[cfg(test)]
+    pub(crate) fn dispatcher_mut(&mut self) -> &mut PenForwardingDispatcher {
+        self.outlet.dispatcher_mut()
     }
 
     #[cfg(test)]
@@ -240,36 +269,72 @@ impl PenInput {
     /// As [`Self::on_monitor_event`], with the current wall-clock time given.
     pub(crate) fn on_monitor_event_at(&mut self, event: TabletMonitorEvent, now_epoch_ns: u64) {
         match event {
-            TabletMonitorEvent::InputEdge => {
-                if self.route.root_view.is_some() {
-                    self.barrier = true;
-                }
-            }
+            TabletMonitorEvent::InputEdge => self.mouse_edge(),
             TabletMonitorEvent::Sample {
                 sample,
                 dispatch_age,
             } => {
-                let age_ns = u64::try_from(dispatch_age.as_nanos()).unwrap_or(u64::MAX);
-                let timestamp_ns = self.next_timestamp(now_epoch_ns.saturating_sub(age_ns));
+                let timestamp_ns = self.clock.stamp(now_epoch_ns, age_ns(dispatch_age));
                 if self.route.root_view.is_none() {
                     self.probe.observe(sample);
                     return;
                 }
                 if self.barrier {
-                    if self.held.len() >= HOLD_CAPACITY {
-                        let status = self.reset_authority(
-                            "pen samples overflowed while waiting for keyboard input; \
-                             pen input reset to mouse emulation"
-                                .to_string(),
-                        );
-                        self.pending_status = Some(status);
-                        return;
-                    }
-                    self.held.push_back((sample, timestamp_ns));
-                    self.stats.held = self.stats.held.saturating_add(1);
+                    self.hold(HeldInput::Sample(sample), timestamp_ns);
                 } else {
                     self.process_sample(sample, timestamp_ns);
                 }
+            }
+            TabletMonitorEvent::DriverClick {
+                click,
+                pressed,
+                dispatch_age,
+            } => {
+                // While a pen is in range a right or middle click without
+                // tablet data is its driver's click for a pen button.
+                let pen_in_range = self.mapper.in_proximity() || self.holds_authority();
+                if self.route.root_view.is_none()
+                    || !self.outlet.mode().owns_pointer()
+                    || !pen_in_range
+                {
+                    self.mouse_edge();
+                    return;
+                }
+                let timestamp_ns = self.clock.stamp(now_epoch_ns, age_ns(dispatch_age));
+                if self.barrier {
+                    self.hold(HeldInput::DriverClick(click, pressed), timestamp_ns);
+                } else {
+                    self.process_driver_click(click, pressed, timestamp_ns);
+                }
+            }
+        }
+    }
+
+    /// A key, modifier, scroll or mouse button the UI pass sends: later pen
+    /// input waits for that pass.
+    fn mouse_edge(&mut self) {
+        if self.route.root_view.is_some() {
+            self.barrier = true;
+        }
+    }
+
+    fn hold(&mut self, input: HeldInput, timestamp_ns: u64) {
+        if self.held.len() >= HOLD_CAPACITY {
+            let status = self.reset_authority(
+                "pen samples overflowed while waiting for keyboard input; \
+                 pen input reset to mouse emulation"
+                    .to_string(),
+            );
+            self.pending_status = Some(status);
+            return;
+        }
+        self.held.push_back((input, timestamp_ns));
+        self.stats.held = self.stats.held.saturating_add(1);
+        // A pen held back already owns the pointer: no window's mouse may
+        // take it before the held samples are sent.
+        if self.outlet.mode().owns_pointer() && self.holds_authority() {
+            if let Some(runtime) = self.region_runtime.borrow_mut().as_mut() {
+                runtime.set_pen_holds_pointer(true);
             }
         }
     }
@@ -289,8 +354,28 @@ impl PenInput {
         self.route_fresh = true;
     }
 
+    /// The session state pen forwarding depends on, including where the pen
+    /// goes ([`PenSendMode::for_session`], the gate every Deck shares). A pen
+    /// in range when that changes is released on its old path first.
     pub(crate) fn publish_link(&mut self, link: PenLink) {
+        let mode = PenSendMode::for_session(link.tablet_mode_active, link.pen_negotiated);
         self.link = link;
+        if mode == self.outlet.mode() {
+            return;
+        }
+        let metadata = LowLatencyMetadata {
+            sequence: 0,
+            timestamp_ns: if self.outlet.in_proximity() {
+                self.clock.stamp(now_epoch_ns(), 0)
+            } else {
+                0
+            },
+            coalescable: false,
+        };
+        if let Some((release, sends)) = self.outlet.set_mode(mode, metadata) {
+            self.last_event = Some(release);
+            self.send(release, &sends, self.last_region_viewport);
+        }
     }
 
     /// The UI pass has sent its keyboard and pointer-button input: release
@@ -301,8 +386,20 @@ impl PenInput {
 
     fn release_barrier(&mut self) {
         self.barrier = false;
-        while let Some((sample, timestamp_ns)) = self.held.pop_front() {
-            self.process_sample(sample, timestamp_ns);
+        while let Some((input, timestamp_ns)) = self.held.pop_front() {
+            match input {
+                HeldInput::Sample(sample) => self.process_sample(sample, timestamp_ns),
+                HeldInput::DriverClick(click, pressed) => {
+                    self.process_driver_click(click, pressed, timestamp_ns);
+                }
+            }
+        }
+        // A held sample that was dropped (its window unknown or not yet
+        // committed) leaves no claim on the mouse behind.
+        if !self.outlet.owns_pointer() {
+            if let Some(runtime) = self.region_runtime.borrow_mut().as_mut() {
+                runtime.set_pen_holds_pointer(false);
+            }
         }
     }
 
@@ -312,12 +409,13 @@ impl PenInput {
     /// they must already be suppressed then, or the host would get a mouse
     /// press whose release the pen path later swallows.
     pub(crate) fn holds_authority(&self) -> bool {
-        self.dispatcher.in_proximity()
-            || self.held.iter().any(|(sample, _)| match sample {
-                RawTabletSample::Point(point) => point.tool.is_pen_or_eraser(),
-                RawTabletSample::Proximity(proximity) => {
+        self.outlet.in_proximity()
+            || self.held.iter().any(|(input, _)| match input {
+                HeldInput::Sample(RawTabletSample::Point(point)) => point.tool.is_pen_or_eraser(),
+                HeldInput::Sample(RawTabletSample::Proximity(proximity)) => {
                     proximity.entering && proximity.tool.is_pen_or_eraser()
                 }
+                HeldInput::DriverClick(..) => false,
             })
     }
 
@@ -342,32 +440,6 @@ impl PenInput {
 
     pub(crate) fn take_forward_stats(&mut self) -> PenForwardSummary {
         self.stats.take()
-    }
-
-    fn next_sequence(&self) -> u64 {
-        let next = self.sequence.get().saturating_add(1);
-        self.sequence.set(next);
-        next
-    }
-
-    fn next_timestamp(&mut self, candidate_ns: u64) -> u64 {
-        let timestamp = candidate_ns.max(self.last_timestamp_ns.saturating_add(1));
-        self.last_timestamp_ns = timestamp;
-        timestamp
-    }
-
-    fn uses_region_wire(&self) -> bool {
-        self.region_runtime
-            .borrow()
-            .as_ref()
-            .is_some_and(DeckRegionRuntime::uses_region_wire)
-    }
-
-    fn send_allowed(&self) -> bool {
-        matches!(
-            self.link.tablet_mode_active,
-            TabletModeMsg::LocalTermination
-        ) && self.link.pen_negotiated
     }
 
     fn process_sample(&mut self, raw: RawTabletSample, timestamp_ns: u64) {
@@ -401,7 +473,7 @@ impl PenInput {
             return;
         }
         let metadata = LowLatencyMetadata {
-            sequence: self.next_sequence(),
+            sequence: 0,
             timestamp_ns,
             coalescable: true,
         };
@@ -427,23 +499,63 @@ impl PenInput {
                 .map(|(_, viewport)| *viewport),
             None => self.route.primary_viewport,
         };
-        let event = self.dispatcher.forward(event);
         self.last_region_viewport = region_viewport;
+        let (window_x, window_y) = match raw {
+            RawTabletSample::Point(point) => (point.window_x, point.window_y),
+            RawTabletSample::Proximity(proximity) => (proximity.window_x, proximity.window_y),
+        };
+        self.forward_at(event, region_viewport, view.contains(window_x, window_y));
+    }
+
+    /// A click the tablet driver performed as a plain mouse click while the
+    /// pen is in range: the pen's, at the pen.
+    fn process_driver_click(&mut self, click: DriverClick, pressed: bool, timestamp_ns: u64) {
+        let metadata = LowLatencyMetadata {
+            sequence: 0,
+            timestamp_ns,
+            coalescable: false,
+        };
+        let Some(event) = self
+            .mapper
+            .pen_mut()
+            .on_driver_click(click, pressed, metadata)
+        else {
+            return;
+        };
+        tracing::debug!(
+            target: crate::logging::target::INPUT,
+            ?click,
+            pressed,
+            buttons = event.buttons,
+            "pen button from the tablet driver's mouse click"
+        );
+        self.activity = true;
+        self.forward(event, self.last_region_viewport);
+    }
+
+    /// One pen event through the shared pen path, then a UI wake on an edge.
+    fn forward(&mut self, event: PenEvent, region_viewport: Option<RegionViewport>) {
+        self.forward_at(event, region_viewport, true);
+    }
+
+    /// As [`Self::forward`], for a sample `inside` the picture or not.
+    fn forward_at(
+        &mut self,
+        event: PenEvent,
+        region_viewport: Option<RegionViewport>,
+        inside: bool,
+    ) {
+        let (event, sends) = self.outlet.plan_at(event, inside);
         self.last_event = Some(event);
-        if self.link.tablet_mode_active == TabletModeMsg::UsbTabletBridge {
-            if !self.send_hard_usb(event) {
-                self.last_error = Some("Hard USB pen state failed to reach transport".to_string());
-            }
-        } else if self.send_allowed() {
-            self.send_routed(event, region_viewport);
-        } else {
+        if sends.is_empty() {
             tracing::trace!(
                 target: crate::logging::target::INPUT,
                 tablet_mode_active = ?self.link.tablet_mode_active,
                 pen_negotiated = self.link.pen_negotiated,
-                "pen sample mapped locally but NOT sent (gate closed)",
+                "pen sample mapped locally but NOT sent",
             );
         }
+        self.send(event, &sends, region_viewport);
         if !event.metadata.coalescable {
             if let Some(wake) = &self.edge_wake {
                 wake();
@@ -451,140 +563,121 @@ impl PenInput {
         }
     }
 
+    /// Sends one typed pen event through its region (or the legacy wire),
+    /// whatever the session's pen mode.
+    #[cfg(test)]
     pub(crate) fn send_routed(&mut self, event: PenEvent, region_viewport: Option<RegionViewport>) {
-        if let Some(region_viewport) = region_viewport {
-            self.send_region(event, region_viewport);
-        } else if self.uses_region_wire() {
+        self.send(event, &[PenSend::Typed(event)], region_viewport);
+    }
+
+    /// What the shared pen path decided for `event`, onto the session.
+    fn send(
+        &mut self,
+        event: PenEvent,
+        sends: &[PenSend],
+        region_viewport: Option<RegionViewport>,
+    ) {
+        let mut sent = false;
+        for send in sends {
+            if let PenSend::NativeTablet(event) = send {
+                if self.send_hard_usb(*event) {
+                    sent = true;
+                } else {
+                    self.last_error =
+                        Some("Hard USB pen state failed to reach transport".to_string());
+                }
+                continue;
+            }
+            let Some(viewport) = self.viewport(region_viewport) else {
+                return;
+            };
+            let wires = {
+                let mut runtime = self.region_runtime.borrow_mut();
+                let Some(runtime) = runtime.as_mut() else {
+                    return;
+                };
+                let mut sequence = self.sequence.get();
+                let wires = pen_wire(
+                    runtime,
+                    viewport,
+                    send,
+                    &mut sequence,
+                    self.link.region_input_confirmed,
+                );
+                self.sequence.set(sequence);
+                wires
+            };
+            let wires = match wires {
+                Ok(wires) => wires,
+                Err(error) => {
+                    tracing::warn!(
+                        target: crate::logging::target::INPUT,
+                        %error,
+                        "pen event was rejected",
+                    );
+                    self.last_error = Some(format!("pen event rejected: {error}"));
+                    continue;
+                }
+            };
+            for wire in wires {
+                let sequence = wire.value["sequence"].as_u64().unwrap_or_default();
+                if self.send_json(wire.value, wire.input_type) {
+                    sent = true;
+                    tracing::debug!(
+                        target: crate::logging::target::INPUT,
+                        sequence,
+                        region_id = viewport.region_id().get(),
+                        input_type = wire.input_type,
+                        tool = ?event.tool,
+                        in_proximity = event.in_proximity,
+                        touching = event.touching,
+                        buttons = event.buttons,
+                        pressure = event.pressure,
+                        "region pen event forwarded",
+                    );
+                } else {
+                    tracing::warn!(
+                        target: crate::logging::target::INPUT,
+                        sequence,
+                        input_type = wire.input_type,
+                        "pen event failed to enqueue on session transport",
+                    );
+                    self.last_error =
+                        Some("pen event failed to enqueue on session transport".to_string());
+                }
+            }
+        }
+        if sent {
+            self.note_sent(event);
+        }
+    }
+
+    /// The region a pen event goes to: the sample's own, else the single
+    /// monitor's (making the legacy runtime from the stream size if the
+    /// UI has not yet). A region session never guesses one.
+    fn viewport(&mut self, region_viewport: Option<RegionViewport>) -> Option<RegionViewport> {
+        if region_viewport.is_some() {
+            return region_viewport;
+        }
+        let mut runtime = self.region_runtime.borrow_mut();
+        if runtime.is_none() {
+            let [width, height] = self.link.remote_frame_size?;
+            *runtime = DeckRegionRuntime::legacy_primary(
+                u32::try_from(width).ok()?,
+                u32::try_from(height).ok()?,
+            )
+            .ok();
+        }
+        let runtime = runtime.as_ref()?;
+        if runtime.uses_region_wire() {
             tracing::error!(
                 target: crate::logging::target::INPUT,
-                sequence = event.metadata.sequence,
                 "region pen event dropped because no authoritative viewport was resolved",
             );
             self.last_error = Some("region pen event had no authoritative viewport".to_string());
-        } else {
-            self.send_legacy(event);
+            return None;
         }
-    }
-
-    fn send_region(&mut self, event: PenEvent, viewport: RegionViewport) {
-        let message = {
-            let mut runtime = self.region_runtime.borrow_mut();
-            let Some(runtime) = runtime.as_mut() else {
-                return;
-            };
-            runtime.pen(viewport, event)
-        };
-        let message = match message {
-            Ok(message) => message,
-            Err(error) => {
-                self.last_error = Some(format!("region pen event rejected: {error}"));
-                tracing::warn!(
-                    target: crate::logging::target::INPUT,
-                    %error,
-                    "region pen event was rejected",
-                );
-                return;
-            }
-        };
-        let outgoing = if self.uses_region_wire() {
-            if self.link.region_input_confirmed {
-                match message.to_json_value() {
-                    Ok(value) => Some((value, message.input_type())),
-                    Err(error) => {
-                        tracing::error!(
-                            target: crate::logging::target::INPUT,
-                            %error,
-                            input_type = message.input_type(),
-                            "validated region input could not be serialized",
-                        );
-                        None
-                    }
-                }
-            } else {
-                tracing::error!(
-                    target: crate::logging::target::INPUT,
-                    "region input send blocked because input-v4 capability was not negotiated",
-                );
-                None
-            }
-        } else {
-            let adapted = self
-                .region_runtime
-                .borrow()
-                .as_ref()
-                .map(|runtime| runtime.adapt_legacy(&message, PointerMotionMode::Absolute));
-            match adapted {
-                Some(Ok(Some(legacy))) => Some((legacy.value, legacy.input_type)),
-                Some(Err(error)) => {
-                    tracing::error!(
-                        target: crate::logging::target::INPUT,
-                        %error,
-                        "accepted region input could not be adapted to the temporary legacy wire",
-                    );
-                    None
-                }
-                Some(Ok(None)) | None => None,
-            }
-        };
-        let sent = outgoing.is_some_and(|(value, input_type)| self.send_json(value, input_type));
-        if sent {
-            tracing::debug!(
-                target: crate::logging::target::INPUT,
-                sequence = event.metadata.sequence,
-                region_id = viewport.region_id().get(),
-                tool = ?event.tool,
-                in_proximity = event.in_proximity,
-                touching = event.touching,
-                buttons = event.buttons,
-                pressure = event.pressure,
-                "region pen event forwarded",
-            );
-            self.note_sent(event);
-        } else {
-            tracing::warn!(
-                target: crate::logging::target::INPUT,
-                sequence = event.metadata.sequence,
-                region_id = viewport.region_id().get(),
-                "region pen event failed to enqueue on session transport",
-            );
-            self.last_error = Some("pen event failed to enqueue on session transport".to_string());
-        }
-    }
-
-    fn send_legacy(&mut self, event: PenEvent) {
-        let message = self.pen_event_msg(&event);
-        if message.validate().is_err() {
-            // `TabletMapper` and the dispatcher validate every event first;
-            // fail closed rather than send a malformed sample.
-            let status = self.reset_authority("pen event failed wire validation".to_string());
-            self.pending_status = Some(status);
-            return;
-        }
-        let value = serde_json::to_value(&message).expect("PenEventMsg must serialize to JSON");
-        if self.send_json(value, "pen_event") {
-            tracing::debug!(
-                target: crate::logging::target::INPUT,
-                sequence = message.sequence,
-                tool = ?message.tool,
-                in_proximity = message.in_proximity,
-                touching = message.touching,
-                buttons = message.buttons,
-                pressure = message.pressure,
-                "pen event forwarded to host transport",
-            );
-            self.note_sent(event);
-        } else {
-            tracing::warn!(
-                target: crate::logging::target::INPUT,
-                sequence = message.sequence,
-                tool = ?message.tool,
-                in_proximity = message.in_proximity,
-                touching = message.touching,
-                buttons = message.buttons,
-                "pen event failed to enqueue on session transport",
-            );
-            self.last_error = Some("pen event failed to enqueue on session transport".to_string());
-        }
+        Some(runtime.primary_viewport())
     }
 
     fn note_sent(&mut self, event: PenEvent) {
@@ -621,43 +714,41 @@ impl PenInput {
             .is_some_and(|commands| commands.send(SessionCommand::HardUsbPen(event)).is_ok())
     }
 
-    /// The legacy single-monitor wire message for one pen event, mapping the
-    /// server coordinate exactly like mouse input does (same
-    /// `remote_frame_size` scaling, same `-1` "unmapped" sentinel).
-    pub(crate) fn pen_event_msg(&self, event: &PenEvent) -> PenEventMsg {
-        pen_event_msg(event, self.link.remote_frame_size)
-    }
-
-    /// Emits a final synthetic out-of-proximity sample if the dispatcher
-    /// still believes the tool is in proximity, so a host is never left with
-    /// a pen held down. Reuses the region of the latest real sample.
+    /// Emits a final synthetic out-of-proximity sample if the pen path still
+    /// believes the tool is in proximity, so a host is never left with a
+    /// pen held down. Reuses the region of the latest real sample. The
+    /// Native tablet bridge ends its own pen.
     pub(crate) fn emit_final_release_if_in_proximity(&mut self) {
-        if !self.dispatcher.in_proximity() {
-            return;
-        }
         let metadata = LowLatencyMetadata {
-            sequence: self.next_sequence(),
-            timestamp_ns: self.next_timestamp(now_epoch_ns()),
+            sequence: 0,
+            timestamp_ns: self.clock.stamp(now_epoch_ns(), 0),
             coalescable: false,
         };
         let region_viewport = self.last_region_viewport;
-        if let Some(release) = self.dispatcher.release_event(metadata) {
-            if self.send_allowed() {
-                self.send_routed(release, region_viewport);
-            } else {
-                self.last_event = Some(release);
+        if let Some((release, sends)) = self.outlet.release(metadata) {
+            let sends: Vec<PenSend> = sends
+                .into_iter()
+                .filter(|send| !matches!(send, PenSend::NativeTablet(_)))
+                .collect();
+            self.last_event = Some(release);
+            self.send(release, &sends, region_viewport);
+        }
+        // Whatever reached the host, the mouse gets the pointer back.
+        if let Ok(mut runtime) = self.region_runtime.try_borrow_mut() {
+            if let Some(runtime) = runtime.as_mut() {
+                runtime.set_pen_holds_pointer(false);
             }
         }
         self.last_region_viewport = None;
     }
 
-    /// Fail-closed reset: releases the pen if needed, forgets dispatcher and
-    /// mapper state, counts it, and returns the status-line message.
+    /// Fail-closed reset: releases the pen if needed, forgets the pen
+    /// path's state, counts it, and returns the status-line message.
     pub(crate) fn reset_authority(&mut self, message: String) -> String {
         self.held.clear();
         self.barrier = false;
         self.emit_final_release_if_in_proximity();
-        self.dispatcher.reset();
+        self.outlet.reset();
         self.mapper = TabletMapper::with_button_map(self.buttons);
         self.overflow_resets = self.overflow_resets.saturating_add(1);
         tracing::error!(
@@ -672,11 +763,11 @@ impl PenInput {
     /// Releases pen authority for an abnormal end (focus loss, setting off,
     /// disconnect). Returns whether live authority actually ended.
     pub(crate) fn release_authority(&mut self, reason: &'static str) -> bool {
-        let had_authority = self.dispatcher.in_proximity();
+        let had_authority = self.outlet.in_proximity();
         self.held.clear();
         self.barrier = false;
         self.emit_final_release_if_in_proximity();
-        self.dispatcher.reset();
+        self.outlet.reset();
         self.mapper = TabletMapper::with_button_map(self.buttons);
         if had_authority {
             tracing::debug!(
@@ -693,12 +784,21 @@ impl PenInput {
     pub(crate) fn reset_for_session(&mut self) {
         self.held.clear();
         self.barrier = false;
-        self.dispatcher.reset();
+        self.outlet.reset();
         self.mapper = TabletMapper::with_button_map(self.buttons);
         self.probe = TabletCapabilityProbe::default();
     }
 }
 
+fn age_ns(age: std::time::Duration) -> u64 {
+    u64::try_from(age.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The legacy single-monitor wire message for one pen event, mapping the
+/// server coordinate exactly like mouse input does (same
+/// `remote_frame_size` scaling, same `-1` "unmapped" sentinel); the shared
+/// legacy adapter builds what is sent, and tests compare against this.
+#[cfg(test)]
 pub(crate) fn pen_event_msg(
     event: &PenEvent,
     remote_frame_size: Option<[usize; 2]>,
@@ -721,8 +821,8 @@ pub(crate) fn pen_event_msg(
         tilt_y_degrees: event.tilt_y_degrees,
         rotation_degrees: event.rotation_degrees,
         tool: match event.tool {
-            PenTool::Tip => PenToolMsg::Tip,
-            PenTool::Eraser => PenToolMsg::Eraser,
+            arcen_input::PenTool::Tip => PenToolMsg::Tip,
+            arcen_input::PenTool::Eraser => PenToolMsg::Eraser,
         },
         in_proximity: event.in_proximity,
         touching: event.touching,
@@ -1048,7 +1148,7 @@ mod tests {
         pen.on_monitor_event_at(sample(proximity(true)), START_NS + 1);
         pen.on_monitor_event_at(sample(point(20.0, 0.5, true, ROOT_WINDOW)), START_NS + 2);
         assert!(pen_messages(&mut receiver).is_empty());
-        assert!(!pen.dispatcher.in_proximity());
+        assert!(!pen.dispatcher().in_proximity());
         assert!(
             pen.holds_authority(),
             "held pen samples must suppress mouse emulation before they are sent"
@@ -1178,16 +1278,201 @@ mod tests {
         assert_eq!(wakes.get(), 2);
     }
 
+    fn json_messages(
+        receiver: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    ) -> Vec<serde_json::Value> {
+        let mut values = Vec::new();
+        while let Ok(command) = receiver.try_recv() {
+            if let SessionCommand::Json(value) = command {
+                values.push(value);
+            }
+        }
+        values
+    }
+
+    /// Without a typed pen on the host the pen is the pointer, through the
+    /// shared fallback the Windows Deck uses too: it moves the pointer, its
+    /// tip is the left button, its barrel the right one (ED-0001).
     #[test]
-    fn a_closed_gate_maps_locally_but_sends_nothing() {
+    fn without_a_typed_pen_the_pen_is_the_shared_pointer_fallback() {
         let (mut pen, mut receiver) = pen_with_channel();
         pen.publish_link(PenLink {
             pen_negotiated: false,
             ..pen.link.clone()
         });
         pen.on_monitor_event_at(sample(proximity(true)), START_NS);
-        assert!(pen_messages(&mut receiver).is_empty());
         assert!(pen.last_event.is_some());
-        assert!(pen.dispatcher.in_proximity());
+        assert!(pen.dispatcher().in_proximity());
+        let mut tip = point(10.0, 0.5, true, ROOT_WINDOW);
+        pen.on_monitor_event_at(sample(tip), START_NS + 1);
+        if let RawTabletSample::Point(point) = &mut tip {
+            point.buttons = TabletButtonMask::new(TabletButtonMask::LOWER_SIDE);
+            point.pressure = 0.0;
+        }
+        pen.on_monitor_event_at(sample(tip), START_NS + 2);
+        pen.on_monitor_event_at(sample(proximity(false)), START_NS + 3);
+        let sent: Vec<(String, Option<u64>, Option<bool>)> = json_messages(&mut receiver)
+            .iter()
+            .map(|value| {
+                (
+                    value["type"].as_str().unwrap_or_default().to_owned(),
+                    value["button"].as_u64(),
+                    value["pressed"].as_bool(),
+                )
+            })
+            .collect();
+        let button = |button, pressed| ("mouse_button".to_owned(), Some(button), Some(pressed));
+        assert_eq!(
+            sent,
+            [
+                ("mouse_move".to_owned(), None, None),
+                button(1, true),
+                button(1, false),
+                button(3, true),
+                button(3, false),
+            ],
+            "no pen_event without a typed pen"
+        );
+        assert!(!pen.dispatcher().in_proximity());
+    }
+
+    /// A sample held behind an ordering edge claims the pointer for the pen;
+    /// when it turns out to belong to no window it may use (a secondary not
+    /// yet committed), nothing is sent and the mouse gets the pointer back.
+    #[test]
+    fn a_dropped_held_sample_leaves_no_claim_on_the_mouse() {
+        let (mut pen, _receiver) = pen_with_channel();
+        *pen.region_runtime.borrow_mut() = DeckRegionRuntime::legacy_primary(1920, 1080).ok();
+        let monitor_id = SessionMonitorId::new(2).expect("valid id");
+        pen.publish_route(multi_window_route(false, monitor_id));
+        pen.on_monitor_event_at(TabletMonitorEvent::InputEdge, START_NS);
+        pen.on_monitor_event_at(sample(point(500.0, 0.5, true, 2)), START_NS + 1);
+        let claimed = |pen: &PenInput| {
+            pen.region_runtime
+                .borrow()
+                .as_ref()
+                .is_some_and(DeckRegionRuntime::pen_holds_pointer)
+        };
+        assert!(claimed(&pen));
+        pen.ui_pass_completed();
+        assert!(
+            !claimed(&pen),
+            "the mouse is locked out by a dropped sample"
+        );
+    }
+
+    /// On the pointer fallback a pen tap outside the picture (the Deck's
+    /// toolbar) clicks nothing on the host; a press that began on the
+    /// picture is still released wherever the pen lifts.
+    #[test]
+    fn a_fallback_tap_outside_the_picture_clicks_nothing_on_the_host() {
+        let (mut pen, mut receiver) = pen_with_channel();
+        pen.publish_link(PenLink {
+            pen_negotiated: false,
+            ..pen.link.clone()
+        });
+        // A 1000×500 picture below a 40-point toolbar.
+        pen.publish_route(PenRoute {
+            root_view: Some(ViewSize::within_window(
+                HEIGHT + 40.0,
+                0.0,
+                40.0,
+                WIDTH,
+                HEIGHT,
+            )),
+            ..route()
+        });
+        let at = |y: f64, tip: bool| {
+            let mut raw = point(100.0, 0.0, tip, ROOT_WINDOW);
+            if let RawTabletSample::Point(point) = &mut raw {
+                point.window_y = y;
+                point.pressure = if tip { 0.5 } else { 0.0 };
+            }
+            sample(raw)
+        };
+        let presses = |receiver: &mut mpsc::UnboundedReceiver<SessionCommand>| -> Vec<bool> {
+            json_messages(receiver)
+                .iter()
+                .filter(|value| value["type"] == "mouse_button")
+                .filter_map(|value| value["pressed"].as_bool())
+                .collect()
+        };
+        let toolbar = HEIGHT + 20.0;
+        pen.on_monitor_event_at(at(toolbar, false), START_NS);
+        pen.on_monitor_event_at(at(toolbar, true), START_NS + 1);
+        pen.on_monitor_event_at(at(100.0, true), START_NS + 2);
+        pen.on_monitor_event_at(at(100.0, false), START_NS + 3);
+        assert!(
+            presses(&mut receiver).is_empty(),
+            "the toolbar tap reached the host"
+        );
+        pen.on_monitor_event_at(at(100.0, true), START_NS + 4);
+        pen.on_monitor_event_at(at(toolbar, true), START_NS + 5);
+        pen.on_monitor_event_at(at(toolbar, false), START_NS + 6);
+        assert_eq!(presses(&mut receiver), [true, false]);
+    }
+
+    /// On the pointer fallback the wheel's ordering edge holds the next
+    /// hover sample back; the pen is still the pointer, so the wheel still
+    /// scrolls there, as on the Windows Deck (ED-0001).
+    #[test]
+    fn the_wheel_still_scrolls_while_a_fallback_hover_waits_behind_it() {
+        let (mut pen, mut receiver) = pen_with_channel();
+        pen.publish_link(PenLink {
+            pen_negotiated: false,
+            ..pen.link.clone()
+        });
+        pen.on_monitor_event_at(sample(proximity(true)), START_NS);
+        pen.on_monitor_event_at(sample(point(20.0, 0.0, false, ROOT_WINDOW)), START_NS + 1);
+        assert!(!json_messages(&mut receiver).is_empty());
+        pen.on_monitor_event_at(TabletMonitorEvent::InputEdge, START_NS + 2);
+        pen.on_monitor_event_at(sample(point(21.0, 0.0, false, ROOT_WINDOW)), START_NS + 3);
+        assert!(pen.has_held_samples());
+        let scrolled = {
+            let mut runtime = pen.region_runtime.borrow_mut();
+            let runtime = runtime.as_mut().expect("the pen made the runtime");
+            let viewport = runtime.primary_viewport();
+            let mut sequence = pen.sequence.get();
+            runtime
+                .pointer_scroll(viewport, (0.9, 0.9), 0, 1, &mut sequence, START_NS + 4)
+                .expect("scroll")
+        };
+        let kinds: Vec<&str> = scrolled
+            .iter()
+            .map(|message| message.input_type())
+            .collect();
+        assert_eq!(kinds, ["region_pointer_scroll"]);
+    }
+
+    /// A right click the tablet driver posts without tablet data (a side
+    /// switch set to Right Click) is the pen's while it is in range, and
+    /// the mouse's otherwise (ED-0001).
+    #[test]
+    fn a_drivers_plain_right_click_in_range_is_the_pens_button() {
+        use arcen_protocol::messages::PEN_BUTTON_RIGHT_CLICK;
+        let (mut pen, mut receiver) = pen_with_channel();
+        let click = |pressed| TabletMonitorEvent::DriverClick {
+            click: DriverClick::Right,
+            pressed,
+            dispatch_age: Duration::ZERO,
+        };
+        // No pen in range: the mouse's click, ordered like any other.
+        pen.on_monitor_event_at(click(true), START_NS);
+        assert!(pen_messages(&mut receiver).is_empty());
+        pen.ui_pass_completed();
+        pen.on_monitor_event_at(click(false), START_NS + 1);
+        pen.ui_pass_completed();
+
+        pen.on_monitor_event_at(sample(proximity(true)), START_NS + 2);
+        pen.on_monitor_event_at(sample(point(30.0, 0.0, false, ROOT_WINDOW)), START_NS + 3);
+        assert_eq!(pen_messages(&mut receiver).len(), 2);
+        pen.on_monitor_event_at(click(true), START_NS + 4);
+        let pressed = pen_messages(&mut receiver);
+        assert_eq!(pressed.len(), 1, "the click leaves at once, on the pen");
+        assert_eq!(pressed[0].buttons, PEN_BUTTON_RIGHT_CLICK);
+        assert!(pressed[0].in_proximity && !pressed[0].coalescable);
+        assert!(!pen.has_held_samples());
+        pen.on_monitor_event_at(click(false), START_NS + 5);
+        assert_eq!(pen_messages(&mut receiver)[0].buttons, 0);
     }
 }

@@ -10,13 +10,13 @@
 
 #[cfg(target_os = "macos")]
 use arcen_media::clipboard::{
-    validate_png, ImageLimits, MAX_DECODED_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
+    formats::{starts_as_png, PNG_START_BYTES},
+    MAX_DECODED_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
 };
-use arcen_protocol::messages::ClipboardPolicyMsg;
 
 pub use arcen_deck_core::runtime::clipboard_controller::ClipboardController;
 pub use arcen_deck_core::runtime::clipboard_session::{
-    media_policy, ClipboardItem, ClipboardSession,
+    deck_negotiation, policy_allows_typed_paste, ClipboardItem, ClipboardSession,
 };
 
 /// The general pasteboard for the shared controller, on the main thread
@@ -53,26 +53,29 @@ impl NativePasteboard {
     }
 
     /// The pasteboard's PNG, or its TIFF converted to PNG when it offers
-    /// no valid PNG (checked here, because an invalid one falls back to the
-    /// TIFF). An empty or oversize PNG refuses the image outright.
+    /// none, or bytes that do not begin as a PNG (`starts_as_png`). The PNG
+    /// is not decoded on this (the main) thread: the controller's image
+    /// checker proves it once (#716), and asks `converted_tiff` through
+    /// `read_png_alternative` when it refuses it. An empty or oversize PNG
+    /// refuses the image outright; only its prefix is copied to look at it.
     fn png_or_converted_tiff(&self, max_encoded_bytes: usize) -> Option<Vec<u8>> {
-        use objc2::runtime::AnyObject;
-        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey};
-        use objc2_foundation::NSDictionary;
-
-        let limits = ImageLimits {
-            max_encoded_bytes,
-            ..ImageLimits::default()
-        };
         if let Some(data) = self.pasteboard.dataForType(pasteboard_png_type()) {
             if data.is_empty() || data.len() > max_encoded_bytes {
                 return None;
             }
-            let bytes = data.to_vec();
-            if validate_png(&bytes, limits).is_ok() {
-                return Some(bytes);
+            if data_starts_as_png(&data) {
+                return Some(data.to_vec());
             }
         }
+        self.converted_tiff(max_encoded_bytes)
+    }
+
+    /// The pasteboard's TIFF converted to PNG.
+    fn converted_tiff(&self, max_encoded_bytes: usize) -> Option<Vec<u8>> {
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey};
+        use objc2_foundation::NSDictionary;
+
         let tiff = self.pasteboard.dataForType(pasteboard_tiff_type())?;
         if tiff.is_empty() || tiff.len() > max_encoded_bytes {
             return None;
@@ -105,7 +108,11 @@ impl NativePasteboard {
             representation
                 .representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
         }?;
-        // The controller validates what this returns against the policy.
+        // Refused before it is copied; the controller still validates what
+        // this returns against the policy.
+        if png.is_empty() || png.len() > max_encoded_bytes {
+            return None;
+        }
         Some(png.to_vec())
     }
 }
@@ -143,6 +150,16 @@ impl arcen_deck_core::clipboard::PlatformClipboard for NativePasteboard {
         self.png_or_converted_tiff(max_encoded_bytes)
     }
 
+    /// The TIFF, when `read_png` returned the pasteboard's own PNG and the
+    /// checker found it corrupt; with no such PNG `read_png` already tried
+    /// the TIFF.
+    fn read_png_alternative(&mut self, max_encoded_bytes: usize) -> Option<Vec<u8>> {
+        let png = self.pasteboard.dataForType(pasteboard_png_type())?;
+        let returned_png =
+            !png.is_empty() && png.len() <= max_encoded_bytes && data_starts_as_png(&png);
+        returned_png.then(|| self.converted_tiff(max_encoded_bytes))?
+    }
+
     fn write(
         &mut self,
         origin_marker: &[u8],
@@ -160,24 +177,35 @@ impl arcen_deck_core::clipboard::PlatformClipboard for NativePasteboard {
         {
             return false;
         }
+        // The payload write's own result, not only the marker's: a host
+        // item the pasteboard refused was not received.
         match kind {
-            ClipboardContentKind::TextUtf8 => {
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    let text = NSString::from_str(text);
-                    let _ = self
-                        .pasteboard
-                        .setString_forType(&text, pasteboard_string_type());
-                }
-            }
-            ClipboardContentKind::ImagePng => {
-                let png = NSData::with_bytes(bytes);
-                let _ = self
-                    .pasteboard
-                    .setData_forType(Some(&png), pasteboard_png_type());
-            }
+            ClipboardContentKind::TextUtf8 => std::str::from_utf8(bytes).is_ok_and(|text| {
+                self.pasteboard
+                    .setString_forType(&NSString::from_str(text), pasteboard_string_type())
+            }),
+            ClipboardContentKind::ImagePng => self
+                .pasteboard
+                .setData_forType(Some(&NSData::with_bytes(bytes)), pasteboard_png_type()),
         }
-        true
     }
+}
+
+/// Whether `data` begins as a PNG, from a copy of its first
+/// [`PNG_START_BYTES`] only: a large image is not copied to ask.
+#[cfg(target_os = "macos")]
+fn data_starts_as_png(data: &objc2_foundation::NSData) -> bool {
+    let mut prefix = [0u8; PNG_START_BYTES];
+    if data.len() < prefix.len() {
+        return false;
+    }
+    // SAFETY: `prefix` is a live, writable buffer of exactly `prefix.len()`
+    // bytes and `data` holds at least that many, so `getBytes:length:`
+    // writes `prefix.len()` bytes, all inside it.
+    unsafe {
+        data.getBytes_length(std::ptr::NonNull::from(&mut prefix).cast(), prefix.len());
+    }
+    starts_as_png(&prefix)
 }
 
 #[cfg(target_os = "macos")]
@@ -246,22 +274,6 @@ fn tiff_u32(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
     })
 }
 
-/// Whether a host's clipboard policy lets text go from this Mac to it, which
-/// Paste as Keystrokes honours too: an administrator who keeps the Mac's
-/// clipboard out of a host keeps it out typed as well. A host that announced
-/// no policy (an older Pier) allows it; an unreadable policy does not.
-#[must_use]
-pub fn policy_allows_typed_paste(policy: Option<ClipboardPolicyMsg>) -> bool {
-    policy.is_none_or(|policy| {
-        media_policy(policy).is_some_and(|policy| {
-            policy.allows(
-                arcen_media::clipboard::ClipboardFlow::ClientToHost,
-                arcen_media::clipboard::ClipboardKind::TextUtf8,
-            )
-        })
-    })
-}
-
 /// The general pasteboard's plain text, if it holds any. Wrapped so it is
 /// wiped when dropped: it may be a password.
 #[cfg(target_os = "macos")]
@@ -303,7 +315,7 @@ mod native_tests {
     use arcen_deck_core::clipboard::PlatformClipboard;
     use arcen_media::clipboard::{EchoMarker, EchoToken};
     use arcen_protocol::messages::{
-        ClipboardContentKind, ClipboardContentMsg, ClipboardDirectionMsg,
+        ClipboardContentKind, ClipboardContentMsg, ClipboardDirectionMsg, ClipboardPolicyMsg,
         CLIPBOARD_PROTOCOL_VERSION,
     };
     use objc2_app_kit::NSPasteboard;
@@ -372,9 +384,10 @@ mod native_tests {
         let start = Instant::now();
         controller.sync_with(start, open);
 
-        let inbound = ClipboardItem::new(
+        let inbound = arcen_media::clipboard::relay::ReceivedHostItem::checked(
+            session.negotiation().expect("negotiation"),
             1,
-            ClipboardContentKind::TextUtf8,
+            arcen_media::clipboard::ClipboardKind::TextUtf8,
             b"from host".to_vec(),
             false,
         )
@@ -389,7 +402,7 @@ mod native_tests {
             Some("from host")
         );
         controller.sync_with(start + Duration::from_secs(2), open);
-        assert!(session.take_outbound().is_none(), "no echo");
+        assert!(!session.has_outbound_work(), "no echo");
 
         pasteboard.clearContents();
         pasteboard.setString_forType(
@@ -397,8 +410,20 @@ mod native_tests {
             pasteboard_string_type(),
         );
         controller.sync_with(start + Duration::from_secs(3), open);
-        let outbound = session.take_outbound().expect("local copy sent");
-        assert_eq!(outbound.bytes, b"from deck");
+        assert!(session.has_outbound_work(), "local copy sent");
+        let mut sent = Vec::new();
+        while let arcen_media::clipboard::relay::Step::Ready { message, .. } =
+            session.step_outbound().expect("framing")
+        {
+            if let arcen_protocol::clipboard::ClipboardWireMessage::Chunk(frame) = message {
+                sent.extend_from_slice(
+                    arcen_protocol::decode_clipboard_chunk(&frame)
+                        .expect("chunk")
+                        .1,
+                );
+            }
+        }
+        assert_eq!(sent, b"from deck");
         controller.detach();
         pasteboard.clearContents();
     }

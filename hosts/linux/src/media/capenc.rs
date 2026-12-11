@@ -28,8 +28,8 @@ use arcen_media::video::{
     adaptive_codec_ladder, parse_ready_v1, parse_unavailable_v1, pipeline_for_epoch,
     resolve_media_plan_degrading, BackendAvailability, BackendCandidate, BackendLimits,
     CaptureAdmissionNotice, EncoderBackend, EncoderRequest, MediaRequest, PipelineId,
-    PlanDegradation, PresetAdmission, ReadyExpectation, StreamingPreset, VideoVariant,
-    ADMISSION_PREFIX,
+    PlanDegradation, PresetAdmission, ReadyExpectation, RetiredCapture, StreamingPreset,
+    VideoVariant, ADMISSION_PREFIX,
 };
 use arcen_media::{
     BitDepth, ChromaSubsampling, ColorMatrix, ColorPrimaries, ColorRange, EncodeIntent,
@@ -140,6 +140,11 @@ pub enum CapencStartError {
     ExitedBeforeReady(String),
     #[error("capenc did not emit READY within {}ms", CAPENC_READY_TIMEOUT.as_millis())]
     ReadyTimeout,
+    /// A start that failed and whose child was not seen to exit within
+    /// [`FENCED_REAP_BOUND`]. Terminal: no codec fallback or retry starts
+    /// another encoder beside it.
+    #[error("{0}; the failed capenc was not seen to exit, so no other encoder is started")]
+    StartAbandoned(Box<CapencStartError>),
 }
 
 /// Everything needed to launch one `capenc` child.
@@ -883,7 +888,195 @@ enum ChildShutdown {
     /// The child was reaped in time but did not exit successfully: it had
     /// already died (killed or crashed) or failed its own teardown.
     Unclean(std::process::ExitStatus),
+    /// Killed after its graceful stop, and reaped.
     Forced,
+    /// Killed after its graceful stop, but its exit was not seen: it may
+    /// still run.
+    Unreaped,
+}
+
+/// How long a fenced child being stopped, or dropped before it was reaped,
+/// is waited for before its fence reports it overdue: capenc's graceful
+/// stop (2 s) and the kill that follows it, as for a retired capture.
+pub(crate) const FENCED_REAP_BOUND: Duration = Duration::from_secs(5);
+
+/// The exit of every capenc child started under it, as one report
+/// (`arcen_media::video::RetiredCapture`): `Stopping` while one runs or is
+/// being reaped, `Overdue` once one being stopped or dropped unreaped
+/// outlives [`FENCED_REAP_BOUND`], and `Exited` only once every holder is gone and
+/// every child was seen to exit. A child whose exit was not seen closes
+/// the report without `Exited`.
+#[derive(Clone)]
+pub struct ChildFence(std::sync::Arc<FenceReport>);
+
+struct FenceReport {
+    report: tokio::sync::watch::Sender<RetiredCapture>,
+    unreaped: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for FenceReport {
+    fn drop(&mut self) {
+        if !*self.unreaped.get_mut() {
+            self.report.send_replace(RetiredCapture::Exited);
+        }
+    }
+}
+
+impl ChildFence {
+    /// A fence, and the report a display write is ordered after.
+    #[must_use]
+    pub fn new() -> (Self, tokio::sync::watch::Receiver<RetiredCapture>) {
+        let (report, retiring) = tokio::sync::watch::channel(RetiredCapture::Stopping);
+        (
+            Self(std::sync::Arc::new(FenceReport {
+                report,
+                unreaped: std::sync::atomic::AtomicBool::new(false),
+            })),
+            retiring,
+        )
+    }
+
+    fn overdue(&self) {
+        self.0.report.send_if_modified(|state| {
+            let stopping = *state == RetiredCapture::Stopping;
+            if stopping {
+                *state = RetiredCapture::Overdue;
+            }
+            stopping
+        });
+    }
+
+    fn unreaped(&self) {
+        self.0
+            .unreaped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A capenc child, holding its [`ChildFence`] (if it was started under
+/// one) until it is reaped: dropped before that (a start cancelled while
+/// it waits for READY, a dropped session), it is killed and reaped on a
+/// task that holds the fence until it is seen to exit.
+struct FencedChild {
+    child: Option<Child>,
+    fence: Option<ChildFence>,
+}
+
+impl std::ops::Deref for FencedChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        self.child
+            .as_ref()
+            .expect("a capenc child until it is dropped")
+    }
+}
+
+impl std::ops::DerefMut for FencedChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("a capenc child until it is dropped")
+    }
+}
+
+impl Drop for FencedChild {
+    fn drop(&mut self) {
+        let (Some(mut child), Some(fence)) = (self.child.take(), self.fence.take()) else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = child.start_kill();
+        // Built before the task exists, so a task dropped before it ran
+        // still reports the exit as unseen.
+        let reaping = Reaping {
+            child,
+            fence,
+            reaped: false,
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(reap_fenced(reaping));
+            }
+            Err(_) => drop(reaping),
+        }
+    }
+}
+
+/// A killed fenced child being reaped; dropped before it was seen to exit,
+/// its fence reports the exit unseen.
+struct Reaping {
+    child: Child,
+    fence: ChildFence,
+    reaped: bool,
+}
+
+impl Drop for Reaping {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.fence.unreaped();
+        }
+    }
+}
+
+async fn reap_fenced(mut reaping: Reaping) {
+    reaping.reaped = match tokio::time::timeout(FENCED_REAP_BOUND, reaping.child.wait()).await {
+        Ok(waited) => waited.is_ok(),
+        Err(_) => {
+            tracing::warn!(
+                target: target::CAPENC,
+                "a dropped capenc did not exit within its bound; the display waits for its exit"
+            );
+            reaping.fence.overdue();
+            reaping.child.wait().await.is_ok()
+        }
+    };
+    if !reaping.reaped {
+        tracing::error!(
+            target: target::CAPENC,
+            "a dropped capenc was killed but its exit was not seen"
+        );
+    }
+}
+
+/// A child that failed its start (READY error, timeout or refusal): killed
+/// and waited for at most [`FENCED_REAP_BOUND`], so its start error returns
+/// and a multi-monitor start begins its sibling rollback without waiting on
+/// it. One not seen to exit by then is dropped: a fenced child goes on being
+/// reaped by [`reap_fenced`], holding its fence (reported overdue now); an
+/// unfenced one is killed on drop and reaped by the runtime.
+///
+/// Returns whether its exit was seen within the bound (a wait error is
+/// not seeing it).
+async fn abandon_failed_start(mut child: FencedChild) -> bool {
+    let _ = child.start_kill();
+    let exited = matches!(
+        tokio::time::timeout(FENCED_REAP_BOUND, child.wait()).await,
+        Ok(Ok(_))
+    );
+    if !exited {
+        tracing::warn!(
+            target: target::CAPENC,
+            "a capenc that failed its start was not seen to exit within its bound; it is reaped on a task of its own"
+        );
+        if let Some(fence) = &child.fence {
+            fence.overdue();
+        }
+    }
+    exited
+}
+
+/// The error a failed start returns: its own when its child was seen to
+/// exit, otherwise [`CapencStartError::StartAbandoned`], so no codec
+/// fallback starts a second encoder beside a child still running.
+fn failed_start_error(exit_observed: bool, error: CapencStartError) -> CapencStartError {
+    if exit_observed {
+        error
+    } else {
+        CapencStartError::StartAbandoned(Box::new(error))
+    }
 }
 
 /// Cloneable handle to request keyframes on a running `capenc`. Throttling is
@@ -899,6 +1092,9 @@ pub struct IdrRequester {
     control_tx: std::sync::Arc<std::sync::RwLock<mpsc::Sender<StdinCmd>>>,
     canvas: std::sync::Arc<std::sync::atomic::AtomicBool>,
     canvas_input: std::sync::Arc<std::sync::RwLock<std::sync::Arc<CanvasInputSlot>>>,
+    /// How many times this slot was retargeted at a new child, shared with
+    /// every clone and every [`BitrateRequester`] made from it.
+    launch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The newest `CANVAS-INPUT` line waiting for capenc's stdin (ADR 0028
@@ -930,6 +1126,7 @@ impl CanvasInputSlot {
 #[derive(Clone)]
 pub struct BitrateRequester {
     tx: std::sync::Arc<std::sync::RwLock<mpsc::Sender<StdinCmd>>>,
+    launch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl IdrRequester {
@@ -944,6 +1141,7 @@ impl IdrRequester {
             control_tx: std::sync::Arc::new(std::sync::RwLock::new(control_tx)),
             canvas: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(canvas)),
             canvas_input: std::sync::Arc::new(std::sync::RwLock::new(canvas_input)),
+            launch: std::sync::Arc::default(),
         }
     }
 
@@ -1029,6 +1227,15 @@ impl IdrRequester {
             session.canvas_plan().is_on(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.note_relaunch();
+    }
+
+    /// Marks that this slot now serves a newly launched child, which runs at
+    /// its launch rates: rate control sends it the current targets again
+    /// ([`BitrateRequester::launch`]).
+    pub(crate) fn note_relaunch(&self) {
+        self.launch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1036,7 +1243,15 @@ impl BitrateRequester {
     fn new(idr: &IdrRequester) -> Self {
         Self {
             tx: std::sync::Arc::clone(&idr.control_tx),
+            launch: std::sync::Arc::clone(&idr.launch),
         }
+    }
+
+    /// Which child of the slot the requests reach: it changes each time the
+    /// slot is retargeted at a replacement, which has not taken any rate
+    /// sent to its predecessor.
+    pub fn launch(&self) -> u64 {
+        self.launch.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn request(&self, bps: u64) -> bool {
@@ -1089,7 +1304,7 @@ pub struct CapencSession {
     /// Boxed together so the session stays small inside `CapencHandle`.
     observed: Box<ObservedCapture>,
     idr: IdrRequester,
-    child: Child,
+    child: FencedChild,
     idr_tx: mpsc::UnboundedSender<()>,
     stdin_tx: mpsc::Sender<StdinCmd>,
     canvas_input: std::sync::Arc<CanvasInputSlot>,
@@ -1136,11 +1351,25 @@ impl CapencSession {
     }
 
     /// Graceful stop: send `STOP`, close stdin, wait briefly, then SIGKILL as a
-    /// fallback. Idempotent-safe.
-    pub async fn shutdown(mut self) {
-        match shutdown_child(&mut self.child, &self.stdin_tx, Duration::from_secs(2)).await {
+    /// fallback. Idempotent-safe. Returns whether the child was seen to
+    /// exit (reaped); `false` when it was killed but its exit was not seen.
+    /// A child started under a [`ChildFence`] keeps it until it is reaped,
+    /// and a stop that outlives [`FENCED_REAP_BOUND`] reports it overdue,
+    /// as a dropped one does.
+    pub async fn shutdown(self) -> bool {
+        self.shutdown_within(FENCED_REAP_BOUND).await
+    }
+
+    /// [`Self::shutdown`], its fence reported overdue past `bound`.
+    pub(crate) async fn shutdown_within(mut self, bound: Duration) -> bool {
+        #[cfg(test)]
+        test_support::held_stop(self.child.id()).await;
+        let fence = self.child.fence.clone();
+        let stopping = shutdown_child(&mut self.child, &self.stdin_tx, Duration::from_secs(2));
+        match stop_fenced(fence.as_ref(), stopping, bound).await {
             ChildShutdown::Graceful => {
-                tracing::info!(target: target::CAPENC, "capenc exited cleanly")
+                tracing::info!(target: target::CAPENC, "capenc exited cleanly");
+                true
             }
             ChildShutdown::Unclean(status) => {
                 tracing::warn!(
@@ -1148,10 +1377,46 @@ impl CapencSession {
                     %status,
                     "capenc did not exit cleanly: it had already ended or failed its teardown"
                 );
+                true
             }
             ChildShutdown::Forced => {
-                tracing::warn!(target: target::CAPENC, "capenc ignored graceful stop — killing");
+                tracing::warn!(target: target::CAPENC, "capenc ignored graceful stop — killed");
+                true
             }
+            ChildShutdown::Unreaped => {
+                tracing::error!(
+                    target: target::CAPENC,
+                    "capenc ignored graceful stop and was killed, but its exit was not seen"
+                );
+                if let Some(fence) = &self.child.fence {
+                    fence.unreaped();
+                }
+                false
+            }
+        }
+    }
+}
+
+/// A child's stop, reporting its fence (if any) overdue once the stop
+/// outlives `bound` ([`FENCED_REAP_BOUND`]); the stop is still awaited.
+async fn stop_fenced(
+    fence: Option<&ChildFence>,
+    stopping: impl std::future::Future<Output = ChildShutdown>,
+    bound: Duration,
+) -> ChildShutdown {
+    let Some(fence) = fence else {
+        return stopping.await;
+    };
+    let mut stopping = std::pin::pin!(stopping);
+    match tokio::time::timeout(bound, stopping.as_mut()).await {
+        Ok(stopped) => stopped,
+        Err(_) => {
+            tracing::warn!(
+                target: target::CAPENC,
+                "a fenced capenc did not stop within its bound; the display waits for its exit"
+            );
+            fence.overdue();
+            stopping.await
         }
     }
 }
@@ -1170,8 +1435,10 @@ async fn shutdown_child(
         Ok(Ok(status)) => ChildShutdown::Unclean(status),
         Ok(Err(_)) | Err(_) => {
             let _ = child.start_kill();
-            let _ = child.wait().await;
-            ChildShutdown::Forced
+            match child.wait().await {
+                Ok(_) => ChildShutdown::Forced,
+                Err(_) => ChildShutdown::Unreaped,
+            }
         }
     }
 }
@@ -1188,13 +1455,30 @@ impl Drop for CapencSession {
 pub async fn spawn(
     config: CapencConfig,
 ) -> Result<(CapencSession, ResolvedMediaPlan), CapencStartError> {
+    spawn_with(config, None).await
+}
+
+/// [`spawn`], every child it starts under `fence`: whether its start is
+/// cancelled, it fails, or its session is later shut down or dropped, the
+/// fence reports `Exited` only once that child was seen to exit.
+pub async fn spawn_fenced(
+    config: CapencConfig,
+    fence: &ChildFence,
+) -> Result<(CapencSession, ResolvedMediaPlan), CapencStartError> {
+    spawn_with(config, Some(fence)).await
+}
+
+async fn spawn_with(
+    config: CapencConfig,
+    fence: Option<&ChildFence>,
+) -> Result<(CapencSession, ResolvedMediaPlan), CapencStartError> {
     let adaptive_native = config.encoder == EncoderRequest::NativeNvenc
         && config.video_selection == VideoSelectionIntent::AdaptivePerformance;
     if config.encoder == EncoderRequest::Auto || adaptive_native {
         let requested = describe_request(&config);
         let mut native = config.clone();
         native.encoder = EncoderRequest::NativeNvenc;
-        match spawn_one(native).await {
+        match spawn_one(native, fence).await {
             Ok(session) => return Ok(session),
             Err(CapencStartError::BackendUnavailable(reason)) => {
                 let mut last_reason = reason;
@@ -1205,7 +1489,7 @@ pub async fn spawn(
                         degradation,
                         Some(last_reason.as_str()),
                     );
-                    match spawn_one(hardware).await {
+                    match spawn_one(hardware, fence).await {
                         Ok(session) => return Ok(session),
                         Err(CapencStartError::BackendUnavailable(reason)) => {
                             last_reason = reason;
@@ -1226,7 +1510,7 @@ pub async fn spawn(
                     degradation,
                     Some(last_reason.as_str()),
                 );
-                return spawn_one(software).await;
+                return spawn_one(software, fence).await;
             }
             Err(error) => return Err(error),
         }
@@ -1235,9 +1519,9 @@ pub async fn spawn(
         let requested = describe_request(&config);
         let (software, degradation) = software_fallback_config(config)?;
         report_fallback(&requested, &software, degradation, None);
-        return spawn_one(software).await;
+        return spawn_one(software, fence).await;
     }
-    spawn_one(config).await
+    spawn_one(config, fence).await
 }
 
 /// Ordered same-GPU codec fallbacks before spending CPU on software H.264.
@@ -1653,28 +1937,7 @@ pub fn fit_to_encoder_limits(encoder: EncoderRequest, width: u32, height: u32) -
     if encoder != EncoderRequest::SoftwareH264 {
         return (width, height);
     }
-    let request = MediaRequest {
-        encoder: EncoderRequest::SoftwareH264,
-        video: VideoConfiguration {
-            codec: VideoCodec::H264,
-            chroma: ChromaSubsampling::Yuv420,
-            bit_depth: BitDepth::Eight,
-            range: ColorRange::Limited,
-            matrix: ColorMatrix::Bt709,
-            primaries: ColorPrimaries::Bt709,
-            transfer: TransferCharacteristics::Bt709,
-        },
-        width,
-        height,
-        fps: OPENH264_LIMITS.max_fps,
-        cursor_mode: CursorMode::Local,
-    };
-    let candidates = [BackendCandidate {
-        backend: EncoderBackend::OpenH264,
-        availability: BackendAvailability::Available(OPENH264_LIMITS),
-    }];
-    resolve_media_plan_degrading(request, &candidates)
-        .map_or((width, height), |(plan, _)| (plan.width, plan.height))
+    arcen_media::software_fitted_size((width, height))
 }
 
 /// Rewrite a request into the best plan OpenH264 can actually encode.
@@ -1878,6 +2141,7 @@ fn software_fallback_preserves_exact_pins(config: &CapencConfig) -> bool {
 
 async fn spawn_one(
     config: CapencConfig,
+    fence: Option<&ChildFence>,
 ) -> Result<(CapencSession, ResolvedMediaPlan), CapencStartError> {
     let (config, cursor_moved_to_local) = apply_capture_cursor_constraint(config);
     if cursor_moved_to_local {
@@ -1908,15 +2172,18 @@ async fn spawn_one(
         .kill_on_drop(true);
     configure_child_environment(&mut cmd, &config)?;
 
-    let mut child = cmd.spawn().map_err(|error| {
-        tracing::error!(
-            target: target::CAPENC,
-            binary = %config.binary.display(),
-            %error,
-            "failed to spawn capenc"
-        );
-        CapencStartError::Spawn(error)
-    })?;
+    let mut child = FencedChild {
+        child: Some(cmd.spawn().map_err(|error| {
+            tracing::error!(
+                target: target::CAPENC,
+                binary = %config.binary.display(),
+                %error,
+                "failed to spawn capenc"
+            );
+            CapencStartError::Spawn(error)
+        })?),
+        fence: fence.cloned(),
+    };
 
     let stdout = child.stdout.take().ok_or_else(|| {
         CapencStartError::InvalidConfig("spawned capenc has no stdout pipe".to_string())
@@ -1936,14 +2203,12 @@ async fn spawn_one(
     {
         Ok(Ok(ready)) => ready,
         Ok(Err(error)) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(error);
+            let exited = abandon_failed_start(child).await;
+            return Err(failed_start_error(exited, error));
         }
         Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(CapencStartError::ReadyTimeout);
+            let exited = abandon_failed_start(child).await;
+            return Err(failed_start_error(exited, CapencStartError::ReadyTimeout));
         }
     };
 
@@ -1968,10 +2233,10 @@ async fn spawn_one(
     let nal_codec = match plan.video.codec {
         codec @ (VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av1) => codec,
         _ => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(CapencStartError::ReadyProtocol(
-                "READY selected an unwired codec".to_string(),
+            let exited = abandon_failed_start(child).await;
+            return Err(failed_start_error(
+                exited,
+                CapencStartError::ReadyProtocol("READY selected an unwired codec".to_string()),
             ));
         }
     };
@@ -2231,15 +2496,21 @@ where
         ));
     }
 
-    let mut data = vec![0u8; payload_len];
-    reader.read_exact(&mut data).await.map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!("truncated framed-v1 access unit: expected {payload_len} bytes: {error}"),
-        )
-    })?;
-    let is_keyframe = video_unit_is_keyframe(&data, codec);
-    Ok(Some(AccessUnit::new(data, is_keyframe)))
+    // Room for the wire header in front, so the frame pump frames the unit
+    // in place rather than copying it behind a header.
+    let room = arcen_media::video::VIDEO_HEADER_ROOM;
+    let mut data = vec![0u8; room + payload_len];
+    reader
+        .read_exact(&mut data[room..])
+        .await
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("truncated framed-v1 access unit: expected {payload_len} bytes: {error}"),
+            )
+        })?;
+    let is_keyframe = video_unit_is_keyframe(&data[room..], codec);
+    Ok(Some(AccessUnit::with_header_room(data, room, is_keyframe)))
 }
 
 /// Where a capture's cursor events go: its desktop's hub, as the events of
@@ -2378,18 +2649,25 @@ where
     let mut kind = [0u8; 1];
     reader.read_exact(&mut kind).await?;
     let kind = record_kind(kind[0], body_length).map_err(invalid)?;
-    let mut body = vec![0u8; body_length];
-    reader.read_exact(&mut body).await?;
+    // An access unit is read behind room for its wire header (see
+    // `read_framed_access_unit`); every other record as it is.
+    let room = if kind == CapencRecordKind::AccessUnit {
+        arcen_media::video::VIDEO_HEADER_ROOM
+    } else {
+        0
+    };
+    let mut body = vec![0u8; room + body_length];
+    reader.read_exact(&mut body[room..]).await?;
     Ok(Some(match kind {
         CapencRecordKind::AccessUnit => {
-            if body.len() > MAX_ACCESS_UNIT_SIZE {
+            if body_length > MAX_ACCESS_UNIT_SIZE {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "framed-v2 access unit too long",
                 ));
             }
-            let is_keyframe = video_unit_is_keyframe(&body, codec);
-            FramedV2Record::AccessUnit(AccessUnit::new(body, is_keyframe))
+            let is_keyframe = video_unit_is_keyframe(&body[room..], codec);
+            FramedV2Record::AccessUnit(AccessUnit::with_header_room(body, room, is_keyframe))
         }
         CapencRecordKind::Cursor => {
             FramedV2Record::Cursor(decode_cursor_event(&body).map_err(invalid)?)
@@ -2796,11 +3074,198 @@ pub(crate) mod test_support {
     pub(crate) fn wayland_config(fps: u32, motion: bool) -> super::CapencConfig {
         super::tests::wayland_config(fps, motion, super::ScreenCastCursorMode::Embedded)
     }
+
+    /// An X11 NvFBC capture's configuration that starts `binary`.
+    pub(crate) fn x11_config(binary: std::path::PathBuf) -> super::CapencConfig {
+        super::CapencConfig {
+            binary,
+            ..super::tests::native_config()
+        }
+    }
+
+    /// Stops held by a test until it releases them: (the marker every
+    /// held child's command line names, the release).
+    #[allow(clippy::type_complexity)]
+    static HELD_STOPS: std::sync::Mutex<Vec<(String, tokio::sync::watch::Receiver<bool>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Holds the stop of every capenc child whose command line names
+    /// `marker` (a stub's own directory), before it sends anything to the
+    /// child, until `true` is sent on the returned latch. Dropping the
+    /// latch releases them too.
+    pub(crate) fn hold_stops(marker: &std::path::Path) -> tokio::sync::watch::Sender<bool> {
+        let (release, held) = tokio::sync::watch::channel(false);
+        HELD_STOPS
+            .lock()
+            .expect("held stops")
+            .push((marker.display().to_string(), held));
+        release
+    }
+
+    /// Waits, before a stop of the child `pid`, for the latch a test holds
+    /// it with ([`hold_stops`]); returns at once for any other child.
+    pub(super) async fn held_stop(pid: Option<u32>) {
+        let Some(command) = pid.and_then(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+        else {
+            return;
+        };
+        let command = String::from_utf8_lossy(&command).into_owned();
+        let held = HELD_STOPS
+            .lock()
+            .expect("held stops")
+            .iter()
+            .find(|(marker, _)| command.contains(marker.as_str()))
+            .map(|(_, held)| held.clone());
+        if let Some(mut held) = held {
+            let _ = held.wait_for(|released| *released).await;
+        }
+    }
+
+    /// A capenc stub in an artifact directory of its own, returned with
+    /// it: started with capenc's arguments it records its pid in the
+    /// directory's `pid` file, says READY on stderr to the request of
+    /// `multi_capenc::test_support::spec_launching` (cursor `cursor`:
+    /// `local` serves it, `host` serves another cursor authority) and runs,
+    /// never reading its stop, until it is killed; started bare (the
+    /// ETXTBSY probe here) it exits at once.
+    pub(crate) fn ready_stub(name: &str, cursor: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/arcen-test-artifacts")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("artifact directory");
+        let binary = directory.join("arcen-capenc");
+        let ready = format!(
+            "[capenc] READY version=2 backend=native-nvenc codec=h264 chroma=yuv420 bit_depth=8 \
+             range=limited matrix=bt709 primaries=bt709 transfer=bt709 width=1920 height=1080 \
+             fps=60 supports_h264=true supports_h265=true supports_yuv444=true \
+             supports_main10=true supports_full_range=true cursor={cursor} sid={}",
+            super::tests::native_config().session_log_id
+        );
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\n[ \"$#\" -gt 0 ] || exit 0\necho $$ > '{}'\necho '{ready}' >&2\nwhile :; do sleep 1; done\n",
+                directory.join("pid").display()
+            ),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod stub");
+        const ETXTBSY: i32 = 26;
+        for _ in 0..50 {
+            match std::process::Command::new(&binary).status() {
+                Err(error) if error.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        (directory, binary)
+    }
+
+    /// The pid a [`ready_stub`] in `directory` recorded once it started.
+    pub(crate) fn ready_stub_pid(directory: &std::path::Path) -> u32 {
+        std::fs::read_to_string(directory.join("pid"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .expect("the stub recorded its pid")
+    }
+
+    /// [`session_around`] `child`, started under `fence`.
+    pub(crate) fn fenced_session_around(
+        child: tokio::process::Child,
+        fence: &super::ChildFence,
+    ) -> super::CapencSession {
+        let mut session = session_around(child);
+        session.child.fence = Some(fence.clone());
+        session
+    }
+
+    /// A session around `child` (unfenced), its control and frames
+    /// unconnected, for a test of what its shutdown reports.
+    pub(crate) fn session_around(child: tokio::process::Child) -> super::CapencSession {
+        let (idr_tx, _) = mpsc::unbounded_channel();
+        let (stdin_tx, _) = mpsc::channel(1);
+        let canvas_input = std::sync::Arc::<super::CanvasInputSlot>::default();
+        let (_, stats) = tokio::sync::watch::channel(None);
+        super::CapencSession {
+            frames: None,
+            observed: Box::new(super::ObservedCapture {
+                admission: None,
+                canvas: super::tests::native_config().canvas_plan(),
+                stats,
+                content: super::ContentWindowCell::default(),
+            }),
+            idr: IdrRequester::new(
+                idr_tx.clone(),
+                stdin_tx.clone(),
+                false,
+                std::sync::Arc::clone(&canvas_input),
+            ),
+            child: super::FencedChild {
+                child: Some(child),
+                fence: None,
+            },
+            idr_tx,
+            stdin_tx,
+            canvas_input,
+        }
+    }
+
+    /// [`session_around`] a child already reaped elsewhere, so its shutdown
+    /// does not see it exit.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unreaped_session() -> super::CapencSession {
+        unreaped_session_under(None)
+    }
+
+    /// [`unreaped_session`], started under `fence` when one is given.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unreaped_session_under(
+        fence: Option<&super::ChildFence>,
+    ) -> super::CapencSession {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        let pid = nix::unistd::Pid::from_raw(
+            i32::try_from(child.id().expect("a running fixture")).expect("pid"),
+        );
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill fixture");
+        nix::sys::wait::waitpid(pid, None).expect("reap fixture elsewhere");
+        match fence {
+            Some(fence) => fenced_session_around(child, fence),
+            None => session_around(child),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_start_not_seen_to_exit_is_not_a_fallback_trigger() {
+        let observed = failed_start_error(
+            true,
+            CapencStartError::BackendUnavailable("no NVENC".to_string()),
+        );
+        assert!(matches!(observed, CapencStartError::BackendUnavailable(_)));
+
+        let unseen = failed_start_error(
+            false,
+            CapencStartError::BackendUnavailable("no NVENC".to_string()),
+        );
+        assert!(matches!(
+            &unseen,
+            CapencStartError::StartAbandoned(inner)
+                if matches!(**inner, CapencStartError::BackendUnavailable(_))
+        ));
+        assert!(unseen.to_string().contains("no NVENC"));
+    }
 
     const NATIVE_READY: &str = "[capenc] READY version=2 backend=native-nvenc \
         codec=h265 chroma=yuv444 bit_depth=8 range=limited matrix=bt709 primaries=bt709 \
@@ -2809,7 +3274,7 @@ mod tests {
         supports_full_range=true cursor=host \
         sid=00000000-0000-4000-8000-000000000000";
 
-    fn native_config() -> CapencConfig {
+    pub(super) fn native_config() -> CapencConfig {
         CapencConfig {
             binary: PathBuf::from("arcen-capenc"),
             output_index: 1,
@@ -3447,7 +3912,7 @@ mod tests {
         let mut reader = stdout.as_slice();
         assert!(matches!(
             read_framed_v2_record(&mut reader, VideoCodec::H264).await.unwrap(),
-            Some(FramedV2Record::AccessUnit(AccessUnit { ref data, is_keyframe: true, .. })) if data == &access_unit
+            Some(FramedV2Record::AccessUnit(ref au)) if au.is_keyframe && au.payload() == access_unit.as_slice()
         ));
         assert!(matches!(
             read_framed_v2_record(&mut reader, VideoCodec::H264).await.unwrap(),
@@ -4385,6 +4850,62 @@ mod tests {
         );
     }
 
+    /// R4-03: a forced shutdown whose wait does not see the child exit (it
+    /// was reaped elsewhere, its status lost) is not reported as reaped.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_forced_shutdown_that_did_not_see_the_exit_is_unreaped() {
+        let (mut child, control) =
+            spawn_shutdown_fixture("Start-Sleep -Seconds 30", "sleep 30").await;
+        let pid = nix::unistd::Pid::from_raw(
+            i32::try_from(child.id().expect("a running fixture")).expect("pid"),
+        );
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill fixture");
+        nix::sys::wait::waitpid(pid, None).expect("reap fixture elsewhere");
+        assert_eq!(
+            shutdown_child(&mut child, &control, Duration::from_millis(50)).await,
+            ChildShutdown::Unreaped
+        );
+    }
+
+    /// R5-02: a fenced child whose stop outlives its bound is reported
+    /// overdue (a display write waiting on it defers within the bound),
+    /// and its exit only once the stop sees it.
+    #[tokio::test]
+    async fn a_fenced_stop_that_outlives_its_bound_is_overdue() {
+        let bound = Duration::from_millis(200);
+        let (fence, report) = ChildFence::new();
+        let (reaped, stop) = tokio::sync::oneshot::channel::<()>();
+        let stopping = tokio::spawn({
+            let fence = fence.clone();
+            async move {
+                stop_fenced(
+                    Some(&fence),
+                    async {
+                        let _ = stop.await;
+                        ChildShutdown::Forced
+                    },
+                    bound,
+                )
+                .await
+            }
+        });
+        drop(fence);
+        tokio::time::sleep(bound / 2).await;
+        assert_eq!(*report.borrow(), RetiredCapture::Stopping);
+        let mut overdue = report.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            overdue.wait_for(|state| *state == RetiredCapture::Overdue),
+        )
+        .await
+        .expect("reported overdue at its bound")
+        .expect("report open");
+        reaped.send(()).expect("the stop waits");
+        assert_eq!(stopping.await.expect("stop"), ChildShutdown::Forced);
+        assert_eq!(*report.borrow(), RetiredCapture::Exited);
+    }
+
     #[tokio::test]
     async fn shutdown_timeout_includes_a_blocked_control_send() {
         let mut command = shutdown_fixture_command("Start-Sleep -Seconds 30", "sleep 30");
@@ -4411,7 +4932,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(au.data, payload);
+        assert_eq!(au.payload(), payload.as_slice());
         assert!(au.is_keyframe);
         assert!(read_framed_access_unit(&mut reader, VideoCodec::H264)
             .await
@@ -4428,7 +4949,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(au.data, payload);
+        assert_eq!(au.payload(), payload.as_slice());
         assert!(!au.is_keyframe);
     }
 

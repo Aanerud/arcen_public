@@ -23,6 +23,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 pub mod activation;
 #[cfg(target_os = "macos")]
+pub mod agent_identity;
+/// The desk's displays while a Deck's displays are attached (#843).
+pub mod attached_desk;
+#[cfg(target_os = "macos")]
 pub mod audio;
 #[cfg(target_os = "macos")]
 pub mod auth;
@@ -46,6 +50,8 @@ pub mod desk_privacy;
 /// The `hid-injector` child that owns an attachment's published devices.
 #[cfg(feature = "native-tablet")]
 pub mod device_owner;
+/// A display this Pier created is never another display's mirror (#842).
+pub mod display_mirror;
 pub mod display_truth;
 pub mod displays;
 #[cfg(target_os = "macos")]
@@ -54,6 +60,9 @@ pub mod encode;
 pub mod forwarded_devices;
 pub mod handover;
 pub mod hdr_white;
+/// The `hid-injector` child bound to an attachment the service authorised.
+#[cfg(target_os = "macos")]
+pub mod hid_grant;
 pub mod host_cert;
 #[cfg(target_os = "macos")]
 pub mod input;
@@ -64,6 +73,8 @@ pub mod lock_guard;
 #[cfg(target_os = "macos")]
 pub mod media_probe;
 pub mod microphone_input;
+#[cfg(target_os = "macos")]
+pub mod microphone_probe;
 #[cfg(target_os = "macos")]
 pub mod multi_capture;
 #[cfg(target_os = "macos")]
@@ -85,6 +96,7 @@ pub mod screen_lock;
 pub mod service;
 #[cfg(target_os = "macos")]
 pub mod session;
+pub mod sign_in_grant;
 #[cfg(target_os = "macos")]
 pub mod stream;
 pub mod support_bundle;
@@ -156,6 +168,15 @@ pub struct MacOsPlatformConfig {
     /// The signed-in desktop, as the Windows host's `platform.desktop`.
     #[serde(default)]
     pub desktop: MacOsDesktopConfig,
+    /// `platform.service_checks_sign_in`: the network service (`_arcen`)
+    /// checks a Deck's password through PAM itself, and a signed-in
+    /// account's agent is given a grant instead of the credential (#712
+    /// R5-03, `crate::relay::SignInGate::checking`). Off until the lab has
+    /// shown `_arcen` can verify another account's password through
+    /// PAM/OpenDirectory (#708 L26); off, the agent of the account checks
+    /// its own account's password, as before.
+    #[serde(default)]
+    pub service_checks_sign_in: bool,
 }
 
 /// `platform.desktop`.
@@ -311,6 +332,7 @@ impl Default for MacOsPlatformConfig {
             multi_monitor: MacOsMultiMonitorFile::default(),
             input_backend: InputBackendChoice::Auto,
             desktop: MacOsDesktopConfig::default(),
+            service_checks_sign_in: false,
         }
     }
 }

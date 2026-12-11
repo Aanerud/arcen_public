@@ -6,18 +6,18 @@
 //! `(adapter_luid, target_id)` binding. Adapter descriptions are used only to
 //! enforce the operator allowlist; they are never used as output identity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use arcen_media::video::{adaptive_roster_codec_ladder, EncoderBackend};
+use arcen_media::video::EncoderBackend;
 use arcen_media::{
-    admit_encoder_sets, ActivityClass, BitrateBudgetKbps,
-    ChromaSubsampling as MediaChromaSubsampling, DirtyRatio, EncoderAdmissionError,
-    EncoderAdmissionThresholds, EncoderBindingId, EncoderMeasurementAdapter, EncoderProbeFailure,
-    EncoderProbeRequest, EncoderProbeTrace, EncoderSetAttemptOutcome, EncoderSetCandidate,
-    EncoderSetDecision, MediaContractError, MediaStreamEpoch, RegionActivityProfile,
-    RegionActivityProfiles, RegionAdmissionPriority, RegionEncoderBinding, RegionGeneration,
-    RegionId, RegionMediaPlan, RegionMediaRoster, VideoCodec as MediaVideoCodec,
-    VideoConfiguration,
+    candidate_zero_codec, plan_candidate_layouts, preflight_candidate_zero, BoundEncoderPlan,
+    CandidateCompat, CandidateLayout, CandidatePlanError, CandidatePolicy, CandidateRegion,
+    CandidateVideo, ChromaSubsampling as MediaChromaSubsampling, CodecChoice, DefaultWorkloadError,
+    EncoderAdmissionError, EncoderAdmissionThresholds, EncoderBindingId, EncoderMeasurementAdapter,
+    EncoderProbeFailure, EncoderProbeRequest, EncoderProbeTrace, EncoderSetCandidate,
+    EncoderSetDecision, HardwareEncoder, MediaContractError, MediaStreamEpoch,
+    RegionActivityProfiles, RegionEncoderBinding, RegionMediaRoster, VideoCodec as MediaVideoCodec,
+    WorkloadRegion,
 };
 use arcen_protocol::messages::MonitorQualityIntentMsg;
 use arcen_protocol::{ChromaSubsampling, VideoCodec};
@@ -47,6 +47,9 @@ pub enum WindowsEncoderAdmissionError {
         required: usize,
         ceiling: usize,
     },
+    FullColorRequiresHardwareEncoder {
+        monitor_id: u16,
+    },
     SoftwareFallbackDisabled {
         requested: usize,
         ceiling: usize,
@@ -64,6 +67,15 @@ pub enum WindowsEncoderAdmissionError {
     },
     NonConcreteEncoder {
         monitor_id: u16,
+    },
+    /// A display kept on NVENC is larger than the set's codec can encode:
+    /// the format cannot fit, refused before anything is measured.
+    CodecExceedsEncoder {
+        codec: MediaVideoCodec,
+        width: u32,
+        height: u32,
+        max_width: u32,
+        max_height: u32,
     },
 }
 
@@ -95,6 +107,10 @@ impl std::fmt::Display for WindowsEncoderAdmissionError {
                 formatter,
                 "{required} full-color monitors exceed the operator hardware ceiling {ceiling}"
             ),
+            Self::FullColorRequiresHardwareEncoder { monitor_id } => write!(
+                formatter,
+                "monitor {monitor_id} requires full color, but this Pier encodes with OpenH264 (H.264 4:2:0) and cannot serve a full-colour display"
+            ),
             Self::SoftwareFallbackDisabled { requested, ceiling } => write!(
                 formatter,
                 "{requested} monitors exceed the operator hardware ceiling {ceiling} and software fallback is disabled"
@@ -117,6 +133,17 @@ impl std::fmt::Display for WindowsEncoderAdmissionError {
             Self::NonConcreteEncoder { monitor_id } => write!(
                 formatter,
                 "monitor {monitor_id} retained a missing or automatic encoder selection"
+            ),
+            Self::CodecExceedsEncoder {
+                codec,
+                width,
+                height,
+                max_width,
+                max_height,
+            } => write!(
+                formatter,
+                "the requested {} cannot encode a {width}x{height} monitor on NVENC (at most {max_width}x{max_height})",
+                codec.token()
             ),
         }
     }
@@ -158,42 +185,102 @@ impl From<EncoderAdmissionError> for WindowsEncoderAdmissionError {
     }
 }
 
+impl From<DefaultWorkloadError> for WindowsEncoderAdmissionError {
+    fn from(error: DefaultWorkloadError) -> Self {
+        match error {
+            DefaultWorkloadError::Region(error) => Self::Region(error),
+            DefaultWorkloadError::MissingRegion(monitor_id) => Self::MissingPipelineSpec {
+                monitor_id: monitor_id.get(),
+            },
+            DefaultWorkloadError::Admission(error) => Self::Admission(error),
+        }
+    }
+}
+
+impl From<CandidatePlanError> for WindowsEncoderAdmissionError {
+    fn from(error: CandidatePlanError) -> Self {
+        match error {
+            CandidatePlanError::FullColorExceedsHardwareCeiling { required, ceiling } => {
+                Self::FullColorExceedsHardwareCeiling { required, ceiling }
+            }
+            CandidatePlanError::FullColorWithoutHardwareEncoder { session_monitor_id } => {
+                Self::FullColorRequiresHardwareEncoder {
+                    monitor_id: session_monitor_id.get(),
+                }
+            }
+            CandidatePlanError::SoftwareFallbackDisabled { requested, ceiling } => {
+                Self::SoftwareFallbackDisabled { requested, ceiling }
+            }
+            CandidatePlanError::FullColorRequiresYuv444 { session_monitor_id } => {
+                Self::FullColorRequiresYuv444 {
+                    monitor_id: session_monitor_id.get(),
+                }
+            }
+            CandidatePlanError::SoftwareGeometryUnsupported {
+                session_monitor_id,
+                width,
+                height,
+            } => Self::SoftwareGeometryUnsupported {
+                monitor_id: session_monitor_id.get(),
+                width,
+                height,
+            },
+            CandidatePlanError::CodecExceedsEncoder {
+                codec,
+                width,
+                height,
+                max_width,
+                max_height,
+            } => Self::CodecExceedsEncoder {
+                codec,
+                width,
+                height,
+                max_width,
+                max_height,
+            },
+            CandidatePlanError::Media(error) => Self::Media(error),
+        }
+    }
+}
+
+/// What launches one Windows candidate: its stable-output specs and the exact
+/// template they were planned from.
 #[derive(Clone, Debug)]
-struct PlannedEncoderSet {
-    candidate: EncoderSetCandidate,
+struct PlannedPipelines {
     specs: Vec<MonitorPipelineSpec>,
     template: MonitorPipelineTemplate,
 }
 
-/// Ordered Windows candidate sets plus their exact stable output bindings.
+/// Ordered Windows candidate sets plus their exact stable output bindings,
+/// on the shared [`BoundEncoderPlan`].
 #[derive(Clone, Debug)]
 pub struct WindowsEncoderAdmissionPlan {
-    sets: Vec<PlannedEncoderSet>,
-    profiles: RegionActivityProfiles,
+    plan: BoundEncoderPlan<PlannedPipelines>,
 }
 
 impl WindowsEncoderAdmissionPlan {
     #[allow(dead_code)]
     #[must_use]
     pub fn candidate_count(&self) -> usize {
-        self.sets.len()
+        self.plan.candidate_count()
     }
 
     #[must_use]
     pub fn primary_specs(&self) -> &[MonitorPipelineSpec] {
-        &self.sets[0].specs
+        &self.plan.primary().specs
     }
 
     #[must_use]
     pub const fn activity_profiles(&self) -> &RegionActivityProfiles {
-        &self.profiles
+        self.plan.activity_profiles()
     }
 
     #[allow(dead_code)]
     #[must_use]
     pub fn selected_specs(&self, decision: &EncoderSetDecision) -> Option<&[MonitorPipelineSpec]> {
-        let index = decision.selected_candidate_index()?;
-        self.sets.get(index).map(|set| set.specs.as_slice())
+        self.plan
+            .selected(decision)
+            .map(|pipelines| pipelines.specs.as_slice())
     }
 
     /// The negotiated media roster of the encoder set this decision accepted.
@@ -208,8 +295,7 @@ impl WindowsEncoderAdmissionPlan {
         &self,
         decision: &EncoderSetDecision,
     ) -> Option<&RegionMediaRoster> {
-        let index = decision.selected_candidate_index()?;
-        self.sets.get(index).map(|set| set.candidate.roster())
+        self.plan.selected_media_roster(decision)
     }
 
     #[must_use]
@@ -217,8 +303,9 @@ impl WindowsEncoderAdmissionPlan {
         &self,
         decision: &EncoderSetDecision,
     ) -> Option<&MonitorPipelineTemplate> {
-        let index = decision.selected_candidate_index()?;
-        self.sets.get(index).map(|set| &set.template)
+        self.plan
+            .selected(decision)
+            .map(|pipelines| &pipelines.template)
     }
 
     #[allow(dead_code)]
@@ -234,10 +321,7 @@ impl WindowsEncoderAdmissionPlan {
         thresholds: EncoderAdmissionThresholds,
         adapter: &A,
     ) -> Result<EncoderSetDecision, WindowsEncoderAdmissionError> {
-        let candidates = self.sets.iter().map(|set| set.candidate.clone()).collect();
-        Ok(admit_encoder_sets(
-            candidates, profiles, thresholds, adapter,
-        )?)
+        Ok(self.plan.admit(profiles, thresholds, adapter)?)
     }
 
     /// Executes production bounded child probes against a freshly resolved
@@ -256,7 +340,12 @@ impl WindowsEncoderAdmissionPlan {
             plan: self,
             inventory,
         };
-        self.admit(&self.profiles, thresholds, &adapter)
+        self.admit(self.plan.activity_profiles(), thresholds, &adapter)
+    }
+
+    #[cfg(test)]
+    fn sets(&self) -> &[arcen_media::BoundEncoderSet<PlannedPipelines>] {
+        self.plan.sets()
     }
 }
 
@@ -270,29 +359,18 @@ impl EncoderMeasurementAdapter for WindowsChildProbeAdapter<'_> {
         &self,
         request: &EncoderProbeRequest,
     ) -> Result<EncoderProbeTrace, EncoderProbeFailure> {
-        let set = self.plan.sets.get(request.candidate_index).ok_or_else(|| {
-            EncoderProbeFailure::invalid("probe candidate index is outside the Windows plan")
-        })?;
-        let spec = set
+        let payload = self.plan.plan.probe_payload(request)?;
+        let spec = payload
             .specs
             .iter()
             .find(|spec| spec.session_monitor_id == request.plan.session_monitor_id)
             .ok_or_else(|| {
                 EncoderProbeFailure::invalid("Windows probe pipeline spec is missing")
             })?;
-        let expected_binding = set
-            .candidate
-            .binding(request.plan.session_monitor_id)
-            .ok_or_else(|| EncoderProbeFailure::invalid("Windows probe binding is missing"))?;
-        if expected_binding != &request.binding_id {
-            return Err(EncoderProbeFailure::invalid(
-                "Windows probe binding differs from the planned candidate",
-            ));
-        }
         let mut resolved = crate::multi_monitor_capenc::resolve_pipeline_specs(
             std::slice::from_ref(spec),
             self.inventory,
-            &set.template,
+            &payload.template,
         )
         .map_err(|error| EncoderProbeFailure::context_open(error.to_string()))?;
         let pipeline = resolved
@@ -307,10 +385,15 @@ impl EncoderMeasurementAdapter for WindowsChildProbeAdapter<'_> {
 /// Builds measured-admission candidates from the exact Windows topology and
 /// capture planner.
 ///
-/// Candidate zero honors the operator hardware ceiling. Later candidates
-/// progressively move only non-full-color regions to exact OpenH264/YUV420
-/// plans. The operator adapter allowlist is rechecked against every stable
-/// topology binding before any candidate is returned.
+/// Which regions go to which encoder, in which order, is the shared
+/// [`plan_candidate_layouts`]: candidate zero honours the operator hardware
+/// ceiling, and later candidates progressively move only non-full-color
+/// regions to exact OpenH264/YUV420 plans. This Pier states its regions
+/// (rotation-aware footprint, even-padded stream, per-display rate and
+/// quality intent) and binds each layout to its stable `(LUID, target)`
+/// outputs and the exact per-candidate template. The operator adapter
+/// allowlist is rechecked against every stable topology binding before any
+/// candidate is returned.
 ///
 /// A host whose resolved session encoder is the OpenH264 software path
 /// (`capenc::EncoderRequest::SoftwareH264` — every host without direct NVENC)
@@ -346,9 +429,12 @@ pub fn plan_encoder_sets(
             }
         }
     }
-    let hardware_encode = match template.encoder {
-        Some(EncoderRequest::NativeNvenc) => true,
-        Some(EncoderRequest::SoftwareH264) => false,
+    let hardware = match template.encoder {
+        Some(EncoderRequest::NativeNvenc) => HardwareEncoder::Present {
+            backend: EncoderBackend::NativeNvenc,
+            ceiling: hardware_context_ceiling,
+        },
+        Some(EncoderRequest::SoftwareH264) => HardwareEncoder::None,
         // AV1 is never parsed here, and Media Foundation hardware (Alpha) is
         // single-display only: `prepare_multi_monitor_media` maps it to
         // OpenH264 before planning.
@@ -361,227 +447,176 @@ pub fn plan_encoder_sets(
             return Err(WindowsEncoderAdmissionError::ConcreteEncoderRequired);
         }
     };
-
-    let monitor_count = topology.monitors.len();
-    let hardware_max = if hardware_encode {
-        hardware_context_ceiling
-            .map_or(monitor_count, usize::from)
-            .min(monitor_count)
-    } else {
-        0
-    };
-    let full_color_required = topology
+    let regions = topology
         .monitors
         .iter()
-        .filter(|monitor| quality_intent(monitor, quality_intents).is_full_color())
-        .count();
-    if full_color_required > hardware_max {
-        return Err(
-            WindowsEncoderAdmissionError::FullColorExceedsHardwareCeiling {
-                required: full_color_required,
-                ceiling: hardware_max,
-            },
-        );
-    }
-    // `allow_software_fallback` is the operator's permission to *give up*
-    // hardware sessions this host actually has. A host with no hardware
-    // encoder never had any to give up, so its single all-software set is not
-    // a fallback and does not consult that permission.
-    if hardware_encode && monitor_count > hardware_max && !allow_software_fallback {
-        return Err(WindowsEncoderAdmissionError::SoftwareFallbackDisabled {
-            requested: monitor_count,
-            ceiling: hardware_max,
-        });
-    }
-
-    let hardware_counts = if hardware_encode && allow_software_fallback {
-        (full_color_required..=hardware_max)
-            .rev()
-            .collect::<Vec<_>>()
-    } else {
-        vec![hardware_max]
-    };
-    let codec_templates = adaptive_codec_templates(topology, template);
-    let mut sets = Vec::with_capacity(hardware_counts.len() * codec_templates.len());
-    // Exhaust same-GPU codec options before moving any region to OpenH264.
-    for hardware_count in hardware_counts {
-        for codec_template in &codec_templates {
-            let specs = match specs_for_hardware_count(
-                topology,
-                codec_template,
-                quality_intents,
-                hardware_count,
-            ) {
-                Ok(specs) => specs,
-                Err(WindowsEncoderAdmissionError::SoftwareGeometryUnsupported { .. })
-                    if !sets.is_empty() =>
-                {
-                    // A lower-hardware fallback is optional once a stronger
-                    // candidate exists. Do not invalidate the usable all-NVENC
-                    // or mixed candidate merely because an additional
-                    // OpenH264 degradation cannot represent a large monitor.
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let candidate = candidate_from_specs(topology, codec_template, &specs)?;
-            sets.push(PlannedEncoderSet {
-                candidate,
-                specs,
-                template: codec_template.clone(),
-            });
-        }
-    }
-    let profiles = activity_profiles(topology, quality_intents, &sets)?;
-    Ok(WindowsEncoderAdmissionPlan { sets, profiles })
-}
-
-/// Uniform whole-roster codec candidates for an adaptive NVENC roster. A
-/// codec that cannot encode the largest monitor is no candidate; past
-/// H.264's ceiling the roster climbs to a codec the Deck decodes
-/// (`adaptive_codec_ladder_for_size`).
-fn adaptive_codec_templates(
-    topology: &WindowsTopologyPlan,
-    template: &MonitorPipelineTemplate,
-) -> Vec<MonitorPipelineTemplate> {
-    if template.encoder != Some(EncoderRequest::NativeNvenc)
-        || template.video_selection
-            != arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance
-    {
-        return vec![template.clone()];
-    }
-    let sizes = topology
-        .monitors
-        .iter()
-        .map(|monitor| (monitor.width, monitor.height));
-    adaptive_roster_codec_ladder(
-        crate::capenc::media_codec(template.codec),
-        EncoderBackend::NativeNvenc,
-        sizes,
-        template.client_video,
-    )
-    .iter()
-    .map(|codec| {
-        let mut candidate = template.clone();
-        candidate.codec = crate::capenc::protocol_codec(*codec);
-        candidate.chroma = ChromaSubsampling::Yuv420;
-        if *codec == MediaVideoCodec::H264 {
-            candidate.bit_depth = arcen_media::BitDepth::Eight;
-        }
-        candidate
-    })
-    .collect()
-}
-
-fn activity_profiles(
-    topology: &WindowsTopologyPlan,
-    quality_intents: &BTreeMap<String, MonitorQualityIntentMsg>,
-    sets: &[PlannedEncoderSet],
-) -> Result<RegionActivityProfiles, WindowsEncoderAdmissionError> {
-    let generation = RegionGeneration::new(topology.generation.get())?;
-    let mut profiles = Vec::with_capacity(topology.monitors.len());
-    for monitor in &topology.monitors {
-        let full_color = quality_intent(monitor, quality_intents).is_full_color();
-        let active = monitor.primary || full_color;
-        let target_fps = if active {
-            sets.iter()
-                .filter_map(|set| {
-                    set.candidate
-                        .roster()
-                        .plan(monitor.session_monitor_id)
-                        .map(|plan| plan.fps)
-                })
-                .min()
-                .ok_or(WindowsEncoderAdmissionError::MissingPipelineSpec {
-                    monitor_id: monitor.session_monitor_id.get(),
-                })?
-        } else {
-            1
-        };
-        profiles.push(RegionActivityProfile {
+        .map(|monitor| CandidateRegion {
             session_monitor_id: monitor.session_monitor_id,
-            region_generation: generation,
-            region_id: RegionId::new(u32::from(monitor.session_monitor_id.get()))?,
-            activity_class: if active {
-                ActivityClass::FullMotion
-            } else {
-                ActivityClass::Idle
+            primary: monitor.primary,
+            quality_intent: quality_intent(monitor, quality_intents),
+            footprint: (monitor.width, monitor.height),
+            // The pipeline encodes the stream, which pads an odd desktop to
+            // even (#499).
+            stream: monitor.stream_size(),
+            fps: template.fps_for(monitor.session_monitor_id),
+        })
+        .collect::<Vec<_>>();
+    let policy = CandidatePolicy {
+        hardware,
+        allow_software_fallback,
+        video: CandidateVideo {
+            codec: media_codec(template.codec),
+            chroma: media_chroma(template.chroma),
+            bit_depth: template.bit_depth,
+        },
+        codec_choice: if template.encoder == Some(EncoderRequest::NativeNvenc)
+            && template.video_selection
+                == arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance
+        {
+            CodecChoice::AdaptiveRoster {
+                client: template.client_video,
+            }
+        } else {
+            CodecChoice::Exact
+        },
+        range: template.color_range,
+        matrix: template.color_matrix,
+        primaries: template.color_primaries,
+        transfer: template.transfer,
+        epoch: MediaStreamEpoch::new(topology.generation.get())?,
+        compat: CandidateCompat::SHARED,
+    };
+
+    let layouts = plan_candidate_layouts(&regions, &policy)?;
+    let mut sets = Vec::with_capacity(layouts.len());
+    for layout in &layouts {
+        let mut codec_template = template.clone();
+        codec_template.codec = crate::capenc::protocol_codec(layout.video.codec);
+        codec_template.chroma = protocol_chroma(layout.video.chroma);
+        codec_template.bit_depth = layout.video.bit_depth;
+        let mut specs = build_pipeline_specs(topology)?;
+        for (spec, assignment) in specs.iter_mut().zip(&layout.regions) {
+            let encoder = match assignment.plan.backend {
+                EncoderBackend::NativeNvenc => EncoderRequest::NativeNvenc,
+                EncoderBackend::OpenH264 => EncoderRequest::SoftwareH264,
+                _ => {
+                    return Err(WindowsEncoderAdmissionError::NonConcreteEncoder {
+                        monitor_id: assignment.plan.session_monitor_id.get(),
+                    });
+                }
+            };
+            spec.set_media_policy(
+                encoder,
+                crate::capenc::protocol_codec(assignment.plan.video.codec),
+                protocol_chroma(assignment.plan.video.chroma),
+            );
+            spec.chroma_reason = assignment
+                .chroma_refusal
+                .map(arcen_media::DisplayChromaRefusal::token);
+        }
+        let candidate = candidate_from_layout(topology, layout, &specs)?;
+        sets.push((
+            candidate,
+            PlannedPipelines {
+                specs,
+                template: codec_template,
             },
-            dirty_ratio: if active {
-                DirtyRatio::FULL
-            } else {
-                DirtyRatio::ZERO
-            },
-            target_fps,
-            priority: if full_color {
-                RegionAdmissionPriority::FullColorRequired
-            } else {
-                RegionAdmissionPriority::Standard
-            },
-        });
+        ));
     }
-    Ok(RegionActivityProfiles::new(profiles)?)
+    let regions = topology.monitors.iter().map(|monitor| WorkloadRegion {
+        session_monitor_id: monitor.session_monitor_id,
+        primary: monitor.primary,
+        full_color: quality_intent(monitor, quality_intents).is_full_color(),
+    });
+    let plan = BoundEncoderPlan::with_default_workload(sets, topology.generation.get(), regions)?;
+    Ok(WindowsEncoderAdmissionPlan { plan })
 }
 
-pub fn emit_admission_telemetry(decision: &EncoderSetDecision) {
-    for attempt in decision.attempts() {
-        match &attempt.outcome {
-            EncoderSetAttemptOutcome::Passed(measurements)
-            | EncoderSetAttemptOutcome::ThresholdFailed { measurements, .. } => {
-                tracing::info!(
-                    candidate = attempt.candidate_index,
-                    passed = attempt.outcome.passed(),
-                    p50_encode_ms = ?measurements.p50_encode_latency.as_millis(),
-                    p95_encode_ms = ?measurements.p95_encode_latency.as_millis(),
-                    p50_queue_ms = ?measurements.p50_queue_age.as_millis(),
-                    p95_queue_ms = ?measurements.p95_queue_age.as_millis(),
-                    delivered_millifps = measurements.delivered_millifps,
-                    fairness_basis_points = measurements.fairness_basis_points,
-                    "aggregate encoder admission measurement"
-                );
-                for region in &measurements.per_region {
-                    tracing::info!(
-                        candidate = attempt.candidate_index,
-                        monitor_id = region.session_monitor_id.get(),
-                        p50_encode_ms = ?region.p50_encode_latency.as_millis(),
-                        p95_encode_ms = ?region.p95_encode_latency.as_millis(),
-                        p50_queue_ms = ?region.p50_queue_age.as_millis(),
-                        p95_queue_ms = ?region.p95_queue_age.as_millis(),
-                        delivered_millifps = region.delivered_millifps,
-                        delivery_ratio_basis_points = region.delivery_ratio_basis_points,
-                        "region encoder admission measurement"
-                    );
-                }
-            }
-            EncoderSetAttemptOutcome::ProbeFailed { failures } => {
-                tracing::warn!(
-                    candidate = attempt.candidate_index,
-                    failures = failures.len(),
-                    detail = ?failures,
-                    "aggregate encoder admission probe failed"
-                );
-            }
-        }
-        if let EncoderSetAttemptOutcome::ThresholdFailed { violations, .. } = &attempt.outcome {
-            tracing::warn!(
-                candidate = attempt.candidate_index,
-                violations = ?violations,
-                "aggregate encoder admission candidate did not keep up"
-            );
-        }
-    }
-    tracing::info!(
-        decision = match decision {
-            EncoderSetDecision::Accept { .. } => "accept",
-            EncoderSetDecision::Reassign { .. } => "reassign",
-            EncoderSetDecision::StepDown { .. } => "step_down",
-            EncoderSetDecision::Reject { .. } => "reject",
+/// The session's multi-monitor encoder, as [`plan_encoder_sets`] will be
+/// given it, for [`preflight_created_displays`].
+#[derive(Clone, Copy, Debug)]
+pub struct PreflightEncoder {
+    /// The resolved multi-monitor encoder: `NativeNvenc` or `SoftwareH264`.
+    pub encoder: EncoderRequest,
+    /// The session's codec, kept exactly unless `video_selection` lets an
+    /// adaptive roster choose.
+    pub codec: VideoCodec,
+    pub video_selection: arcen_protocol::messages::VideoSelectionIntent,
+    pub client_video: Option<arcen_protocol::messages::ClientVideoCapabilitiesMsg>,
+    pub hardware_context_ceiling: Option<u8>,
+    pub allow_software_fallback: bool,
+}
+
+/// What planning would refuse for candidate zero on the displays a provider
+/// is about to create for the Deck (NVIDIA headless, IddCx), checked before
+/// it creates any, as the Linux Pier checks its committed layout before any
+/// Xorg starts: the shared [`preflight_candidate_zero`] on the requested
+/// sizes, in the order and with the session monitor ids the topology plan
+/// gives them, and the NVENC codec [`plan_encoder_sets`] asks of them first.
+/// A display the session's exact codec cannot encode is refused with the
+/// same codec-and-size reason planning gives, and no display is changed.
+///
+/// # Errors
+///
+/// The refusal [`plan_encoder_sets`] would return for candidate zero.
+pub fn preflight_created_displays(
+    requested: &[arcen_protocol::messages::RequestedMonitorDescriptorMsg],
+    session: &PreflightEncoder,
+) -> Result<(), WindowsEncoderAdmissionError> {
+    let regions = requested
+        .iter()
+        .enumerate()
+        .map(|(index, monitor)| {
+            let raw_id =
+                u16::try_from(index + 1).map_err(|_| MediaContractError::CoordinateOverflow)?;
+            let (width, height) = (monitor.width_px, monitor.height_px);
+            Ok(CandidateRegion {
+                session_monitor_id: arcen_media::SessionMonitorId::new(raw_id)?,
+                primary: monitor.is_primary,
+                quality_intent: monitor.quality_intent,
+                footprint: (width, height),
+                stream: arcen_media::StreamPadding::to_even(width, height).padded(width, height),
+                fps: 1,
+            })
+        })
+        .collect::<Result<Vec<_>, MediaContractError>>()?;
+    let hardware = match session.encoder {
+        EncoderRequest::NativeNvenc => HardwareEncoder::Present {
+            backend: EncoderBackend::NativeNvenc,
+            ceiling: session.hardware_context_ceiling,
         },
-        selected_candidate = ?decision.selected_candidate_index(),
-        admitted_fps = decision.fps_stepdown().map(|step| step.admitted_fps),
-        requested_fps = decision.fps_stepdown().map(|step| step.requested_fps),
-        "aggregate encoder admission decision"
-    );
+        EncoderRequest::SoftwareH264 => HardwareEncoder::None,
+        EncoderRequest::Auto
+        | EncoderRequest::MediaFoundationHardware
+        | EncoderRequest::SoftwareAv1 => {
+            return Err(WindowsEncoderAdmissionError::ConcreteEncoderRequired);
+        }
+    };
+    let hardware_codec = matches!(hardware, HardwareEncoder::Present { .. }).then(|| {
+        let choice = if session.video_selection
+            == arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance
+        {
+            CodecChoice::AdaptiveRoster {
+                client: session.client_video,
+            }
+        } else {
+            CodecChoice::Exact
+        };
+        candidate_zero_codec(
+            &regions,
+            EncoderBackend::NativeNvenc,
+            media_codec(session.codec),
+            choice,
+        )
+    });
+    preflight_candidate_zero(
+        &regions,
+        hardware,
+        session.allow_software_fallback,
+        &CandidateCompat::SHARED,
+        hardware_codec,
+    )
+    .map_err(|error| CandidatePlanError::from(error).into())
 }
 
 trait QualityIntentExt {
@@ -604,110 +639,15 @@ fn quality_intent(
         .unwrap_or_default()
 }
 
-fn specs_for_hardware_count(
+/// Binds one shared candidate layout to this topology's stable outputs.
+fn candidate_from_layout(
     topology: &WindowsTopologyPlan,
-    template: &MonitorPipelineTemplate,
-    quality_intents: &BTreeMap<String, MonitorQualityIntentMsg>,
-    hardware_count: usize,
-) -> Result<Vec<MonitorPipelineSpec>, WindowsEncoderAdmissionError> {
-    let mut specs = build_pipeline_specs(topology)?;
-    let mut priority = topology.monitors.iter().enumerate().collect::<Vec<_>>();
-    priority.sort_by_key(|(index, monitor)| {
-        let intent = quality_intent(monitor, quality_intents);
-        let requires_hardware = intent.is_full_color() || !software_stream_supported(monitor);
-        (
-            !requires_hardware,
-            !intent.is_full_color(),
-            !monitor.primary,
-            std::cmp::Reverse(u64::from(monitor.width) * u64::from(monitor.height)),
-            *index,
-        )
-    });
-    let hardware_ids = priority
-        .into_iter()
-        .take(hardware_count)
-        .map(|(_, monitor)| monitor.session_monitor_id)
-        .collect::<BTreeSet<_>>();
-
-    for (monitor, spec) in topology.monitors.iter().zip(&mut specs) {
-        let intent = quality_intent(monitor, quality_intents);
-        if hardware_ids.contains(&monitor.session_monitor_id) {
-            if intent.is_full_color() && template.chroma != ChromaSubsampling::Yuv444 {
-                return Err(WindowsEncoderAdmissionError::FullColorRequiresYuv444 {
-                    monitor_id: monitor.session_monitor_id.get(),
-                });
-            }
-            // Grading and HDR are 4:4:4 on every display: a display sent as
-            // 4:2:0 there is refused, served 4:4:4, and says why.
-            let served = arcen_media::region_chroma(
-                intent,
-                media_chroma(template.chroma),
-                template.bit_depth,
-            );
-            spec.set_media_policy(
-                EncoderRequest::NativeNvenc,
-                template.codec,
-                protocol_chroma(served.chroma),
-            );
-            spec.chroma_reason = served.refusal.map(arcen_media::DisplayChromaRefusal::token);
-            continue;
-        }
-        if intent.is_full_color() {
-            return Err(
-                WindowsEncoderAdmissionError::FullColorExceedsHardwareCeiling {
-                    required: 1,
-                    ceiling: hardware_count,
-                },
-            );
-        }
-        if !software_stream_supported(monitor) {
-            let (width, height) = monitor.stream_size();
-            return Err(WindowsEncoderAdmissionError::SoftwareGeometryUnsupported {
-                monitor_id: monitor.session_monitor_id.get(),
-                width,
-                height,
-            });
-        }
-        spec.set_media_policy(
-            EncoderRequest::SoftwareH264,
-            VideoCodec::H264,
-            ChromaSubsampling::Yuv420,
-        );
-    }
-    Ok(specs)
-}
-
-/// Whether OpenH264 encodes this monitor's stream: its desktop padded to
-/// even ([`WindowsMonitorPlan::stream_size`], #499), never the odd desktop
-/// itself.
-///
-/// [`WindowsMonitorPlan::stream_size`]: arcen_outputs::windows_topology::WindowsMonitorPlan::stream_size
-fn software_stream_supported(
-    monitor: &arcen_outputs::windows_topology::WindowsMonitorPlan,
-) -> bool {
-    let (width, height) = monitor.stream_size();
-    software_geometry_supported(width, height)
-}
-
-fn software_geometry_supported(width: u32, height: u32) -> bool {
-    let limits = EncoderBackend::OpenH264.contract();
-    width != 0
-        && height != 0
-        && width <= limits.max_width
-        && height <= limits.max_height
-        && width.is_multiple_of(2)
-        && height.is_multiple_of(2)
-}
-
-fn candidate_from_specs(
-    topology: &WindowsTopologyPlan,
-    template: &MonitorPipelineTemplate,
+    layout: &CandidateLayout,
     specs: &[MonitorPipelineSpec],
 ) -> Result<EncoderSetCandidate, WindowsEncoderAdmissionError> {
-    let epoch = MediaStreamEpoch::new(topology.generation.get())?;
     let mut plans = Vec::with_capacity(topology.monitors.len());
     let mut bindings = Vec::with_capacity(topology.monitors.len());
-    for monitor in &topology.monitors {
+    for (monitor, assignment) in topology.monitors.iter().zip(&layout.regions) {
         let spec = specs
             .iter()
             .find(|spec| spec.session_monitor_id == monitor.session_monitor_id)
@@ -717,57 +657,14 @@ fn candidate_from_specs(
         // The pipeline encodes the stream, which pads an odd desktop to even
         // (#499); comparing it with the desktop refused every display a line
         // short (#605).
-        if (spec.width, spec.height) != monitor.stream_size() {
+        if (spec.width, spec.height) != monitor.stream_size()
+            || (spec.width, spec.height) != (assignment.plan.width, assignment.plan.height)
+        {
             return Err(WindowsEncoderAdmissionError::PipelineGeometryMismatch {
                 monitor_id: monitor.session_monitor_id.get(),
             });
         }
-        let (backend, codec, chroma) = match (spec.encoder, spec.codec, spec.chroma) {
-            (Some(EncoderRequest::NativeNvenc), Some(codec), Some(chroma)) => {
-                (EncoderBackend::NativeNvenc, codec, chroma)
-            }
-            (Some(EncoderRequest::SoftwareH264), Some(codec), Some(chroma)) => {
-                (EncoderBackend::OpenH264, codec, chroma)
-            }
-            _ => {
-                return Err(WindowsEncoderAdmissionError::NonConcreteEncoder {
-                    monitor_id: monitor.session_monitor_id.get(),
-                });
-            }
-        };
-        let software = backend == EncoderBackend::OpenH264;
-        let fps = if software {
-            template
-                .fps_for(monitor.session_monitor_id)
-                .min(EncoderBackend::OpenH264.contract().max_fps)
-        } else {
-            template.fps_for(monitor.session_monitor_id)
-        };
-        plans.push(RegionMediaPlan::new(
-            monitor.session_monitor_id,
-            epoch,
-            backend,
-            VideoConfiguration {
-                codec: media_codec(codec),
-                chroma: media_chroma(chroma),
-                bit_depth: if software {
-                    arcen_media::BitDepth::Eight
-                } else {
-                    template.bit_depth
-                },
-                range: template.color_range,
-                matrix: if software && template.color_matrix.is_identity() {
-                    arcen_media::ColorMatrix::Bt709
-                } else {
-                    template.color_matrix
-                },
-                ..VideoConfiguration::legacy_h264()
-            },
-            spec.width,
-            spec.height,
-            fps,
-            BitrateBudgetKbps::nominal_for_geometry(spec.width, spec.height, fps),
-        )?);
+        plans.push(assignment.plan);
         bindings.push(RegionEncoderBinding {
             session_monitor_id: monitor.session_monitor_id,
             binding_id: EncoderBindingId::new(format!(
@@ -775,7 +672,7 @@ fn candidate_from_specs(
                 monitor.adapter_luid.high_part,
                 monitor.adapter_luid.low_part,
                 monitor.target_id,
-                backend.ready_token()
+                assignment.plan.backend.ready_token()
             ))?,
         });
     }
@@ -814,14 +711,16 @@ mod tests {
     use std::time::Duration;
 
     use arcen_media::{
-        BitDepth, ColorMatrix, ColorRange, EncoderProbeSample, LogicalPoint, LogicalRect,
-        LogicalSize, Rotation, Scale120, SessionMonitorId, TopologyGeneration,
+        ActivityClass, BitDepth, ColorMatrix, ColorRange, DirtyRatio, EncoderProbeSample,
+        LogicalPoint, LogicalRect, LogicalSize, RegionAdmissionPriority, Rotation, Scale120,
+        SessionMonitorId, TopologyGeneration,
     };
     use arcen_protocol::messages::CursorMode;
     use arcen_telemetry::CorrelationId;
 
     use super::*;
     use crate::nvapi::AdapterLuid;
+    use arcen_media::EncoderSetAttemptOutcome;
     use arcen_outputs::windows_topology::WindowsMonitorPlan;
 
     fn sid(value: u16) -> SessionMonitorId {
@@ -977,7 +876,7 @@ mod tests {
             false,
         )
         .expect("plan");
-        let specs = &plan.sets[0].specs;
+        let specs = &plan.sets()[0].payload.specs;
         assert!(specs
             .iter()
             .all(|spec| spec.chroma == Some(ChromaSubsampling::Yuv444)));
@@ -997,10 +896,10 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(
-            eight_bit.sets[0].specs[0].chroma,
+            eight_bit.sets()[0].payload.specs[0].chroma,
             Some(ChromaSubsampling::Yuv420)
         );
-        assert_eq!(eight_bit.sets[0].specs[0].chroma_reason, None);
+        assert_eq!(eight_bit.sets()[0].payload.specs[0].chroma_reason, None);
     }
 
     // #605: a display whose own mode is a line short (a dummy plug's
@@ -1035,15 +934,20 @@ mod tests {
                 fallback,
             )
             .expect("a line-short display is admitted");
-            let set = plan.sets.last().expect("a candidate");
+            let set = plan.sets().last().expect("a candidate");
             let spec = set
+                .payload
                 .specs
                 .iter()
                 .find(|spec| spec.session_monitor_id == sid(2))
                 .expect("spec");
             assert_eq!((spec.width, spec.height), (1_920, 1_080));
             if fallback {
-                assert!(set.specs.iter().any(|spec| spec.encoder == Some(encoder)));
+                assert!(set
+                    .payload
+                    .specs
+                    .iter()
+                    .any(|spec| spec.encoder == Some(encoder)));
             }
         }
     }
@@ -1061,15 +965,15 @@ mod tests {
         .expect("plan");
         assert_eq!(plan.candidate_count(), 2);
         assert_eq!(
-            plan.sets[1].specs[0].encoder,
+            plan.sets()[1].payload.specs[0].encoder,
             Some(EncoderRequest::SoftwareH264)
         );
         assert_eq!(
-            plan.sets[1].specs[1].encoder,
+            plan.sets()[1].payload.specs[1].encoder,
             Some(EncoderRequest::NativeNvenc)
         );
         assert_eq!(
-            plan.sets[1].specs[1].chroma,
+            plan.sets()[1].payload.specs[1].chroma,
             Some(ChromaSubsampling::Yuv444)
         );
     }
@@ -1103,7 +1007,7 @@ mod tests {
             true,
         )
         .expect("plan");
-        let binding = plan.sets[0]
+        let binding = plan.sets()[0]
             .candidate
             .binding(sid(2))
             .expect("binding")
@@ -1276,15 +1180,15 @@ mod tests {
 
         assert_eq!(plan.candidate_count(), 1);
         assert_eq!(
-            plan.sets[0].specs[0].encoder,
+            plan.sets()[0].payload.specs[0].encoder,
             Some(EncoderRequest::SoftwareH264)
         );
         assert_eq!(
-            plan.sets[0].specs[1].encoder,
+            plan.sets()[0].payload.specs[1].encoder,
             Some(EncoderRequest::NativeNvenc)
         );
         assert_eq!(
-            plan.sets[0].specs[2].encoder,
+            plan.sets()[0].payload.specs[2].encoder,
             Some(EncoderRequest::NativeNvenc)
         );
     }
@@ -1305,12 +1209,12 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(plan.candidate_count(), 1);
-        for spec in &plan.sets[0].specs {
+        for spec in &plan.sets()[0].payload.specs {
             assert_eq!(spec.encoder, Some(EncoderRequest::SoftwareH264));
             assert_eq!(spec.codec, Some(VideoCodec::H264));
             assert_eq!(spec.chroma, Some(ChromaSubsampling::Yuv420));
         }
-        let roster = plan.sets[0].candidate.roster();
+        let roster = plan.sets()[0].candidate.roster();
         for id in [sid(1), sid(2)] {
             assert_eq!(
                 roster.plan(id).expect("region plan").backend,
@@ -1336,12 +1240,13 @@ mod tests {
         assert!(
             matches!(
                 error,
-                WindowsEncoderAdmissionError::FullColorExceedsHardwareCeiling {
-                    required: 1,
-                    ceiling: 0,
-                }
+                WindowsEncoderAdmissionError::FullColorRequiresHardwareEncoder { .. }
             ),
             "unexpected error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("ceiling"),
+            "a host without hardware encode has no ceiling to name: {error}"
         );
     }
 
@@ -1362,7 +1267,7 @@ mod tests {
             .expect("plan");
             assert_eq!(plan.candidate_count(), 1);
             assert_eq!(
-                plan.sets[0].specs[0].encoder,
+                plan.sets()[0].payload.specs[0].encoder,
                 Some(EncoderRequest::SoftwareH264)
             );
         }
@@ -1421,11 +1326,11 @@ mod tests {
         .expect("plan");
         assert_eq!(plan.candidate_count(), 3);
         assert_eq!(
-            plan.sets[0].specs[0].encoder,
+            plan.sets()[0].payload.specs[0].encoder,
             Some(EncoderRequest::NativeNvenc)
         );
         assert_eq!(
-            plan.sets[2].specs[0].encoder,
+            plan.sets()[2].payload.specs[0].encoder,
             Some(EncoderRequest::SoftwareH264)
         );
     }
@@ -1445,10 +1350,11 @@ mod tests {
         )
         .expect("plan");
         let software_set = plan
-            .sets
+            .sets()
             .iter()
             .find(|set| {
-                set.specs
+                set.payload
+                    .specs
                     .iter()
                     .any(|spec| spec.encoder == Some(EncoderRequest::SoftwareH264))
             })
@@ -1480,19 +1386,20 @@ mod tests {
         .expect("adaptive plan");
         assert_eq!(plan.candidate_count(), 3);
         assert_eq!(
-            plan.sets
+            plan.sets()
                 .iter()
-                .map(|set| set.template.codec)
+                .map(|set| set.payload.template.codec)
                 .collect::<Vec<_>>(),
             [VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264]
         );
-        for set in &plan.sets {
+        for set in plan.sets() {
             assert!(set
+                .payload
                 .specs
                 .iter()
-                .all(|spec| spec.codec == Some(set.template.codec)));
+                .all(|spec| spec.codec == Some(set.payload.template.codec)));
         }
-        assert_eq!(plan.sets[2].template.bit_depth, BitDepth::Eight);
+        assert_eq!(plan.sets()[2].payload.template.bit_depth, BitDepth::Eight);
     }
 
     #[test]
@@ -1516,5 +1423,635 @@ mod tests {
         assert!(plan.candidate_count() <= arcen_media::MAX_ENCODER_SET_CANDIDATES);
         plan.admit(plan.activity_profiles(), thresholds(), &StallPrimaryAdapter)
             .expect("the shared admission bound must accept the generated candidate roster");
+    }
+
+    /// v0.23.2 characterisation (#627 step 1): what this planner produces
+    /// today, pinned as small tables before any of it moves to shared code.
+    /// The same scenario names appear in the Linux planner's tests; a row
+    /// marked `DIVERGENCE n` is where the two Piers differ today on the same
+    /// input, numbered as in #627's "Differences to decide explicitly".
+    /// They are pinned as they are, not smoothed over.
+    mod characterisation {
+        use arcen_media::RegionMediaPlan;
+
+        use super::*;
+
+        /// `id backend codec chroma depth range matrix WxH@fps budget`.
+        fn region(plan: &RegionMediaPlan) -> String {
+            let video = plan.video;
+            format!(
+                "{} {} {} {:?} {:?} {:?} {:?} {}x{}@{} {}",
+                plan.session_monitor_id.get(),
+                plan.backend.ready_token(),
+                video.codec.token(),
+                video.chroma,
+                video.bit_depth,
+                video.range,
+                video.matrix,
+                plan.width,
+                plan.height,
+                plan.fps,
+                plan.bitrate_budget.get(),
+            )
+        }
+
+        /// Every candidate set in order, one row per region.
+        fn sets(plan: &WindowsEncoderAdmissionPlan) -> Vec<Vec<String>> {
+            plan.sets()
+                .iter()
+                .map(|set| set.candidate.roster().plans().iter().map(region).collect())
+                .collect()
+        }
+
+        /// `id class target_fps priority`.
+        fn workload(plan: &WindowsEncoderAdmissionPlan) -> Vec<String> {
+            plan.activity_profiles()
+                .profiles()
+                .iter()
+                .map(|profile| {
+                    format!(
+                        "{} {:?} {} {:?}",
+                        profile.session_monitor_id.get(),
+                        profile.activity_class,
+                        profile.target_fps,
+                        profile.priority
+                    )
+                })
+                .collect()
+        }
+
+        /// The native launch payload: `id luid target encoder codec chroma
+        /// reason WxH`.
+        fn payload(specs: &[MonitorPipelineSpec]) -> Vec<String> {
+            specs
+                .iter()
+                .map(|spec| {
+                    format!(
+                        "{} luid={:08x}:{:08x} target={} {:?} {:?} {:?} reason={:?} {}x{}",
+                        spec.session_monitor_id.get(),
+                        spec.adapter_luid.high_part,
+                        spec.adapter_luid.low_part,
+                        spec.target_id,
+                        spec.encoder.expect("encoder"),
+                        spec.codec.expect("codec"),
+                        spec.chroma.expect("chroma"),
+                        spec.chroma_reason,
+                        spec.width,
+                        spec.height,
+                    )
+                })
+                .collect()
+        }
+
+        struct PassAdapter;
+
+        impl EncoderMeasurementAdapter for PassAdapter {
+            fn measure(
+                &self,
+                request: &EncoderProbeRequest,
+            ) -> Result<EncoderProbeTrace, EncoderProbeFailure> {
+                Ok(EncoderProbeTrace {
+                    elapsed: request.measurement_window,
+                    samples: request
+                        .sample_frames
+                        .iter()
+                        .map(|frame| EncoderProbeSample {
+                            sequence: frame.sequence,
+                            kind: frame.kind,
+                            queue_age: Duration::from_millis(1),
+                            encode_latency: Duration::from_millis(5),
+                            delivered: true,
+                        })
+                        .collect(),
+                })
+            }
+        }
+
+        /// `kind selected=n passed=[..]` after measuring with `adapter`.
+        fn decide<A: EncoderMeasurementAdapter>(
+            plan: &WindowsEncoderAdmissionPlan,
+            adapter: &A,
+        ) -> (String, EncoderSetDecision) {
+            let decision = plan
+                .admit(plan.activity_profiles(), thresholds(), adapter)
+                .expect("decision");
+            let kind = match decision {
+                EncoderSetDecision::Accept { .. } => "accept",
+                EncoderSetDecision::Reassign { .. } => "reassign",
+                EncoderSetDecision::StepDown { .. } => "step_down",
+                EncoderSetDecision::Reject { .. } => "reject",
+            };
+            let passed = decision
+                .attempts()
+                .iter()
+                .map(|attempt| attempt.outcome.passed())
+                .collect::<Vec<_>>();
+            (
+                format!(
+                    "{kind} selected={:?} passed={passed:?}",
+                    decision.selected_candidate_index()
+                ),
+                decision,
+            )
+        }
+
+        fn standard(
+            id: u16,
+            target_id: u32,
+            primary: bool,
+            width: u32,
+            height: u32,
+        ) -> WindowsMonitorPlan {
+            let mut monitor = monitor(id, target_id, primary, "Approved GPU");
+            monitor.width = width;
+            monitor.height = height;
+            monitor.mode_width = width;
+            monitor.mode_height = height;
+            monitor
+        }
+
+        fn layout(monitors: Vec<WindowsMonitorPlan>) -> WindowsTopologyPlan {
+            WindowsTopologyPlan {
+                generation: TopologyGeneration::new(7).expect("generation"),
+                desktop_x: 0,
+                desktop_y: 0,
+                desktop_width: monitors.iter().map(|monitor| monitor.width).sum(),
+                desktop_height: monitors
+                    .iter()
+                    .map(|monitor| monitor.height)
+                    .max()
+                    .unwrap_or(0),
+                monitors,
+                requires_custom_timing: false,
+            }
+        }
+
+        fn two_standard() -> WindowsTopologyPlan {
+            layout(vec![
+                standard(1, 3, true, 1_920, 1_080),
+                standard(2, 7, false, 1_920, 1_080),
+            ])
+        }
+
+        /// Exact NVENC HEVC 4:4:4, limited BT.709, at `depth`.
+        fn exact_hevc_444(depth: BitDepth) -> MonitorPipelineTemplate {
+            let mut template = template();
+            template.bit_depth = depth;
+            template
+        }
+
+        fn plan(
+            topology: &WindowsTopologyPlan,
+            template: &MonitorPipelineTemplate,
+            intents: &BTreeMap<String, MonitorQualityIntentMsg>,
+            ceiling: Option<u8>,
+            fallback: bool,
+        ) -> Result<WindowsEncoderAdmissionPlan, WindowsEncoderAdmissionError> {
+            plan_encoder_sets(
+                topology,
+                template,
+                intents,
+                &["approved gpu".to_owned()],
+                ceiling,
+                fallback,
+            )
+        }
+
+        fn rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|set| set.iter().map(|row| (*row).to_owned()).collect())
+                .collect()
+        }
+
+        #[test]
+        fn mixed_intents_exact_hevc_444_eight_bit() {
+            let plan = plan(
+                &two_standard(),
+                &exact_hevc_444(BitDepth::Eight),
+                &intents(),
+                None,
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[
+                    &[
+                        "1 native-nvenc h265 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                        "2 native-nvenc h265 Yuv444 Eight Limited Bt709 1920x1080@60 6220",
+                    ],
+                    // DIVERGENCE 6: Windows keeps OpenH264's 60 FPS on a
+                    // reassigned software region; Linux caps it at 30.
+                    &[
+                        "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                        "2 native-nvenc h265 Yuv444 Eight Limited Bt709 1920x1080@60 6220",
+                    ],
+                ])
+            );
+            // DIVERGENCE 6, as workload: 60 here, 30 on Linux.
+            assert_eq!(
+                workload(&plan),
+                [
+                    "1 FullMotion 60 Standard",
+                    "2 FullMotion 60 FullColorRequired"
+                ]
+            );
+
+            let (trace, decision) = decide(&plan, &PassAdapter);
+            assert_eq!(trace, "accept selected=Some(0) passed=[true]");
+            assert_eq!(
+                payload(plan.selected_specs(&decision).expect("specs")),
+                [
+                    "1 luid=50607080:10203040 target=3 NativeNvenc H265 Yuv420 reason=None 1920x1080",
+                    "2 luid=50607080:10203040 target=7 NativeNvenc H265 Yuv444 reason=None 1920x1080",
+                ]
+            );
+            let (trace, decision) = decide(&plan, &StallPrimaryAdapter);
+            assert_eq!(trace, "reassign selected=Some(1) passed=[false, true]");
+            assert_eq!(
+                payload(plan.selected_specs(&decision).expect("specs")),
+                [
+                    "1 luid=50607080:10203040 target=3 SoftwareH264 H264 Yuv420 reason=None 1920x1080",
+                    "2 luid=50607080:10203040 target=7 NativeNvenc H265 Yuv444 reason=None 1920x1080",
+                ]
+            );
+            assert_eq!(
+                plan.selected_media_roster(&decision)
+                    .expect("roster")
+                    .plans()
+                    .iter()
+                    .map(region)
+                    .collect::<Vec<_>>(),
+                sets(&plan)[1]
+            );
+            assert_eq!(
+                plan.selected_template(&decision).expect("template").codec,
+                VideoCodec::H265
+            );
+        }
+
+        #[test]
+        fn grading_bandwidth_display_on_hardware() {
+            let plan = plan(
+                &two_standard(),
+                &exact_hevc_444(BitDepth::Ten),
+                &intents(),
+                None,
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[
+                    // DIVERGENCE 5, resolved in #627 step 5b: a
+                    // bandwidth-optimized display's 4:2:0 inside a ten-bit
+                    // 4:4:4 contract is refused and served 4:4:4 with a
+                    // reason, now on Linux too.
+                    &[
+                        "1 native-nvenc h265 Yuv444 Ten Limited Bt709 1920x1080@60 6220",
+                        "2 native-nvenc h265 Yuv444 Ten Limited Bt709 1920x1080@60 6220",
+                    ],
+                    &[
+                        "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                        "2 native-nvenc h265 Yuv444 Ten Limited Bt709 1920x1080@60 6220",
+                    ],
+                ])
+            );
+            assert_eq!(
+                payload(&plan.sets()[0].payload.specs),
+                [
+                    "1 luid=50607080:10203040 target=3 NativeNvenc H265 Yuv444 reason=Some(\"chroma_420_outside_full_color_contract\") 1920x1080",
+                    "2 luid=50607080:10203040 target=7 NativeNvenc H265 Yuv444 reason=None 1920x1080",
+                ]
+            );
+        }
+
+        /// DIVERGENCE 1, resolved in #627 step 5a: one hardware slot, a small
+        /// primary and a portrait secondary OpenH264 cannot encode (3840
+        /// high). The slot goes to the secondary and one set is planned, now
+        /// on Linux too.
+        #[test]
+        fn small_primary_and_portrait_secondary_on_one_slot() {
+            let mut portrait = standard(2, 7, false, 2_160, 3_840);
+            portrait.mode_width = 3_840;
+            portrait.mode_height = 2_160;
+            portrait.rotation = Rotation::Degrees90;
+            let topology = layout(vec![standard(1, 3, true, 1_512, 950), portrait]);
+            let plan = plan(
+                &topology,
+                &exact_hevc_444(BitDepth::Eight),
+                &BTreeMap::new(),
+                Some(1),
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[&[
+                    "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1512x950@60 4309",
+                    "2 native-nvenc h265 Yuv444 Eight Limited Bt709 2160x3840@60 24883",
+                ]])
+            );
+        }
+
+        #[test]
+        fn adaptive_hevc_two_standard_displays() {
+            let mut adaptive = exact_hevc_444(BitDepth::Eight);
+            adaptive.video_selection =
+                arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance;
+            let plan =
+                plan(&two_standard(), &adaptive, &BTreeMap::new(), None, true).expect("plan");
+            let nvenc = |id, codec| {
+                format!("{id} native-nvenc {codec} Yuv420 Eight Limited Bt709 1920x1080@60 6220")
+            };
+            // DIVERGENCE 6: software at 60 here, 30 on Linux.
+            let software = |id| {
+                format!("{id} openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220")
+            };
+            // Every uniform hardware codec before any software, then one
+            // region fewer on hardware per step. The last two sets are the
+            // same all-software roster, once per codec template.
+            assert_eq!(
+                sets(&plan),
+                vec![
+                    vec![nvenc(1, "h265"), nvenc(2, "h265")],
+                    vec![nvenc(1, "h264"), nvenc(2, "h264")],
+                    vec![nvenc(1, "h265"), software(2)],
+                    vec![nvenc(1, "h264"), software(2)],
+                    vec![software(1), software(2)],
+                    vec![software(1), software(2)],
+                ]
+            );
+            assert_eq!(
+                workload(&plan),
+                ["1 FullMotion 60 Standard", "2 Idle 1 Standard"]
+            );
+        }
+
+        #[test]
+        fn software_only_host() {
+            let plan = plan(
+                &two_standard(),
+                &software_template(),
+                &BTreeMap::new(),
+                None,
+                false,
+            )
+            .expect("plan");
+            // The same as Linux on this input.
+            assert_eq!(
+                sets(&plan),
+                rows(&[&[
+                    "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                    "2 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                ]])
+            );
+            assert_eq!(
+                payload(&plan.sets()[0].payload.specs),
+                [
+                    "1 luid=50607080:10203040 target=3 SoftwareH264 H264 Yuv420 reason=None 1920x1080",
+                    "2 luid=50607080:10203040 target=7 SoftwareH264 H264 Yuv420 reason=None 1920x1080",
+                ]
+            );
+        }
+
+        /// DIVERGENCE 2, resolved (GAP-077): a software-only host refuses a
+        /// full-colour display, on Windows and on Linux, as one that needs
+        /// a hardware encoder.
+        #[test]
+        fn software_only_host_with_a_full_colour_display() {
+            let intents = BTreeMap::from([(
+                "display-2".to_owned(),
+                MonitorQualityIntentMsg::FullColorRequired,
+            )]);
+            let planned = plan(&two_standard(), &software_template(), &intents, None, false);
+            assert!(
+                matches!(
+                    planned,
+                    Err(WindowsEncoderAdmissionError::FullColorRequiresHardwareEncoder { .. })
+                ),
+                "{planned:?}"
+            );
+        }
+
+        /// DIVERGENCE 4, resolved in #627 step 5a: an exact H.264 pin on a 5K
+        /// display is refused by codec and size before any probe, as on
+        /// Linux. 0.23.2 planned it and left the refusal to the encoder,
+        /// where it read as a measured capacity failure.
+        #[test]
+        fn exact_h264_on_a_5k_primary() {
+            let topology = layout(vec![
+                standard(1, 3, true, 5_120, 2_880),
+                standard(2, 7, false, 1_920, 1_080),
+            ]);
+            let mut h264 = exact_hevc_444(BitDepth::Eight);
+            h264.codec = VideoCodec::H264;
+            h264.chroma = ChromaSubsampling::Yuv420;
+            let planned = plan(&topology, &h264, &BTreeMap::new(), None, false);
+            assert!(
+                matches!(
+                    planned,
+                    Err(WindowsEncoderAdmissionError::CodecExceedsEncoder {
+                        codec: MediaVideoCodec::H264,
+                        width: 5_120,
+                        height: 2_880,
+                        max_width: 4_096,
+                        max_height: 4_096,
+                    })
+                ),
+                "{planned:?}"
+            );
+            assert_eq!(
+                planned.map(|_| ()).unwrap_err().to_string(),
+                "the requested h264 cannot encode a 5120x2880 monitor on NVENC (at most 4096x4096)"
+            );
+        }
+
+        /// A Deck display as the request names it, for
+        /// [`preflight_created_displays`].
+        fn requested(
+            id: &str,
+            primary: bool,
+            width: u32,
+            height: u32,
+        ) -> arcen_protocol::messages::RequestedMonitorDescriptorMsg {
+            arcen_protocol::messages::RequestedMonitorDescriptorMsg {
+                client_display_id: arcen_protocol::messages::ClientDisplayId::new(id.to_owned())
+                    .expect("client display id"),
+                client_monitor_id: 0,
+                x: 0,
+                y: 0,
+                width_px: width,
+                height_px: height,
+                logical_width: width,
+                logical_height: height,
+                scale: 1.0,
+                refresh_hz: 60,
+                rotation: arcen_protocol::messages::RotationMsg::Degrees0,
+                is_primary: primary,
+                name: id.to_owned(),
+                width_mm: 0.0,
+                height_mm: 0.0,
+                vendor: 0,
+                model: 0,
+                serial: 0,
+                edid: String::new(),
+                color: None,
+                safe_area_policy: arcen_protocol::messages::SafeAreaPolicyMsg::StandardFullscreen,
+                quality_intent: MonitorQualityIntentMsg::HostDefault,
+            }
+        }
+
+        /// The #708 Q-ENC-5K2 layout: a small primary beside a 5K display.
+        fn small_primary_and_5k() -> [arcen_protocol::messages::RequestedMonitorDescriptorMsg; 2] {
+            [
+                requested("primary", true, 1_280, 720),
+                requested("5k", false, 5_120, 2_880),
+            ]
+        }
+
+        fn nvenc_session(
+            codec: VideoCodec,
+            video_selection: arcen_protocol::messages::VideoSelectionIntent,
+        ) -> PreflightEncoder {
+            PreflightEncoder {
+                encoder: EncoderRequest::NativeNvenc,
+                codec,
+                video_selection,
+                client_video: None,
+                hardware_context_ceiling: Some(1),
+                allow_software_fallback: true,
+            }
+        }
+
+        /// #744: an exact H.264 session with a 5K display is refused from
+        /// the Deck's request alone, before a provider creates the display,
+        /// with the reason planning gives once it exists (and the Linux
+        /// Pier gives at sign-in).
+        #[test]
+        fn exact_h264_on_a_5k_display_is_refused_before_it_is_created() {
+            let refusal = preflight_created_displays(
+                &small_primary_and_5k(),
+                &nvenc_session(
+                    VideoCodec::H264,
+                    arcen_protocol::messages::VideoSelectionIntent::Exact,
+                ),
+            )
+            .unwrap_err();
+            assert_eq!(
+                refusal.to_string(),
+                "the requested h264 cannot encode a 5120x2880 monitor on NVENC (at most 4096x4096)"
+            );
+            let mut h264 = exact_hevc_444(BitDepth::Eight);
+            h264.codec = VideoCodec::H264;
+            h264.chroma = ChromaSubsampling::Yuv420;
+            let topology = layout(vec![
+                standard(1, 3, true, 1_280, 720),
+                standard(2, 7, false, 5_120, 2_880),
+            ]);
+            let planned = plan(&topology, &h264, &BTreeMap::new(), Some(1), true);
+            assert_eq!(
+                planned.map(|_| ()).unwrap_err().to_string(),
+                refusal.to_string()
+            );
+        }
+
+        /// #744: Auto lets the roster climb to a codec the Deck decodes that
+        /// encodes 5K, so the same layout passes, with the 5K display on
+        /// the one NVENC session and the primary on OpenH264, as planning
+        /// puts them.
+        #[test]
+        fn auto_on_a_5k_display_passes_before_it_is_created() {
+            let client = arcen_protocol::messages::ClientVideoCapabilitiesMsg {
+                h264: true,
+                h265: true,
+                ..Default::default()
+            };
+            preflight_created_displays(
+                &small_primary_and_5k(),
+                &PreflightEncoder {
+                    client_video: Some(client),
+                    ..nvenc_session(
+                        VideoCodec::H264,
+                        arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance,
+                    )
+                },
+            )
+            .expect("an adaptive roster serves 5K on NVENC");
+            let mut auto = exact_hevc_444(BitDepth::Eight);
+            auto.codec = VideoCodec::H264;
+            auto.chroma = ChromaSubsampling::Yuv420;
+            auto.video_selection =
+                arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance;
+            auto.client_video = Some(client);
+            let topology = layout(vec![
+                standard(1, 3, true, 1_280, 720),
+                standard(2, 7, false, 5_120, 2_880),
+            ]);
+            let planned = plan(&topology, &auto, &BTreeMap::new(), Some(1), true).expect("plan");
+            let first = &sets(&planned)[0];
+            assert!(first[0].starts_with("1 openh264-sw-h264 h264"), "{first:?}");
+            assert!(first[1].starts_with("2 native-nvenc h265"), "{first:?}");
+        }
+
+        /// #744: a host without NVENC cannot put 5K on OpenH264, refused
+        /// before the display is created, naming the display.
+        #[test]
+        fn a_software_session_refuses_a_5k_display_before_it_is_created() {
+            let refusal = preflight_created_displays(
+                &small_primary_and_5k(),
+                &PreflightEncoder {
+                    encoder: EncoderRequest::SoftwareH264,
+                    ..nvenc_session(
+                        VideoCodec::H264,
+                        arcen_protocol::messages::VideoSelectionIntent::Exact,
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    refusal,
+                    WindowsEncoderAdmissionError::SoftwareGeometryUnsupported {
+                        monitor_id: 2,
+                        width: 5_120,
+                        height: 2_880,
+                    }
+                ),
+                "{refusal:?}"
+            );
+        }
+
+        /// DIVERGENCE 3: a display a line short. Windows encodes its
+        /// even-padded stream, 1080, on software too; Linux plans the
+        /// committed 1079 lines as is.
+        #[test]
+        fn odd_height_secondary_on_one_slot() {
+            let topology = layout(vec![
+                standard(1, 3, true, 1_920, 1_080),
+                standard(2, 7, false, 1_920, 1_079),
+            ]);
+            let plan = plan(
+                &topology,
+                &exact_hevc_444(BitDepth::Eight),
+                &BTreeMap::new(),
+                Some(1),
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[
+                    &[
+                        "1 native-nvenc h265 Yuv444 Eight Limited Bt709 1920x1080@60 6220",
+                        "2 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                    ],
+                    &[
+                        "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                        "2 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                    ],
+                ])
+            );
+        }
     }
 }

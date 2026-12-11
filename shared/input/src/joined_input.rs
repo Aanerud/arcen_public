@@ -50,8 +50,12 @@
 //! could reach someone else); when the proof holds again within
 //! [`JOINED_INPUT_GRACE`] held keys and buttons are released first, then
 //! input resumes; otherwise the attachment ends with a reason the Deck
-//! shows. The pen is optional: a lapse withdraws it for the rest of the
-//! attachment and the Deck is told, while the session goes on.
+//! shows. The pen is optional and gets the same grace: a lapse stops its
+//! input at once and, proved again within the grace, it resumes the same
+//! way. Unproved past the grace it is withdrawn and the Deck is told, while
+//! the session goes on; its device is made anew behind the shut gate (at
+//! most [`MAX_PEN_REMAKES`] times an attachment) and admitted when that
+//! device's own proof holds, and the Deck is told Tablet support is back.
 //!
 //! Policy only: a platform adapter gathers [`JoinedDeviceFacts`] from the
 //! operating system and acts on the decisions.
@@ -600,15 +604,29 @@ const fn slot(role: VirtualInputRole) -> usize {
 
 /// What a session does after one observation ([`JoinedInputGuard`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent actions of one step"
+)]
 pub struct JoinedInputStep {
     /// Release every held key, button and pen state before injecting again:
     /// keyboard and pointer input resumes after a lapse, and the releases
     /// now reach the joined desktop alone.
     pub release_held: bool,
+    /// Release only the pen's held state: the pen resumes after a lapse of
+    /// its own, and keys and buttons the Deck holds stay held.
+    pub release_pen: bool,
     /// Keyboard or pointer input stopped now, and why.
     pub lapsed: Option<(VirtualInputRole, JoinedDeviceGap)>,
-    /// The pen was withdrawn now, and why; the Deck is told.
+    /// The pen stayed unproved past [`JOINED_INPUT_GRACE`]: its device is
+    /// destroyed now, and the Deck is told why.
     pub pen_withdrawn: Option<JoinedDeviceGap>,
+    /// With a withdrawal: make the pen device anew at once, behind the shut
+    /// gate; it is admitted only when its own proof holds.
+    pub pen_remade: bool,
+    /// A withdrawn pen is proved and admitted again; the Deck is told
+    /// ([`pen_restored_result`]).
+    pub pen_restored: bool,
     /// Keyboard or pointer input stayed unproved past
     /// [`JOINED_INPUT_GRACE`]: the attachment ends, and why.
     pub end: Option<JoinedDeviceGap>,
@@ -737,6 +755,24 @@ pub fn pen_withdrawn_result(
     })
 }
 
+/// What a Deck whose withdrawn pen came back is told, from the tablet-mode
+/// result it was first sent (`settled`): Tablet support resumes. `None` when
+/// the Deck was not in Tablet support.
+#[must_use]
+pub fn pen_restored_result(settled: &TabletModeResultMsg) -> Option<TabletModeResultMsg> {
+    let reason = "Tablet support resumed: the pen reaches this desktop alone again.";
+    (settled.active == TabletModeMsg::LocalTermination && settled.accepted).then(|| {
+        TabletModeResultMsg {
+            reason: TabletModeReason::try_from(reason.to_owned()).unwrap_or_default(),
+            ..settled.clone()
+        }
+    })
+}
+
+/// How many times one attachment makes a withdrawn pen's device anew; a pen
+/// that keeps lapsing then stays withdrawn.
+pub const MAX_PEN_REMAKES: u8 = 3;
+
 /// The admission of a joined console's typed input devices over one
 /// attachment (see the module): which devices may be injected into now, and
 /// what to do when a proof lapses or holds again.
@@ -745,6 +781,8 @@ pub struct JoinedInputGuard {
     present: [bool; 3],
     admitted: [bool; 3],
     pen_withdrawn: bool,
+    pen_lapsed_since: Option<Instant>,
+    pen_remakes: u8,
     lapsed_since: Option<Instant>,
     ended: bool,
 }
@@ -752,7 +790,7 @@ pub struct JoinedInputGuard {
 impl JoinedInputGuard {
     /// Admits a session's devices from their first proofs. Every essential
     /// device must be proved; a pen that is not is withdrawn from the start
-    /// (the session goes on without one).
+    /// for good (the session goes on without one).
     ///
     /// # Errors
     ///
@@ -765,12 +803,14 @@ impl JoinedInputGuard {
             present: [false; 3],
             admitted: [false; 3],
             pen_withdrawn: false,
+            pen_lapsed_since: None,
+            pen_remakes: 0,
             lapsed_since: None,
             ended: false,
         };
         let mut pen_gap = None;
         for (role, proof) in proofs {
-            guard.present[slot(*role)] = true;
+            guard.present[slot(*role)] = proof.is_ok() || essential(*role);
             match proof {
                 Ok(()) => guard.admitted[slot(*role)] = true,
                 Err(gap) if essential(*role) => {
@@ -779,10 +819,7 @@ impl JoinedInputGuard {
                         gap: gap.clone(),
                     });
                 }
-                Err(gap) => {
-                    guard.pen_withdrawn = true;
-                    pen_gap = Some(gap.clone());
-                }
+                Err(gap) => pen_gap = Some(gap.clone()),
             }
         }
         if !essential_present(guard.present) {
@@ -828,13 +865,22 @@ impl JoinedInputGuard {
                     essential_gap = Some((*role, gap.clone()));
                 }
             } else if let Err(gap) = proof {
-                if !self.pen_withdrawn {
+                self.admitted[index] = false;
+                let since = *self.pen_lapsed_since.get_or_insert(now);
+                if !self.pen_withdrawn && now.saturating_duration_since(since) >= JOINED_INPUT_GRACE
+                {
                     self.pen_withdrawn = true;
                     step.pen_withdrawn = Some(gap.clone());
+                    step.pen_remade = self.pen_remakes < MAX_PEN_REMAKES;
+                    self.pen_remakes += u8::from(step.pen_remade);
+                    self.present[index] = step.pen_remade;
                 }
-                self.admitted[index] = false;
             } else {
-                self.admitted[index] = !self.pen_withdrawn;
+                self.admitted[index] = true;
+                if self.pen_lapsed_since.take().is_some() {
+                    step.release_pen = true;
+                    step.pen_restored = std::mem::take(&mut self.pen_withdrawn);
+                }
             }
         }
         match essential_gap {
@@ -1432,7 +1478,7 @@ mod tests {
             step.lapsed,
             Some((VirtualInputRole::Absolute, JoinedDeviceGap::NotInFront))
         );
-        assert_eq!(step.pen_withdrawn, Some(JoinedDeviceGap::NotInFront));
+        assert_eq!(step.pen_withdrawn, None, "the pen waits out the grace too");
         for role in VirtualInputRole::ALL {
             assert!(!guard.admitted(role), "{role:?}");
         }
@@ -1491,28 +1537,122 @@ mod tests {
         assert_eq!(pen_withdrawn_result(&refused, &foreign()), None);
     }
 
-    /// The pen's lapse withdraws it for the rest of the attachment and
-    /// never ends the session.
+    fn pen_guard() -> JoinedInputGuard {
+        JoinedInputGuard::start(&proofs(Ok(()), Ok(()), Some(Ok(()))))
+            .unwrap()
+            .0
+    }
+
+    /// The field case (#949): one in-front poll reads another session in
+    /// front. Every device stops at once; proved again within the grace the
+    /// pen resumes with keyboard and pointers, and is never withdrawn. A
+    /// pen-only lapse resumes the same way, held pen state released first.
     #[test]
-    fn a_pen_lapse_withdraws_the_pen_for_good_and_the_session_goes_on() {
-        let (mut guard, _) =
-            JoinedInputGuard::start(&proofs(Ok(()), Ok(()), Some(Ok(())))).unwrap();
+    fn a_transient_lapse_within_the_grace_never_withdraws_the_pen() {
+        let mut guard = pen_guard();
         let start = Instant::now();
-        let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Err(foreign()))), start);
+        assert_eq!(guard.observe_in_front(false, start).pen_withdrawn, None);
+        assert!(!guard.admitted(VirtualInputRole::TabletPen), "shut at once");
+        let at = start + Duration::from_millis(250);
+        let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Ok(()))), at);
+        // Everything lapsed: everything held is released, the pen's too.
+        assert!(step.release_held && step.release_pen && !step.pen_restored);
+        assert!(guard.admitted(VirtualInputRole::TabletPen));
+        let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Err(foreign()))), at);
+        assert_eq!(step, JoinedInputStep::default());
+        assert!(!guard.admitted(VirtualInputRole::TabletPen));
+        assert!(guard.admitted(VirtualInputRole::Absolute));
+        let at = at + JOINED_INPUT_GRACE - Duration::from_millis(1);
+        let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Ok(()))), at);
+        // Only the pen lapsed: a key or button the Deck holds stays held.
+        assert!(
+            !step.release_held,
+            "a pen-only recovery releases keys and buttons"
+        );
+        assert!(step.release_pen && !step.pen_restored);
+        assert_eq!((step.pen_withdrawn, step.end), (None, None));
+        assert!(guard.admitted(VirtualInputRole::TabletPen));
+        assert!(!essential(VirtualInputRole::TabletPen));
+    }
+
+    /// Unproved past the grace the pen is withdrawn, the session goes on,
+    /// and its device is made anew behind the shut gate; admitted again on
+    /// that device's own proof, the Deck is told.
+    #[test]
+    fn a_withdrawn_pen_is_made_anew_and_admitted_on_its_own_proof() {
+        let mut guard = pen_guard();
+        let start = Instant::now();
+        guard.observe(&proofs(Ok(()), Ok(()), Some(Err(foreign()))), start);
+        let at = start + JOINED_INPUT_GRACE;
+        let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Err(foreign()))), at);
         assert_eq!(step.pen_withdrawn, Some(foreign()));
-        assert_eq!(step.end, None);
-        assert_eq!(step.lapsed, None);
+        assert!(step.pen_remade);
+        assert_eq!((step.end, step.lapsed), (None, None));
+        // The new device, not yet added by its X server, waits; it is never
+        // withdrawn twice.
+        let not_yet = proofs(Ok(()), Ok(()), Some(Err(JoinedDeviceGap::NotAdmitted)));
+        let step = guard.observe(&not_yet, at + JOINED_INPUT_GRACE * 3);
+        assert_eq!(step, JoinedInputStep::default());
         assert!(!guard.admitted(VirtualInputRole::TabletPen));
         let step = guard.observe(
             &proofs(Ok(()), Ok(()), Some(Ok(()))),
-            start + JOINED_INPUT_GRACE * 3,
+            at + JOINED_INPUT_GRACE * 4,
         );
-        assert_eq!(step, JoinedInputStep::default());
+        assert!(step.pen_restored && step.release_pen && !step.release_held);
+        assert!(guard.admitted(VirtualInputRole::TabletPen));
+    }
+
+    /// A pen that keeps lapsing is made anew at most MAX_PEN_REMAKES times;
+    /// then it stays withdrawn, as does a pen unproved at the start.
+    #[test]
+    fn pen_remakes_are_bounded() {
+        let mut guard = pen_guard();
+        let mut at = Instant::now();
+        let mut remakes = 0;
+        for _ in 0..=MAX_PEN_REMAKES {
+            guard.observe(&proofs(Ok(()), Ok(()), Some(Err(foreign()))), at);
+            at += JOINED_INPUT_GRACE;
+            let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Err(foreign()))), at);
+            assert_eq!(step.pen_withdrawn, Some(foreign()));
+            let remade = step.pen_remade;
+            remakes += u8::from(remade);
+            at += JOINED_INPUT_GRACE;
+            let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Ok(()))), at);
+            assert_eq!(step.pen_restored, remade);
+        }
+        assert_eq!(remakes, MAX_PEN_REMAKES);
         assert!(
             !guard.admitted(VirtualInputRole::TabletPen),
-            "withdrawn for good"
+            "stays withdrawn"
         );
-        assert!(guard.admitted(VirtualInputRole::Absolute));
-        assert!(!essential(VirtualInputRole::TabletPen));
+
+        let (mut guard, gap) =
+            JoinedInputGuard::start(&proofs(Ok(()), Ok(()), Some(Err(foreign())))).unwrap();
+        assert_eq!(gap, Some(foreign()));
+        let step = guard.observe(&proofs(Ok(()), Ok(()), Some(Ok(()))), at);
+        assert_eq!(step, JoinedInputStep::default());
+        assert!(!guard.admitted(VirtualInputRole::TabletPen));
+    }
+
+    /// A Deck in Tablet support is told when its pen comes back, in words
+    /// its consistency check accepts; any other Deck gets nothing.
+    #[test]
+    fn a_restored_pen_gives_the_deck_tablet_support_back() {
+        let typed = TabletModeResultMsg {
+            requested: TabletModeMsg::LocalTermination,
+            active: TabletModeMsg::LocalTermination,
+            accepted: true,
+            ..TabletModeResultMsg::default()
+        };
+        let restored = pen_restored_result(&typed).unwrap();
+        assert_eq!(restored.active, TabletModeMsg::LocalTermination);
+        assert!(restored.accepted && !restored.reconnect_required);
+        assert!(String::from(restored.reason).starts_with("Tablet support resumed"));
+        let refused = TabletModeResultMsg {
+            active: TabletModeMsg::DisabledMouseCompat,
+            accepted: false,
+            ..typed
+        };
+        assert_eq!(pen_restored_result(&refused), None);
     }
 }

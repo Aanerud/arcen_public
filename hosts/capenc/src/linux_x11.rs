@@ -191,9 +191,11 @@ impl MmapRegion {
         if len == 0 {
             return Err("cannot map an empty XShm segment".to_string());
         }
-        // SAFETY: `fd` is the live descriptor returned by MIT-SHM 1.2 for a
-        // segment of at least `len` bytes. The mapping is checked against
-        // MAP_FAILED and is exclusively owned by the returned wrapper.
+        check_segment_backing(fd, len)?;
+        // SAFETY: `fd` is the live descriptor returned by MIT-SHM 1.2, a
+        // regular shared-memory object checked above to extend to at least
+        // `len` bytes. The mapping is checked against MAP_FAILED and is
+        // exclusively owned by the returned wrapper.
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -228,6 +230,42 @@ impl Drop for MmapRegion {
         // SAFETY: this wrapper owns the exact mapping and Drop runs once.
         let _ = unsafe { libc::munmap(self.address.as_ptr().cast(), self.len) };
     }
+}
+
+/// Proves the server's descriptor can back a `len`-byte mapping before it is
+/// mapped: `mmap` succeeds past the end of a shorter object, and reading
+/// those pages raises `SIGBUS`. The object must be a regular file (a memfd
+/// or POSIX shared memory) at least `len` bytes long. Where the object
+/// allows sealing, it is also sealed against shrinking, so it cannot become
+/// shorter while mapped; an object that cannot be sealed is still mapped,
+/// as every MIT-SHM 1.2 server hands one out.
+fn check_segment_backing(fd: &impl AsRawFd, len: usize) -> Result<(), String> {
+    let raw = fd.as_raw_fd();
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `raw` is a live descriptor and `stat` is writable storage of
+    // the size `fstat` fills.
+    if unsafe { libc::fstat(raw, stat.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "fstat MIT-SHM segment: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fstat` succeeded, so it initialised the whole structure.
+    let stat = unsafe { stat.assume_init() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err("the MIT-SHM segment is not a shared-memory object".to_string());
+    }
+    let size = u64::try_from(stat.st_size).unwrap_or(0);
+    let wanted = u64::try_from(len).map_err(|_| "XShm mapping size overflow".to_string())?;
+    if size < wanted {
+        return Err(format!(
+            "the MIT-SHM segment holds {size} bytes, {wanted} were requested"
+        ));
+    }
+    // SAFETY: F_ADD_SEALS takes an integer argument and touches no memory;
+    // failure (no sealing on this object) leaves it unchanged.
+    let _ = unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+    Ok(())
 }
 
 enum Transfer {
@@ -1773,7 +1811,13 @@ fn run_inner(args: Vec<String>) -> i32 {
             busy = Duration::ZERO;
             last_stats = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(1));
+        // Every picture waits for `next_tick`, where XDamage is drained
+        // first; sleep until then (bounded) rather than every millisecond.
+        std::thread::sleep(crate::linux_policy::x11_idle_wait(
+            Instant::now(),
+            next_tick,
+            false,
+        ));
     }
     crate::log("OpenH264 control closed; dropping capture and encoder before exit");
     0

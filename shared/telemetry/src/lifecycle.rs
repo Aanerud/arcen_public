@@ -172,6 +172,11 @@ pub enum LifecycleEventKind {
     DesktopProviderSelected = 2004,
     /// The explicitly requested Linux desktop provider is unavailable.
     DesktopProviderUnavailable = 2005,
+    /// A Pier found the session's desktop composed black by its shell after
+    /// a display change, or before one with the shell set to draw it lit,
+    /// and what nudging the shell did (#553). `outcome` is the shared
+    /// `composed_desktop::WatchOutcome` token.
+    ShellDesktopBlack = 2006,
 }
 
 impl LifecycleEventKind {
@@ -254,6 +259,7 @@ impl LifecycleEventKind {
             Self::PresetAdmissionDecided => &LIFECYCLE_EVENT_DEFINITIONS[57],
             Self::DesktopProviderSelected => &LIFECYCLE_EVENT_DEFINITIONS[58],
             Self::DesktopProviderUnavailable => &LIFECYCLE_EVENT_DEFINITIONS[59],
+            Self::ShellDesktopBlack => &LIFECYCLE_EVENT_DEFINITIONS[60],
         }
     }
 }
@@ -510,6 +516,14 @@ const DESKTOP_PROVIDER_UNAVAILABLE_FIELDS: &[LifecycleFieldSpec] = &[
     required("requested", LifecycleFieldType::String),
     required("blockers", LifecycleFieldType::String),
 ];
+const SHELL_DESKTOP_BLACK_FIELDS: &[LifecycleFieldSpec] = &[
+    required("phase", LifecycleFieldType::String),
+    required("outcome", LifecycleFieldType::String),
+    required("baseline", LifecycleFieldType::String),
+    optional("elapsed_ms", LifecycleFieldType::Integer),
+    optional("lit_permille", LifecycleFieldType::Integer),
+    optional("shell_view", LifecycleFieldType::String),
+];
 const RESUME_HOLD_ENDED_FIELDS: &[LifecycleFieldSpec] = &[
     required("reason_class", LifecycleFieldType::String),
     optional("held_ms", LifecycleFieldType::Integer),
@@ -753,7 +767,7 @@ const PERMISSION_FIELDS: &[LifecycleFieldSpec] = &[
 ];
 
 /// Append-only v1 lifecycle event definitions, sorted by numeric identifier.
-pub static LIFECYCLE_EVENT_DEFINITIONS: &[LifecycleEventDefinition; 60] = &[
+pub static LIFECYCLE_EVENT_DEFINITIONS: &[LifecycleEventDefinition; 61] = &[
     LifecycleEventDefinition {
         kind: LifecycleEventKind::ServiceStart,
         name: "SERVICE_START",
@@ -1294,6 +1308,15 @@ pub static LIFECYCLE_EVENT_DEFINITIONS: &[LifecycleEventDefinition; 60] = &[
         minimum_profile: OperationalProfile::Critical,
         fields: DESKTOP_PROVIDER_UNAVAILABLE_FIELDS,
     },
+    LifecycleEventDefinition {
+        kind: LifecycleEventKind::ShellDesktopBlack,
+        name: "SHELL_DESKTOP_BLACK",
+        category: LifecycleCategory::Health,
+        outcome: EventOutcome::Failed,
+        severity: LifecycleSeverity::Warning,
+        minimum_profile: OperationalProfile::Error,
+        fields: SHELL_DESKTOP_BLACK_FIELDS,
+    },
 ];
 
 /// Returns the definition for a stable numeric identifier.
@@ -1360,6 +1383,7 @@ pub const fn lifecycle_event_definition(id: u32) -> Option<&'static LifecycleEve
         2003 => Some(&LIFECYCLE_EVENT_DEFINITIONS[57]),
         2004 => Some(&LIFECYCLE_EVENT_DEFINITIONS[58]),
         2005 => Some(&LIFECYCLE_EVENT_DEFINITIONS[59]),
+        2006 => Some(&LIFECYCLE_EVENT_DEFINITIONS[60]),
         _ => None,
     }
 }
@@ -1565,6 +1589,7 @@ mod tests {
         (2003, "PRESET_ADMISSION_DECIDED"),
         (2004, "DESKTOP_PROVIDER_SELECTED"),
         (2005, "DESKTOP_PROVIDER_UNAVAILABLE"),
+        (2006, "SHELL_DESKTOP_BLACK"),
     ];
 
     fn correlation_id() -> CorrelationId {

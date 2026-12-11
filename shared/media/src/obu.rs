@@ -160,6 +160,12 @@ pub struct Obu<'a> {
     pub payload: &'a [u8],
 }
 
+/// Most OBUs one Temporal Unit may carry (#715, R5-05): a temporal
+/// delimiter, a sequence header, frame headers, metadata and one tile group
+/// per tile at most (level 6.3 allows 128 tiles in a frame), far below
+/// this. It bounds the per-OBU work a single wire frame can demand.
+pub const MAX_OBUS_PER_TEMPORAL_UNIT: usize = 4096;
+
 /// Walks a "Low Overhead Bitstream Format" byte buffer (av1-spec's own
 /// "Low overhead bitstream format" section; av1-isobmff `index.bs`'s
 /// "AV1 Sample Format": one Temporal Unit's worth of concatenated
@@ -181,6 +187,13 @@ pub fn parse_obus(data: &[u8]) -> Result<Vec<Obu<'_>>, String> {
     let mut obus = Vec::new();
     let mut offset = 0usize;
     while offset < data.len() {
+        // Counted while walking: an OBU can be two bytes, so a long Temporal
+        // Unit of empty ones would otherwise cost far more than its bytes.
+        if obus.len() == MAX_OBUS_PER_TEMPORAL_UNIT {
+            return Err(format!(
+                "AV1 Temporal Unit carries more than {MAX_OBUS_PER_TEMPORAL_UNIT} OBUs"
+            ));
+        }
         let header_byte = data[offset];
         if header_byte & 0x80 != 0 {
             return Err(format!(
@@ -249,6 +262,225 @@ pub struct SequenceHeaderFields {
     pub chroma_sample_position: u8,
     pub max_frame_width: u32,
     pub max_frame_height: u32,
+    /// What a frame header's syntax up to `frame_size()` depends on.
+    pub frame_header: FrameHeaderSyntax,
+}
+
+/// The sequence header values a frame header is read with, up to its
+/// `frame_size()` (av1-spec `uncompressed_header()`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameHeaderSyntax {
+    pub reduced_still_picture_header: bool,
+    /// `frame_width_bits_minus_1 + 1`.
+    pub frame_width_bits: u8,
+    /// `frame_height_bits_minus_1 + 1`.
+    pub frame_height_bits: u8,
+    pub frame_id_numbers_present: bool,
+    /// `delta_frame_id_length_minus_2 + 2`.
+    pub delta_frame_id_length: u8,
+    /// `idLen`: `additional_frame_id_length_minus_1 +
+    /// delta_frame_id_length_minus_2 + 3`.
+    pub frame_id_length: u8,
+    /// 0, 1, or `SELECT_SCREEN_CONTENT_TOOLS` (2).
+    pub seq_force_screen_content_tools: u8,
+    /// 0, 1, or `SELECT_INTEGER_MV` (2).
+    pub seq_force_integer_mv: u8,
+    pub enable_order_hint: bool,
+    /// `OrderHintBits`: `order_hint_bits_minus_1 + 1`, or 0.
+    pub order_hint_bits: u8,
+}
+
+/// The size a frame header gives its frame (#715, R5-18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameHeaderSize {
+    /// `show_existing_frame`: a frame already decoded is shown again.
+    ShowExisting,
+    /// No `frame_size_override_flag`: the sequence header's `max_frame_*`.
+    SequenceMaximum,
+    /// `found_ref`: the size of a reference frame, itself admitted.
+    FromReference,
+    /// An explicit `frame_width_minus_1 + 1` x `frame_height_minus_1 + 1`.
+    Explicit { width: u32, height: u32 },
+}
+
+/// Reads a frame header OBU payload (`OBU_FRAME_HEADER`, `OBU_FRAME`,
+/// `OBU_REDUNDANT_FRAME_HEADER`) up to its `frame_size()`, with the values of
+/// the sequence header in force, and says what size the frame is (#715,
+/// R5-18). A decoder sizes a frame by its own header; only a conforming
+/// frame is within `max_frame_*`, and a Deck admits a stream by those.
+///
+/// Sequence headers with `timing_info_present_flag` are refused by
+/// [`parse_sequence_header`], so no decoder model fields
+/// (`temporal_point_info`, `buffer_removal_time`) occur here.
+///
+/// # Errors
+///
+/// A header that ends before its size is read.
+pub fn frame_header_size(
+    payload: &[u8],
+    sequence: &SequenceHeaderFields,
+) -> Result<FrameHeaderSize, String> {
+    const KEY_FRAME: u32 = 0;
+    const INTRA_ONLY_FRAME: u32 = 2;
+    const SWITCH_FRAME: u32 = 3;
+    const ALL_FRAMES: u32 = 0xff;
+    let syntax = &sequence.frame_header;
+    let truncated = |_| "AV1 frame header is truncated before its frame size".to_string();
+    let mut r = BitReader::new(payload);
+    let (frame_type, show_frame, error_resilient_mode) = if syntax.reduced_still_picture_header {
+        (KEY_FRAME, true, true)
+    } else {
+        if r.f(1).map_err(truncated)? != 0 {
+            return Ok(FrameHeaderSize::ShowExisting);
+        }
+        let frame_type = r.f(2).map_err(truncated)?;
+        let show_frame = r.f(1).map_err(truncated)? != 0;
+        if !show_frame {
+            let _showable_frame = r.f(1).map_err(truncated)?;
+        }
+        let error_resilient_mode =
+            if frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame) {
+                true
+            } else {
+                r.f(1).map_err(truncated)? != 0
+            };
+        (frame_type, show_frame, error_resilient_mode)
+    };
+    let frame_is_intra = frame_type == KEY_FRAME || frame_type == INTRA_ONLY_FRAME;
+    let _disable_cdf_update = r.f(1).map_err(truncated)?;
+    let allow_screen_content_tools = if syntax.seq_force_screen_content_tools == 2 {
+        r.f(1).map_err(truncated)?
+    } else {
+        u32::from(syntax.seq_force_screen_content_tools)
+    };
+    if allow_screen_content_tools != 0 && syntax.seq_force_integer_mv == 2 {
+        let _force_integer_mv = r.f(1).map_err(truncated)?;
+    }
+    if syntax.frame_id_numbers_present {
+        let _current_frame_id = r.f(u32::from(syntax.frame_id_length)).map_err(truncated)?;
+    }
+    let frame_size_override_flag = if frame_type == SWITCH_FRAME {
+        true
+    } else if syntax.reduced_still_picture_header {
+        false
+    } else {
+        r.f(1).map_err(truncated)? != 0
+    };
+    let _order_hint = r.f(u32::from(syntax.order_hint_bits)).map_err(truncated)?;
+    if !(frame_is_intra || error_resilient_mode) {
+        let _primary_ref_frame = r.f(3).map_err(truncated)?;
+    }
+    let refresh_frame_flags =
+        if frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame) {
+            ALL_FRAMES
+        } else {
+            r.f(8).map_err(truncated)?
+        };
+    if (!frame_is_intra || refresh_frame_flags != ALL_FRAMES)
+        && error_resilient_mode
+        && syntax.enable_order_hint
+    {
+        for _ in 0..8 {
+            let _ref_order_hint = r.f(u32::from(syntax.order_hint_bits)).map_err(truncated)?;
+        }
+    }
+    if frame_is_intra {
+        return frame_size(&mut r, frame_size_override_flag, syntax);
+    }
+    let frame_refs_short_signaling = syntax.enable_order_hint && r.f(1).map_err(truncated)? != 0;
+    if frame_refs_short_signaling {
+        let _last_frame_idx = r.f(3).map_err(truncated)?;
+        let _gold_frame_idx = r.f(3).map_err(truncated)?;
+    }
+    for _ in 0..7 {
+        if !frame_refs_short_signaling {
+            let _ref_frame_idx = r.f(3).map_err(truncated)?;
+        }
+        if syntax.frame_id_numbers_present {
+            let _delta_frame_id_minus_1 = r
+                .f(u32::from(syntax.delta_frame_id_length))
+                .map_err(truncated)?;
+        }
+    }
+    if frame_size_override_flag && !error_resilient_mode {
+        // frame_size_with_refs(): a found reference gives its own size.
+        for _ in 0..7 {
+            if r.f(1).map_err(truncated)? != 0 {
+                return Ok(FrameHeaderSize::FromReference);
+            }
+        }
+    }
+    frame_size(&mut r, frame_size_override_flag, syntax)
+}
+
+/// `frame_size()`: the sequence maximum, or an explicit size when overridden.
+fn frame_size(
+    r: &mut BitReader<'_>,
+    frame_size_override_flag: bool,
+    syntax: &FrameHeaderSyntax,
+) -> Result<FrameHeaderSize, String> {
+    if !frame_size_override_flag {
+        return Ok(FrameHeaderSize::SequenceMaximum);
+    }
+    let truncated = |_| "AV1 frame header is truncated before its frame size".to_string();
+    let width = r.f(u32::from(syntax.frame_width_bits)).map_err(truncated)? + 1;
+    let height = r
+        .f(u32::from(syntax.frame_height_bits))
+        .map_err(truncated)?
+        + 1;
+    Ok(FrameHeaderSize::Explicit { width, height })
+}
+
+/// Whether every frame header in a Temporal Unit stays within the sequence
+/// header's `max_frame_*`, which the Deck admitted (#715, R5-18). A frame
+/// larger than that violates the specification and is refused, as is a
+/// header that cannot be read up to its size, and a frame header that comes
+/// before the unit's first sequence header: `sequence` is the unit's own,
+/// so a frame header before it would be read with that syntax while a
+/// decoder still reads it with the sequence header before. A sequence
+/// header repeated after a frame is allowed (av1-spec §7.5); every one in
+/// the unit is bit-identical, which the caller checks.
+///
+/// # Errors
+///
+/// Which frame header failed, and why.
+pub fn admit_frame_headers(
+    obus: &[Obu<'_>],
+    sequence: &SequenceHeaderFields,
+) -> Result<(), String> {
+    let mut frame_header_seen = false;
+    let mut sequence_header_seen = false;
+    for obu in obus {
+        match obu.obu_type {
+            ObuType::SequenceHeader => {
+                if frame_header_seen && !sequence_header_seen {
+                    return Err(
+                        "an AV1 frame header comes before the first sequence header \
+                                in its Temporal Unit"
+                            .to_string(),
+                    );
+                }
+                sequence_header_seen = true;
+                continue;
+            }
+            ObuType::FrameHeader | ObuType::Frame | ObuType::RedundantFrameHeader => {
+                frame_header_seen = true;
+            }
+            _ => continue,
+        }
+        if let FrameHeaderSize::Explicit { width, height } =
+            frame_header_size(obu.payload, sequence)?
+        {
+            if width > sequence.max_frame_width || height > sequence.max_frame_height {
+                return Err(format!(
+                    "an AV1 frame header codes a {width}x{height} frame, larger than its \
+                     sequence header's {}x{}",
+                    sequence.max_frame_width, sequence.max_frame_height
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parses a Sequence Header OBU payload (av1-spec
@@ -319,9 +551,21 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeaderFields, Str
     } else {
         r.f(1)? != 0
     };
+    let mut frame_header = FrameHeaderSyntax {
+        reduced_still_picture_header,
+        frame_width_bits: u8::try_from(frame_width_bits_minus_1 + 1).unwrap_or(u8::MAX),
+        frame_height_bits: u8::try_from(frame_height_bits_minus_1 + 1).unwrap_or(u8::MAX),
+        frame_id_numbers_present: frame_id_numbers_present_flag,
+        seq_force_screen_content_tools: 2,
+        seq_force_integer_mv: 2,
+        ..FrameHeaderSyntax::default()
+    };
     if frame_id_numbers_present_flag {
-        let _delta_frame_id_length_minus_2 = r.f(4)?;
-        let _additional_frame_id_length_minus_1 = r.f(3)?;
+        let delta_frame_id_length_minus_2 = r.f_u8(4)?;
+        let additional_frame_id_length_minus_1 = r.f_u8(3)?;
+        frame_header.delta_frame_id_length = delta_frame_id_length_minus_2 + 2;
+        frame_header.frame_id_length =
+            additional_frame_id_length_minus_1 + delta_frame_id_length_minus_2 + 3;
     }
 
     let _use_128x128_superblock = r.f(1)?;
@@ -334,6 +578,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeaderFields, Str
         let _enable_warped_motion = r.f(1)?;
         let _enable_dual_filter = r.f(1)?;
         let enable_order_hint = r.f(1)? != 0;
+        frame_header.enable_order_hint = enable_order_hint;
         if enable_order_hint {
             let _enable_jnt_comp = r.f(1)?;
             let _enable_ref_frame_mvs = r.f(1)?;
@@ -347,14 +592,16 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeaderFields, Str
         } else {
             r.f(1)?
         };
+        frame_header.seq_force_screen_content_tools =
+            u8::try_from(seq_force_screen_content_tools).unwrap_or(2);
         if seq_force_screen_content_tools > 0 {
             let seq_choose_integer_mv = r.f(1)? != 0;
             if !seq_choose_integer_mv {
-                let _seq_force_integer_mv = r.f(1)?;
+                frame_header.seq_force_integer_mv = r.f_u8(1)?;
             }
         }
         if enable_order_hint {
-            let _order_hint_bits_minus_1 = r.f(3)?;
+            frame_header.order_hint_bits = r.f_u8(3)? + 1;
         }
     }
 
@@ -422,6 +669,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeaderFields, Str
         chroma_sample_position,
         max_frame_width,
         max_frame_height,
+        frame_header,
     })
 }
 
@@ -471,6 +719,7 @@ pub fn build_av1c(fields: &SequenceHeaderFields, sequence_header_obu: &[u8]) -> 
 pub fn summarize(obus: &[Obu<'_>]) -> String {
     let parts = obus
         .iter()
+        .take(SUMMARIZED_UNITS)
         .map(|obu| {
             let kind: std::borrow::Cow<'static, str> = match obu.obu_type {
                 ObuType::SequenceHeader => "seq_header".into(),
@@ -488,8 +737,14 @@ pub fn summarize(obus: &[Obu<'_>]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("obus=[{parts}]")
+    match obus.len().checked_sub(SUMMARIZED_UNITS) {
+        Some(more) if more > 0 => format!("obus=[{parts},+{more} more]"),
+        _ => format!("obus=[{parts}]"),
+    }
 }
+
+/// How many units a diagnostic summary names before it only counts the rest.
+pub const SUMMARIZED_UNITS: usize = 16;
 
 #[cfg(test)]
 mod tests {
@@ -550,6 +805,22 @@ mod tests {
         assert!(av1::parse_obus(&[0x0A]).is_err());
         // obu_size (5) claims more payload than the 1 byte that remains.
         assert!(av1::parse_obus(&[0x0A, 0x05, 0xAB]).is_err());
+    }
+
+    /// A Temporal Unit of two-byte empty OBUs is refused once it passes the
+    /// OBU limit (#715, R5-05); one at the limit still parses, and a
+    /// diagnostic summary names only the first few.
+    #[test]
+    fn a_temporal_unit_of_too_many_obus_is_refused() {
+        // obu_type=15 (padding), obu_has_size_field=1, obu_size=0.
+        let unit_of = |count: usize| [0x7A, 0x00].repeat(count);
+        let at_limit = unit_of(av1::MAX_OBUS_PER_TEMPORAL_UNIT);
+        let obus = av1::parse_obus(&at_limit).expect("at the limit");
+        assert_eq!(obus.len(), av1::MAX_OBUS_PER_TEMPORAL_UNIT);
+        assert!(av1::parse_obus(&unit_of(av1::MAX_OBUS_PER_TEMPORAL_UNIT + 1)).is_err());
+        let summary = av1::summarize(&obus);
+        assert!(summary.ends_with(",+4080 more]"), "{summary}");
+        assert!(summary.len() < 400, "{summary}");
     }
 
     /// Big-endian, MSB-first bit writer mirroring [`av1`]'s private
@@ -639,6 +910,14 @@ mod tests {
         assert_eq!(fields.chroma_sample_position, 2);
         assert_eq!(fields.max_frame_width, 1920);
         assert_eq!(fields.max_frame_height, 1080);
+        assert_eq!(
+            (
+                fields.frame_header.frame_width_bits,
+                fields.frame_header.frame_height_bits
+            ),
+            (11, 11)
+        );
+        assert!(fields.frame_header.reduced_still_picture_header);
     }
 
     #[test]
@@ -783,6 +1062,7 @@ mod tests {
             chroma_sample_position: 0,
             max_frame_width: 1920,
             max_frame_height: 1080,
+            frame_header: av1::FrameHeaderSyntax::default(),
         };
         let sequence_header_obu = [0xAA, 0xBB, 0xCC];
         let record = av1::build_av1c(&fields, &sequence_header_obu);
@@ -807,11 +1087,233 @@ mod tests {
             chroma_sample_position: 3,
             max_frame_width: 64,
             max_frame_height: 64,
+            frame_header: av1::FrameHeaderSyntax::default(),
         };
         let sequence_header_obu = [0x01, 0x02];
         let record = av1::build_av1c(&fields, &sequence_header_obu);
         assert_eq!(record, vec![0x81, 0x5F, 0xDF, 0x00, 0x01, 0x02]);
         // configOBUs is the input slice, byte-for-byte, never re-serialised.
         assert_eq!(&record[4..], &sequence_header_obu);
+    }
+
+    /// A non-reduced sequence header payload: profile 0, one operating point,
+    /// `bits`-bit size fields, `width` x `height`, order hints of 7 bits,
+    /// screen content tools chosen per frame, 8-bit 4:2:0.
+    fn full_sequence_header(width: u32, height: u32, bits: u32) -> Vec<u8> {
+        let mut w = TestBitWriter::default();
+        w.f(0, 3); // seq_profile
+        w.f(0, 1); // still_picture
+        w.f(0, 1); // reduced_still_picture_header
+        w.f(0, 1); // timing_info_present_flag
+        w.f(0, 1); // initial_display_delay_present_flag
+        w.f(0, 5); // operating_points_cnt_minus_1
+        w.f(0, 12); // operating_point_idc[0]
+        w.f(4, 5); // seq_level_idx[0]
+        w.f(bits - 1, 4); // frame_width_bits_minus_1
+        w.f(bits - 1, 4); // frame_height_bits_minus_1
+        w.f(width - 1, bits);
+        w.f(height - 1, bits);
+        w.f(0, 1); // frame_id_numbers_present_flag
+        w.f(0, 3); // 128x128 superblock, filter intra, intra edge filter
+        w.f(0, 4); // interintra, masked, warped, dual filter
+        w.f(1, 1); // enable_order_hint
+        w.f(0, 2); // jnt_comp, ref_frame_mvs
+        w.f(1, 1); // seq_choose_screen_content_tools (SELECT)
+        w.f(1, 1); // seq_choose_integer_mv (SELECT)
+        w.f(6, 3); // order_hint_bits_minus_1 (7 bits)
+        w.f(0, 3); // superres, cdef, restoration
+        w.f(0, 1); // high_bitdepth
+        w.f(0, 1); // mono_chrome
+        w.f(0, 1); // color_description_present_flag
+        w.f(0, 1); // color_range
+        w.f(0, 2); // chroma_sample_position
+        w.into_bytes()
+    }
+
+    /// A shown key frame's header, with an explicit size when `size` is set.
+    fn key_frame_header(bits: u32, size: Option<(u32, u32)>) -> Vec<u8> {
+        let mut w = TestBitWriter::default();
+        w.f(0, 1); // show_existing_frame
+        w.f(0, 2); // frame_type = KEY_FRAME
+        w.f(1, 1); // show_frame (error_resilient_mode implied)
+        w.f(0, 1); // disable_cdf_update
+        w.f(0, 1); // allow_screen_content_tools
+        w.f(u32::from(size.is_some()), 1); // frame_size_override_flag
+        w.f(0, 7); // order_hint
+        if let Some((width, height)) = size {
+            w.f(width - 1, bits);
+            w.f(height - 1, bits);
+        }
+        w.f(0, 8); // what follows (render_size and on), not read
+        w.into_bytes()
+    }
+
+    /// An inter frame's header with a size override: a found reference, or
+    /// an explicit size.
+    fn inter_frame_header(bits: u32, size: Option<(u32, u32)>) -> Vec<u8> {
+        let mut w = TestBitWriter::default();
+        w.f(0, 1); // show_existing_frame
+        w.f(1, 2); // frame_type = INTER_FRAME
+        w.f(1, 1); // show_frame
+        w.f(0, 1); // error_resilient_mode
+        w.f(0, 1); // disable_cdf_update
+        w.f(0, 1); // allow_screen_content_tools
+        w.f(1, 1); // frame_size_override_flag
+        w.f(3, 7); // order_hint
+        w.f(0, 3); // primary_ref_frame
+        w.f(1, 8); // refresh_frame_flags
+        w.f(0, 1); // frame_refs_short_signaling
+        for _ in 0..7 {
+            w.f(0, 3); // ref_frame_idx
+        }
+        match size {
+            None => w.f(1, 1), // found_ref
+            Some((width, height)) => {
+                for _ in 0..7 {
+                    w.f(0, 1); // found_ref = 0
+                }
+                w.f(width - 1, bits);
+                w.f(height - 1, bits);
+            }
+        }
+        w.f(0, 8);
+        w.into_bytes()
+    }
+
+    fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![(obu_type << 3) | 0x02, u8::try_from(payload.len()).unwrap()];
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn a_frame_header_is_read_up_to_its_size() {
+        let sequence = av1::parse_sequence_header(&full_sequence_header(1920, 1080, 16)).unwrap();
+        assert_eq!(sequence.frame_header.order_hint_bits, 7);
+        let size = |payload: &[u8]| av1::frame_header_size(payload, &sequence);
+        assert_eq!(
+            size(&key_frame_header(16, None)),
+            Ok(av1::FrameHeaderSize::SequenceMaximum)
+        );
+        assert_eq!(
+            size(&key_frame_header(16, Some((1280, 720)))),
+            Ok(av1::FrameHeaderSize::Explicit {
+                width: 1280,
+                height: 720
+            })
+        );
+        assert_eq!(
+            size(&inter_frame_header(16, None)),
+            Ok(av1::FrameHeaderSize::FromReference)
+        );
+        assert_eq!(
+            size(&inter_frame_header(16, Some((16384, 16384)))),
+            Ok(av1::FrameHeaderSize::Explicit {
+                width: 16384,
+                height: 16384
+            })
+        );
+        assert_eq!(size(&[0x80]), Ok(av1::FrameHeaderSize::ShowExisting));
+    }
+
+    /// Sixteen-bit size fields are what Intel's encoder writes for every
+    /// stream: a 1080p sequence with no override is admitted; a frame that
+    /// overrides its size past the sequence's maximum is refused, key or
+    /// inter; an 8K stream and a resize within its maximum are admitted; a
+    /// header cut short is refused.
+    #[test]
+    fn a_frame_larger_than_its_sequence_header_is_refused() {
+        let fhd = av1::parse_sequence_header(&full_sequence_header(1920, 1080, 16)).unwrap();
+        let unit = |payloads: &[Vec<u8>]| payloads.concat();
+        let admit = |bytes: &[u8], sequence: &av1::SequenceHeaderFields| {
+            av1::admit_frame_headers(&av1::parse_obus(bytes).unwrap(), sequence)
+        };
+        assert_eq!(
+            admit(&unit(&[obu(6, &key_frame_header(16, None))]), &fhd),
+            Ok(())
+        );
+        let attack = admit(
+            &unit(&[obu(6, &key_frame_header(16, Some((16384, 16384))))]),
+            &fhd,
+        );
+        assert!(attack.unwrap_err().contains("16384x16384"));
+        let attack = admit(
+            &unit(&[obu(3, &inter_frame_header(16, Some((1921, 1080))))]),
+            &fhd,
+        );
+        assert!(attack.is_err());
+        assert_eq!(
+            admit(&unit(&[obu(3, &inter_frame_header(16, None))]), &fhd),
+            Ok(())
+        );
+
+        let uhd8k = av1::parse_sequence_header(&full_sequence_header(7680, 4320, 13)).unwrap();
+        assert_eq!(
+            admit(&unit(&[obu(6, &key_frame_header(13, None))]), &uhd8k),
+            Ok(())
+        );
+        assert_eq!(
+            admit(
+                &unit(&[obu(6, &key_frame_header(13, Some((7680, 4320))))]),
+                &uhd8k
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            admit(
+                &unit(&[obu(3, &inter_frame_header(13, Some((3840, 2160))))]),
+                &uhd8k
+            ),
+            Ok(())
+        );
+
+        // Cut inside the explicit size.
+        let cut = &key_frame_header(16, Some((1280, 720)))[..3];
+        assert!(
+            av1::frame_header_size(cut, &fhd)
+                .unwrap_err()
+                .contains("truncated")
+        );
+    }
+
+    /// A frame header before the unit's sequence header would be admitted
+    /// under that header's syntax while a decoder reads it under the one
+    /// before: the unit is refused, whatever the frame says.
+    #[test]
+    fn a_frame_header_before_its_first_sequence_header_is_refused() {
+        let sequence_header = full_sequence_header(1280, 720, 16);
+        let fields = av1::parse_sequence_header(&sequence_header).unwrap();
+        let frame = obu(6, &key_frame_header(16, Some((1280, 720))));
+        let admit =
+            |bytes: &[u8]| av1::admit_frame_headers(&av1::parse_obus(bytes).unwrap(), &fields);
+        assert_eq!(
+            admit(&[obu(1, &sequence_header), frame.clone()].concat()),
+            Ok(())
+        );
+        // A sequence header repeated after a frame (av1-spec §7.5).
+        assert_eq!(
+            admit(
+                &[
+                    obu(1, &sequence_header),
+                    frame.clone(),
+                    obu(1, &sequence_header),
+                    frame.clone()
+                ]
+                .concat()
+            ),
+            Ok(())
+        );
+        for frame_header in [
+            frame,
+            obu(3, &key_frame_header(16, None)),
+            obu(7, &key_frame_header(16, None)),
+        ] {
+            let refused = admit(&[frame_header, obu(1, &sequence_header)].concat());
+            assert!(
+                refused
+                    .unwrap_err()
+                    .contains("before the first sequence header")
+            );
+        }
     }
 }

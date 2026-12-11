@@ -16,6 +16,10 @@ path = "src/main.rs"
 
 [dependencies]
 arcen-session.workspace = true
+# The Pier's own log-name rules: `--purge` takes from a shared `logs` folder
+# only what the Pier's log maintenance recognises. Already in the graph
+# through arcen-session.
+arcen-telemetry.workspace = true
 # `issuer`: the shared certificate issuer every Pier uses.
 arcen-transport = { workspace = true, default-features = false, features = ["issuer"] }
 serde_json.workspace = true
@@ -35,6 +39,10 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_IO",
+    # The machine's `ProgramData` from HKLM and the system drive from the
+    # kernel, as the Pier resolves its data directory.
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     # Starts the service and reads its state, checkpoint and wait hint
     # while it comes up.
     "Win32_System_Services",

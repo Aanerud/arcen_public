@@ -31,21 +31,21 @@
 
 use arcen_media::video::ResolvedMediaPlan;
 use arcen_media::{
-    MediaContractError, RegionMediaRoster, RequestedMonitorTopology, SessionMonitorId,
-    TopologyGeneration,
+    negotiate_regions, MediaContractError, NegotiatedRegions, NegotiationFailure,
+    RegionMediaRoster, RequestedMonitorTopology, SessionMonitorId, TopologyGeneration,
 };
 use arcen_outputs::admission::{
-    admit_regions, offer_max_monitors, AdmissionGates, AdmissionOutcome, DegradeReason, GateClosed,
-    OfferEncoder, OfferPolicy, RegionAdmissionPolicy,
+    admit_offered, offer_max_monitors, AdmissionGates, AdmissionOutcome, Availability, GateClosed,
+    OfferEncoder, OfferPolicy, OfferedRegionPolicy,
 };
 use arcen_outputs::applied::{
     assemble_applied_regions, AppliedRegion, AppliedRegionAssembler, OriginTranslation,
+    RegionReason, RegionReasons,
 };
 use arcen_protocol::messages::{
-    AdvertisedMultiMonitorOffer, AppliedMonitorDescriptorMsg, AppliedMonitorMediaPlanMsg,
-    AppliedMonitorTopologyMsg, AuthMultiMonitorOfferMsg, AuthMultiMonitorRequestMsg,
-    ClientDisplayId, ClientDisplayIdError, MultiMonitorCarrierMsg, MultiMonitorValidationError,
-    RotationMsg, ServerMultiMonitorMsg, TopologyBackendKindMsg,
+    AppliedMonitorDescriptorMsg, AppliedMonitorTopologyMsg, AuthMultiMonitorOfferMsg,
+    AuthMultiMonitorRequestMsg, ClientDisplayId, ClientDisplayIdError, MultiMonitorCarrierMsg,
+    MultiMonitorValidationError, RotationMsg, ServerMultiMonitorMsg, TopologyBackendKindMsg,
 };
 use thiserror::Error;
 
@@ -301,13 +301,15 @@ pub enum MultiMonitorOutcome {
     NotRequested,
     /// The client requested multi-monitor but this host falls back to its
     /// existing single-primary degrade behavior for a documented, typed
-    /// reason. No partial topology is ever applied: admission is atomic —
-    /// either every requested monitor plans successfully, or none do.
+    /// reason. No partial topology is ever applied: a plan is the whole
+    /// layout or its closest fit, planned whole, or nothing.
     Degraded(MultiMonitorDegradeReason),
-    /// The requested topology was fully, atomically planned onto this host's
+    /// The requested topology, or on Xorg its closest fit when the whole
+    /// layout cannot be planned (`plan_closest_fit_within`; the Deck names
+    /// the monitors left out), was planned whole onto this host's
     /// configured head inventory, using `carrier` — the host-selected
     /// element of the client/host common carrier intersection computed via
-    /// [`AdvertisedMultiMonitorOffer::select_carrier`] — as the carrier this
+    /// [`arcen_media::negotiate_regions`] — as the carrier this
     /// session applies. Reaching this variant already required the carrier
     /// gate to be open, so `net::server` acts on it: spawning a per-monitor
     /// capenc supervisor, a session-launcher-generated multi-head dedicated
@@ -350,21 +352,21 @@ impl From<SharedAdmissionOutcome> for MultiMonitorOutcome {
     fn from(outcome: SharedAdmissionOutcome) -> Self {
         match outcome {
             AdmissionOutcome::NotRequested => Self::NotRequested,
-            AdmissionOutcome::Degraded(DegradeReason::Gate(gate)) => Self::Degraded(match gate {
-                GateClosed::CarrierNotReady => MultiMonitorDegradeReason::CarrierNotYetEnabled,
-                GateClosed::OperatorDisabled => MultiMonitorDegradeReason::GateDisabled,
-                GateClosed::NoInventoryAvailable => {
-                    MultiMonitorDegradeReason::NoInventoryConfigured
-                }
-                GateClosed::NotAdvertised => MultiMonitorDegradeReason::NotAdvertised,
-                // `GateClosed` is `#[non_exhaustive]`: a gate this host does
-                // not yet name still refuses, and refusing is exactly what
-                // `GateDisabled` already means to an operator. Fail closed
-                // rather than admit an unknown gate's request.
-                _ => MultiMonitorDegradeReason::GateDisabled,
-            }),
-            AdmissionOutcome::Degraded(DegradeReason::Rejected(rejection)) => {
-                Self::Degraded(rejection.source)
+            AdmissionOutcome::Degraded(reason) => {
+                Self::Degraded(reason.into_host_reason(|gate| match gate {
+                    GateClosed::CarrierNotReady => MultiMonitorDegradeReason::CarrierNotYetEnabled,
+                    GateClosed::OperatorDisabled => MultiMonitorDegradeReason::GateDisabled,
+                    GateClosed::NoInventoryAvailable => {
+                        MultiMonitorDegradeReason::NoInventoryConfigured
+                    }
+                    GateClosed::NotAdvertised => MultiMonitorDegradeReason::NotAdvertised,
+                    // `GateClosed` is `#[non_exhaustive]`: a gate this host
+                    // does not yet name still refuses, and refusing is
+                    // exactly what `GateDisabled` already means to an
+                    // operator. Fail closed rather than admit an unknown
+                    // gate's request.
+                    _ => MultiMonitorDegradeReason::GateDisabled,
+                }))
             }
             AdmissionOutcome::Admitted { plan, carrier } => Self::Planned { plan, carrier },
         }
@@ -459,10 +461,11 @@ pub fn build_offer(gate: &MultiMonitorGate) -> Option<AuthMultiMonitorOfferMsg> 
 /// ordered carrier support, bundled together since [`AuthMultiMonitorRequestMsg`]
 /// became the auth-time carrier authority.
 ///
-/// The gate order itself lives in [`arcen_outputs::admission::admit_regions`],
-/// not here: this function only states which of this host's facts open each
-/// shared gate and hands over a [`LinuxRegionAdmission`] policy for the
-/// host-shaped steps. The carrier gate is checked first and unconditionally,
+/// The gate order and the negotiation against the sent offer live in
+/// [`arcen_outputs::admission::admit_offered`] and
+/// [`arcen_media::negotiate_regions`], not here: this function only states
+/// which of this host's facts open each shared gate and hands over a
+/// [`LinuxRegionAdmission`] policy for planning and the encoder policy. The carrier gate is checked first and unconditionally,
 /// so every other check (operator gate, inventory,
 /// advertised-offer/carrier validation, request conversion, planning, encoder
 /// policy) only ever runs once [`MULTI_MONITOR_CARRIER_READY`] is `true` —
@@ -475,8 +478,8 @@ pub fn admit_requested_topology(
     offer: Option<&AuthMultiMonitorOfferMsg>,
     requested: Option<&AuthMultiMonitorRequestMsg>,
 ) -> MultiMonitorOutcome {
-    let policy = LinuxRegionAdmission::new(gate, offer);
-    admit_regions(policy.gates(), &policy, requested).into()
+    let policy = LinuxRegionAdmission::new(gate);
+    admit_offered(policy.availability(), &policy, offer, requested).into()
 }
 
 /// A Deck states each monitor as seen on its desk (a quarter-turned monitor
@@ -507,86 +510,60 @@ fn native_oriented(
 }
 
 /// This host's implementation of the shared multi-region admission steps.
-///
-/// Borrows this connection's offer; the offer and carrier steps both take
-/// their evidence from it (`AdvertisedMultiMonitorOffer::from_offer`).
 struct LinuxRegionAdmission<'a> {
     gate: &'a MultiMonitorGate,
     inventory: Option<&'a HeadInventory>,
-    /// `Some` exactly when this host advertised an offer on this connection.
-    offer: Option<&'a AuthMultiMonitorOfferMsg>,
 }
 
 impl<'a> LinuxRegionAdmission<'a> {
-    fn new(gate: &'a MultiMonitorGate, offer: Option<&'a AuthMultiMonitorOfferMsg>) -> Self {
+    fn new(gate: &'a MultiMonitorGate) -> Self {
         Self {
             gate,
             inventory: gate.usable_inventory(),
-            offer,
         }
     }
 
-    fn gates(&self) -> AdmissionGates {
-        AdmissionGates {
+    fn availability(&self) -> Availability {
+        Availability {
             carrier_ready: MULTI_MONITOR_CARRIER_READY,
             operator_enabled: self.gate.advertise_enabled,
             inventory_available: self.gate.has_outputs(),
-            offer_advertised: self.offer.is_some(),
         }
-    }
-
-    /// The offer's evidence. The shared `offer_advertised` gate already
-    /// refused a connection without an offer, so `None` here is a typed,
-    /// non-panicking fallback.
-    fn advertised(&self) -> Result<AdvertisedMultiMonitorOffer<'_>, MultiMonitorDegradeReason> {
-        let Some(offer) = self.offer else {
-            return Err(MultiMonitorDegradeReason::NotAdvertised);
-        };
-        AdvertisedMultiMonitorOffer::from_offer(offer)
-            .map_err(MultiMonitorDegradeReason::ExceedsAdvertisedOffer)
     }
 }
 
-impl RegionAdmissionPolicy for LinuxRegionAdmission<'_> {
+impl OfferedRegionPolicy for LinuxRegionAdmission<'_> {
+    type Offer = AuthMultiMonitorOfferMsg;
     type Request = AuthMultiMonitorRequestMsg;
-    type Carrier = MultiMonitorCarrierMsg;
+    type Negotiated = NegotiatedRegions<MultiMonitorCarrierMsg>;
+    type Failure = NegotiationFailure;
     type Plan = LinuxTopologyPlan;
     type Rejection = MultiMonitorDegradeReason;
 
-    fn validate_advertised_offer(
+    fn negotiate(
         &self,
+        offer: &AuthMultiMonitorOfferMsg,
         requested: &AuthMultiMonitorRequestMsg,
-    ) -> Result<(), MultiMonitorDegradeReason> {
-        self.advertised()?
-            .validate_request(requested)
-            .map_err(MultiMonitorDegradeReason::ExceedsAdvertisedOffer)
-    }
-
-    fn select_carrier(
-        &self,
-        requested: &AuthMultiMonitorRequestMsg,
-    ) -> Result<MultiMonitorCarrierMsg, MultiMonitorDegradeReason> {
+    ) -> Result<NegotiatedRegions<MultiMonitorCarrierMsg>, NegotiationFailure> {
         // This host has no carrier preference beyond the single carrier it
         // advertises, so `OFFERED_CARRIERS` doubles as the preferred order.
-        self.advertised()?
-            .select_carrier(requested, &OFFERED_CARRIERS)
-            .map_err(MultiMonitorDegradeReason::ExceedsAdvertisedOffer)
+        negotiate_regions(offer, requested, &OFFERED_CARRIERS)
     }
 
-    fn convert_request(
-        &self,
-        requested: &AuthMultiMonitorRequestMsg,
-    ) -> Result<RequestedMonitorTopology, MultiMonitorDegradeReason> {
-        RequestedMonitorTopology::try_from(requested.requested_topology())
-            .map_err(MultiMonitorDegradeReason::InvalidRequestedTopology)
+    fn negotiation_rejection(&self, failure: NegotiationFailure) -> MultiMonitorDegradeReason {
+        failure.into_reason(
+            MultiMonitorDegradeReason::ExceedsAdvertisedOffer,
+            MultiMonitorDegradeReason::InvalidRequestedTopology,
+        )
     }
 
     fn plan_topology(
         &self,
         requested: &AuthMultiMonitorRequestMsg,
-        topology: &RequestedMonitorTopology,
+        negotiated: &NegotiatedRegions<MultiMonitorCarrierMsg>,
         generation: TopologyGeneration,
     ) -> Result<LinuxTopologyPlan, MultiMonitorDegradeReason> {
+        let topology = negotiated.topology();
         let mut plan = match self.gate.virtual_outputs {
             Some(virtual_outputs) => topology::plan_virtual_topology(
                 topology,
@@ -608,19 +585,51 @@ impl RegionAdmissionPolicy for LinuxRegionAdmission<'_> {
                 } else {
                     topology::MAX_VIRTUAL_FRAMEBUFFER_DIMENSION_PX
                 };
-                topology::plan_topology_within(&native, generation, inventory, max_screen_edge)
+                match topology::plan_topology_within(&native, generation, inventory, max_screen_edge)
+                {
+                    // The one alternative after the exact plan: the closest
+                    // fit, which the Deck is told about by the applied
+                    // sidecar (ADR 0009, amendment 2026-12-06). A joined
+                    // console may be fitted as well (amendment, ADR 0025).
+                    Err(exact) if exact.fit_eligible() => {
+                        match topology::plan_closest_fit_within(
+                            &native,
+                            generation,
+                            inventory,
+                            max_screen_edge,
+                        ) {
+                            Some(fit) => {
+                                tracing::warn!(
+                                    target: crate::logging::target::DISPLAY,
+                                    %exact,
+                                    requested = native.monitors().len(),
+                                    shown = fit.monitors.len(),
+                                    "Match My Layout cannot be served whole on this desktop; serving the closest fit, which the Deck names"
+                                );
+                                Ok(fit)
+                            }
+                            None => Err(exact),
+                        }
+                    }
+                    planned => planned,
+                }
             }
         }
         .map_err(MultiMonitorDegradeReason::PlanningFailed)?;
         if self.gate.console {
             plan.backend = topology::LinuxTopologyBackend::ConsoleOutputs;
         }
-        for (planned, requested) in plan
-            .monitors
-            .iter_mut()
-            .zip(requested.requested_topology().monitors().iter())
-        {
-            planned.quality_intent = requested.quality_intent;
+        // A fit names fewer monitors than were asked for, so each wire-only
+        // quality is found by the display's id, never by roster position.
+        for planned in &mut plan.monitors {
+            if let Some(requested) = requested
+                .requested_topology()
+                .monitors()
+                .iter()
+                .find(|monitor| monitor.client_display_id.as_str() == planned.client_display_id)
+            {
+                planned.quality_intent = requested.quality_intent;
+            }
         }
         Ok(plan)
     }
@@ -713,6 +722,7 @@ pub fn build_applied_capability(
     media: &[(SessionMonitorId, ResolvedMediaPlan)],
     negotiated: &RegionMediaRoster,
     degradation_reason: Option<&str>,
+    region_reasons: &[RegionReason],
 ) -> Result<ServerMultiMonitorMsg, AppliedCapabilityError> {
     let (max_monitors, supported_rotations) = gate
         .advertised()
@@ -727,13 +737,16 @@ pub fn build_applied_capability(
     let translation = OriginTranslation::to_origin(0, 0);
     let descriptors = assemble_applied_regions(
         &LinuxAppliedRegions {
-            degradation_reason,
             backend: plan.backend,
         },
         &plan.monitors,
         media,
         negotiated,
         translation,
+        RegionReasons {
+            session_degradation: degradation_reason,
+            regions: region_reasons,
+        },
     )?;
 
     // The declared desktop is the applied monitors' bounding box: the whole
@@ -838,13 +851,11 @@ pub fn plan_under_served_contract(
 /// shape, the `client_display_id` re-validation, and this host's own
 /// `refresh_hz` placeholder. The join order and the budget rule are
 /// [`assemble_applied_regions`]'s.
-struct LinuxAppliedRegions<'a> {
-    /// The session's degradation, published on every display.
-    degradation_reason: Option<&'a str>,
+struct LinuxAppliedRegions {
     backend: LinuxTopologyBackend,
 }
 
-impl AppliedRegionAssembler for LinuxAppliedRegions<'_> {
+impl AppliedRegionAssembler for LinuxAppliedRegions {
     type Region = LinuxMonitorPlan;
     type Resolved = ResolvedMediaPlan;
     type Descriptor = AppliedMonitorDescriptorMsg;
@@ -864,6 +875,7 @@ impl AppliedRegionAssembler for LinuxAppliedRegions<'_> {
     ) -> Result<AppliedMonitorDescriptorMsg, AppliedCapabilityError> {
         let monitor = region.region;
         let resolved = region.resolved;
+        let (degraded, reason) = region.published_reason();
         let client_display_id =
             ClientDisplayId::new(monitor.client_display_id.clone()).map_err(|error| {
                 AppliedCapabilityError::InvalidClientDisplayId(
@@ -871,17 +883,14 @@ impl AppliedRegionAssembler for LinuxAppliedRegions<'_> {
                     error,
                 )
             })?;
+        let (x, y) = region
+            .published_origin(monitor.x, monitor.y)
+            .map_err(|_| AppliedCapabilityError::AppliedTranslationOverflow)?;
         Ok(AppliedMonitorDescriptorMsg {
             client_display_id,
             session_monitor_id: monitor.session_monitor_id.get(),
-            x: region
-                .translation
-                .apply_x(monitor.x)
-                .map_err(|_| AppliedCapabilityError::AppliedTranslationOverflow)?,
-            y: region
-                .translation
-                .apply_y(monitor.y)
-                .map_err(|_| AppliedCapabilityError::AppliedTranslationOverflow)?,
+            x,
+            y,
             width_px: monitor.width,
             height_px: monitor.height,
             // A virtual output runs at the requested refresh. The dedicated
@@ -898,24 +907,18 @@ impl AppliedRegionAssembler for LinuxAppliedRegions<'_> {
             },
             rotation: monitor.rotation.into(),
             is_primary: monitor.primary,
-            media_plan: AppliedMonitorMediaPlanMsg {
-                stream_epoch: region.stream_epoch(),
-                encoder_backend: resolved.backend.ready_token().to_owned(),
-                encoder_class: resolved.backend.accelerator_class().token().to_owned(),
-                codec: resolved.codec_token().to_owned(),
-                chroma: resolved.chroma_token().to_owned(),
-                width_px: resolved.width,
-                height_px: resolved.height,
-                fps: resolved.fps,
-                // The host-authoritative per-region budget this session's
-                // encoder set was actually admitted with, read verbatim off
-                // the negotiated `RegionMediaPlan` rather than recomputed
-                // here, so plan and wire cannot diverge.
-                bitrate_kbps: region.bitrate_kbps(),
-                cursor_mode: resolved.cursor_mode,
-                degraded: self.degradation_reason.is_some(),
-                degradation_reason: self.degradation_reason.unwrap_or_default().to_owned(),
-            },
+            // The host-authoritative per-region budget this session's encoder
+            // set was actually admitted with, read verbatim off the
+            // negotiated `RegionMediaPlan` rather than recomputed here, so
+            // plan and wire cannot diverge. The session's degradation names
+            // every display; otherwise a display's own degradation, else its
+            // own non-degrading reason (the shared rule).
+            media_plan: resolved.applied_media_plan_msg(
+                region.stream_epoch(),
+                region.bitrate_kbps(),
+                degraded,
+                reason,
+            ),
         })
     }
 }
@@ -1398,6 +1401,7 @@ mod tests {
             &media,
             &negotiated_roster(&fitted),
             None,
+            &[],
         )
         .expect("applied capability must build");
         let applied = capability.applied_topology().expect("applied");
@@ -1630,10 +1634,246 @@ mod tests {
                 Some(&two_monitors),
             )),
         ];
-        assert_eq!(
-            serde_json::to_value(outcomes).unwrap(),
-            baseline["outcomes"]
+        // A Linux outcome #626 changed is named, with its reason, in the
+        // fixture's `outcome_differences`; the row stays the Windows one.
+        let mut expected = baseline["outcomes"].clone();
+        for difference in baseline["outcome_differences"]["linux"]
+            .as_array()
+            .expect("Linux outcome differences")
+        {
+            let index =
+                usize::try_from(difference["index"].as_u64().expect("index")).expect("index fits");
+            assert!(difference["changed"]
+                .as_str()
+                .is_some_and(|why| !why.is_empty()));
+            expected[index] = difference["outcome"].clone();
+        }
+        assert_eq!(serde_json::to_value(outcomes).unwrap(), expected);
+    }
+
+    /// The facts a baseline case may state for this Pier.
+    const BASELINE_FACTS: [&str; 5] = [
+        "operator_enabled",
+        "operator_ceiling",
+        "encoder",
+        "outputs",
+        "virtual_outputs",
+    ];
+
+    /// The variant path of a typed reason's `Debug` form without its fields:
+    /// `PlanningFailed(InsufficientHeads { .. })` is
+    /// `PlanningFailed(InsufficientHeads)`.
+    fn variant_path(debug: &str) -> String {
+        let name: String = debug
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        match debug[name.len()..].strip_prefix('(') {
+            Some(inner) if inner.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                format!("{name}({})", variant_path(inner))
+            }
+            _ => name,
+        }
+    }
+
+    fn baseline_rotation(degrees: &serde_json::Value) -> RotationMsg {
+        match degrees.as_u64().expect("rotation in degrees") {
+            0 => RotationMsg::Degrees0,
+            90 => RotationMsg::Degrees90,
+            180 => RotationMsg::Degrees180,
+            270 => RotationMsg::Degrees270,
+            other => panic!("rotation {other}"),
+        }
+    }
+
+    fn baseline_request(
+        baseline: &serde_json::Value,
+        case: &serde_json::Value,
+    ) -> Option<AuthMultiMonitorRequestMsg> {
+        let roster = baseline["rosters"][case["request"].as_str()?]
+            .as_array()
+            .expect("roster");
+        let monitors = roster
+            .iter()
+            .enumerate()
+            .map(|(index, monitor)| {
+                let coordinate =
+                    |key: &str| i32::try_from(monitor[key].as_i64().expect(key)).expect(key);
+                let extent =
+                    |key: &str| u32::try_from(monitor[key].as_u64().expect(key)).expect(key);
+                descriptor(
+                    monitor["id"].as_str().expect("id"),
+                    u32::try_from(index + 1).expect("index"),
+                    (coordinate("x"), coordinate("y")),
+                    (extent("w"), extent("h")),
+                    monitor["primary"].as_bool().expect("primary"),
+                    baseline_rotation(&monitor["rot"]),
+                )
+            })
+            .collect();
+        let carriers = case.get("carriers").map_or_else(
+            || OFFERED_CARRIERS.to_vec(),
+            |carriers| serde_json::from_value(carriers.clone()).expect("carriers"),
         );
+        Some(
+            AuthMultiMonitorRequestMsg::new(
+                RequestedMonitorTopologyMsg::new(monitors).expect("roster"),
+                carriers,
+            )
+            .expect("request"),
+        )
+    }
+
+    /// This Pier's gate for a case's facts, built as `net::server`'s
+    /// `multi_monitor_gate` builds it for a dedicated Xorg desktop
+    /// (`MultiMonitorGate::from_config` with the configured or discovered
+    /// heads, every one rotation-capable) or, given proven virtual outputs,
+    /// a Wayland one (`MultiMonitorGate::wayland`). The encoder is what the
+    /// configuration accepts (`parse_encoder_selection`) and resolves
+    /// (`Config::resolved_multi_monitor_encoder`, for Wayland
+    /// `Config::wayland_multi_monitor_encoder`), never a raw `auto`.
+    fn baseline_gate(facts: &serde_json::Value) -> MultiMonitorGate {
+        let fact = facts["encoder"].as_str().unwrap_or("auto");
+        let requested = match fact {
+            "auto" => EncoderSelection::Auto,
+            "native_nvenc" => EncoderSelection::NativeNvenc,
+            "software_h264" => EncoderSelection::SoftwareH264,
+            "software_av1" => EncoderSelection::SoftwareAv1,
+            "media_foundation_hardware" => EncoderSelection::MediaFoundationHardware,
+            other => panic!("encoder {other}"),
+        };
+        let encoder = crate::media::capenc::parse_encoder_selection(requested.as_arg())
+            .unwrap_or_else(|error| {
+                panic!("this Pier does not accept encoder {fact} ({error}); mark the column n/a")
+            });
+        let outputs = usize::try_from(facts["outputs"].as_u64().unwrap_or(4)).expect("outputs");
+        let config = crate::cli::Config {
+            encoder,
+            desktop_mode: arcen_session::console_session::DesktopMode::Dedicated,
+            multi_monitor: LinuxMultiMonitorConfig {
+                advertise_enabled: facts["operator_enabled"].as_bool().unwrap_or(true),
+                max_monitors: facts["operator_ceiling"]
+                    .as_u64()
+                    .map(|ceiling| u8::try_from(ceiling).expect("ceiling")),
+                heads: topology::VALID_HEAD_TOKENS
+                    .iter()
+                    .take(outputs)
+                    .map(|head| (*head).to_owned())
+                    .collect(),
+                ..LinuxMultiMonitorConfig::default()
+            },
+            ..crate::cli::Config::default()
+        };
+        if let Some(outputs) = facts["virtual_outputs"].as_u64() {
+            return MultiMonitorGate::wayland(
+                &config.multi_monitor,
+                config.wayland_multi_monitor_encoder(),
+                Some(VirtualOutputGate::new(
+                    arcen_session::wayland_outputs::VirtualOutputMode::RemoteMonitors,
+                    usize::try_from(outputs).expect("outputs"),
+                )),
+            );
+        }
+        MultiMonitorGate::from_config(
+            &config.multi_monitor,
+            config.resolved_multi_monitor_encoder(),
+        )
+        .expect("valid heads")
+    }
+
+    fn baseline_ids(plan: &LinuxTopologyPlan) -> String {
+        plan.monitors
+            .iter()
+            .map(|monitor| {
+                format!(
+                    "{}={}",
+                    monitor.client_display_id,
+                    monitor.session_monitor_id.get()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// What this Pier does with one baseline case, as its token.
+    fn baseline_token(baseline: &serde_json::Value, case: &serde_json::Value) -> String {
+        let facts = &case["facts"];
+        if let Some(facts) = facts.as_object() {
+            for fact in facts.keys() {
+                assert!(
+                    BASELINE_FACTS.contains(&fact.as_str()),
+                    "{}: this Pier has no fact {fact}; mark its column n/a",
+                    case["name"]
+                );
+            }
+        }
+        let gate = baseline_gate(facts);
+        // `net::server` admits against the offer `build_offer` makes from
+        // the same gate, never one the gate could not make.
+        let offer = build_offer(&gate);
+        if case["phase"] == "preauth" {
+            return offer.map_or_else(
+                || "withheld".to_owned(),
+                |offer| {
+                    let rotations = match offer.supported_rotations() {
+                        rotations if rotations == RotationMsg::ALL => "all",
+                        [RotationMsg::Degrees0] => "upright",
+                        other => panic!("rotations {other:?}"),
+                    };
+                    format!("offer max={} rotations={rotations}", offer.max_monitors())
+                },
+            );
+        }
+        let outcome = admit_requested_topology(
+            &gate,
+            offer.as_ref(),
+            baseline_request(baseline, case).as_ref(),
+        );
+        let served = case["phase"] == "served";
+        match outcome {
+            MultiMonitorOutcome::NotRequested => "not_requested".to_owned(),
+            MultiMonitorOutcome::Degraded(reason) => {
+                let reason = variant_path(&format!("{reason:?}"));
+                // `net::server` serves a request that was not admitted as one
+                // stream on the legacy path.
+                if served {
+                    format!("single_stream after degraded:{reason}")
+                } else {
+                    format!("degraded:{reason}")
+                }
+            }
+            MultiMonitorOutcome::Planned { plan, carrier } => {
+                assert_eq!(carrier, MultiMonitorCarrierMsg::MuxedReliableStream);
+                let verb = if served { "exact" } else { "planned" };
+                format!("{verb} ids={}", baseline_ids(&plan))
+            }
+        }
+    }
+
+    /// #626 step 1: what this Pier offers, admits and serves for every case
+    /// of the cross-Pier baseline, which the Windows and macOS Piers run
+    /// with their own facts.
+    #[test]
+    fn match_my_layout_decisions_match_the_cross_pier_baseline() {
+        let baseline: serde_json::Value =
+            serde_json::from_str(CROSS_HOST_OUTCOME_BASELINE).expect("baseline");
+        let mut differences = Vec::new();
+        for case in baseline["cases"].as_array().expect("cases") {
+            let name = case["name"].as_str().expect("name");
+            let expected = case["expect"]["linux"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} has no linux column"));
+            if expected.starts_with("n/a: ") {
+                continue;
+            }
+            let observed = baseline_token(&baseline, case);
+            if observed != expected {
+                differences.push(format!(
+                    "{name}: expected {expected:?}, observed {observed:?}"
+                ));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
     }
 
     /// Drives the shared admission steps for a request this host definitely
@@ -1791,12 +2031,11 @@ mod tests {
     }
 
     #[test]
-    fn admit_request_fails_the_whole_request_atomically_when_any_monitor_cannot_be_planned() {
-        // The advertised offer permits up to 4 monitors (so the request
-        // clears offer/carrier validation), but this host's configured head
-        // inventory only has 2 heads: the 3-monitor request must fail
-        // wholesale during planning — no partial 2-of-3 plan is ever
-        // produced.
+    fn a_request_beyond_the_heads_is_planned_as_the_closest_fit_not_in_part() {
+        // The offer permits 4 monitors but only 2 heads remain: the closest
+        // fit is the primary and the first other monitor, planned whole
+        // (never the exact plan's first two heads with the third dropped
+        // half-way); the Deck names the third.
         let gate = enabled_gate(2);
         let offer = sample_offer(4);
         let request = sample_request(vec![
@@ -1804,10 +2043,107 @@ mod tests {
             descriptor("b", 2, (1920, 0), (1280, 720), false, RotationMsg::Degrees0),
             descriptor("c", 3, (3200, 0), (1280, 720), false, RotationMsg::Degrees0),
         ]);
-        let error = admit_request(&gate, Some(&offer), &request).expect_err("must fail");
+        let (plan, _) = admit_request(&gate, Some(&offer), &request).expect("a fit");
+        let shown: Vec<_> = plan
+            .monitors
+            .iter()
+            .map(|monitor| (monitor.client_display_id.as_str(), monitor.head.as_str()))
+            .collect();
+        assert_eq!(shown, [("a", "DFP-0"), ("b", "DFP-1")]);
+    }
+
+    #[test]
+    fn four_wide_monitors_beyond_the_screen_are_fitted_to_three_with_their_qualities() {
+        // Four 2560-wide monitors need a 10240-pixel screen; a dedicated
+        // Xorg screen stops at 8192. Before #626 the whole layout fell back
+        // to one legacy stream; now three are served and the fourth named.
+        let gate = enabled_gate(4);
+        let offer = sample_offer(4);
+        let mut far = descriptor(
+            "d",
+            4,
+            (7680, 0),
+            (2560, 1440),
+            false,
+            RotationMsg::Degrees0,
+        );
+        far.quality_intent = arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired;
+        let mut third = descriptor(
+            "c",
+            3,
+            (5120, 0),
+            (2560, 1440),
+            false,
+            RotationMsg::Degrees0,
+        );
+        third.quality_intent = arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired;
+        let request = sample_request(vec![
+            descriptor("a", 1, (0, 0), (2560, 1440), true, RotationMsg::Degrees0),
+            descriptor(
+                "b",
+                2,
+                (2560, 0),
+                (2560, 1440),
+                false,
+                RotationMsg::Degrees0,
+            ),
+            third,
+            far,
+        ]);
+        let (plan, _) = admit_request(&gate, Some(&offer), &request).expect("a fit");
+        let shown: Vec<_> = plan
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.client_display_id.as_str(),
+                    monitor.session_monitor_id.get(),
+                    monitor.quality_intent,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "a",
+                    1,
+                    arcen_protocol::messages::MonitorQualityIntentMsg::HostDefault
+                ),
+                (
+                    "b",
+                    2,
+                    arcen_protocol::messages::MonitorQualityIntentMsg::HostDefault
+                ),
+                (
+                    "c",
+                    3,
+                    arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired
+                ),
+            ]
+        );
+        assert_eq!(plan.virtual_width, 7680);
+    }
+
+    #[test]
+    fn a_primary_this_desktop_cannot_show_is_refused_not_fitted() {
+        let gate = enabled_gate(2);
+        let offer = sample_offer(2);
+        let request = sample_request(vec![
+            descriptor("a", 1, (0, 0), (8192, 4320), true, RotationMsg::Degrees0),
+            descriptor(
+                "b",
+                2,
+                (8192, 0),
+                (1920, 1080),
+                false,
+                RotationMsg::Degrees0,
+            ),
+        ]);
+        let error = admit_request(&gate, Some(&offer), &request).expect_err("refused");
         assert!(matches!(
             error,
-            MultiMonitorDegradeReason::PlanningFailed(LinuxTopologyError::InsufficientHeads { .. })
+            MultiMonitorDegradeReason::PlanningFailed(LinuxTopologyError::MonitorTooLarge(..))
         ));
     }
 
@@ -2019,6 +2355,7 @@ mod tests {
             &media,
             &negotiated_roster(&plan),
             None,
+            &[],
         )
         .expect("applied capability must build");
         assert_eq!(
@@ -2094,8 +2431,9 @@ mod tests {
             .collect();
         let negotiated = negotiated_roster(&plan);
 
-        let capability = build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None)
-            .expect("applied capability must build");
+        let capability =
+            build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None, &[])
+                .expect("applied capability must build");
         let applied = capability
             .applied_topology()
             .expect("applied topology must be present");
@@ -2167,8 +2505,9 @@ mod tests {
             );
         }
 
-        let capability = build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None)
-            .expect("applied capability must build");
+        let capability =
+            build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None, &[])
+                .expect("applied capability must build");
         let applied = capability
             .applied_topology()
             .expect("applied topology must be present");
@@ -2179,6 +2518,83 @@ mod tests {
                 .all(|monitor| monitor.media_plan.bitrate_kbps
                     == arcen_media::BitrateBudgetKbps::NOMINAL_FLOOR_KBPS),
             "the applied capability must publish the negotiated budget, never a re-derived one"
+        );
+    }
+
+    /// #627 step 5b (GAP-059): each display publishes its own reason, as on
+    /// Windows: a display moved to another encoder is degraded and says why;
+    /// a 4:2:0 request refused inside a 4:4:4 contract says so without being
+    /// a degradation; a session degradation still names every display.
+    #[test]
+    fn each_display_publishes_its_own_encoder_and_chroma_reason() {
+        let gate = enabled_gate(2);
+        let offer = sample_offer(2);
+        let request = sample_request(vec![
+            descriptor("a", 1, (0, 0), (1920, 1080), true, RotationMsg::Degrees0),
+            descriptor("b", 2, (1920, 0), (1280, 720), false, RotationMsg::Degrees0),
+        ]);
+        let (plan, carrier) =
+            admit_request(&gate, Some(&offer), &request).expect("request must be admitted");
+        let media: Vec<(SessionMonitorId, ResolvedMediaPlan)> = plan
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.session_monitor_id,
+                    resolved_plan(monitor.width, monitor.height, 60),
+                )
+            })
+            .collect();
+        let negotiated = negotiated_roster(&plan);
+        let id = |index: usize| plan.monitors[index].session_monitor_id;
+        let reasons = [
+            RegionReason {
+                session_monitor_id: id(0),
+                reason: "chroma_420_outside_full_color_contract",
+                degraded: false,
+            },
+            RegionReason {
+                session_monitor_id: id(1),
+                reason: arcen_media::ENCODER_CEILING_DEGRADATION_REASON,
+                degraded: true,
+            },
+        ];
+        let published = |session: Option<&str>| {
+            build_applied_capability(
+                &gate,
+                &plan,
+                carrier,
+                &media,
+                &negotiated,
+                session,
+                &reasons,
+            )
+            .expect("applied capability must build")
+            .applied_topology()
+            .expect("applied topology")
+            .monitors()
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.media_plan.degraded,
+                    monitor.media_plan.degradation_reason.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            published(None),
+            [
+                (false, "chroma_420_outside_full_color_contract".to_owned()),
+                (true, "hardware_encoder_ceiling".to_owned()),
+            ]
+        );
+        assert_eq!(
+            published(Some("fps_reduced_by_encoder_capacity")),
+            [
+                (true, "fps_reduced_by_encoder_capacity".to_owned()),
+                (true, "fps_reduced_by_encoder_capacity".to_owned()),
+            ]
         );
     }
 
@@ -2205,8 +2621,9 @@ mod tests {
             .collect();
         let negotiated = negotiated_roster(&plan);
 
-        let capability = build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None)
-            .expect("applied capability must build");
+        let capability =
+            build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None, &[])
+                .expect("applied capability must build");
         assert_eq!(capability.max_monitors(), 2);
         assert_eq!(
             capability
@@ -2268,6 +2685,7 @@ mod tests {
                     &media,
                     &negotiated,
                     session_degradation(downgrade, stepdown),
+                    &[],
                 )
                 .expect("applied capability must build")
                 .applied_topology()
@@ -2315,7 +2733,7 @@ mod tests {
         )];
         let negotiated = negotiated_roster(&plan);
 
-        let error = build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None)
+        let error = build_applied_capability(&gate, &plan, carrier, &media, &negotiated, None, &[])
             .expect_err("must fail when a monitor's media plan is missing");
         assert!(matches!(error, AppliedCapabilityError::MissingMediaPlan(_)));
     }
@@ -2349,7 +2767,7 @@ mod tests {
             operator_ceiling: None,
         };
         let error =
-            build_applied_capability(&empty_gate, &plan, carrier, &media, &negotiated, None)
+            build_applied_capability(&empty_gate, &plan, carrier, &media, &negotiated, None, &[])
                 .expect_err("must fail without a usable inventory");
         assert_eq!(error, AppliedCapabilityError::NoInventoryConfigured);
     }

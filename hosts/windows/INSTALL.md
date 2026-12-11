@@ -252,7 +252,8 @@ Set-ArcenTreeAcl $dataRoot @(
 Set-ArcenTreeAcl $runtimeRoot @(
   '*S-1-5-18:(OI)(CI)F',
   '*S-1-5-32-544:(OI)(CI)F',
-  '*S-1-5-11:(OI)(CI)M'
+  '*S-1-5-11:(RD,WD,AD,REA,X,RA,RC,S)',
+  '*S-1-5-11:(OI)(CI)(IO)M'
 )
 Set-ArcenTreeAcl $recoveryRoot @(
   '*S-1-5-18:(OI)(CI)F',
@@ -303,8 +304,9 @@ $config = @{
     content = 'all'    # all | text | image
     max_bytes = 8388608
   }
-  # Optional. Create disclaimers\en_US.txt first; startup and validate-config
-  # reject missing, empty, invalid UTF-8, or files larger than 16 KiB.
+  # Optional. Create disclaimers\en_US.txt first, as one line without a final
+  # newline; startup and validate-config reject missing, empty, invalid UTF-8,
+  # files larger than 16 KiB, or any line break or other control character.
   auth = @{
     disclaimer = @{
       enabled = $false
@@ -362,9 +364,14 @@ restarting or reloading. Do not reuse another machine's certificate.
 The ACL procedure rejects junctions/symlinks, replaces ownership and the full
 DACL recursively, gives authenticated users read/execute only on installed
 binaries, keeps service data, TLS material, and the recovery directory
-SYSTEM/Administrators-only, and grants Modify only on the separate runtime
-directory. The recovery directory must never inherit the runtime directory's
-Authenticated Users grant.
+SYSTEM/Administrators-only, and in the separate runtime directory lets
+authenticated users only add files and folders, which inherit Modify, and
+never delete, rename or re-permission the directory itself. The service
+reads the agent's display journal through it, and refuses a journal whose
+path does not resolve to that very file (a junction or mount point on the
+way). The
+recovery directory must never inherit the runtime directory's Authenticated
+Users grant.
 
 `desktop.adapter` is matched case-insensitively against the exact DXGI adapter
 description. `desktop.output` is that adapter's local output ordinal. Capture

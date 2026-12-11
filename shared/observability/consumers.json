@@ -74,9 +74,29 @@
     {
       "package": "arcen-pier-linux",
       "dependency_kind": "normal",
-      "contracts": ["rotating_file", "runtime", "session_health", "sink", "support_bundle", "usb_forward"],
+      "contracts": ["encoder_admission", "event_excerpt", "rotating_file", "runtime", "session_health", "sink", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
       "production_uses": [
+        {
+          "id": "linux-pier-bundle-stamp",
+          "symbol": "write_pier_bundle",
+          "reason": "The support bundle's time, pseudonymization key and archive are stamped and written by the shared Pier recipe; the Pier supplies only its entropy and its sources."
+        },
+        {
+          "id": "linux-usb-attach-request",
+          "symbol": "pier_attach_request",
+          "reason": "A Deck's USB attach request is recorded, checked against the connection's devices and a repeat refusal named by the shared step; the Pier goes on to authorize and attach."
+        },
+        {
+          "id": "pier-bundle-recipe",
+          "symbol": "collect_pier_config",
+          "reason": "Both Piers build their support bundle on the shared Pier recipe (#633 D): archive name and limits, TLS exclusions, managed logs and the redacted pier.json; their own sources and notices stay local."
+        },
+        {
+          "id": "bounded-event-excerpt",
+          "symbol": "EventExcerptLimits",
+          "reason": "Both Piers bound the native-event excerpt a support bundle reads with the one validated shared budget (#633 F2); no host keeps its own limits type."
+        },
         {
           "id": "named-stalled-monitor",
           "gate": 6,
@@ -139,7 +159,7 @@
     {
       "package": "arcen-pier-macos",
       "dependency_kind": "normal",
-      "contracts": ["runtime", "sampler", "session_health", "support_bundle", "usb_forward"],
+      "contracts": ["microphone", "runtime", "sampler", "session_health", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
       "production_uses": [
         {
@@ -190,9 +210,29 @@
     {
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
-      "contracts": ["runtime", "session_health", "sink", "support_bundle", "usb_forward"],
+      "contracts": ["encoder_admission", "event_excerpt", "microphone", "runtime", "session_health", "sink", "support_bundle", "usb_forward"],
       "features": ["support-bundle"],
       "production_uses": [
+        {
+          "id": "windows-pier-bundle-stamp",
+          "symbol": "write_pier_bundle",
+          "reason": "The support bundle's time, pseudonymization key and archive are stamped and written by the shared Pier recipe; the Pier supplies only its entropy and its sources."
+        },
+        {
+          "id": "windows-usb-attach-request",
+          "symbol": "pier_attach_request",
+          "reason": "A Deck's USB attach request is recorded, checked against the connection's devices and a repeat refusal named by the shared step; the Pier goes on to authorize and attach."
+        },
+        {
+          "id": "pier-bundle-recipe",
+          "symbol": "collect_pier_config",
+          "reason": "Both Piers build their support bundle on the shared Pier recipe (#633 D): archive name and limits, TLS exclusions, managed logs and the redacted pier.json; their own sources and notices stay local."
+        },
+        {
+          "id": "bounded-event-excerpt",
+          "symbol": "EventExcerptLimits",
+          "reason": "Both Piers bound the native-event excerpt a support bundle reads with the one validated shared budget (#633 F2); no host keeps its own limits type."
+        },
         {
           "id": "named-stalled-monitor",
           "gate": 6,

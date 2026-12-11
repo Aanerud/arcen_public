@@ -478,7 +478,10 @@ pub const SEND_WINDOW_RESIZE_INTERVAL: std::time::Duration = std::time::Duration
 /// overtake them: measured on the Linux lab under a 3 Mbit/s bottleneck,
 /// frames 3.7 s old with the path's RTT still 44 ms, and audio and input
 /// feeling it too, because a priority stream only wins over bytes QUIC has not
-/// yet accepted. Every Pier runs this for every Deck connection.
+/// yet accepted. Every Pier and Deck runs this for its session connection
+/// through [`super::LaneConnection::keep_send_window_interactive`], which
+/// ends it with the lane runtime. Called directly, it holds a strong handle
+/// and so keeps `connection` open until something else closes it.
 pub async fn keep_send_window_interactive(connection: quinn::Connection) {
     let mut tick = tokio::time::interval(SEND_WINDOW_RESIZE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -515,6 +518,11 @@ pub fn recommended_transport_config_arc(
 /// closing frees the Pier's session within seconds and a same-user
 /// reattachment can prove it silent.
 ///
+/// The lanes are streams only, so the carrier neither advertises nor buffers
+/// QUIC DATAGRAM frames: a peer cannot fill a receive queue nothing reads,
+/// before sign-in or after. The datagram-capable `QuicPeer` adapter keeps
+/// [`recommended_transport_config`]'s buffers.
+///
 /// Every other parameter — flow-control windows, fairness, MTU, ACK
 /// frequency — is unchanged, and the Pier still runs
 /// [`keep_send_window_interactive`]. The per-stream receive window stays well
@@ -532,6 +540,8 @@ pub fn lane_transport_config(
     config.max_concurrent_uni_streams(VarInt::from_u32(limits.max_concurrent_uni_streams));
     config.keep_alive_interval(Some(crate::liveness::LANE_KEEPALIVE_INTERVAL));
     config.max_idle_timeout(Some(lane_idle_timeout()));
+    config.datagram_receive_buffer_size(None);
+    config.datagram_send_buffer_size(0);
     config.enable_segmentation_offload(segmentation_offload_choice(
         std::env::var("ARCEN_QUIC_SEGMENTATION_OFFLOAD")
             .ok()

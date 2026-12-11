@@ -32,11 +32,40 @@
 //!   waiting behind a stalled lane is the oldest adjacent pair of the same
 //!   stroke folded (newer wins), and every fold is counted in
 //!   [`InputLaneOutbox::pen_contact_decimated`].
+//!
+//! The backlog itself is bounded. When more than [`INPUT_BACKLOG_CAP`]
+//! records wait, or the oldest has waited [`INPUT_BACKLOG_MAX_AGE`], what
+//! waits is obsolete: replaying it when the lane recovers would act on a
+//! desktop the user has long stopped looking at. It is discarded whole and
+//! replaced by one release of everything held (`key_reset_modifiers` with
+//! [`RELEASE_ALL_HELD_INPUT_REASON`]), so no key or button stays down on the
+//! host for an edge that was never sent. Every reset is counted.
+//!
+//! A Pier's release of everything held also ends its region pointer focus,
+//! which the sender's [`crate::RegionInputEmitter`] does not see: it would
+//! keep sending region motion the Pier refuses as unfocused. So the outbox
+//! follows the sender's region focus through what it is given and, when the
+//! sender is focused at a reset, enters the Pier again at the sender's
+//! latest position: right after the release, numbered with the newest
+//! discarded region record's sequence (which the Pier never saw, and which
+//! is below every later one); or, when the reset discarded no region record,
+//! at the sender's next region pointer record: a motion is sent as an enter
+//! at the same position and sequence, and a button or scroll (sent without
+//! motion when the pointer has not moved) is preceded by an enter numbered
+//! with the sequence the emitter leaves unused below it.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
-use arcen_protocol::messages::{MOUSE_MOVE_RELATIVE, MouseMoveRelativeMsg, REGION_POINTER_MOTION};
+use arcen_protocol::messages::{
+    KeyResetModifiersMsg, MOUSE_MOVE_RELATIVE, MouseMoveRelativeMsg, REGION_PEN_EVENT,
+    REGION_POINTER_BUTTON, REGION_POINTER_ENTER, REGION_POINTER_LEAVE, REGION_POINTER_MOTION,
+    REGION_POINTER_SCROLL, RELEASE_ALL_HELD_INPUT_REASON,
+};
 use serde_json::Value;
+
+use crate::region_state::{RegionInputEvent, RegionLogicalPosition};
+use crate::region_wire::RegionInputWireMessage;
 
 /// How a queued input record may be treated under back-pressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +93,96 @@ pub enum InputRecordClass {
 /// a stalled lane cannot grow memory without limit.
 pub const PEN_CONTACT_BACKLOG_CAP: usize = 256;
 
+/// Records the outbox holds after coalescing (twice the pen contact backlog,
+/// so a stalled pen stroke is folded before the backlog is reset).
+pub const INPUT_BACKLOG_CAP: usize = 2 * PEN_CONTACT_BACKLOG_CAP;
+
+/// How long the oldest waiting record may wait before the backlog is
+/// obsolete and reset.
+pub const INPUT_BACKLOG_MAX_AGE: Duration = Duration::from_secs(2);
+
 const PEN_EVENT: &str = "pen_event";
-const REGION_PEN_EVENT: &str = "region_pen_event";
+
+/// Where the sender's region pointer is focused, as its records leave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegionFocus {
+    generation: arcen_media::RegionGeneration,
+    position: RegionLogicalPosition,
+    timestamp_ns: u64,
+}
+
+/// The sender's region pointer focus after `event`: `None` after a leave,
+/// its position after any other pointer record, unchanged by pen samples.
+fn region_focus_after(
+    focus: Option<RegionFocus>,
+    event: RegionInputEvent,
+    timestamp_ns: u64,
+) -> Option<RegionFocus> {
+    let at = |generation, position| {
+        Some(RegionFocus {
+            generation,
+            position,
+            timestamp_ns,
+        })
+    };
+    match event {
+        RegionInputEvent::PointerLeave { .. } => None,
+        RegionInputEvent::PointerEnter {
+            generation,
+            position,
+            ..
+        }
+        | RegionInputEvent::PointerMotion {
+            generation,
+            position,
+            ..
+        }
+        | RegionInputEvent::PointerButton {
+            generation,
+            position,
+            ..
+        }
+        | RegionInputEvent::PointerScroll {
+            generation,
+            position,
+            ..
+        } => at(generation, position),
+        RegionInputEvent::Pen { .. } => focus,
+    }
+}
+
+/// Whether `message` is a region input record (pointer or pen).
+fn is_region_record(message: &Value) -> bool {
+    message
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                REGION_POINTER_ENTER
+                    | REGION_POINTER_LEAVE
+                    | REGION_POINTER_MOTION
+                    | REGION_POINTER_BUTTON
+                    | REGION_POINTER_SCROLL
+                    | REGION_PEN_EVENT
+            )
+        })
+}
+
+/// A region pointer enter at `focus`, numbered `sequence`.
+fn region_enter(focus: RegionFocus, sequence: u64) -> Option<Value> {
+    RegionInputWireMessage::encode(
+        RegionInputEvent::PointerEnter {
+            generation: focus.generation,
+            position: focus.position,
+            sequence,
+        },
+        focus.timestamp_ns,
+        false,
+    )
+    .to_json_value()
+    .ok()
+}
 
 impl InputRecordClass {
     /// Class of a session input message type.
@@ -109,18 +226,178 @@ impl InputRecordClass {
 /// Input messages waiting for room on the input lane, in send order.
 #[derive(Debug, Clone, Default)]
 pub struct InputLaneOutbox {
-    pending: VecDeque<(Value, InputRecordClass)>,
+    /// Each message with its class and when it was queued.
+    pending: VecDeque<(Value, InputRecordClass, Instant)>,
     coalesced: u64,
     pen_contact_pending: usize,
     pen_contact_decimated: u64,
+    backlog_resets: u64,
+    backlog_discarded: u64,
+    /// The sender's region pointer focus after everything it pushed.
+    region_focus: Option<RegionFocus>,
+    /// A reset ended the Pier's region focus and no enter followed yet: the
+    /// sender's next region pointer record enters again.
+    region_reenter_pending: bool,
+    /// The highest region sequence the sender pushed before its latest
+    /// region record, and with it: an enter numbered above the first and
+    /// below a record's own is in order.
+    region_sequence_floor: u64,
+    region_sequence: u64,
 }
 
 impl InputLaneOutbox {
     /// Queues a message behind everything already waiting, coalescing it
     /// with motion of the same kind that is last in line.
     pub fn push(&mut self, message: Value) {
+        self.push_at(message, Instant::now());
+    }
+
+    /// [`Self::push`] at `now`. An obsolete or over-long backlog is reset
+    /// first or after (see the module docs); `message` itself is kept.
+    pub fn push_at(&mut self, message: Value, now: Instant) {
+        self.expire_at(now);
+        self.queue(message, now);
+        if self.pending.len() > INPUT_BACKLOG_CAP {
+            if let Some((newest, class, queued)) = self.pending.pop_back() {
+                self.reset_backlog(now);
+                if class == InputRecordClass::PenContactMotion {
+                    self.pen_contact_pending += 1;
+                }
+                let (enter, newest) = self.reenter_before(newest, self.region_sequence_floor);
+                if let Some(enter) = enter {
+                    self.pending
+                        .push_back((enter, InputRecordClass::Edge, queued));
+                }
+                let class = InputRecordClass::of_message(&newest);
+                self.pending.push_back((newest, class, queued));
+            }
+        }
+    }
+
+    /// Resets the backlog when its oldest record has waited longer than
+    /// [`INPUT_BACKLOG_MAX_AGE`]. The input owner calls it before sending.
+    pub fn expire(&mut self) {
+        self.expire_at(Instant::now());
+    }
+
+    /// [`Self::expire`] at `now`.
+    pub fn expire_at(&mut self, now: Instant) {
+        let obsolete = self.pending.front().is_some_and(|(_, _, queued)| {
+            now.saturating_duration_since(*queued) > INPUT_BACKLOG_MAX_AGE
+        });
+        if obsolete {
+            self.reset_backlog(now);
+        }
+    }
+
+    /// Discards everything waiting and puts one release of everything held
+    /// in its place, followed by a region enter when the sender is focused
+    /// (see the module docs).
+    fn reset_backlog(&mut self, now: Instant) {
+        let discarded = self.pending.len();
+        let newest_region_sequence = self
+            .pending
+            .iter()
+            .rev()
+            .find(|(message, _, _)| is_region_record(message))
+            .and_then(|(message, _, _)| message.get("sequence").and_then(Value::as_u64));
+        self.pending.clear();
+        self.pen_contact_pending = 0;
+        self.backlog_resets = self.backlog_resets.saturating_add(1);
+        self.backlog_discarded = self
+            .backlog_discarded
+            .saturating_add(u64::try_from(discarded).unwrap_or(u64::MAX));
+        let release = KeyResetModifiersMsg {
+            reason: RELEASE_ALL_HELD_INPUT_REASON.to_owned(),
+            ..KeyResetModifiersMsg::default()
+        };
+        if let Ok(release) = serde_json::to_value(release) {
+            self.pending
+                .push_back((release, InputRecordClass::Edge, now));
+        }
+        self.region_reenter_pending = false;
+        if let Some(focus) = self.region_focus {
+            match newest_region_sequence.and_then(|sequence| region_enter(focus, sequence)) {
+                Some(enter) => self.pending.push_back((enter, InputRecordClass::Edge, now)),
+                None => self.region_reenter_pending = true,
+            }
+        }
+    }
+
+    /// Follows the sender's region focus through `message`, and sends the
+    /// first region motion after a reset that could not enter at once as an
+    /// enter.
+    /// Follows the sender's region focus through `message` and, when a
+    /// reset is waiting for an enter, enters with it ([`Self::reenter_before`]).
+    /// Returns the enter to send first, if any, and the record.
+    fn follow_region_focus(&mut self, message: Value) -> (Option<Value>, Value) {
+        if !is_region_record(&message) {
+            return (None, message);
+        }
+        let Ok(wire) = RegionInputWireMessage::from_json_value(&message) else {
+            return (None, message);
+        };
+        let Ok(event) = wire.decode() else {
+            return (None, message);
+        };
+        let timestamp_ns = wire.metadata().timestamp_ns;
+        self.region_focus = region_focus_after(self.region_focus, event, timestamp_ns);
+        self.region_sequence_floor = self.region_sequence;
+        self.region_sequence = self.region_sequence.max(event.sequence());
+        if matches!(
+            event,
+            RegionInputEvent::PointerEnter { .. } | RegionInputEvent::PointerLeave { .. }
+        ) {
+            self.region_reenter_pending = false;
+        }
+        self.reenter_before(message, self.region_sequence_floor)
+    }
+
+    /// Enters the sender's region again for `record` (a region record whose
+    /// focus is already followed), when a reset is waiting for an enter:
+    /// - a motion is sent as an enter at the same position and sequence;
+    /// - a button or scroll at sequence `s` is preceded by an enter at
+    ///   `s - 1`, when that is above `floor` (every region sequence pushed
+    ///   before it; the emitter leaves it unused, [`crate::RegionInputEmitter`]).
+    ///
+    /// Anything else, or no room for the enter, leaves `record` unchanged and
+    /// the enter waiting.
+    fn reenter_before(&mut self, record: Value, floor: u64) -> (Option<Value>, Value) {
+        if !self.region_reenter_pending {
+            return (None, record);
+        }
+        let (Some(focus), Some(sequence)) = (
+            self.region_focus,
+            record.get("sequence").and_then(Value::as_u64),
+        ) else {
+            return (None, record);
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some(REGION_POINTER_MOTION) => {
+                if let Some(enter) = region_enter(focus, sequence) {
+                    self.region_reenter_pending = false;
+                    return (None, enter);
+                }
+            }
+            Some(REGION_POINTER_BUTTON | REGION_POINTER_SCROLL) => {
+                let below = sequence.checked_sub(1).filter(|below| *below > floor);
+                if let Some(enter) = below.and_then(|below| region_enter(focus, below)) {
+                    self.region_reenter_pending = false;
+                    return (Some(enter), record);
+                }
+            }
+            _ => {}
+        }
+        (None, record)
+    }
+
+    fn queue(&mut self, message: Value, now: Instant) {
+        let (enter, message) = self.follow_region_focus(message);
+        if let Some(enter) = enter {
+            self.pending.push_back((enter, InputRecordClass::Edge, now));
+        }
         let class = InputRecordClass::of_message(&message);
-        if let Some((last, last_class)) = self.pending.back_mut() {
+        if let Some((last, last_class, _)) = self.pending.back_mut() {
             if *last_class == class {
                 match class {
                     InputRecordClass::AbsoluteMotion | InputRecordClass::RegionMotion => {
@@ -146,7 +423,7 @@ impl InputLaneOutbox {
                 }
             }
         }
-        self.pending.push_back((message, class));
+        self.pending.push_back((message, class, now));
         if class == InputRecordClass::PenContactMotion {
             self.pen_contact_pending += 1;
             if self.pen_contact_pending > PEN_CONTACT_BACKLOG_CAP {
@@ -159,8 +436,8 @@ impl InputLaneOutbox {
     /// stroke, keeping the newer one.
     fn fold_oldest_contact_pair(&mut self) {
         let pair = (1..self.pending.len()).find(|&index| {
-            let (older, older_class) = &self.pending[index - 1];
-            let (newer, newer_class) = &self.pending[index];
+            let (older, older_class, _) = &self.pending[index - 1];
+            let (newer, newer_class, _) = &self.pending[index];
             *older_class == InputRecordClass::PenContactMotion
                 && *newer_class == InputRecordClass::PenContactMotion
                 && same_pen_stroke(older, newer)
@@ -175,12 +452,12 @@ impl InputLaneOutbox {
     /// The next message to send.
     #[must_use]
     pub fn front(&self) -> Option<&Value> {
-        self.pending.front().map(|(message, _)| message)
+        self.pending.front().map(|(message, _, _)| message)
     }
 
     /// Removes the message just sent.
     pub fn pop_front(&mut self) -> Option<Value> {
-        let (message, class) = self.pending.pop_front()?;
+        let (message, class, _) = self.pending.pop_front()?;
         if class == InputRecordClass::PenContactMotion {
             self.pen_contact_pending -= 1;
         }
@@ -210,6 +487,19 @@ impl InputLaneOutbox {
     #[must_use]
     pub const fn pen_contact_decimated(&self) -> u64 {
         self.pen_contact_decimated
+    }
+
+    /// Times the backlog was reset because it grew past
+    /// [`INPUT_BACKLOG_CAP`] or aged past [`INPUT_BACKLOG_MAX_AGE`].
+    #[must_use]
+    pub const fn backlog_resets(&self) -> u64 {
+        self.backlog_resets
+    }
+
+    /// Records discarded by those resets.
+    #[must_use]
+    pub const fn backlog_discarded(&self) -> u64 {
+        self.backlog_discarded
     }
 }
 
@@ -259,6 +549,68 @@ mod tests {
 
     fn relative(dx: i32, dy: i32, sequence: u64) -> Value {
         json!({"type": "mouse_move_relative", "dx": dx, "dy": dy, "sequence": sequence})
+    }
+
+    fn key(code: u32, pressed: bool) -> Value {
+        json!({"type": "key_event", "scan_code": code, "pressed": pressed})
+    }
+
+    /// The reset as every Pier reads it: a `key_reset_modifiers` that
+    /// releases everything held, not only keys.
+    fn is_release_all(message: &Value) -> bool {
+        message["type"] == "key_reset_modifiers"
+            && serde_json::from_value::<KeyResetModifiersMsg>(message.clone())
+                .is_ok_and(|reset| reset.releases_all_held_input())
+    }
+
+    #[test]
+    fn a_stalled_lane_never_holds_more_than_the_cap_and_releases_what_it_dropped() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        // Keys, never coalesced, far past the cap.
+        for index in 0..10_000_u32 {
+            outbox.push_at(key(index % 100, index % 2 == 0), now);
+            assert!(outbox.len() <= INPUT_BACKLOG_CAP);
+        }
+        assert!(outbox.backlog_resets() > 0);
+        let sent = drain(&mut outbox);
+        // What waits starts with the release of everything held, and the
+        // newest input is still there, in order.
+        assert!(is_release_all(&sent[0]), "{:?}", sent[0]);
+        assert_eq!(sent.last(), Some(&key(9_999 % 100, false)));
+        assert_eq!(
+            outbox.backlog_discarded() + u64::try_from(sent.len()).unwrap(),
+            10_000 + outbox.backlog_resets()
+        );
+    }
+
+    #[test]
+    fn an_obsolete_backlog_is_released_not_replayed() {
+        let mut outbox = InputLaneOutbox::default();
+        let start = Instant::now();
+        outbox.push_at(key(30, true), start);
+        outbox.push_at(json!({"type": "mouse_button", "down": true}), start);
+        // The lane stays stalled past the age bound.
+        outbox.expire_at(start + INPUT_BACKLOG_MAX_AGE + Duration::from_millis(1));
+        let sent = drain(&mut outbox);
+        assert_eq!(sent.len(), 1);
+        assert!(is_release_all(&sent[0]));
+        assert_eq!(outbox.backlog_discarded(), 2);
+    }
+
+    #[test]
+    fn a_short_stall_keeps_every_edge_in_order() {
+        let mut outbox = InputLaneOutbox::default();
+        let start = Instant::now();
+        for index in 0..100_u32 {
+            outbox.push_at(key(index, true), start);
+            outbox.push_at(key(index, false), start);
+        }
+        outbox.expire_at(start + INPUT_BACKLOG_MAX_AGE);
+        let sent = drain(&mut outbox);
+        assert_eq!(sent.len(), 200);
+        assert_eq!(outbox.backlog_resets(), 0);
+        assert_eq!(sent[1], key(0, false));
     }
 
     #[test]

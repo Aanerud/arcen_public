@@ -597,6 +597,79 @@ fn a_backend_returning_more_than_was_asked_completes_as_protocol() {
     assert!(completion.data.is_empty());
 }
 
+/// #718 R1-05: an OUT transfer's completion carries the bytes the device
+/// took. Before, nothing did, so every OUT reached the host as zero bytes.
+#[test]
+fn an_out_transfer_reports_the_bytes_the_device_took() {
+    let probe = Probe::default();
+    let exporter = probe.exporter();
+    let out = |id: u32, length: u32| {
+        let mut out = interrupt_in(id);
+        out.endpoint = EndpointAddress(0x02);
+        out.declared_length = length;
+        out
+    };
+    exporter.submit(out(1, 4), &[1, 2, 3, 4]).unwrap();
+    exporter.submit(out(2, 4), &[1, 2, 3, 4]).unwrap();
+    exporter.submit(out(3, 4), &[1, 2, 3, 4]).unwrap();
+    exporter.submit(out(4, 4), &[1, 2, 3, 4]).unwrap();
+    exporter
+        .submit(control(5, setup(0x21, 0x09, 0x0200, 0, 3), 3), &[7, 8, 9])
+        .unwrap();
+    exporter
+        .submit(control(6, setup(0x21, 0x0a, 0, 0, 0), 0), &[])
+        .unwrap();
+    exporter.submit(interrupt_in(7), &[]).unwrap();
+    let mut held = probe.take_held().into_iter();
+    // The platform's own count, a short write included.
+    held.next()
+        .unwrap()
+        .complete_written(BackendStatus::Completed, 3);
+    // No count from the backend: a success wrote it all, a failure nothing.
+    held.next()
+        .unwrap()
+        .complete(BackendStatus::Completed, Vec::new());
+    held.next()
+        .unwrap()
+        .complete(BackendStatus::Stall, Vec::new());
+    // A count above what was asked is a backend fault.
+    held.next()
+        .unwrap()
+        .complete_written(BackendStatus::Completed, 5);
+    held.next()
+        .unwrap()
+        .complete_written(BackendStatus::Completed, 3);
+    held.next()
+        .unwrap()
+        .complete_written(BackendStatus::Completed, 0);
+    held.next()
+        .unwrap()
+        .complete(BackendStatus::Completed, vec![1; 10]);
+    let seen: Vec<(u32, UrbStatus, Option<u32>)> = (0..7)
+        .map(|_| {
+            let completion = exporter.next_completion().unwrap();
+            (
+                completion.urb_id.get(),
+                completion.status,
+                completion.out_written,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (1, UrbStatus::Success, Some(3)),
+            (2, UrbStatus::Success, Some(4)),
+            (3, UrbStatus::Stall, Some(0)),
+            (4, UrbStatus::Protocol, None),
+            (5, UrbStatus::Success, Some(3)),
+            // No data stage, and an IN transfer: nothing to count.
+            (6, UrbStatus::Success, None),
+            (7, UrbStatus::Success, None),
+        ]
+    );
+}
+
 #[test]
 fn a_dropped_backend_completion_reaches_the_peer_as_io() {
     let probe = Probe::default();

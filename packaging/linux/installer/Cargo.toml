@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-linux-installer"
-version = "0.23.2"
+version = "0.24.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Single-file Linux installer for Arcen Pier."
@@ -16,6 +16,7 @@ name = "install-arcen-pier"
 path = "src/main.rs"
 
 [dependencies]
+arcen-input.workspace = true
 arcen-outputs.workspace = true
 arcen-session.workspace = true
 arcen-usb-bridge.workspace = true

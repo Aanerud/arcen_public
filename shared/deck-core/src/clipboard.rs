@@ -23,7 +23,14 @@ use zeroize::Zeroizing;
 pub trait PlatformClipboard {
     /// A value that changes whenever any application writes the clipboard
     /// (`changeCount`, `GetClipboardSequenceNumber`). The controller reads
-    /// the contents only when it changed.
+    /// the contents only when it changed, and reads it again after reading
+    /// a change: another application can write between the separate reads
+    /// of one change (`NSPasteboard` reads take no lock; Windows opens the
+    /// clipboard separately for the marker, the text and the image), and a
+    /// read the token moved under is dropped so one item never mixes two
+    /// copies. So it is a plain read, safe to call any number of times, and
+    /// Arcen's own writes move it like any other copy: the origin marker,
+    /// not the token, says a change was Arcen's.
     fn change_token(&mut self) -> u64;
 
     /// Arcen's own origin marker, if the current contents carry one (the
@@ -39,6 +46,16 @@ pub trait PlatformClipboard {
     /// offered, and refuses rather than truncates anything larger.
     fn read_png(&mut self, max_encoded_bytes: usize) -> Option<Vec<u8>>;
 
+    /// Another image of the current contents, as PNG bytes no longer than
+    /// `max_encoded_bytes`, for when the one [`Self::read_png`] returned
+    /// fails the controller's off-thread validation (macOS: the TIFF behind
+    /// a PNG whose header looked right and whose body was corrupt). `None`
+    /// when the platform has no other representation, which is the default.
+    fn read_png_alternative(&mut self, max_encoded_bytes: usize) -> Option<Vec<u8>> {
+        let _ = max_encoded_bytes;
+        None
+    }
+
     /// Whether a read since the last call could not look at the clipboard
     /// at all (Windows: another process held it open), as opposed to
     /// finding nothing there. The controller then looks at the same change
@@ -49,9 +66,37 @@ pub trait PlatformClipboard {
     }
 
     /// Replaces the contents with `bytes` of `kind`, tagged with
-    /// `origin_marker` so the next poll recognises them as Arcen's. Returns
-    /// whether the write took.
+    /// `origin_marker` so the next poll recognises them as Arcen's (the
+    /// write moves [`Self::change_token`]; the marker is what keeps it from
+    /// being sent back). Returns whether the write took: whether the marker
+    /// and the primary payload (the text, or the PNG) are on the clipboard.
+    /// An auxiliary format the platform adds (Windows: `CF_DIBV5`) that
+    /// failed is reported by the platform and does not make the write fail:
+    /// the controller would stop suppressing a host item that is on the
+    /// clipboard, marked, and send it back as a local copy.
     fn write(&mut self, origin_marker: &[u8], kind: ClipboardContentKind, bytes: &[u8]) -> bool;
+
+    /// Whether this clipboard writes an image as a bitmap it would
+    /// otherwise make from the PNG on its own thread (Windows: `CF_DIBV5`).
+    /// The session's image checker then makes it, from the one decode that
+    /// proves the PNG, and [`Self::write_prepared`] receives it.
+    fn wants_image_bitmap(&self) -> bool {
+        false
+    }
+
+    /// [`Self::write`], with the image's `CF_DIBV5` already made when
+    /// [`Self::wants_image_bitmap`] asked for it (`None` for text, or an
+    /// image checked before the clipboard opened).
+    fn write_prepared(
+        &mut self,
+        origin_marker: &[u8],
+        kind: ClipboardContentKind,
+        bytes: &[u8],
+        bitmap: Option<&[u8]>,
+    ) -> bool {
+        let _ = bitmap;
+        self.write(origin_marker, kind, bytes)
+    }
 }
 
 /// What the in-session notice says when the host blocks the clipboard.

@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-windows"
-version = "0.23.2"
+version = "0.24.0"
 edition = "2021"
 description = "Arcen Pier (Windows) — native Rust QUIC host with LogonUser auth, WTS session attachment, SendInput injection, and DXGI/WGC->NVENC capture."
 publish.workspace = true
@@ -37,17 +37,16 @@ arcen-media = { workspace = true, features = ["audio-opus"] }
 arcen-input.workspace = true
 arcen-usb-bridge.workspace = true
 arcen-iddcx-provider.workspace = true
-arcen-session.workspace = true
+arcen-session = { workspace = true, features = ["resume-registry"] }
 arcen-identity.workspace = true
 arcen-telemetry.workspace = true
 arcen-observability = { workspace = true, features = ["support-bundle"] }
 arcen-outputs.workspace = true
-arcen-transport = { workspace = true, default-features = false, features = ["quic"] }
+arcen-transport = { workspace = true, default-features = false, features = ["quic", "session-message"] }
 arcen-cp-ipc = { path = "cp-ipc" }
 arcen-capenc = { path = "../capenc", features = ["nvenc", "mf-hw", "software-h264"] }
 getrandom.workspace = true
 quinn.workspace = true
-ring = "0.17"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time", "process", "signal"] }
 tokio-tungstenite = { version = "0.24", default-features = false }
@@ -97,6 +96,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_HiDpi",                       # SetProcessDpiAwarenessContext
     "Win32_Graphics_Gdi",                   # monitor metrics (Stage 4)
     "Win32_Graphics_Dwm",                   # cloaked windows are left alone when windows move back
+    "Win32_Graphics_Imaging",               # the wallpaper's own pixels for the composed-desktop baseline
     "Win32_Graphics_Direct3D",              # host GPU capability probing
     "Win32_Graphics_Direct3D11",            # D3D11 feature/video-device probing
     "Win32_Globalization",                  # ordinal Unicode adapter-name matching

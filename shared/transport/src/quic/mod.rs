@@ -44,6 +44,8 @@ mod peer;
 mod pier;
 mod priority;
 mod session_lanes;
+#[cfg(feature = "session-message")]
+mod session_message;
 
 pub use carrier_bench::{
     ALLOWED_MONITOR_COUNTS, ActivePattern, AggregateMetrics, BENCH_COMPLETION_DRAIN_ALLOWANCE,
@@ -81,8 +83,8 @@ pub use lane_relay::{
     LaneRelayEvent, LaneRelayStats, PierLaneRelay, RELAY_AUDIO_BACKLOG, RELAY_BULK_BACKLOG,
     RELAY_BULK_INBOUND_BACKLOG, RELAY_BULK_WRITE_TIMEOUT, RELAY_INPUT_BACKLOG,
     RELAY_INPUT_RELEASE_REASON, RELAY_MICROPHONE_BACKLOG, RELAY_REFINE_BACKLOG,
-    RELAY_REFINE_RESET_REASON, RELAY_USB_BACKLOG, RELAY_VIDEO_BACKLOG, RelayRoute,
-    moot_before_streaming, wait_for_refine_turn,
+    RELAY_REFINE_CARRY_RESET_REASON, RELAY_REFINE_RESET_REASON, RELAY_USB_BACKLOG,
+    RELAY_VIDEO_BACKLOG, RelayRoute, moot_before_streaming, wait_for_refine_turn,
 };
 pub use lane_runtime::{
     DEFAULT_LANE_PREFACE_TIMEOUT, INTERACTIVE_LANE_BURST_BYTES, INTERACTIVE_LANE_BURST_WINDOW,
@@ -116,11 +118,18 @@ pub use priority::{
     write_priority_frame,
 };
 pub use session_lanes::{
-    LaneGrantError, LaneRecoveryStep, LaneSenderSlot, LaneTerminal, LaneWriteOutcome,
-    LocalLaneWriter, PeerLaneEvent, PeerLaneReader, SESSION_CONTROL_LINGER, SessionLane,
+    ADMISSION_DEADLINE_CLOSE_REASON, ControlLaneEnd, LaneGrantError, LaneRecoveryStep,
+    LaneSenderSlot, LaneTerminal, LaneWriteOutcome, LocalLaneWriter, PeerLaneEvent, PeerLaneReader,
+    SESSION_CONTROL_LINGER, SESSION_LINGER_CAPACITY, SESSION_LINGER_DISCARD_BYTES, SessionLane,
     SessionLaneReader, SessionLaneSetupError, SessionLaneSocket, accept_attachment,
-    accept_session_lanes, closed_in_order, connect_session_lanes, follow_lane_exit,
-    grant_attachment, next_attachment_generation, preauth_end, session_record_bytes,
+    accept_session_lanes, closed_in_order, connect_session_lanes, control_lane_end,
+    follow_lane_exit, grant_attachment, next_attachment_generation, preauth_end,
+    session_record_bytes,
+};
+#[cfg(feature = "session-message")]
+pub use session_message::{
+    SessionMessageSocket, TransportMismatchReport, lane_exit_message_error, message_bytes,
+    message_error_lane_end, message_to_record, record_to_message,
 };
 
 use std::net::SocketAddr;

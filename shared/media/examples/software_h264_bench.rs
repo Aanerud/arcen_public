@@ -11,8 +11,9 @@
 //!                     [--psnr] [--out FILE.264]
 //! ```
 //!
-//! Conversion runs on as many threads as the encoder (as the shared session
-//! does); `--threads 1` is the single-threaded path Arcen shipped before.
+//! Conversion runs on as many threads as the encoder, on one persistent
+//! `ConversionPool` (as the shared session does); `--threads 1` is the
+//! single-threaded path Arcen shipped before.
 //! Every picture is converted and encoded back to back, unpaced: the result
 //! is the encoder's capacity, not a capture loop's delivered rate. The
 //! bitrate defaults to the Software contract's start bitrate for the
@@ -34,8 +35,8 @@ use std::time::Instant;
 
 use arcen_keel::BgraFrame;
 use arcen_media::video::{
-    ColorTransform, I420Frame, I420FrameMut, SoftwareH264Config, SoftwareH264Encoder,
-    convert_bgra_to_i420_rows_parallel, software_bitrate_bounds,
+    ColorTransform, ConversionPool, I420Frame, I420FrameMut, SoftwareH264Config,
+    SoftwareH264Encoder, convert_bgra_to_i420_rows_on_pool, software_bitrate_bounds,
 };
 use arcen_media::{BitDepth, ChromaSubsampling, ColorMatrix, ColorRange};
 use openh264::formats::YUVSource as _;
@@ -266,6 +267,8 @@ fn main() -> Result<(), String> {
     let mut encoder = SoftwareH264Encoder::new(config).map_err(|error| error.to_string())?;
     let open_ms = opened.elapsed().as_secs_f64() * 1000.0;
     let threading = encoder.threading();
+    let pool = ConversionPool::new(usize::from(threading.threads), "i420")
+        .map_err(|error| error.to_string())?;
     let transform = ColorTransform::new(ColorMatrix::Bt709, ColorRange::Limited, BitDepth::Eight);
     let mut source = Source::new(args.scene, width, height);
     let (mut y, mut u, mut v) = (
@@ -302,12 +305,12 @@ fn main() -> Result<(), String> {
                 width / 2,
             )
             .map_err(|error| error.to_string())?;
-            convert_bgra_to_i420_rows_parallel(
+            convert_bgra_to_i420_rows_on_pool(
                 picture,
                 &mut destination,
                 std::slice::from_ref(&full),
                 transform,
-                usize::from(threading.threads),
+                &pool,
             )
             .map_err(|error| error.to_string())?;
         }

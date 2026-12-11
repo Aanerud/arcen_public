@@ -463,6 +463,15 @@ fn finish(slot: &Slot, status: BackendStatus, data: Vec<u8>) {
     }
 }
 
+/// Completes an OUT transfer with the count `IOUSBHost` says the device took
+/// (#718 R1-05).
+fn finish_written(slot: &Slot, status: BackendStatus, written: usize) {
+    if let Some((completion, guard)) = take(slot) {
+        drop(guard);
+        completion.complete_written(status, written);
+    }
+}
+
 /// One open interface and the pipes of its current alternate setting.
 struct OpenInterface {
     number: u8,
@@ -840,8 +849,13 @@ fn completion_block(
 ) -> RcBlock<dyn Fn(IoReturn, usize)> {
     RcBlock::new(move |status: IoReturn, transferred: usize| {
         let status = transfer_status(status);
-        let data = match (&buffer, returns_data, status) {
-            (Some(buffer), true, BackendStatus::Completed) => {
+        if !returns_data {
+            // What `IOUSBHost` says the device took (#718 R1-05).
+            finish_written(&slot, status, transferred);
+            return;
+        }
+        let data = match (&buffer, status) {
+            (Some(buffer), BackendStatus::Completed) => {
                 let mut bytes = buffer.to_vec();
                 bytes.truncate(transferred);
                 bytes

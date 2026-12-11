@@ -99,6 +99,12 @@ impl<T> LatestClipboard<T> {
         self.item.is_some()
     }
 
+    /// The waiting payload's sequence, without taking it.
+    #[must_use]
+    pub fn pending_sequence(&self) -> Option<u64> {
+        self.item.as_ref().map(|item| item.sequence)
+    }
+
     /// How many payloads were displaced before anyone read them.
     ///
     /// A rising count means the consumer is behind. That is not an error — it

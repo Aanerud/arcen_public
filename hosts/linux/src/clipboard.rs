@@ -2,21 +2,21 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Linux clipboard eligibility, bounded relay state, and user-agent supervision.
 
+use arcen_media::clipboard::check::{Admitted, ClipboardChecker};
 use arcen_media::clipboard::eligibility::{
     clipboard_eligibility, ClipboardDesktop, ClipboardHostFacts, ClipboardIneligible,
 };
+use arcen_media::clipboard::latest::LatestClipboard;
+use arcen_media::clipboard::relay::{Admission, SharedOutbox};
 use arcen_media::clipboard::{
     ClipboardPolicy, ClipboardRequest, RepeatedCopyFilter, HARD_MAX_CLIPBOARD_BYTES,
 };
-use arcen_protocol::clipboard::{ClipboardCursor, ClipboardTransfer, ClipboardWireMessage};
-use arcen_protocol::messages::{
-    ClientHelloMsg, ClipboardContentKind, ClipboardDirectionMsg, ClipboardPolicyMsg,
-};
+use arcen_protocol::clipboard::ClipboardWireMessage;
+use arcen_protocol::messages::{ClientHelloMsg, ClipboardDirectionMsg, ClipboardPolicyMsg};
 use arcen_protocol::CHUNK_BYTES;
 use arcen_telemetry::CorrelationId;
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
-use std::fmt::{Debug, Formatter};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -150,82 +150,9 @@ pub fn negotiate(
     ClipboardNegotiation::resolve(policy, eligible, ClipboardRequest::from_hello(hello))
 }
 
-pub struct ClipboardItem {
-    pub sequence: u64,
-    pub kind: ClipboardContentKind,
-    pub bytes: Vec<u8>,
-    pub truncated: bool,
-}
-
-impl ClipboardItem {
-    #[must_use]
-    pub fn new(
-        sequence: u64,
-        kind: ClipboardContentKind,
-        bytes: Vec<u8>,
-        truncated: bool,
-    ) -> Option<Self> {
-        if sequence == 0
-            || bytes.is_empty()
-            || bytes.len() > HARD_MAX_CLIPBOARD_BYTES
-            || (truncated && kind != ClipboardContentKind::TextUtf8)
-        {
-            return None;
-        }
-        Some(Self {
-            sequence,
-            kind,
-            bytes,
-            truncated,
-        })
-    }
-
-    fn scrub(&mut self) {
-        self.bytes.zeroize();
-        self.bytes.clear();
-    }
-
-    /// Converts this item into the shared transfer that knows how to send it.
-    ///
-    /// Takes the bytes rather than copying them so the payload exists once:
-    /// the shared transfer scrubs it on drop exactly as this item does, and a
-    /// second copy would be one this host could not scrub.
-    ///
-    /// Returns `None` only for a payload the wire cannot describe, which
-    /// [`Self::new`] has already ruled out.
-    fn into_transfer(mut self) -> Option<ClipboardTransfer> {
-        let bytes = std::mem::take(&mut self.bytes);
-        let truncated = self.truncated;
-        ClipboardTransfer::new(self.sequence, self.kind, bytes)
-            .ok()
-            .map(|transfer| transfer.with_truncated(truncated))
-    }
-}
-
-impl Debug for ClipboardItem {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ClipboardItem")
-            .field("sequence", &self.sequence)
-            .field("kind", &self.kind)
-            .field("bytes", &self.bytes.len())
-            .field("truncated", &self.truncated)
-            .finish()
-    }
-}
-
-impl Drop for ClipboardItem {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
-    }
-}
-
-/// One clipboard transfer in flight, as a cursor over its wire messages.
-///
-/// The ordering, the chunk boundary and the offset arithmetic live in
-/// [`ClipboardCursor`], beside the reassembly that has to accept them. This
-/// host only decides how the two message kinds reach its socket.
-type Transfer = ClipboardCursor;
+/// The checked clipboard item every product shares
+/// (`arcen_media::clipboard::relay`): private bytes, scrubbed on drop.
+pub use arcen_media::clipboard::relay::ClipboardItem;
 
 /// Maps one shared clipboard message onto this host's transport.
 fn wire_message(message: ClipboardWireMessage) -> Result<Message, String> {
@@ -237,51 +164,22 @@ fn wire_message(message: ClipboardWireMessage) -> Result<Message, String> {
     }
 }
 
-#[derive(Default)]
-struct WriterState {
-    latest: u64,
-    active: Option<Transfer>,
-    pending: Option<ClipboardItem>,
-    closed: bool,
-}
-
-impl Drop for WriterState {
-    fn drop(&mut self) {
-        self.active = None;
-        if let Some(mut pending) = self.pending.take() {
-            pending.scrub();
-        }
-    }
-}
-
+/// The Deck-bound clipboard writer: the shared outbox, framed for this
+/// host's WebSocket.
 pub struct ClipboardWriterQueue {
-    state: Mutex<WriterState>,
-    ready: Notify,
+    outbox: SharedOutbox,
 }
 
 impl ClipboardWriterQueue {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(WriterState::default()),
-            ready: Notify::new(),
+            outbox: SharedOutbox::new(),
         })
     }
 
-    pub fn enqueue(&self, mut item: ClipboardItem) -> bool {
-        let mut state = self.lock();
-        if state.closed || item.sequence <= state.latest {
-            item.scrub();
-            return false;
-        }
-        state.latest = item.sequence;
-        if let Some(mut pending) = state.pending.take() {
-            pending.scrub();
-        }
-        state.pending = Some(item);
-        drop(state);
-        self.ready.notify_one();
-        true
+    pub fn enqueue(&self, item: ClipboardItem) -> bool {
+        self.outbox.offer(item) == Admission::Accepted
     }
 
     pub async fn pop(&self) -> Result<Option<Message>, String> {
@@ -292,98 +190,41 @@ impl ClipboardWriterQueue {
     /// belongs to, so a writer that cannot deliver it can abandon exactly
     /// that transfer.
     pub async fn pop_with_sequence(&self) -> Result<Option<(Message, u64)>, String> {
-        loop {
-            {
-                let mut state = self.lock();
-                if state
-                    .pending
-                    .as_ref()
-                    .zip(state.active.as_ref())
-                    .is_some_and(|(pending, active)| {
-                        pending.sequence > active.transfer().sequence()
-                    })
-                {
-                    state.active = None;
-                }
-                if state.active.is_none() {
-                    state.active = state
-                        .pending
-                        .take()
-                        .and_then(ClipboardItem::into_transfer)
-                        .map(ClipboardTransfer::into_cursor);
-                }
-                if let Some(active) = state.active.as_mut() {
-                    let sequence = active.transfer().sequence();
-                    let next = active
-                        .next_message()
-                        .transpose()
-                        .map_err(|error| format!("frame clipboard transfer: {error}"))?;
-                    if let Some(message) = next {
-                        let message = wire_message(message)?;
-                        if active.finished() {
-                            state.active = None;
-                        }
-                        return Ok(Some((message, sequence)));
-                    }
-                    state.active = None;
-                    continue;
-                }
-                if state.closed {
-                    return Ok(None);
-                }
-            }
-            self.ready.notified().await;
+        match self
+            .outbox
+            .next_step()
+            .await
+            .map_err(|error| format!("frame clipboard transfer: {error}"))?
+        {
+            Some((sequence, message)) => Ok(Some((wire_message(message)?, sequence))),
+            None => Ok(None),
         }
     }
 
     /// Drops the rest of transfer `sequence` when it is still the active
     /// one. A newer pending item is kept.
     pub fn abandon(&self, sequence: u64) -> bool {
-        let mut state = self.lock();
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.transfer().sequence() == sequence)
-        {
-            state.active = None;
-            return true;
-        }
-        false
+        self.outbox.abandon(sequence)
     }
 
     pub fn close(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        state.active = None;
-        if let Some(mut pending) = state.pending.take() {
-            pending.scrub();
-        }
-        drop(state);
-        self.ready.notify_one();
+        self.outbox.close();
     }
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, WriterState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.outbox.is_closed()
     }
 }
 
 #[derive(Default)]
 struct MailboxState {
-    latest: u64,
-    item: Option<ClipboardItem>,
+    slot: LatestClipboard<ClipboardItem>,
     closed: bool,
 }
 
+/// A newest-wins handover of one checked item to a bridge writer, on the
+/// shared [`LatestClipboard`]; its high-water mark survives a take.
 pub struct ClipboardMailbox {
     state: Mutex<MailboxState>,
     ready: Notify,
@@ -398,34 +239,25 @@ impl ClipboardMailbox {
         })
     }
 
-    pub fn replace(&self, mut item: ClipboardItem) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed || item.sequence <= state.latest {
-            item.scrub();
+    pub fn replace(&self, item: ClipboardItem) -> bool {
+        let mut state = self.lock();
+        if state.closed {
             return false;
         }
-        state.latest = item.sequence;
-        if let Some(mut old) = state.item.take() {
-            old.scrub();
-        }
-        state.item = Some(item);
+        let accepted = state.slot.offer(item.sequence(), item);
         drop(state);
-        self.ready.notify_one();
-        true
+        if accepted {
+            self.ready.notify_one();
+        }
+        accepted
     }
 
     pub async fn take(&self) -> Option<ClipboardItem> {
         loop {
             {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(item) = state.item.take() {
-                    return Some(item);
+                let mut state = self.lock();
+                if let Some(slot) = state.slot.take() {
+                    return Some(slot.payload);
                 }
                 if state.closed {
                     return None;
@@ -436,32 +268,26 @@ impl ClipboardMailbox {
     }
 
     pub fn try_take(&self) -> Option<ClipboardItem> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .item
-            .take()
+        self.lock().slot.take().map(|slot| slot.payload)
     }
 
     pub fn close(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         state.closed = true;
-        if let Some(mut item) = state.item.take() {
-            item.scrub();
-        }
+        state.slot.clear();
         drop(state);
         self.ready.notify_one();
     }
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MailboxState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed
     }
 }
 
@@ -606,31 +432,34 @@ impl ClipboardBridgeLink {
     }
 }
 
-/// Queues a host copy for the Deck unless it repeats the copy sent last.
+/// Hands a host copy to the session's clipboard checker unless it repeats
+/// the copy sent last; the checker's whole check (a PNG decode) runs off
+/// the attachment's dispatcher, and the checked item is then queued for the
+/// Deck ([`ClipboardWriterQueue::enqueue`]).
 ///
 /// One copy on the desktop can reach the Pier twice: an X11 owner may take
 /// the selection again, and a Wayland compositor may announce a new owner
 /// for the same content. Both bridges (the Xorg child and the Wayland
 /// session agent) end here, so the shared [`RepeatedCopyFilter`] decides for
-/// both; a dropped repeat is scrubbed.
+/// both, on the admitted bytes: a repeat is never decoded again, and it is
+/// scrubbed when dropped.
 pub fn send_host_copy(
     repeats: &mut RepeatedCopyFilter,
-    outbound: &ClipboardWriterQueue,
-    mut item: ClipboardItem,
+    checker: &ClipboardChecker<ClipboardItem>,
+    copy: Admitted<ClipboardItem>,
     now: Instant,
 ) -> bool {
-    if repeats.is_repeat(item.kind.into(), &item.bytes, now) {
+    if repeats.is_repeat(copy.kind(), copy.bytes(), now) {
         tracing::debug!(
             target: crate::logging::target::SESSION,
-            sequence = item.sequence,
-            kind = ?item.kind,
-            size = item.bytes.len(),
+            sequence = copy.sequence(),
+            kind = ?copy.kind(),
+            size = copy.bytes().len(),
             "clipboard update repeats the copy just sent; not sent again"
         );
-        item.scrub();
         return false;
     }
-    outbound.enqueue(item)
+    checker.submit(copy)
 }
 
 /// Hands a Deck item to the desktop's bridge. Once it is taken, the desktop's
@@ -675,11 +504,11 @@ async fn bridge_writer(
     timeout: Duration,
 ) {
     while let Some(item) = outbound.take().await {
-        let sequence = item.sequence;
-        let Some(transfer) = item.into_transfer() else {
-            continue;
-        };
-        let mut cursor = transfer.into_cursor();
+        let sequence = item.sequence();
+        // shared-contract local-clipboard-writer: the helper link sends one
+        // newest-wins item from the mailbox at a time and keeps no pending
+        // item of its own; the Deck-bound writer is the shared outbox.
+        let mut cursor = item.into_cursor();
         let outcome = loop {
             let message = match cursor.next_message() {
                 None => break Ok(()),
@@ -1068,16 +897,26 @@ async fn read_ready_line<R: AsyncRead + Unpin>(stdout: &mut R) -> Result<Vec<u8>
     Err("clipboard READY exceeds bound".to_string())
 }
 
+/// Logs the clipboard agent's diagnostics, each line capped: the agent runs
+/// as the session's user, and an unterminated line must not grow the root
+/// broker's memory (#713 R3-06).
 async fn read_stderr(stderr: ChildStderr) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    crate::bounded_io::for_each_bounded_line(stderr, |line| {
+        if line.truncated {
+            tracing::warn!(
+                target: crate::logging::target::SESSION,
+                clipboard_agent = true,
+                "clipboard agent stderr line exceeded the bounded read limit; excess bytes discarded"
+            );
+        }
+        let text = crate::eventlog::bounded_diagnostic_line(&line.text);
         tracing::info!(
             target: crate::logging::target::SESSION,
             clipboard_agent = true,
-            "{line}"
+            "{text}"
         );
-    }
+    })
+    .await;
 }
 
 async fn finish_stderr(task: &mut JoinHandle<()>) {
@@ -1134,6 +973,48 @@ mod native;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #713 R3-06: the clipboard agent runs as the session's user; the
+    /// root broker reads its stderr only through the bounded reader. Before,
+    /// `lines()` grew one line without limit until a newline came.
+    #[test]
+    fn the_agents_stderr_is_read_with_a_bound() {
+        let source = include_str!("clipboard.rs");
+        let body = &source[source.find("async fn read_stderr(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("for_each_bounded_line"), "{body}");
+        assert!(!body.contains(".lines()"), "{body}");
+    }
+
+    fn text_item(sequence: u64, bytes: Vec<u8>) -> ClipboardItem {
+        ClipboardItem::checked(
+            text_negotiation(),
+            arcen_media::clipboard::ClipboardFlow::HostToClient,
+            sequence,
+            arcen_media::clipboard::ClipboardKind::TextUtf8,
+            bytes,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn text_negotiation() -> ClipboardNegotiation {
+        ClipboardNegotiation::resolve(
+            ClipboardPolicy::new(
+                arcen_media::clipboard::ClipboardDirection::Both,
+                arcen_media::clipboard::ClipboardContent::All,
+                HARD_MAX_CLIPBOARD_BYTES,
+            )
+            .unwrap(),
+            true,
+            ClipboardRequest {
+                protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
+                text: arcen_media::clipboard::ClipboardDirections::both(),
+                image: arcen_media::clipboard::ClipboardDirections::both(),
+            },
+        )
+        .unwrap()
+    }
     use arcen_media::clipboard::{ClipboardContent, ClipboardDirection};
     use arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION;
 
@@ -1351,15 +1232,7 @@ mod tests {
         );
         // The helper end is never read: its buffer fills.
         let started = Instant::now();
-        assert!(link.offer(
-            ClipboardItem::new(
-                7,
-                ClipboardContentKind::TextUtf8,
-                vec![b'x'; 8 * CHUNK_BYTES],
-                false
-            )
-            .unwrap()
-        ));
+        assert!(link.offer(text_item(7, vec![b'x'; 8 * CHUNK_BYTES])));
         assert!(
             started.elapsed() < Duration::from_millis(50),
             "offer never waits"
@@ -1377,24 +1250,14 @@ mod tests {
     #[tokio::test]
     async fn an_undeliverable_transfer_is_abandoned_but_a_newer_one_is_kept() {
         let queue = ClipboardWriterQueue::new();
-        assert!(queue.enqueue(
-            ClipboardItem::new(
-                1,
-                ClipboardContentKind::TextUtf8,
-                vec![b'a'; 2 * CHUNK_BYTES],
-                false
-            )
-            .unwrap()
-        ));
+        assert!(queue.enqueue(text_item(1, vec![b'a'; 2 * CHUNK_BYTES])));
         let (_, sequence) = queue.pop_with_sequence().await.unwrap().unwrap();
         assert_eq!(sequence, 1);
         let (_, sequence) = queue.pop_with_sequence().await.unwrap().unwrap();
         assert_eq!(sequence, 1);
         assert!(queue.abandon(1));
         assert!(!queue.abandon(1));
-        assert!(queue.enqueue(
-            ClipboardItem::new(2, ClipboardContentKind::TextUtf8, b"b".to_vec(), false).unwrap()
-        ));
+        assert!(queue.enqueue(text_item(2, b"b".to_vec())));
         let (Message::Text(_), 2) = queue.pop_with_sequence().await.unwrap().unwrap() else {
             panic!("the newer transfer starts with its offer");
         };
@@ -1412,29 +1275,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_is_latest_bounded_and_schedules_one_chunk() {
-        let queue = ClipboardWriterQueue::new();
-        assert!(queue.enqueue(
-            ClipboardItem::new(
-                1,
-                ClipboardContentKind::TextUtf8,
-                vec![b'a'; CHUNK_BYTES + 1],
-                false,
-            )
-            .unwrap()
-        ));
-        assert!(matches!(queue.pop().await.unwrap(), Some(Message::Text(_))));
-        assert!(queue.enqueue(
-            ClipboardItem::new(2, ClipboardContentKind::TextUtf8, b"new".to_vec(), false).unwrap()
-        ));
-        assert!(matches!(queue.pop().await.unwrap(), Some(Message::Text(_))));
-        let Some(Message::Binary(frame)) = queue.pop().await.unwrap() else {
-            panic!("new payload chunk");
-        };
-        assert_eq!(frame.len(), arcen_protocol::CLIPBOARD_HEADER_SIZE + 3);
-    }
-
-    #[tokio::test]
     async fn one_host_copy_reaches_the_deck_once_until_the_deck_sends_one() {
         let (pier, _agent) = tokio::net::UnixStream::pair().unwrap();
         let bridge = ClipboardBridgeLink::new(
@@ -1446,43 +1286,42 @@ mod tests {
             .await,
             ClipboardBridgeKind::WaylandSession,
         );
-        let deck = ClipboardWriterQueue::new();
+        let checker = ClipboardChecker::start().unwrap();
         let mut repeats = RepeatedCopyFilter::new();
         let copied = Instant::now();
-        let item = |sequence| {
-            ClipboardItem::new(
+        let copy = |sequence| {
+            Admitted::admit(
+                text_negotiation(),
+                arcen_media::clipboard::ClipboardFlow::HostToClient,
                 sequence,
-                ClipboardContentKind::TextUtf8,
+                arcen_media::clipboard::ClipboardKind::TextUtf8,
                 b"copied once".to_vec(),
                 false,
             )
             .unwrap()
         };
-        assert!(send_host_copy(&mut repeats, &deck, item(1), copied));
+        let item = |sequence| text_item(sequence, b"copied once".to_vec());
+        assert!(send_host_copy(&mut repeats, &checker, copy(1), copied));
         // The desktop announces the same copy again.
         assert!(!send_host_copy(
             &mut repeats,
-            &deck,
-            item(2),
+            &checker,
+            copy(2),
             copied + Duration::from_millis(40)
         ));
-        assert!(matches!(deck.pop().await.unwrap(), Some(Message::Text(_))));
-        assert!(matches!(
-            deck.pop().await.unwrap(),
-            Some(Message::Binary(_))
-        ));
+        assert_eq!(checker.next().await.map(|item| item.sequence()), Ok(1));
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), deck.pop())
+            tokio::time::timeout(Duration::from_millis(50), checker.next())
                 .await
                 .is_err(),
-            "the repeat was never queued"
+            "the repeat was never checked"
         );
         // With no bridge a Deck item changes nothing on the desktop.
         assert!(!offer_deck_item(&mut repeats, None, item(1)));
         assert!(!send_host_copy(
             &mut repeats,
-            &deck,
-            item(3),
+            &checker,
+            copy(3),
             copied + Duration::from_millis(60)
         ));
         // A Deck item replaced the desktop's clipboard: the same host copy is
@@ -1490,10 +1329,10 @@ mod tests {
         assert!(offer_deck_item(&mut repeats, Some(&bridge), item(1)));
         assert!(send_host_copy(
             &mut repeats,
-            &deck,
-            item(4),
+            &checker,
+            copy(4),
             copied + Duration::from_millis(80)
         ));
-        assert!(matches!(deck.pop().await.unwrap(), Some(Message::Text(_))));
+        assert_eq!(checker.next().await.map(|item| item.sequence()), Ok(4));
     }
 }

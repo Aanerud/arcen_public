@@ -64,6 +64,24 @@ const TEXT_PREFERENCE: [(&str, HostFormat); 5] = [
     (X11_STRING, HostFormat::Latin1Text),
 ];
 
+/// How many leading bytes [`starts_as_png`] looks at: the signature and a
+/// whole `IHDR` chunk. A Deck copies only this prefix of a large image to
+/// ask it.
+pub const PNG_START_BYTES: usize = 33;
+
+/// Whether `bytes` begin as a PNG does: the signature, then an `IHDR`
+/// chunk, within the first [`PNG_START_BYTES`]. No decode: a Deck uses it
+/// to choose an application's PNG over its other image format (the macOS
+/// Deck's TIFF), and the whole check (`ClipboardItem::checked`, on a
+/// clipboard checker) still proves it.
+#[must_use]
+pub fn starts_as_png(bytes: &[u8]) -> bool {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    bytes.len() >= PNG_START_BYTES
+        && bytes.starts_with(SIGNATURE)
+        && bytes.get(12..16) == Some(b"IHDR")
+}
+
 /// Returns the format a host clipboard name carries, or `None` for a name
 /// Arcen does not carry. MIME types compare case-insensitively and ignore
 /// spaces around parameters (`text/plain; charset=UTF-8`).
@@ -300,6 +318,17 @@ pub fn decode_host_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_png_is_recognised_by_its_signature_and_header_without_a_decode() {
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.resize(33, 0);
+        assert!(starts_as_png(&png));
+        assert!(!starts_as_png(&png[..32]));
+        assert!(!starts_as_png(b"II*\x00 a TIFF, not a PNG at all......."));
+        png[12] = b'X';
+        assert!(!starts_as_png(&png));
+    }
     use crate::clipboard::{ClipboardContent, ClipboardDirection};
 
     fn everything(kind: ClipboardKind) -> bool {

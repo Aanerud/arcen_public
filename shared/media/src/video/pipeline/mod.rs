@@ -8,7 +8,9 @@
 
 use core::time::Duration;
 
-use arcen_protocol::messages::{ServedStreamPipeline, StreamPipeline, VideoSelectionIntent};
+use arcen_protocol::messages::{
+    InitialVideoRequestMsg, ServedStreamPipeline, StreamPipeline, VideoSelectionIntent,
+};
 
 use crate::rate_control::{ProbeStep, RateControlPolicy};
 use crate::{
@@ -1017,6 +1019,59 @@ pub fn operational_encode_intent(
     }
 }
 
+/// The contract a session's encoder settings follow: the pipeline it
+/// serves once its plan is resolved, else the pipeline the Deck asked for.
+/// `None` for custom axes: a served pipeline with no contract (custom or
+/// unknown, which never falls back to the request) or nothing named.
+fn session_contract(
+    served: Option<&ServedStreamPipeline>,
+    requested: Option<PipelineId>,
+) -> Option<PipelineContract> {
+    match served {
+        Some(served) => PipelineId::from_served_wire(served),
+        None => requested,
+    }
+    .map(pipeline_contract)
+}
+
+/// The encode intent a session asks its encoder for: its contract's
+/// (the served pipeline's, else the requested one's; a served custom
+/// pipeline never falls back to the request),
+/// else, on custom axes, the `encode_intent` token of the Deck's sign-in
+/// video request, else the default. Every Pier resolves it this way.
+#[must_use]
+pub fn session_encode_intent(
+    served: Option<&ServedStreamPipeline>,
+    requested: Option<PipelineId>,
+    deck: Option<&InitialVideoRequestMsg>,
+) -> EncodeIntent {
+    session_contract(served, requested).map_or_else(
+        || {
+            deck.and_then(|request| EncodeIntent::from_token(&request.quality.encode_intent))
+                .unwrap_or_default()
+        },
+        |contract| contract.intent,
+    )
+}
+
+/// The motion priority a session asks its encoder for, resolved as
+/// [`session_encode_intent`] is, from the `motion_priority` token of the
+/// Deck's sign-in video request on custom axes.
+#[must_use]
+pub fn session_motion_priority(
+    served: Option<&ServedStreamPipeline>,
+    requested: Option<PipelineId>,
+    deck: Option<&InitialVideoRequestMsg>,
+) -> MotionPriority {
+    session_contract(served, requested).map_or_else(
+        || {
+            deck.and_then(|request| MotionPriority::from_token(&request.quality.motion_priority))
+                .unwrap_or_default()
+        },
+        |contract| contract.priority,
+    )
+}
+
 /// When a Deck presents the frames of the stream the host is actually
 /// serving. A custom, unknown or unreported pipeline presents like Auto
 /// (newest frame, no tearing); [`PresentTiming::for_depth`] still keeps a
@@ -1268,6 +1323,61 @@ mod tests {
         );
         assert_eq!(software.scheduled_period_frames(30), 300);
         assert_eq!(software.scheduled_period_frames(0), 10);
+    }
+
+    #[test]
+    fn a_sessions_encoder_settings_follow_its_contract_else_the_decks_tokens() {
+        use arcen_protocol::messages::{ClientVideoCapabilitiesMsg, QualitySettings};
+        let request = |encode_intent: &str, motion_priority: &str| InitialVideoRequestMsg {
+            quality: QualitySettings {
+                encode_intent: encode_intent.to_owned(),
+                motion_priority: motion_priority.to_owned(),
+                ..QualitySettings::default()
+            },
+            capabilities: ClientVideoCapabilitiesMsg::default(),
+            pipeline: None,
+        };
+        let deck = request("quality", "motion");
+        // Before the plan: the requested pipeline's contract, not the tokens.
+        assert_eq!(
+            session_encode_intent(None, Some(PipelineId::Auto), Some(&deck)),
+            EncodeIntent::Interactive
+        );
+        assert_eq!(
+            session_motion_priority(None, Some(PipelineId::Auto), Some(&deck)),
+            MotionPriority::Detail
+        );
+        // Once served, the served pipeline's contract wins over the request.
+        let grading = ServedStreamPipeline::Grading;
+        assert_eq!(
+            session_encode_intent(Some(&grading), Some(PipelineId::Speed), None),
+            EncodeIntent::Quality
+        );
+        assert_eq!(
+            session_motion_priority(Some(&grading), Some(PipelineId::Speed), None),
+            MotionPriority::Detail
+        );
+        // Served custom axes take the Deck's tokens, never the request's
+        // contract.
+        let custom = ServedStreamPipeline::Custom;
+        assert_eq!(
+            session_encode_intent(Some(&custom), Some(PipelineId::Auto), Some(&deck)),
+            EncodeIntent::Quality
+        );
+        assert_eq!(
+            session_motion_priority(Some(&custom), Some(PipelineId::Auto), Some(&deck)),
+            MotionPriority::Motion
+        );
+        // Nothing named, or a token nobody knows: the defaults.
+        let unknown = request("cinematic", "both");
+        assert_eq!(
+            session_encode_intent(None, None, Some(&unknown)),
+            EncodeIntent::default()
+        );
+        assert_eq!(
+            session_motion_priority(None, None, None),
+            MotionPriority::default()
+        );
     }
 
     #[test]

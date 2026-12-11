@@ -59,6 +59,31 @@ impl InventoryCapacity {
     }
 }
 
+/// How many displays are connected to this Mac, asleep ones included
+/// (`CGGetOnlineDisplayList`); 0 when it cannot be read.
+#[must_use]
+pub fn online_count() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let mut count = 0_u32;
+        let mut ids = [0_u32; MAX_ACTIVE_DISPLAYS];
+        // SAFETY: `ids` holds `MAX_ACTIVE_DISPLAYS_U32` entries and `count`
+        // is writable, both for the duration of the call.
+        let error = unsafe {
+            CGGetOnlineDisplayList(MAX_ACTIVE_DISPLAYS_U32, ids.as_mut_ptr(), &raw mut count)
+        };
+        if error == 0 {
+            usize::try_from(count).unwrap_or(0).min(MAX_ACTIVE_DISPLAYS)
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 /// # Errors
 ///
 /// Returns a system error or a bounded-inventory error when the native query
@@ -254,6 +279,18 @@ unsafe extern "C" {
     fn CGGetActiveDisplayList(
         max_displays: u32,
         active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
+
+    /// Lists the displays connected to this Mac, asleep ones included.
+    ///
+    /// # Safety
+    ///
+    /// The pointers refer to writable storage owned by the caller for the
+    /// duration of the call, and the capacity is bounded by that storage.
+    fn CGGetOnlineDisplayList(
+        max_displays: u32,
+        online_displays: *mut u32,
         display_count: *mut u32,
     ) -> i32;
 

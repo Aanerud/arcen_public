@@ -2,6 +2,20 @@
 <!-- Copyright (C) 2026 TUTTIFRUTTI AS -->
 ## What and why
 
+## Change class
+
+The public release is the baseline; every difference from it is earned
+(`AGENTS.md`, "Earned differences"). `scripts/ci/check-fix-budget.py` checks
+the limits.
+
+- Class: Fix / Repair / Rewrite
+- Product lines changed (not tests, comments, blanks): … in … files
+- Evidence (issue, log, lab run, finding) and what the public release does here: …
+- Contracts changed (signature, return meaning, ordering, timeout, spawn, `Drop`): none / …
+- Every caller of a changed contract, checked: …
+- Repair: agreed with the maintainers (`Repair-Approved-By:`): …
+- Rewrite: earned-difference record (`Earned-Difference:`): …
+
 ## Built and tested
 
 CI does not build the platform crates, so this section is the evidence.

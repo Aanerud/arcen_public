@@ -14,7 +14,11 @@ repository.workspace = true
 [features]
 default = []
 audio-opus = ["dep:opusic-c"]
+# The persistent row-conversion threads (`video::ConversionPool`, rayon) for
+# the software session and capenc's CPU conversions; a Deck never needs them.
+conversion-pool = ["dep:rayon"]
 software-h264-source = [
+    "conversion-pool",
     "dep:openh264",
     "dep:openh264-sys2",
     "openh264/source",
@@ -29,6 +33,9 @@ refine-zstd-decode = ["dep:ruzstd"]
 # The canvas corpus (`arcen_media::canvas::corpus`) for a Deck's executor
 # tests; never in a product build.
 canvas-corpus = []
+# Synthetic bitstreams sized for a Deck's decoder tests
+# (`bitstream::synth::build_hevc_sps_sized`); never in a product build.
+bitstream-fixtures = []
 
 [dependencies]
 arcen-keel.workspace = true
@@ -39,6 +46,7 @@ openh264-sys2 = { workspace = true, optional = true }
 opusic-c = { workspace = true, optional = true }
 png.workspace = true
 rav1e = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 serde.workspace = true
 xxhash-rust = { version = "0.8.17", default-features = false, features = ["xxh3"] }

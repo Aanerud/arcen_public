@@ -91,8 +91,8 @@ use crate::nvenc_sys::nvEncodeAPI::NV_ENC_TUNING_INFO::*;
 use arcen_keel::{BgraFrame, PendingExternalDamage};
 use arcen_media::video::{
     convert_bgra_to_i444, convert_bgra_to_i444_p16_rows, convert_bgra_to_nv12, ColorTransform,
-    I444FrameMut, I444P16FrameMut, Nv12FrameMut, QpMapGeometry, ScrgbConversion, ScrgbShaderMode,
-    ScrgbShaderParams, SCRGB_CONVERSION_TEST_VECTORS,
+    ConversionJobError, ConversionPool, I444FrameMut, I444P16FrameMut, Nv12FrameMut, QpMapGeometry,
+    ScrgbConversion, ScrgbShaderMode, ScrgbShaderParams, SCRGB_CONVERSION_TEST_VECTORS,
 };
 use arcen_media::{
     BitDepth, ChromaSubsampling, ColorMatrix, ColorPrimaries, ColorRange, EncodeIntent,
@@ -301,6 +301,30 @@ impl SlotGenerations {
     }
 }
 
+/// The newest published frame, which [`Encoder::restage_latest`] copies into
+/// an idle ring slot. One representation per encoder, never both: a
+/// GPU-input stream keeps no host mirror (for 3840x2160 YUV444P16 that
+/// mirror alone would be 49,766,400 bytes).
+enum LatestFrame {
+    /// The GPU-resident frame the registered-texture paths restage with
+    /// `CopyResource`.
+    Gpu(ID3D11Texture2D),
+    /// Densely-mirrored bytes of the last CPU-converted frame NVENC's own
+    /// buffer held, captured straight from a locked input buffer (see
+    /// `publish_bgra`): publishing a CPU slot is a host-memory
+    /// Lock/write/Unlock, not a GPU copy.
+    Cpu(Vec<u8>),
+}
+
+impl LatestFrame {
+    const fn texture(&self) -> Option<&ID3D11Texture2D> {
+        match self {
+            Self::Gpu(texture) => Some(texture),
+            Self::Cpu(_) => None,
+        }
+    }
+}
+
 /// What [`Encoder::restage_latest`] had to do to put the newest published
 /// frame into the slot the next submission will use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,9 +434,6 @@ pub struct Encoder {
     /// CPU-readable copy of the newest desktop image, present only for the
     /// explicit CPU conversion fallback.
     staging_tex: Option<ID3D11Texture2D>,
-    /// GPU-resident latest frame used by the 8-bit registered-texture path to
-    /// refresh idle ring slots without a host copy.
-    latest_tex: Option<ID3D11Texture2D>,
     wide_gpu: Option<WideGpuConverter>,
     format: PixelFormat,
     transform: ColorTransform,
@@ -446,14 +467,10 @@ pub struct Encoder {
     // pitch would misplace whole chroma planes.
     locked_pitch: u32,
     frame_bytes: usize,
-    // Densely-mirrored bytes of the last CPU-converted frame NVENC's own buffer held,
-    // captured straight from a locked input buffer (see `publish_bgra`).
     // The encode ring advances at the target FPS even when capture is idle;
     // every submitted slot must therefore be refreshed from here or it would
-    // replay that slot's older image. Replaces the old GPU-side
-    // `latest_tex`/`CopyResource` restage trick now that publishing a slot
-    // means a host-memory Lock/write/Unlock instead of a GPU copy.
-    latest: Vec<u8>,
+    // replay that slot's older image. See [`LatestFrame`].
+    latest: LatestFrame,
     /// Which published frame each input slot holds, so an idle republish can
     /// skip a 30 MiB copy into a slot that already holds it. See
     /// [`SlotGenerations`].
@@ -471,7 +488,9 @@ pub struct Encoder {
     max_bitrate_bps: Option<u32>,
     width: u32,
     height: u32,
-    i444_conversion_workers: usize,
+    /// The persistent I444P16 CPU conversion threads (the shared
+    /// `arcen_media` pool), serial unless the format converts to I444P16.
+    i444_conversion_pool: ConversionPool,
     /// Whether the staging texture holds a copied frame that has not yet been
     /// converted and published. See [`StagedCapture`].
     staged_capture: StagedCapture,
@@ -805,11 +824,13 @@ impl WideGpuConverter {
         })
     }
 
-    unsafe fn convert(
+    /// Lands `acquired` in the shader's own source texture: one GPU copy,
+    /// the only work done for a capture until a submission is due
+    /// ([`arcen_keel::ConvertAtSubmission`]). A later landing replaces it.
+    unsafe fn land(
         &self,
         context: &ID3D11DeviceContext,
         acquired: &ID3D11Texture2D,
-        output: &ID3D11Texture2D,
     ) -> Result<(), String> {
         let src: ID3D11Resource = acquired
             .cast()
@@ -819,7 +840,15 @@ impl WideGpuConverter {
             .cast()
             .map_err(|error| format!("cast wide shader source: {error:?}"))?;
         context.CopyResource(&shader_src, &src);
+        Ok(())
+    }
 
+    /// Converts the landed capture into `output`.
+    unsafe fn run(
+        &self,
+        context: &ID3D11DeviceContext,
+        output: &ID3D11Texture2D,
+    ) -> Result<(), String> {
         let output_res: ID3D11Resource = output
             .cast()
             .map_err(|error| format!("cast wide shader output: {error:?}"))?;
@@ -950,7 +979,8 @@ impl WideGpuConverter {
             GpuSlotFormat::Abgr10
         };
         let output = Encoder::make_gpu_input_texture(&device, width, height, output_format)?;
-        self.convert(context, &source_tex, &output)?;
+        self.land(context, &source_tex)?;
+        self.run(context, &output)?;
 
         let mut staging_desc = D3D11_TEXTURE2D_DESC::default();
         output.GetDesc(&mut staging_desc);
@@ -2739,9 +2769,19 @@ impl Encoder {
         } else {
             1
         };
-        if i444_conversion_workers > 1 {
+        // A pool that cannot start costs only speed: conversion then stays
+        // on the staging thread.
+        let i444_conversion_pool = match ConversionPool::new(i444_conversion_workers, "i444") {
+            Ok(pool) => pool,
+            Err(error) => {
+                crate::log(&format!("I444P16 conversion stays on one thread: {error}"));
+                ConversionPool::serial()
+            }
+        };
+        if i444_conversion_pool.threads() > 1 {
             crate::log(&format!(
-                "I444P16 conversion workers: {i444_conversion_workers}"
+                "I444P16 conversion workers: {}",
+                i444_conversion_pool.threads()
             ));
         }
 
@@ -2772,7 +2812,6 @@ impl Encoder {
             context: context.clone(),
             slots,
             staging_tex,
-            latest_tex,
             wide_gpu,
             format,
             transform: color.transform(),
@@ -2781,7 +2820,10 @@ impl Encoder {
             qp_map_entries,
             locked_pitch,
             frame_bytes,
-            latest: vec![0u8; frame_bytes],
+            latest: match latest_tex {
+                Some(texture) => LatestFrame::Gpu(texture),
+                None => LatestFrame::Cpu(vec![0u8; frame_bytes]),
+            },
             generations: SlotGenerations::new(slot_count),
             inflight: VecDeque::with_capacity(drain_policy.max_inflight()),
             write_idx: 0,
@@ -2795,7 +2837,7 @@ impl Encoder {
             max_bitrate_bps,
             width,
             height,
-            i444_conversion_workers,
+            i444_conversion_pool,
             last_conversion_ms: 0.0,
             last_copy_ms: 0.0,
             staged_capture: StagedCapture::default(),
@@ -2813,6 +2855,16 @@ impl Encoder {
             Err(error) => crate::log(&format!("wide FP16 shader constants: {error}")),
         }
         Ok(encoder)
+    }
+
+    /// Whether this encoder's input is converted from a wide (FP16 scRGB)
+    /// capture, on the GPU or the CPU: an expensive conversion the capture
+    /// loop runs once per submission for the newest capture, not once per
+    /// capture ([`arcen_keel::ConvertAtSubmission`]). Eight-bit input is a
+    /// GPU copy and stays on its own path.
+    #[must_use]
+    pub fn converts_at_submission(&self) -> bool {
+        self.wide_transform.is_some()
     }
 
     /// This session's one FP16 scRGB conversion: what the video is
@@ -3402,8 +3454,8 @@ impl Encoder {
         self.staged_capture.copy_failed();
         if self.format == PixelFormat::Bgra8 {
             let latest = self
-                .latest_tex
-                .as_ref()
+                .latest
+                .texture()
                 .ok_or_else(|| "BGRA GPU path has no latest texture".to_string())?;
             let SlotInput::D3D11Texture { texture, .. } = &self.slots[self.write_idx].input else {
                 return Err("BGRA GPU path has no registered D3D11 slot".to_string());
@@ -3428,15 +3480,10 @@ impl Encoder {
             return Ok(());
         }
         if let Some(converter) = self.wide_gpu.as_ref() {
-            let latest = self
-                .latest_tex
-                .as_ref()
-                .ok_or_else(|| "wide GPU path has no latest texture".to_string())?;
-            let SlotInput::D3D11Texture { texture, .. } = &self.slots[self.write_idx].input else {
-                return Err("wide GPU path has no registered D3D11 slot".to_string());
-            };
-            let convert_started = Instant::now();
-            converter.convert(&self.context, acquired, texture)?;
+            // Landed only: the conversion runs when a submission is due
+            // (`convert_and_publish_staging`), for the newest landing.
+            let land_started = Instant::now();
+            converter.land(&self.context, acquired)?;
             if let Some(readback) = self.refine_readback.as_mut() {
                 // A GPU-to-GPU copy of the FP16 capture for exact still
                 // image; the CPU sees it only through the bounded readback.
@@ -3450,23 +3497,8 @@ impl Encoder {
                 self.context.CopyResource(&refine_dst, &refine_src);
                 readback.latest_newer = true;
             }
-            let latest_dst: ID3D11Resource = latest
-                .cast()
-                .map_err(|e| format!("cast wide latest: {e:?}"))?;
-            let slot_src: ID3D11Resource = texture
-                .cast()
-                .map_err(|e| format!("cast wide slot: {e:?}"))?;
-            self.context.CopyResource(&latest_dst, &slot_src);
-            self.last_copy_ms = 0.0;
-            self.last_conversion_ms = convert_started.elapsed().as_secs_f64() * 1000.0;
-            self.last_mirror_ms = 0.0;
-            self.last_stage_timing = StageTiming {
-                copy_ms: 0.0,
-                readback_ms: 0.0,
-                conversion_ms: self.last_conversion_ms,
-                mirror_ms: 0.0,
-            };
-            self.generations.published(self.write_idx);
+            self.last_copy_ms = land_started.elapsed().as_secs_f64() * 1000.0;
+            self.staged_capture.copied();
             return Ok(());
         }
         let staging_tex = self
@@ -3537,11 +3569,39 @@ impl Encoder {
         &mut self,
         observe: &mut dyn FnMut(&[u8], usize),
     ) -> Result<(), String> {
-        if self.format == PixelFormat::Bgra8 || self.wide_gpu.is_some() {
+        if self.format == PixelFormat::Bgra8 {
             return Ok(());
         }
         if !self.staged_capture.take() {
             return Err("publish requested with no copied frame staged".to_string());
+        }
+        if let Some(converter) = self.wide_gpu.as_ref() {
+            let latest = self
+                .latest
+                .texture()
+                .ok_or_else(|| "wide GPU path has no latest texture".to_string())?;
+            let SlotInput::D3D11Texture { texture, .. } = &self.slots[self.write_idx].input else {
+                return Err("wide GPU path has no registered D3D11 slot".to_string());
+            };
+            let convert_started = Instant::now();
+            converter.run(&self.context, texture)?;
+            let latest_dst: ID3D11Resource = latest
+                .cast()
+                .map_err(|e| format!("cast wide latest: {e:?}"))?;
+            let slot_src: ID3D11Resource = texture
+                .cast()
+                .map_err(|e| format!("cast wide slot: {e:?}"))?;
+            self.context.CopyResource(&latest_dst, &slot_src);
+            self.last_conversion_ms = convert_started.elapsed().as_secs_f64() * 1000.0;
+            self.last_mirror_ms = 0.0;
+            self.last_stage_timing = StageTiming {
+                copy_ms: self.last_copy_ms,
+                readback_ms: 0.0,
+                conversion_ms: self.last_conversion_ms,
+                mirror_ms: 0.0,
+            };
+            self.generations.published(self.write_idx);
+            return Ok(());
         }
         let staging_tex = self
             .staging_tex
@@ -3694,20 +3754,27 @@ impl Encoder {
                 self.width as usize,
                 self.height as usize,
                 wide_transform,
-                self.i444_conversion_workers,
+                &self.i444_conversion_pool,
             )
         });
         self.last_conversion_ms = conversion_started.elapsed().as_secs_f64() * 1000.0;
         self.last_mirror_ms = 0.0;
-        if write_result.is_ok() {
-            let mirror_started = Instant::now();
-            std::ptr::copy_nonoverlapping(
-                lock.bufferDataPtr.cast::<u8>(),
-                self.latest.as_mut_ptr(),
-                self.frame_bytes,
-            );
-            self.last_mirror_ms = mirror_started.elapsed().as_secs_f64() * 1000.0;
-        }
+        let write_result = match (write_result, &mut self.latest) {
+            (Ok(()), LatestFrame::Cpu(mirror)) => {
+                let mirror_started = Instant::now();
+                std::ptr::copy_nonoverlapping(
+                    lock.bufferDataPtr.cast::<u8>(),
+                    mirror.as_mut_ptr(),
+                    self.frame_bytes,
+                );
+                self.last_mirror_ms = mirror_started.elapsed().as_secs_f64() * 1000.0;
+                Ok(())
+            }
+            (Ok(()), LatestFrame::Gpu(_)) => {
+                Err("CPU publish on a GPU-input encoder, which keeps no host mirror".to_string())
+            }
+            (Err(error), _) => Err(error),
+        };
 
         let unlock_fn = self
             .fl
@@ -3746,20 +3813,27 @@ impl Encoder {
                 lock.bufferDataPtr.cast::<u8>(),
                 lock.pitch,
                 (self.width, self.height),
-                self.i444_conversion_workers,
+                &self.i444_conversion_pool,
             )
         });
         self.last_conversion_ms = conversion_started.elapsed().as_secs_f64() * 1000.0;
         self.last_mirror_ms = 0.0;
-        if write_result.is_ok() {
-            let mirror_started = Instant::now();
-            std::ptr::copy_nonoverlapping(
-                lock.bufferDataPtr.cast::<u8>(),
-                self.latest.as_mut_ptr(),
-                self.frame_bytes,
-            );
-            self.last_mirror_ms = mirror_started.elapsed().as_secs_f64() * 1000.0;
-        }
+        let write_result = match (write_result, &mut self.latest) {
+            (Ok(()), LatestFrame::Cpu(mirror)) => {
+                let mirror_started = Instant::now();
+                std::ptr::copy_nonoverlapping(
+                    lock.bufferDataPtr.cast::<u8>(),
+                    mirror.as_mut_ptr(),
+                    self.frame_bytes,
+                );
+                self.last_mirror_ms = mirror_started.elapsed().as_secs_f64() * 1000.0;
+                Ok(())
+            }
+            (Ok(()), LatestFrame::Gpu(_)) => {
+                Err("CPU publish on a GPU-input encoder, which keeps no host mirror".to_string())
+            }
+            (Err(error), _) => Err(error),
+        };
 
         let unlock_fn = self
             .fl
@@ -3829,20 +3903,20 @@ impl Encoder {
             return Ok(RestageOutcome::AlreadyCurrent);
         }
         self.generations.invalidated(slot);
-        if self.latest_tex.is_some() {
-            let latest = self
-                .latest_tex
-                .as_ref()
-                .ok_or_else(|| "GPU path has no latest texture".to_string())?;
-            let SlotInput::D3D11Texture { texture, .. } = &self.slots[slot].input else {
-                return Err("GPU path has no registered D3D11 slot".to_string());
-            };
-            let src: ID3D11Resource = latest.cast().map_err(|e| format!("cast latest: {e:?}"))?;
-            let dst: ID3D11Resource = texture.cast().map_err(|e| format!("cast dst: {e:?}"))?;
-            self.context.CopyResource(&dst, &src);
-            self.generations.copied(slot);
-            return Ok(RestageOutcome::Copied);
-        }
+        let mirror = match &self.latest {
+            LatestFrame::Gpu(latest) => {
+                let SlotInput::D3D11Texture { texture, .. } = &self.slots[slot].input else {
+                    return Err("GPU path has no registered D3D11 slot".to_string());
+                };
+                let src: ID3D11Resource =
+                    latest.cast().map_err(|e| format!("cast latest: {e:?}"))?;
+                let dst: ID3D11Resource = texture.cast().map_err(|e| format!("cast dst: {e:?}"))?;
+                self.context.CopyResource(&dst, &src);
+                self.generations.copied(slot);
+                return Ok(RestageOutcome::Copied);
+            }
+            LatestFrame::Cpu(mirror) => mirror.as_ptr(),
+        };
         let input_buffer = self.cpu_input_buffer(slot)?;
         let mut lock: NV_ENC_LOCK_INPUT_BUFFER = zeroed();
         lock.version = NV_ENC_LOCK_INPUT_BUFFER_VER;
@@ -3855,7 +3929,7 @@ impl Encoder {
 
         let copy_result = self.check_locked_pitch(lock.pitch).map(|()| unsafe {
             std::ptr::copy_nonoverlapping(
-                self.latest.as_ptr(),
+                mirror,
                 lock.bufferDataPtr.cast::<u8>(),
                 self.frame_bytes,
             );
@@ -4225,7 +4299,7 @@ unsafe fn write_locked_from_bgra(
     ptr: *mut u8,
     pitch: u32,
     dimensions: (u32, u32),
-    i444_conversion_workers: usize,
+    i444_conversion_pool: &ConversionPool,
 ) -> Result<(), String> {
     let (width, height) = dimensions;
     let pitch = pitch as usize;
@@ -4268,7 +4342,7 @@ unsafe fn write_locked_from_bgra(
                 width,
                 height,
                 transform,
-                i444_conversion_workers,
+                i444_conversion_pool,
             )
         }
         PixelFormat::P010 => {
@@ -4346,7 +4420,7 @@ fn convert_bgra_to_i444_p16_parallel(
     width: u32,
     height: u32,
     transform: ColorTransform,
-    workers: usize,
+    pool: &ConversionPool,
 ) -> Result<(), String> {
     let geometry = source.grid();
     if geometry.width() != width as usize || geometry.height() != height as usize {
@@ -4357,7 +4431,7 @@ fn convert_bgra_to_i444_p16_parallel(
     if height == 0 {
         return Err("I444P16 conversion height must be non-zero".to_string());
     }
-    let workers = workers.max(1).min(height);
+    let workers = pool.threads().min(height);
     let base_rows = height / workers;
     let extra_rows = height % workers;
     let row_counts = (0..workers)
@@ -4404,35 +4478,11 @@ fn convert_bgra_to_i444_p16_parallel(
         first_row = last_row;
     }
 
-    if jobs.len() == 1 {
-        return jobs.pop().expect("one conversion job").run();
-    }
-
-    std::thread::scope(|scope| {
-        let current_job = jobs.pop().expect("at least two conversion jobs");
-        let handles = jobs
-            .into_iter()
-            .enumerate()
-            .map(|(index, job)| {
-                std::thread::Builder::new()
-                    .name(format!("arcen-i444-{index}"))
-                    .spawn_scoped(scope, move || job.run())
-                    .map_err(|error| format!("could not spawn I444P16 conversion worker: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut result = current_job.run();
-        for handle in handles {
-            match handle.join() {
-                Ok(worker_result) if result.is_ok() => result = worker_result,
-                Ok(_) => {}
-                Err(_) if result.is_ok() => {
-                    result = Err("I444P16 conversion worker panicked".to_string());
-                }
-                Err(_) => {}
-            }
-        }
-        result
-    })
+    pool.run(jobs.into_iter().map(|job| move || job.run()))
+        .map_err(|error| match error {
+            ConversionJobError::Failed(error) => error,
+            ConversionJobError::Panicked => "I444P16 conversion worker panicked".to_string(),
+        })
 }
 
 struct ScrgbConversionJob<'source, 'destination> {
@@ -4469,7 +4519,7 @@ fn convert_scrgb_to_i444_p16_parallel(
     width: usize,
     height: usize,
     transform: ScrgbConversion,
-    workers: usize,
+    pool: &ConversionPool,
 ) -> Result<(), String> {
     let row_bytes = width
         .checked_mul(8)
@@ -4482,7 +4532,7 @@ fn convert_scrgb_to_i444_p16_parallel(
         return Err("scRGB source and I444P16 destination geometry do not match".to_string());
     }
 
-    let workers = workers.max(1).min(height);
+    let workers = pool.threads().min(height);
     let base_rows = height / workers;
     let extra_rows = height % workers;
     let row_counts = (0..workers)
@@ -4521,35 +4571,11 @@ fn convert_scrgb_to_i444_p16_parallel(
         first_row = last_row;
     }
 
-    if jobs.len() == 1 {
-        return jobs.pop().expect("one conversion job").run();
-    }
-
-    std::thread::scope(|scope| {
-        let current_job = jobs.pop().expect("at least two conversion jobs");
-        let handles = jobs
-            .into_iter()
-            .enumerate()
-            .map(|(index, job)| {
-                std::thread::Builder::new()
-                    .name(format!("arcen-scrgb-{index}"))
-                    .spawn_scoped(scope, move || job.run())
-                    .map_err(|error| format!("could not spawn scRGB conversion worker: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut result = current_job.run();
-        for handle in handles {
-            match handle.join() {
-                Ok(worker_result) if result.is_ok() => result = worker_result,
-                Ok(_) => {}
-                Err(_) if result.is_ok() => {
-                    result = Err("scRGB conversion worker panicked".to_string());
-                }
-                Err(_) => {}
-            }
-        }
-        result
-    })
+    pool.run(jobs.into_iter().map(|job| move || job.run()))
+        .map_err(|error| match error {
+            ConversionJobError::Failed(error) => error,
+            ConversionJobError::Panicked => "scRGB conversion worker panicked".to_string(),
+        })
 }
 
 /// Convert `bgra` to `NV_ENC_BUFFER_FORMAT_YUV420_10BIT` samples: semi-planar
@@ -5556,7 +5582,7 @@ mod pixel_format_tests {
                 buffer.as_mut_ptr(),
                 pitch,
                 (width, height),
-                1,
+                &ConversionPool::serial(),
             )
         }
         .expect("valid conversion");
@@ -5611,7 +5637,7 @@ mod pixel_format_tests {
                 buffer.as_mut_ptr(),
                 pitch,
                 (width, height),
-                1,
+                &ConversionPool::serial(),
             )
         }
         .expect("valid conversion");
@@ -5673,7 +5699,7 @@ mod pixel_format_tests {
                 serial.as_mut_ptr(),
                 pitch,
                 (width, height),
-                1,
+                &ConversionPool::serial(),
             )
             .unwrap();
             write_locked_from_bgra(
@@ -5683,7 +5709,7 @@ mod pixel_format_tests {
                 parallel.as_mut_ptr(),
                 pitch,
                 (width, height),
-                4,
+                &ConversionPool::new(4, "i444-test").unwrap(),
             )
             .unwrap();
         }
@@ -5743,7 +5769,7 @@ mod pixel_format_tests {
             width,
             height,
             ScrgbConversion::Pq(transform),
-            4,
+            &ConversionPool::new(4, "scrgb-test").unwrap(),
         )
         .unwrap();
 
@@ -5802,7 +5828,7 @@ mod pixel_format_tests {
             width,
             height,
             ScrgbConversion::Sdr(transform),
-            4,
+            &ConversionPool::new(4, "scrgb-test").unwrap(),
         )
         .unwrap();
 
@@ -5843,6 +5869,7 @@ mod pixel_format_tests {
             if workers > available {
                 break;
             }
+            let pool = ConversionPool::new(workers, "scrgb-bench").expect("conversion pool");
             let mut run = || {
                 let (y, rest) = destination.split_at_mut(plane_samples);
                 let (u, v) = rest.split_at_mut(plane_samples);
@@ -5854,7 +5881,7 @@ mod pixel_format_tests {
                     width,
                     height,
                     ScrgbConversion::Pq(transform),
-                    workers,
+                    &pool,
                 )
                 .expect("valid throughput fixture");
             };

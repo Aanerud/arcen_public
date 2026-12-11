@@ -15,9 +15,12 @@
 //! [`MultiMonitorAuthError::UnsupportedHost`] rather than silently degrading
 //! to a primary-only `AuthResponse`, (b2) asking for a monitor upright at its
 //! as-seen size when the host does not rotate it
-//! ([`upright_unsupported_rotations`]), and (c) advertising exactly the ordered
-//! carrier list Deck itself actually implements (see
-//! [`deck_supported_carriers`]).
+//! ([`upright_unsupported_rotations`]), (b3) asking a host that offers fewer
+//! monitors than the Deck has for its primary and the first others in
+//! roster order, kept in roster order ([`bound_to_offer`]), while keeping every monitor in the request the
+//! served layout is compared with (ADR 0009, amendment 2026-12-06), and (c)
+//! advertising exactly the ordered carrier list Deck itself actually
+//! implements (see [`deck_supported_carriers`]).
 
 #![allow(
     missing_debug_implementations,
@@ -105,9 +108,11 @@ pub enum MultiMonitorAuthError {
     /// downgrading to a primary-only session.
     UnsupportedHost(AuthRequestMultiMonitorOfferError),
     /// The local topology was rejected against the host's advertised offer
-    /// (for example, the offer's `max_monitors` is lower than the local
-    /// display count). A rotation the offer does not list is asked for
-    /// upright instead ([`upright_unsupported_rotations`]).
+    /// (for example, no carrier in common, or no upright rotation for a
+    /// turned monitor). A rotation the offer does not list is asked for
+    /// upright instead ([`upright_unsupported_rotations`]), and an offer of
+    /// fewer monitors than the Deck has is asked for the ones it offers
+    /// ([`bound_to_offer`]); neither fails the layout.
     RejectedByAdvertisement(MultiMonitorValidationError),
     /// The local topology could not be translated into the wire shape. This
     /// indicates a mismatch between the `arcen_media` and `arcen_protocol`
@@ -226,6 +231,116 @@ pub fn upright_unsupported_rotations(
     changed
 }
 
+/// The monitors to ask a host for when it offers at most `max_monitors`:
+/// all of them when they fit; otherwise the Deck's primary and then its
+/// other monitors in the Deck's roster order until the offer is full. The
+/// kept monitors stay in roster order, unchanged; the rest are returned
+/// separately so the Deck can name them.
+///
+/// A fit never drops the primary (ADR 0009, amendment 2026-12-06, 4), and
+/// among equally servable sets the Deck's roster order decides (3). The
+/// result for one roster and one offer is always the same, so a resume asks
+/// for exactly what the attachment it resumes asked for.
+#[must_use]
+pub fn bound_to_offer(
+    monitors: Vec<RequestedMonitorDescriptorMsg>,
+    max_monitors: usize,
+) -> (
+    Vec<RequestedMonitorDescriptorMsg>,
+    Vec<RequestedMonitorDescriptorMsg>,
+) {
+    if monitors.len() <= max_monitors {
+        return (monitors, Vec::new());
+    }
+    let mut room = max_monitors.saturating_sub(usize::from(
+        monitors.iter().any(|monitor| monitor.is_primary),
+    ));
+    let (mut kept, mut left_out) = (Vec::new(), Vec::new());
+    for monitor in monitors {
+        if monitor.is_primary {
+            kept.push(monitor);
+        } else if room > 0 {
+            room -= 1;
+            kept.push(monitor);
+        } else {
+            left_out.push(monitor);
+        }
+    }
+    (kept, left_out)
+}
+
+/// A Match My Layout request negotiated against a host's offer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NegotiatedMultiMonitor {
+    /// The `AuthResponse` with the sidecar for the monitors the host offers.
+    pub response: AuthResponse,
+    /// Every local monitor as asked for: what the served layout is compared
+    /// with, so a monitor the offer left out is named like one the host
+    /// left out (`arcen_protocol::served_layout`).
+    pub requested: RequestedMonitorTopologyMsg,
+    /// The client display ids not asked for because the offer is smaller
+    /// than the Deck's layout, in roster order.
+    pub left_out: Vec<String>,
+}
+
+/// Negotiates the multi-monitor-v1 sidecar for `selection` against the
+/// host's pre-auth offer: [`upright_unsupported_rotations`], then
+/// [`bound_to_offer`], then the shared protocol validation.
+///
+/// # Errors
+///
+/// As [`attach_multi_monitor_v1`].
+pub fn negotiate_multi_monitor_v1(
+    response: AuthResponse,
+    auth_request: &AuthRequest,
+    selection: &RequestedMultiMonitorSelection,
+) -> Result<NegotiatedMultiMonitor, MultiMonitorAuthError> {
+    let offer = auth_request
+        .required_multi_monitor_v1_offer()
+        .map_err(MultiMonitorAuthError::UnsupportedHost)?;
+    let mut monitors = wire_descriptors(
+        &selection.topology,
+        selection.safe_area_policy,
+        &selection.full_color_display_ids,
+    )?;
+    for (client_display_id, rotation) in
+        upright_unsupported_rotations(&mut monitors, offer.supported_rotations())
+    {
+        tracing::info!(
+            target: crate::log_target::SESSION,
+            client_display_id,
+            rotation = %rotation,
+            "the host does not rotate this monitor; it is requested upright at the size it is seen on the desk",
+        );
+    }
+    let requested = RequestedMonitorTopologyMsg::new(monitors.clone())
+        .map_err(MultiMonitorAuthError::WireConversionFailed)?;
+    let (kept, left_out) = bound_to_offer(monitors, usize::from(offer.max_monitors()));
+    let left_out: Vec<String> = left_out
+        .iter()
+        .map(|monitor| monitor.client_display_id.as_str().to_owned())
+        .collect();
+    if !left_out.is_empty() {
+        tracing::info!(
+            target: crate::log_target::SESSION,
+            max_monitors = offer.max_monitors(),
+            requested = requested.monitors().len(),
+            left_out = ?left_out,
+            "the host offers fewer monitors than this Deck has; it is asked for its primary and the first others, and the rest are named in the display note",
+        );
+    }
+    let wire_topology = RequestedMonitorTopologyMsg::new(kept)
+        .map_err(MultiMonitorAuthError::WireConversionFailed)?;
+    let response = response
+        .with_multi_monitor_v1(offer, wire_topology, deck_supported_carriers().to_vec())
+        .map_err(MultiMonitorAuthError::RejectedByAdvertisement)?;
+    Ok(NegotiatedMultiMonitor {
+        response,
+        requested,
+        left_out,
+    })
+}
+
 /// Attaches the validated multi-monitor-v1 sidecar to `response`, requiring
 /// the host to have advertised a valid pre-auth offer.
 ///
@@ -235,10 +350,11 @@ pub fn upright_unsupported_rotations(
 /// not advertise a valid multi-monitor-v1 offer,
 /// [`MultiMonitorAuthError::WireConversionFailed`] when the local topology
 /// cannot be encoded, and [`MultiMonitorAuthError::RejectedByAdvertisement`]
-/// when the host's offer rejects the local topology (for example a monitor
-/// count above the offer's `max_monitors`). A monitor whose rotation the
-/// offer does not list is requested upright at its as-seen size
-/// ([`upright_unsupported_rotations`]); rotation alone never fails the layout.
+/// when the host's offer rejects the local topology (for example no carrier
+/// in common). A monitor whose rotation the offer does not list is
+/// requested upright at its as-seen size ([`upright_unsupported_rotations`]),
+/// and an offer of fewer monitors is asked for the primary and the first
+/// others ([`bound_to_offer`]); neither alone fails the layout.
 pub fn attach_multi_monitor_v1(
     response: AuthResponse,
     auth_request: &AuthRequest,
@@ -261,25 +377,13 @@ pub fn attach_multi_monitor_v1_with_quality(
     safe_area_policy: SafeAreaPolicyMsg,
     full_color_display_ids: &[String],
 ) -> Result<AuthResponse, MultiMonitorAuthError> {
-    let offer = auth_request
-        .required_multi_monitor_v1_offer()
-        .map_err(MultiMonitorAuthError::UnsupportedHost)?;
-    let mut monitors = wire_descriptors(local_topology, safe_area_policy, full_color_display_ids)?;
-    for (client_display_id, rotation) in
-        upright_unsupported_rotations(&mut monitors, offer.supported_rotations())
-    {
-        tracing::info!(
-            target: crate::log_target::SESSION,
-            client_display_id,
-            rotation = %rotation,
-            "the host does not rotate this monitor; it is requested upright at the size it is seen on the desk",
-        );
-    }
-    let wire_topology = RequestedMonitorTopologyMsg::new(monitors)
-        .map_err(MultiMonitorAuthError::WireConversionFailed)?;
-    response
-        .with_multi_monitor_v1(offer, wire_topology, deck_supported_carriers().to_vec())
-        .map_err(MultiMonitorAuthError::RejectedByAdvertisement)
+    let selection = RequestedMultiMonitorSelection {
+        topology: local_topology.clone(),
+        safe_area_policy,
+        full_color_display_ids: full_color_display_ids.to_vec(),
+    };
+    negotiate_multi_monitor_v1(response, auth_request, &selection)
+        .map(|negotiated| negotiated.response)
 }
 
 /// Whether an `AuthResponse` should carry the multi-monitor-v1 sidecar for the
@@ -355,6 +459,7 @@ mod tests {
             salt: String::new(),
             auth_mode: None,
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: None,
         }
     }
@@ -617,24 +722,117 @@ mod tests {
         assert!(response.multi_monitor_v1.is_some());
     }
 
+    fn selection(local: RequestedMonitorTopology) -> RequestedMultiMonitorSelection {
+        RequestedMultiMonitorSelection {
+            topology: local,
+            safe_area_policy: SafeAreaPolicyMsg::StandardFullscreen,
+            full_color_display_ids: Vec::new(),
+        }
+    }
+
+    fn asked_ids(response: &AuthResponse) -> Vec<String> {
+        response
+            .multi_monitor_v1
+            .as_ref()
+            .expect("a sidecar")
+            .requested_topology()
+            .monitors()
+            .iter()
+            .map(|monitor| monitor.client_display_id.as_str().to_owned())
+            .collect()
+    }
+
     #[test]
-    fn host_offer_below_local_count_is_rejected_not_downgraded() {
+    fn a_smaller_offer_is_asked_for_the_primary_and_the_first_others_never_above_it() {
         let auth_request = bare_auth_request()
             .with_multi_monitor_v1_offer(offer(2))
             .expect("valid offer attaches");
-        let response = AuthResponse::password("user", "pass");
-        let local = topology(4);
-        let error = attach_multi_monitor_v1(
-            response,
+        let negotiated = negotiate_multi_monitor_v1(
+            AuthResponse::password("user", "pass"),
             &auth_request,
-            &local,
-            SafeAreaPolicyMsg::StandardFullscreen,
+            &selection(topology(4)),
         )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            MultiMonitorAuthError::RejectedByAdvertisement(_)
-        ));
+        .expect("an offer below the local count asks for what it offers");
+        assert_eq!(asked_ids(&negotiated.response), ["1000", "1001"]);
+        assert_eq!(negotiated.response.monitors.len(), 2);
+        assert_eq!(negotiated.left_out, ["1002", "1003"]);
+        assert_eq!(
+            negotiated.requested.monitors().len(),
+            4,
+            "the served layout is compared with every local monitor"
+        );
+    }
+
+    #[test]
+    fn an_offer_of_one_is_asked_for_a_one_region_sidecar_not_a_single_picture() {
+        let auth_request = bare_auth_request()
+            .with_multi_monitor_v1_offer(offer(1))
+            .expect("valid offer attaches");
+        let negotiated = negotiate_multi_monitor_v1(
+            AuthResponse::password("user", "pass"),
+            &auth_request,
+            &selection(topology(3)),
+        )
+        .expect("an offer of one asks for the primary");
+        assert_eq!(asked_ids(&negotiated.response), ["1000"]);
+        assert_eq!(negotiated.response.displays_mode, "match_layout");
+        assert_eq!(negotiated.left_out, ["1001", "1002"]);
+    }
+
+    #[test]
+    fn a_primary_listed_late_is_kept_and_the_roster_order_decides_the_rest() {
+        let local = RequestedMonitorTopology::new(vec![
+            requested("21", false, 0),
+            requested("22", false, 960),
+            requested("20", true, 1920),
+            requested("23", false, 2880),
+        ])
+        .expect("valid topology");
+        let auth_request = bare_auth_request()
+            .with_multi_monitor_v1_offer(offer(2))
+            .expect("valid offer attaches");
+        let negotiated = negotiate_multi_monitor_v1(
+            AuthResponse::password("user", "pass"),
+            &auth_request,
+            &selection(local),
+        )
+        .expect("negotiation succeeds");
+        assert_eq!(asked_ids(&negotiated.response), ["21", "20"]);
+        assert_eq!(negotiated.left_out, ["22", "23"]);
+    }
+
+    #[test]
+    fn a_covering_offer_asks_for_the_whole_layout_unchanged() {
+        let auth_request = bare_auth_request()
+            .with_multi_monitor_v1_offer(offer(4))
+            .expect("valid offer attaches");
+        let local = topology(3);
+        let negotiated = negotiate_multi_monitor_v1(
+            AuthResponse::password("user", "pass"),
+            &auth_request,
+            &selection(local.clone()),
+        )
+        .expect("negotiation succeeds");
+        assert!(negotiated.left_out.is_empty());
+        assert_eq!(
+            negotiated
+                .response
+                .multi_monitor_v1
+                .as_ref()
+                .expect("a sidecar")
+                .requested_topology(),
+            &negotiated.requested
+        );
+        assert_eq!(
+            negotiated.response,
+            attach_multi_monitor_v1(
+                AuthResponse::password("user", "pass"),
+                &auth_request,
+                &local,
+                SafeAreaPolicyMsg::StandardFullscreen,
+            )
+            .expect("negotiation succeeds")
+        );
     }
 
     #[test]

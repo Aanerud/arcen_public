@@ -45,12 +45,16 @@
         "video::plan",
         "video::pq_white",
         "video::preset",
+        "video::probe_report",
         "video::qpmap",
         "video::variant"
       ],
       "forwarded_features": {
         "lossless-refine": [
           "refine-zstd-encode"
+        ],
+        "nvenc": [
+          "conversion-pool"
         ],
         "software-av1": [
           "software-av1-source"
@@ -61,6 +65,16 @@
         ]
       },
       "production_uses": [
+        {
+          "id": "probe-report-core",
+          "symbol": "ProbeRowCore",
+          "reason": "The macOS Deck and capenc build their probe-matrix rows on the shared outcome vocabulary, common fields, note rule and recorded_at time (#633 E); each keeps its own trials and output view."
+        },
+        {
+          "id": "conversion-pool-capenc",
+          "symbol": "ConversionPool",
+          "reason": "capenc's Windows FP16 CPU fallback and Linux RGB10 staging run their row bands on the shared persistent conversion threads the software session uses, instead of starting threads every frame (#717 R2-13, R4-17)."
+        },
         {
           "id": "host-converted-capture-budget",
           "gate": 1,
@@ -316,7 +330,11 @@
       "dependency_kind": "normal",
       "contracts": [
         "audio",
+        "audio::tone_check",
         "canvas",
+        "clipboard",
+        "clipboard::latest",
+        "clipboard::relay",
         "crate",
         "display_color",
         "refine",
@@ -329,6 +347,31 @@
         ]
       },
       "production_uses": [
+        {
+          "id": "deck-clipboard-outbox",
+          "symbol": "ClipboardOutbox",
+          "reason": "Both Decks send their clipboard from the shared outbox, one wire message per turn with newest-wins preemption; the runtime's own offer/offset/chunk cursor is gone (#628)."
+        },
+        {
+          "id": "deck-clipboard-checked-item",
+          "symbol": "ClipboardItem::checked",
+          "reason": "Local copies (controller) and host items (runtime, after reassembly) become items only through the shared whole check (#628)."
+        },
+        {
+          "id": "deck-clipboard-admission",
+          "symbol": "admit_size",
+          "reason": "A host offer and chunk pass the shared negotiated direction/kind/size check before reassembly (#628)."
+        },
+        {
+          "id": "deck-clipboard-checker",
+          "symbol": "ClipboardChecker",
+          "reason": "An image's PNG decode, from the host (session loop) and to it (the clipboard's thread), runs once on a shared clipboard checker; the session loop and the clipboard thread only admit it (#716)."
+        },
+        {
+          "id": "deck-clipboard-bitmap",
+          "symbol": "WithDib",
+          "reason": "A host image reaches a Deck clipboard that writes a bitmap (the Windows Deck's CF_DIBV5) with that bitmap made by the session's image checker from the decode that proves the PNG, so the clipboard's thread decodes nothing (#716)."
+        },
         {
           "id": "deck-present-timing",
           "symbol": "operational_present_timing",
@@ -367,12 +410,18 @@
         "video::pipeline",
         "video::plan",
         "video::present",
+        "video::probe_report",
         "video::preset",
         "video::variant"
       ],
       "features": ["audio-opus",
         "refine-zstd-decode"],
       "production_uses": [
+        {
+          "id": "probe-report-core",
+          "symbol": "ProbeRowCore",
+          "reason": "The macOS Deck and capenc build their probe-matrix rows on the shared outcome vocabulary, common fields, note rule and recorded_at time (#633 E); each keeps its own trials and output view."
+        },
         {
           "id": "streaming-preset-contract",
           "gate": 7,
@@ -383,6 +432,26 @@
           "id": "macos-present-timing",
           "symbol": "PresentTiming",
           "reason": "The eight-bit Metal layer maps the shared timing onto present-on-arrival or the display link and its drawables in flight instead of a local preset rule."
+        },
+        {
+          "id": "macos-decoded-picture-budget",
+          "symbol": "admit_decoded_picture",
+          "reason": "The macOS Deck admits the coded picture a Pier's sequence header describes against the shared decoded-picture budget before it asks VideoToolbox for a session or surfaces, and sizes its RGBA copy with decoded_rgba_bytes (#715, R5-18)."
+        },
+        {
+          "id": "macos-stream-picture",
+          "symbol": "admit_stream_picture",
+          "reason": "The macOS Deck admits that coded picture against the picture the Pier negotiated for the stream (set_stream_geometry) too, before any session or surface (#715, R6-04)."
+        },
+        {
+          "id": "macos-access-unit-limits",
+          "symbol": "parse_access_unit",
+          "reason": "The macOS Deck splits every H.264/HEVC access unit with the shared parser, which refuses more than MAX_NAL_UNITS_PER_ACCESS_UNIT units while walking (and every AV1 Temporal Unit with parse_obus, bounded by MAX_OBUS_PER_TEMPORAL_UNIT) (#715, R5-05)."
+        },
+        {
+          "id": "macos-png-or-tiff",
+          "symbol": "starts_as_png",
+          "reason": "The macOS Deck chooses the pasteboard's PNG over its TIFF by the shared signature-and-header test, without decoding it on the main thread; the clipboard checker proves it once (#716, R5-17)."
         }
       ],
       "paths": [
@@ -539,8 +608,8 @@
     {
       "package": "arcen-deck-macos",
       "dependency_kind": "dev",
-      "contracts": ["canvas::corpus"],
-      "features": ["canvas-corpus"],
+      "contracts": ["canvas::corpus", "bitstream::synth"],
+      "features": ["bitstream-fixtures", "canvas-corpus"],
       "paths": [
         {
           "id": "macos-deck-canvas-executor-test",
@@ -568,12 +637,14 @@
         "annexb",
         "audio",
         "audio::microphone",
+        "audio::microphone_ingress",
         "audio::opus",
         "canvas",
         "capenc_control",
         "capenc_stream",
         "clipboard",
         "clipboard::image",
+        "clipboard::relay",
         "crate",
         "cursor",
         "display_color",
@@ -593,6 +664,7 @@
         "video::fps_limiter",
         "video::frame_queue",
         "video::intent",
+        "video::monitor_restart",
         "video::obu",
         "video::pipeline",
         "video::plan",
@@ -600,10 +672,87 @@
         "video::preset",
         "video::qpmap",
         "video::variant",
-        "video::wire_frame"
+        "video::wire_frame",
+        "region_negotiation"
       ],
       "features": ["audio-opus"],
       "production_uses": [
+        {"id": "linux-refine-carry-reset", "symbol": "take_reset_request", "reason": "The Linux Pier's frame queue asks capenc for a refinement reset when the shared fence carry gives a generation up. A record that does not decode, or more distinct fences than MAX_CARRIED_RECORDS after merging, costs the generation: nothing passes until a barrier, and the owed reset is sent once (#715 R1-08)."},
+        {
+          "id": "linux-wire-profile-for-video",
+          "symbol": "for_video",
+          "reason": "A frame's wire profile is the plan's video configuration by the shared rule, and a codec with no frame type produces no frame; no Pier copies the fields by hand."
+        },
+        {
+          "id": "linux-video-frame-in-place",
+          "symbol": "video_frame_message_in_place",
+          "reason": "The Linux Pier reads each capenc access unit behind VIDEO_HEADER_ROOM and frames it in that buffer, so an ordinary access unit is not copied a second time only to put its wire header in front (#799 R3-20)."
+        },
+        {
+          "id": "linux-session-encode-intent",
+          "symbol": "session_encode_intent",
+          "reason": "The encode intent a session asks its encoder for (the served contract, else the requested one, else the Deck's own token) is the shared rule; no Pier resolves it locally."
+        },
+        {
+          "id": "linux-session-motion-priority",
+          "symbol": "session_motion_priority",
+          "reason": "The motion priority a session asks its encoder for is resolved by the same shared rule as its encode intent."
+        },
+        {
+          "id": "linux-encoder-candidates",
+          "symbol": "plan_candidate_layouts",
+          "reason": "Which displays go to NVENC or OpenH264, in which order, with which codec ladder, chroma and offered plan, is the shared candidate generator under the released Linux CandidateCompat; the Pier binds each layout to its capenc specs, and its auth-time resource admission is the shared preflight_candidate_zero (#627)."
+        },
+        {
+          "id": "linux-encoder-bound-plan",
+          "symbol": "BoundEncoderPlan",
+          "reason": "The Linux multi-monitor encoder plan keeps each candidate set beside its native launch specs on the shared bound plan: one measured decision selects both, and the default workload and probe-binding check are shared (#627)."
+        },
+        {
+          "id": "linux-encoder-probe-payload",
+          "symbol": "probe_payload",
+          "reason": "The Linux admission probe adapter launches each native probe from the shared plan's payload for the request, after the shared candidate and binding check; it keeps only its own spec lookup (#627)."
+        },
+        {
+          "id": "linux-encoder-admission-records",
+          "symbol": "admission_records",
+          "reason": "The Linux Pier writes its measured encoder admission (per-candidate measurements, probe failures, missed thresholds, decision) as the shared records through the shared emitter, on the media target with one event name per record; no emitter of its own (#627)."
+        },
+        {
+          "id": "linux-clipboard-outbox",
+          "symbol": "SharedOutbox",
+          "reason": "The Deck-bound clipboard writer (network service, Xorg child and Wayland agent) is the shared newest-wins outbox and its writer wake-up (next_step); no Linux item, writer state or wake-up of its own (#628)."
+        },
+        {
+          "id": "linux-clipboard-checked-item",
+          "symbol": "ClipboardItem::checked",
+          "reason": "Every completed clipboard payload, from the Deck and from the desktop bridges, becomes an item only through the shared whole check, once per trust boundary (#628)."
+        },
+        {
+          "id": "linux-clipboard-checker",
+          "symbol": "ClipboardChecker",
+          "reason": "The attachment's dispatcher only admits a completed clipboard payload (Admitted::admit); its whole check, a PNG decode, runs on a shared checker per direction, so a large image never holds up control, input or the other direction; a host copy that repeats the one just sent is dropped before it is decoded (#716)."
+        },
+        {
+          "id": "linux-clipboard-admission",
+          "symbol": "admit_size",
+          "reason": "A clipboard offer is admitted by the shared negotiated direction/kind/size check before any reassembly starts, on both sides of each helper boundary, the Wayland agent included (#628)."
+        },
+        {
+          "id": "quality-colour",
+          "symbol": "resolve_quality_colour",
+          "reason": "Both Piers resolve a quality_settings colour request through the shared adapter, which reads all six client_hello decode flags once (#633 C); no host builds the request from the hello itself."
+        },
+        {
+          "id": "linux-applied-media-plan",
+          "symbol": "applied_media_plan_msg",
+          "reason": "Each applied display's media plan is projected from the resolved plan, its joined stream epoch and negotiated budget by the one shared function; the Pier keeps only which degradation it names (#626)."
+        },
+        {
+          "id": "linux-multi-monitor-negotiation",
+          "symbol": "negotiate_regions",
+          "reason": "A Match My Layout request is checked against the exact offer this connection sent, its carrier chosen and its topology validated by the one shared negotiation before anything is planned (#626)."
+        },
         {
           "id": "host-converted-capture-fit",
           "gate": 1,
@@ -632,6 +781,12 @@
           "gate": 1,
           "symbol": "resolve_desktop_plan",
           "reason": "A host that cannot report its desktop's encoding resolves sessions through the shared rule, so PQ is converted or refused, never relabelled."
+        },
+        {
+          "id": "quality-override-conversion",
+          "gate": 1,
+          "symbol": "conversion_for_output",
+          "reason": "A quality change is checked against the conversion capenc will apply before the working capture is retired, so a contract capenc refuses keeps the current plan instead of ending the stream."
         },
         {
           "id": "display-colour",
@@ -668,6 +823,16 @@
           "gate": 6,
           "symbol": "take_wait_stats",
           "reason": "Linux and Windows feed the shared controller real host-side video queue wait instead of hiding QUIC/application backlog."
+        },
+        {
+          "id": "microphone-ingress",
+          "symbol": "MicIngress",
+          "reason": "The per-user helper parses, decodes, plays out and counts Deck microphone frames through the shared receiver; the PulseAudio pipe source is only its bound sink."
+        },
+        {
+          "id": "microphone-preflight",
+          "symbol": "MicrophonePreflight",
+          "reason": "The network service checks microphone envelopes, codec and ordering with the shared decode-free preflight before forwarding them to the helper, with its own anchor."
         }
       ],
       "paths": [
@@ -750,7 +915,7 @@
         },
         {
           "id": "linux-clipboard",
-          "entry_points": ["hosts/linux/src/clipboard.rs", "hosts/linux/src/clipboard/native.rs"],
+          "entry_points": ["hosts/linux/src/clipboard.rs", "hosts/linux/src/clipboard/native.rs", "hosts/linux/src/net/server.rs", "hosts/linux/src/net/lane_workers.rs"],
           "build_profiles": ["linux-pier"],
           "validation": ["linux-pier-test", "linux-av-input-lab"],
           "owner": "Linux Host"
@@ -885,10 +1050,13 @@
         "annexb",
         "audio",
         "audio::microphone",
+        "audio::microphone_ingress",
         "audio::opus",
         "audio::resample",
+        "audio::tone_check",
         "clipboard",
         "clipboard::image",
+        "clipboard::relay",
         "clipboard::latest",
         "cursor",
         "crate",
@@ -908,7 +1076,8 @@
         "video::policy",
         "video::pq_white",
         "video::preset",
-        "video::wire_frame"
+        "video::wire_frame",
+        "region_negotiation"
       ],
       "features": ["audio-opus"],
       "forwarded_features": {
@@ -917,6 +1086,26 @@
         ]
       },
       "production_uses": [
+        {
+          "id": "macos-pier-clipboard-outbox",
+          "symbol": "SharedOutbox",
+          "reason": "The pasteboard thread offers checked items into the shared outbox and the stream sends one message per turn from it; the old outbound slot and the stream's own sender cursor are one shared writer (#628)."
+        },
+        {
+          "id": "macos-pier-clipboard-checked-item",
+          "symbol": "ClipboardItem::checked",
+          "reason": "Client items are checked before they reach the pasteboard thread and local copies before they are offered (an outgoing PNG is validated too); the raw incoming tuple is gone (#628)."
+        },
+        {
+          "id": "macos-pier-clipboard-admission",
+          "symbol": "admit_size",
+          "reason": "A client offer's negotiated direction, kind and size are checked before its reassembly starts (#628)."
+        },
+        {
+          "id": "macos-multi-monitor-negotiation",
+          "symbol": "negotiate_regions",
+          "reason": "A Match My Layout request is checked against the exact offer this connection sent, its carrier chosen and its topology validated by the one shared negotiation before anything is planned (#626)."
+        },
         {
           "id": "display-colour",
           "gate": 2,
@@ -946,6 +1135,11 @@
           "gate": 7,
           "symbol": "operational_rate_control_policy",
           "reason": "Every Pier applies the served pipeline's complete shared rate-control policy to adaptive bitrate control."
+        },
+        {
+          "id": "microphone-ingress",
+          "symbol": "MicIngress",
+          "reason": "Deck microphone frames are parsed, decoded, played out and counted by the shared receiver; the HAL sender is only its bound sink."
         }
       ],
       "paths": [
@@ -1019,7 +1213,7 @@
         },
         {
           "id": "macos-pier-clipboard",
-          "entry_points": ["hosts/macos/src/clipboard_session.rs"],
+          "entry_points": ["hosts/macos/src/clipboard_session.rs", "hosts/macos/src/stream.rs"],
           "build_profiles": ["macos-pier"],
           "validation": ["macos-pier-test", "macos-pier-av-input-lab"],
           "owner": "macOS Host"
@@ -1054,12 +1248,15 @@
         "annexb",
         "audio",
         "audio::microphone",
+        "audio::microphone_ingress",
         "audio::opus",
         "audio::resample",
+        "audio::tone_check",
         "canvas",
         "capenc_control",
         "clipboard",
         "clipboard::image",
+        "clipboard::relay",
         "crate",
         "display_color",
         "encoder_admission",
@@ -1072,6 +1269,7 @@
         "video::desktop_encoding",
         "video::frame_queue",
         "video::intent",
+        "video::monitor_restart",
         "video::obu",
         "video::pipeline",
         "video::plan",
@@ -1079,10 +1277,96 @@
         "video::preset",
         "video::qpmap",
         "video::variant",
-        "video::wire_frame"
+        "video::wire_frame",
+        "region_negotiation"
       ],
       "features": ["audio-opus"],
       "production_uses": [
+        {
+          "id": "windows-wire-profile-for-video",
+          "symbol": "for_video",
+          "reason": "A frame's wire profile is the plan's video configuration by the shared rule, and a codec with no frame type produces no frame; no Pier copies the fields by hand."
+        },
+        {
+          "id": "windows-session-encode-intent",
+          "symbol": "session_encode_intent",
+          "reason": "The encode intent a session asks its encoder for (the served contract, else the requested one, else the Deck's own token) is the shared rule; no Pier resolves it locally."
+        },
+        {
+          "id": "windows-session-motion-priority",
+          "symbol": "session_motion_priority",
+          "reason": "The motion priority a session asks its encoder for is resolved by the same shared rule as its encode intent."
+        },
+        {
+          "id": "windows-monitor-replacement-served-contract",
+          "symbol": "served_contract_mismatch",
+          "reason": "A Match My Layout monitor's replacement pipeline that resolves another video contract or cursor authority than the monitor was served with is refused by the shared rule and counts as a failed try, as on the Linux Pier."
+        },
+        {
+          "id": "windows-monitor-replacement-rates",
+          "symbol": "relaunched",
+          "reason": "A replaced monitor pipeline's encoder starts at its launch rates: the rate task keeps its controller, points at the new encoder and has the shared PipelineRateSync send it the current targets, as on the Linux Pier."
+        },
+        {
+          "id": "windows-encoder-candidates",
+          "symbol": "plan_candidate_layouts",
+          "reason": "Which displays go to NVENC or OpenH264, in which order, with which codec ladder, chroma and offered plan, is the shared candidate generator; the Windows Pier states its regions and binds each layout to its stable (LUID, target) outputs and per-candidate template (#627)."
+        },
+        {
+          "id": "windows-created-display-preflight",
+          "symbol": "preflight_candidate_zero",
+          "reason": "Before NVIDIA headless or IddCx creates the Deck's displays, the Windows Pier refuses what planning would refuse for candidate zero (a display its exact codec cannot encode, one OpenH264 cannot take) with the shared check and candidate_zero_codec, as the Linux Pier does at sign-in (#744)."
+        },
+        {
+          "id": "windows-encoder-bound-plan",
+          "symbol": "BoundEncoderPlan",
+          "reason": "The Windows multi-monitor encoder plan keeps each candidate set beside its native launch specs on the shared bound plan: one measured decision selects both, and the default workload and probe-binding check are shared (#627)."
+        },
+        {
+          "id": "windows-encoder-probe-payload",
+          "symbol": "probe_payload",
+          "reason": "The Windows admission probe adapter launches each native probe from the shared plan's payload for the request, after the shared candidate and binding check; it keeps only its own spec lookup (#627)."
+        },
+        {
+          "id": "windows-encoder-admission-records",
+          "symbol": "admission_records",
+          "reason": "The Windows Pier writes its measured encoder admission (per-candidate measurements, probe failures, missed thresholds, decision) as the shared records through the shared emitter, on the media target with one event name per record; no emitter of its own (#627)."
+        },
+        {
+          "id": "windows-clipboard-checker",
+          "symbol": "WithDib",
+          "reason": "The session loop only admits a Deck's clipboard payload; a shared checker runs its whole check and makes an image's CF_DIBV5 from that one decode, so the loop never decodes and the clipboard thread writes the bitmap without decoding while it holds the clipboard open (#716)."
+        },
+        {
+          "id": "windows-clipboard-outbox",
+          "symbol": "SharedOutbox",
+          "reason": "The Deck-bound clipboard writer is the shared newest-wins outbox and its writer wake-up (next_step); the Windows writer state, wake-up, item and negotiation are gone (#628)."
+        },
+        {
+          "id": "windows-clipboard-checked-item",
+          "symbol": "ClipboardItem::checked",
+          "reason": "Deck items before injection and host copies after the native read become items only through the shared whole check; host text above the cap is refused whole, not truncated (#628)."
+        },
+        {
+          "id": "windows-clipboard-admission",
+          "symbol": "admit_size",
+          "reason": "Deck offers and chunks, and Deck items again on the clipboard thread, pass the shared negotiated direction/kind/size check before reassembly or injection (#628)."
+        },
+        {
+          "id": "quality-colour",
+          "symbol": "resolve_quality_colour",
+          "reason": "Both Piers resolve a quality_settings colour request through the shared adapter, which reads all six client_hello decode flags once (#633 C); no host builds the request from the hello itself."
+        },
+        {
+          "id": "windows-applied-media-plan",
+          "symbol": "applied_media_plan_msg",
+          "reason": "Each applied display's media plan is projected from the resolved plan, its joined stream epoch and negotiated budget by the one shared function; the Pier keeps only which degradation it names (#626)."
+        },
+        {
+          "id": "windows-multi-monitor-negotiation",
+          "symbol": "negotiate_regions",
+          "reason": "A Match My Layout request is checked against the exact offer this connection sent, its carrier chosen and its topology validated by the one shared negotiation before anything is planned (#626)."
+        },
         {
           "id": "display-colour",
           "gate": 2,
@@ -1136,6 +1420,11 @@
           "gate": 1,
           "symbol": "coded_fidelity_refusal",
           "reason": "A Grading or HDR refusal leads with the shared code of the GPU encoder's typed cause instead of only saying that software is 8-bit."
+        },
+        {
+          "id": "microphone-ingress",
+          "symbol": "MicIngress",
+          "reason": "Deck microphone frames are parsed, decoded, played out and counted by the shared receiver; the driver feeder is only its bound sink."
         }
       ],
       "paths": [
@@ -1208,7 +1497,7 @@
         },
         {
           "id": "windows-clipboard",
-          "entry_points": ["hosts/windows/src/clipboard.rs"],
+          "entry_points": ["hosts/windows/src/clipboard.rs", "hosts/windows/src/clipboard_queue.rs", "hosts/windows/src/session.rs"],
           "build_profiles": ["windows-pier"],
           "validation": ["windows-pier-test", "windows-av-input-lab"],
           "owner": "Windows Host"
@@ -1305,6 +1594,11 @@
           "id": "windows-present-timing",
           "symbol": "PresentTiming",
           "reason": "The presenters map the shared timing onto the DXGI sync interval (no preset tears) instead of a local Speed rule or tearing switch."
+        },
+        {
+          "id": "windows-stream-picture",
+          "symbol": "admit_stream_picture",
+          "reason": "The D3D11 decoder admits a parameter set's coded picture against the decoded-picture budget and the picture the Pier negotiated for the stream, and checks the stream's contract, before it creates a decoder session or its texture array (#715, R6-04)."
         }
       ],
       "paths": [
@@ -1352,6 +1646,7 @@
       "contracts": ["crate"],
       "includes": [
         "shared/media/tests/data/bitstream/openh264-4slice-320x192.264",
+        "shared/media/tests/data/bitstream/openh264-160x96.264",
         "shared/media/tests/data/bitstream/nvenc-h264-high-640x360.264",
         "shared/media/tests/data/bitstream/nvenc-hevc-main-640x360.265",
         "shared/media/tests/data/bitstream/nvenc-hevc-main10-640x360.265",

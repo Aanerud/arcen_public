@@ -69,6 +69,21 @@ impl WaitingDesk {
     pub const fn private(self) -> bool {
         !matches!(self, Self::Live)
     }
+
+    /// The desk a recovery after an owner's death waits with, this being
+    /// the desk the configuration read now gives: a desk the attachment
+    /// record's sidecar says was required private
+    /// ([`super::owner_death::recorded_required_desk`]) stays required,
+    /// whatever the configuration reads by then (R4-02). Without that
+    /// sidecar (an attachment recorded before it existed) this desk is kept.
+    #[must_use]
+    pub const fn recovered(self, recorded_required: bool) -> Self {
+        if recorded_required {
+            Self::Required
+        } else {
+            self
+        }
+    }
 }
 
 /// What one attempt to lock the session did.
@@ -422,6 +437,12 @@ mod tests {
             WaitingDesk::new(false, Some(DeskPrivacyPlan::OperatorOff)),
             WaitingDesk::Live
         );
+        // A record that says its desk was required is held so after an
+        // owner's death, whatever the configuration reads by then (R4-02).
+        for configured in [WaitingDesk::Live, WaitingDesk::Private] {
+            assert_eq!(configured.recovered(true), WaitingDesk::Required);
+            assert_eq!(configured.recovered(false), configured);
+        }
     }
 
     /// Asks a required desk's wait about `attempts` (refusals after the last

@@ -233,7 +233,7 @@ fn run_inner(opts: OpenH264RunOpts) -> i32 {
     let mut cap = capture;
     while !control.stop_requested() {
         let mut stage_error: Option<String> = None;
-        let _ = unsafe {
+        let acquired = unsafe {
             cap.acquire_into(&mut dbg, None, &mut |tex: &ID3D11Texture2D| {
                 pad.stage(&device, &context, tex, &mut |tex: &ID3D11Texture2D| {
                     if let Err(error) = stage_texture(
@@ -253,6 +253,10 @@ fn run_inner(opts: OpenH264RunOpts) -> i32 {
                 });
             })
         };
+        if let Err(error) = acquired {
+            log(&format!("{backend_label}: capture failed: {error:?}"));
+            return 3;
+        }
         if let Some(error) = stage_error {
             log(&format!("{backend_label}: stage error: {error}"));
             return 3;

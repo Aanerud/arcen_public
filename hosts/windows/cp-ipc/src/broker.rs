@@ -84,6 +84,8 @@ pub fn recv_ready<T: FrameIo>(
 /// `peer_ok` is the platform peer-identity verdict (LogonUI.exe + SYSTEM).
 /// When it is false, nothing is sealed or sent — the broker fails closed.
 /// `account_sid` and `request_id` are bound into the AEAD associated data.
+/// [`seal_push`] and [`send_sealed_push`] are the two halves, for a caller
+/// that drops the plaintext before it waits for the provider.
 #[allow(clippy::too_many_arguments)] // The transcript inputs stay explicit at this trust boundary.
 pub fn push_credential<T: FrameIo>(
     channel: &mut T,
@@ -95,6 +97,33 @@ pub fn push_credential<T: FrameIo>(
     payload: &CredentialPayload,
     peer_ok: bool,
 ) -> Result<bool, TransportError> {
+    let push = seal_push(
+        readiness,
+        account_sid,
+        request_id,
+        push_nonce,
+        payload,
+        peer_ok,
+    )?;
+    send_sealed_push(channel, tracker, push)
+}
+
+/// Seal `payload` for `readiness` as a `PushCredentials` message. The result
+/// holds only the sealed envelope: the caller can drop (and so scrub) the
+/// plaintext before anything is written to the provider.
+///
+/// # Errors
+///
+/// [`TransportError::PeerRejected`] when `peer_ok` is false (nothing is
+/// sealed), or the sealing error.
+pub fn seal_push(
+    readiness: &ProviderReadiness,
+    account_sid: &str,
+    request_id: u64,
+    push_nonce: u64,
+    payload: &CredentialPayload,
+    peer_ok: bool,
+) -> Result<PushCredentials, TransportError> {
     if !peer_ok {
         return Err(TransportError::PeerRejected);
     }
@@ -107,8 +136,28 @@ pub fn push_credential<T: FrameIo>(
         payload,
     )
     .map_err(|error| TransportError::Session(crate::cp_session::SessionError::Crypto(error)))?;
+    Ok(PushCredentials::from_sealed(
+        request_id,
+        account_sid,
+        &sealed,
+        push_nonce,
+    ))
+}
 
-    let push = PushCredentials::from_sealed(request_id, account_sid, &sealed, push_nonce);
+/// Write a sealed push and read the provider's `PushAck`, returning its
+/// `armed` flag. Once the push is written the provider may have the
+/// credential, whatever this returns.
+///
+/// # Errors
+///
+/// The transport error, a replayed nonce, or an acknowledgement that is not
+/// this push's.
+pub fn send_sealed_push<T: FrameIo>(
+    channel: &mut T,
+    tracker: &mut NonceTracker,
+    push: PushCredentials,
+) -> Result<bool, TransportError> {
+    let request_id = push.request_id;
     channel.write_message(&CpMessage::PushCredentials(push))?;
 
     let ack = channel.read_message()?;

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Applied multi-region capability assembly.
 //!
-//! Once [`crate::admission::admit_regions`] has admitted a request and every
+//! Once [`crate::admission::admit_offered`] has admitted a request and every
 //! region's encoder has actually started, both hosts assembled the same
 //! applied capability the same way, twice: walk the planned regions in plan
 //! order, join each one to the media the host resolved for it, join it again
@@ -136,9 +136,22 @@ pub struct AppliedRegion<'a, M, R> {
     pub media: &'a RegionMediaPlan,
     /// The translation this applied topology publishes.
     pub translation: OriginTranslation,
+    /// The session's degradation and each region's own reasons.
+    pub reasons: RegionReasons<'a>,
 }
 
-impl<M, R> AppliedRegion<'_, M, R> {
+impl<'a, M, R> AppliedRegion<'a, M, R> {
+    /// Whether this region's applied media plan is degraded, and the reason
+    /// it publishes ([`published_region_reason`]).
+    #[must_use]
+    pub fn published_reason(&self) -> (bool, &'a str) {
+        published_region_reason(
+            self.reasons.session_degradation,
+            self.reasons.regions,
+            self.media.session_monitor_id,
+        )
+    }
+
     /// This region's published bitrate, read verbatim off the negotiated
     /// media plan.
     ///
@@ -153,6 +166,23 @@ impl<M, R> AppliedRegion<'_, M, R> {
     #[must_use]
     pub const fn stream_epoch(&self) -> u64 {
         self.media.stream_epoch.get()
+    }
+
+    /// Where a region planned at (`x`, `y`) sits on the published desktop.
+    ///
+    /// # Errors
+    ///
+    /// [`OriginTranslationOverflow`] when either coordinate leaves the
+    /// published range.
+    pub const fn published_origin(
+        &self,
+        x: i32,
+        y: i32,
+    ) -> Result<(i32, i32), OriginTranslationOverflow> {
+        match (self.translation.apply_x(x), self.translation.apply_y(y)) {
+            (Ok(x), Ok(y)) => Ok((x, y)),
+            (Err(overflow), _) | (_, Err(overflow)) => Err(overflow),
+        }
     }
 }
 
@@ -211,6 +241,7 @@ pub fn assemble_applied_regions<A: AppliedRegionAssembler + ?Sized>(
     resolved: &[(SessionMonitorId, A::Resolved)],
     negotiated: &RegionMediaRoster,
     translation: OriginTranslation,
+    reasons: RegionReasons<'_>,
 ) -> Result<Vec<A::Descriptor>, A::Error> {
     let mut descriptors = Vec::with_capacity(regions.len());
     for region in regions {
@@ -226,13 +257,57 @@ pub fn assemble_applied_regions<A: AppliedRegionAssembler + ?Sized>(
             resolved,
             media: &media,
             translation,
+            reasons,
         })?);
     }
     Ok(descriptors)
 }
 
+/// One display's own reason on its applied media plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionReason {
+    pub session_monitor_id: SessionMonitorId,
+    pub reason: &'static str,
+    /// A degradation (moved to another encoder by encoder admission), or a
+    /// choice that is not one (a 4:2:0 request refused inside a 4:4:4
+    /// contract).
+    pub degraded: bool,
+}
+
+/// The reasons an applied capability publishes: the session's degradation,
+/// which names every region, and each region's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegionReasons<'a> {
+    pub session_degradation: Option<&'a str>,
+    pub regions: &'a [RegionReason],
+}
+
+/// What a display's applied media plan publishes: whether it is degraded,
+/// and the reason. The session's degradation names every display; otherwise
+/// the display's own degradation, else its own non-degrading reason, else
+/// none.
+#[must_use]
+pub fn published_region_reason<'a>(
+    session_degradation: Option<&'a str>,
+    reasons: &[RegionReason],
+    session_monitor_id: SessionMonitorId,
+) -> (bool, &'a str) {
+    let mut own = reasons
+        .iter()
+        .filter(|reason| reason.session_monitor_id == session_monitor_id);
+    let degraded = own.clone().find(|reason| reason.degraded);
+    match session_degradation {
+        Some(reason) => (true, reason),
+        None => match degraded.or_else(|| own.next()) {
+            Some(reason) => (reason.degraded, reason.reason),
+            None => (false, ""),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{RegionReason, RegionReasons, published_region_reason};
     use arcen_media::video::EncoderBackend;
     use arcen_media::{
         BitrateBudgetKbps, ChromaSubsampling, MediaStreamEpoch, RegionMediaPlan, RegionMediaRoster,
@@ -326,6 +401,23 @@ mod tests {
     }
 
     #[test]
+    fn a_region_origin_is_published_translated_or_refused_whole() {
+        let media = media(1, 20_000);
+        let region = AppliedRegion {
+            region: &(),
+            resolved: &(),
+            media: &media,
+            translation: OriginTranslation::to_origin(-1_920, -64),
+            reasons: RegionReasons::default(),
+        };
+        assert_eq!(region.published_origin(-1_920, 0), Ok((0, 64)));
+        assert_eq!(
+            region.published_origin(0, i32::MAX),
+            Err(OriginTranslationOverflow)
+        );
+    }
+
+    #[test]
     fn an_already_normalised_desktop_is_never_translated() {
         assert_eq!(OriginTranslation::to_origin(0, 0), OriginTranslation::NONE);
         assert_eq!(
@@ -378,6 +470,7 @@ mod tests {
             &resolved,
             &negotiated,
             OriginTranslation::to_origin(-1_920, 0),
+            RegionReasons::default(),
         )
         .expect("every region joins");
 
@@ -426,6 +519,7 @@ mod tests {
                 &resolved,
                 &negotiated,
                 OriginTranslation::NONE,
+                RegionReasons::default()
             ),
             Err(Error::MissingMediaPlan(2))
         );
@@ -456,8 +550,44 @@ mod tests {
                 &resolved,
                 &negotiated,
                 OriginTranslation::NONE,
+                RegionReasons::default()
             ),
             Err(Error::MissingMediaPlan(2))
         );
+    }
+
+    #[test]
+    fn a_display_publishes_the_session_reason_then_its_own_degradation_then_its_own_choice() {
+        let id = |value| SessionMonitorId::new(value).expect("id");
+        let reasons = [
+            RegionReason {
+                session_monitor_id: id(1),
+                reason: "chroma_420_outside_full_color_contract",
+                degraded: false,
+            },
+            RegionReason {
+                session_monitor_id: id(1),
+                reason: "hardware_encoder_ceiling",
+                degraded: true,
+            },
+            RegionReason {
+                session_monitor_id: id(2),
+                reason: "chroma_420_outside_full_color_contract",
+                degraded: false,
+            },
+        ];
+        assert_eq!(
+            published_region_reason(Some("fps_reduced_by_encoder_capacity"), &reasons, id(1)),
+            (true, "fps_reduced_by_encoder_capacity")
+        );
+        assert_eq!(
+            published_region_reason(None, &reasons, id(1)),
+            (true, "hardware_encoder_ceiling")
+        );
+        assert_eq!(
+            published_region_reason(None, &reasons, id(2)),
+            (false, "chroma_420_outside_full_color_contract")
+        );
+        assert_eq!(published_region_reason(None, &reasons, id(3)), (false, ""));
     }
 }

@@ -28,6 +28,7 @@
 //! in-flight transfers and restores the tablet's own driver.
 
 use std::fmt::{Display, Formatter};
+use std::time::Duration;
 
 /// The console session ID Windows reports when no session is attached to
 /// the physical console (`WTSGetActiveConsoleSessionId`).
@@ -296,6 +297,43 @@ impl LeaseAuthority {
     }
 }
 
+/// How long, from its lease, a component waits for a Deck's whole device
+/// request: the wait for its first byte
+/// ([`crate::component_ipc::SELECT_WAIT`]) and a short read after it, since
+/// a current Deck writes the request at once (#715 R6-02).
+pub const REQUEST_DEADLINE: Duration =
+    crate::component_ipc::SELECT_WAIT.saturating_add(Duration::from_secs(1));
+
+/// Where a component is with one leased Deck connection (#715 R6-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpeningPhase {
+    /// Reading the Deck's device request.
+    Request,
+    /// Choosing and claiming the device. No pipe I/O is pending; the claim
+    /// checks the lease once it holds the journal lock, and again once the
+    /// device is bound, and gives the device back at once if it was revoked.
+    Claim,
+    /// Serving: the session ends itself on a revocation, its notice first.
+    Serving,
+}
+
+impl OpeningPhase {
+    /// Whether the component cancels the connection's pending I/O now,
+    /// `since_lease` after the grant: while it reads the request, once the
+    /// lease is `revoked` or [`REQUEST_DEADLINE`] has passed, so a Deck that
+    /// stalls mid-request (a suspended one, say) holds neither a revoked
+    /// lease nor a stopping component. Ask again at every step: a cancel
+    /// reaches only I/O already pending. Never while claiming or serving,
+    /// which follow their own rules.
+    #[must_use]
+    pub fn cancels_io(self, since_lease: Duration, revoked: bool) -> bool {
+        match self {
+            Self::Request => revoked || since_lease >= REQUEST_DEADLINE,
+            Self::Claim | Self::Serving => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +346,23 @@ mod tests {
             .grant(authority.generation(), CONSOLE)
             .expect("granted");
         (authority, lease)
+    }
+
+    #[test]
+    fn opening_io_is_cancelled_only_while_the_request_is_read() {
+        let early = Duration::from_millis(10);
+        let late = REQUEST_DEADLINE;
+        // Reading the request: a revocation or the deadline ends the read.
+        assert!(!OpeningPhase::Request.cancels_io(early, false));
+        assert!(OpeningPhase::Request.cancels_io(early, true));
+        assert!(OpeningPhase::Request.cancels_io(late, false));
+        assert!(REQUEST_DEADLINE > crate::component_ipc::SELECT_WAIT);
+        // Claiming has no pipe I/O; serving ends through its notice.
+        for phase in [OpeningPhase::Claim, OpeningPhase::Serving] {
+            for (since, revoked) in [(early, false), (early, true), (late, false), (late, true)] {
+                assert!(!phase.cancels_io(since, revoked), "{phase:?}");
+            }
+        }
     }
 
     #[test]

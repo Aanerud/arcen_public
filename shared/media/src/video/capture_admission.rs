@@ -282,9 +282,18 @@ pub enum AdmissionReason {
     /// A wide contract (Grading or HDR) was asked for across several
     /// outputs, and the host's wide-composition proof covers one output.
     FidelityMultiOutputUnqualified,
+    /// Speed was asked for across several outputs, and the host's Speed
+    /// rates are single-output ones: nothing proves several outputs reading
+    /// and encoding at Speed's rate at once.
+    SpeedMultiOutputUnqualified,
     /// An administrator pinned an eight-bit variant, which no wide contract
     /// can serve.
     VariantPinnedEightBit,
+    /// The host encodes this session in software only (its encoder is
+    /// `OpenH264` by the operator's choice or by the host's only qualified
+    /// route), so a named contract is served as Software
+    /// ([`Self::software_encoder_only`]).
+    SoftwareEncoderOnly,
     /// A wide contract (Grading or HDR) was asked of a running desktop whose
     /// compositor composes in its SDR colour state, fixed when the desktop
     /// started ([`super::compositor_fidelity::serve_on_composition`]).
@@ -319,9 +328,26 @@ impl AdmissionReason {
         Self::EncoderGeometryExceeded,
         Self::SpeedRuntimeBelowFloor,
         Self::FidelityMultiOutputUnqualified,
+        Self::SpeedMultiOutputUnqualified,
         Self::VariantPinnedEightBit,
+        Self::SoftwareEncoderOnly,
         Self::DesktopComposedSdr,
     ];
+
+    /// Why a session whose encoder is software only serves `requested` as
+    /// Software: [`Self::SoftwareEncoderOnly`] for a named contract other
+    /// than Software that the shared software rule
+    /// ([`software_fallback_decision`]) serves or degrades. `None` for
+    /// Software or custom axes (nothing differs from the request) and for a
+    /// contract that rule refuses (Grading, HDR): such a session is refused,
+    /// never served as Software.
+    #[must_use]
+    pub fn software_encoder_only(requested: Option<PipelineId>) -> Option<Self> {
+        let named = requested.filter(|pipeline| *pipeline != PipelineId::Software)?;
+        let selection = pipeline_contract(named).selection;
+        (!software_fallback_decision(Some(named), selection).is_refusal())
+            .then_some(Self::SoftwareEncoderOnly)
+    }
 
     /// Parses a stable token. `software_fallback` carries the shared
     /// software rule's reason, which the token does not; it is restored from
@@ -367,7 +393,9 @@ impl AdmissionReason {
             Self::EncoderGeometryExceeded => "encoder_geometry_exceeded",
             Self::SpeedRuntimeBelowFloor => "speed_runtime_below_floor",
             Self::FidelityMultiOutputUnqualified => "fidelity_multi_output_unqualified",
+            Self::SpeedMultiOutputUnqualified => "speed_multi_output_unqualified",
             Self::VariantPinnedEightBit => "variant_pinned_eight_bit",
+            Self::SoftwareEncoderOnly => "software_encoder_only",
             Self::DesktopComposedSdr => "desktop_composed_sdr",
             Self::SoftwareFallback(_) => "software_fallback",
         }
@@ -409,6 +437,16 @@ pub enum PresetAdmission {
 }
 
 impl PresetAdmission {
+    /// Why another pipeline is served, for a downgrade; `None` when the
+    /// preset is served as asked or nothing can be served.
+    #[must_use]
+    pub const fn downgrade_reason(&self) -> Option<AdmissionReason> {
+        match self {
+            Self::Downgrade { reason, .. } => Some(*reason),
+            Self::Admit(_) | Self::Unavailable { .. } => None,
+        }
+    }
+
     /// Stable decision token for telemetry.
     #[must_use]
     pub const fn decision_token(&self) -> &'static str {
@@ -453,6 +491,22 @@ impl PresetAdmission {
             cursor_moved_to_local: false,
         })
     }
+}
+
+/// The reason a session's served pipeline names: a downgrade the host made
+/// at plan time (before the capture existed, so it names what the capture
+/// was asked for: a multi-output Speed, an SDR desktop), else the capture's
+/// own admission downgrade, whichever it is: a Speed rate not qualified on
+/// this copy path or at this size (#769), HDR on an output whose HDR state
+/// is not proven, a software fallback.
+/// Every reason names what is finally served. `None` when the capture
+/// serves what it was asked.
+#[must_use]
+pub fn served_downgrade_reason(
+    plan_time: Option<&str>,
+    admission: Option<AdmissionReason>,
+) -> Option<&str> {
+    plan_time.or_else(|| admission.map(AdmissionReason::token))
 }
 
 /// Decides how `source` serves `request.preset` on `encoder`.
@@ -1807,6 +1861,67 @@ mod tests {
     }
 
     #[test]
+    fn a_software_only_host_names_why_a_named_contract_is_served_as_software() {
+        for requested in [PipelineId::Auto, PipelineId::Speed] {
+            assert_eq!(
+                AdmissionReason::software_encoder_only(Some(requested)),
+                Some(AdmissionReason::SoftwareEncoderOnly),
+                "{requested:?}"
+            );
+        }
+        // The software rule refuses these: never "served as Software".
+        for requested in [PipelineId::Grading, PipelineId::Hdr, PipelineId::Software] {
+            assert_eq!(
+                AdmissionReason::software_encoder_only(Some(requested)),
+                None,
+                "{requested:?}"
+            );
+        }
+        assert_eq!(AdmissionReason::software_encoder_only(None), None);
+    }
+
+    #[test]
+    fn a_served_pipeline_names_the_plan_time_reason_else_the_captures_own() {
+        // #769: Speed at a size the host has no rate for is downgraded by the
+        // capture itself; with no plan-time reason that is what is named.
+        let copy_path = Some(AdmissionReason::CopyPathNotRateQualified);
+        assert_eq!(
+            served_downgrade_reason(None, copy_path),
+            Some("copy_path_not_rate_qualified")
+        );
+        assert_eq!(
+            served_downgrade_reason(Some("speed_multi_output_unqualified"), copy_path),
+            Some("speed_multi_output_unqualified"),
+            "a plan-time reason names what the capture was asked for"
+        );
+        assert_eq!(served_downgrade_reason(None, None), None);
+    }
+
+    #[test]
+    fn every_capture_time_downgrade_names_what_is_served() {
+        // HDR on an output whose HDR state is unknown is served as Grading.
+        let unproven = CaptureSourceEvidence {
+            output_hdr_active: SourceFact::Unknown,
+            ..rgb10_sdr()
+        };
+        let hdr = admit_hdr(request(StreamingPreset::Hdr), &unproven, &nvenc());
+        assert_eq!(
+            hdr.served().map(|served| served.pipeline),
+            Some(PipelineId::Grading)
+        );
+        assert_eq!(
+            served_downgrade_reason(None, hdr.downgrade_reason()),
+            Some("hdr_output_not_proven")
+        );
+        // Served as asked, or not served at all: nothing to name.
+        let admitted = admit_auto(request(StreamingPreset::Auto), &sdr8(), &nvenc());
+        assert_eq!(admitted.downgrade_reason(), None);
+        let refused = admit_hdr(request(StreamingPreset::Hdr), &sdr8(), &nvenc());
+        assert!(matches!(refused, PresetAdmission::Unavailable { .. }));
+        assert_eq!(refused.downgrade_reason(), None);
+    }
+
+    #[test]
     fn a_hosts_plan_time_downgrades_are_shared_reasons() {
         for (token, reason) in [
             (
@@ -1814,10 +1929,18 @@ mod tests {
                 AdmissionReason::FidelityMultiOutputUnqualified,
             ),
             (
+                "speed_multi_output_unqualified",
+                AdmissionReason::SpeedMultiOutputUnqualified,
+            ),
+            (
                 "variant_pinned_eight_bit",
                 AdmissionReason::VariantPinnedEightBit,
             ),
             ("desktop_composed_sdr", AdmissionReason::DesktopComposedSdr),
+            (
+                "software_encoder_only",
+                AdmissionReason::SoftwareEncoderOnly,
+            ),
         ] {
             assert_eq!(reason.token(), token);
             assert_eq!(

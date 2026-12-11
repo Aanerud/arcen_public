@@ -952,6 +952,26 @@ fn refine_fence(fence: u64, block: u32) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn a_fence_that_does_not_decode_costs_the_generation_not_an_invalidation() {
+    let mut session = session().await;
+    attach(&mut session).await;
+    let mut relay = PierLaneRelay::start_with(&session.pier, true);
+    let mut truncated = refine_fence(1, 7);
+    truncated.truncate(truncated.len() - 2);
+    assert_eq!(
+        relay.route_to_deck(SessionRecord::Binary(truncated)),
+        RelayRoute::Dropped(LaneRole::Refine)
+    );
+    let reset = next_to_session(&mut relay).await;
+    assert!(is_type(&reset, "refine_reset"), "{reset:?}");
+    let SessionRecord::Text(text) = reset else {
+        unreachable!()
+    };
+    assert!(text.contains(arcen_transport::quic::RELAY_REFINE_CARRY_RESET_REASON));
+    assert_eq!(relay.stats().refine_dropped, 1);
+}
+
+#[tokio::test]
 async fn a_relayed_attachment_carries_refinement_and_never_loses_a_fence() {
     use arcen_protocol::refine::RefineFence;
     let mut session = session().await;

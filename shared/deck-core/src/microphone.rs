@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use arcen_media::audio::MICROPHONE_V1_FRAME_SAMPLES;
 use zeroize::Zeroize;
 
+pub mod tone;
+
 /// One normalised v1 microphone frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedMicrophoneFrame {

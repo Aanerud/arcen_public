@@ -122,6 +122,10 @@ pub enum BufferRefusal {
     Stride,
     /// A DMA-BUF plane carries no file descriptor.
     MissingFd,
+    /// The crop names a visible rectangle smaller than the coded picture.
+    /// Every importer reads the whole coded picture, so the pixels outside
+    /// the crop (padding, stale or foreign content) would be encoded.
+    PartialCrop,
     /// The cursor metadata is malformed.
     Cursor(CursorMetaError),
 }
@@ -138,6 +142,7 @@ impl BufferRefusal {
             Self::PartialChunk => "partial_chunk",
             Self::Stride => "stride",
             Self::MissingFd => "missing_fd",
+            Self::PartialCrop => "partial_crop",
             Self::Cursor(_) => "cursor_meta",
         }
     }
@@ -207,6 +212,13 @@ fn surface_for(
     if raw.planes.iter().any(|plane| plane.chunk_size == 0) {
         return Err(BufferRefusal::PartialChunk);
     }
+    // No importer places a visible sub-rectangle yet (the host copy, the
+    // wide readback and the GPU blit all read the coded picture), so a crop
+    // that is not the whole picture is refused before any pixel is read.
+    let geometry = geometry(negotiated, raw.meta.crop);
+    if !visible_is_whole(geometry) {
+        return Err(BufferRefusal::PartialCrop);
+    }
     let (memory, copy_path) = memory_of(raw, context)?;
     let mut planes = Vec::with_capacity(raw.planes.len());
     let mut buffer_sizes: Vec<Option<u64>> = Vec::with_capacity(raw.planes.len());
@@ -249,7 +261,7 @@ fn surface_for(
         generation: context.generation,
         backend: CaptureBackend::PipeWire,
         format: negotiated.format,
-        geometry: geometry(negotiated, raw.meta.crop),
+        geometry,
         planes,
         buffer_sizes,
         memory,
@@ -340,6 +352,17 @@ fn geometry(negotiated: NegotiatedFormat, crop: Option<(i32, i32, u32, u32)>) ->
         coded_height: negotiated.height,
         visible,
     }
+}
+
+/// Whether the visible rectangle is the whole coded picture.
+fn visible_is_whole(geometry: CaptureGeometry) -> bool {
+    geometry.visible
+        == PixelRect {
+            x: 0,
+            y: 0,
+            width: geometry.coded_width as usize,
+            height: geometry.coded_height as usize,
+        }
 }
 
 fn damage(regions: Option<&[(i32, i32, u32, u32)]>) -> DamageEvidence {
@@ -623,25 +646,44 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn crop_meta_sets_visible_rect_and_bad_crop_is_refused() {
+    fn only_a_whole_picture_crop_is_read() {
         let context = context(64, 64);
         let mut buffer = host_buffer(256, 64);
-        buffer.meta.crop = Some((8, 8, 32, 16));
+        // A crop naming the whole picture is the picture.
+        buffer.meta.crop = Some((0, 0, 64, 64));
         let surface = frame(classify(&buffer, &context, 1, 0));
         assert_eq!(
             surface.geometry.visible,
             PixelRect {
-                x: 8,
-                y: 8,
-                width: 32,
-                height: 16
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64
             }
+        );
+        surface.validate(&importer(&context)).unwrap();
+        // An off-origin sub-rectangle would encode what lies around it.
+        buffer.meta.crop = Some((8, 8, 32, 16));
+        assert_eq!(
+            classify(&buffer, &context, 1, 0),
+            Classified::Refused(BufferRefusal::PartialCrop)
+        );
+        buffer.meta.crop = Some((0, 0, 32, 64));
+        assert_eq!(
+            classify(&buffer, &context, 1, 0),
+            Classified::Refused(BufferRefusal::PartialCrop)
         );
         buffer.meta.crop = Some((-1, 0, 8, 8));
         assert_eq!(
-            frame(classify(&buffer, &context, 1, 0)).validate(&importer(&context)),
-            Err(CaptureSurfaceError::VisibleOutsideCoded)
+            classify(&buffer, &context, 1, 0),
+            Classified::Refused(BufferRefusal::PartialCrop)
         );
+        // An empty crop means no crop.
+        buffer.meta.crop = Some((0, 0, 0, 0));
+        assert!(matches!(
+            classify(&buffer, &context, 1, 0),
+            Classified::Frame { .. }
+        ));
     }
 
     #[test]

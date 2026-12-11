@@ -21,6 +21,7 @@ pub mod bitstream;
 pub mod canvas;
 pub mod capenc_control;
 pub mod capenc_stream;
+mod civil_date;
 pub mod clipboard;
 pub mod colour_check;
 pub mod cursor;
@@ -36,6 +37,7 @@ pub mod refine;
 mod region;
 mod region_activity;
 mod region_frame;
+mod region_negotiation;
 pub mod session_plan;
 pub mod stats_overlay;
 pub mod test_pattern;
@@ -51,17 +53,25 @@ pub use applied_topology::{
 };
 pub use arcen_protocol::messages::ClientDisplayId;
 pub use encoder_admission::{
+    BoundEncoderPlan, BoundEncoderSet, CandidateLayout, CandidatePlanError, CandidatePolicy,
+    CandidateRegion, CandidateVideo, CodecChoice, DefaultWorkloadError,
     ENCODER_CAPACITY_FPS_DEGRADATION_REASON, ENCODER_CAPACITY_REASSIGN_DEGRADATION_REASON,
     ENCODER_CEILING_DEGRADATION_REASON, ENCODER_PROBE_REASSIGN_DEGRADATION_REASON,
     EncoderAdmissionError, EncoderAdmissionThresholds, EncoderBindingId, EncoderFpsStepdown,
     EncoderMeasurementAdapter, EncoderProbeFailure, EncoderProbeFailureKind, EncoderProbeRequest,
     EncoderProbeSample, EncoderProbeTrace, EncoderSetAttempt, EncoderSetAttemptOutcome,
     EncoderSetCandidate, EncoderSetDecision, EncoderSetMeasurements, EncoderThresholdViolation,
-    MAX_ENCODER_BINDING_ID_BYTES, MAX_ENCODER_PROBE_DURATION, MAX_ENCODER_PROBE_FRAMES_PER_REGION,
-    MAX_ENCODER_PROBE_WARMUP_FRAMES, MAX_ENCODER_PROBE_WINDOW, MAX_ENCODER_SET_CANDIDATES,
-    RegionActivityProfile, RegionActivityProfiles, RegionAdmissionPriority, RegionEncoderBinding,
-    RegionEncoderMeasurements, RegionProbeFailure, RepresentativeFrame, RepresentativeFrameKind,
-    admit_encoder_sets, retarget_encoder_roster_fps, session_degradation,
+    HardwareEncoder, MAX_ENCODER_BINDING_ID_BYTES, MAX_ENCODER_PROBE_DURATION,
+    MAX_ENCODER_PROBE_FRAMES_PER_REGION, MAX_ENCODER_PROBE_WARMUP_FRAMES, MAX_ENCODER_PROBE_WINDOW,
+    MAX_ENCODER_SET_CANDIDATES, ProbeBindingError, RegionActivityProfile, RegionActivityProfiles,
+    RegionAdmissionPriority, RegionAssignment, RegionEncoderBinding, RegionEncoderMeasurements,
+    RegionProbeFailure, RepresentativeFrame, RepresentativeFrameKind, WorkloadRegion,
+    admit_encoder_sets, default_activity_profiles, plan_candidate_layouts,
+    retarget_encoder_roster_fps, session_degradation, software_stream_supported,
+};
+pub use encoder_admission::{
+    CandidateCompat, SlotPlanError, SoftwareFit, SoftwareOnly, candidate_zero_codec,
+    preflight_candidate_zero, software_fitted_size,
 };
 pub use multi_monitor::{
     AggregateMediaBudget, AggregateMediaPlan, AppliedMonitor, AppliedMonitorTopology,
@@ -87,6 +97,7 @@ pub use region_frame::{
     MonitorRoute, RegionFrameAdmissionError, RegionFrameDelivery, RegionFrameRoster,
     RegionFrameRosterError, region_frame_delivery, wire_profile_matches,
 };
+pub use region_negotiation::{NegotiatedRegions, NegotiationFailure, negotiate_regions};
 pub use topology_placement::{
     LayoutSpace, OriginPolicy, PlacedLayout, RegionPlacement, SpacedLayoutRect,
     TopologyPlacementError, TransformConvention, applied_desktop_rect, apply_origin_policy,

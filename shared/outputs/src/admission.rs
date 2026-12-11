@@ -28,18 +28,20 @@
 //! fully planned [`AdmissionOutcome::Admitted`] or degrades, which is the
 //! ADR 0009 atomic-topology invariant at the decision boundary.
 //!
-//! [`admit`] is the bare two-callback form. [`admit_regions`] is the
-//! multi-region form both hosts actually run: it adds the frozen steps that
-//! sit between carrier selection and a committed plan — converting the wire
-//! request into the shared [`arcen_media::RequestedMonitorTopology`], stamping
-//! the session's first [`arcen_media::TopologyGeneration`], planning, and a
-//! trailing media-policy check for hosts that have one — behind the
-//! [`RegionAdmissionPolicy`] trait.
+//! [`admit`] is the bare two-callback form. [`admit_offered`] is the
+//! multi-region form every Pier runs. It takes the offer the connection
+//! actually sent, so "advertised" cannot disagree with it, and runs the
+//! shared negotiation ([`arcen_media::negotiate_regions`]: the request
+//! against that offer, the carrier, the validated topology), then planning
+//! at the session's first [`arcen_media::TopologyGeneration`] and a trailing
+//! media-policy check, behind the [`OfferedRegionPolicy`] trait. A Pier
+//! supplies its gates ([`Availability`]), its wording for a failed
+//! negotiation, its planner and its media policy.
 
 use core::fmt;
 
+use arcen_media::TopologyGeneration;
 use arcen_media::video::EncoderRequest;
-use arcen_media::{RequestedMonitorTopology, TopologyGeneration};
 
 /// The host-independent gates that must all be open before a request can be
 /// admitted.
@@ -240,6 +242,17 @@ impl<E> DegradeReason<E> {
             Self::Rejected(rejection) => Some(&rejection.source),
         }
     }
+
+    /// This degrade as the host's own reason: a closed gate as `gate`
+    /// words it for the host's operator, a host step's refusal as that step
+    /// gave it. The gate order and the stage attribution stay this crate's;
+    /// only the wording is the host's.
+    pub fn into_host_reason(self, gate: impl FnOnce(GateClosed) -> E) -> E {
+        match self {
+            Self::Gate(closed) => gate(closed),
+            Self::Rejected(rejection) => rejection.source,
+        }
+    }
 }
 
 impl<E> From<GateClosed> for DegradeReason<E> {
@@ -394,144 +407,195 @@ pub fn admit<R, P, C, E>(
     }
 }
 
-/// The host-shaped half of the frozen multi-region admission order.
+fn degraded<P, C, E>(stage: AdmissionStage, source: E) -> AdmissionOutcome<P, C, E> {
+    AdmissionOutcome::Degraded(DegradeReason::Rejected(AdmissionRejection::new(
+        stage, source,
+    )))
+}
+
+/// The gates a Pier knows before it reads a request.
 ///
-/// [`admit_regions`] drives these steps; a host implements them and never
-/// re-states the order, the stage attribution, or the atomic-degrade rule.
-/// Every step returns the host's own typed refusal, which the driver attaches
-/// to the [`AdmissionStage`] that produced it.
-///
-/// The request itself stays host-typed ([`Self::Request`]) because it arrives
-/// on a wire this crate does not model. The only thing the driver requires of
-/// it is that the host can convert it into the shared, validated
-/// [`RequestedMonitorTopology`], which is where the host-independent topology
-/// contract begins.
-pub trait RegionAdmissionPolicy {
-    /// The wire-shaped request sidecar this host received.
-    type Request: ?Sized;
-    /// The carrier this host applies for an admitted request.
+/// Whether it advertised is not among them: [`admit_offered`] derives that
+/// from the offer it sent, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Availability {
+    /// The multi-region carrier is implemented and enabled on this Pier.
+    pub carrier_ready: bool,
+    /// The operator opted this Pier in.
+    pub operator_enabled: bool,
+    /// This Pier has outputs to plan against.
+    pub inventory_available: bool,
+}
+
+impl Availability {
+    /// These facts, with `offer_sent` as [`AdmissionGates::offer_advertised`].
+    #[must_use]
+    pub const fn gates(self, offer_sent: bool) -> AdmissionGates {
+        AdmissionGates {
+            carrier_ready: self.carrier_ready,
+            operator_enabled: self.operator_enabled,
+            inventory_available: self.inventory_available,
+            offer_advertised: offer_sent,
+        }
+    }
+}
+
+/// The proof a negotiated request carries into planning: the carrier both
+/// sides agreed on. [`arcen_media::NegotiatedRegions`] is the production one.
+pub trait NegotiationEvidence {
+    /// The carrier type.
     type Carrier: Copy + Eq;
-    /// This host's own validated topology plan.
+
+    /// The carrier the Pier applies.
+    fn carrier(&self) -> Self::Carrier;
+}
+
+impl<C: Copy + Eq> NegotiationEvidence for arcen_media::NegotiatedRegions<C> {
+    type Carrier = C;
+
+    fn carrier(&self) -> C {
+        *arcen_media::NegotiatedRegions::carrier(self)
+    }
+}
+
+/// The admission step a negotiation failure belongs to.
+pub trait NegotiationStage {
+    /// [`AdmissionStage::Offer`], [`AdmissionStage::Carrier`] or
+    /// [`AdmissionStage::Request`].
+    fn stage(&self) -> AdmissionStage;
+}
+
+impl NegotiationStage for arcen_media::NegotiationFailure {
+    fn stage(&self) -> AdmissionStage {
+        match self {
+            Self::Offer(_) => AdmissionStage::Offer,
+            Self::Carrier(_) => AdmissionStage::Carrier,
+            Self::Request(_) => AdmissionStage::Request,
+        }
+    }
+}
+
+/// A Pier's half of [`admit_offered`]: the shared negotiation, the Pier's
+/// wording for its failures, its planner and its media policy.
+pub trait OfferedRegionPolicy {
+    /// The offer this connection sent before authentication.
+    type Offer: ?Sized;
+    /// The request sidecar the Deck sent after authentication.
+    type Request: ?Sized;
+    /// The proof [`Self::negotiate`] returns.
+    type Negotiated: NegotiationEvidence;
+    /// Why negotiation failed, by step.
+    type Failure: NegotiationStage;
+    /// This Pier's validated plan.
     type Plan;
-    /// This host's own typed refusal.
+    /// This Pier's typed refusal.
     type Rejection;
 
-    /// Validates the request against the exact offer this host advertised on
-    /// this connection ([`AdmissionStage::Offer`]).
+    /// Negotiates the request against the sent offer
+    /// ([`arcen_media::negotiate_regions`] in production).
     ///
     /// # Errors
     ///
-    /// Returns this host's typed refusal when the request does not fit the
-    /// offer, or when the recorded offer is itself unusable.
-    fn validate_advertised_offer(&self, requested: &Self::Request) -> Result<(), Self::Rejection>;
-
-    /// Selects the carrier both sides support ([`AdmissionStage::Carrier`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns this host's typed refusal when the two carrier sets do not
-    /// intersect.
-    fn select_carrier(&self, requested: &Self::Request) -> Result<Self::Carrier, Self::Rejection>;
-
-    /// Converts the wire request into the shared validated topology
-    /// ([`AdmissionStage::Request`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns this host's typed refusal when the requested roster violates
-    /// the shared topology contract.
-    fn convert_request(
+    /// The failing step's typed failure.
+    fn negotiate(
         &self,
+        offer: &Self::Offer,
         requested: &Self::Request,
-    ) -> Result<RequestedMonitorTopology, Self::Rejection>;
+    ) -> Result<Self::Negotiated, Self::Failure>;
 
-    /// Plans the converted topology onto this host's own inventory
-    /// ([`AdmissionStage::Planning`]).
-    ///
-    /// `requested` is passed back so a host can carry request-only fields
-    /// (quality intent, for instance) onto its plan without re-deriving them.
+    /// This Pier's refusal for a failed negotiation.
+    fn negotiation_rejection(&self, failure: Self::Failure) -> Self::Rejection;
+
+    /// Plans the negotiated request onto this Pier's outputs
+    /// ([`AdmissionStage::Planning`]). Planning is atomic.
     ///
     /// # Errors
     ///
-    /// Returns this host's typed refusal when the topology cannot be planned
-    /// in full. Planning is atomic: a host never returns a partial plan.
+    /// This Pier's refusal when the request cannot be planned in full.
     fn plan_topology(
         &self,
         requested: &Self::Request,
-        topology: &RequestedMonitorTopology,
+        negotiated: &Self::Negotiated,
         generation: TopologyGeneration,
     ) -> Result<Self::Plan, Self::Rejection>;
 
-    /// Checks the planned geometry against this host's media policy
-    /// ([`AdmissionStage::MediaPolicy`]).
-    ///
-    /// Runs last, after planning, because a media policy can only judge the
-    /// exact geometry a plan committed to. Defaults to accepting: a host
-    /// without an encoder-policy gate implements nothing.
+    /// Checks the plan against this Pier's media policy
+    /// ([`AdmissionStage::MediaPolicy`]). Defaults to accepting.
     ///
     /// # Errors
     ///
-    /// Returns this host's typed refusal when the committed geometry is not
-    /// exactly supported by its configured media policy.
+    /// This Pier's refusal when the committed geometry is not served
+    /// exactly by its media policy.
     fn check_media_policy(&self, _plan: &Self::Plan) -> Result<(), Self::Rejection> {
         Ok(())
     }
 }
 
-/// Runs the frozen multi-region admission order over one optional request.
+/// The first half of [`admit_offered`]: the gates, with "advertised" read
+/// from `sent`, then the negotiation against `sent`, attributed to its step.
+/// It plans nothing and touches no output.
 ///
-/// The order is: no request at all, then the host-independent gates in
-/// [`AdmissionGates::evaluate`] order, then the [`RegionAdmissionPolicy`]
-/// steps in [`AdmissionStage`] order — offer, carrier, request conversion,
-/// planning, media policy. No step runs until every gate is open, and no step
-/// runs after an earlier one refused, so a host can never plan against a
-/// carrier it has not agreed on, nor apply a topology its media policy
-/// rejects.
+/// A Pier that creates the outputs it plans on (the Windows Pier's NVIDIA
+/// headless and `IddCx` providers) runs this before it creates any, so a
+/// request the offer never allowed is refused before a display changes.
 ///
-/// Every session's first committed topology is
-/// [`TopologyGeneration::FIRST`]; multi-region topology is fixed for the
-/// session's lifetime, with no live re-negotiation.
+/// # Errors
 ///
-/// The result is never partial: the request is either fully admitted or
-/// degrades to the host's existing single-region behaviour, which is the
-/// ADR 0009 atomic-topology invariant at the decision boundary.
-#[must_use]
-pub fn admit_regions<P: RegionAdmissionPolicy + ?Sized>(
-    gates: AdmissionGates,
+/// The first closed gate or the negotiation's refusal, as [`admit_offered`]
+/// would report it.
+pub fn negotiate_offered<P: OfferedRegionPolicy + ?Sized>(
+    availability: Availability,
     policy: &P,
+    sent: Option<&P::Offer>,
+    requested: &P::Request,
+) -> Result<P::Negotiated, DegradeReason<P::Rejection>> {
+    availability
+        .gates(sent.is_some())
+        .evaluate()
+        .map_err(DegradeReason::Gate)?;
+    let sent = sent.ok_or(DegradeReason::Gate(GateClosed::NotAdvertised))?;
+    policy.negotiate(sent, requested).map_err(|failure| {
+        let stage = failure.stage();
+        DegradeReason::Rejected(AdmissionRejection::new(
+            stage,
+            policy.negotiation_rejection(failure),
+        ))
+    })
+}
+
+/// The frozen admission order over a request and the offer this connection
+/// actually sent.
+///
+/// No request is [`AdmissionOutcome::NotRequested`]. Then
+/// [`negotiate_offered`]: the gates, in [`AdmissionGates::evaluate`] order,
+/// with "advertised" read from `sent`, and the negotiation, attributed to its
+/// step. Then planning at [`TopologyGeneration::FIRST`] and the media policy.
+/// No step runs after one that refused, and the result is never partial.
+#[must_use]
+pub fn admit_offered<P: OfferedRegionPolicy + ?Sized>(
+    availability: Availability,
+    policy: &P,
+    sent: Option<&P::Offer>,
     requested: Option<&P::Request>,
-) -> AdmissionOutcome<P::Plan, P::Carrier, P::Rejection> {
+) -> AdmissionOutcome<P::Plan, <P::Negotiated as NegotiationEvidence>::Carrier, P::Rejection> {
     let Some(requested) = requested else {
         return AdmissionOutcome::NotRequested;
     };
-    if let Err(gate) = gates.evaluate() {
-        return AdmissionOutcome::Degraded(DegradeReason::Gate(gate));
-    }
-    if let Err(source) = policy.validate_advertised_offer(requested) {
-        return degraded(AdmissionStage::Offer, source);
-    }
-    let carrier = match policy.select_carrier(requested) {
-        Ok(carrier) => carrier,
-        Err(source) => return degraded(AdmissionStage::Carrier, source),
+    let negotiated = match negotiate_offered(availability, policy, sent, requested) {
+        Ok(negotiated) => negotiated,
+        Err(reason) => return AdmissionOutcome::Degraded(reason),
     };
-    let topology = match policy.convert_request(requested) {
-        Ok(topology) => topology,
-        Err(source) => return degraded(AdmissionStage::Request, source),
-    };
-    let plan = match policy.plan_topology(requested, &topology, TopologyGeneration::FIRST) {
+    let plan = match policy.plan_topology(requested, &negotiated, TopologyGeneration::FIRST) {
         Ok(plan) => plan,
         Err(source) => return degraded(AdmissionStage::Planning, source),
     };
     if let Err(source) = policy.check_media_policy(&plan) {
         return degraded(AdmissionStage::MediaPolicy, source);
     }
-    AdmissionOutcome::Admitted { plan, carrier }
-}
-
-fn degraded<P, C, E>(stage: AdmissionStage, source: E) -> AdmissionOutcome<P, C, E> {
-    AdmissionOutcome::Degraded(DegradeReason::Rejected(AdmissionRejection::new(
-        stage, source,
-    )))
+    AdmissionOutcome::Admitted {
+        plan,
+        carrier: negotiated.carrier(),
+    }
 }
 
 /// The encoder a Pier's multi-monitor sessions will be admitted with, as
@@ -717,6 +781,20 @@ mod tests {
     enum Carrier {
         Muxed,
         PerRegion,
+    }
+
+    #[test]
+    fn a_degrade_becomes_the_host_reason_with_only_the_gate_worded_by_the_host() {
+        let worded = |gate: GateClosed| format!("host words {gate:?}");
+        assert_eq!(
+            DegradeReason::<String>::Gate(GateClosed::NotAdvertised).into_host_reason(worded),
+            "host words NotAdvertised"
+        );
+        let refused = DegradeReason::Rejected(AdmissionRejection {
+            stage: AdmissionStage::Planning,
+            source: "no head for it".to_owned(),
+        });
+        assert_eq!(refused.into_host_reason(worded), "no head for it");
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1094,17 +1172,21 @@ mod offer_tests {
 }
 
 #[cfg(test)]
-mod region_tests {
+mod offered_region_tests {
     use std::cell::RefCell;
 
-    use arcen_media::{
-        Monitor, MonitorIdentity, RequestedMonitor, RequestedMonitorTopology, Rotation,
-        TopologyGeneration,
-    };
+    use arcen_media::TopologyGeneration;
 
     use super::{
-        AdmissionGates, AdmissionOutcome, AdmissionStage, DegradeReason, GateClosed,
-        RegionAdmissionPolicy, admit_regions,
+        AdmissionOutcome, AdmissionStage, Availability, DegradeReason, GateClosed,
+        NegotiationEvidence, NegotiationStage, OfferedRegionPolicy, admit_offered,
+        negotiate_offered,
+    };
+
+    const OPEN: Availability = Availability {
+        carrier_ready: true,
+        operator_enabled: true,
+        inventory_available: true,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1121,11 +1203,36 @@ mod region_tests {
         MediaPolicy,
     }
 
-    /// Stands in for a host's wire request sidecar: the driver only ever
-    /// hands it back to the policy, so its shape is entirely host business.
+    /// The offer a connection sent; the driver only hands it back.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SentOffer;
+
+    /// Stands in for a Pier's wire request sidecar.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct Request {
         regions: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Negotiated {
+        regions: usize,
+    }
+
+    impl NegotiationEvidence for Negotiated {
+        type Carrier = Carrier;
+
+        fn carrier(&self) -> Carrier {
+            Carrier::Muxed
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Failed(AdmissionStage);
+
+    impl NegotiationStage for Failed {
+        fn stage(&self) -> AdmissionStage {
+            self.0
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1155,98 +1262,66 @@ mod region_tests {
         fn steps(&self) -> Vec<&'static str> {
             self.steps.borrow().clone()
         }
-
-        fn refuse(&self, refusal: Refusal) -> Result<(), Refusal> {
-            if self.refuse == Some(refusal) {
-                return Err(refusal);
-            }
-            Ok(())
-        }
     }
 
-    impl RegionAdmissionPolicy for Policy {
+    impl OfferedRegionPolicy for Policy {
+        type Offer = SentOffer;
         type Request = Request;
-        type Carrier = Carrier;
+        type Negotiated = Negotiated;
+        type Failure = Failed;
         type Plan = Plan;
         type Rejection = Refusal;
 
-        fn validate_advertised_offer(&self, _requested: &Request) -> Result<(), Refusal> {
-            self.note("offer");
-            self.refuse(Refusal::Offer)
+        fn negotiate(&self, _offer: &SentOffer, requested: &Request) -> Result<Negotiated, Failed> {
+            self.note("negotiate");
+            match self.refuse {
+                Some(Refusal::Offer) => Err(Failed(AdmissionStage::Offer)),
+                Some(Refusal::Carrier) => Err(Failed(AdmissionStage::Carrier)),
+                Some(Refusal::Request) => Err(Failed(AdmissionStage::Request)),
+                _ => Ok(Negotiated {
+                    regions: requested.regions,
+                }),
+            }
         }
 
-        fn select_carrier(&self, _requested: &Request) -> Result<Carrier, Refusal> {
-            self.note("carrier");
-            self.refuse(Refusal::Carrier)?;
-            Ok(Carrier::Muxed)
-        }
-
-        fn convert_request(
-            &self,
-            requested: &Request,
-        ) -> Result<RequestedMonitorTopology, Refusal> {
-            self.note("request");
-            self.refuse(Refusal::Request)?;
-            let monitors = (0..requested.regions)
-                .map(|index| requested_monitor(index, index == 0))
-                .collect();
-            RequestedMonitorTopology::new(monitors).map_err(|_| Refusal::Request)
+        fn negotiation_rejection(&self, failure: Failed) -> Refusal {
+            match failure.0 {
+                AdmissionStage::Offer => Refusal::Offer,
+                AdmissionStage::Carrier => Refusal::Carrier,
+                _ => Refusal::Request,
+            }
         }
 
         fn plan_topology(
             &self,
             _requested: &Request,
-            topology: &RequestedMonitorTopology,
+            negotiated: &Negotiated,
             generation: TopologyGeneration,
         ) -> Result<Plan, Refusal> {
             self.note("planning");
-            self.refuse(Refusal::Planning)?;
+            if self.refuse == Some(Refusal::Planning) {
+                return Err(Refusal::Planning);
+            }
             Ok(Plan {
-                regions: topology.monitors().len(),
+                regions: negotiated.regions,
                 generation: generation.get(),
             })
         }
 
         fn check_media_policy(&self, _plan: &Plan) -> Result<(), Refusal> {
             self.note("media policy");
-            self.refuse(Refusal::MediaPolicy)
+            if self.refuse == Some(Refusal::MediaPolicy) {
+                return Err(Refusal::MediaPolicy);
+            }
+            Ok(())
         }
-    }
-
-    fn requested_monitor(index: usize, primary: bool) -> RequestedMonitor {
-        let x = i32::try_from(index).unwrap_or(0) * 1_920;
-        RequestedMonitor::new(
-            Monitor {
-                identity: MonitorIdentity {
-                    id: format!("display-{index}"),
-                    name: format!("Display {index}"),
-                    vendor: 0,
-                    model: 0,
-                    serial: 0,
-                },
-                x,
-                y: 0,
-                width_px: 1_920,
-                height_px: 1_080,
-                scale: 1.0,
-                refresh_hz: 60,
-                rotation: Rotation::Degrees0,
-                primary,
-                width_mm: 0.0,
-                height_mm: 0.0,
-                color: None,
-            },
-            1_920,
-            1_080,
-        )
-        .expect("valid requested monitor")
     }
 
     #[test]
     fn no_request_runs_no_step_at_all() {
         let policy = Policy::default();
         assert_eq!(
-            admit_regions(AdmissionGates::OPEN, &policy, None),
+            admit_offered(OPEN, &policy, Some(&SentOffer), None),
             AdmissionOutcome::NotRequested
         );
         assert!(policy.steps().is_empty());
@@ -1255,12 +1330,13 @@ mod region_tests {
     #[test]
     fn a_closed_gate_runs_no_step_and_reports_the_first_closed_gate() {
         let policy = Policy::default();
-        let outcome = admit_regions(
-            AdmissionGates {
+        let outcome = admit_offered(
+            Availability {
                 operator_enabled: false,
-                ..AdmissionGates::OPEN
+                ..OPEN
             },
             &policy,
+            None,
             Some(&Request { regions: 1 }),
         );
         assert_eq!(
@@ -1271,9 +1347,25 @@ mod region_tests {
     }
 
     #[test]
+    fn advertised_is_whether_an_offer_was_sent() {
+        let policy = Policy::default();
+        let outcome = admit_offered(OPEN, &policy, None, Some(&Request { regions: 1 }));
+        assert_eq!(
+            outcome.degrade_reason().and_then(DegradeReason::gate),
+            Some(GateClosed::NotAdvertised)
+        );
+        assert!(policy.steps().is_empty());
+    }
+
+    #[test]
     fn every_step_runs_in_the_frozen_order_and_stamps_the_first_generation() {
         let policy = Policy::default();
-        let outcome = admit_regions(AdmissionGates::OPEN, &policy, Some(&Request { regions: 2 }));
+        let outcome = admit_offered(
+            OPEN,
+            &policy,
+            Some(&SentOffer),
+            Some(&Request { regions: 2 }),
+        );
         assert_eq!(
             outcome,
             AdmissionOutcome::Admitted {
@@ -1286,91 +1378,67 @@ mod region_tests {
         );
         assert_eq!(
             policy.steps(),
-            vec!["offer", "carrier", "request", "planning", "media policy"]
+            vec!["negotiate", "planning", "media policy"]
         );
+    }
+
+    #[test]
+    fn negotiating_alone_plans_nothing_and_refuses_as_admission_would() {
+        let policy = Policy::default();
+        assert_eq!(
+            negotiate_offered(OPEN, &policy, Some(&SentOffer), &Request { regions: 2 }),
+            Ok(Negotiated { regions: 2 })
+        );
+        assert_eq!(policy.steps(), vec!["negotiate"]);
+        let refusing = Policy::refusing(Refusal::Offer);
+        let refused = negotiate_offered(OPEN, &refusing, Some(&SentOffer), &Request { regions: 2 })
+            .expect_err("refused");
+        assert_eq!(
+            Some(&refused),
+            admit_offered(
+                OPEN,
+                &refusing,
+                Some(&SentOffer),
+                Some(&Request { regions: 2 })
+            )
+            .degrade_reason()
+        );
+        let unsent = Policy::default();
+        assert_eq!(
+            negotiate_offered(OPEN, &unsent, None, &Request { regions: 2 }),
+            Err(DegradeReason::Gate(GateClosed::NotAdvertised))
+        );
+        assert!(unsent.steps().is_empty());
     }
 
     #[test]
     fn each_step_stops_the_order_and_is_attributed_to_its_own_stage() {
         for (refusal, stage, ran) in [
-            (Refusal::Offer, AdmissionStage::Offer, vec!["offer"]),
-            (
-                Refusal::Carrier,
-                AdmissionStage::Carrier,
-                vec!["offer", "carrier"],
-            ),
-            (
-                Refusal::Request,
-                AdmissionStage::Request,
-                vec!["offer", "carrier", "request"],
-            ),
+            (Refusal::Offer, AdmissionStage::Offer, vec!["negotiate"]),
+            (Refusal::Carrier, AdmissionStage::Carrier, vec!["negotiate"]),
+            (Refusal::Request, AdmissionStage::Request, vec!["negotiate"]),
             (
                 Refusal::Planning,
                 AdmissionStage::Planning,
-                vec!["offer", "carrier", "request", "planning"],
+                vec!["negotiate", "planning"],
             ),
             (
                 Refusal::MediaPolicy,
                 AdmissionStage::MediaPolicy,
-                vec!["offer", "carrier", "request", "planning", "media policy"],
+                vec!["negotiate", "planning", "media policy"],
             ),
         ] {
             let policy = Policy::refusing(refusal);
-            let outcome =
-                admit_regions(AdmissionGates::OPEN, &policy, Some(&Request { regions: 1 }));
+            let outcome = admit_offered(
+                OPEN,
+                &policy,
+                Some(&SentOffer),
+                Some(&Request { regions: 1 }),
+            );
             let reason = outcome.degrade_reason().expect("degraded");
             assert_eq!(reason.stage(), Some(stage));
             assert_eq!(reason.source(), Some(&refusal));
             assert_eq!(policy.steps(), ran, "steps after {stage} must not run");
         }
-    }
-
-    #[test]
-    fn a_host_without_a_media_policy_gate_admits_after_planning() {
-        struct NoMediaPolicy;
-
-        impl RegionAdmissionPolicy for NoMediaPolicy {
-            type Request = Request;
-            type Carrier = Carrier;
-            type Plan = Plan;
-            type Rejection = Refusal;
-
-            fn validate_advertised_offer(&self, _requested: &Request) -> Result<(), Refusal> {
-                Ok(())
-            }
-
-            fn select_carrier(&self, _requested: &Request) -> Result<Carrier, Refusal> {
-                Ok(Carrier::Muxed)
-            }
-
-            fn convert_request(
-                &self,
-                _requested: &Request,
-            ) -> Result<RequestedMonitorTopology, Refusal> {
-                RequestedMonitorTopology::new(vec![requested_monitor(0, true)])
-                    .map_err(|_| Refusal::Request)
-            }
-
-            fn plan_topology(
-                &self,
-                _requested: &Request,
-                topology: &RequestedMonitorTopology,
-                generation: TopologyGeneration,
-            ) -> Result<Plan, Refusal> {
-                Ok(Plan {
-                    regions: topology.monitors().len(),
-                    generation: generation.get(),
-                })
-            }
-        }
-
-        assert!(
-            admit_regions(
-                AdmissionGates::OPEN,
-                &NoMediaPolicy,
-                Some(&Request { regions: 1 })
-            )
-            .is_admitted()
-        );
     }
 }

@@ -162,7 +162,7 @@ pub(crate) fn refuse_reparse_chain(path: &Path) -> Result<(), String> {
             Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
             Component::ParentDir => {
                 return Err(format!(
-                    "refusing a TLS path with a parent component: {}",
+                    "refusing a path with a parent component: {}",
                     path.display()
                 ));
             }
@@ -171,7 +171,7 @@ pub(crate) fn refuse_reparse_chain(path: &Path) -> Result<(), String> {
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
                 return Err(format!(
-                    "refusing reparse point {} in the TLS path {}",
+                    "refusing reparse point {} in the path {}",
                     current.display(),
                     path.display()
                 ));
@@ -1156,4 +1156,88 @@ pub(crate) fn write_new_protected(
         .map_err(|error| format!("write {}: {error}", path.display()))?;
     file.sync_all()
         .map_err(|error| format!("sync {}: {error}", path.display()))
+}
+
+/// `C:\ProgramData` as the Pier resolves it (`program_data` in
+/// `hosts/windows/src/system_paths.rs`): HKLM's `ProfileList\ProgramData`
+/// with only `%SystemDrive%` expanded, from the Windows directory, and
+/// otherwise `<system drive>\ProgramData`. Never the installer's
+/// environment, which the Pier never reads (R5-05). Keep the two identical.
+pub(crate) fn program_data() -> PathBuf {
+    let drive = system_drive();
+    hklm_string(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+        "ProgramData",
+    )
+    .and_then(|raw| expand_system_drive(&raw, &drive))
+    .map_or_else(
+        || PathBuf::from(format!(r"{drive}\ProgramData")),
+        PathBuf::from,
+    )
+}
+
+/// The system drive (`C:`), from the Windows directory the kernel reports.
+fn system_drive() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buffer = [0_u16; 260];
+    let capacity = u32::try_from(buffer.len()).unwrap_or(0);
+    // SAFETY: the buffer holds `capacity` units; the call writes at most
+    // that many.
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), capacity) };
+    let windows = usize::try_from(length)
+        .ok()
+        .filter(|length| *length > 0 && *length < buffer.len())
+        .map_or_else(
+            || r"C:\Windows".to_owned(),
+            |length| String::from_utf16_lossy(&buffer[..length]),
+        );
+    windows.get(..2).unwrap_or("C:").to_owned()
+}
+
+/// A REG_SZ or REG_EXPAND_SZ value of HKLM, unexpanded.
+fn hklm_string(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    let (key, value) = (wide(OsStr::new(key)), wide(OsStr::new(value)));
+    let mut buffer = vec![0_u16; 512];
+    let mut bytes = u32::try_from(buffer.len() * 2).ok()?;
+    // SAFETY: NUL-terminated names; the buffer holds `bytes` bytes and the
+    // call writes at most that many.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &raw mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let units = (usize::try_from(bytes).ok()? / 2).min(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..units])
+        .trim_end_matches('\0')
+        .to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// `raw` with `%SystemDrive%` expanded to `drive`, and no other variable:
+/// anything else would come from the environment.
+fn expand_system_drive(raw: &str, drive: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let expanded = match lower.find("%systemdrive%") {
+        Some(at) => format!(
+            "{}{drive}{}",
+            &raw[..at],
+            &raw[at + "%systemdrive%".len()..]
+        ),
+        None => raw.to_owned(),
+    };
+    (!expanded.contains('%') && expanded.len() >= 3).then_some(expanded)
 }

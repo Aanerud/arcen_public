@@ -17,6 +17,7 @@ pub(crate) mod pipe;
 pub(crate) mod repair;
 pub(crate) mod runtime;
 pub(crate) mod scm;
+pub(crate) mod signer;
 pub(crate) mod trust;
 pub(crate) mod winusb;
 

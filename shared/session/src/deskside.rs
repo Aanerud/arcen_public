@@ -215,6 +215,53 @@ impl Display for DesksideRefusalReason {
 
 impl Error for DesksideRefusalReason {}
 
+/// Names a hypervisor, or a firmware placeholder a vendor never filled in,
+/// in an SMBIOS identity string. Compared upper-case as substrings.
+const FIRMWARE_NON_PHYSICAL_MARKERS: [&str; 13] = [
+    "QEMU",
+    "KVM",
+    "VMWARE",
+    "VIRTUALBOX",
+    "XEN",
+    "HYPER-V",
+    "PARALLELS",
+    "BOCHS",
+    "TO BE FILLED",
+    "DEFAULT STRING",
+    "SYSTEM PRODUCT",
+    "UNKNOWN",
+    "NONE",
+];
+
+/// Whether a host's SMBIOS identity (system vendor and product, chassis
+/// vendor and type) is positive evidence of a physical machine, the host
+/// fact deskside protection arms on. Every Pier reads the facts its own
+/// way and decides by this rule; a refusal is
+/// [`DesksideRefusalReason::VirtualEvidence`].
+///
+/// Not physical: a chassis type of 1 (Other), 2 (Unknown) or 0, an empty
+/// string, or one naming a hypervisor or an unfilled firmware placeholder.
+#[must_use]
+pub fn firmware_identity_is_physical(
+    system_vendor: &str,
+    product: &str,
+    chassis_vendor: &str,
+    chassis_type: u8,
+) -> bool {
+    chassis_type > 2
+        && [system_vendor, product, chassis_vendor]
+            .into_iter()
+            .all(firmware_fact_is_physical)
+}
+
+fn firmware_fact_is_physical(value: &str) -> bool {
+    let value = value.trim().to_ascii_uppercase();
+    !value.is_empty()
+        && !FIRMWARE_NON_PHYSICAL_MARKERS
+            .iter()
+            .any(|marker| value.contains(marker))
+}
+
 /// Result of evaluating the operator policy and fresh runtime evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesksideDecision {
@@ -725,6 +772,40 @@ impl DesksideProtection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_physical_firmware_identity_arms_deskside_protection() {
+        assert!(firmware_identity_is_physical(
+            "Dell Inc.",
+            "Precision 7960 Tower",
+            "Dell Inc.",
+            3
+        ));
+        // Chassis Other, Unknown, or unset.
+        for chassis_type in [0, 1, 2] {
+            assert!(!firmware_identity_is_physical(
+                "Dell Inc.",
+                "Precision 7960 Tower",
+                "Dell Inc.",
+                chassis_type
+            ));
+        }
+        // A hypervisor or a placeholder in any field, in any case, with
+        // padding; or an empty field.
+        for (vendor, product, chassis) in [
+            ("QEMU", "Standard PC (Q35 + ICH9, 2009)", "QEMU"),
+            ("Microsoft Corporation", "Virtual Machine", " hyper-v "),
+            ("Acme", "System Product Name", "Acme"),
+            ("To Be Filled By O.E.M.", "X570", "Acme"),
+            ("Acme", "Workstation", "Default string"),
+            ("Acme", "   ", "Acme"),
+        ] {
+            assert!(
+                !firmware_identity_is_physical(vendor, product, chassis, 3),
+                "{vendor} / {product} / {chassis}"
+            );
+        }
+    }
 
     fn fingerprint(value: &[u8]) -> StateFingerprint {
         StateFingerprint::new(value).expect("bounded fixture")

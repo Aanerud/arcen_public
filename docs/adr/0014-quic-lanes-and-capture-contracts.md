@@ -363,8 +363,10 @@ macOS Piers and the macOS Deck run every session on lanes and
    process. The Deck consumes the grant inside its control socket.
 5. **Visible audio disable.** An audio-output lane that exhausts its
    recovery sends `audio_stream_result` with the new reason
-   `lane_unavailable`; a microphone lane that does so stops capture with
-   `microphone_stream_stop` (`capture_failure`).
+   `lane_unavailable`; a microphone lane that does so stops capture with a
+   disabled `microphone_stream_result` (`capture_failure`), the message every
+   Deck honours (`microphone_stream_stop` was first used here, but it is the
+   Deck's own message and Decks did not act on it from the Pier).
 6. **Lane loss.** A lane exit caused by connection loss reports
    `LaneExit::ConnectionLost` with the mismatch classification rather than an
    ended attachment, so a peer on another layout is named.
@@ -597,7 +599,11 @@ Recorded with output reconfiguration and recovery.
    single capture epoch that ends on its own is replaced inside the
    attachment, keyframe first, at most three times per 60 s; audio,
    microphone and input are untouched. Past the budget the attachment ends
-   with a stated reason.
+   with a stated reason. In a multi-monitor set one monitor's pipeline is
+   restarted alone on the same output and backend
+   (`arcen_media::video::MonitorRestarts`, #685): every monitor of the set
+   shares the one budget, an end from a superseded topology or run is
+   ignored, and a spent budget ends every monitor together.
 3. **Wayland output generations** (`arcen_session::wayland_outputs`). The
    output mode is decided from the compositor's version; in the
    remote-monitor mode (Mutter 49+) every resize, re-placement or topology

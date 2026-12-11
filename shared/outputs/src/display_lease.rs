@@ -367,6 +367,92 @@ pub const fn display_lease_action(
     }
 }
 
+/// Who wrote a display recovery record, as the platform's file owner says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordWriter<'a> {
+    /// A user account (its stable identifier, e.g. a Windows SID).
+    Account(&'a str),
+    /// The Pier service or an administrator. A service never writes an
+    /// agent's record, so such a record is not the bound account's and is
+    /// refused: it could carry another account's contents.
+    Service,
+}
+
+/// The facts a privileged service checks before it replays a recovery
+/// record the session's own (unprivileged) agent wrote (#711 R4-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordReplayFacts<'a> {
+    /// The account whose session agent the service last let write the
+    /// record, from the service's own protected binding (`None`: none).
+    pub bound_account: Option<&'a str>,
+    /// Who owns the record now.
+    pub writer: RecordWriter<'a>,
+    /// Whether anyone other than its writer and the service may change the
+    /// record (an access rule that lets another account write it).
+    pub others_may_write: bool,
+    /// The account whose session the replay would act in (`None`: the
+    /// sign-in screen, no account's session).
+    pub console_account: Option<&'a str>,
+}
+
+/// Why a privileged service leaves a recovery record alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordReplayRefusal {
+    /// The service never bound a session agent to the record.
+    Unbound,
+    /// Another account may have changed it.
+    OthersMayWrite,
+    /// Its writer is not the bound account.
+    ForeignWriter,
+    /// Another account's session holds the console: the record waits for
+    /// its own account (its own agent replays it there).
+    AnotherAccountsConsole,
+}
+
+impl RecordReplayRefusal {
+    /// The log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Unbound => "unbound",
+            Self::OthersMayWrite => "others_may_write",
+            Self::ForeignWriter => "foreign_writer",
+            Self::AnotherAccountsConsole => "another_accounts_console",
+        }
+    }
+}
+
+/// Decides whether a privileged service may replay a recovery record that
+/// the session's agent, running as the user, wrote. The record is trusted
+/// only as the bound account's own and only in that account's session or on
+/// the sign-in screen: the service never applies what another account (or
+/// a privileged writer, which could have copied another account's record)
+/// wrote, and never applies one account's record in another account's
+/// session. Account identifiers compare without case.
+///
+/// # Errors
+///
+/// The [`RecordReplayRefusal`] that keeps the record for its own account.
+pub fn record_replay(facts: &RecordReplayFacts<'_>) -> Result<(), RecordReplayRefusal> {
+    let same = |left: &str, right: &str| left.eq_ignore_ascii_case(right);
+    let Some(bound) = facts.bound_account else {
+        return Err(RecordReplayRefusal::Unbound);
+    };
+    if facts.others_may_write {
+        return Err(RecordReplayRefusal::OthersMayWrite);
+    }
+    match facts.writer {
+        RecordWriter::Account(writer) if same(writer, bound) => {}
+        RecordWriter::Account(_) | RecordWriter::Service => {
+            return Err(RecordReplayRefusal::ForeignWriter);
+        }
+    }
+    match facts.console_account {
+        Some(console) if !same(console, bound) => Err(RecordReplayRefusal::AnotherAccountsConsole),
+        _ => Ok(()),
+    }
+}
+
 /// A display as the local desktop sees it after the restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDisplay {
@@ -656,8 +742,268 @@ pub fn plan_window_restore(input: &WindowRestoreInput<'_>) -> Vec<WindowPlacemen
     restore
 }
 
+/// How many times an in-session restore of a changed display mode is tried,
+/// in all.
+pub const RESTORE_ATTEMPTS: usize = 3;
+
+/// Whether the display still offers the mode it had before the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeOffer {
+    /// Its mode list could not be read, or was empty: nothing is known.
+    Unknown,
+    StillOffered,
+    /// It lists modes and the original is not among them.
+    Withdrawn,
+}
+
+/// What a display's mode list (`None` when it could not be read) says
+/// about the `original` mode.
+#[must_use]
+pub fn mode_offer<T: PartialEq>(listed: Option<&[T]>, original: &T) -> ModeOffer {
+    match listed {
+        None | Some([]) => ModeOffer::Unknown,
+        Some(listed) if listed.contains(original) => ModeOffer::StillOffered,
+        Some(_) => ModeOffer::Withdrawn,
+    }
+}
+
+/// Whether a failed restore may put back only the topology, leaving the
+/// display at its current mode: only when the Pier changed no driver state
+/// of its own for it and the driver has withdrawn the original mode.
+/// Restoring a mode a display cannot show is not a safety property; a mode
+/// still offered, or one nobody knows about, keeps every retry and failure.
+#[must_use]
+pub const fn may_try_topology_only(owns_driver_state: bool, original: ModeOffer) -> bool {
+    !owns_driver_state && matches!(original, ModeOffer::Withdrawn)
+}
+
+/// Proof that a restore may end at the display's current mode: the original
+/// mode is withdrawn, the Pier owned no driver state, the pre-session
+/// topology came back, and the current mode was read. Only
+/// [`VerifiedWithdrawal::new`] makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedWithdrawal(());
+
+impl VerifiedWithdrawal {
+    /// The proof, when every part of it holds.
+    #[must_use]
+    pub const fn new(
+        owns_driver_state: bool,
+        original: ModeOffer,
+        topology_restored: bool,
+        current_read: bool,
+    ) -> Option<Self> {
+        if may_try_topology_only(owns_driver_state, original) && topology_restored && current_read {
+            Some(Self(()))
+        } else {
+            None
+        }
+    }
+}
+
+/// What one restore attempt showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreEvidence {
+    /// The display is back exactly as it was.
+    Exact,
+    /// The restore succeeded and the display is not as it was.
+    Mismatched,
+    /// The restore failed.
+    Failed,
+    /// The restore failed because the original mode is gone, proved.
+    WithdrawnAndVerified(VerifiedWithdrawal),
+}
+
+/// What to do after an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreAction {
+    /// Restored exactly.
+    DoneExact,
+    /// Restored as far as the display can be: its topology, at its current
+    /// mode. Not an exact restore.
+    DoneAtCurrentMode,
+    /// Try again (the caller waits between attempts).
+    Retry,
+    /// Out of attempts: the restore failed.
+    Fail,
+}
+
+/// The attempts an in-session restore has used, at most
+/// [`RESTORE_ATTEMPTS`]. The waiting, the native calls and the recovery
+/// journal stay with the Pier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RestoreAttempts {
+    used: usize,
+}
+
+impl RestoreAttempts {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { used: 0 }
+    }
+
+    /// The number of the attempt about to be made, from 1.
+    #[must_use]
+    pub const fn next_attempt(self) -> usize {
+        self.used + 1
+    }
+
+    /// Records an attempt and says what to do next.
+    pub const fn observe(&mut self, evidence: RestoreEvidence) -> RestoreAction {
+        self.used += 1;
+        match evidence {
+            RestoreEvidence::Exact => RestoreAction::DoneExact,
+            RestoreEvidence::WithdrawnAndVerified(_) => RestoreAction::DoneAtCurrentMode,
+            RestoreEvidence::Mismatched | RestoreEvidence::Failed => {
+                if self.used < RESTORE_ATTEMPTS {
+                    RestoreAction::Retry
+                } else {
+                    RestoreAction::Fail
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_service_replays_only_the_bound_accounts_untouched_record_in_its_session() {
+        use super::{RecordReplayFacts, RecordReplayRefusal, RecordWriter, record_replay};
+        const ALICE: &str = "S-1-5-21-1-2-3-1001";
+        const BOB: &str = "S-1-5-21-1-2-3-1002";
+        let base = RecordReplayFacts {
+            bound_account: Some(ALICE),
+            writer: RecordWriter::Account(ALICE),
+            others_may_write: false,
+            console_account: Some(ALICE),
+        };
+        assert_eq!(record_replay(&base), Ok(()));
+        // Her own session (however its SID is spelled) or the sign-in screen.
+        assert_eq!(
+            record_replay(&RecordReplayFacts {
+                console_account: None,
+                ..base
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            record_replay(&RecordReplayFacts {
+                console_account: Some(&ALICE.to_ascii_lowercase()),
+                ..base
+            }),
+            Ok(())
+        );
+        for (facts, refusal) in [
+            (
+                RecordReplayFacts {
+                    bound_account: None,
+                    ..base
+                },
+                RecordReplayRefusal::Unbound,
+            ),
+            (
+                RecordReplayFacts {
+                    others_may_write: true,
+                    ..base
+                },
+                RecordReplayRefusal::OthersMayWrite,
+            ),
+            (
+                RecordReplayFacts {
+                    writer: RecordWriter::Account(BOB),
+                    ..base
+                },
+                RecordReplayRefusal::ForeignWriter,
+            ),
+            // A privileged writer could have copied Bob's record for Alice.
+            (
+                RecordReplayFacts {
+                    writer: RecordWriter::Service,
+                    ..base
+                },
+                RecordReplayRefusal::ForeignWriter,
+            ),
+            (
+                RecordReplayFacts {
+                    console_account: Some(BOB),
+                    ..base
+                },
+                RecordReplayRefusal::AnotherAccountsConsole,
+            ),
+        ] {
+            assert_eq!(record_replay(&facts), Err(refusal), "{facts:?}");
+        }
+    }
+
+    #[test]
+    fn a_restore_is_tried_three_times_and_no_more() {
+        let mut attempts = RestoreAttempts::new();
+        assert_eq!(attempts.next_attempt(), 1);
+        assert_eq!(
+            attempts.observe(RestoreEvidence::Failed),
+            RestoreAction::Retry
+        );
+        assert_eq!(
+            attempts.observe(RestoreEvidence::Mismatched),
+            RestoreAction::Retry
+        );
+        assert_eq!(attempts.next_attempt(), 3);
+        assert_eq!(
+            attempts.observe(RestoreEvidence::Failed),
+            RestoreAction::Fail
+        );
+
+        let mut attempts = RestoreAttempts::new();
+        assert_eq!(
+            attempts.observe(RestoreEvidence::Mismatched),
+            RestoreAction::Retry
+        );
+        assert_eq!(
+            attempts.observe(RestoreEvidence::Exact),
+            RestoreAction::DoneExact
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_mode_excuses_only_the_mode_and_only_with_proof() {
+        let listed = [(1920, 1080), (1280, 720)];
+        assert_eq!(
+            mode_offer(Some(&listed), &(2560, 1440)),
+            ModeOffer::Withdrawn
+        );
+        assert_eq!(
+            mode_offer(Some(&listed), &(1920, 1080)),
+            ModeOffer::StillOffered
+        );
+        assert_eq!(
+            mode_offer::<(u32, u32)>(Some(&[]), &(1920, 1080)),
+            ModeOffer::Unknown
+        );
+        assert_eq!(
+            mode_offer::<(u32, u32)>(None, &(1920, 1080)),
+            ModeOffer::Unknown
+        );
+        assert!(may_try_topology_only(false, ModeOffer::Withdrawn));
+        assert!(!may_try_topology_only(true, ModeOffer::Withdrawn));
+        assert!(!may_try_topology_only(false, ModeOffer::Unknown));
+        assert_eq!(
+            VerifiedWithdrawal::new(false, ModeOffer::Withdrawn, false, true),
+            None
+        );
+        assert_eq!(
+            VerifiedWithdrawal::new(false, ModeOffer::Withdrawn, true, false),
+            None
+        );
+        let proof =
+            VerifiedWithdrawal::new(false, ModeOffer::Withdrawn, true, true).expect("proved");
+        let mut attempts = RestoreAttempts::new();
+        assert_eq!(
+            attempts.observe(RestoreEvidence::WithdrawnAndVerified(proof)),
+            RestoreAction::DoneAtCurrentMode
+        );
+    }
+
     use super::*;
 
     fn foreign(key: &str, active: bool, primary: bool, x: i32) -> DisplayState {

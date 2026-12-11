@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 use arcen_input::text::{route_char, CharRoute, LayoutLevel, LayoutProbe};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
-use x11rb::rust_connection::{DefaultStream, RustConnection};
+use x11rb::rust_connection::RustConnection;
+
+use crate::session::console::SessionDisplay;
 
 /// `NoSymbol`.
 const NO_SYMBOL: u32 = 0;
@@ -504,15 +506,13 @@ fn due_for_return(borrowed: &[Borrowed], now: Instant, all: bool) -> Vec<u16> {
 ///
 /// When the server cannot be reached, refuses, or does not answer within
 /// `budget`.
-pub fn turn_off_devices(
-    display: &str,
-    xauthority: Option<&std::path::Path>,
+pub(crate) fn turn_off_devices(
+    target: &SessionDisplay,
     nodes: Vec<String>,
     budget: std::time::Duration,
 ) -> Result<usize, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let display = display.to_owned();
-    let xauthority = xauthority.map(std::path::Path::to_path_buf);
+    let target = target.clone();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (sender, receiver) = std::sync::mpsc::channel();
     let worker_stop = std::sync::Arc::clone(&stop);
@@ -530,8 +530,7 @@ pub fn turn_off_devices(
                     &worker_stop,
                 )
             };
-            let result = Session::connect(&display, xauthority.as_deref())
-                .and_then(|session| off(&session.connection));
+            let result = Session::connect(&target).and_then(|session| off(&session.connection));
             let _ = sender.send(result);
         })
         .map_err(|error| format!("X input teardown: {error}"))?;
@@ -569,20 +568,19 @@ impl std::fmt::Debug for X11Text {
 }
 
 impl X11Text {
-    /// Connects to `display` (see [`Session::connect`]) and starts the
+    /// Connects to `target` (see [`Session::connect`]) and starts the
     /// watcher, which also sends the session's layout to `notices` now and
     /// whenever it changes.
     ///
     /// # Errors
     ///
     /// When the display cannot be reached or refuses the connection.
-    pub fn connect(
-        display: &str,
-        xauthority: Option<&std::path::Path>,
+    pub(crate) fn connect(
+        target: &SessionDisplay,
         notices: tokio::sync::mpsc::Sender<String>,
     ) -> Result<Self, String> {
         use std::sync::{Arc, Condvar, Mutex};
-        let session = Arc::new(Mutex::new(Session::connect(display, xauthority)?));
+        let session = Arc::new(Mutex::new(Session::connect(target)?));
         let mut layout = LayoutNotices {
             sender: notices,
             notices: arcen_input::text::host_layout::HostKeymapNotices::default(),
@@ -747,45 +745,27 @@ struct Session {
 }
 
 impl Session {
-    /// Connects to `display`, authenticating with the `MIT-MAGIC-COOKIE-1`
-    /// in `xauthority` when given (read here, never from the environment).
-    fn connect(display: &str, xauthority: Option<&std::path::Path>) -> Result<Self, String> {
-        let parsed = x11rb::reexports::x11rb_protocol::parse_display::parse_display(Some(display))
-            .map_err(|error| format!("X display {display:?}: {error}"))?;
-        let screen = usize::from(parsed.screen);
-        let mut last_error = None;
-        for address in parsed.connect_instruction() {
-            match DefaultStream::connect(&address) {
-                Ok((stream, (family, peer))) => {
-                    let (name, data) = xauthority
-                        .and_then(|path| std::fs::read(path).ok())
-                        .and_then(|file| cookie_for(&file, family, &peer, parsed.display))
-                        .unwrap_or_default();
-                    let connection = RustConnection::connect_to_stream_with_auth_info(
-                        stream, screen, name, data,
-                    )
-                    .map_err(|error| format!("X connection setup: {error}"))?;
-                    let root = connection
-                        .setup()
-                        .roots
-                        .get(screen)
-                        .ok_or("X screen missing")?
-                        .root;
-                    return Ok(Self {
-                        connection,
-                        root,
-                        borrowed: Vec::new(),
-                        pinned: Vec::new(),
-                        per_keycode: 2,
-                    });
-                }
-                Err(error) => last_error = Some(error.to_string()),
-            }
-        }
-        Err(format!(
-            "X display {display:?} unreachable: {}",
-            last_error.unwrap_or_default()
-        ))
+    /// Connects to the session's X server as root with the session's own
+    /// cookie, through the one Linux connector
+    /// ([`crate::session::console::connect`]): the authority file is opened
+    /// without following a link, proved on the opened file and read within
+    /// a bound, and the cookie goes only to an X server the socket's peer
+    /// credentials prove. Nothing is read from the environment.
+    fn connect(target: &SessionDisplay) -> Result<Self, String> {
+        let connection = crate::session::console::connect(target)?;
+        let root = connection
+            .setup()
+            .roots
+            .first()
+            .ok_or("X screen missing")?
+            .root;
+        Ok(Self {
+            connection,
+            root,
+            borrowed: Vec::new(),
+            pinned: Vec::new(),
+            per_keycode: 2,
+        })
     }
 
     fn keymap(&self) -> Result<CoreKeymap, String> {
@@ -1118,49 +1098,157 @@ impl Session {
     }
 }
 
-/// The `MIT-MAGIC-COOKIE-1` entry of an Xauthority file for a connection
-/// (`family`, `peer`) to display `number`: as Xlib matches it (a wildcard
-/// family, or the same family and address; an empty or equal display
-/// number).
-fn cookie_for(
-    file: &[u8],
-    family: x11rb::reexports::x11rb_protocol::xauth::Family,
-    peer: &[u8],
-    number: u16,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    use x11rb::reexports::x11rb_protocol::xauth::Family;
-    const COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
-    fn field<'a>(file: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-        let length = usize::from(u16::from_be_bytes([*file.get(*at)?, *file.get(*at + 1)?]));
-        let value = file.get(*at + 2..*at + 2 + length)?;
-        *at += 2 + length;
-        Some(value)
-    }
-    let number = number.to_string();
-    let mut at = 0;
-    while at < file.len() {
-        let entry_family = Family::from(u16::from_be_bytes([*file.get(at)?, *file.get(at + 1)?]));
-        at += 2;
-        let address = field(file, &mut at)?;
-        let display = field(file, &mut at)?;
-        let name = field(file, &mut at)?;
-        let data = field(file, &mut at)?;
-        let address_matches = entry_family == Family::WILD
-            || family == Family::WILD
-            || (entry_family == family && address == peer);
-        if address_matches && (display.is_empty() || display == number.as_bytes()) && name == COOKIE
-        {
-            return Some((name.to_vec(), data.to_vec()));
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PER: u8 = 4;
+
+    /// An X server stand-in on a display number of its own, and an
+    /// authority file holding `COOKIE` for it.
+    struct StandIn {
+        number: u32,
+        socket: std::path::PathBuf,
+        listener: std::os::unix::net::UnixListener,
+        dir: std::path::PathBuf,
+    }
+
+    const COOKIE: [u8; 16] = *b"r3-01-test-bytes";
+
+    impl StandIn {
+        fn new(tag: u32) -> Self {
+            let number = 9_000 + std::process::id() % 800 + tag;
+            let socket = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{number}"));
+            let _ = std::fs::create_dir_all("/tmp/.X11-unix");
+            let _ = std::fs::remove_file(&socket);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).expect("listen");
+            listener.set_nonblocking(true).expect("non-blocking");
+            let dir = std::env::temp_dir().join(format!("arcen-x11-text-{number}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch");
+            Self {
+                number,
+                socket,
+                listener,
+                dir,
+            }
+        }
+
+        /// Writes the authority file with `mode` and returns the target
+        /// naming `path` (the file itself, or a link to it).
+        fn target(&self, mode: u32, link: bool) -> SessionDisplay {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut entry = 256_u16.to_be_bytes().to_vec();
+            let number = self.number.to_string();
+            for field in [
+                b"pier".as_slice(),
+                number.as_bytes(),
+                b"MIT-MAGIC-COOKIE-1",
+                &COOKIE,
+            ] {
+                entry.extend(u16::try_from(field.len()).unwrap().to_be_bytes());
+                entry.extend(field);
+            }
+            let file = self.dir.join("Xauthority");
+            std::fs::write(&file, entry).expect("authority");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("mode");
+            let named = if link {
+                let link = self.dir.join("Xauthority.link");
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(&file, &link).expect("link");
+                link
+            } else {
+                file
+            };
+            SessionDisplay {
+                display: format!(":{}", self.number),
+                number: self.number,
+                xauthority: named,
+                uid: Some(nix::unistd::geteuid().as_raw()),
+            }
+        }
+
+        /// Runs `attempt` against this stand-in and returns the cookie the
+        /// stand-in was presented, if a connection reached it at all; the
+        /// stand-in then hangs up, so an attempt never waits for an answer.
+        fn presented(
+            &self,
+            attempt: impl FnOnce() -> Result<(), String> + Send + 'static,
+        ) -> Option<Vec<u8>> {
+            let client = std::thread::spawn(attempt);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let presented = loop {
+                match self.listener.accept() {
+                    Ok((mut server, _)) => {
+                        server.set_nonblocking(false).expect("blocking");
+                        server
+                            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                            .expect("timeout");
+                        // The setup request: a 12-byte header, the padded
+                        // authorization name, then its data.
+                        let mut request = vec![0_u8; 12 + 20 + 16];
+                        let read = std::io::Read::read_exact(&mut server, &mut request);
+                        break Some(
+                            read.map_or_else(|_| Vec::new(), |()| request[32..48].to_vec()),
+                        );
+                    }
+                    Err(_) if client.is_finished() => break None,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break None,
+                }
+            };
+            assert!(
+                client.join().expect("attempt").is_err(),
+                "the stand-in never answers"
+            );
+            presented
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.socket);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// R3-01 (#713): committed text and input teardown open the session's
+    /// X server through the proving connector. An authority file anyone
+    /// may write, or a link put where the file was, is refused before any
+    /// connection is made, so its cookie reaches no listener; a proved file
+    /// presents its cookie to the proved server.
+    #[test]
+    fn committed_text_sends_a_cookie_only_from_a_proved_file() {
+        let budget = std::time::Duration::from_secs(5);
+        let stand_in = StandIn::new(0);
+        let target = stand_in.target(0o666, false);
+        assert_eq!(
+            stand_in.presented(move || Session::connect(&target).map(|_| ())),
+            None,
+            "committed text sent a world-writable file's cookie"
+        );
+        let target = stand_in.target(0o666, false);
+        assert_eq!(
+            stand_in.presented(move || turn_off_devices(&target, Vec::new(), budget).map(|_| ())),
+            None,
+            "teardown sent a world-writable file's cookie"
+        );
+        let target = stand_in.target(0o600, true);
+        assert_eq!(
+            stand_in.presented(move || Session::connect(&target).map(|_| ())),
+            None,
+            "committed text followed a link to the authority file"
+        );
+        // The proved file reaches the proved server (this test's own user
+        // listens, as the session's own X server would) with its cookie.
+        let target = stand_in.target(0o600, false);
+        assert_eq!(
+            stand_in.presented(move || Session::connect(&target).map(|_| ())),
+            Some(COOKIE.to_vec())
+        );
+    }
 
     fn set(keysyms: &mut [u32], per: u8, keycode: usize, syms: &[u32]) {
         for (index, sym) in syms.iter().enumerate() {
@@ -1489,32 +1577,5 @@ mod tests {
         assert_eq!(pinned.pin_plan(183), PinPlan::Nothing);
         assert_eq!(map.pin_plan(30), PinPlan::Nothing);
         assert_eq!(map.pin_plan(127), PinPlan::Nothing);
-    }
-
-    #[test]
-    fn the_xauthority_cookie_is_found_by_family_address_and_display() {
-        use x11rb::reexports::x11rb_protocol::xauth::Family;
-        fn entry(family: u16, address: &[u8], number: &[u8], name: &[u8], data: &[u8]) -> Vec<u8> {
-            let mut out = family.to_be_bytes().to_vec();
-            for field in [address, number, name, data] {
-                out.extend(u16::try_from(field.len()).unwrap().to_be_bytes());
-                out.extend(field);
-            }
-            out
-        }
-        let mut file = entry(256, b"other-host", b"1", b"MIT-MAGIC-COOKIE-1", b"wrong");
-        file.extend(entry(256, b"pier", b"2", b"XDM-AUTHORIZATION-1", b"skip"));
-        file.extend(entry(256, b"pier", b"2", b"MIT-MAGIC-COOKIE-1", b"right"));
-        assert_eq!(
-            cookie_for(&file, Family::LOCAL, b"pier", 2),
-            Some((b"MIT-MAGIC-COOKIE-1".to_vec(), b"right".to_vec()))
-        );
-        assert_eq!(cookie_for(&file, Family::LOCAL, b"pier", 3), None);
-        let wild = entry(65535, b"", b"", b"MIT-MAGIC-COOKIE-1", b"any");
-        assert_eq!(
-            cookie_for(&wild, Family::LOCAL, b"pier", 7).map(|(_, data)| data),
-            Some(b"any".to_vec())
-        );
-        assert_eq!(cookie_for(&[0, 1, 0], Family::LOCAL, b"pier", 0), None);
     }
 }

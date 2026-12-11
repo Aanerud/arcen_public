@@ -5,8 +5,9 @@
 """Shared Adoption Index (SAI): a trend of how much each product builds on shared/.
 
 Informational only. It counts dependencies and references, not correctness,
-so it is never a gate: the enforced rules live in check_shared_contracts.py
-(and the earned-differences ledger it checks).
+so the score is never a gate: the enforced rules live in
+check_shared_contracts.py (and the earned-differences ledger it checks). Only
+the shape of the published history is checked (one row per release).
 
 Components (0-100 each):
   breadth   (20%) declared arcen-* shared dependencies / shared crates that
@@ -32,8 +33,15 @@ product's code; it is a drift signal and is not part of the score.
 v1 (``--v1``) is the original whole-file, raw-text index, kept so earlier
 numbers stay reproducible.
 
-Usage: shared_adoption_index.py [ROOT] [--v1] [--record]
+Usage: shared_adoption_index.py [ROOT] [--v1] [--record | --check-record]
   --record appends a dated v2 row to docs/architecture/shared-adoption-history.md
+           for the workspace VERSION; it refuses a VERSION that already has one
+  --check-record (read only) fails when the history repeats a version, or when
+           the current VERSION is released (a dated CHANGELOG.md heading) and
+           has no row
+
+The history is one row per release, recorded in release preparation; a
+measurement between releases belongs in docs/architecture/shared-roadmap.md.
 """
 
 from __future__ import annotations
@@ -42,6 +50,7 @@ import argparse
 import datetime
 import os
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -290,7 +299,7 @@ def print_table(root: Path, v1: bool = False) -> None:
 
 HISTORY_HEADER = """# Shared adoption history
 
-<!-- One row per `python3 scripts/shared_adoption_index.py --record`. -->
+<!-- One row per release: `python3 scripts/shared_adoption_index.py --record` in release preparation. -->
 
 Each product cell is `SAI v2 · dup%`: the Shared Adoption Index (0–100,
 higher means more of the product is built on `shared/`) and the share of the
@@ -305,12 +314,141 @@ lines shared by the Linux and Windows Piers. How each number is computed is docu
 """
 
 
-def record(root: Path) -> str:
-    rows, clones = measure_all_v2(root)
+CHANGELOG_PATH = "CHANGELOG.md"
+_TABLE_ROW = re.compile(r"^\s*\|(.*)\|\s*$")
+_SEPARATOR_CELL = re.compile(r"^:?-+:?$")
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# A release version, with an optional published rebuild: "0.20.8 build 2"
+# (tag v0.20.8-build2) re-issued every 0.20.8 download, so it is its own
+# release and keeps its own row. Pre-release tags (-rc1) never get a row.
+_VERSION = re.compile(r"^(\d+\.\d+\.\d+)(?:(?:\s+|-)build\s*(\d+))?$", re.IGNORECASE)
+# "## [0.23.2] — 2026-12-06", "## [0.23.2] - 2026-12-06" or "## [0.23.2] 2026-12-06";
+# an undated heading ("not published") is not a release.
+_RELEASE_HEADING = re.compile(
+    r"^\s{0,3}##\s+\[([^\]]+)\]\s*(?:[—–-]\s*)?(\d{4}-\d{2}-\d{2})\b", re.MULTILINE
+)
+
+
+class HistoryError(Exception):
+    """The adoption history would not stay one row per release."""
+
+
+def release_key(version: str) -> str | None:
+    """One spelling per release: trimmed, no leading ``v``, a rebuild as ``X.Y.Z build N``."""
+    text = version.strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    match = _VERSION.match(text)
+    if match is None:
+        return None
+    base, rebuild = match.groups()
+    return f"{base} build {int(rebuild)}" if rebuild else base
+
+
+def history_rows(history: str) -> tuple[list[tuple[int, str]], list[str]]:
+    """Every data row of the history table as (line, release key), and the malformed rows.
+
+    Every table row counts, however its cells are spelled; only the header
+    (first cell "Date") and the separator row are skipped.
+    """
+    rows: list[tuple[int, str]] = []
+    errors: list[str] = []
+    for number, line in enumerate(history.splitlines(), start=1):
+        match = _TABLE_ROW.match(line)
+        if match is None:
+            continue
+        cells = [cell.strip() for cell in match.group(1).split("|")]
+        if cells[0].lower() == "date" or all(_SEPARATOR_CELL.match(cell) for cell in cells):
+            continue
+        where = f"{HISTORY_PATH}:{number}"
+        if len(cells) < 2:
+            errors.append(f"{where}: a history row needs a date and a version")
+            continue
+        date, version = cells[0], cells[1]
+        valid_date = bool(_ISO_DATE.match(date))
+        if valid_date:
+            try:
+                datetime.date.fromisoformat(date)
+            except ValueError:
+                valid_date = False
+        if not valid_date:
+            errors.append(f"{where}: date {date!r} is not an ISO date (YYYY-MM-DD)")
+        key = release_key(version)
+        if key is None:
+            errors.append(f"{where}: version {version!r} is not a release version")
+            continue
+        rows.append((number, key))
+    return rows, errors
+
+
+def history_versions(history: str) -> list[str]:
+    """The release key of each data row, in order."""
+    return [key for _, key in history_rows(history)[0]]
+
+
+def released_versions(changelog: str) -> set[str]:
+    """Release keys with a dated ``## [X.Y.Z] — YYYY-MM-DD`` CHANGELOG heading."""
+    keys = (release_key(version) for version, _ in _RELEASE_HEADING.findall(changelog))
+    return {key for key in keys if key is not None}
+
+
+def check_record_text(history: str, version: str, changelog: str) -> list[str]:
+    """Why the history is not one row per release; empty when it is."""
+    rows, errors = history_rows(history)
+    lines: dict[str, list[int]] = {}
+    for number, key in rows:
+        lines.setdefault(key, []).append(number)
+    for key, numbers in lines.items():
+        if len(numbers) > 1:
+            errors.append(
+                f"{HISTORY_PATH}: version {key} has {len(numbers)} rows (lines "
+                f"{', '.join(map(str, numbers))}); the history is one row per release, and a "
+                "measurement between releases belongs in the shared roadmap"
+            )
+    current = release_key(version)
+    if current is not None and current in released_versions(changelog) and current not in lines:
+        errors.append(
+            f"{HISTORY_PATH}: released version {current} has no row; record it once with "
+            "`python3 scripts/shared_adoption_index.py --record` in release preparation"
+        )
+    return errors
+
+
+def ensure_recordable(history: str, version: str) -> None:
+    """Refuse a second row for ``version`` (however the existing row spells it)."""
+    key = release_key(version)
+    if key is None:
+        raise HistoryError(f"VERSION {version!r} is not a release version; nothing is recorded")
+    if key in history_versions(history):
+        raise HistoryError(
+            f"{HISTORY_PATH} already has a row for version {key}; the history is one row "
+            "per release. Record a measurement between releases in "
+            "docs/architecture/shared-roadmap.md instead."
+        )
+
+
+def _read(path: Path) -> str:
+    return path.read_text() if path.is_file() else ""
+
+
+def workspace_version(root: Path) -> str:
     # The workspace version, not a commit: the history is published, and an
     # internal commit hash means nothing outside this repository.
     version_file = root / "VERSION"
-    version = version_file.read_text().strip() if version_file.is_file() else "unknown"
+    return version_file.read_text().strip() if version_file.is_file() else "unknown"
+
+
+def check_record(root: Path) -> list[str]:
+    """Read-only: the history is one row per release, and the current release has its row."""
+    return check_record_text(
+        _read(root / HISTORY_PATH), workspace_version(root), _read(root / CHANGELOG_PATH)
+    )
+
+
+def record(root: Path) -> str:
+    version = workspace_version(root)
+    ensure_recordable(_read(root / HISTORY_PATH), version)
+    rows, clones = measure_all_v2(root)
     cells = [
         f"{rows[p]['score']:.0f} · {rows[p]['duplicated_share']:.1f} %" if p in rows else "—"
         for p in HISTORY_PRODUCTS
@@ -337,8 +475,27 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("root", nargs="?", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--v1", action="store_true", help="the original whole-file index")
-    parser.add_argument("--record", action="store_true", help=f"append a dated v2 row to {HISTORY_PATH}")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--record", action="store_true", help=f"append this release's v2 row to {HISTORY_PATH}")
+    mode.add_argument(
+        "--check-record",
+        action="store_true",
+        help=f"read only: fail on a repeated version in {HISTORY_PATH} or a released version without a row",
+    )
     args = parser.parse_args()
+    if args.check_record:
+        errors = check_record(args.root)
+        for error in errors:
+            print(f"FAIL {error}", file=sys.stderr)
+        if errors:
+            sys.exit(1)
+        print("adoption history: one row per release")
+        return
+    if args.record:
+        try:
+            ensure_recordable(_read(args.root / HISTORY_PATH), workspace_version(args.root))
+        except HistoryError as error:
+            sys.exit(f"shared_adoption_index: {error}")
     print_table(args.root, v1=args.v1)
     if args.record:
         print(f"recorded: {record(args.root)}", end="")

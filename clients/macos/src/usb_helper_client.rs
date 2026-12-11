@@ -9,9 +9,12 @@
 //! with the host, so this boundary adds no second wire format. See
 //! `docs/adr/0011-macos-privileged-usb-helper.md`.
 
-use arcen_deck_core::runtime::usb_component::{open_component, ComponentClient};
+use arcen_deck_core::runtime::usb_component::{
+    open_component_proving, ComponentClient, ComponentProver,
+};
 use arcen_usb_bridge::component_ipc::{
-    encode_frame, read_query_answer, CaptureRequest, ComponentInfo, QUERY_WAIT, TAG_QUERY,
+    encode_frame, read_query_answer, CaptureRequest, ComponentInfo, PROOF_MACH_MESSAGE_ID,
+    PROOF_MACH_SERVICE, PROOF_NONCE_BYTES, QUERY_WAIT, TAG_QUERY,
 };
 use tokio::net::UnixStream;
 
@@ -70,7 +73,69 @@ fn check_helper_peer(uid: std::io::Result<u32>, path: &str) -> Result<(), String
 /// `in use:` refusal keeps its prefix), or the handshake frame is
 /// malformed.
 pub async fn connect(path: &str, request: &CaptureRequest) -> Result<HelperClient, String> {
-    open_component(|| verified(path), PEER, request).await
+    let prover: ComponentProver = std::sync::Arc::new(prove_identity);
+    open_component_proving(|| verified(path), PEER, request, Some(prover)).await
+}
+
+/// Proves this Deck to the helper for `nonce` (#712 R5-09): sends it in a
+/// Mach message to the helper's service, whose kernel-written audit trailer
+/// tells the helper which signed program sent it. The helper answers on
+/// the socket (the hello, or a refusal).
+fn prove_identity(nonce: [u8; PROOF_NONCE_BYTES]) -> Result<(), String> {
+    use mach2::bootstrap::{bootstrap_look_up, bootstrap_port};
+    use mach2::message::{
+        mach_msg, mach_msg_header_t, MACH_MSGH_BITS, MACH_MSG_SUCCESS, MACH_MSG_TYPE_COPY_SEND,
+        MACH_SEND_MSG, MACH_SEND_TIMEOUT,
+    };
+    use mach2::port::{mach_port_t, MACH_PORT_NULL};
+
+    #[repr(C)]
+    struct Proof {
+        header: mach_msg_header_t,
+        nonce: [u8; PROOF_NONCE_BYTES],
+    }
+
+    let service = std::ffi::CString::new(PROOF_MACH_SERVICE).map_err(|error| error.to_string())?;
+    let mut port: mach_port_t = MACH_PORT_NULL;
+    // SAFETY: `bootstrap_port` comes from libSystem; `service` is a C string
+    // and `port` receives a send right.
+    let status = unsafe { bootstrap_look_up(bootstrap_port, service.as_ptr(), &raw mut port) };
+    if status != 0 || port == MACH_PORT_NULL {
+        return Err(format!(
+            "the helper's identity service {PROOF_MACH_SERVICE} is not registered (kern_return {status})"
+        ));
+    }
+    let mut proof = Proof {
+        header: mach_msg_header_t {
+            msgh_bits: MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+            msgh_size: u32::try_from(std::mem::size_of::<Proof>()).unwrap_or(u32::MAX),
+            msgh_remote_port: port,
+            msgh_local_port: MACH_PORT_NULL,
+            msgh_voucher_port: MACH_PORT_NULL,
+            msgh_id: PROOF_MACH_MESSAGE_ID,
+        },
+        nonce,
+    };
+    // SAFETY: `proof` is a fixed-size, initialized, non-complex message whose
+    // destination is the send right just looked up.
+    let sent = unsafe {
+        mach_msg(
+            &raw mut proof.header,
+            MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+            proof.header.msgh_size,
+            0,
+            MACH_PORT_NULL,
+            500,
+            MACH_PORT_NULL,
+        )
+    };
+    // SAFETY: `port` is the send right this function owns; COPY_SEND left it.
+    unsafe { mach2::mach_port::mach_port_deallocate(mach2::traps::mach_task_self(), port) };
+    if sent == MACH_MSG_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("send the identity proof: mach_msg {sent:#x}"))
+    }
 }
 
 /// The process id of the other end of a Unix socket (`LOCAL_PEERPID`),

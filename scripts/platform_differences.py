@@ -449,17 +449,96 @@ def read_clone_baseline(root: Path) -> dict:
 
 
 def measure_clones(root: Path, window: int) -> dict[str, int]:
+    return _measure_clones(root, window)[0]
+
+
+def _measure_clones(root: Path, window: int) -> tuple[dict[str, int], rust_scan.CloneReport]:
     clones = rust_scan.clone_report(root, CLONE_PRODUCTS, window)
-    return {
+    pairs = {
         _pair_key(a, b): clones.pair_lines(a, b)
         for a, b in itertools.combinations(CLONE_PRODUCTS, 2)
         if clones.pair_lines(a, b)
     }
+    return pairs, clones
+
+
+def _top_file_pairs(clones: rust_scan.CloneReport, key: str, count: int = 3) -> str:
+    """The file pairs that share the most cloned lines, to make a failure actionable."""
+    a, b = key.split(" | ")
+    rows = sorted(
+        [*clones.files.get((a, b), []), *((y, x, n) for x, y, n in clones.files.get((b, a), []))],
+        key=lambda row: -row[2],
+    )
+    seen: set[tuple[str, str]] = set()
+    named = []
+    for left, right, lines in rows:
+        if (left, right) in seen:
+            continue
+        seen.add((left, right))
+        named.append(f"{left} ~ {right} ({lines})")
+        if len(named) == count:
+            break
+    return "; ".join(named)
+
+
+def _raised_reasons(baseline: dict) -> dict[str, int]:
+    """Pairs whose raised ceiling a reviewed reason names, with the value it names."""
+    reasons = {}
+    for key, entry in baseline.get("raised", {}).items():
+        if isinstance(entry, dict) and isinstance(entry.get("to"), int) and str(entry.get("reason", "")).strip():
+            reasons[key] = entry["to"]
+    return reasons
+
+
+def check_clone_baseline_edit(base: dict, head: dict, report: Report) -> None:
+    """A change to the clone baseline may lower ceilings, never raise one, widen
+    the window or drop a recorded pair, unless the head names the pair under
+    ``[raised]`` with the exact new value and a reason (reviewed with it)."""
+    base_window, head_window = int(base.get("window", 12)), int(head.get("window", 12))
+    if head_window > base_window:
+        report.failures.append(
+            f"clones: {CLONE_BASELINE_PATH} widens the window from {base_window} to "
+            f"{head_window}; a scanner policy change is reviewed on its own"
+        )
+    raised = _raised_reasons(head)
+    before, after = base.get("pairs", {}), head.get("pairs", {})
+    for key in sorted(set(before) | set(after)):
+        then, now = int(before.get(key, 0)), int(after.get(key, 0))
+        if now > then and raised.get(key) != now:
+            report.failures.append(
+                f"clones: {CLONE_BASELINE_PATH} raises {key} from {then} to {now}; name it under "
+                f'[raised] as "{key}" = {{ to = {now}, reason = "..." }} for review, or move the '
+                "copied logic to shared/"
+            )
+
+
+def read_clone_baseline_at(root: Path, revision: str) -> dict | None:
+    """The clone baseline at ``revision`` (its merge base with HEAD), or None."""
+    import subprocess  # noqa: PLC0415
+
+    try:
+        base = subprocess.run(
+            ["git", "merge-base", revision, "HEAD"],
+            cwd=root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        text = subprocess.run(
+            ["git", "show", f"{base}:{CLONE_BASELINE_PATH}"],
+            cwd=root, check=True, capture_output=True, text=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return tomllib.loads(text)
 
 
 def write_clone_baseline(root: Path, report: Report) -> None:
-    window = int(read_clone_baseline(root).get("window", 12))
+    previous = read_clone_baseline(root)
+    window = int(previous.get("window", 12))
     pairs = measure_clones(root, window)
+    raised = {
+        key: entry
+        for key, entry in previous.get("raised", {}).items()
+        if key in pairs and isinstance(entry, dict) and entry.get("to") == pairs[key]
+    }
     lines = [
         "# SPDX-" + "License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception",
         "# Copyright (C) 2026 TUTTIFRUTTI AS",
@@ -476,6 +555,16 @@ def write_clone_baseline(root: Path, report: Report) -> None:
         *(f'"{key}" = {value}' for key, value in sorted(pairs.items())),
         "",
     ]
+    if raised:
+        lines += [
+            "# A reviewed raise: the pair, the value it was raised to and why.",
+            "[raised]",
+            *(
+                f'"{key}" = {{ to = {entry["to"]}, reason = {json.dumps(str(entry["reason"]))} }}'
+                for key, entry in sorted(raised.items())
+            ),
+            "",
+        ]
     (root / CLONE_BASELINE_PATH).write_text("\n".join(lines))
     report.notes.append(f"clone baseline written: {len(pairs)} pairs")
 
@@ -483,13 +572,14 @@ def write_clone_baseline(root: Path, report: Report) -> None:
 def check_clones(root: Path, report: Report) -> None:
     baseline = read_clone_baseline(root)
     recorded = baseline.get("pairs", {})
-    current = measure_clones(root, int(baseline.get("window", 12)))
+    current, clones = _measure_clones(root, int(baseline.get("window", 12)))
     for key in sorted(set(current) | set(recorded)):
         now, then = current.get(key, 0), int(recorded.get(key, 0))
         if now > then:
             report.failures.append(
                 f"clones: {key} share {now} cloned lines, more than the baseline {then} in "
-                f"{CLONE_BASELINE_PATH}. Move the copied logic to shared/ instead of copying it."
+                f"{CLONE_BASELINE_PATH}. Move the copied logic to shared/ instead of copying it. "
+                f"Largest file pairs: {_top_file_pairs(clones, key)}"
             )
         elif now < then:
             report.notes.append(

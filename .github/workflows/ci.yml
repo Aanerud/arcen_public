@@ -63,6 +63,20 @@ jobs:
       - name: Refuse documentation edits that destroy content
         run: bash scripts/review/doc-guard.sh "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
+  change-budget:
+    name: Earned differences (change budget)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The change fits its class (AGENTS.md, Earned differences)
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: python3 scripts/ci/check-fix-budget.py --base "origin/$BASE_REF" --head HEAD --branch "$BRANCH"
+
   shared:
     name: Shared crates
     runs-on: ubuntu-latest
@@ -80,6 +94,7 @@ jobs:
           python3 -m unittest scripts/test_operations_references.py
           python3 -m unittest scripts/test_driver_source_manifest.py
           python3 -m unittest scripts/test_publication_allowlist.py
+          python3 -m unittest scripts/test_check_fix_budget.py
           python3 scripts/check_shared_contracts.py --verbose
           bash scripts/ci/check-workspace-boundaries.sh
       - name: macOS packaging script tests
@@ -119,6 +134,10 @@ jobs:
         run: cargo clippy --locked -p arcen-deck-core -p arcen-identity -p arcen-input -p arcen-media -p arcen-observability -p arcen-outputs -p arcen-protocol -p arcen-session -p arcen-telemetry -p arcen-transport -p arcen-usb-bridge -p arcen-cp-ipc -p arcen-keel -- -D warnings
       - name: Test optional QUIC adapter
         run: cargo test --locked -p arcen-transport --features quic
+      - name: Test and lint the shared direct-resume authority
+        run: |
+          cargo test --locked -p arcen-session --features resume-registry
+          cargo clippy --locked -p arcen-session --features resume-registry --all-targets -- -D warnings
       - name: Test and lint the optional certificate issuer
         run: |
           cargo test --locked -p arcen-transport --features issuer

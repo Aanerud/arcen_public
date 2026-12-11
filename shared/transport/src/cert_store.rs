@@ -14,6 +14,7 @@
 //! Where the directory is, and how files are written into it (modes, ACLs,
 //! atomic publication), belong to each platform.
 
+use std::io::{Error, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::cert_marker::{self, LegacyArcenEvidence, OwnershipMarker};
@@ -34,6 +35,9 @@ pub const SPKI_PIN_FILE: &str = "host.spki-sha256";
 pub const VALIDITY_DAYS: i64 = 825;
 /// How close to expiry a certificate is due for renewal.
 pub const RENEW_WITHIN_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// Largest ownership-marker or pin file [`inspect`] reads. What Arcen writes
+/// is about two hundred bytes.
+pub const MAX_PIN_TEXT_BYTES: u64 = 4 * 1024;
 
 /// The managed files in one directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +98,11 @@ pub struct InspectContext<'a> {
 ///
 /// # Errors
 ///
-/// Returns the read error when a certificate is present but cannot be read:
-/// a decision about material nobody can inspect would be a guess.
+/// Returns the read error when a certificate, marker or pin file is present
+/// but cannot be read, is not a regular file, or is larger than its limit
+/// ([`crate::host_material::MAX_CERTIFICATE_PEM_BYTES`],
+/// [`MAX_PIN_TEXT_BYTES`]): a decision about material nobody can inspect
+/// would be a guess.
 pub fn inspect(
     paths: &MaterialPaths,
     now_epoch_secs: u64,
@@ -111,13 +118,17 @@ pub fn inspect(
     }
 
     let certificate_bytes = if certificate_present {
-        Some(std::fs::read(&paths.certificate)?)
+        Some(read_capped(
+            &paths.certificate,
+            crate::host_material::MAX_CERTIFICATE_PEM_BYTES,
+        )?)
     } else {
         None
     };
     let ownership = certificate_bytes
         .as_deref()
-        .map(|bytes| ownership(paths, bytes));
+        .map(|bytes| checked_ownership(paths, bytes))
+        .transpose()?;
     let now = i64::try_from(now_epoch_secs).unwrap_or(i64::MAX);
     let (certificate_valid, expiring_or_expired) = certificate_bytes
         .as_deref()
@@ -136,13 +147,79 @@ pub fn inspect(
         certificate_valid,
         expiring_or_expired,
         stale_staging_present: context.stale_staging_present,
-        legacy_arcen_self_signed: certificate_bytes.as_deref().is_some_and(|bytes| {
-            cert_marker::is_legacy_arcen_self_signed_pem(
+        legacy_arcen_self_signed: match certificate_bytes.as_deref() {
+            Some(bytes) => cert_marker::is_legacy_arcen_self_signed_pem(
                 bytes,
-                legacy_evidence(paths, bytes, context.machine_sans),
-            )
-        }),
+                legacy_evidence(paths, bytes, context.machine_sans)?,
+            ),
+            None => false,
+        },
     })
+}
+
+/// Reads a whole file of at most `maximum` bytes, refusing anything that is
+/// not a regular file or is larger.
+fn read_capped(path: &Path, maximum: u64) -> std::io::Result<Vec<u8>> {
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    // Opening a FIFO would wait for a writer; refuse it before the open.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("{name} is not a regular file"),
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    let oversized = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("{name} exceeds the {maximum}-byte limit"),
+        )
+    };
+    if !metadata.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("{name} is not a regular file"),
+        ));
+    }
+    if metadata.len() > maximum {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(maximum + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > maximum {
+        return Err(oversized());
+    }
+    Ok(bytes)
+}
+
+/// [`read_capped`] for a pin or marker file that may be absent.
+fn read_pin_text(path: &Path) -> std::io::Result<Option<String>> {
+    match read_capped(path, MAX_PIN_TEXT_BYTES) {
+        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`ownership`], with a marker that cannot be read reported as an error.
+fn checked_ownership(
+    paths: &MaterialPaths,
+    certificate_pem: &[u8],
+) -> std::io::Result<MaterialOwnership> {
+    if !paths.marker.exists() {
+        return Ok(MaterialOwnership::Foreign);
+    }
+    let recorded = read_pin_text(&paths.marker)?;
+    Ok(
+        if marker_text_matches(recorded.as_deref(), certificate_pem) {
+            MaterialOwnership::Owned
+        } else {
+            MaterialOwnership::Ambiguous
+        },
+    )
 }
 
 /// Who owns the certificate on disk: marked by Arcen, unmarked, or marked
@@ -162,10 +239,17 @@ pub fn ownership(paths: &MaterialPaths, certificate_pem: &[u8]) -> MaterialOwner
 /// match, so a marker left behind under a replaced certificate does not.
 #[must_use]
 pub fn marker_matches(paths: &MaterialPaths, certificate_pem: &[u8]) -> bool {
-    let Ok(recorded) = std::fs::read_to_string(&paths.marker) else {
+    marker_text_matches(
+        read_pin_text(&paths.marker).ok().flatten().as_deref(),
+        certificate_pem,
+    )
+}
+
+fn marker_text_matches(recorded: Option<&str>, certificate_pem: &[u8]) -> bool {
+    let Some(recorded) = recorded else {
         return false;
     };
-    let Ok(marker) = OwnershipMarker::parse(&recorded) else {
+    let Ok(marker) = OwnershipMarker::parse(recorded) else {
         return false;
     };
     let Some(pins) = cert_marker::pins_from_pem(certificate_pem) else {
@@ -178,19 +262,18 @@ fn legacy_evidence(
     paths: &MaterialPaths,
     certificate_pem: &[u8],
     machine_sans: Option<&[String]>,
-) -> LegacyArcenEvidence {
-    let companion_pins_match = std::fs::read_to_string(&paths.certificate_pin)
-        .ok()
-        .zip(std::fs::read_to_string(&paths.spki_pin).ok())
+) -> std::io::Result<LegacyArcenEvidence> {
+    let companion_pins_match = read_pin_text(&paths.certificate_pin)?
+        .zip(read_pin_text(&paths.spki_pin)?)
         .is_some_and(|(certificate_pin, spki_pin)| {
             cert_marker::companion_pins_match_pem(certificate_pem, &certificate_pin, &spki_pin)
         });
-    LegacyArcenEvidence {
+    Ok(LegacyArcenEvidence {
         arcen_tls_directory: true,
         companion_pins_match,
         machine_sans_match: machine_sans
             .is_some_and(|names| cert_marker::subject_alt_names_match_pem(certificate_pem, names)),
-    }
+    })
 }
 
 /// The text of the three files written beside an issued certificate.
@@ -377,6 +460,53 @@ mod tests {
     }
 
     #[test]
+    fn inspect_refuses_oversized_or_irregular_material_instead_of_guessing() {
+        let directory = scratch("bounded");
+        let paths = MaterialPaths::in_directory(&directory);
+        let (certificate, key) = issue(&["pier.example.internal"]);
+        std::fs::write(&paths.key, &key).expect("key");
+
+        let mut huge = certificate.clone().into_bytes();
+        huge.resize(
+            usize::try_from(crate::host_material::MAX_CERTIFICATE_PEM_BYTES).expect("limit") + 1,
+            b'\n',
+        );
+        std::fs::write(&paths.certificate, &huge).expect("oversized certificate");
+        let error = inspect(&paths, JUNE_2026, InspectContext::default())
+            .expect_err("an oversized certificate is not inspected");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(CERTIFICATE_FILE));
+
+        std::fs::write(&paths.certificate, &certificate).expect("certificate");
+        let files = PinFiles::for_certificate(certificate.as_bytes()).expect("pins");
+        for (path, text) in files.files(&paths) {
+            std::fs::write(path, text).expect("pin file");
+        }
+        let padded = format!(
+            "{}{}",
+            files.marker,
+            " ".repeat(usize::try_from(MAX_PIN_TEXT_BYTES).expect("limit"))
+        );
+        std::fs::write(&paths.marker, padded).expect("oversized marker");
+        let error = inspect(&paths, JUNE_2026, InspectContext::default())
+            .expect_err("an oversized marker is an error, not a lost ownership claim");
+        assert!(error.to_string().contains(MARKER_FILE));
+        assert!(!marker_matches(&paths, certificate.as_bytes()));
+
+        std::fs::write(&paths.marker, &files.marker).expect("marker");
+        std::fs::remove_file(&paths.spki_pin).expect("remove pin");
+        std::fs::create_dir(&paths.spki_pin).expect("directory in place of a pin");
+        let error = inspect(&paths, JUNE_2026, InspectContext::default())
+            .expect_err("a pin that is not a regular file is an error");
+        assert!(error.to_string().contains(SPKI_PIN_FILE));
+
+        std::fs::remove_dir(&paths.spki_pin).expect("remove directory");
+        let state = inspect(&paths, JUNE_2026, InspectContext::default()).expect("inspect");
+        assert_eq!(state.ownership, Some(MaterialOwnership::Owned));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn machine_names_are_legacy_evidence_only_when_given() {
         let directory = scratch("machine");
         let paths = MaterialPaths::in_directory(&directory);
@@ -387,9 +517,14 @@ mod tests {
             "DNS:pier.example.internal".to_owned(),
             "IP:203.0.113.7".to_owned(),
         ];
-        let evidence = legacy_evidence(&paths, certificate.as_bytes(), Some(&names));
+        let evidence =
+            legacy_evidence(&paths, certificate.as_bytes(), Some(&names)).expect("evidence");
         assert!(evidence.machine_sans_match);
-        assert!(!legacy_evidence(&paths, certificate.as_bytes(), None).machine_sans_match);
+        assert!(
+            !legacy_evidence(&paths, certificate.as_bytes(), None)
+                .expect("evidence")
+                .machine_sans_match
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

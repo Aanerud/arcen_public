@@ -1803,11 +1803,12 @@ fn linux_firmware_fingerprint(
         .trim()
         .parse::<u8>()
         .map_err(|_| DesksideRefusalReason::UnknownEvidence.to_string())?;
-    if chassis_type <= 2
-        || invalid_firmware_fact(system_vendor)
-        || invalid_firmware_fact(product_name)
-        || invalid_firmware_fact(chassis_vendor)
-    {
+    if !arcen_session::deskside::firmware_identity_is_physical(
+        system_vendor,
+        product_name,
+        chassis_vendor,
+        chassis_type,
+    ) {
         return refuse(DesksideRefusalReason::VirtualEvidence);
     }
     Ok(sha256_hex(
@@ -1820,26 +1821,6 @@ fn linux_firmware_fingerprint(
         )
         .as_bytes(),
     ))
-}
-
-fn invalid_firmware_fact(value: &str) -> bool {
-    const MARKERS: [&str; 13] = [
-        "QEMU",
-        "KVM",
-        "VMWARE",
-        "VIRTUALBOX",
-        "XEN",
-        "HYPER-V",
-        "PARALLELS",
-        "BOCHS",
-        "TO BE FILLED",
-        "DEFAULT STRING",
-        "SYSTEM PRODUCT",
-        "UNKNOWN",
-        "NONE",
-    ];
-    let value = value.trim().to_ascii_uppercase();
-    value.is_empty() || MARKERS.iter().any(|marker| value.contains(marker))
 }
 
 #[cfg(target_os = "linux")]

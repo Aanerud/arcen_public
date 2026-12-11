@@ -3,7 +3,7 @@
 
 use std::fmt::{Display, Formatter};
 
-use arcen_protocol::messages::VideoSelectionIntent;
+use arcen_protocol::messages::{ClientHelloMsg, QualitySettings, VideoSelectionIntent};
 
 use crate::{
     BitDepth, ChromaSubsampling, CodecSet, ColorMatrix, ColorRange, EncodeIntent, VideoCodec,
@@ -189,6 +189,59 @@ pub fn resolve_client_color_request_with_matrix_caps(
         matrix => matrix,
     };
     (bit_depth, color_range, color_matrix)
+}
+
+/// What a Deck asks for on the three colour axes in its `quality_settings`,
+/// each parsed once: `None` for no preference, or for a token this build
+/// does not know (the caller logs that from these same values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityColourPreference {
+    pub bit_depth: Option<BitDepth>,
+    pub color_range: Option<ColorRange>,
+    pub color_matrix: Option<ColorMatrix>,
+}
+
+impl QualityColourPreference {
+    /// The preference a `quality_settings` states.
+    #[must_use]
+    pub fn from_quality(quality: &QualitySettings) -> Self {
+        Self {
+            bit_depth: BitDepth::from_token(&quality.bit_depth),
+            color_range: ColorRange::from_token(&quality.color_range),
+            color_matrix: ColorMatrix::from_token(&quality.color_matrix),
+        }
+    }
+}
+
+/// The depth, range and matrix a Pier serves for a `quality_settings`
+/// preference (#633 C): the operator's policy and ceiling first, then the
+/// absolute cross-check against every decode capability the Deck claimed
+/// in its `client_hello` (Main 10/12, full range, identity, BT.601 and
+/// BT.2020 NCL matrices). It never grants more than the Deck can decode.
+#[must_use]
+pub fn resolve_quality_colour(
+    policy: ColorPolicy,
+    ceiling: ColorCeiling,
+    preference: QualityColourPreference,
+    hello: &ClientHelloMsg,
+) -> (BitDepth, ColorRange, ColorMatrix) {
+    resolve_client_color_request_with_matrix_caps(
+        policy,
+        ceiling,
+        ClientColorRequest {
+            bit_depth: preference.bit_depth,
+            color_range: preference.color_range,
+            color_matrix: preference.color_matrix,
+            supports_main10: hello.supports_main10,
+            supports_main12: hello.supports_main12,
+            supports_full_range: hello.supports_full_range,
+            supports_identity_matrix: hello.supports_identity_matrix,
+        },
+        ColorMatrixCapabilities {
+            bt601: hello.supports_bt601_matrix,
+            bt2020_ncl: hello.supports_bt2020_ncl_matrix,
+        },
+    )
 }
 
 #[must_use]
@@ -608,6 +661,312 @@ pub fn resolve_host_initial_video_with_supported_codecs(
 mod tests {
     use super::*;
     use crate::{ChromaSubsampling, ColorPrimaries, TransferCharacteristics};
+
+    /// The resolver's policy precedence and absolute client cross-check,
+    /// once for every Pier (#633 C; these cases were copied in both the
+    /// Linux and Windows Pier suites).
+    mod client_colour {
+        use super::*;
+
+        /// An elevated ceiling distinct on every axis from the conservative
+        /// baseline, so a test asserting "the ceiling was served" cannot be
+        /// confused with "the baseline was served".
+        fn elevated_ceiling() -> ColorCeiling {
+            ColorCeiling {
+                bit_depth: BitDepth::Ten,
+                color_range: ColorRange::Full,
+                color_matrix: ColorMatrix::Bt2020Ncl,
+            }
+        }
+
+        /// A client that claims every decode capability, so tests about
+        /// policy precedence are not incidentally also testing the
+        /// capability cross-check.
+        fn permissive_client() -> ClientColorRequest {
+            ClientColorRequest {
+                bit_depth: None,
+                color_range: None,
+                color_matrix: None,
+                supports_main10: true,
+                supports_main12: true,
+                supports_full_range: true,
+                supports_identity_matrix: true,
+            }
+        }
+
+        #[test]
+        fn always_on_forces_the_ceiling_regardless_of_a_lesser_client_request() {
+            let request = ClientColorRequest {
+                bit_depth: Some(BitDepth::Eight),
+                color_range: Some(ColorRange::Limited),
+                color_matrix: Some(ColorMatrix::Bt709),
+                ..permissive_client()
+            };
+            assert_eq!(
+                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), request),
+                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
+            );
+        }
+
+        #[test]
+        fn always_off_forces_the_conservative_baseline_regardless_of_a_greater_client_request() {
+            let request = ClientColorRequest {
+                bit_depth: Some(BitDepth::Twelve),
+                color_range: Some(ColorRange::Full),
+                color_matrix: Some(ColorMatrix::Bt2020Ncl),
+                ..permissive_client()
+            };
+            assert_eq!(
+                resolve_client_color_request(ColorPolicy::AlwaysOff, elevated_ceiling(), request),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
+            );
+        }
+
+        #[test]
+        fn default_on_defaults_to_the_ceiling_but_honours_an_explicit_lesser_request() {
+            let no_request = permissive_client();
+            assert_eq!(
+                resolve_client_color_request(
+                    ColorPolicy::DefaultOn,
+                    elevated_ceiling(),
+                    no_request
+                ),
+                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
+            );
+            let explicit_request = ClientColorRequest {
+                bit_depth: Some(BitDepth::Eight),
+                color_range: Some(ColorRange::Limited),
+                color_matrix: Some(ColorMatrix::Bt601),
+                ..permissive_client()
+            };
+            assert_eq!(
+                resolve_client_color_request(
+                    ColorPolicy::DefaultOn,
+                    elevated_ceiling(),
+                    explicit_request
+                ),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt601)
+            );
+        }
+
+        #[test]
+        fn default_off_defaults_conservative_but_lets_a_client_negotiate_up_to_the_ceiling() {
+            let no_request = permissive_client();
+            assert_eq!(
+                resolve_client_color_request(
+                    ColorPolicy::DefaultOff,
+                    elevated_ceiling(),
+                    no_request
+                ),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
+            );
+            let explicit_request = ClientColorRequest {
+                bit_depth: Some(BitDepth::Ten),
+                color_range: Some(ColorRange::Full),
+                color_matrix: Some(ColorMatrix::Bt2020Ncl),
+                ..permissive_client()
+            };
+            assert_eq!(
+                resolve_client_color_request(
+                    ColorPolicy::DefaultOff,
+                    elevated_ceiling(),
+                    explicit_request
+                ),
+                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
+            );
+        }
+
+        #[test]
+        fn client_capability_cross_check_overrides_every_policy_including_always_on() {
+            // `AlwaysOn` would otherwise force the ten-bit/full-range
+            // ceiling, but a client that never claimed either capability in
+            // `client_hello` must not receive them regardless of policy: the
+            // cross-check is an absolute ceiling, not one more policy input.
+            let request = ClientColorRequest {
+                bit_depth: None,
+                color_range: None,
+                color_matrix: None,
+                supports_main10: false,
+                supports_main12: false,
+                supports_full_range: false,
+                supports_identity_matrix: false,
+            };
+            assert_eq!(
+                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), request),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt2020Ncl)
+            );
+        }
+
+        #[test]
+        fn bit_depth_cap_steps_down_one_level_at_a_time_rather_than_collapsing_to_eight() {
+            assert_eq!(
+                cap_bit_depth_to_client(BitDepth::Twelve, true, false),
+                BitDepth::Ten,
+                "no twelve-bit support but ten-bit support must land on ten, not eight"
+            );
+            assert_eq!(
+                cap_bit_depth_to_client(BitDepth::Twelve, false, false),
+                BitDepth::Eight
+            );
+            assert_eq!(
+                cap_bit_depth_to_client(BitDepth::Twelve, true, true),
+                BitDepth::Twelve
+            );
+            assert_eq!(
+                cap_bit_depth_to_client(BitDepth::Ten, false, true),
+                BitDepth::Eight,
+                "supports_main12 alone cannot license ten-bit"
+            );
+        }
+
+        #[test]
+        fn client_capability_cross_check_caps_full_range_and_identity_matrix() {
+            let ceiling = ColorCeiling {
+                bit_depth: BitDepth::Eight,
+                color_range: ColorRange::Full,
+                color_matrix: ColorMatrix::Identity,
+            };
+            let request = ClientColorRequest {
+                bit_depth: None,
+                color_range: None,
+                color_matrix: None,
+                supports_main10: true,
+                supports_main12: true,
+                supports_full_range: false,
+                supports_identity_matrix: false,
+            };
+            assert_eq!(
+                resolve_client_color_request(ColorPolicy::AlwaysOn, ceiling, request),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
+            );
+        }
+
+        #[test]
+        fn unrecognised_token_is_modelled_as_no_preference_and_still_obeys_policy() {
+            // The caller maps an unparsable `quality_settings` token to
+            // `None` (after logging it distinctly) rather than a silent
+            // hardcoded default -- `None` must still flow through the same
+            // policy precedence as a genuinely absent field, not bypass it.
+            let unparsed = ClientColorRequest {
+                bit_depth: None, // stands in for `BitDepth::from_token("garbled")`
+                color_range: None,
+                color_matrix: None,
+                ..permissive_client()
+            };
+            assert_eq!(
+                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), unparsed),
+                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl),
+                "always-on must still force its ceiling for an unrecognised token"
+            );
+            assert_eq!(
+                resolve_client_color_request(ColorPolicy::DefaultOff, elevated_ceiling(), unparsed),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709),
+                "default-off must still fall back to the conservative baseline"
+            );
+        }
+
+        #[test]
+        fn client_with_only_wire_default_colour_fields_reproduces_todays_behaviour() {
+            // A client sending exactly the wire defaults (`"8"`/`"limited"`/
+            // `"bt709"` -- what every client that predates this feature
+            // sends) against an untouched host configuration (`DefaultOff`,
+            // and a ceiling that is itself already the conservative
+            // baseline) must resolve to exactly the pre-existing behaviour.
+            let untouched_ceiling = ColorCeiling {
+                bit_depth: BitDepth::Eight,
+                color_range: ColorRange::Limited,
+                color_matrix: ColorMatrix::Bt709,
+            };
+            let wire_default_request = ClientColorRequest {
+                bit_depth: Some(BitDepth::Eight),
+                color_range: Some(ColorRange::Limited),
+                color_matrix: Some(ColorMatrix::Bt709),
+                supports_main10: false,
+                supports_main12: false,
+                supports_full_range: false,
+                supports_identity_matrix: false,
+            };
+            assert_eq!(
+                resolve_client_color_request(
+                    ColorPolicy::DefaultOff,
+                    untouched_ceiling,
+                    wire_default_request
+                ),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
+            );
+        }
+
+        fn hello(all: bool) -> ClientHelloMsg {
+            ClientHelloMsg {
+                supports_main10: all,
+                supports_main12: all,
+                supports_full_range: all,
+                supports_identity_matrix: all,
+                supports_bt601_matrix: all,
+                supports_bt2020_ncl_matrix: all,
+                ..ClientHelloMsg::default()
+            }
+        }
+
+        /// The adapter reads every one of the six `client_hello` flags and
+        /// the three `quality_settings` tokens, an unknown token as no
+        /// preference.
+        #[test]
+        fn quality_colour_reads_the_preference_and_every_hello_capability() {
+            let mut quality = QualitySettings {
+                bit_depth: "12".to_owned(),
+                color_range: "full".to_owned(),
+                color_matrix: "bt601".to_owned(),
+                ..QualitySettings::default()
+            };
+            let preference = QualityColourPreference::from_quality(&quality);
+            assert_eq!(
+                preference,
+                QualityColourPreference {
+                    bit_depth: Some(BitDepth::Twelve),
+                    color_range: Some(ColorRange::Full),
+                    color_matrix: Some(ColorMatrix::Bt601),
+                }
+            );
+            let ceiling = ColorCeiling {
+                bit_depth: BitDepth::Twelve,
+                color_range: ColorRange::Full,
+                color_matrix: ColorMatrix::Bt2020Ncl,
+            };
+            assert_eq!(
+                resolve_quality_colour(ColorPolicy::DefaultOff, ceiling, preference, &hello(true)),
+                (BitDepth::Twelve, ColorRange::Full, ColorMatrix::Bt601)
+            );
+            assert_eq!(
+                resolve_quality_colour(ColorPolicy::DefaultOff, ceiling, preference, &hello(false)),
+                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
+            );
+            let mut ten_only = hello(false);
+            ten_only.supports_main10 = true;
+            ten_only.supports_bt2020_ncl_matrix = true;
+            assert_eq!(
+                resolve_quality_colour(ColorPolicy::AlwaysOn, ceiling, preference, &ten_only),
+                (BitDepth::Ten, ColorRange::Limited, ColorMatrix::Bt2020Ncl)
+            );
+
+            quality.bit_depth = "garbled".to_owned();
+            quality.color_range = String::new();
+            quality.color_matrix = "bt2100".to_owned();
+            let unknown = QualityColourPreference::from_quality(&quality);
+            assert_eq!(
+                unknown,
+                QualityColourPreference {
+                    bit_depth: None,
+                    color_range: None,
+                    color_matrix: None,
+                }
+            );
+            assert_eq!(
+                resolve_quality_colour(ColorPolicy::DefaultOn, ceiling, unknown, &hello(true)),
+                (BitDepth::Twelve, ColorRange::Full, ColorMatrix::Bt2020Ncl)
+            );
+        }
+    }
 
     fn video(codec: VideoCodec) -> VideoConfiguration {
         VideoConfiguration {

@@ -120,10 +120,7 @@ impl UsbipReply {
 fn is_type(text: &str, kind: &str) -> bool {
     // Cheap pre-check before a parse: every session message is JSON.
     text.contains(kind)
-        && serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .and_then(|value| value.get("type")?.as_str().map(|found| found == kind))
-            .unwrap_or(false)
+        && arcen_protocol::lanes::session_text_type(text).is_some_and(|found| found == kind)
 }
 
 /// Whether `text` is one of the service-agent USB/IP messages a Deck may

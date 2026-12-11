@@ -50,7 +50,8 @@ use std::time::Duration;
 use arcen_media::clipboard::bridge::{
     OwnerDecision, ReadOutcome, SelectionBridge, TransferDecision, SELECTION_PROGRESS_TIMEOUT,
 };
-use arcen_media::clipboard::ClipboardNegotiation;
+use arcen_media::clipboard::relay::admit_size;
+use arcen_media::clipboard::{ClipboardFlow, ClipboardNegotiation};
 use arcen_protocol::clipboard::ClipboardReassembler;
 use arcen_protocol::decode_clipboard_chunk;
 use arcen_protocol::messages::{ClipboardDataMsg, CLIPBOARD_DATA};
@@ -629,7 +630,18 @@ async fn bridge<C: CompositorClipboard>(
                             continue;
                         }
                         if let Ok(offer) = serde_json::from_value::<ClipboardDataMsg>(value) {
-                            let _ = reassembler.begin(offer);
+                            // Checked before a reassembly starts, not only
+                            // when the bytes are complete.
+                            if admit_size(
+                                negotiation,
+                                ClipboardFlow::ClientToHost,
+                                offer.kind.into(),
+                                usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
+                            )
+                            .is_ok()
+                            {
+                                let _ = reassembler.begin(offer);
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
@@ -733,8 +745,11 @@ async fn bridge<C: CompositorClipboard>(
                     match selection.read_finished(token, outcome) {
                         Some(mut item) => {
                             let (sequence, kind) = (item.sequence, item.kind);
-                            if let Some(item) = ClipboardItem::new(sequence, kind.into(), item.take_bytes(), false) {
-                                let _ = outbound.enqueue(item);
+                            match ClipboardItem::checked(negotiation, ClipboardFlow::HostToClient, sequence, kind, item.take_bytes(), false) {
+                                Ok(item) => {
+                                    let _ = outbound.enqueue(item);
+                                }
+                                Err(error) => tracing::warn!(target: target::SESSION, event = "clipboard_host_item_refused", reason = error.token(), backend = BACKEND, "host clipboard item not sent"),
                             }
                         }
                         None if failed.is_none() => {
@@ -1080,9 +1095,11 @@ mod tests {
             });
             // ...while a client item of the same size goes to the agent.
             assert!(link.offer(
-                ClipboardItem::new(
+                ClipboardItem::checked(
+                    negotiation,
+                    ClipboardFlow::ClientToHost,
                     1,
-                    arcen_protocol::messages::ClipboardContentKind::TextUtf8,
+                    arcen_media::clipboard::ClipboardKind::TextUtf8,
                     vec![b'd'; SIZE],
                     false,
                 )

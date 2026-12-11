@@ -393,6 +393,7 @@ fn fast_policy() -> FollowPolicy {
         retry_max: ms(20),
         stable_after: Duration::from_secs(60),
         close_wait: ms(200),
+        open_wait: Duration::from_secs(5),
     }
 }
 
@@ -441,6 +442,48 @@ fn a_first_open_failure_is_reported_and_not_retried() {
     assert_eq!(start(&world).expect_err("refused"), "refused");
     std::thread::sleep(ms(30));
     assert_eq!(lock(&world).opens, 1);
+}
+
+#[test]
+fn a_first_open_that_hangs_times_out_and_its_late_stream_never_plays() {
+    let world = world(Some("speakers"));
+    let (release_open, hold) = mpsc::channel();
+    lock(&world).hold_open = Some(hold);
+    let backend = Arc::clone(&world);
+    let policy = FollowPolicy {
+        open_wait: ms(50),
+        ..fast_policy()
+    };
+    let starting = Instant::now();
+    let error = FollowedOutput::start_with(policy, move || FakeBackend(backend))
+        .expect_err("the open timed out");
+    assert!(starting.elapsed() < Duration::from_secs(2), "bounded start");
+    assert!(error.contains("did not open"), "{error}");
+
+    release_open.send(()).expect("open released");
+    eventually("the late stream to be dropped", || {
+        lock(&world).events.iter().any(|event| event == "drop 1")
+    });
+    assert_eq!(lock(&world).events, ["open 1 speakers", "drop 1"]);
+    assert!(render(&world, 1, 4).iter().all(|sample| *sample == 0));
+}
+
+#[test]
+fn a_converting_callback_renders_without_growing_its_scratch() {
+    let world = world(Some("speakers"));
+    let output = start(&world).expect("output");
+    fill(&output, 9);
+    let ticket = StreamTicket {
+        shared: Arc::clone(&output.shared),
+        generation: 1,
+    };
+    // A mono device: converted, and longer than one scratch chunk.
+    let mut renderer = ticket.renderer(48_000, 1).expect("renderer");
+    let capacity = renderer.scratch.capacity();
+    let mut out = vec![7_i16; RENDER_SCRATCH_SAMPLES * 2 + 3];
+    renderer.fill_i16(&mut out);
+    assert_eq!(renderer.scratch.capacity(), capacity);
+    assert!(out[..16].iter().all(|sample| *sample == 9));
 }
 
 #[test]

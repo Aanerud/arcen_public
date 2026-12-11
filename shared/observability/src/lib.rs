@@ -7,6 +7,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+pub mod encoder_admission;
+pub mod event_excerpt;
+pub mod microphone;
 pub mod rotating_file;
 mod runtime;
 mod sampler;

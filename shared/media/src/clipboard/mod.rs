@@ -3,10 +3,12 @@
 //! Clipboard policy, sequence, echo-suppression, and raster contracts.
 
 pub mod bridge;
+pub mod check;
 pub mod eligibility;
 pub mod formats;
 pub(crate) mod image;
 pub mod latest;
+pub mod relay;
 mod repeat;
 
 pub use repeat::{REPEATED_COPY_WINDOW, RepeatedCopyFilter};
@@ -22,8 +24,9 @@ use std::fmt::{Debug, Display, Formatter};
 
 /// Default host-authoritative clipboard transfer limit.
 pub const DEFAULT_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
-/// Absolute encoded transfer ceiling accepted by protocol v1.
-pub const HARD_MAX_CLIPBOARD_BYTES: usize = 20 * 1024 * 1024;
+/// Absolute encoded transfer ceiling accepted by protocol v1: the wire's own
+/// constant, not a second copy of it.
+pub use arcen_protocol::wire::HARD_MAX_CLIPBOARD_BYTES;
 /// Absolute decoded RGBA/BGRA raster ceiling.
 pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum accepted width or height.
