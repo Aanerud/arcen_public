@@ -80,42 +80,80 @@ pub struct Watcher {
 ///
 /// `display` is the DISPLAY string (e.g. `":0"`), `xauthority` the path to
 /// the Xauthority file for that display (may be `None` for sessions that do
-/// not require one).
+/// not require one), and `uid` the session's user, whom the file and the X
+/// server answering must belong to (`None` lets the file's owner stand in,
+/// for a display Arcen did not start for a user).
 pub fn spawn(
     display: String,
     xauthority: Option<String>,
+    uid: Option<u32>,
     pointer: Option<Arc<DesktopPointer>>,
 ) -> Option<Watcher> {
     let (tx, rx) = watch::channel(None);
     std::thread::Builder::new()
         .name("arcen-cursor-watcher".to_string())
-        .spawn(move || run_watcher(display, xauthority, tx, pointer))
+        .spawn(move || run_watcher(display, xauthority, uid, tx, pointer))
         .ok()?;
     Some(Watcher { facts: rx })
+}
+
+/// How the watcher reaches its X display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum XTarget {
+    /// A local display with its session's authority file, opened through
+    /// the console connector: the file and the X server are proved, and the
+    /// cookie goes to this one connection. Nothing is put in the Pier's
+    /// environment, which every thread and every child shares (#713 R3-04).
+    Session {
+        display: crate::session::console::SessionDisplay,
+        screen: usize,
+    },
+    /// No authority file: the display's own access control decides.
+    Open(String),
+}
+
+/// The [`XTarget`] for `display` and `xauthority`: an authority file is
+/// presented only to a local display (`:N`).
+fn x_target(display: &str, xauthority: Option<&str>, uid: Option<u32>) -> Result<XTarget, String> {
+    let Some(xauthority) = xauthority else {
+        return Ok(XTarget::Open(display.to_owned()));
+    };
+    let number = arcen_session::console_session::local_display_number(display)
+        .ok_or_else(|| "an X authority file is presented only to a local display".to_owned())?;
+    let screen = display
+        .rsplit_once('.')
+        .and_then(|(_, screen)| screen.parse::<usize>().ok())
+        .unwrap_or(0);
+    Ok(XTarget::Session {
+        display: crate::session::console::SessionDisplay {
+            display: format!(":{number}"),
+            number,
+            xauthority: std::path::PathBuf::from(xauthority),
+            uid,
+        },
+        screen,
+    })
+}
+
+fn x_connect(target: &XTarget) -> Result<(x11rb::rust_connection::RustConnection, usize), String> {
+    match target {
+        XTarget::Session { display, screen } => {
+            crate::session::console::connect(display).map(|connection| (connection, *screen))
+        }
+        XTarget::Open(display) => x11rb::connect(Some(display)).map_err(|error| error.to_string()),
+    }
 }
 
 fn run_watcher(
     display: String,
     xauthority: Option<String>,
+    uid: Option<u32>,
     tx: watch::Sender<Option<CursorFacts>>,
     pointer: Option<Arc<DesktopPointer>>,
 ) {
-    // Point the X11 library at the correct display and authority file.
-    // SAFETY: setenv is not thread-safe in multi-threaded programs, but this
-    // watcher thread is spawned before any other thread touches DISPLAY or
-    // XAUTHORITY for this thread's environment (each std::thread has its own
-    // address-space-visible env; we only write before connecting, and the
-    // values don't change after that). The x11rb connection reads them once
-    // on `x11rb::connect`.
-    if let Some(ref xauth) = xauthority {
-        // SAFETY: single writer, thread-local-lifetime env only read by this
-        // thread's connect call immediately below.
-        unsafe {
-            std::env::set_var("XAUTHORITY", xauth);
-        }
-    }
-
-    let (conn, screen_num) = match x11rb::connect(Some(&display)) {
+    let connected =
+        x_target(&display, xauthority.as_deref(), uid).and_then(|target| x_connect(&target));
+    let (conn, screen_num) = match connected {
         Ok(pair) => pair,
         Err(error) => {
             // Rebind to avoid the tracing macro resolving `display` as
@@ -636,7 +674,57 @@ fn read_cursor(
 mod tests {
     use x11rb::protocol::xinput::XIGetPropertyItems;
 
-    use super::{ints, same_device};
+    use super::{ints, same_device, x_target, XTarget};
+
+    /// #713 R3-04: a watcher hands its session's authority file to its own
+    /// connection and never to the Pier's environment, which every thread
+    /// and child process shares. Before, it set `XAUTHORITY` for the whole
+    /// root process, and left it set after it ended.
+    #[test]
+    fn a_watcher_never_puts_its_authority_file_in_the_pier_environment() {
+        let marker = "/nonexistent/arcen-r3-04/Xauthority";
+        let mut watcher =
+            super::spawn(":987".to_owned(), Some(marker.to_owned()), Some(1000), None)
+                .expect("the watcher thread starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The thread ends at once: there is no such file and no display 987.
+        while watcher.facts.has_changed().is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the watcher ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_ne!(
+            std::env::var_os("XAUTHORITY").as_deref(),
+            Some(std::ffi::OsStr::new(marker))
+        );
+    }
+
+    #[test]
+    fn an_authority_file_goes_only_to_a_local_display() {
+        let Ok(XTarget::Session { display, screen }) =
+            x_target(":3", Some("/run/arcen/x/Xauthority"), Some(1000))
+        else {
+            panic!("a local display with its authority file is a session target");
+        };
+        assert_eq!(
+            (
+                display.display.as_str(),
+                display.number,
+                display.uid,
+                screen
+            ),
+            (":3", 3, Some(1000), 0)
+        );
+        assert!(matches!(
+            x_target(":3.1", Some("/x"), None),
+            Ok(XTarget::Session { screen: 1, .. })
+        ));
+        assert!(x_target("host:3", Some("/x"), None).is_err());
+        assert!(x_target("/tmp/launch-x/:0", Some("/x"), None).is_err());
+        assert_eq!(
+            x_target("host:3", None, None),
+            Ok(XTarget::Open("host:3".to_owned()))
+        );
+    }
 
     /// xf86-input-wacom stores "Wacom Rotation" as an 8-bit integer and the
     /// tablet area as 32-bit ones; both must be read, or a rotated tablet

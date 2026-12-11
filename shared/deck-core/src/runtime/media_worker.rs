@@ -73,6 +73,7 @@ use arcen_protocol::messages::{
     TabletModeResultMsg, TextCommitResultMsg, msg_type,
 };
 use arcen_telemetry::{WireDelayEstimator, rounded_percentiles_ms};
+use bytes::Bytes;
 
 const TELEMETRY_WINDOW: Duration = Duration::from_secs(2);
 /// How often the worker emits an INFO "stream healthy" heartbeat while frames
@@ -141,6 +142,29 @@ fn preserve_established<S: PresenterStatus>(
 ) -> S {
     let current: PresentOutcome = current.into();
     S::from(current.preserve_established_on_transient(incoming, has_presented_picture))
+}
+
+/// Raises the root stream's bound to a size this Deck asked for
+/// (`IncomingMediaBatch::display_request`), before the batch that may hold
+/// the first picture at that size is decoded (#781).
+fn raise_root_bound<D: VideoDecoderBackend>(
+    bound: &mut Option<crate::decode::RootStreamBound>,
+    decoder: &mut D,
+    request: Option<(u32, u32)>,
+) {
+    let Some((width, height)) = request
+        .zip(bound.as_mut())
+        .and_then(|((width, height), bound)| bound.request(width, height))
+    else {
+        return;
+    };
+    tracing::info!(
+        target: crate::log_target::VIDEO,
+        width,
+        height,
+        "root stream bound raised for a display_update",
+    );
+    decoder.set_stream_geometry(0, width, height);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -878,7 +902,7 @@ impl<M: MediaPlatform> SharedMediaState<M> {
     reason = "the session's channels, the shared state and the platform's decoder and player"
 )]
 pub fn spawn_media_worker<M, F>(
-    mut events: mpsc::UnboundedReceiver<SessionEvent>,
+    mut events: crate::runtime::session_events::SessionEvents,
     media: IncomingMediaReceiver,
     commands: SessionCommandSender,
     shared: Arc<Mutex<SharedMediaState<M>>>,
@@ -943,6 +967,9 @@ pub fn spawn_media_worker<M, F>(
             let mut session_color = SessionColor::default();
             let mut decode_latency_policy = arcen_media::video::DecodeLatencyPolicy::default();
             let mut decode_lag = crate::runtime::decode_lag::DecodeLagGuard::default();
+            // The largest picture the root stream may carry (#781), from the
+            // hello and every larger size this Deck asks for.
+            let mut root_bound: Option<crate::decode::RootStreamBound> = None;
             // The canvas (ADR 0028): what this connection asked for, until
             // the hello says what the host serves.
             let mut canvas = crate::canvas::DeckCanvas::<M::Decoder>::new(&media.canvas_request());
@@ -1102,6 +1129,17 @@ pub fn spawn_media_worker<M, F>(
                         );
                         decoder.set_session_color(session_color);
                         decoder.set_decode_latency_policy(decode_latency_policy);
+                        if let Some(hello) = shared
+                            .lock()
+                            .expect("media state poisoned")
+                            .server_hello
+                            .as_ref()
+                        {
+                            root_bound = crate::decode::RootStreamBound::from_hello(hello);
+                            if let Some((width, height)) = root_bound.map(|bound| bound.size()) {
+                                decoder.set_stream_geometry(0, width, height);
+                            }
+                        }
                         canvas = crate::canvas::DeckCanvas::new(&media.canvas_request());
                         canvas.set_session_color(session_color);
                         canvas.set_decode_latency_policy(decode_latency_policy);
@@ -1289,6 +1327,7 @@ pub fn spawn_media_worker<M, F>(
                             &decoders,
                         );
                         let mut batch = media.take_batch();
+                        raise_root_bound(&mut root_bound, &mut decoder, batch.display_request);
                         let canvas_records = std::mem::take(&mut batch.canvas);
                         let canvas_lost = std::mem::take(&mut batch.canvas_lost_monitor_ids);
                         skip_video_if_behind(&shared, &media, &mut decode_lag, &mut batch);
@@ -1411,8 +1450,7 @@ pub fn apply_presenter_async_statuses<M: MediaPlatform>(
     };
     let mut needs_recovery = false;
     if let Some(presenter) = eight_bit {
-        if let Some(outcome) = take_async_outcome(&presenter) {
-            let has_picture = presenter_has_picture(&presenter);
+        if let Some((outcome, has_picture)) = take_async_outcome(&presenter) {
             let mut state = shared.lock().expect("media state poisoned");
             let established = outcome_of(state.eight_bit_presentation_status).is_presented()
                 && !state.eight_bit_layer_disabled
@@ -1432,8 +1470,7 @@ pub fn apply_presenter_async_statuses<M: MediaPlatform>(
         }
     }
     if let Some(presenter) = ten_bit {
-        if let Some(outcome) = take_async_outcome(&presenter) {
-            let has_picture = presenter_has_picture(&presenter);
+        if let Some((outcome, has_picture)) = take_async_outcome(&presenter) {
             let mut state = shared.lock().expect("media state poisoned");
             let established = outcome_of(state.ten_bit_presentation_status).is_presented()
                 && !state.ten_bit_layer_disabled
@@ -1483,23 +1520,12 @@ pub fn drain_presenters<M: MediaPlatform>(shared: &Mutex<SharedMediaState<M>>) -
             state.ten_bit_video_presenter.clone(),
         )
     };
-    let eight_bit = eight_bit.map(|presenter| {
-        let presenter = presenter.lock().expect("presenter poisoned");
-        (
-            presenter.take_telemetry(),
-            presenter.has_presented_picture(),
-        )
-    });
-    let ten_bit = ten_bit.map(|presenter| {
-        let presenter = presenter.lock().expect("presenter poisoned");
-        (
-            presenter.take_telemetry(),
-            presenter.has_presented_picture(),
-        )
-    });
-    let (eight_bit, eight_bit_picture) = eight_bit.unwrap_or_default();
-    let (ten_bit, ten_bit_picture) = ten_bit.unwrap_or_default();
+    let (eight_bit, eight_bit_picture) = read_presenter(eight_bit.as_deref());
+    let (ten_bit, ten_bit_picture) = read_presenter(ten_bit.as_deref());
     let mut state = shared.lock().expect("media state poisoned");
+    // A presenter the media worker is using keeps what the last pass read.
+    let ten_bit_picture = ten_bit_picture.unwrap_or(state.ten_bit_layer_has_picture);
+    let eight_bit_picture = eight_bit_picture.unwrap_or(state.eight_bit_layer_has_picture);
     state.dedicated_presenter_drops = state
         .dedicated_presenter_drops
         .saturating_add(ten_bit.drops.saturating_add(eight_bit.drops));
@@ -1520,21 +1546,49 @@ fn outcome_of<S: PresenterStatus>(status: S) -> PresentOutcome {
     status.into()
 }
 
-/// A presenter's late outcome; a fallback tears it down first.
-fn take_async_outcome<P: VideoPresenterSink>(presenter: &Mutex<P>) -> Option<PresentOutcome> {
-    let mut presenter = presenter.lock().expect("presenter poisoned");
+/// The presenter, unless the media worker is using it. The UI never waits
+/// for a presenter: a present may wait for a drawable, and a canvas record
+/// executes under its lock (#717, R5-16, R2-12). What a busy presenter has
+/// to report is read on a later pass; its statistics accumulate meanwhile.
+fn try_presenter<P>(presenter: &Mutex<P>) -> Option<std::sync::MutexGuard<'_, P>> {
+    match presenter.try_lock() {
+        Ok(presenter) => Some(presenter),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(_)) => panic!("presenter poisoned"),
+    }
+}
+
+/// A presenter's statistics since the last read, and whether it has a
+/// picture on glass (`None`: busy, keep the last answer). No presenter has
+/// no statistics and no picture.
+fn read_presenter<P: VideoPresenterSink>(
+    presenter: Option<&Mutex<P>>,
+) -> (PresenterTelemetryDelta, Option<bool>) {
+    let Some(presenter) = presenter else {
+        return (PresenterTelemetryDelta::default(), Some(false));
+    };
+    try_presenter(presenter).map_or_else(
+        || (PresenterTelemetryDelta::default(), None),
+        |presenter| {
+            (
+                presenter.take_telemetry(),
+                Some(presenter.has_presented_picture()),
+            )
+        },
+    )
+}
+
+/// A presenter's late outcome and whether it still has a picture; a
+/// fallback tears it down first. A busy presenter is asked on a later pass.
+fn take_async_outcome<P: VideoPresenterSink>(
+    presenter: &Mutex<P>,
+) -> Option<(PresentOutcome, bool)> {
+    let mut presenter = try_presenter(presenter)?;
     let outcome = presenter.take_async_status()?;
     if outcome.is_fallback() {
         presenter.teardown();
     }
-    Some(outcome)
-}
-
-fn presenter_has_picture<P: VideoPresenterSink>(presenter: &Mutex<P>) -> bool {
-    presenter
-        .lock()
-        .expect("presenter poisoned")
-        .has_presented_picture()
+    Some((outcome, presenter.has_presented_picture()))
 }
 
 /// Copies the audio worker's snapshot into the fields the UI and heartbeat
@@ -1915,7 +1969,7 @@ fn canvas_root_monitor<M: MediaPlatform>(state: &SharedMediaState<M>) -> u16 {
 /// presented; a record is shown only when its sink says so.
 fn note_canvas_wire_records<M: MediaPlatform>(
     state: &mut SharedMediaState<M>,
-    records: &[(u16, Vec<u8>)],
+    records: &[(u16, Bytes)],
     now: Instant,
 ) {
     for (_, bytes) in records {
@@ -1963,7 +2017,7 @@ fn handle_canvas_batch<M, F>(
     decoders: &F,
     media: &IncomingMediaReceiver,
     commands: &SessionCommandSender,
-    records: Vec<(u16, Vec<u8>)>,
+    records: Vec<(u16, Bytes)>,
     lost: &[u16],
     repaint: &dyn RepaintRequester,
 ) where
@@ -2024,21 +2078,26 @@ fn handle_canvas_batch<M, F>(
     let mut root_canvas = None;
     for (monitor_id, bytes) in records {
         let presenter = presenters.get(&monitor_id);
-        let mut guard = presenter.map(|presenter| presenter.lock().expect("presenter poisoned"));
+        // The presenter's lock is taken only for each execution and the
+        // readbacks after it: tile and surface decoding run without it, so
+        // a large record never holds up the UI's reads (#717, R2-12).
         let mut env = crate::canvas::CanvasEnv {
             now,
             decoders: &make,
             tiles: &mut tiles,
-            sink: guard.as_deref_mut(),
+            sink: presenter.map(|presenter| &**presenter),
             timing,
         };
         let applied = canvas.apply(&bytes, &mut env);
-        if let Some(sink) = guard.as_deref_mut() {
-            while let Some(readback) = sink.take_canvas_readback() {
+        if let Some(presenter) = presenter {
+            let readbacks: Vec<_> = {
+                let mut sink = presenter.lock().expect("presenter poisoned");
+                std::iter::from_fn(|| sink.take_canvas_readback()).collect()
+            };
+            for readback in readbacks {
                 let _ = canvas.on_readback(&readback);
             }
         }
-        drop(guard);
         let is_root = matches!(
             (presenter, root.as_ref()),
             (Some(presenter), Some(root)) if Arc::ptr_eq(presenter, root)
@@ -2342,7 +2401,7 @@ fn decode_batch<M, PrimaryDecoder, RouteDecoder>(
     commands: &SessionCommandSender,
     full_frame_requests: &mut FullFrameRequestGate,
     pending_ingress_idr: &mut bool,
-    packets: &[(VideoHeader, Vec<u8>)],
+    packets: &[(VideoHeader, Bytes)],
     telemetry: &ClientTelemetry,
     repaint: &dyn RepaintRequester,
 ) -> bool
@@ -2555,7 +2614,7 @@ fn decode_secondary_packets<M, RouteDecoder>(
     commands: &SessionCommandSender,
     full_frame_requests: &mut FullFrameRequestGate,
     pending_ingress_idr: &mut bool,
-    packets: &[(VideoHeader, Vec<u8>)],
+    packets: &[(VideoHeader, Bytes)],
     telemetry: &ClientTelemetry,
     repaint: &dyn RepaintRequester,
 ) -> SecondaryDecodeOutcome
@@ -2600,14 +2659,10 @@ where
         match outcome {
             Ok(RouteOutcome::FreshFrame) => {
                 // `FreshFrame` guarantees this call just set the slot's
-                // cached frame; look it up as an explicit, separate
-                // *presentation* read rather than trusting the route result
-                // itself to carry freshness -- a stale cached frame must
-                // never be mistaken for one this call produced.
-                let frame = match route {
-                    MonitorRoute::Negotiated(id) => router.latest_frame(id).cloned(),
-                    MonitorRoute::LegacyPrimary => router.latest_frame_legacy_primary().cloned(),
-                };
+                // frame; move it out for presentation rather than cloning a
+                // CPU raster the slot would keep as well (R2-05). Nothing
+                // else reads a routed slot's frame on this path.
+                let frame = router.take_latest_frame_for_route(route);
                 let Some(frame) = frame else {
                     // Unreachable: `FreshFrame` is only ever returned after
                     // the slot's `latest_frame` was just populated.
@@ -3695,7 +3750,7 @@ fn publish_decoded_frame<M: MediaPlatform>(
 }
 
 fn first_decodable_index(
-    packets: &[(VideoHeader, Vec<u8>)],
+    packets: &[(VideoHeader, Bytes)],
     waiting_for_keyframe: bool,
 ) -> Option<usize> {
     let keyframe = packets.iter().rposition(|(header, _)| header.is_keyframe());
@@ -3786,6 +3841,30 @@ mod tests {
     type DecodedVideoFrame = crate::decode::DecodedVideoFrame<TestPicture>;
     type TestDecoder = ContractDecoder<TestPicture>;
     type SharedMediaState = super::SharedMediaState<TestMedia>;
+
+    #[test]
+    fn a_display_request_raises_the_root_bound_only_when_it_grows() {
+        let hello: arcen_protocol::messages::ServerHelloMsg =
+            serde_json::from_value(serde_json::json!({
+                "type": "server_hello",
+                "screen_width": 1920,
+                "screen_height": 1080,
+                "supports_display_update": true,
+            }))
+            .expect("server_hello parses");
+        let mut bound = crate::decode::RootStreamBound::from_hello(&hello);
+        let mut decoder = TestDecoder::default();
+        super::raise_root_bound(&mut bound, &mut decoder, None);
+        super::raise_root_bound(&mut bound, &mut decoder, Some((1280, 720)));
+        assert_eq!(decoder.stream_geometry, None, "nothing grew");
+        super::raise_root_bound(&mut bound, &mut decoder, Some((3840, 2160)));
+        assert_eq!(decoder.stream_geometry, Some((0, 3840, 2160)));
+        // A hello without a usable size bounds nothing, before or after.
+        let mut none = None;
+        let mut decoder = TestDecoder::default();
+        super::raise_root_bound(&mut none, &mut decoder, Some((3840, 2160)));
+        assert_eq!(decoder.stream_geometry, None);
+    }
 
     /// The failure an unattached presenter reports (the macOS presenter's
     /// "no root layer").
@@ -4145,7 +4224,7 @@ mod tests {
                 topology_generation: 0,
                 stream_epoch: 0,
             },
-            payload: vec![0; 3],
+            payload: vec![0; 3].into(),
         };
         let mut keyframe = delta(1);
         if let MediaPacket::Video { header, .. } = &mut keyframe {
@@ -4202,7 +4281,7 @@ mod tests {
                 topology_generation: 0,
                 stream_epoch: 0,
             },
-            vec![0xff],
+            Bytes::from_static(&[0xff]),
         )];
 
         let mut secondary_router: Option<MonitorFrameRouter<TestDecoder>> = None;
@@ -4226,7 +4305,7 @@ mod tests {
         );
     }
 
-    fn packet(flags: u8, frame_type: FrameType) -> (VideoHeader, Vec<u8>) {
+    fn packet(flags: u8, frame_type: FrameType) -> (VideoHeader, Bytes) {
         (
             VideoHeader {
                 frame_type,
@@ -4238,7 +4317,7 @@ mod tests {
                 topology_generation: 0,
                 stream_epoch: 0,
             },
-            vec![1],
+            Bytes::from_static(&[1]),
         )
     }
 
@@ -4430,7 +4509,7 @@ mod tests {
         }
     }
 
-    fn legacy_video_packet(timestamp_ms: u32, keyframe: bool) -> (VideoHeader, Vec<u8>) {
+    fn legacy_video_packet(timestamp_ms: u32, keyframe: bool) -> (VideoHeader, Bytes) {
         (
             VideoHeader {
                 frame_type: FrameType::VideoH264,
@@ -4442,7 +4521,7 @@ mod tests {
                 topology_generation: 0,
                 stream_epoch: 0,
             },
-            vec![u8::from(keyframe)],
+            vec![u8::from(keyframe)].into(),
         )
     }
 
@@ -4451,7 +4530,7 @@ mod tests {
         generation: arcen_media::TopologyGeneration,
         timestamp_ms: u32,
         keyframe: bool,
-    ) -> (VideoHeader, Vec<u8>) {
+    ) -> (VideoHeader, Bytes) {
         (
             VideoHeader {
                 frame_type: FrameType::RegionVideoH264,
@@ -4463,7 +4542,7 @@ mod tests {
                 topology_generation: generation.get(),
                 stream_epoch: 1,
             },
-            vec![monitor_id.get() as u8, u8::from(keyframe)],
+            vec![monitor_id.get() as u8, u8::from(keyframe)].into(),
         )
     }
 
@@ -4817,7 +4896,7 @@ mod tests {
                 topology_generation: generation.get(),
                 stream_epoch: 1,
             },
-            vec![9, 9, 9],
+            Bytes::from_static(&[9, 9, 9]),
         )];
 
         let outcome = decode_secondary_packets(
@@ -5425,7 +5504,7 @@ mod tests {
             .expect("a two-monitor roster is valid");
         let mut secondary_router = Some(router);
 
-        let delta_for = |monitor_id: u16| -> Vec<(VideoHeader, Vec<u8>)> {
+        let delta_for = |monitor_id: u16| -> Vec<(VideoHeader, Bytes)> {
             vec![(
                 VideoHeader {
                     frame_type: FrameType::RegionVideoH264,
@@ -5437,7 +5516,7 @@ mod tests {
                     topology_generation: 1,
                     stream_epoch: 1,
                 },
-                vec![9, 9, 9],
+                Bytes::from_static(&[9, 9, 9]),
             )]
         };
         // Unrouted (not part of this 2-monitor roster): rejected at
@@ -5559,7 +5638,7 @@ mod tests {
                 topology_generation: 1,
                 stream_epoch: 1,
             },
-            vec![9, 9, 9],
+            Bytes::from_static(&[9, 9, 9]),
         )];
         decode_batch(
             &shared,
@@ -5837,6 +5916,117 @@ mod tests {
         assert!(!apply_presenter_async_statuses(&shared), "reported once");
     }
 
+    /// #717 R5-16: the UI's pass never waits for a presenter the media
+    /// worker holds (a present waiting for a drawable, a canvas record
+    /// executing). It keeps what it last read, and a late outcome waits for
+    /// a later pass. On main both reads blocked until the worker let go.
+    #[test]
+    fn the_ui_pass_never_waits_for_a_presenter_in_use() {
+        let eight_bit = Arc::new(Mutex::new(TestPresenter {
+            on_glass: true,
+            async_status: Some(PresentOutcome::DroppedFrame),
+            ..TestPresenter::default()
+        }));
+        let shared = Arc::new(Mutex::new(SharedMediaState {
+            eight_bit_video_presenter: Some(Arc::clone(&eight_bit)),
+            eight_bit_presentation_status: PresentOutcome::Presented,
+            eight_bit_layer_has_picture: true,
+            ..SharedMediaState::default()
+        }));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn({
+            let eight_bit = Arc::clone(&eight_bit);
+            move || {
+                let _presenting = eight_bit.lock().expect("presenter");
+                held_tx.send(()).expect("held");
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        held_rx.recv().expect("the worker holds the presenter");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let recovery = apply_presenter_async_statuses(&shared);
+                let _ = drain_presenters(&shared);
+                done_tx.send(recovery).expect("done");
+            }
+        });
+        let pass = done_rx.recv_timeout(Duration::from_secs(1));
+        release_tx.send(()).expect("release");
+        worker.join().expect("worker");
+        ui.join().expect("ui");
+        assert_eq!(pass, Ok(false), "the UI pass waited for the presenter");
+        let state = shared.lock().expect("media state");
+        assert!(state.eight_bit_layer_has_picture, "kept what it last read");
+        drop(state);
+        assert!(
+            eight_bit.lock().expect("presenter").async_status.is_some(),
+            "the late outcome waits for a later pass"
+        );
+        assert!(!apply_presenter_async_statuses(&shared));
+        assert!(eight_bit.lock().expect("presenter").async_status.is_none());
+    }
+
+    /// #717 R5-16, measured: what a UI pass waits while the media worker
+    /// presents through a drawable wait of one 60 Hz refresh (16 ms under
+    /// the presenter lock, then 1 ms free), 300 passes 2 ms apart. Prints
+    /// p50/p99/max; run with `--ignored --nocapture`. On main a pass waited
+    /// up to the whole stall.
+    #[test]
+    #[ignore = "timing measurement; run explicitly"]
+    fn measure_ui_pass_wait_while_the_worker_waits_for_a_drawable() {
+        let eight_bit = Arc::new(Mutex::new(TestPresenter {
+            on_glass: true,
+            ..TestPresenter::default()
+        }));
+        let ten_bit = Arc::new(Mutex::new(TestPresenter::default()));
+        let shared = Arc::new(Mutex::new(SharedMediaState {
+            eight_bit_video_presenter: Some(Arc::clone(&eight_bit)),
+            ten_bit_video_presenter: Some(Arc::clone(&ten_bit)),
+            eight_bit_presentation_status: PresentOutcome::Presented,
+            ..SharedMediaState::default()
+        }));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let eight_bit = Arc::clone(&eight_bit);
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let presenting = eight_bit.lock().expect("presenter");
+                    std::thread::sleep(Duration::from_millis(16));
+                    drop(presenting);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let mut waits: Vec<Duration> = (0..300)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(2));
+                let started = Instant::now();
+                let _ = apply_presenter_async_statuses(&shared);
+                let _ = drain_presenters(&shared);
+                started.elapsed()
+            })
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.join().expect("worker");
+        waits.sort_unstable();
+        let at = |q: usize| waits[(waits.len() - 1) * q / 100];
+        println!(
+            "UI pass wait under a 16 ms drawable stall: p50 {:?}, p99 {:?}, max {:?} ({} passes)",
+            at(50),
+            at(99),
+            at(100),
+            waits.len()
+        );
+        assert!(
+            at(100) < Duration::from_millis(8),
+            "a UI pass waited for the presenter"
+        );
+    }
+
     #[test]
     fn a_pass_records_which_pipeline_has_an_established_picture() {
         let eight_bit = Arc::new(Mutex::new(TestPresenter {
@@ -6033,6 +6223,113 @@ mod tests {
                 .as_ref()
                 .expect("the UI learns the canvas size");
             assert_eq!((metadata.width, metadata.height), (64, 32));
+        }
+
+        /// #717 R2-12: a canvas record's surface decoding runs without the
+        /// presenter's lock, which the UI also takes; only the execution
+        /// holds it. On main the worker took the lock before decoding.
+        #[test]
+        fn canvas_inputs_are_decoded_without_the_presenter_lock() {
+            use arcen_protocol::canvas::{SURFACE_CODEC_H264, SurfacePaint};
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            struct ProbeFactory {
+                presenter: Arc<Mutex<TestPresenter>>,
+                decodes: Arc<AtomicU32>,
+                under_lock: Arc<AtomicU32>,
+            }
+
+            impl VideoDecoderFactory for ProbeFactory {
+                type Decoder = TestDecoder;
+
+                fn create(&self) -> TestDecoder {
+                    let presenter = Arc::clone(&self.presenter);
+                    let decodes = Arc::clone(&self.decodes);
+                    let under_lock = Arc::clone(&self.under_lock);
+                    let mut decoder = TestDecoder::default();
+                    decoder.on_decode = Some(Arc::new(move || {
+                        decodes.fetch_add(1, Ordering::Relaxed);
+                        if presenter.try_lock().is_err() {
+                            under_lock.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }));
+                    decoder
+                }
+            }
+
+            let (tx, rx) = crate::runtime::frame_queue::incoming_media_inbox();
+            tx.set_canvas_request(request());
+            let root = Arc::new(Mutex::new(TestPresenter {
+                visible: true,
+                ..TestPresenter::default()
+            }));
+            let shared = Arc::new(Mutex::new(SharedMediaState {
+                eight_bit_video_presenter: Some(Arc::clone(&root)),
+                ..SharedMediaState::default()
+            }));
+            let mut canvas = DeckCanvas::<TestDecoder>::new(&rx.canvas_request());
+            canvas.on_hello(Some(&status(&[0])));
+            let (commands_tx, _commands_rx) = mpsc::unbounded_channel();
+            let commands = SessionCommandSender::for_test(commands_tx);
+            let [reset, _] = records(scope(0, 0));
+            let access_unit = [0_u8, 0, 0, 1, 0x65, 0x88];
+            let paint = CanvasFrame {
+                scope: scope(0, 0),
+                fence: 1,
+                timestamp_ms: 5,
+                block_count: canvas_block_count(64, 32),
+                commands: vec![
+                    CanvasCommand::SurfaceOpen {
+                        surface: 0,
+                        codec: SURFACE_CODEC_H264,
+                        width: 32,
+                        height: 32,
+                    },
+                    CanvasCommand::SurfacePaint(SurfacePaint {
+                        surface: 0,
+                        idr: true,
+                        dest: CanvasRect {
+                            x: 0,
+                            y: 0,
+                            width: 32,
+                            height: 32,
+                        },
+                        blocks: arcen_protocol::refine::BlockRuns::from_sorted_indices([0]),
+                        access_unit: &access_unit,
+                    }),
+                ],
+            }
+            .encode()
+            .expect("frame");
+            for record in [reset, paint] {
+                assert!(tx.enqueue_bytes(&record).expect("queued").accepted);
+            }
+            let factory = ProbeFactory {
+                presenter: Arc::clone(&root),
+                decodes: Arc::new(AtomicU32::new(0)),
+                under_lock: Arc::new(AtomicU32::new(0)),
+            };
+            let mut batch = rx.take_batch();
+            handle_canvas_batch(
+                &shared,
+                &mut canvas,
+                &factory,
+                &rx,
+                &commands,
+                std::mem::take(&mut batch.canvas),
+                &batch.canvas_lost_monitor_ids,
+                &NoRepaint,
+            );
+            assert_eq!(
+                factory.decodes.load(Ordering::Relaxed),
+                1,
+                "the surface decoded"
+            );
+            assert_eq!(
+                factory.under_lock.load(Ordering::Relaxed),
+                0,
+                "decoded while the presenter was locked"
+            );
         }
 
         /// In a multi-monitor session each monitor's canvas goes to its own
@@ -6364,7 +6661,7 @@ mod tests {
                 let (commands_tx, mut commands_rx) = mpsc::unbounded_channel();
                 let canvas_on = canvas_status.is_some();
                 spawn_media_worker(
-                    events_rx,
+                    events_rx.into(),
                     rx,
                     SessionCommandSender::for_test(commands_tx),
                     Arc::clone(&shared),

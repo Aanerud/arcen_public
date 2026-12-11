@@ -29,7 +29,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use arcen_keel::{BgraFrame, ExternalDamage};
+use arcen_keel::{copy_bgra_into_packed, patch_is_cheaper, BgraFrame, ExternalDamage};
 use arcen_media::canvas::{CanvasEncodeLoop, LoopError, LoopTick};
 use arcen_media::capenc_control::CapencControlCommand;
 use arcen_media::video::{
@@ -247,7 +247,7 @@ pub fn run(
         return 5;
     }
     let mut os_damage = ExternalDamage::new(width as usize, height as usize).ok();
-    let mut retained = Vec::new();
+    let mut retained = Retained::default();
     let mut narrowed = false;
     match copy_lease(&first, &mut retained, &mut os_damage, &mut narrowed) {
         Ok(true) => {}
@@ -263,7 +263,7 @@ pub fn run(
     drop(first);
     let first_tick = match tick_retained(
         &mut encoder,
-        &retained,
+        &retained.pixels,
         (width, height),
         None,
         Instant::now(),
@@ -427,7 +427,7 @@ pub fn run(
                 (delivered || encoder.wants_frame(now, false)).then(|| {
                     tick_retained(
                         &mut encoder,
-                        &retained,
+                        &retained.pixels,
                         (width, height),
                         if narrowed { os_damage.as_ref() } else { None },
                         now,
@@ -563,15 +563,30 @@ pub fn run(
     exit
 }
 
+/// The picture the loop runs on: packed BGRA rows of the last frame read.
+#[derive(Debug, Default)]
+struct Retained {
+    pixels: Vec<u8>,
+    /// The generation `pixels` hold a whole picture of. `None` before the
+    /// first complete read and after any read that may have left `pixels`
+    /// incomplete, so the next read copies the whole picture.
+    whole_for: Option<u64>,
+}
+
 /// Copies a leased shared-memory frame into `retained` (packed rows) while
 /// the lease is held, and puts the damage the producer reported for it and
 /// every frame it superseded into `os_damage`. The loop then runs on the
 /// retained picture, so the lease goes back to the compositor at once and a
 /// keepalive, a reset or deferred work never waits for the next delivery.
-/// `Ok(false)`: the lease was revoked (renegotiation) and nothing was read.
+/// When the retained picture is whole for this generation and the producer
+/// named what changed since (this frame's damage unioned with that of every
+/// frame superseded or released unread), only those rectangles are copied;
+/// a first frame, unknown damage or a change over half the picture copies
+/// it all. `Ok(false)`: the lease was revoked (renegotiation) and nothing
+/// was read.
 fn copy_lease(
     lease: &arcen_media::video::CaptureLease<BufferToken>,
-    retained: &mut Vec<u8>,
+    retained: &mut Retained,
     os_damage: &mut Option<ExternalDamage>,
     narrowed: &mut bool,
 ) -> Result<bool, String> {
@@ -597,27 +612,44 @@ fn copy_lease(
     };
     let width = surface.geometry.coded_width as usize;
     let height = surface.geometry.coded_height as usize;
+    let packed_len = width * height * 4;
+    let generation = surface.generation.get();
+    let patch = match &frame.damage {
+        DamageEvidence::Regions(regions)
+            if retained.whole_for == Some(generation)
+                && retained.pixels.len() == packed_len
+                && patch_is_cheaper(regions, width, height) =>
+        {
+            Some(regions.as_slice())
+        }
+        _ => None,
+    };
+    // Whatever stops the read below leaves the picture unknown: the damage
+    // this lease carries is spent either way.
+    retained.whole_for = None;
     let plane = surface.planes[0];
     let stride = plane.stride as usize;
+    let pixels = &mut retained.pixels;
     let result = frame.token.read(|views| -> Result<(), String> {
         let PlaneView::Host(buffer) = views[usize::from(plane.buffer)] else {
             return Err("the shared-memory plane is not mapped".to_owned());
         };
+        // The validated plane: `stride * (height - 1)` plus one active row
+        // at least, so the last row need not be padded.
         let rows = plane_bytes(buffer, plane.offset, plane.size)
             .ok_or("the plane lies outside its mapping")?;
-        let picture = BgraFrame::new(rows, width, height, stride)
-            .map_err(|error| format!("BGRx layout: {error}"))?;
-        retained.resize(width * height * 4, 0);
-        for row in 0..height {
-            let source = picture
-                .active_row(row)
-                .ok_or("a row lies outside the picture")?;
-            retained[row * width * 4..(row + 1) * width * 4].copy_from_slice(source);
+        if patch.is_none() {
+            pixels.resize(packed_len, 0);
         }
-        Ok(())
+        copy_bgra_into_packed(rows, width, height, stride, pixels, patch)
+            .map_err(|error| format!("BGRx layout: {error}"))
     });
     match result {
-        Ok(read) => read.map(|()| true),
+        Ok(Ok(())) => {
+            retained.whole_for = Some(generation);
+            Ok(true)
+        }
+        Ok(Err(error)) => Err(error),
         Err(_) => Ok(false),
     }
 }

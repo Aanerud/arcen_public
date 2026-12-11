@@ -31,10 +31,13 @@ const _: () = assert!(
         && arcen_input::pen_axes::TYPED_PEN_PRESSURE_RANGE.min() == 0
 );
 
-/// Contact floor of the Xorg tablet device: its libinput quirk
-/// (`arcen_input::virtual_device::libinput_quirks`) sets the contact
-/// thresholds at the bottom of the pressure range.
-pub const XORG_TABLET_CONTACT_FLOOR: i32 = arcen_input::virtual_device::PRESSURE_CONTACT_UPPER;
+/// Contact floor of the tablet device on an X server Arcen launched: its
+/// libinput quirk (`arcen_input::virtual_device::libinput_quirks`) sets the
+/// contact thresholds at the bottom of the pressure range. A joined console's
+/// X server reads no Arcen quirk and gets [`SEAT_PEN_CONTACT_FLOOR`]
+/// (`x_server_contact_floor`).
+pub const XORG_TABLET_CONTACT_FLOOR: i32 =
+    arcen_input::virtual_device::x_server_contact_floor(false, PRESSURE_MAX);
 
 /// Contact floor of the Wayland lab seat pen: the compositor's libinput reads
 /// only the system's quirks, so its default threshold (5 % of the range)
@@ -482,6 +485,42 @@ mod tests {
             32_768
         );
         assert!(XORG_TABLET_CONTACT_FLOOR < SEAT_PEN_CONTACT_FLOOR);
+    }
+
+    /// A light stroke on a joined console's X server (libinput's default
+    /// threshold) is raised to that threshold; on a desktop Arcen launched it
+    /// passes through, and firm pressure passes through on both (#949).
+    #[test]
+    fn a_light_stroke_makes_contact_on_a_joined_x_server() {
+        use arcen_input::virtual_device::x_server_contact_floor;
+        let joined = x_server_contact_floor(true, PRESSURE_MAX);
+        let launched = x_server_contact_floor(false, PRESSURE_MAX);
+        assert_eq!(
+            (joined, launched),
+            (SEAT_PEN_CONTACT_FLOOR, XORG_TABLET_CONTACT_FLOOR)
+        );
+        let light = PenEventMsg {
+            pressure: 0.02,
+            ..sample(PenToolMsg::Tip, true, true, 0)
+        };
+        assert_eq!(
+            PenAxes::from_event(&light, 1920, 1080, joined).pressure,
+            joined
+        );
+        assert_eq!(
+            PenAxes::from_event(&light, 1920, 1080, launched).pressure,
+            1_311
+        );
+        let firm = PenEventMsg {
+            pressure: 0.5,
+            ..light
+        };
+        for floor in [joined, launched] {
+            assert_eq!(
+                PenAxes::from_event(&firm, 1920, 1080, floor).pressure,
+                32_768
+            );
+        }
     }
 
     #[test]

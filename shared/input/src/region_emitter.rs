@@ -183,7 +183,7 @@ impl RegionInputEmitter {
     ) -> Result<Vec<RegionInputWireMessage>, RegionInputEmitError> {
         let mut messages = self.ensure_pointer_position(regions, position, timestamp_ns)?;
         if delta_x != 0 || delta_y != 0 {
-            let sequence = self.next_sequence();
+            let sequence = self.next_edge_sequence();
             messages.push(self.emit(
                 regions,
                 RegionInputEvent::PointerScroll {
@@ -227,7 +227,7 @@ impl RegionInputEmitter {
             || delta_y != 0
             || !matches!(phase, ScrollPhase::None | ScrollPhase::Changed)
         {
-            let sequence = self.next_sequence();
+            let sequence = self.next_edge_sequence();
             messages.push(self.emit(
                 regions,
                 RegionInputEvent::PointerScroll {
@@ -397,7 +397,7 @@ impl RegionInputEmitter {
         pressed: bool,
         timestamp_ns: u64,
     ) -> Result<RegionInputWireMessage, RegionInputEmitError> {
-        let sequence = self.next_sequence();
+        let sequence = self.next_edge_sequence();
         self.emit(
             regions,
             RegionInputEvent::PointerButton {
@@ -427,6 +427,17 @@ impl RegionInputEmitter {
 
     fn next_sequence(&mut self) -> u64 {
         self.sequence = self.sequence.saturating_add(1);
+        self.sequence
+    }
+
+    /// The sequence of a button or scroll record, which leaves the one below
+    /// it unused. A Pier's release of everything held ends its region focus
+    /// without this emitter seeing it; the input owner then enters the
+    /// region again right before such a record, numbered with that unused
+    /// sequence ([`crate::InputLaneOutbox`]), because a click or a wheel
+    /// notch at the same position is sent without any motion before it.
+    fn next_edge_sequence(&mut self) -> u64 {
+        self.sequence = self.sequence.saturating_add(2);
         self.sequence
     }
 }

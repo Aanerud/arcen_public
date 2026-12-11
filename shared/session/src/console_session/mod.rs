@@ -18,11 +18,13 @@
 //! and macOS Piers reach the same model through their own console APIs.
 
 pub mod account_desktop;
+pub mod attached_desk;
 pub mod connect_layout;
 pub mod desk_privacy;
 pub mod detached_hold;
 pub mod display_convention;
 pub mod domain_logon;
+pub mod exact_logon;
 pub mod foreign_service;
 pub mod greeter_token;
 pub mod guest_layout;
@@ -1738,9 +1740,37 @@ pub fn mit_magic_cookie(file: &[u8], number: u32) -> Option<Vec<u8>> {
     any_display
 }
 
+/// One `Xauthority` entry that [`mit_magic_cookie`] finds for display
+/// `number` from any host: family `FamilyWild`, display `number`,
+/// `MIT-MAGIC-COOKIE-1` `cookie`. What a Pier writes for an X server it
+/// starts, so the cookie never passes through a helper's arguments.
+#[must_use]
+pub fn xauthority_entry(number: u32, cookie: &[u8; 16]) -> Vec<u8> {
+    const NAME: &[u8] = b"MIT-MAGIC-COOKIE-1";
+    let display = number.to_string();
+    let mut entry = 0xffff_u16.to_be_bytes().to_vec();
+    for field in [&b""[..], display.as_bytes(), NAME, cookie] {
+        // Every field is far shorter than `u16::MAX`: a display number,
+        // the fixed name and a 16-byte cookie.
+        let length = u16::try_from(field.len()).unwrap_or(u16::MAX);
+        entry.extend_from_slice(&length.to_be_bytes());
+        entry.extend_from_slice(field);
+    }
+    entry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_written_authority_entry_holds_the_cookie_for_its_display_only() {
+        let entry = xauthority_entry(7, &[0xab; 16]);
+        assert_eq!(mit_magic_cookie(&entry, 7), Some(vec![0xab; 16]));
+        // FamilyWild with an empty address: any local client finds it.
+        assert_eq!(&entry[..4], &[0xff, 0xff, 0, 0]);
+        assert_eq!(mit_magic_cookie(&entry, 8), None);
+    }
 
     fn xauth_entry(
         family: u16,

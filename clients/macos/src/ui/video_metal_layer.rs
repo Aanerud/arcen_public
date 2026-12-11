@@ -2879,6 +2879,11 @@ impl SlotFreed {
     fn notify(&self) {
         let _ = self.0.send(());
     }
+
+    /// Wakes the slot thread; `false` when it is not running.
+    fn try_notify(&self) -> bool {
+        self.0.send(()).is_ok()
+    }
 }
 
 /// A submission-to-glass measurement for [`NewestPresentDepth`], taken for
@@ -3777,10 +3782,22 @@ where
         self.telemetry.add_pacer_delta(before, after);
         state.accepted_frames = state.accepted_frames.saturating_add(1);
         drop(state);
-        if !timing.waits_for_vsync() {
+        if !timing.waits_for_vsync() && !self.present_on_slot_thread() {
             present_on_arrival(&self.shared, Arc::clone(&self.telemetry));
         }
         true
+    }
+
+    /// Hands an arrival to the layer's slot thread, which presents the
+    /// newest waiting frame. The caller (the media worker) holds the public
+    /// presenter lock that the UI also takes, and a present may wait in
+    /// `nextDrawable` until the compositor frees a drawable: on the slot
+    /// thread that wait holds up nothing else (#717, R5-16). `false` for a
+    /// layer without a slot thread (ten-bit Grading and HDR, which wait for
+    /// the display link) or when the thread did not start: the frame is
+    /// presented here, as before.
+    fn present_on_slot_thread(&self) -> bool {
+        L::WAKES_ON_FREED_SLOT && self.slot_freed.as_ref().is_some_and(SlotFreed::try_notify)
     }
 
     fn retain_latest_while_hidden(&self, frame: F, arrival_host_time: Duration) -> bool {
@@ -5210,6 +5227,106 @@ mod tests {
         }
         assert_eq!(probe.rendered(), vec![1, 2]);
         assert_eq!(thread.queue_depth_for_test(), 0);
+    }
+
+    /// An eight-bit layer whose `nextDrawable` waits until the compositor
+    /// frees a drawable: `render_at` blocks until the test opens `drawable`.
+    #[derive(Clone, Default)]
+    struct StalledDrawableLayer {
+        rendered: Arc<StdMutex<Vec<u32>>>,
+        drawable: Arc<(StdMutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl StalledDrawableLayer {
+        fn free_a_drawable(&self) {
+            let (free, freed) = &*self.drawable;
+            *free.lock().expect("drawable") = true;
+            freed.notify_all();
+        }
+    }
+
+    unsafe impl Send for StalledDrawableLayer {}
+
+    impl DedicatedRenderableLayer<TimedFrame> for StalledDrawableLayer {
+        const WAKES_ON_FREED_SLOT: bool = true;
+
+        fn render_at(
+            &mut self,
+            frame: &TimedFrame,
+            _target_host_time: Duration,
+            _refresh_period: Duration,
+            _telemetry: Arc<DedicatedPresenterTelemetry>,
+        ) -> Result<(), DedicatedLayerOutcome> {
+            let (free, freed) = &*self.drawable;
+            let mut free = free.lock().expect("drawable");
+            while !*free {
+                free = freed.wait(free).expect("drawable");
+            }
+            self.rendered
+                .lock()
+                .expect("rendered frames")
+                .push(frame.id);
+            Ok(())
+        }
+
+        fn layer_handle(&self) -> Retained<CAMetalLayer> {
+            panic!("fake layer handle is never read by this unit test")
+        }
+    }
+
+    /// #717 R5-16: an Auto/Speed frame is handed to the slot thread, so a
+    /// drawable wait never holds up the caller (the media worker, which
+    /// holds the presenter lock the UI takes). The frame is still presented
+    /// once a drawable frees. On main `submit` drew inline and waited.
+    #[test]
+    fn an_eight_bit_drawable_wait_never_holds_up_the_caller() {
+        let layer = StalledDrawableLayer::default();
+        let probe = layer.clone();
+        let mut thread: DedicatedPresenterThread<
+            StalledDrawableLayer,
+            TimedFrame,
+            DedicatedPresentationStatus,
+        > = DedicatedPresenterThread::default();
+        {
+            let (lock, _cvar) = &*thread.shared;
+            let mut state = lock.lock().expect("state");
+            state.layer_installed = true;
+            state.visible = true;
+            state.layer = Some(layer);
+        }
+        // As install_layer does for a layer that wakes on a freed slot.
+        let _ = thread.slot_freed_sender();
+        // Frees a drawable after two seconds in any case, so the test ends
+        // even where the caller waits.
+        let releaser = std::thread::spawn({
+            let probe = probe.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(2));
+                probe.free_a_drawable();
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(thread.submit(
+            TimedFrame {
+                id: 1,
+                timing: PresentTiming::Newest,
+            },
+            current_host_time(),
+        ));
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(500),
+            "the caller waited {waited:?} for a drawable"
+        );
+        probe.free_a_drawable();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while probe.rendered.lock().expect("rendered").is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*probe.rendered.lock().expect("rendered"), vec![1]);
+        releaser.join().expect("releaser");
     }
 
     #[test]

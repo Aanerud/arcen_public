@@ -95,22 +95,39 @@ fn run_watcher(tx: &watch::Sender<Option<CursorMessage>>, deck_draws_images: boo
     let mut last_shape = None;
     let mut unreadable_logged = false;
     let mut refused_logged = false;
-    let mut seen_cursor = false;
+    let mut watch = CursorWatch::default();
+    let mut kept: Option<CursorReading> = None;
     loop {
         if tx.is_closed() {
             return;
         }
-        // A host without a mouse keeps its cursor hidden for good (Windows
-        // shows the pointer only once a mouse exists); the Deck's own
-        // pointer still moves the desktop, so only an application's hide is
-        // a hide there.
         // SAFETY: GetSystemMetrics has no preconditions.
         let mouse_present = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
-        let Some((showing, handle)) = current_cursor(mouse_present, seen_cursor) else {
+        let Some((reading, handle)) = current_cursor(mouse_present) else {
             std::thread::sleep(POLL_INTERVAL);
             continue;
         };
-        seen_cursor |= showing;
+        let showing = match watch.decide(reading) {
+            DesktopCursor::Shown => true,
+            DesktopCursor::Hidden => false,
+            DesktopCursor::Keep => {
+                if kept != Some(reading) {
+                    kept = Some(reading);
+                    tracing::debug!(
+                        target: crate::logging::SESSION,
+                        showing = reading.showing,
+                        suppressed = reading.suppressed,
+                        has_cursor = reading.has_cursor,
+                        mouse_present = reading.mouse_present,
+                        seen = watch.seen,
+                        "cursor watcher: Windows draws no cursor of its own accord; the Deck keeps its pointer"
+                    );
+                }
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+        };
+        kept = None;
         let now = Instant::now();
         let mut outcome = HostCursorOutcome::Unchanged;
         if last != Some((showing, handle)) {
@@ -174,6 +191,11 @@ fn run_watcher(tx: &watch::Sender<Option<CursorMessage>>, deck_draws_images: boo
                                 target: crate::logging::SESSION,
                                 cursor = %facts.summary(),
                                 images = host.registered_images(),
+                                showing = reading.showing,
+                                suppressed = reading.suppressed,
+                                has_cursor = reading.has_cursor,
+                                mouse_present = reading.mouse_present,
+                                seen = watch.seen,
                                 "cursor watcher: cursor changed"
                             );
                             tx.send_replace(Some(CursorMessage::Record(record)));
@@ -209,48 +231,78 @@ enum DesktopCursor {
     Shown,
     /// An application hid the cursor.
     Hidden,
-    /// The desktop has named no cursor yet this session, and Windows draws
-    /// none for a reason that is not a hide: no mouse input has landed
-    /// (`CURSOR_SUPPRESSED`), or the host has no mouse. The Deck's own
-    /// pointer still moves the desktop, so it keeps what it shows.
+    /// Windows draws no cursor for a reason of its own and names none, so
+    /// an application's hide cannot be told apart: the Deck's own pointer
+    /// still moves the desktop, and it keeps what it shows.
     Keep,
 }
 
-/// Reads one `GetCursorInfo`: `showing` and `suppressed` are its
-/// `CURSOR_SHOWING` and `CURSOR_SUPPRESSED` flags, `has_cursor` whether it
-/// named a cursor; `seen_cursor` whether the desktop has shown a cursor
-/// this session.
-///
-/// A session whose desktop has seen no mouse input yet reads suppressed
-/// with no cursor at all (measured on the lab Pier, every session until a
-/// move landed); reporting that as hidden took the pointer off the Deck.
-/// Once a cursor has been shown, no cursor is an application's hide again
-/// (`SetCursor(NULL)`: a browser's `cursor: none`, a video player), even
-/// on a host without a mouse or after pen or touch input.
-const fn desktop_cursor(
+/// One `GetCursorInfo` reading with `SM_MOUSEPRESENT`, as the watcher logs
+/// it: `showing` and `suppressed` are the `CURSOR_SHOWING` and
+/// `CURSOR_SUPPRESSED` flags, `has_cursor` whether it named a cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorReading {
     showing: bool,
     suppressed: bool,
     has_cursor: bool,
     mouse_present: bool,
-    seen_cursor: bool,
-) -> DesktopCursor {
-    let not_hidden = showing || suppressed || !mouse_present;
-    if has_cursor && not_hidden {
-        DesktopCursor::Shown
-    } else if !showing && not_hidden && !seen_cursor {
-        DesktopCursor::Keep
-    } else {
-        DesktopCursor::Hidden
+}
+
+impl CursorReading {
+    /// What the reading means for the Deck's pointer.
+    ///
+    /// Windows withholds the cursor itself in two cases: `CURSOR_SUPPRESSED`
+    /// (pen or touch input, or no mouse input yet in the session), and a
+    /// host without a mouse, where the display count starts at -1 and the
+    /// Deck's injected moves never show the pointer. There it reports no
+    /// cursor, and an application's hide (`SetCursor(NULL)`: a browser's
+    /// `cursor: none`; `ShowCursor(FALSE)`: a video player) reads exactly
+    /// the same: no flags and no cursor (measured on a Windows 11 lab Pier,
+    /// which also reads `CURSOR_SUPPRESSED` and no cursor after a pen stroke
+    /// that followed a shown arrow). Hiding the Deck's pointer on such a
+    /// reading left a session without a mouse with no pointer after its
+    /// first click, so it is kept: a stale arrow over an application that
+    /// hid its cursor is cosmetic, an invisible pointer is not. With a
+    /// mouse present and nothing suppressed, Windows would draw the cursor,
+    /// so no cursor is an application's hide.
+    const fn desktop_cursor(self) -> DesktopCursor {
+        let windows_withholds = self.suppressed || !self.mouse_present;
+        if self.has_cursor && (self.showing || windows_withholds) {
+            DesktopCursor::Shown
+        } else if !self.showing && windows_withholds {
+            DesktopCursor::Keep
+        } else {
+            DesktopCursor::Hidden
+        }
     }
 }
 
-/// Whether the desktop shows its cursor, and which one; `None` keeps what
-/// the Deck shows.
+/// The watcher's decisions over one session.
+#[derive(Debug, Default)]
+struct CursorWatch {
+    /// The Deck has been shown a cursor this session (logged, so a field
+    /// log tells a kept pointer after a shown one from one never shown).
+    seen: bool,
+}
+
+impl CursorWatch {
+    fn decide(&mut self, reading: CursorReading) -> DesktopCursor {
+        let decision = reading.desktop_cursor();
+        self.seen |= decision == DesktopCursor::Shown;
+        decision
+    }
+}
+
+/// Reads the desktop's cursor; `None` when the input desktop is not
+/// readable (a secure desktop): the Deck keeps what it shows rather than
+/// guessing.
 #[cfg(windows)]
 fn current_cursor(
     mouse_present: bool,
-    seen_cursor: bool,
-) -> Option<(bool, windows::Win32::UI::WindowsAndMessaging::HCURSOR)> {
+) -> Option<(
+    CursorReading,
+    windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+)> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorInfo, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED,
     };
@@ -260,21 +312,15 @@ fn current_cursor(
     };
     // SAFETY: info is initialised with the correct cbSize field.
     if unsafe { GetCursorInfo(&mut info) }.is_err() {
-        // The input desktop is not readable (a secure desktop): keep what
-        // the Deck shows rather than guessing.
         return None;
     }
-    match desktop_cursor(
-        info.flags.0 & CURSOR_SHOWING.0 != 0,
-        info.flags.0 & CURSOR_SUPPRESSED.0 != 0,
-        !info.hCursor.is_invalid(),
+    let reading = CursorReading {
+        showing: info.flags.0 & CURSOR_SHOWING.0 != 0,
+        suppressed: info.flags.0 & CURSOR_SUPPRESSED.0 != 0,
+        has_cursor: !info.hCursor.is_invalid(),
         mouse_present,
-        seen_cursor,
-    ) {
-        DesktopCursor::Shown => Some((true, info.hCursor)),
-        DesktopCursor::Hidden => Some((false, info.hCursor)),
-        DesktopCursor::Keep => None,
-    }
+    };
+    Some((reading, info.hCursor))
 }
 
 /// Copies a cursor's bitmaps into a [`arcen_media::cursor::CursorImage`].
@@ -455,71 +501,87 @@ fn run_watcher(_tx: &watch::Sender<Option<CursorMessage>>, _deck_draws_images: b
 
 #[cfg(test)]
 mod tests {
-    use super::{desktop_cursor, DesktopCursor};
+    use super::{CursorReading, CursorWatch, DesktopCursor};
+
+    /// A reading: the `CURSOR_SHOWING` and `CURSOR_SUPPRESSED` flags,
+    /// whether a cursor was named, `SM_MOUSEPRESENT`.
+    const fn reading(
+        showing: bool,
+        suppressed: bool,
+        has_cursor: bool,
+        mouse_present: bool,
+    ) -> CursorReading {
+        CursorReading {
+            showing,
+            suppressed,
+            has_cursor,
+            mouse_present,
+        }
+    }
+
+    fn decisions(readings: &[CursorReading]) -> Vec<DesktopCursor> {
+        let mut watch = CursorWatch::default();
+        readings.iter().map(|r| watch.decide(*r)).collect()
+    }
 
     #[test]
-    fn a_desktop_that_has_shown_no_cursor_yet_keeps_the_deck_pointer() {
-        // GetCursorInfo on the lab Pier before any move landed:
-        // CURSOR_SUPPRESSED and no cursor, with a mouse present.
+    fn a_host_without_a_mouse_keeps_the_deck_pointer_after_a_click() {
+        use DesktopCursor::{Keep, Shown};
+        // A field Pier without a mouse: moves name no cursor, each press
+        // names the one under the pointer, each release names none again.
+        // Hiding the Deck's pointer on the release left it invisible.
+        let no_cursor = reading(false, false, false, false);
+        let pressed = reading(false, false, true, false);
         assert_eq!(
-            desktop_cursor(false, true, false, true, false),
-            DesktopCursor::Keep
+            decisions(&[no_cursor, pressed, no_cursor, pressed, no_cursor]),
+            [Keep, Shown, Keep, Shown, Keep]
         );
-        // A host without a mouse, before any cursor.
+        // The same with Windows suppressing the cursor and a mouse present.
+        let no_cursor = reading(false, true, false, true);
+        let pressed = reading(false, true, true, true);
         assert_eq!(
-            desktop_cursor(false, false, false, false, false),
-            DesktopCursor::Keep
-        );
-        // Once a move lands it shows the arrow.
-        assert_eq!(
-            desktop_cursor(true, false, true, true, false),
-            DesktopCursor::Shown
-        );
-        assert_eq!(
-            desktop_cursor(false, true, true, true, true),
-            DesktopCursor::Shown
-        );
-        assert_eq!(
-            desktop_cursor(false, false, true, false, true),
-            DesktopCursor::Shown
+            decisions(&[no_cursor, pressed, no_cursor]),
+            [Keep, Shown, Keep]
         );
     }
 
     #[test]
-    fn after_a_cursor_was_shown_no_cursor_is_a_hide() {
-        // SetCursor(NULL) (a browser's `cursor: none`, a video player) on a
-        // host without a mouse, and after pen or touch input suppressed
-        // the cursor.
+    fn a_pen_stroke_after_a_shown_cursor_keeps_the_deck_pointer() {
+        use DesktopCursor::{Hidden, Keep, Shown};
+        // A Windows 11 lab Pier with a mouse, a pen stroke after a session
+        // start: suppressed, no flags while in contact, the arrow while it
+        // hovers, then suppressed with and without the arrow.
         assert_eq!(
-            desktop_cursor(false, false, false, false, true),
-            DesktopCursor::Hidden
-        );
-        assert_eq!(
-            desktop_cursor(false, true, false, true, true),
-            DesktopCursor::Hidden
-        );
-        assert_eq!(
-            desktop_cursor(true, false, false, false, true),
-            DesktopCursor::Hidden
+            decisions(&[
+                reading(false, true, false, true),
+                reading(false, false, false, true),
+                reading(true, false, true, true),
+                reading(false, true, true, true),
+                reading(false, false, false, true),
+                reading(true, false, true, true),
+                reading(false, true, true, true),
+                reading(false, true, false, true),
+            ]),
+            [Keep, Hidden, Shown, Shown, Hidden, Shown, Shown, Keep]
         );
     }
 
     #[test]
-    fn only_an_application_hides_the_pointer() {
-        for seen_cursor in [false, true] {
-            // ShowCursor(FALSE) with a mouse present.
+    fn an_application_hides_the_pointer_where_windows_would_draw_it() {
+        use DesktopCursor::{Hidden, Shown};
+        // SetCursor(NULL) and ShowCursor(FALSE) read no flags and no cursor
+        // on a Windows 11 lab Pier with a mouse, before or after an arrow.
+        let arrow = reading(true, false, true, true);
+        let hidden = reading(false, false, false, true);
+        assert_eq!(decisions(&[hidden]), [Hidden]);
+        assert_eq!(decisions(&[arrow, hidden, arrow]), [Shown, Hidden, Shown]);
+        // ShowCursor(FALSE) that keeps the cursor named.
+        assert_eq!(decisions(&[reading(false, false, true, true)]), [Hidden]);
+        // A cursor Windows draws with none named, with or without a mouse.
+        for mouse_present in [false, true] {
             assert_eq!(
-                desktop_cursor(false, false, true, true, seen_cursor),
-                DesktopCursor::Hidden
-            );
-            assert_eq!(
-                desktop_cursor(false, false, false, true, seen_cursor),
-                DesktopCursor::Hidden
-            );
-            // SetCursor(NULL) while the cursor is shown.
-            assert_eq!(
-                desktop_cursor(true, false, false, true, seen_cursor),
-                DesktopCursor::Hidden
+                decisions(&[arrow, reading(true, false, false, mouse_present)]),
+                [Shown, Hidden]
             );
         }
     }

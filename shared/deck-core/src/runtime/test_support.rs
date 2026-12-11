@@ -18,6 +18,10 @@ use crate::decode::{DecodedVideoFrame, SessionColor, VideoDecodeError, VideoDeco
 /// picture type the caller's pipeline names.
 pub(crate) struct ContractDecoder<N = ()> {
     waiting: bool,
+    /// What [`VideoDecoderBackend::set_stream_geometry`] last said.
+    pub(crate) stream_geometry: Option<(u16, u32, u32)>,
+    /// Runs at the start of every `decode` (a test's probe).
+    pub(crate) on_decode: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     picture: PhantomData<fn() -> N>,
 }
 
@@ -26,7 +30,8 @@ impl<N> fmt::Debug for ContractDecoder<N> {
         formatter
             .debug_struct("ContractDecoder")
             .field("waiting", &self.waiting)
-            .finish()
+            .field("stream_geometry", &self.stream_geometry)
+            .finish_non_exhaustive()
     }
 }
 
@@ -34,6 +39,8 @@ impl<N> Default for ContractDecoder<N> {
     fn default() -> Self {
         Self {
             waiting: true,
+            stream_geometry: None,
+            on_decode: None,
             picture: PhantomData,
         }
     }
@@ -55,6 +62,9 @@ impl<N: Clone + fmt::Debug> VideoDecoderBackend for ContractDecoder<N> {
         header: &VideoHeader,
         payload: &[u8],
     ) -> Result<Option<DecodedVideoFrame<N>>, VideoDecodeError> {
+        if let Some(on_decode) = &self.on_decode {
+            on_decode();
+        }
         header
             .bit_depth()
             .map_err(VideoDecodeError::InvalidWireColor)?;
@@ -96,5 +106,9 @@ impl<N: Clone + fmt::Debug> VideoDecoderBackend for ContractDecoder<N> {
 
     fn notify_discontinuity(&mut self) {
         self.waiting = true;
+    }
+
+    fn set_stream_geometry(&mut self, monitor_id: u16, width: u32, height: u32) {
+        self.stream_geometry = Some((monitor_id, width, height));
     }
 }

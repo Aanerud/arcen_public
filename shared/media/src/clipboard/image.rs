@@ -143,7 +143,9 @@ pub fn dibv5_to_png(dib: &[u8], limits: ImageLimits) -> Result<Vec<u8>, Clipboar
 ///
 /// Rejects APNG, malformed, unsupported, or oversize images.
 pub fn png_to_dibv5(encoded: &[u8], limits: ImageLimits) -> Result<Vec<u8>, ClipboardImageError> {
-    let (info, mut rgba) = decode_png_rgba(encoded, limits)?;
+    let (info, rgba) = decode_png_rgba(encoded, limits)?;
+    // Scrubbed on every return, the early ones included.
+    let rgba = zeroize::Zeroizing::new(rgba);
     let total = DIBV5_HEADER_BYTES
         .checked_add(info.rgba_bytes)
         .ok_or(ClipboardImageError::ArithmeticOverflow)?;
@@ -184,7 +186,6 @@ pub fn png_to_dibv5(encoded: &[u8], limits: ImageLimits) -> Result<Vec<u8>, Clip
     {
         target.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
     }
-    rgba.zeroize();
     Ok(dib)
 }
 
@@ -396,10 +397,18 @@ pub(crate) fn image_info(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PNG decodes started on this thread, for tests that count them.
+    pub(crate) static PNG_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn decode_png_rgba(
     encoded: &[u8],
     limits: ImageLimits,
 ) -> Result<(ImageInfo, Vec<u8>), ClipboardImageError> {
+    #[cfg(test)]
+    PNG_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
     if encoded.len() > limits.max_encoded_bytes {
         return Err(ClipboardImageError::EncodedSize {
             bytes: encoded.len(),
@@ -428,7 +437,9 @@ pub(crate) fn decode_png_rgba(
         return Err(ClipboardImageError::DecoderLimit);
     }
 
-    let mut pixels = Vec::new();
+    // Scrubbed on every return: a frame that fails part way, or a
+    // conversion that does, leaves decoded pixels behind too.
+    let mut pixels = zeroize::Zeroizing::new(Vec::new());
     pixels
         .try_reserve_exact(info.rgba_bytes)
         .map_err(|_| ClipboardImageError::AllocationFailed)?;
@@ -458,7 +469,7 @@ pub(crate) fn decode_png_rgba(
     }
     pixels.truncate(used);
     normalize_rgba(&mut pixels, output.color_type, info.rgba_bytes)?;
-    Ok((info, pixels))
+    Ok((info, std::mem::take(&mut *pixels)))
 }
 
 fn normalize_rgba(

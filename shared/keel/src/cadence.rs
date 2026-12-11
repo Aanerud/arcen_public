@@ -186,11 +186,138 @@ impl SubmissionGate {
     }
 }
 
+/// When an expensive conversion of a captured frame runs (a wide FP16 capture
+/// into a ten-bit encoder input, for example): once, for the newest capture,
+/// when a submission is due. A capture that lands while an earlier one is
+/// still unconverted supersedes it and is counted, never converted, so a
+/// desktop that redraws faster than the stream's rate costs one conversion
+/// per submitted frame, not one per redraw (#717 R4-16).
+///
+/// The adapter lands each capture cheaply (a GPU copy into a surface it
+/// owns), records it with [`Self::note_capture`], and converts that surface
+/// only when [`Self::take_for_submission`] says so, right before it encodes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ConvertAtSubmission {
+    pending: bool,
+    converted: u64,
+    superseded: u64,
+}
+
+/// What [`ConvertAtSubmission::take_counts`] reports since it was last
+/// called.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ConversionCounts {
+    /// Conversions run for a submission.
+    pub converted: u64,
+    /// Captures replaced by a newer one before any conversion.
+    pub superseded: u64,
+}
+
+impl ConvertAtSubmission {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: false,
+            converted: 0,
+            superseded: 0,
+        }
+    }
+
+    /// A capture landed unconverted. Returns whether it superseded an
+    /// earlier capture that was never converted.
+    pub const fn note_capture(&mut self) -> bool {
+        let superseded = self.pending;
+        if superseded {
+            self.superseded += 1;
+        }
+        self.pending = true;
+        superseded
+    }
+
+    /// Whether a landed capture waits for its conversion.
+    #[must_use]
+    pub const fn pending(&self) -> bool {
+        self.pending
+    }
+
+    /// A submission is due: whether the newest landed capture must be
+    /// converted for it now. At most once per capture; a submission with
+    /// nothing new (a keepalive, a pipeline flush) converts nothing.
+    pub const fn take_for_submission(&mut self) -> bool {
+        let convert = self.pending;
+        if convert {
+            self.converted += 1;
+        }
+        self.pending = false;
+        convert
+    }
+
+    /// The landed capture is gone (the capture source was recreated, or its
+    /// conversion failed): nothing waits.
+    pub const fn reset(&mut self) {
+        self.pending = false;
+    }
+
+    /// The counts since the last call.
+    pub const fn take_counts(&mut self) -> ConversionCounts {
+        let counts = ConversionCounts {
+            converted: self.converted,
+            superseded: self.superseded,
+        };
+        self.converted = 0;
+        self.superseded = 0;
+        counts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const KEEPALIVE: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_desktop_faster_than_the_stream_is_converted_once_per_submission() {
+        // A 144 Hz desktop streamed at 60 fps: 144 captures, 60 submissions.
+        let mut conversion = ConvertAtSubmission::new();
+        let mut converted = 0;
+        let mut captured = 0;
+        for tick in 0..720_u32 {
+            // Captures at 144 Hz and submissions at 60 Hz on a 720 Hz clock.
+            if tick % 5 == 0 {
+                conversion.note_capture();
+                captured += 1;
+            }
+            if tick % 12 == 0 && conversion.take_for_submission() {
+                converted += 1;
+            }
+        }
+        assert_eq!(captured, 144);
+        assert_eq!(converted, 60, "one conversion per submitted frame");
+        let counts = conversion.take_counts();
+        assert_eq!(counts.converted, 60);
+        // Every capture was converted, superseded, or is the newest still
+        // waiting for the next submission.
+        assert!(conversion.pending());
+        assert_eq!(counts.superseded + counts.converted + 1, 144);
+        assert_eq!(conversion.take_counts(), ConversionCounts::default());
+    }
+
+    #[test]
+    fn only_a_landed_capture_is_converted_and_only_once() {
+        let mut conversion = ConvertAtSubmission::new();
+        // A keepalive with nothing captured converts nothing.
+        assert!(!conversion.take_for_submission());
+        assert!(!conversion.note_capture());
+        assert!(conversion.note_capture(), "the second supersedes the first");
+        assert!(conversion.pending());
+        assert!(conversion.take_for_submission());
+        // A pipeline flush right after converts nothing again.
+        assert!(!conversion.take_for_submission());
+        conversion.note_capture();
+        conversion.reset();
+        assert!(!conversion.take_for_submission(), "a reset capture is gone");
+    }
 
     #[test]
     fn no_frame_never_emits() {

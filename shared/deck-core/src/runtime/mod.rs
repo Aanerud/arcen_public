@@ -26,6 +26,7 @@ pub mod monitor_router;
 pub mod multi_monitor;
 pub mod raw_hid;
 pub mod session;
+pub mod session_events;
 #[cfg(test)]
 mod test_support;
 pub mod tls;

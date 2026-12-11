@@ -48,6 +48,11 @@
 
 use crate::display::topology::LinuxTopologyPlan;
 use arcen_media::Rotation;
+use arcen_outputs::applied_topology::{
+    compare_applied_topology, BoundsRule, DesktopPixels, Expect, Extent, Fact, ObservedRow,
+    ObservedTopology, Placement, PlannedRow, PlannedTopology, PlannedTopologyError, RosterOrder,
+    TopologyDifference,
+};
 use arcen_outputs::NvidiaRandrNames;
 use thiserror::Error;
 
@@ -142,6 +147,8 @@ pub enum RandrVerifyError {
         expected: bool,
         actual: bool,
     },
+    #[error("RandR reports connected output {0:?} more than once")]
+    DuplicateConnectedHead(String),
 }
 
 /// Maps an xrandr current-rotation word to [`Rotation`]. Exactly the inverse
@@ -350,95 +357,155 @@ pub fn verify_applied_topology(
     {
         return Err(RandrVerifyError::HeadNotNamedByDriver(monitor.head.clone()));
     }
-    let same_head = |head: &str, output: &str| driver_names.is_head(head, output);
-    if state.screen_width != plan.virtual_width || state.screen_height != plan.virtual_height {
-        return Err(RandrVerifyError::ScreenBoundsMismatch {
+    // The comparison is the shared one (`arcen_outputs::applied_topology`):
+    // each RandR output is keyed by the planned head the driver says it is,
+    // or by its own name when it is none, and the plan claims the exact
+    // screen and RandR's order as the NvFBC capture ordinals.
+    let planned = PlannedTopology::<RandrKey, DesktopPixels>::new(
+        plan.monitors
+            .iter()
+            .map(|monitor| PlannedRow {
+                key: RandrKey::Head(monitor.head.clone()),
+                placement: Expect::Equal(Placement {
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: monitor.width,
+                    height: monitor.height,
+                }),
+                rotation: Expect::Equal(monitor.rotation),
+                primary: Expect::Equal(monitor.primary),
+            })
+            .collect(),
+        RosterOrder::CaptureOrdinals,
+        BoundsRule::Equal(Extent {
+            width: plan.virtual_width,
+            height: plan.virtual_height,
+        }),
+    )
+    .map_err(|error| match error {
+        PlannedTopologyError::DuplicateKey(key) => {
+            RandrVerifyError::DuplicateConnectedHead(key.name(driver_names).to_owned())
+        }
+        PlannedTopologyError::Empty => RandrVerifyError::EmptyOutput,
+    })?;
+    let observed = ObservedTopology::<RandrKey, DesktopPixels>::new(
+        state
+            .outputs
+            .iter()
+            .map(|applied| ObservedRow {
+                key: plan
+                    .monitors
+                    .iter()
+                    .find(|monitor| driver_names.is_head(&monitor.head, &applied.name))
+                    .map_or_else(
+                        || RandrKey::Unplanned(applied.name.clone()),
+                        |monitor| RandrKey::Head(monitor.head.clone()),
+                    ),
+                placement: Fact::Known(Placement {
+                    x: applied.x,
+                    y: applied.y,
+                    width: applied.width,
+                    height: applied.height,
+                }),
+                rotation: Fact::Known(applied.rotation),
+                primary: Fact::Known(applied.primary),
+            })
+            .collect(),
+        Fact::Known(Extent {
+            width: state.screen_width,
+            height: state.screen_height,
+        }),
+    );
+    let Err(diff) = compare_applied_topology(&planned, &observed) else {
+        return Ok(());
+    };
+    Err(match diff.first() {
+        TopologyDifference::Duplicate(key) => {
+            RandrVerifyError::DuplicateConnectedHead(key.name(driver_names).to_owned())
+        }
+        TopologyDifference::Unexpected(key) => {
+            RandrVerifyError::UnexpectedConnectedHead(key.name(driver_names).to_owned())
+        }
+        TopologyDifference::Bounds { observed, .. } => RandrVerifyError::ScreenBoundsMismatch {
             expected_width: plan.virtual_width,
             expected_height: plan.virtual_height,
-            actual_width: state.screen_width,
-            actual_height: state.screen_height,
-        });
-    }
-    // Roster, no-extras direction: every RandR-connected output must be one
-    // of this plan's assigned heads. Checked before the missing-head
-    // direction below so an unplanned/hotplugged extra output is reported
-    // as exactly that, not folded into a generic mismatch.
-    for applied in &state.outputs {
-        if !plan
-            .monitors
-            .iter()
-            .any(|monitor| same_head(&monitor.head, &applied.name))
-        {
-            return Err(RandrVerifyError::UnexpectedConnectedHead(
-                applied.name.clone(),
-            ));
+            actual_width: observed.width,
+            actual_height: observed.height,
+        },
+        TopologyDifference::Missing(key) | TopologyDifference::Unproven { key: Some(key), .. } => {
+            RandrVerifyError::HeadNotConnected(key.head().to_owned())
+        }
+        TopologyDifference::Unproven { key: None, .. } => RandrVerifyError::MissingScreenLine,
+        TopologyDifference::CaptureOrder { at, wanted, .. } => {
+            RandrVerifyError::OutputOrderMismatch {
+                position: *at,
+                expected_head: wanted.head().to_owned(),
+                actual_head: state.outputs[*at].name.clone(),
+            }
+        }
+        TopologyDifference::Placement {
+            key,
+            expected,
+            observed,
+        } => RandrVerifyError::GeometryMismatch {
+            head: key.head().to_owned(),
+            expected_x: expected.x,
+            expected_y: expected.y,
+            expected_width: expected.width,
+            expected_height: expected.height,
+            actual_x: observed.x,
+            actual_y: observed.y,
+            actual_width: observed.width,
+            actual_height: observed.height,
+        },
+        TopologyDifference::Rotation {
+            key,
+            expected,
+            observed,
+        } => RandrVerifyError::RotationMismatch {
+            head: key.head().to_owned(),
+            expected: *expected,
+            actual: *observed,
+        },
+        TopologyDifference::Primary {
+            key,
+            expected,
+            observed,
+        } => RandrVerifyError::PrimaryMismatch {
+            head: key.head().to_owned(),
+            expected: *expected,
+            actual: *observed,
+        },
+    })
+}
+
+/// How a `RandR` output is matched to the plan: the planned head the NVIDIA
+/// driver says it is, or, for an output the driver names as no planned
+/// head, its own `RandR` name. The two never compare equal, so an output
+/// whose `RandR` name happens to spell a head's type name (`DFP-0` while
+/// the driver maps `DFP-0` to `DP-0`) is never taken for that head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RandrKey {
+    Head(String),
+    Unplanned(String),
+}
+
+impl RandrKey {
+    /// The planned head, or the unplanned output's name.
+    fn head(&self) -> &str {
+        match self {
+            Self::Head(head) => head,
+            Self::Unplanned(name) => name,
         }
     }
-    // Roster, no-missing direction: every planned head must be connected.
-    for monitor in &plan.monitors {
-        if !state
-            .outputs
-            .iter()
-            .any(|applied| same_head(&monitor.head, &applied.name))
-        {
-            return Err(RandrVerifyError::HeadNotConnected(monitor.head.clone()));
+
+    /// The `RandR` name: the driver's for a planned head.
+    fn name<'a>(&'a self, names: &'a NvidiaRandrNames) -> &'a str {
+        match self {
+            Self::Head(head) => names.randr_output(head).unwrap_or(head),
+            Self::Unplanned(name) => name,
         }
     }
-    // Dense order: the roster is now known to be an exact set match (same
-    // length, same names) — but `state.outputs`' order, as RandR actually
-    // reported it, may still be a permutation of `plan.monitors`' order.
-    // Verify that assumption explicitly, position-for-position, rather than
-    // relying on the name-keyed lookup below (which would silently accept
-    // any permutation).
-    for (position, (monitor, applied)) in plan.monitors.iter().zip(state.outputs.iter()).enumerate()
-    {
-        if !same_head(&monitor.head, &applied.name) {
-            return Err(RandrVerifyError::OutputOrderMismatch {
-                position,
-                expected_head: monitor.head.clone(),
-                actual_head: applied.name.clone(),
-            });
-        }
-    }
-    for monitor in &plan.monitors {
-        let applied = state
-            .outputs
-            .iter()
-            .find(|output| same_head(&monitor.head, &output.name))
-            .expect("roster and order already verified exactly above");
-        if applied.x != monitor.x
-            || applied.y != monitor.y
-            || applied.width != monitor.width
-            || applied.height != monitor.height
-        {
-            return Err(RandrVerifyError::GeometryMismatch {
-                head: monitor.head.clone(),
-                expected_x: monitor.x,
-                expected_y: monitor.y,
-                expected_width: monitor.width,
-                expected_height: monitor.height,
-                actual_x: applied.x,
-                actual_y: applied.y,
-                actual_width: applied.width,
-                actual_height: applied.height,
-            });
-        }
-        if applied.rotation != monitor.rotation {
-            return Err(RandrVerifyError::RotationMismatch {
-                head: monitor.head.clone(),
-                expected: monitor.rotation,
-                actual: applied.rotation,
-            });
-        }
-        if applied.primary != monitor.primary {
-            return Err(RandrVerifyError::PrimaryMismatch {
-                head: monitor.head.clone(),
-                expected: monitor.primary,
-                actual: applied.primary,
-            });
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -831,6 +898,85 @@ mod tests {
             verify_applied_topology(TWO_HEAD, &plan, &type_named(), &[]),
             Ok(())
         );
+    }
+
+    /// An output the driver names as no planned head is never taken for
+    /// one, even when its RandR name spells a head's type name: here the
+    /// driver maps `DFP-0` to `DP-0`, and RandR reports an output named
+    /// `DFP-0` and no `DP-0`.
+    #[test]
+    fn an_output_named_like_a_head_the_driver_maps_elsewhere_is_unexpected() {
+        let plan = plan_for(
+            vec![requested_monitor(
+                "primary",
+                0,
+                0,
+                1920,
+                1080,
+                true,
+                Rotation::Degrees0,
+            )],
+            1,
+        );
+        let names = driver_names(&[("DFP-0", "DP-0")]);
+        assert_eq!(
+            verify_applied_topology(ONE_HEAD, &plan, &names, &[]),
+            Err(RandrVerifyError::UnexpectedConnectedHead(
+                "DFP-0".to_owned()
+            ))
+        );
+    }
+
+    /// RandR reporting a planned head twice was accepted: the roster
+    /// loops compared sets and the order check zipped only the planned
+    /// prefix (#629). The shared comparison counts every observation.
+    #[test]
+    fn a_head_reported_twice_is_never_verified() {
+        let plan = plan_for(
+            vec![
+                requested_monitor("primary", 0, 0, 1920, 1080, true, Rotation::Degrees0),
+                requested_monitor("second", 1920, 0, 1280, 720, false, Rotation::Degrees0),
+            ],
+            2,
+        );
+        let twice = concat!(
+            "Screen 0: minimum 320 x 200, current 3200 x 1080, maximum 8192 x 8192\n",
+            "DFP-0 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 521mm x 293mm\n",
+            "DFP-1 connected 1280x720+1920+0 (normal left inverted right x axis y axis) 400mm x 300mm\n",
+            "DFP-0 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 521mm x 293mm\n",
+        );
+        assert_eq!(
+            verify_applied_topology(twice, &plan, &type_named(), &[]),
+            Err(RandrVerifyError::DuplicateConnectedHead("DFP-0".to_owned()))
+        );
+    }
+
+    /// A head moved 200 pixels down, still to the right of the primary
+    /// and inside the same screen: the Deck's served-layout check would
+    /// call this exact (it compares sides), the operating system's
+    /// placement is compared exactly.
+    #[test]
+    fn a_head_moved_on_the_same_side_is_a_geometry_mismatch() {
+        let plan = plan_for(
+            vec![
+                requested_monitor("primary", 0, 0, 1920, 1080, true, Rotation::Degrees0),
+                requested_monitor("second", 1920, 0, 1280, 720, false, Rotation::Degrees0),
+            ],
+            2,
+        );
+        let moved = concat!(
+            "Screen 0: minimum 320 x 200, current 3200 x 1080, maximum 8192 x 8192\n",
+            "DFP-0 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 521mm x 293mm\n",
+            "DFP-1 connected 1280x720+1920+200 (normal left inverted right x axis y axis) 400mm x 300mm\n",
+        );
+        assert!(matches!(
+            verify_applied_topology(moved, &plan, &type_named(), &[]),
+            Err(RandrVerifyError::GeometryMismatch {
+                actual_x: 1920,
+                actual_y: 200,
+                ..
+            })
+        ));
     }
 
     #[test]

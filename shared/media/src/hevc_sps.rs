@@ -213,15 +213,11 @@ pub fn parse_sps(nal: &[u8]) -> Result<HevcStreamTruth, HevcSpsError> {
         width,
         height,
     )?;
-    let bit_depth_luma = bits.ue()? + 8;
-    let bit_depth_chroma = bits.ue()? + 8;
-    if bit_depth_luma > 16 || bit_depth_chroma > 16 {
-        return Err(HevcSpsError::Invalid("bit_depth"));
-    }
-    let log2_max_poc_lsb = bits.ue()? + 4;
-    if log2_max_poc_lsb > 16 {
-        return Err(HevcSpsError::Invalid("log2_max_pic_order_cnt_lsb_minus4"));
-    }
+    // Each coded field is checked against its range before its offset is
+    // added: a peer's `ue(v)` can be almost any `u32` (#715 R2-10).
+    let bit_depth_luma = bits.ue_max(8, "bit_depth")? + 8;
+    let bit_depth_chroma = bits.ue_max(8, "bit_depth")? + 8;
+    let log2_max_poc_lsb = bits.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")? + 4;
     let sub_layer_ordering_info_present = bits.flag()?;
     let first = if sub_layer_ordering_info_present {
         0
@@ -490,6 +486,11 @@ impl<'a> Bits<'a> {
         Ok(self.0.ue()?)
     }
 
+    /// `ue(v)` refused above `max` with [`HevcSpsError::Invalid`]`(field)`.
+    fn ue_max(&mut self, max: u32, field: &'static str) -> Result<u32, HevcSpsError> {
+        Ok(self.0.ue_max(max, field)?)
+    }
+
     fn se(&mut self) -> Result<i32, HevcSpsError> {
         Ok(self.0.se()?)
     }
@@ -540,6 +541,8 @@ mod tests {
         depth: u32,
         colour: Option<(bool, u32, u32, u32)>,
         predicted_rps: bool,
+        /// `log2_max_pic_order_cnt_lsb_minus4` as coded.
+        poc_lsb_minus4: u32,
         /// Coded size and conformance window `[left, right, top, bottom]`;
         /// `None` keeps the historical 1920x1088 with bottom offset 4.
         geometry: Option<Geometry>,
@@ -576,9 +579,9 @@ mod tests {
                 w.ue(offset);
             }
         }
-        w.ue(fixture.depth - 8);
-        w.ue(fixture.depth - 8);
-        w.ue(4); // log2_max_poc_lsb_minus4
+        w.ue(fixture.depth.wrapping_sub(8));
+        w.ue(fixture.depth.wrapping_sub(8));
+        w.ue(fixture.poc_lsb_minus4);
         w.bit(true); // sub layer ordering info
         w.ue(1);
         w.ue(0);
@@ -649,6 +652,7 @@ mod tests {
             depth: 10,
             colour: Some((true, 1, 1, 1)),
             predicted_rps: false,
+            poc_lsb_minus4: 4,
             geometry: None,
         }))
         .expect("parses");
@@ -681,6 +685,7 @@ mod tests {
             depth: 8,
             colour: None,
             predicted_rps: true,
+            poc_lsb_minus4: 4,
             geometry: None,
         }))
         .expect("parses");
@@ -700,6 +705,7 @@ mod tests {
             depth: 10,
             colour: Some((false, 9, 16, 9)),
             predicted_rps: true,
+            poc_lsb_minus4: 4,
             geometry: None,
         }))
         .expect("parses");
@@ -717,6 +723,7 @@ mod tests {
             depth: 10,
             colour: None,
             predicted_rps: false,
+            poc_lsb_minus4: 4,
             geometry: None,
         });
         let mut access_unit = vec![0, 0, 0, 1, 0x40, 1, 0x0C, 1, 0xFF];
@@ -743,6 +750,7 @@ mod tests {
             depth: 10,
             colour: Some((true, 1, 1, 1)),
             predicted_rps: false,
+            poc_lsb_minus4: 4,
             geometry: Some(((1824, 1184), Some([0, 24, 0, 16]))),
         }))
         .expect("parses");
@@ -762,6 +770,7 @@ mod tests {
             depth: 8,
             colour: None,
             predicted_rps: false,
+            poc_lsb_minus4: 4,
             geometry: Some(((1280, 720), None)),
         }))
         .expect("parses");
@@ -773,9 +782,46 @@ mod tests {
                 depth: 8,
                 colour: None,
                 predicted_rps: false,
+                poc_lsb_minus4: 4,
                 geometry: Some(((64, 64), Some([0, 0, 0, 32]))),
             })),
             Err(HevcSpsError::Invalid("conformance_window"))
+        );
+    }
+
+    #[test]
+    fn coded_fields_out_of_range_are_refused_before_their_offset_is_added() {
+        let fixture = |depth: u32, poc_lsb_minus4: u32| Fixture {
+            profile_idc: 1,
+            chroma: 1,
+            depth,
+            colour: None,
+            predicted_rps: false,
+            poc_lsb_minus4,
+            geometry: Some(((1280, 720), None)),
+        };
+        // bit_depth_luma_minus8 = u32::MAX - 1: adding 8 would overflow.
+        assert_eq!(
+            parse_sps(&sps(&fixture(6, 4))),
+            Err(HevcSpsError::Invalid("bit_depth"))
+        );
+        // Wrapped past the old upper check: 2^32 - 3 + 8 is 5 once wrapped.
+        assert_eq!(
+            parse_sps(&sps(&fixture(5, 4))),
+            Err(HevcSpsError::Invalid("bit_depth"))
+        );
+        assert_eq!(
+            parse_sps(&sps(&fixture(8, u32::MAX - 1))),
+            Err(HevcSpsError::Invalid("log2_max_pic_order_cnt_lsb_minus4"))
+        );
+        assert_eq!(
+            parse_sps(&sps(&fixture(8, 13))),
+            Err(HevcSpsError::Invalid("log2_max_pic_order_cnt_lsb_minus4"))
+        );
+        assert!(parse_sps(&sps(&fixture(16, 12))).is_ok());
+        assert_eq!(
+            parse_sps(&sps(&fixture(17, 4))),
+            Err(HevcSpsError::Invalid("bit_depth"))
         );
     }
 }

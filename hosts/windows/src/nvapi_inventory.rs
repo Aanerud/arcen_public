@@ -392,10 +392,9 @@ pub fn summarize_edid(bytes: &[u8]) -> EdidProbe {
         probe.manufacturer = Some(manufacturer);
     }
     probe.product_code = Some(u16::from_le_bytes([bytes[10], bytes[11]]));
-    let detailed = &bytes[54..72];
-    if detailed[0] != 0 || detailed[1] != 0 {
-        let width = u32::from(detailed[2]) | ((u32::from(detailed[4]) & 0xf0) << 4);
-        let height = u32::from(detailed[5]) | ((u32::from(detailed[7]) & 0xf0) << 4);
+    // A DisplayID extension's preferred timing is the display's mode when
+    // the base block holds only a fallback (a 5K headless display, GAP-084).
+    if let Some((width, height)) = crate::edid::preferred_size(bytes) {
         probe.preferred_width = Some(width);
         probe.preferred_height = Some(height);
     }

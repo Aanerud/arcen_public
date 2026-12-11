@@ -182,6 +182,7 @@ pub const fn status_token(status: UrbStatus) -> &'static str {
         UrbStatus::Disconnected => "disconnected",
         UrbStatus::Protocol => "protocol",
         UrbStatus::Io => "io",
+        UrbStatus::Undelivered => "undelivered",
     }
 }
 

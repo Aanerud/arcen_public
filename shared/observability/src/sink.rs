@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use arcen_telemetry::CanonicalRecord;
 
 const CONTROL_POLL: Duration = Duration::from_millis(1);
-const WORKER_POLL: Duration = Duration::from_millis(10);
 const MAX_SINK_NAME_BYTES: usize = 64;
 
 /// Error returned by an app-owned or writer-backed sink.
@@ -128,6 +127,9 @@ impl<W: Write + Send + 'static> Sink<String> for WriterTextSink<W> {
 enum Command<T> {
     Deliver(T),
     Flush(SyncSender<Result<(), SinkError>>),
+    /// Wakes an idle worker after `shutdown_requested` is set, so the worker
+    /// can block without a periodic timeout.
+    Shutdown,
 }
 
 #[derive(Debug)]
@@ -462,6 +464,9 @@ impl<T: Send + 'static> BoundedSink<T> {
             .state
             .shutdown_requested
             .store(true, Ordering::Release);
+        // A full queue needs no wake: the worker checks the flag after every
+        // item it takes, so it reaches the drain before blocking again.
+        let _wake_result = self.inner.sender.try_send(Command::Shutdown);
         let deadline = Instant::now() + timeout;
         while !self.inner.state.worker_finished.load(Ordering::Acquire) {
             let worker_finished = self
@@ -544,32 +549,42 @@ fn run_worker<T: 'static>(
 ) {
     let _completion = WorkerCompletionGuard { state };
     loop {
-        match receiver.recv_timeout(WORKER_POLL) {
+        match receiver.recv() {
             Ok(Command::Deliver(item)) => deliver_item(sink.as_mut(), item, state),
             Ok(Command::Flush(reply)) => {
                 let result = flush_sink(sink.as_mut(), state);
                 let _reply_result = reply.try_send(result);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Command::Shutdown) => {}
+            Err(mpsc::RecvError) => break,
         }
 
         if state.shutdown_requested.load(Ordering::Acquire) {
-            match receiver.try_recv() {
-                Ok(Command::Deliver(item)) => deliver_item(sink.as_mut(), item, state),
-                Ok(Command::Flush(reply)) => {
-                    let result = flush_sink(sink.as_mut(), state);
-                    let _reply_result = reply.try_send(result);
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                    if let Err(error) = flush_sink(sink.as_mut(), state) {
-                        if let Ok(mut shutdown_error) = state.shutdown_error.lock() {
-                            *shutdown_error = Some(error);
-                        }
-                    }
-                    break;
-                }
+            drain_and_flush(receiver, sink.as_mut(), state);
+            break;
+        }
+    }
+}
+
+fn drain_and_flush<T: 'static>(
+    receiver: &Receiver<Command<T>>,
+    sink: &mut dyn Sink<T>,
+    state: &SinkState,
+) {
+    loop {
+        match receiver.try_recv() {
+            Ok(Command::Deliver(item)) => deliver_item(sink, item, state),
+            Ok(Command::Flush(reply)) => {
+                let result = flush_sink(sink, state);
+                let _reply_result = reply.try_send(result);
             }
+            Ok(Command::Shutdown) => {}
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+    if let Err(error) = flush_sink(sink, state) {
+        if let Ok(mut shutdown_error) = state.shutdown_error.lock() {
+            *shutdown_error = Some(error);
         }
     }
 }

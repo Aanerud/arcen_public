@@ -54,7 +54,7 @@ use arcen_telemetry::CorrelationId;
 
 pub use capability::{
     CapabilityMismatch, CapabilityRangeError, OutputCapabilities, OutputDemand, OutputSurface,
-    RollbackGuarantee, admits,
+    RollbackGuarantee, ShownOutputs, admits,
 };
 pub use error::{BindFailure, OutputStage, OutputTransactionError};
 pub use transaction::{CommittedOutput, OutputTransaction, OutputTransactionState};

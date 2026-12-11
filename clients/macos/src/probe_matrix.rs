@@ -108,6 +108,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arcen_media::test_pattern::TestPattern;
+use arcen_media::video::probe_report::{self, ProbeOutcome, ProbeRowCore};
 use arcen_media::video::{VideoVariant, PROBE_MATRIX};
 use arcen_media::{BitDepth, ChromaSubsampling, ColorRange, VideoCodec};
 use serde::{Deserialize, Serialize};
@@ -182,7 +183,7 @@ fn run(
             let mut finding =
                 probe_one_row(row, parameter_sets_dir, reference_pattern, roundtrip_meta);
             if let Some(note) = &mismatch_note {
-                finding.push_note(note);
+                finding.core.push_note(note);
             }
             finding
         })
@@ -312,62 +313,69 @@ fn render_json(report: &ProbeReport) -> Result<String, String> {
 /// (`roundtrip_mean_error`, `roundtrip_pattern`): additive, and needed to
 /// report the round-trip mean alongside the max and to record which
 /// pattern was actually used, per this module's doc.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct RowFinding {
-    variant: String,
-    encoder_init: ProbeOutcome,
-    encoder_error: Option<String>,
-    decode: ProbeOutcome,
+    /// The fields every probe report shares (`arcen_media::video::probe_report`).
+    core: ProbeRowCore,
     hardware_decode: Option<bool>,
     delivered_pixel_format: Option<String>,
     color_extensions_attached: Option<String>,
     roundtrip_max_error: Option<f64>,
     roundtrip_mean_error: Option<f64>,
     roundtrip_pattern: Option<String>,
-    sustained_fps: Option<f64>,
-    bitrate_mbps: Option<f64>,
-    notes: String,
 }
 
 impl RowFinding {
     fn new(variant: String) -> Self {
         Self {
-            variant,
-            encoder_init: ProbeOutcome::Untested,
-            encoder_error: None,
-            decode: ProbeOutcome::Untested,
+            core: ProbeRowCore::new(variant),
             hardware_decode: None,
             delivered_pixel_format: None,
             color_extensions_attached: None,
             roundtrip_max_error: None,
             roundtrip_mean_error: None,
             roundtrip_pattern: None,
-            sustained_fps: None,
-            bitrate_mbps: None,
-            notes: String::new(),
         }
-    }
-
-    /// Appends `text` to `notes`, separating existing notes with `"; "` so
-    /// every explanation this tool accumulates for a row survives, rather
-    /// than the last one overwriting the rest.
-    fn push_note(&mut self, text: &str) {
-        if !self.notes.is_empty() {
-            self.notes.push_str("; ");
-        }
-        self.notes.push_str(text);
     }
 }
 
-/// `docs/testing/color-matrix-results.json`'s `decode`/`encoder_init`
-/// value vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ProbeOutcome {
-    Ok,
-    Failed,
-    Unsupported,
-    Untested,
+/// The Deck's view of a row: the shared fields and the decode-side ones,
+/// in the committed schema's key order.
+impl Serialize for RowFinding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            variant: &'a str,
+            encoder_init: ProbeOutcome,
+            encoder_error: &'a Option<String>,
+            decode: ProbeOutcome,
+            hardware_decode: Option<bool>,
+            delivered_pixel_format: &'a Option<String>,
+            color_extensions_attached: &'a Option<String>,
+            roundtrip_max_error: Option<f64>,
+            roundtrip_mean_error: Option<f64>,
+            roundtrip_pattern: &'a Option<String>,
+            sustained_fps: Option<f64>,
+            bitrate_mbps: Option<f64>,
+            notes: &'a str,
+        }
+        View {
+            variant: &self.core.variant,
+            encoder_init: self.core.encoder_init,
+            encoder_error: &self.core.encoder_error,
+            decode: self.core.decode,
+            hardware_decode: self.hardware_decode,
+            delivered_pixel_format: &self.delivered_pixel_format,
+            color_extensions_attached: &self.color_extensions_attached,
+            roundtrip_max_error: self.roundtrip_max_error,
+            roundtrip_mean_error: self.roundtrip_mean_error,
+            roundtrip_pattern: &self.roundtrip_pattern,
+            sustained_fps: self.core.sustained_fps,
+            bitrate_mbps: self.core.bitrate_mbps,
+            notes: &self.core.notes,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -413,7 +421,11 @@ fn environment_info() -> EnvironmentInfo {
         environment_id,
         host: None,
         client,
-        recorded_at: format_utc_timestamp(SystemTime::now()),
+        recorded_at: probe_report::recorded_at(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs()),
+        ),
         arcen_commit: option_env!("ARCEN_SOURCE_REVISION")
             .unwrap_or("unknown")
             .to_string(),
@@ -448,8 +460,8 @@ fn probe_one_row(
     }
 
     let Some(codec) = ProbeCodec::from_media_codec(row.video.codec) else {
-        finding.decode = ProbeOutcome::Unsupported;
-        finding.push_note(
+        finding.core.decode = ProbeOutcome::Unsupported;
+        finding.core.push_note(
             "VP9/JPEG have no CMVideoFormatDescriptionCreateFromParameterSets entry point in \
              the vendored apple-cf bindings this tool uses, so this row is not attempted here",
         );
@@ -457,11 +469,13 @@ fn probe_one_row(
     };
 
     let Some(dir) = parameter_sets_dir else {
-        finding.push_note("no --parameter-sets directory was supplied; every row is untested");
+        finding
+            .core
+            .push_note("no --parameter-sets directory was supplied; every row is untested");
         return finding;
     };
     let Some(path) = find_input_file(dir, &id) else {
-        finding.push_note(&format!(
+        finding.core.push_note(&format!(
             "no parameter-set input found for `{id}` under {} (tried: no extension, .bin, \
              .annexb, .h264, .hevc, .264, .265, .obu)",
             dir.display(),
@@ -471,14 +485,16 @@ fn probe_one_row(
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            finding.push_note(&format!("failed to read {}: {error}", path.display()));
+            finding
+                .core
+                .push_note(&format!("failed to read {}: {error}", path.display()));
             return finding;
         }
     };
 
     let nals = split_annex_b(&bytes);
     if nals.is_empty() {
-        finding.push_note(&format!(
+        finding.core.push_note(&format!(
             "{} contained no Annex-B NAL units",
             path.display()
         ));
@@ -487,7 +503,7 @@ fn probe_one_row(
 
     let params = latest_parameter_sets(&nals, codec);
     if !params.is_complete(codec) {
-        finding.push_note(&format!(
+        finding.core.push_note(&format!(
             "{} lacked a complete parameter set for {codec:?} (need {})",
             path.display(),
             codec.required_parameter_sets_description(),
@@ -524,11 +540,13 @@ fn probe_one_av1_row(
     roundtrip_meta: Option<RoundtripMeta>,
 ) {
     let Some(dir) = parameter_sets_dir else {
-        finding.push_note("no --parameter-sets directory was supplied; every row is untested");
+        finding
+            .core
+            .push_note("no --parameter-sets directory was supplied; every row is untested");
         return;
     };
     let Some(path) = find_input_file(dir, id) else {
-        finding.push_note(&format!(
+        finding.core.push_note(&format!(
             "no parameter-set input found for `{id}` under {} (tried: no extension, .bin, \
              .annexb, .h264, .hevc, .264, .265, .obu)",
             dir.display(),
@@ -538,15 +556,17 @@ fn probe_one_av1_row(
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            finding.push_note(&format!("failed to read {}: {error}", path.display()));
+            finding
+                .core
+                .push_note(&format!("failed to read {}: {error}", path.display()));
             return;
         }
     };
     let obus = match av1::parse_obus(&bytes) {
         Ok(obus) => obus,
         Err(error) => {
-            finding.decode = ProbeOutcome::Failed;
-            finding.push_note(&format!(
+            finding.core.decode = ProbeOutcome::Failed;
+            finding.core.push_note(&format!(
                 "{} did not parse as AV1 OBUs: {error}",
                 path.display()
             ));
@@ -557,7 +577,7 @@ fn probe_one_av1_row(
         .iter()
         .find(|obu| obu.obu_type == av1::ObuType::SequenceHeader)
     else {
-        finding.push_note(&format!(
+        finding.core.push_note(&format!(
             "{} contained no AV1 Sequence Header OBU",
             path.display()
         ));
@@ -566,8 +586,8 @@ fn probe_one_av1_row(
     let fields = match av1::parse_sequence_header(sequence_header.payload) {
         Ok(fields) => fields,
         Err(error) => {
-            finding.decode = ProbeOutcome::Failed;
-            finding.push_note(&format!(
+            finding.core.decode = ProbeOutcome::Failed;
+            finding.core.push_note(&format!(
                 "failed to parse the AV1 Sequence Header OBU: {error}"
             ));
             return;
@@ -811,45 +831,6 @@ fn fourcc_string(format: u32) -> String {
     String::from_utf8_lossy(&format.to_be_bytes()).into_owned()
 }
 
-/// Days since the Unix epoch to a proleptic-Gregorian `(year, month, day)`.
-/// Howard Hinnant's public-domain `civil_from_days` algorithm
-/// (<https://howardhinnant.github.io/date_algorithms.html>), transcribed
-/// with an explicit per-branch cast (rather than casting the whole
-/// `if`/`else` result) so there is no reliance on operator-precedence
-/// between `as` and a block expression. Reproduced here rather than pulled
-/// in as a new Cargo dependency, since this diagnostic tool's `recorded_at`
-/// timestamp is the only place that needs it.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m: u32 = if mp < 10 {
-        (mp + 3) as u32
-    } else {
-        (mp - 9) as u32
-    };
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// Formats a [`SystemTime`] as a UTC `YYYY-MM-DDTHH:MM:SSZ` timestamp for
-/// the report's `recorded_at` field.
-fn format_utc_timestamp(system_time: SystemTime) -> String {
-    let duration = system_time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let total_secs = duration.as_secs();
-    let days = (total_secs / 86_400) as i64;
-    let secs_of_day = total_secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
 /// Filenames this tool looks for inside `--parameter-sets <dir>`, tried in
 /// this order, for one variant id. The host side (`capenc`) is expected to
 /// produce a real capture per variant under one of these names: Annex-B
@@ -1003,8 +984,8 @@ mod backend {
         let format = match build_format_description(codec, params) {
             Ok(format) => format,
             Err(error) => {
-                finding.decode = ProbeOutcome::Failed;
-                finding.push_note(&error);
+                finding.core.decode = ProbeOutcome::Failed;
+                finding.core.push_note(&error);
                 return;
             }
         };
@@ -1014,11 +995,11 @@ mod backend {
         let attributes = requested_pixel_format.and_then(build_destination_attributes);
 
         match probe_requires_hardware(&format, attributes.as_ref()) {
-            Ok(()) => finding.push_note(
+            Ok(()) => finding.core.push_note(
                 "hardware-required probe: VTDecompressionSessionCreate succeeded with \
                  kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder=true",
             ),
-            Err((status, error)) => finding.push_note(&format!(
+            Err((status, error)) => finding.core.push_note(&format!(
                 "hardware-required probe: {error} (OSStatus {status}); if the unforced session \
                  below still decodes, this Mac is falling back to SOFTWARE for this format \
                  rather than genuinely lacking support for it",
@@ -1035,13 +1016,15 @@ mod backend {
         ) {
             Ok(session) => session,
             Err(error) => {
-                finding.decode = ProbeOutcome::Failed;
-                finding.push_note(&format!("VTDecompressionSessionCreate: {error}"));
+                finding.core.decode = ProbeOutcome::Failed;
+                finding
+                    .core
+                    .push_note(&format!("VTDecompressionSessionCreate: {error}"));
                 return;
             }
         };
         if let Err(error) = session.set_real_time(true) {
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "VTSessionSetProperty(RealTime) failed (non-fatal): {error}"
             ));
         }
@@ -1049,7 +1032,7 @@ mod backend {
         finding.hardware_decode = query_hardware_accelerated(&session);
 
         if access_units.is_empty() {
-            finding.push_note(
+            finding.core.push_note(
                 "parameter sets were present but the input contained no coded picture (VCL) \
                  NAL units; the session above was created but decode was not exercised",
             );
@@ -1110,15 +1093,17 @@ mod backend {
         });
 
         if decoded_count == 0 {
-            finding.decode = ProbeOutcome::Failed;
+            finding.core.decode = ProbeOutcome::Failed;
             match decode_error {
-                Some(error) => finding.push_note(&error),
-                None => finding.push_note("no frame was delivered by the decode callback"),
+                Some(error) => finding.core.push_note(&error),
+                None => finding
+                    .core
+                    .push_note("no frame was delivered by the decode callback"),
             }
             return;
         }
 
-        finding.decode = ProbeOutcome::Ok;
+        finding.core.decode = ProbeOutcome::Ok;
         finding.delivered_pixel_format = last_delivered_format;
 
         if let Some(pattern) = reference_pattern {
@@ -1126,7 +1111,7 @@ mod backend {
                 Some(buffer) => {
                     record_roundtrip_accuracy(finding, &buffer, row, pattern, roundtrip_meta)
                 }
-                None => finding.push_note(
+                None => finding.core.push_note(
                     "roundtrip_max_error was not computed: a frame decoded (status == 0) but \
                      carried no image buffer",
                 ),
@@ -1135,24 +1120,24 @@ mod backend {
 
         let elapsed_secs = elapsed.as_secs_f64();
         if decoded_count >= 2 && elapsed_secs > 0.0 {
-            finding.sustained_fps = Some(decoded_count as f64 / elapsed_secs);
-            finding.bitrate_mbps =
+            finding.core.sustained_fps = Some(decoded_count as f64 / elapsed_secs);
+            finding.core.bitrate_mbps =
                 Some((submitted_bytes as f64 * 8.0) / elapsed_secs / 1_000_000.0);
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "sustained_fps/bitrate_mbps are a tight decode-loop measurement over {} access \
                  unit(s) fed back-to-back from a static file, not paced real-time playback -- a \
                  static capture carries no per-frame timing to pace against",
                 access_units.len(),
             ));
         } else {
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "only {decoded_count} frame(s) decoded from this input; not enough to measure a \
                  rate",
             ));
         }
         let failed_units = frames.len().saturating_sub(decoded_count);
         if failed_units > 0 {
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "{failed_units} of {} submitted access unit(s) did not decode cleanly",
                 frames.len(),
             ));
@@ -1188,8 +1173,8 @@ mod backend {
         let format = match build_av1_format_description(fields, sequence_header_obu) {
             Ok(format) => format,
             Err(error) => {
-                finding.decode = ProbeOutcome::Failed;
-                finding.push_note(&error);
+                finding.core.decode = ProbeOutcome::Failed;
+                finding.core.push_note(&error);
                 return;
             }
         };
@@ -1199,11 +1184,11 @@ mod backend {
         let attributes = requested_pixel_format.and_then(build_destination_attributes);
 
         match probe_requires_hardware(&format, attributes.as_ref()) {
-            Ok(()) => finding.push_note(
+            Ok(()) => finding.core.push_note(
                 "hardware-required probe: VTDecompressionSessionCreate succeeded with \
                  kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder=true",
             ),
-            Err((status, error)) => finding.push_note(&format!(
+            Err((status, error)) => finding.core.push_note(&format!(
                 "hardware-required probe: {error} (OSStatus {status}); if the unforced session \
                  below still decodes, this Mac is falling back to SOFTWARE for this format \
                  rather than genuinely lacking support for it",
@@ -1220,13 +1205,15 @@ mod backend {
         ) {
             Ok(session) => session,
             Err(error) => {
-                finding.decode = ProbeOutcome::Failed;
-                finding.push_note(&format!("VTDecompressionSessionCreate: {error}"));
+                finding.core.decode = ProbeOutcome::Failed;
+                finding
+                    .core
+                    .push_note(&format!("VTDecompressionSessionCreate: {error}"));
                 return;
             }
         };
         if let Err(error) = session.set_real_time(true) {
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "VTSessionSetProperty(RealTime) failed (non-fatal): {error}"
             ));
         }
@@ -1234,7 +1221,7 @@ mod backend {
         finding.hardware_decode = query_hardware_accelerated(&session);
 
         if temporal_units.is_empty() {
-            finding.push_note(
+            finding.core.push_note(
                 "a Sequence Header OBU was present but the input contained no other Temporal \
                  Unit; the session above was created but decode was not exercised",
             );
@@ -1291,15 +1278,17 @@ mod backend {
         });
 
         if decoded_count == 0 {
-            finding.decode = ProbeOutcome::Failed;
+            finding.core.decode = ProbeOutcome::Failed;
             match decode_error {
-                Some(error) => finding.push_note(&error),
-                None => finding.push_note("no frame was delivered by the decode callback"),
+                Some(error) => finding.core.push_note(&error),
+                None => finding
+                    .core
+                    .push_note("no frame was delivered by the decode callback"),
             }
             return;
         }
 
-        finding.decode = ProbeOutcome::Ok;
+        finding.core.decode = ProbeOutcome::Ok;
         finding.delivered_pixel_format = last_delivered_format;
 
         if let Some(pattern) = reference_pattern {
@@ -1307,7 +1296,7 @@ mod backend {
                 Some(buffer) => {
                     record_roundtrip_accuracy(finding, &buffer, row, pattern, roundtrip_meta)
                 }
-                None => finding.push_note(
+                None => finding.core.push_note(
                     "roundtrip_max_error was not computed: a frame decoded (status == 0) but \
                      carried no image buffer",
                 ),
@@ -1316,24 +1305,24 @@ mod backend {
 
         let elapsed_secs = elapsed.as_secs_f64();
         if decoded_count >= 2 && elapsed_secs > 0.0 {
-            finding.sustained_fps = Some(decoded_count as f64 / elapsed_secs);
-            finding.bitrate_mbps =
+            finding.core.sustained_fps = Some(decoded_count as f64 / elapsed_secs);
+            finding.core.bitrate_mbps =
                 Some((submitted_bytes as f64 * 8.0) / elapsed_secs / 1_000_000.0);
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "sustained_fps/bitrate_mbps are a tight decode-loop measurement over {} \
                  Temporal Unit(s) fed back-to-back from a static file, not paced real-time \
                  playback -- a static capture carries no per-frame timing to pace against",
                 temporal_units.len(),
             ));
         } else {
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "only {decoded_count} frame(s) decoded from this input; not enough to measure a \
                  rate",
             ));
         }
         let failed_units = frames.len().saturating_sub(decoded_count);
         if failed_units > 0 {
-            finding.push_note(&format!(
+            finding.core.push_note(&format!(
                 "{failed_units} of {} submitted Temporal Unit(s) did not decode cleanly",
                 frames.len(),
             ));
@@ -1359,7 +1348,7 @@ mod backend {
         let height = buffer.height();
         if let Some(meta) = roundtrip_meta {
             if meta.width as usize != width || meta.height as usize != height {
-                finding.push_note(&format!(
+                finding.core.push_note(&format!(
                     "geometry mismatch: roundtrip-meta.json recorded {}x{} but VideoToolbox \
                      delivered {width}x{height}; comparing against the delivered size anyway, \
                      since that is what was actually decoded",
@@ -1371,7 +1360,9 @@ mod backend {
         let bgra = match decoded_buffer_to_bgra(buffer, transform) {
             Ok(bgra) => bgra,
             Err(error) => {
-                finding.push_note(&format!("roundtrip_max_error was not computed: {error}"));
+                finding
+                    .core
+                    .push_note(&format!("roundtrip_max_error was not computed: {error}"));
                 return;
             }
         };
@@ -1380,7 +1371,7 @@ mod backend {
                 finding.roundtrip_max_error = Some(f64::from(accuracy.max_error));
                 finding.roundtrip_mean_error = Some(accuracy.mean_error);
                 finding.roundtrip_pattern = Some(pattern.token().to_string());
-                finding.push_note(&format!(
+                finding.core.push_note(&format!(
                     "roundtrip_max_error/roundtrip_mean_error measure a REAL encode+decode \
                      against pattern `{}` at {width}x{height}; this includes codec \
                      quantisation loss and is NOT the same claim as \
@@ -1390,7 +1381,7 @@ mod backend {
                     accuracy.worst_at,
                 ));
             }
-            None => finding.push_note(
+            None => finding.core.push_note(
                 "roundtrip_max_error was not computed: the recovered buffer was shorter than \
                  width*height*4 bytes",
             ),
@@ -1863,8 +1854,8 @@ mod backend {
         _reference_pattern: Option<TestPattern>,
         _roundtrip_meta: Option<RoundtripMeta>,
     ) {
-        finding.decode = ProbeOutcome::Unsupported;
-        finding.push_note(
+        finding.core.decode = ProbeOutcome::Unsupported;
+        finding.core.push_note(
             "this arcen-deck binary was built for a non-macOS target, so VideoToolbox is \
              unavailable here; probe-matrix only probes real decode behaviour on macOS",
         );
@@ -1880,8 +1871,8 @@ mod backend {
         _reference_pattern: Option<TestPattern>,
         _roundtrip_meta: Option<RoundtripMeta>,
     ) {
-        finding.decode = ProbeOutcome::Unsupported;
-        finding.push_note(
+        finding.core.decode = ProbeOutcome::Unsupported;
+        finding.core.push_note(
             "this arcen-deck binary was built for a non-macOS target, so VideoToolbox is \
              unavailable here; probe-matrix only probes real decode behaviour on macOS",
         );
@@ -2130,59 +2121,17 @@ mod tests {
         assert_eq!(ProbeCodec::from_media_codec(VideoCodec::Jpeg), None);
     }
 
-    // ---- civil_from_days / format_utc_timestamp ----
-
-    #[test]
-    fn epoch_formats_as_expected() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn known_dates_round_trip_through_civil_from_days() {
-        // 2024-02-29 (leap day) is 19782 days after the epoch.
-        assert_eq!(civil_from_days(19782), (2024, 2, 29));
-        // 2000-03-01 is 11017 days after the epoch (crosses the y2k leap day).
-        assert_eq!(civil_from_days(11017), (2000, 3, 1));
-        // 1999-12-31 is 10956 days after the epoch.
-        assert_eq!(civil_from_days(10956), (1999, 12, 31));
-    }
-
-    #[test]
-    fn format_utc_timestamp_includes_time_of_day() {
-        let time =
-            UNIX_EPOCH + std::time::Duration::from_secs(19782 * 86_400 + 13 * 3600 + 5 * 60 + 9);
-        assert_eq!(format_utc_timestamp(time), "2024-02-29T13:05:09Z");
-    }
-
     // ---- JSON shape ----
-
-    #[test]
-    fn probe_outcome_serialises_to_exact_lowercase_strings() {
-        assert_eq!(serde_json::to_string(&ProbeOutcome::Ok).unwrap(), "\"ok\"");
-        assert_eq!(
-            serde_json::to_string(&ProbeOutcome::Failed).unwrap(),
-            "\"failed\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ProbeOutcome::Unsupported).unwrap(),
-            "\"unsupported\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ProbeOutcome::Untested).unwrap(),
-            "\"untested\""
-        );
-    }
 
     #[test]
     fn report_json_shape_matches_the_committed_schema_field_names() {
         let mut row = RowFinding::new("hevc-444-10-full-bt709".to_string());
-        row.decode = ProbeOutcome::Ok;
+        row.core.decode = ProbeOutcome::Ok;
         row.hardware_decode = Some(true);
         row.delivered_pixel_format = Some("xf44".to_string());
-        row.push_note("first note");
-        row.push_note("second note");
-        assert_eq!(row.notes, "first note; second note");
+        row.core.push_note("first note");
+        row.core.push_note("second note");
+        assert_eq!(row.core.notes, "first note; second note");
 
         let report = ProbeReport {
             schema_version: 1,
@@ -2204,6 +2153,27 @@ mod tests {
 
         let json = render_json(&report).expect("render_json must succeed");
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        // The row keeps the committed schema's key order.
+        let keys = [
+            "\"variant\"",
+            "\"encoder_init\"",
+            "\"encoder_error\"",
+            "\"decode\"",
+            "\"hardware_decode\"",
+            "\"delivered_pixel_format\"",
+            "\"color_extensions_attached\"",
+            "\"roundtrip_max_error\"",
+            "\"roundtrip_mean_error\"",
+            "\"roundtrip_pattern\"",
+            "\"sustained_fps\"",
+            "\"bitrate_mbps\"",
+            "\"notes\"",
+        ];
+        let positions: Vec<usize> = keys
+            .iter()
+            .map(|key| json.find(key).unwrap_or_else(|| panic!("{key} missing")))
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{json}");
 
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["results"][0]["variant"], "hevc-444-10-full-bt709");
@@ -2224,9 +2194,9 @@ mod tests {
     #[test]
     fn fresh_row_finding_defaults_to_untested_with_empty_notes() {
         let row = RowFinding::new("id".to_string());
-        assert_eq!(row.decode, ProbeOutcome::Untested);
-        assert_eq!(row.encoder_init, ProbeOutcome::Untested);
-        assert_eq!(row.notes, "");
+        assert_eq!(row.core.decode, ProbeOutcome::Untested);
+        assert_eq!(row.core.encoder_init, ProbeOutcome::Untested);
+        assert_eq!(row.core.notes, "");
         assert!(row.hardware_decode.is_none());
     }
 
@@ -2255,8 +2225,8 @@ mod tests {
     fn row_without_a_parameter_sets_directory_is_untested() {
         let row = VideoVariant::from_id("hevc-444-10-full-bt709").expect("target row parses");
         let finding = probe_one_row(row, None, None, None);
-        assert_eq!(finding.decode, ProbeOutcome::Untested);
-        assert!(finding.notes.contains("no --parameter-sets directory"));
+        assert_eq!(finding.core.decode, ProbeOutcome::Untested);
+        assert!(finding.core.notes.contains("no --parameter-sets directory"));
     }
 
     #[test]
@@ -2266,8 +2236,8 @@ mod tests {
         // no file named after this variant id.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let finding = probe_one_row(row, Some(dir), None, None);
-        assert_eq!(finding.decode, ProbeOutcome::Untested);
-        assert!(finding.notes.contains("no parameter-set input found"));
+        assert_eq!(finding.core.decode, ProbeOutcome::Untested);
+        assert!(finding.core.notes.contains("no parameter-set input found"));
     }
 
     #[test]
@@ -2282,8 +2252,8 @@ mod tests {
                 continue;
             }
             let finding = probe_one_row(row, None, None, None);
-            assert_eq!(finding.decode, ProbeOutcome::Untested, "{}", row.id());
-            assert!(finding.notes.contains("no --parameter-sets directory"));
+            assert_eq!(finding.core.decode, ProbeOutcome::Untested, "{}", row.id());
+            assert!(finding.core.notes.contains("no --parameter-sets directory"));
         }
     }
 
@@ -2292,9 +2262,9 @@ mod tests {
         let row = VideoVariant::from_id("av1-444-10-full-bt709").expect("av1 row parses");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let finding = probe_one_row(row, Some(dir), None, None);
-        assert_eq!(finding.decode, ProbeOutcome::Untested);
-        assert!(finding.notes.contains("no parameter-set input found"));
-        assert!(finding.notes.contains(".obu"));
+        assert_eq!(finding.core.decode, ProbeOutcome::Untested);
+        assert!(finding.core.notes.contains("no parameter-set input found"));
+        assert!(finding.core.notes.contains(".obu"));
     }
 
     // ---- av1_temporal_units ----
@@ -2353,7 +2323,7 @@ mod tests {
         let report = run(None, None);
         assert_eq!(report.results.len(), PROBE_MATRIX.len());
         for (row, finding) in PROBE_MATRIX.iter().copied().zip(report.results.iter()) {
-            assert_eq!(finding.variant, row.id());
+            assert_eq!(finding.core.variant, row.id());
         }
     }
 

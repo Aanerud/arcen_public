@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{Debug, Display, Formatter};
 
+pub mod code_identity;
 mod direct_resume;
+pub mod local_proof;
 
 pub use direct_resume::*;
 
@@ -161,6 +163,12 @@ impl PreparedDisclaimer {
         let text = std::str::from_utf8(content)
             .map_err(|_| DisclaimerError::InvalidUtf8)?
             .to_owned();
+        // A Deck refuses a disclaimer with a control character, which would
+        // stop every sign-in (and every resume during a hold): refuse it
+        // when the Pier loads it instead, so the Pier says why.
+        if text.chars().any(char::is_control) {
+            return Err(DisclaimerError::ControlCharacter);
+        }
         let digest = DisclaimerDigest(Sha256::digest(content).into());
         Ok(Self {
             locale,
@@ -263,6 +271,9 @@ pub enum DisclaimerError {
     ContentTooLarge,
     /// Disclaimer content was not valid UTF-8.
     InvalidUtf8,
+    /// Disclaimer content holds a control character: a line break
+    /// (including a trailing newline), a tab or another one.
+    ControlCharacter,
     /// Digest was not canonical lowercase SHA-256 hexadecimal.
     InvalidDigest,
 }
@@ -276,6 +287,10 @@ impl Display for DisclaimerError {
             Self::EmptyContent => "disclaimer content is empty",
             Self::ContentTooLarge => "disclaimer content exceeds 16 KiB",
             Self::InvalidUtf8 => "disclaimer content is not valid UTF-8",
+            Self::ControlCharacter => {
+                "disclaimer content contains a control character (a line break, including a \
+                 trailing newline, or a tab); write it as one line without a final newline"
+            }
             Self::InvalidDigest => "disclaimer digest is not lowercase SHA-256 hexadecimal",
         })
     }
@@ -1190,8 +1205,27 @@ mod tests {
             Err(DisclaimerError::InvalidUtf8)
         );
         assert_eq!(
-            PreparedDisclaimer::from_bytes(locale, &vec![b'a'; MAX_DISCLAIMER_CONTENT_BYTES + 1]),
+            PreparedDisclaimer::from_bytes(
+                locale.clone(),
+                &vec![b'a'; MAX_DISCLAIMER_CONTENT_BYTES + 1]
+            ),
             Err(DisclaimerError::ContentTooLarge)
+        );
+        // Every Deck refuses a control character, so the Pier does at load.
+        for content in [
+            &b"Authorized use only.\n"[..],
+            b"Line one\r\nLine two",
+            b"a\tb",
+            b"a\x07",
+        ] {
+            assert_eq!(
+                PreparedDisclaimer::from_bytes(locale.clone(), content),
+                Err(DisclaimerError::ControlCharacter),
+                "{content:?}"
+            );
+        }
+        assert!(
+            PreparedDisclaimer::from_bytes(locale, "Kun autorisert bruk – æøå.".as_bytes()).is_ok()
         );
     }
 

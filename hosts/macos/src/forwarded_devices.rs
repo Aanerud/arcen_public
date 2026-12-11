@@ -129,17 +129,26 @@ mod attached {
         /// The forwarding logs of devices that ended while the Deck is still
         /// there, until the Deck answered their last frames.
         ending: Vec<(AttachmentGeneration, EndingLog)>,
+        /// The account whose desktop must be on the console, and who holds
+        /// it: read again when a child stops, which may be the child seeing
+        /// the console leave before this session does (#712 R5-08).
+        watch: crate::bridged_tablet::ConsoleWatch,
+        holder: fn() -> arcen_session::agent_relay::ConsoleHolder,
     }
 
     impl ForwardedDevices {
         /// The devices of a connection with `terms`, whose children run
         /// `program`; `tablet` says whether the hello's tablet is on it.
+        /// `watch` and `holder` read whether this session's account still
+        /// holds the console.
         #[must_use]
         pub fn new(
             terms: ForwardingTerms,
             program: Option<PathBuf>,
             tablet: bool,
             next_generation: fn() -> AttachmentGeneration,
+            watch: crate::bridged_tablet::ConsoleWatch,
+            holder: fn() -> arcen_session::agent_relay::ConsoleHolder,
         ) -> Self {
             let (events_tx, events_rx) = tokio::sync::mpsc::channel(64);
             let mut tick = tokio::time::interval(arcen_input::forwarded_hid::FORWARDED_HID_POLL);
@@ -153,6 +162,8 @@ mod attached {
                 tick,
                 next_generation,
                 ending: Vec::new(),
+                watch,
+                holder,
             }
         }
 
@@ -537,6 +548,18 @@ mod attached {
                 // A device that ended already.
                 return Vec::new();
             };
+            // A child that stopped may have seen the console leave this
+            // account before the session did (it watches too). That is the
+            // console's end, as `revoke`: nothing is remembered against the
+            // device, which may be ticked again once the account is back.
+            if matches!(
+                event,
+                ChildEvent::Gone(_) | ChildEvent::Frame(HidDeviceFrame::Refused { .. })
+            ) {
+                if let Err(reason) = self.watch.check((self.holder)()) {
+                    return self.revoke(reason);
+                }
+            }
             match event {
                 ChildEvent::Gone(reason) => {
                     let forwarded = self.devices.remove(handle);
@@ -773,6 +796,14 @@ mod attached {
         use arcen_protocol::messages::UsbHidReportDescriptorMsg;
         use arcen_usb_bridge::HidForwardPolicy;
 
+        fn watch() -> crate::bridged_tablet::ConsoleWatch {
+            crate::bridged_tablet::ConsoleWatch::for_uid(501)
+        }
+
+        fn held() -> arcen_session::agent_relay::ConsoleHolder {
+            arcen_session::agent_relay::ConsoleHolder::User(501)
+        }
+
         fn generation() -> AttachmentGeneration {
             AttachmentGeneration::new(std::num::NonZeroU64::new(0x4d).unwrap())
         }
@@ -821,6 +852,8 @@ mod attached {
                 Some(PathBuf::from("/nonexistent/arcen-pier-macos")),
                 false,
                 generation,
+                watch(),
+                held,
             );
             let out = devices.attach(1, &pad(), "ticked for this host");
             let result = answer(&out);
@@ -840,7 +873,8 @@ mod attached {
 
         #[tokio::test]
         async fn a_device_is_refused_when_this_mac_offers_no_forwarding_or_it_is_not_admitted() {
-            let mut devices = ForwardedDevices::new(terms(false), None, false, generation);
+            let mut devices =
+                ForwardedDevices::new(terms(false), None, false, generation, watch(), held);
             let refused = answer(&devices.attach(1, &pad(), "ticked"));
             assert!(!refused.accepted);
             assert_eq!(refused.reason.as_str(), "virtual HID is unavailable");
@@ -851,6 +885,8 @@ mod attached {
                 Some(PathBuf::from("/nonexistent")),
                 false,
                 generation,
+                watch(),
+                held,
             );
             let mut multi_axis = pad();
             multi_axis.hid_report_descriptors = vec![UsbHidReportDescriptorMsg::new(
@@ -874,6 +910,8 @@ mod attached {
                 None,
                 false,
                 generation,
+                watch(),
+                held,
             );
             assert!(quiet.attach(1, &pad(), "ticked").is_empty());
         }
@@ -885,6 +923,8 @@ mod attached {
                 Some(PathBuf::from("/nonexistent")),
                 false,
                 generation,
+                watch(),
+                held,
             );
             assert!(answer(&devices.attach(1, &pad(), "ticked")).accepted);
             // The child's driver check refused it.
@@ -901,6 +941,49 @@ mod attached {
             let again = answer(&devices.attach(2, &pad(), "plugged in"));
             assert!(!again.accepted);
             assert!(again.reason.as_str().contains("refused on this connection"));
+        }
+        /// A child that stops because the console left this account, seen
+        /// by the child first, ends every device as the console's loss: the
+        /// device is not remembered as refused, so once the account is back
+        /// it may be ticked again (#712 R5-08).
+        #[tokio::test]
+        async fn a_child_that_saw_the_console_leave_is_not_a_refused_device() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static HOLDER: AtomicU32 = AtomicU32::new(501);
+            fn holder() -> arcen_session::agent_relay::ConsoleHolder {
+                arcen_session::agent_relay::ConsoleHolder::User(HOLDER.load(Ordering::SeqCst))
+            }
+            let mut devices = ForwardedDevices::new(
+                terms(true),
+                Some(PathBuf::from("/nonexistent")),
+                false,
+                generation,
+                watch(),
+                holder,
+            );
+            for event in [
+                ChildEvent::Frame(HidDeviceFrame::Refused {
+                    reason: crate::bridged_tablet::CONSOLE_TO_OTHER_USER.to_owned(),
+                }),
+                ChildEvent::Gone("the device owner exited".to_owned()),
+            ] {
+                HOLDER.store(501, Ordering::SeqCst);
+                assert!(answer(&devices.attach(1, &pad(), "ticked")).accepted);
+                // Fast User Switch: the child noticed first.
+                HOLDER.store(502, Ordering::SeqCst);
+                let stopped = answer(&devices.on_child(generation().get(), event));
+                assert!(!stopped.accepted);
+                assert_eq!(
+                    stopped.reason.as_str(),
+                    crate::bridged_tablet::CONSOLE_TO_OTHER_USER
+                );
+                assert!(!devices.active());
+                // Switched back: the same controller is attached again.
+                HOLDER.store(501, Ordering::SeqCst);
+                let again = answer(&devices.attach(2, &pad(), "plugged in"));
+                assert!(again.accepted, "{}", again.reason.as_str());
+                let _ = devices.detach(2, "unticked");
+            }
         }
     }
 }

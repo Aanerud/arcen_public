@@ -1169,9 +1169,15 @@ pub fn plan_current_topology(
 }
 
 /// Shows a requested layout on the outputs this host has when it cannot be
-/// applied exactly: the Deck's primary on the first output, then the Deck's
-/// other monitors in roster order on the remaining outputs, each at the mode
-/// its output offers that best fits the Deck monitor ([`fitted_mode`]: an
+/// applied exactly: the closest fit ([`crate::closest_fit`]) of the Deck's
+/// primary and as many of its other monitors as the outputs can show, the
+/// Deck's roster order deciding ties. An output that cannot show one
+/// monitor (no even mode for it, or not its rotation) is tried for another,
+/// and a monitor no output can show is left out rather than the layout
+/// refused. When every output can show every monitor this is the Deck's
+/// primary on the first output, then its other monitors in roster order on
+/// the remaining outputs. Each is shown at the mode its output offers that
+/// best fits the Deck monitor ([`fitted_mode`]: an
 /// even size, the closest shape, the largest that is not bigger than the
 /// Deck's). A fixed-mode output (a dummy plug on a consumer GPU) is never
 /// asked for a mode it does not list, and an odd-sized mode it lists
@@ -1186,9 +1192,10 @@ pub fn plan_current_topology(
 ///
 /// # Errors
 ///
-/// Returns a typed rejection when the inventory is empty, an output offers
-/// no even mode or cannot take the monitor's rotation, or an applied-topology
-/// invariant is violated.
+/// Returns a typed rejection when the inventory is empty, no output can
+/// show the Deck's primary (the reason its first output gives: no even
+/// mode, or not its rotation), or an applied-topology invariant is
+/// violated.
 #[allow(
     clippy::too_many_lines,
     reason = "one pass that fits, places and describes every shown monitor"
@@ -1202,30 +1209,35 @@ pub fn plan_shown_topology(
         return Err(WindowsTopologyError::EmptyInventory);
     }
     let requested_monitors = requested.monitors();
-    let mut order = assignment_order(requested);
-    order.truncate(inventory.len());
-    let mut plans = Vec::with_capacity(order.len());
-    let mut rects: Vec<LayoutRect> = Vec::with_capacity(order.len());
+    let outputs = inventory.outputs();
+    let primary_index = assignment_order(requested)[0];
+    let fit = crate::closest_fit::closest_fit(
+        requested_monitors.len(),
+        primary_index,
+        outputs.len(),
+        |monitor_index, output_index| {
+            shown_mode(
+                requested_monitors[monitor_index].monitor(),
+                &outputs[output_index],
+            )
+            .is_ok()
+        },
+    )
+    .ok_or_else(|| {
+        // No output shows the primary, so its first output says why.
+        shown_mode(requested_monitors[primary_index].monitor(), &outputs[0])
+            .err()
+            .unwrap_or(WindowsTopologyError::EmptyInventory)
+    })?;
+    let mut plans = Vec::with_capacity(fit.len());
+    let mut rects: Vec<LayoutRect> = Vec::with_capacity(fit.len());
     let mut requires_custom_timing = false;
     let primary_centre = requested_centre(requested.primary().monitor());
-    for (&monitor_index, output) in order.iter().zip(inventory.outputs()) {
+    for pair in fit {
+        let monitor_index = pair.monitor;
+        let output = &outputs[pair.output];
         let monitor = requested_monitors[monitor_index].monitor();
-        if !output.supported_rotations.contains(&monitor.rotation) {
-            return Err(WindowsTopologyError::UnsupportedRotation {
-                client_display_id: monitor.identity.id.clone(),
-                rotation: monitor.rotation,
-            });
-        }
-        let mode =
-            fitted_mode(output, monitor).ok_or_else(|| WindowsTopologyError::NoMatchingMode {
-                client_display_id: monitor.identity.id.clone(),
-                width: monitor.width_px,
-                height: monitor.height_px,
-                refresh_hz: monitor.refresh_hz,
-                offered_refresh_hz: output
-                    .mode_capability
-                    .refreshes_at(monitor.width_px, monitor.height_px),
-            })?;
+        let mode = shown_mode(monitor, output)?;
         let (width, height) = match monitor.rotation {
             Rotation::Degrees90 | Rotation::Degrees270 => (mode.height, mode.width),
             Rotation::Degrees0 | Rotation::Degrees180 => (mode.width, mode.height),
@@ -1306,12 +1318,37 @@ pub fn plan_shown_topology(
     })
 }
 
+/// The mode `output` shows `monitor` at in a shown layout
+/// ([`fitted_mode`]), or why it cannot: not its rotation, or no even mode
+/// for it.
+fn shown_mode(
+    monitor: &arcen_media::Monitor,
+    output: &AvailableOutput,
+) -> Result<OutputMode, WindowsTopologyError> {
+    if !output.supported_rotations.contains(&monitor.rotation) {
+        return Err(WindowsTopologyError::UnsupportedRotation {
+            client_display_id: monitor.identity.id.clone(),
+            rotation: monitor.rotation,
+        });
+    }
+    fitted_mode(output, monitor).ok_or_else(|| WindowsTopologyError::NoMatchingMode {
+        client_display_id: monitor.identity.id.clone(),
+        width: monitor.width_px,
+        height: monitor.height_px,
+        refresh_hz: monitor.refresh_hz,
+        offered_refresh_hz: output
+            .mode_capability
+            .refreshes_at(monitor.width_px, monitor.height_px),
+    })
+}
+
 /// The mode (in the output's native orientation, as the Deck states its
 /// monitor) that best shows `monitor` on `output`: the Deck's own size when
 /// the output can drive it; otherwise, of the even-sized modes it lists, the
-/// closest shape, then the largest that is not bigger than the Deck's (the
-/// smallest bigger one when none fits), then the refresh nearest the Deck's.
-/// `None` when the output lists no even mode.
+/// shared [`crate::mode_fit::FitProfile::ShapeThenFit`] order (the closest
+/// shape, then the largest that is not bigger than the Deck's, the smallest
+/// bigger one when none fits), then the refresh nearest the Deck's, then the
+/// higher refresh. `None` when the output lists no even mode.
 #[must_use]
 pub fn fitted_mode(output: &AvailableOutput, monitor: &arcen_media::Monitor) -> Option<OutputMode> {
     let wanted = OutputMode {
@@ -1338,31 +1375,23 @@ pub fn fitted_mode(output: &AvailableOutput, monitor: &arcen_media::Monitor) -> 
             refresh_hz: output.current_refresh_hz,
         }],
     };
-    let wanted_area = u64::from(wanted.width) * u64::from(wanted.height);
+    let requested = arcen_media::AppliedSize::new(wanted.width, wanted.height).ok()?;
     modes
         .into_iter()
-        .filter(|mode| mode.width > 0 && mode.height > 0)
         .filter(|mode| mode.width % 2 == 0 && mode.height % 2 == 0)
-        .min_by_key(|mode| {
-            // The shapes' difference in whole percent: within 1 % is the
-            // same shape.
-            let across = u64::from(mode.width) * u64::from(wanted.height);
-            let down = u64::from(wanted.width) * u64::from(mode.height);
-            let shape_cost = across.abs_diff(down) * 100 / down.max(1);
-            let area = u64::from(mode.width) * u64::from(mode.height);
-            let (bigger, size_cost) = if area <= wanted_area {
-                (0, wanted_area - area)
-            } else {
-                (1, area - wanted_area)
-            };
+        .filter_map(|mode| {
+            arcen_media::AppliedSize::new(mode.width, mode.height)
+                .ok()
+                .map(|size| (mode, size))
+        })
+        .min_by_key(|(mode, size)| {
             (
-                shape_cost,
-                bigger,
-                size_cost,
+                crate::mode_fit::shape_then_fit(requested, *size),
                 mode.refresh_hz.abs_diff(wanted.refresh_hz),
                 u32::MAX - mode.refresh_hz,
             )
         })
+        .map(|(mode, _)| mode)
 }
 
 fn requested_centre(monitor: &arcen_media::Monitor) -> (i64, i64) {
@@ -1792,9 +1821,18 @@ pub struct ActiveOutputPlacement {
     pub height: u32,
 }
 
+/// An output as Windows and a plan key it: its adapter and its target.
+type OutputKey = (AdapterLuid, u32);
+
 impl ActiveOutputPlacement {
-    fn is(&self, monitor: &WindowsMonitorPlan) -> bool {
-        self.adapter_luid == monitor.adapter_luid && self.target_id == monitor.target_id
+    const fn key(&self) -> OutputKey {
+        (self.adapter_luid, self.target_id)
+    }
+}
+
+impl WindowsMonitorPlan {
+    const fn output_key(&self) -> OutputKey {
+        (self.adapter_luid, self.target_id)
     }
 }
 
@@ -1852,34 +1890,101 @@ impl std::fmt::Display for TopologyDrift {
 /// Compares what Windows reports active with the applied `plan`. `None` when
 /// the desktop is exactly the plan: its monitors at their rectangles and no
 /// other output active.
+///
+/// The comparison is the shared [`crate::applied_topology`] one, keyed by
+/// adapter LUID and target id, in any order, every active output in scope;
+/// its differences are reported here as Windows drift. An output Windows
+/// reports twice is never matched silently: every listing after the first
+/// is an unplanned output, so the desktop is not the plan. A plan naming one
+/// output twice (never planned) has every monitor missing.
 #[must_use]
 pub fn topology_drift(
     plan: &WindowsTopologyPlan,
     active: &[ActiveOutputPlacement],
 ) -> Option<TopologyDrift> {
-    let mut drift = TopologyDrift {
-        unplanned: active
-            .iter()
-            .filter(|output| !plan.monitors.iter().any(|monitor| output.is(monitor)))
-            .copied()
-            .collect(),
-        ..TopologyDrift::default()
+    use crate::applied_topology::{
+        BoundsRule, DesktopPixels, Expect, Fact, ObservedRow, ObservedTopology, Placement,
+        PlannedRow, PlannedTopology, RosterOrder, TopologyDifference, compare_applied_topology,
     };
-    for monitor in &plan.monitors {
-        match active.iter().find(|output| output.is(monitor)) {
-            None => drift.missing.push(monitor.session_monitor_id),
-            Some(output)
-                if (output.x, output.y, output.width, output.height)
-                    != (monitor.x, monitor.y, monitor.width, monitor.height) =>
-            {
-                drift.displaced.push(monitor.session_monitor_id);
-            }
-            Some(_) => {}
-        }
-    }
-    let exact =
-        drift.unplanned.is_empty() && drift.missing.is_empty() && drift.displaced.is_empty();
-    (!exact).then_some(drift)
+    let Ok(expected) = PlannedTopology::<OutputKey, DesktopPixels>::new(
+        plan.monitors
+            .iter()
+            .map(|monitor| PlannedRow {
+                key: monitor.output_key(),
+                placement: Expect::Equal(Placement {
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: monitor.width,
+                    height: monitor.height,
+                }),
+                rotation: Expect::NotClaimed,
+                primary: Expect::NotClaimed,
+            })
+            .collect(),
+        RosterOrder::ByKey,
+        BoundsRule::NotClaimed,
+    ) else {
+        return Some(TopologyDrift {
+            unplanned: active.to_vec(),
+            missing: plan
+                .monitors
+                .iter()
+                .map(|monitor| monitor.session_monitor_id)
+                .collect(),
+            displaced: Vec::new(),
+        });
+    };
+    let observed = ObservedTopology::<OutputKey, DesktopPixels>::new(
+        active
+            .iter()
+            .map(|output| ObservedRow {
+                key: output.key(),
+                placement: Fact::Known(Placement {
+                    x: output.x,
+                    y: output.y,
+                    width: output.width,
+                    height: output.height,
+                }),
+                rotation: Fact::Unreadable,
+                primary: Fact::Unreadable,
+            })
+            .collect(),
+        Fact::Unreadable,
+    );
+    let diff = compare_applied_topology(&expected, &observed).err()?;
+    let differences = diff.differences();
+    let mut seen = Vec::with_capacity(active.len());
+    let unplanned = active
+        .iter()
+        .filter(|output| {
+            let key = output.key();
+            let repeated = seen.contains(&key);
+            seen.push(key);
+            repeated || differences.contains(&TopologyDifference::Unexpected(key))
+        })
+        .copied()
+        .collect();
+    let missing = plan
+        .monitors
+        .iter()
+        .filter(|monitor| differences.contains(&TopologyDifference::Missing(monitor.output_key())))
+        .map(|monitor| monitor.session_monitor_id)
+        .collect();
+    let displaced = plan
+        .monitors
+        .iter()
+        .filter(|monitor| {
+            differences.iter().any(|difference| {
+                matches!(difference, TopologyDifference::Placement { key, .. } if *key == monitor.output_key())
+            })
+        })
+        .map(|monitor| monitor.session_monitor_id)
+        .collect();
+    Some(TopologyDrift {
+        unplanned,
+        missing,
+        displaced,
+    })
 }
 
 /// How many times a session puts its applied plan back after Windows moved
@@ -2300,6 +2405,142 @@ pub(crate) mod tests {
         let drift = topology_drift(&plan, &[first]).expect("drift");
         assert_eq!(drift.missing, vec![plan.monitors[1].session_monitor_id]);
         assert!(drift.unplanned.is_empty());
+    }
+
+    #[test]
+    fn drift_is_judged_by_key_whatever_order_windows_lists_the_outputs_in() {
+        let plan = two_display_plan();
+        let mut active = plan.monitors.iter().map(placed).collect::<Vec<_>>();
+        active.reverse();
+        assert_eq!(topology_drift(&plan, &active), None);
+    }
+
+    #[test]
+    fn an_output_windows_lists_twice_is_never_the_plan() {
+        let plan = two_display_plan();
+        let mut active = plan.monitors.iter().map(placed).collect::<Vec<_>>();
+        let mut again = active[0];
+        again.x = 7_680;
+        active.push(again);
+        let drift = topology_drift(&plan, &active).expect("a repeated output is drift");
+        assert_eq!(
+            drift.unplanned,
+            vec![again],
+            "the later listing, never chosen"
+        );
+        assert!(drift.missing.is_empty() && drift.displaced.is_empty());
+        assert_eq!(drift_response(Some(&drift), 0), DriftResponse::Reassert);
+        active.pop();
+        active.push(active[0]);
+        assert_eq!(
+            topology_drift(&plan, &active).map(|drift| drift.unplanned.len()),
+            Some(1),
+            "even an identical repeat"
+        );
+    }
+
+    /// The drift before it moved onto `applied_topology`, kept to prove that
+    /// every reading without a repeated output gives the same answer.
+    fn drift_before_applied_topology(
+        plan: &WindowsTopologyPlan,
+        active: &[ActiveOutputPlacement],
+    ) -> Option<TopologyDrift> {
+        let is = |output: &ActiveOutputPlacement, monitor: &WindowsMonitorPlan| {
+            output.adapter_luid == monitor.adapter_luid && output.target_id == monitor.target_id
+        };
+        let mut drift = TopologyDrift {
+            unplanned: active
+                .iter()
+                .filter(|output| !plan.monitors.iter().any(|monitor| is(output, monitor)))
+                .copied()
+                .collect(),
+            ..TopologyDrift::default()
+        };
+        for monitor in &plan.monitors {
+            match active.iter().find(|output| is(output, monitor)) {
+                None => drift.missing.push(monitor.session_monitor_id),
+                Some(output)
+                    if (output.x, output.y, output.width, output.height)
+                        != (monitor.x, monitor.y, monitor.width, monitor.height) =>
+                {
+                    drift.displaced.push(monitor.session_monitor_id);
+                }
+                Some(_) => {}
+            }
+        }
+        let exact =
+            drift.unplanned.is_empty() && drift.missing.is_empty() && drift.displaced.is_empty();
+        (!exact).then_some(drift)
+    }
+
+    #[test]
+    fn drift_without_a_repeated_output_is_what_it_was_before() {
+        let plan = two_display_plan();
+        let mut pool = plan.monitors.iter().map(placed).collect::<Vec<_>>();
+        for monitor in plan.monitors.iter().map(placed) {
+            pool.push(ActiveOutputPlacement {
+                x: monitor.x + 8,
+                ..monitor
+            });
+            pool.push(ActiveOutputPlacement {
+                width: monitor.width / 2,
+                ..monitor
+            });
+        }
+        pool.push(ActiveOutputPlacement {
+            adapter_luid: luid(1),
+            target_id: 0,
+            x: 3_840,
+            y: 0,
+            width: 2_560,
+            height: 1_600,
+        });
+        pool.push(ActiveOutputPlacement {
+            adapter_luid: luid(9),
+            target_id: 4,
+            x: -1_920,
+            y: 0,
+            width: 1_920,
+            height: 1_080,
+        });
+        let mut checked = 0;
+        for mask in 0_u32..(1 << pool.len()) {
+            let mut active: Vec<ActiveOutputPlacement> = (0..pool.len())
+                .filter(|index| mask & (1 << index) != 0)
+                .map(|index| pool[index])
+                .collect();
+            let keys = active
+                .iter()
+                .map(|output| (output.adapter_luid, output.target_id))
+                .collect::<Vec<_>>();
+            if (1..keys.len()).any(|index| keys[..index].contains(&keys[index])) {
+                continue;
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    topology_drift(&plan, &active),
+                    drift_before_applied_topology(&plan, &active),
+                    "{active:?}"
+                );
+                active.reverse();
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "{checked}");
+    }
+
+    #[test]
+    fn missing_and_moved_monitors_are_reported_in_the_plan_order() {
+        let plan = two_display_plan();
+        let mut moved = placed(&plan.monitors[0]);
+        moved.y += 10;
+        let drift = topology_drift(&plan, &[moved]).expect("drift");
+        assert_eq!(drift.displaced, vec![plan.monitors[0].session_monitor_id]);
+        assert_eq!(drift.missing, vec![plan.monitors[1].session_monitor_id]);
+        assert_eq!(
+            drift.to_string(),
+            "missing monitor(s): 2; moved monitor(s): 1"
+        );
     }
 
     #[test]
@@ -4225,6 +4466,73 @@ pub(crate) mod tests {
         );
     }
 
+    /// An output that can show no Deck monitor (it lists only an odd mode)
+    /// is passed over, not a reason to refuse the layout: the primary and
+    /// the first other monitor are shown on the two outputs that can, and
+    /// the third is left out for the Deck to name (#626).
+    #[test]
+    fn shown_topology_passes_over_an_output_that_can_show_no_monitor() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            dummy_plug(0),
+            fixed_mode_output(luid(1), 1, vec![mode(2_560, 1_439, 60)]),
+            dummy_plug(2),
+        ])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("main", (0, 0), (1_920, 1_080), true, Rotation::Degrees0),
+            monitor(
+                "right",
+                (1_920, 0),
+                (1_920, 1_080),
+                false,
+                Rotation::Degrees0,
+            ),
+            monitor("far", (3_840, 0), (1_920, 1_080), false, Rotation::Degrees0),
+        ])
+        .expect("requested topology");
+        let plan = plan_shown_topology(&requested, generation(), &inventory).expect("plans");
+        let shown = plan
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.client_display_id.as_str(),
+                    monitor.session_monitor_id.get(),
+                    monitor.target_id,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(shown, vec![("main", 1, 0), ("right", 2, 2)]);
+    }
+
+    /// The primary is never left out: a host none of whose outputs can show
+    /// it refuses with the reason its first output gives.
+    #[test]
+    fn shown_topology_without_an_output_for_the_primary_is_refused() {
+        let inventory = PhysicalOutputInventory::new(vec![fixed_mode_output(
+            luid(1),
+            0,
+            vec![mode(2_560, 1_439, 60)],
+        )])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("main", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor(
+                "right",
+                (2_560, 0),
+                (1_920, 1_080),
+                false,
+                Rotation::Degrees0,
+            ),
+        ])
+        .expect("requested topology");
+        assert!(matches!(
+            plan_shown_topology(&requested, generation(), &inventory),
+            Err(WindowsTopologyError::NoMatchingMode { client_display_id, .. })
+                if client_display_id == "main"
+        ));
+    }
+
     /// A mode a fixed-mode output does not list is not a reason to refuse:
     /// the output is shown at the mode it has.
     #[test]
@@ -4436,6 +4744,106 @@ pub(crate) mod tests {
     /// and a few smaller modes. A 5K main display and a 3:2 laptop panel are
     /// shown at the even modes that fit them best, the laptop on the left as
     /// on the Deck; the odd desktop is never planned.
+    /// The shown order before it moved into `mode_fit`, kept to prove the
+    /// move changed no choice.
+    fn fitted_before_mode_fit(modes: &[OutputMode], wanted: OutputMode) -> Option<OutputMode> {
+        let wanted_area = u64::from(wanted.width) * u64::from(wanted.height);
+        modes
+            .iter()
+            .copied()
+            .filter(|mode| mode.width > 0 && mode.height > 0)
+            .filter(|mode| mode.width % 2 == 0 && mode.height % 2 == 0)
+            .min_by_key(|mode| {
+                let across = u64::from(mode.width) * u64::from(wanted.height);
+                let down = u64::from(wanted.width) * u64::from(mode.height);
+                let shape_cost = across.abs_diff(down) * 100 / down.max(1);
+                let area = u64::from(mode.width) * u64::from(mode.height);
+                let (bigger, size_cost) = if area <= wanted_area {
+                    (0, wanted_area - area)
+                } else {
+                    (1, area - wanted_area)
+                };
+                (
+                    shape_cost,
+                    bigger,
+                    size_cost,
+                    mode.refresh_hz.abs_diff(wanted.refresh_hz),
+                    u32::MAX - mode.refresh_hz,
+                )
+            })
+    }
+
+    #[test]
+    fn the_shown_fit_chooses_as_it_did_before_it_moved_into_mode_fit() {
+        let sizes = [
+            (640, 480),
+            (1_024, 768),
+            (1_280, 720),
+            (1_280, 800),
+            (1_366, 768),
+            (1_600, 900),
+            (1_680, 1_050),
+            (1_920, 1_080),
+            (1_920, 1_200),
+            (2_560, 1_439),
+            (2_560, 1_440),
+            (2_560, 1_600),
+            (3_840, 2_160),
+            (1_080, 1_920),
+            (0, 1_080),
+        ];
+        let refreshes = [30, 59, 60, 75, 120, 144];
+        let mut checked = 0;
+        for (index, &(width, height)) in sizes.iter().enumerate() {
+            for listed in 1..=sizes.len() {
+                let modes: Vec<OutputMode> = sizes
+                    .iter()
+                    .cycle()
+                    .skip(index)
+                    .take(listed)
+                    .enumerate()
+                    .map(|(step, &(width, height))| OutputMode {
+                        width,
+                        height,
+                        refresh_hz: refreshes[step % refreshes.len()],
+                    })
+                    .collect();
+                for &(asked_width, asked_height) in &sizes[..sizes.len() - 1] {
+                    for refresh_hz in [60, 144] {
+                        let wanted = OutputMode {
+                            width: asked_width,
+                            height: asked_height,
+                            refresh_hz,
+                        };
+                        if modes
+                            .iter()
+                            .any(|mode| (mode.width, mode.height) == (asked_width, asked_height))
+                        {
+                            continue;
+                        }
+                        let output = fixed_mode_output(luid(1), 0, modes.clone());
+                        let monitor = monitor(
+                            "m",
+                            (0, 0),
+                            (asked_width, asked_height),
+                            true,
+                            Rotation::Degrees0,
+                        );
+                        let mut asked = monitor.monitor().clone();
+                        asked.refresh_hz = refresh_hz;
+                        assert_eq!(
+                            fitted_mode(&output, &asked),
+                            fitted_before_mode_fit(&modes, wanted),
+                            "{asked_width}x{asked_height}@{refresh_hz} from {modes:?} (shift {index}, {width}x{height})"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 1_000, "{checked}");
+    }
+
     #[test]
     fn shown_topology_fits_each_monitor_to_an_even_mode_the_output_lists() {
         let modes = vec![

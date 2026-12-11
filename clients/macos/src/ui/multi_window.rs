@@ -31,8 +31,10 @@
 //! passes `crate::ui::app::match_layout_preflight` (Separate Spaces on,
 //! standard fullscreen/no notch, 1..=4 local displays) is asked for a real
 //! multi-monitor layout, and `ArcenApp` opens one native fullscreen window
-//! per negotiated monitor to present it. An old/unsupported host (no offer,
-//! or an offer the local topology cannot satisfy) never reaches that point:
+//! per negotiated monitor to present it. A host offering fewer monitors is
+//! asked for the Deck's primary and the first others in roster order, kept
+//! in roster order, and the rest are named in the display note. An old/unsupported host (no offer, or an offer the
+//! local topology cannot use at all) never reaches that point:
 //! `crate::transport::multi_monitor::attach_multi_monitor_v1` requires the
 //! host's own advertised offer, so Deck's request-side gate
 //! (`crate::ui::app::connect_options_with_stream_sizing_policy` and

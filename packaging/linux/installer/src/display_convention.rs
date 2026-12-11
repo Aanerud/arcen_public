@@ -42,7 +42,7 @@ use arcen_session::console_session::display_convention::{
 use arcen_session::console_session::login_session::LoginDisplay;
 
 use crate::desktop::InstallLog;
-use crate::{Options, is_root_prefix, map_path, remove_file, write_atomic};
+use crate::{Options, is_root_prefix, map_path, remove_file, write_atomic, write_site_config};
 
 const CONFIG_PATH: &str = "/etc/arcen/pier.json";
 /// The installer's record of the login display, which the Pier reads.
@@ -753,7 +753,7 @@ fn migrate_preview(
     }
     let text = match migrated.config.clone() {
         Some(edited) => {
-            write_atomic(options, CONFIG_PATH, edited.as_bytes(), 0o644, true)?;
+            write_site_config(options, CONFIG_PATH, edited.as_bytes(), true)?;
             edited
         }
         None => text,
@@ -1256,6 +1256,24 @@ mod tests {
         install_with(&options, Some(probe_with(100)));
         assert_eq!(config_of(&options), changed);
         assert_eq!(record_of(&options), None);
+        fs::remove_dir_all(&options.prefix).expect("clean");
+    }
+
+    #[test]
+    fn moving_the_preview_value_keeps_a_hardened_pier_json_hardened() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let options = preview_host(
+            "preview-hardened",
+            &with_member(OLDER, "\":100\""),
+            "absent",
+        );
+        let path = map_path(&options.prefix, CONFIG_PATH);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
+        install_with(&options, None);
+        assert_eq!(config_of(&options), OLDER);
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "the edit must not widen pier.json");
         fs::remove_dir_all(&options.prefix).expect("clean");
     }
 

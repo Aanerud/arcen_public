@@ -186,7 +186,7 @@ fn a_button_edge_is_emitted_once_and_only_when_the_held_state_changes() {
         shape(&pressed),
         vec![
             (REGION_POINTER_ENTER, 1, false),
-            (REGION_POINTER_BUTTON, 2, false),
+            (REGION_POINTER_BUTTON, 3, false),
         ]
     );
     assert_eq!(pressed[1].button_state(), Some((1, true)));
@@ -199,7 +199,7 @@ fn a_button_edge_is_emitted_once_and_only_when_the_held_state_changes() {
     let released = emitter
         .pointer_button(&regions, position(1, 60, 60), 1, false, 9_002)
         .unwrap();
-    assert_eq!(shape(&released), vec![(REGION_POINTER_BUTTON, 3, false)]);
+    assert_eq!(shape(&released), vec![(REGION_POINTER_BUTTON, 5, false)]);
     assert_eq!(emitter.state().held_buttons().count(), 0);
 }
 
@@ -219,8 +219,8 @@ fn a_pointer_sample_emits_one_edge_per_changed_button_after_placing_the_pointer(
         shape(&messages),
         vec![
             (REGION_POINTER_ENTER, 1, false),
-            (REGION_POINTER_BUTTON, 2, false),
             (REGION_POINTER_BUTTON, 3, false),
+            (REGION_POINTER_BUTTON, 5, false),
         ]
     );
     assert_eq!(messages[1].button_state(), Some((1, true)));
@@ -258,7 +258,7 @@ fn a_button_at_the_latest_position_never_moves_the_pointer() {
         .unwrap()
         .unwrap();
     assert_eq!(pressed.input_type(), REGION_POINTER_BUTTON);
-    assert_eq!(pressed.metadata().sequence, 2);
+    assert_eq!(pressed.metadata().sequence, 3);
     assert_eq!(pressed.position().logical_x, 60);
     assert!(
         emitter
@@ -279,7 +279,7 @@ fn a_scroll_is_suppressed_when_both_deltas_are_zero() {
         shape(&scrolled),
         vec![
             (REGION_POINTER_ENTER, 1, false),
-            (REGION_POINTER_SCROLL, 2, false),
+            (REGION_POINTER_SCROLL, 3, false),
         ]
     );
 
@@ -287,7 +287,7 @@ fn a_scroll_is_suppressed_when_both_deltas_are_zero() {
         .pointer_scroll(&regions, position(1, 60, 60), 0, 0, 9_001)
         .unwrap();
     assert!(idle.is_empty());
-    assert_eq!(emitter.sequence(), 2);
+    assert_eq!(emitter.sequence(), 3);
 }
 
 #[test]
@@ -351,12 +351,12 @@ fn release_all_clears_client_state_but_keeps_the_sequence_monotonic() {
     assert_eq!(released.buttons, vec![1]);
     assert!(released.pen.is_some());
     assert!(released.had_focus);
-    assert_eq!(emitter.state().last_sequence(), 3);
+    assert_eq!(emitter.state().last_sequence(), 4);
 
     let resumed = emitter
         .pointer_motion(&regions, position(1, 60, 60), 9_002)
         .unwrap();
-    assert_eq!(shape(&resumed), vec![(REGION_POINTER_ENTER, 4, false)]);
+    assert_eq!(shape(&resumed), vec![(REGION_POINTER_ENTER, 5, false)]);
 }
 
 /// #462: a Deck that let go of everything (`release_all`, on a window focus
@@ -405,8 +405,8 @@ fn a_click_after_the_deck_let_go_reaches_a_host_that_kept_its_focus() {
         shape(&click),
         vec![
             (REGION_POINTER_ENTER, 3, false),
-            (REGION_POINTER_BUTTON, 4, false),
             (REGION_POINTER_BUTTON, 5, false),
+            (REGION_POINTER_BUTTON, 7, false),
         ]
     );
     send(click, &mut host);
@@ -415,7 +415,7 @@ fn a_click_after_the_deck_let_go_reaches_a_host_that_kept_its_focus() {
         host.state().latest_pointer_position(),
         Some(position(1, 61, 62))
     );
-    assert_eq!(host.state().last_sequence(), 5);
+    assert_eq!(host.state().last_sequence(), 7);
 
     // Into the other region: still a re-enter, and the host follows.
     let crossed = emitter.release_all();
@@ -460,7 +460,7 @@ fn a_leave_at_the_latest_position_ends_the_hosts_focus_before_letting_go() {
         .expect("a focused pointer leaves");
     assert_eq!(
         shape(&[leave.clone()]),
-        vec![(REGION_POINTER_LEAVE, 4, false)]
+        vec![(REGION_POINTER_LEAVE, 6, false)]
     );
     assert_eq!(
         leave.decode().unwrap().position(),
@@ -482,8 +482,8 @@ fn a_leave_at_the_latest_position_ends_the_hosts_focus_before_letting_go() {
     assert_eq!(
         shape(&sent[sent.len() - 2..]),
         vec![
-            (REGION_POINTER_ENTER, 5, false),
-            (REGION_POINTER_BUTTON, 6, false)
+            (REGION_POINTER_ENTER, 7, false),
+            (REGION_POINTER_BUTTON, 9, false)
         ]
     );
     for message in &sent {
@@ -570,12 +570,12 @@ fn everything_the_emitter_produces_is_accepted_by_the_host_pipeline_unchanged() 
         vec![
             (REGION_POINTER_ENTER, 1, false),
             (REGION_POINTER_MOTION, 2, true),
-            (REGION_POINTER_BUTTON, 3, false),
-            (REGION_POINTER_SCROLL, 4, false),
-            (REGION_PEN_EVENT, 5, true),
-            (REGION_POINTER_BUTTON, 6, false),
-            (REGION_POINTER_LEAVE, 7, false),
-            (REGION_POINTER_ENTER, 8, false),
+            (REGION_POINTER_BUTTON, 4, false),
+            (REGION_POINTER_SCROLL, 6, false),
+            (REGION_PEN_EVENT, 7, true),
+            (REGION_POINTER_BUTTON, 9, false),
+            (REGION_POINTER_LEAVE, 10, false),
+            (REGION_POINTER_ENTER, 11, false),
         ]
     );
 
@@ -611,7 +611,7 @@ fn every_emitted_message_decodes_back_into_the_event_the_client_applied() {
                 position: position(1, 60, 60),
                 button: 1,
                 pressed: true,
-                sequence: 2,
+                sequence: 3,
             },
         ]
     );
@@ -626,4 +626,266 @@ fn every_emitted_message_decodes_back_into_the_event_the_client_applied() {
             message
         );
     }
+}
+
+/// What a Pier does with what an input outbox sends: a release of
+/// everything held ends its region focus (the Linux and Windows Piers'
+/// `release_all`), and every region record is applied to its ordered state.
+fn pier_applies(
+    pier: &mut arcen_input::RegionInputState,
+    regions: &AppliedRegionSet,
+    outbox: &mut arcen_input::InputLaneOutbox,
+) -> Vec<(String, Result<(), RegionInputStateError>)> {
+    let mut applied = Vec::new();
+    while let Some(message) = outbox.pop_front() {
+        let kind = message["type"].as_str().unwrap_or_default().to_owned();
+        if kind == "key_reset_modifiers" {
+            let _ = pier.release_all();
+            continue;
+        }
+        if kind.starts_with("region_") {
+            let event = RegionInputWireMessage::decode_json_value(&message).unwrap();
+            applied.push((kind, pier.apply(regions, event)));
+        }
+    }
+    applied
+}
+
+fn push_emitted(
+    outbox: &mut arcen_input::InputLaneOutbox,
+    records: Vec<RegionInputWireMessage>,
+    at: std::time::Instant,
+) {
+    for message in records {
+        outbox.push_at(message.to_json_value().unwrap(), at);
+    }
+}
+
+fn all_accepted(applied: &[(String, Result<(), RegionInputStateError>)]) -> bool {
+    !applied.is_empty() && applied.iter().all(|(_, result)| result.is_ok())
+}
+
+/// A stalled input lane's backlog is released on the Pier, which ends its
+/// region focus; the Deck's emitter still believes it is focused. The
+/// pointer must keep working: the outbox enters again for it.
+#[test]
+fn a_region_session_keeps_its_pointer_after_an_input_backlog_reset() {
+    use arcen_input::{
+        INPUT_BACKLOG_CAP, INPUT_BACKLOG_MAX_AGE, InputLaneOutbox, RegionInputState,
+    };
+    use std::time::{Duration, Instant};
+    let regions = regions();
+    let stale = INPUT_BACKLOG_MAX_AGE + Duration::from_millis(1);
+    let start = Instant::now();
+    let key = |pressed: bool| serde_json::json!({"type": "key_event", "scan_code": 30, "pressed": pressed});
+
+    // Region motion waits behind the stall, then a click without moving.
+    let mut emitter = RegionInputEmitter::new();
+    let mut outbox = InputLaneOutbox::default();
+    let mut pier = RegionInputState::new();
+    let records = emitter
+        .pointer_motion(&regions, position(1, 100, 100), 1)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert!(all_accepted(&pier_applies(
+        &mut pier,
+        &regions,
+        &mut outbox
+    )));
+    let records = emitter
+        .pointer_motion(&regions, position(1, 200, 200), 2)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    outbox.expire_at(start + stale);
+    let after_reset = pier_applies(&mut pier, &regions, &mut outbox);
+    assert_eq!(after_reset.len(), 1, "{after_reset:?}");
+    assert_eq!(after_reset[0].0, REGION_POINTER_ENTER);
+    assert!(all_accepted(&after_reset), "{after_reset:?}");
+    assert_eq!(pier.latest_pointer_position(), Some(position(1, 200, 200)));
+    let click = emitter
+        .pointer_button_at_latest(&regions, 1, true, 3)
+        .unwrap()
+        .unwrap();
+    push_emitted(&mut outbox, vec![click], start + stale);
+    let records = emitter
+        .pointer_motion(&regions, position(1, 300, 300), 4)
+        .unwrap();
+    push_emitted(&mut outbox, records, start + stale);
+    let applied = pier_applies(&mut pier, &regions, &mut outbox);
+    assert!(
+        all_accepted(&applied),
+        "click and move after the reset: {applied:?}"
+    );
+
+    // Only keys wait behind the stall: the next region motion enters.
+    let mut emitter = RegionInputEmitter::new();
+    let mut outbox = InputLaneOutbox::default();
+    let mut pier = RegionInputState::new();
+    let records = emitter
+        .pointer_motion(&regions, position(2, 10, 10), 1)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert!(all_accepted(&pier_applies(
+        &mut pier,
+        &regions,
+        &mut outbox
+    )));
+    outbox.push_at(key(true), start);
+    outbox.expire_at(start + stale);
+    assert!(pier_applies(&mut pier, &regions, &mut outbox).is_empty());
+    assert!(!pier.is_focused(), "the release ended the Pier's focus");
+    let records = emitter
+        .pointer_motion(&regions, position(2, 20, 20), 2)
+        .unwrap();
+    push_emitted(&mut outbox, records, start + stale);
+    let records = emitter
+        .pointer_button(&regions, position(2, 20, 20), 1, true, 3)
+        .unwrap();
+    push_emitted(&mut outbox, records, start + stale);
+    let applied = pier_applies(&mut pier, &regions, &mut outbox);
+    assert_eq!(applied[0].0, REGION_POINTER_ENTER, "{applied:?}");
+    assert!(
+        all_accepted(&applied),
+        "move and click after the reset: {applied:?}"
+    );
+
+    // The backlog overflows on a region motion behind keys only: that
+    // motion, kept, becomes the enter.
+    let mut emitter = RegionInputEmitter::new();
+    let mut outbox = InputLaneOutbox::default();
+    let mut pier = RegionInputState::new();
+    let records = emitter
+        .pointer_motion(&regions, position(1, 5, 5), 1)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert!(all_accepted(&pier_applies(
+        &mut pier,
+        &regions,
+        &mut outbox
+    )));
+    for index in 0..INPUT_BACKLOG_CAP {
+        outbox.push_at(key(index % 2 == 0), start);
+    }
+    let records = emitter
+        .pointer_motion(&regions, position(1, 6, 6), 2)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert_eq!(outbox.backlog_resets(), 1);
+    let applied = pier_applies(&mut pier, &regions, &mut outbox);
+    assert_eq!(applied.len(), 1, "{applied:?}");
+    assert_eq!(applied[0].0, REGION_POINTER_ENTER);
+    assert!(all_accepted(&applied), "{applied:?}");
+
+    // Only keys wait behind the stall, and the pointer does not move: the
+    // click and the wheel notch that follow (sent without motion) are each
+    // entered for, with the sequence the emitter leaves below them.
+    let mut emitter = RegionInputEmitter::new();
+    let mut outbox = InputLaneOutbox::default();
+    let mut pier = RegionInputState::new();
+    let records = emitter
+        .pointer_motion(&regions, position(1, 40, 40), 1)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert!(all_accepted(&pier_applies(
+        &mut pier,
+        &regions,
+        &mut outbox
+    )));
+    outbox.push_at(key(true), start);
+    outbox.expire_at(start + stale);
+    assert!(pier_applies(&mut pier, &regions, &mut outbox).is_empty());
+    let records = emitter
+        .pointer_button(&regions, position(1, 40, 40), 1, true, 2)
+        .unwrap();
+    assert_eq!(records.len(), 1, "no motion before the click");
+    push_emitted(&mut outbox, records, start + stale);
+    let records = emitter
+        .pointer_scroll(&regions, position(1, 40, 40), 0, -120, 3)
+        .unwrap();
+    push_emitted(&mut outbox, records, start + stale);
+    let applied = pier_applies(&mut pier, &regions, &mut outbox);
+    let kinds = applied
+        .iter()
+        .map(|(kind, _)| kind.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            REGION_POINTER_ENTER,
+            REGION_POINTER_BUTTON,
+            REGION_POINTER_SCROLL
+        ]
+    );
+    assert!(
+        all_accepted(&applied),
+        "click and scroll in place: {applied:?}"
+    );
+
+    // The same, with the wheel notch first.
+    let mut emitter = RegionInputEmitter::new();
+    let mut outbox = InputLaneOutbox::default();
+    let mut pier = RegionInputState::new();
+    let records = emitter
+        .pointer_motion(&regions, position(2, 40, 40), 1)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert!(all_accepted(&pier_applies(
+        &mut pier,
+        &regions,
+        &mut outbox
+    )));
+    outbox.push_at(key(true), start);
+    outbox.expire_at(start + stale);
+    let records = emitter
+        .pointer_scroll(&regions, position(2, 40, 40), 0, 120, 2)
+        .unwrap();
+    push_emitted(&mut outbox, records, start + stale);
+    let applied = pier_applies(&mut pier, &regions, &mut outbox);
+    assert_eq!(applied[0].0, REGION_POINTER_ENTER, "{applied:?}");
+    assert!(all_accepted(&applied), "scroll in place: {applied:?}");
+
+    // The backlog overflows on a click in place behind keys only.
+    let mut emitter = RegionInputEmitter::new();
+    let mut outbox = InputLaneOutbox::default();
+    let mut pier = RegionInputState::new();
+    let records = emitter
+        .pointer_motion(&regions, position(1, 7, 7), 1)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert!(all_accepted(&pier_applies(
+        &mut pier,
+        &regions,
+        &mut outbox
+    )));
+    for index in 0..INPUT_BACKLOG_CAP {
+        outbox.push_at(key(index % 2 == 0), start);
+    }
+    let records = emitter
+        .pointer_button(&regions, position(1, 7, 7), 1, true, 2)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    assert_eq!(outbox.backlog_resets(), 1);
+    let applied = pier_applies(&mut pier, &regions, &mut outbox);
+    let kinds = applied
+        .iter()
+        .map(|(kind, _)| kind.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, [REGION_POINTER_ENTER, REGION_POINTER_BUTTON]);
+    assert!(all_accepted(&applied), "{applied:?}");
+
+    // No focus at the reset: nothing is entered for the sender.
+    let mut emitter = RegionInputEmitter::new();
+    let mut outbox = InputLaneOutbox::default();
+    let records = emitter
+        .pointer_motion(&regions, position(1, 5, 5), 1)
+        .unwrap();
+    push_emitted(&mut outbox, records, start);
+    let leave = emitter
+        .pointer_leave_at_latest(&regions, 2)
+        .unwrap()
+        .unwrap();
+    push_emitted(&mut outbox, vec![leave], start);
+    outbox.expire_at(start + stale);
+    let mut pier = RegionInputState::new();
+    assert!(pier_applies(&mut pier, &regions, &mut outbox).is_empty());
 }

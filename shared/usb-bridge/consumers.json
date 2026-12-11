@@ -10,6 +10,13 @@
       "dependency_kind": "normal",
       "contracts": [
         "crate"
+      ],
+      "production_uses": [
+        {
+          "id": "usb-out-written-ipc",
+          "symbol": "TAG_OUT_WRITTEN",
+          "reason": "The Deck reads a component's OUT written count, sent just before the plain completion that an older Deck forwards on its own (#718 R1-05)."
+        }
       ]
     },
     {
@@ -169,6 +176,13 @@
         "types",
         "winusb_package"
       ],
+      "production_uses": [
+        {
+          "id": "usb-out-written-backend",
+          "symbol": "complete_written",
+          "reason": "The backend completes an OUT transfer with the count the platform says the device took (complete_written), which reaches the host as the URB's actual length (#718 R1-05)."
+        }
+      ],
       "paths": [
         {
           "id": "windows-usb-component",
@@ -207,6 +221,13 @@
         "tablet_claim",
         "types"
       ],
+      "production_uses": [
+        {
+          "id": "usb-out-written-backend",
+          "symbol": "complete_written",
+          "reason": "The backend completes an OUT transfer with the count the platform says the device took (complete_written), which reaches the host as the URB's actual length (#718 R1-05)."
+        }
+      ],
       "paths": [
         {
           "id": "macos-deck-usb-helper",
@@ -232,6 +253,13 @@
       "dependency_kind": "normal",
       "contracts": ["backend",
         "captured_facts", "crate", "descriptor", "exporter", "policy", "tablet_claim", "types"],
+      "production_uses": [
+        {
+          "id": "usb-out-written-backend",
+          "symbol": "complete_written",
+          "reason": "The backend completes an OUT transfer with the count the platform says the device took (complete_written), which reaches the host as the URB's actual length (#718 R1-05)."
+        }
+      ],
       "paths": [
         {
           "id": "macos-iousbhost-backend",
@@ -334,6 +362,7 @@
         "forward_trace",
         "generic_pen",
         "generic_pen_tablet",
+        "hid_admission",
         "hid_device_ipc",
         "hid_host",
         "hid_publish",

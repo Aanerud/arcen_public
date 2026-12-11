@@ -268,25 +268,71 @@ impl HdrSetupRefusal {
 /// Puts a refusal code back in front of a message that layers of context
 /// wrapped (`apply authenticated client display: output verify failed:
 /// hdr_not_activated: …`), so the Deck and the log lead with it. A message
-/// without a code, or already led by one, is returned unchanged.
+/// without a code, or already led by one (an HDR code or a
+/// [`crate::session_setup::SetupRefusal`] code), is returned unchanged.
+///
+/// A code is looked for only where a context layer begins: at the start, or
+/// right after a `": "` that is not inside a quoted (`"…"`) value. A value
+/// the Deck chose (a display id, which the messages quote) can therefore
+/// never move a code to the front, nor replace the code a message already
+/// leads with.
 #[must_use]
 pub fn lead_with_refusal_code(message: &str) -> String {
-    let found = HdrSetupRefusal::ALL
+    let mut leading_codes = HdrSetupRefusal::ALL
         .iter()
-        .filter_map(|refusal| {
-            let marker = format!("{}: ", refusal.code());
-            message.find(&marker).map(|at| (at, marker))
-        })
-        .min_by_key(|(at, _)| *at);
-    let Some((at, marker)) = found else {
-        return message.to_string();
+        .map(|refusal| refusal.code())
+        .chain([
+            crate::session_setup::VIDEO_REQUEST_REFUSED,
+            crate::session_setup::MULTI_MONITOR_REFUSED,
+        ]);
+    let led_by = |at: usize, code: &str| {
+        message[at..]
+            .strip_prefix(code)
+            .is_some_and(|rest| rest.starts_with(": "))
     };
-    if at == 0 {
+    if leading_codes.any(|code| led_by(0, code)) {
         return message.to_string();
     }
+    let found = context_boundaries(message).into_iter().find_map(|at| {
+        HdrSetupRefusal::ALL
+            .iter()
+            .map(|refusal| refusal.code())
+            .find(|code| led_by(at, code))
+            .map(|code| (at, code))
+    });
+    let Some((at, code)) = found else {
+        return message.to_string();
+    };
     let context = message[..at].trim_end().trim_end_matches(':');
-    let detail = &message[at + marker.len()..];
-    format!("{marker}{context}: {detail}")
+    let detail = &message[at + code.len() + 2..];
+    format!("{code}: {context}: {detail}")
+}
+
+/// Where a context layer may begin in a wrapped message: after each `": "`
+/// outside a quoted value (with `\`-escapes, as `{:?}` writes one).
+fn context_boundaries(message: &str) -> Vec<usize> {
+    let mut boundaries = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut after_colon = false;
+    for (at, ch) in message.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        if ch == ' ' && after_colon {
+            boundaries.push(at + 1);
+        }
+        after_colon = ch == ':';
+        quoted = ch == '"';
+    }
+    boundaries
 }
 
 #[cfg(test)]
@@ -413,6 +459,33 @@ mod tests {
         let led = lead_with_refusal_code(&wrapped);
         assert_eq!(lead_with_refusal_code(&led), led);
         assert_eq!(lead_with_refusal_code("no code here"), "no code here");
+    }
+
+    /// A value the Deck chose, quoted in the message, never moves a code to
+    /// the front, and a message already led by a setup refusal's code keeps
+    /// it.
+    #[test]
+    fn a_code_inside_a_deck_value_is_never_promoted() {
+        let planned = "requested topology could not be planned onto the probed output \
+                       inventory: monitor \"a: hdr_not_activated: x\" requests 1920x1080@60hz, \
+                       which matches no supported mode on its assigned output";
+        assert_eq!(lead_with_refusal_code(planned), planned);
+        let refused = format!("multi_monitor_refused: {planned}");
+        assert_eq!(lead_with_refusal_code(&refused), refused);
+        let refused = "video_request_refused: hdr_not_activated: x";
+        assert_eq!(lead_with_refusal_code(refused), refused);
+        // An escaped quote does not end the Deck's value.
+        let escaped = "monitor \"a\\\" : hdr_link_exceeded: x\" failed";
+        assert_eq!(lead_with_refusal_code(escaped), escaped);
+        // A code that begins a context layer after a quoted value still leads.
+        let wrapped = "monitor \"left\" failed: hdr_link_exceeded: too wide";
+        assert_eq!(
+            lead_with_refusal_code(wrapped),
+            "hdr_link_exceeded: monitor \"left\" failed: too wide"
+        );
+        // Not at a layer's start: left where it is.
+        let inline = "the display said (hdr_not_activated: x)";
+        assert_eq!(lead_with_refusal_code(inline), inline);
     }
 
     #[test]

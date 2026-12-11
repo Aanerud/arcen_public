@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -393,6 +394,156 @@ class ProductionRulesTest(unittest.TestCase):
         failures = checker.run(root, workspace=EMPTY).failures
         self.assertEqual(len(failures), 1, failures)
         self.assertIn("hosts/a/src/lib.rs:1", failures[0])
+
+    def test_the_closest_fit_guard_covers_the_shared_planners(self):
+        contracts = Path(__file__).resolve().parent / "ci/shared-contracts.toml"
+        rules = tomllib.loads(contracts.read_text())["forbid"]
+        guard = next(rule for rule in rules if rule["id"] == "local-closest-fit")
+        root = self.tree(
+            {
+                "shared/outputs/src/windows_topology.rs": "fn plan() { order.truncate(inventory.len()); }",
+                "shared/outputs/src/closest_fit.rs": "fn fit() { order.truncate(shown); }",
+            }
+        )
+        report = checker.Report()
+        checker.check_forbidden(root, {"forbid": [guard]}, report)
+        self.assertEqual(len(report.failures), 1, report.failures)
+        self.assertIn("shared/outputs/src/windows_topology.rs:1", report.failures[0])
+
+    def test_no_product_defines_its_own_clipboard_item_or_writer(self):
+        contracts = Path(__file__).resolve().parent / "ci/shared-contracts.toml"
+        rules = tomllib.loads(contracts.read_text())["forbid"]
+        guard = next(rule for rule in rules if rule["id"] == "local-clipboard-item-state")
+        root = self.tree(
+            {
+                "hosts/a/src/clipboard.rs": "pub struct ClipboardItem { pub bytes: Vec<u8> }",
+                "clients/b/src/clipboard.rs": "struct OutboundClipboardTransfer { offset: usize }",
+                "shared/deck-core/src/clipboard.rs": "pub struct ClipboardNegotiation;",
+                "hosts/c/src/clipboard.rs": "use arcen_media::clipboard::relay::ClipboardItem; struct ClipboardWriterQueue { outbox: SharedOutbox }",
+                "shared/media/src/relay.rs": "pub struct ClipboardItem { transfer: T }",
+            }
+        )
+        report = checker.Report()
+        checker.check_forbidden(root, {"forbid": [guard]}, report)
+        self.assertEqual(len(report.failures), 3, report.failures)
+        for path in ("hosts/a/", "clients/b/", "shared/deck-core/"):
+            self.assertTrue(any(path in failure for failure in report.failures), report.failures)
+
+    def test_no_product_rebuilds_a_local_pending_and_cursor_writer(self):
+        contracts = Path(__file__).resolve().parent / "ci/shared-contracts.toml"
+        rules = tomllib.loads(contracts.read_text())["forbid"]
+        guard = next(rule for rule in rules if rule["id"] == "local-clipboard-writer")
+        root = self.tree(
+            {
+                # The v0.23.2 Pier writer shape.
+                "hosts/a/src/clipboard.rs": """
+                    struct WriterState {
+                        active: Option<ClipboardCursor>,
+                        pending: Option<ClipboardItem>,
+                    }
+                """,
+                "clients/b/src/clipboard.rs": "fn f(t: T) { let c = t.into_cursor(); }",
+                "shared/deck-core/src/clipboard.rs": "fn f() { ClipboardTransfer::new(1, k, b); }",
+                "hosts/c/src/clipboard.rs": """
+                    fn link(item: ClipboardItem) {
+                        // shared-contract local-clipboard-writer: one item, no pending.
+                        let cursor = item.into_cursor();
+                    }
+                """,
+                "hosts/d/src/clipboard.rs": "fn w(queue: &ClipboardWriterQueue) { queue.pop(); }",
+            }
+        )
+        report = checker.Report()
+        checker.check_forbidden(root, {"forbid": [guard]}, report)
+        self.assertEqual(len(report.failures), 3, report.failures)
+        for path in ("hosts/a/", "clients/b/", "shared/deck-core/"):
+            self.assertTrue(any(path in failure for failure in report.failures), report.failures)
+
+    def test_no_nvenc_pier_rebuilds_its_own_encoder_candidates_or_workload(self):
+        contracts = Path(__file__).resolve().parent / "ci/shared-contracts.toml"
+        rules = tomllib.loads(contracts.read_text())["forbid"]
+        guard = next(rule for rule in rules if rule["id"] == "local-encoder-candidate-builder")
+        root = self.tree(
+            {
+                # The v0.23.2 Linux and Windows planner shapes.
+                "hosts/linux/src/media/encoder_admission.rs": """
+                    fn adaptive_codec_templates(template: &T) -> Vec<T> { vec![] }
+                """,
+                "hosts/windows/src/encoder_admission.rs": """
+                    fn specs_for_hardware_count(count: usize) -> Vec<S> { vec![] }
+                    fn activity_profiles() -> R {
+                        let profile = RegionActivityProfile {
+                            region_id,
+                        };
+                        RegionActivityProfiles::new(vec![profile])
+                    }
+                """,
+                # The shared builders, a plan accessor, and a test may.
+                "shared/media/src/encoder_admission/planning.rs": "fn f() { RegionActivityProfiles::new(v) }",
+                "hosts/linux/src/media/multi_capenc.rs": """
+                    fn activity_profiles(&self) -> &RegionActivityProfiles { &self.p }
+                    #[cfg(test)]
+                    mod tests {
+                        fn t() { RegionActivityProfiles::new(vec![]); }
+                    }
+                """,
+                "hosts/macos/src/multi_monitor.rs": "fn f() { RegionActivityProfiles::new(v) }",
+            }
+        )
+        report = checker.Report()
+        checker.check_forbidden(root, {"forbid": [guard]}, report)
+        self.assertEqual(len(report.failures), 4, report.failures)
+        self.assertEqual(
+            sum("hosts/windows/" in failure for failure in report.failures), 3, report.failures
+        )
+        self.assertTrue(any("hosts/linux/src/media/encoder_admission.rs" in f for f in report.failures))
+
+    def test_a_pier_may_not_build_a_received_host_item(self):
+        contracts = Path(__file__).resolve().parent / "ci/shared-contracts.toml"
+        rules = tomllib.loads(contracts.read_text())["forbid"]
+        guard = next(rule for rule in rules if rule["id"] == "pier-received-host-item")
+        root = self.tree(
+            {
+                "hosts/a/src/clipboard.rs": "fn send() { let item = ReceivedHostItem::checked(n, 1, k, b, true); }",
+                "hosts/b/src/clipboard.rs": "fn send() { let item = ClipboardItem::checked(n, f, 1, k, b, false); }",
+                "shared/deck-core/src/session.rs": "fn take() { ReceivedHostItem::checked(n, 1, k, b, true); }",
+            }
+        )
+        report = checker.Report()
+        checker.check_forbidden(root, {"forbid": [guard]}, report)
+        self.assertEqual(len(report.failures), 1, report.failures)
+        self.assertIn("hosts/a/src/clipboard.rs:1", report.failures[0])
+
+    def test_the_fit_order_guards_cover_the_hosts_and_the_windows_planner(self):
+        contracts = Path(__file__).resolve().parent / "ci/shared-contracts.toml"
+        rules = {
+            rule["id"]: rule for rule in tomllib.loads(contracts.read_text())["forbid"]
+        }
+        guards = [rules["local-fallback-score"], rules["local-shown-fit-order"]]
+        root = self.tree(
+            {
+                "hosts/windows/src/display.rs": "const FALLBACK_EXCEEDS_REQUEST_PENALTY: f64 = 0.4;",
+                "hosts/linux/src/display.rs": "fn fallback_score() {}",
+                "shared/outputs/src/windows_topology.rs": """
+                    fn fitted() { let shape_cost = 1; }
+                    #[cfg(test)]
+                    mod tests { fn before() { let shape_cost = 1; } }
+                """,
+                "shared/outputs/src/mode_fit.rs": "fn shape_then_fit() { let shape_cost = 1; }",
+            }
+        )
+        report = checker.Report()
+        checker.check_forbidden(root, {"forbid": guards}, report)
+        flagged = sorted(failure.split(" ")[4] for failure in report.failures)
+        self.assertEqual(
+            flagged,
+            [
+                "hosts/linux/src/display.rs:1",
+                "hosts/windows/src/display.rs:1",
+                "shared/outputs/src/windows_topology.rs:2",
+            ],
+            report.failures,
+        )
 
     def test_the_ratchet_refuses_new_portable_host_code_and_allows_shrinking(self):
         files = {
@@ -1274,6 +1425,104 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(all(isinstance(argv, list) for argv in calls))
         host = checker.host_os()
         self.assertEqual(by_id["b-test"]["result"], "passed" if host == "windows" else "not_run")
+
+
+class AdoptionHistoryTest(unittest.TestCase):
+    """The published adoption history is one row per release."""
+
+    HEADER = (
+        "| Date | Version | Linux Pier | Linux↔Windows clones |\n"
+        "| --- | --- | ---: | ---: |\n"
+    )
+    CHANGELOG = (
+        "## [Unreleased]\n\n## [0.23.2] — 2026-12-06\n\n"
+        "## [0.19.1] — not published (included in 0.20.0)\n"
+    )
+
+    @staticmethod
+    def row(date: str, version: str, clones: str) -> str:
+        return f"| {date} | {version} | 78 · 1.9 % | {clones} |\n"
+
+    def setUp(self) -> None:
+        import shared_adoption_index  # noqa: PLC0415
+
+        self.sai = shared_adoption_index
+
+    def test_a_second_row_for_a_version_fails_once_with_its_count(self) -> None:
+        history = (
+            self.HEADER
+            + self.row("2026-12-06", "0.23.2", "1,260")
+            + self.row("2026-12-07", "0.23.2", "641")
+            + self.row("2026-12-07", "0.23.2", "396")
+        )
+        errors = self.sai.check_record_text(history, "0.23.2", self.CHANGELOG)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("version 0.23.2 has 3 rows", errors[0])
+
+    def test_a_released_version_needs_its_row(self) -> None:
+        history = self.HEADER + self.row("2026-12-03", "0.23.1", "1,260")
+        errors = self.sai.check_record_text(history, "0.23.2", self.CHANGELOG)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("released version 0.23.2 has no row", errors[0])
+
+    def test_an_unreleased_or_unpublished_version_needs_no_row(self) -> None:
+        history = self.HEADER + self.row("2026-12-06", "0.23.2", "1,260")
+        self.assertEqual(self.sai.check_record_text(history, "0.24.0", self.CHANGELOG), [])
+        self.assertEqual(self.sai.check_record_text(history, "0.19.1", self.CHANGELOG), [])
+
+    def test_record_refuses_a_version_that_has_a_row(self) -> None:
+        history = self.HEADER + self.row("2026-12-06", "0.23.2", "1,260")
+        with self.assertRaisesRegex(self.sai.HistoryError, "already has a row for version 0.23.2"):
+            self.sai.ensure_recordable(history, "0.23.2")
+        self.sai.ensure_recordable(history, "0.24.0")
+
+    def test_a_differently_spelled_row_is_still_a_second_row(self) -> None:
+        released = self.row("2026-12-06", "0.23.2", "1,260")
+        for variant in (
+            self.row("2026-12-7", "0.23.2", "641"),
+            self.row("", "0.23.2", "641"),
+            self.row("2026-12-07", "v0.23.2", "641"),
+            "  " + self.row("2026-12-07", " 0.23.2 ", "641"),
+        ):
+            with self.subTest(variant=variant):
+                errors = self.sai.check_record_text(self.HEADER + released + variant, "0.23.2", "")
+                self.assertTrue(any("version 0.23.2 has 2 rows" in error for error in errors), errors)
+                with self.assertRaises(self.sai.HistoryError):
+                    self.sai.ensure_recordable(self.HEADER + variant, "0.23.2")
+
+    def test_a_row_without_an_iso_date_or_a_release_version_fails(self) -> None:
+        history = (
+            self.HEADER
+            + self.row("2026-12-7", "0.23.2", "1,260")
+            + self.row("2026-12-08", "0.24.0-rc1", "396")
+        )
+        errors = self.sai.check_record_text(history, "0.23.2", "")
+        self.assertTrue(any("date '2026-12-7' is not an ISO date" in error for error in errors), errors)
+        self.assertTrue(any("'0.24.0-rc1' is not a release version" in error for error in errors), errors)
+
+    def test_a_published_rebuild_is_its_own_release(self) -> None:
+        history = (
+            self.HEADER
+            + self.row("2026-11-22", "0.20.8", "1,284")
+            + self.row("2026-11-23", "0.20.8 build 2", "1,284")
+        )
+        self.assertEqual(self.sai.check_record_text(history, "0.20.8", ""), [])
+        errors = self.sai.check_record_text(
+            history + self.row("2026-11-24", "v0.20.8-build2", "1,284"), "0.20.8", ""
+        )
+        self.assertTrue(any("version 0.20.8 build 2 has 2 rows" in error for error in errors), errors)
+
+    def test_a_release_heading_without_a_separator_is_a_release(self) -> None:
+        history = self.HEADER + self.row("2026-12-06", "0.23.2", "1,260")
+        for heading in ("## [0.24.0] 2026-12-10\n", "## [0.24.0] - 2026-12-10\n", "## [v0.24.0] — 2026-12-10\n"):
+            with self.subTest(heading=heading):
+                errors = self.sai.check_record_text(history, "0.24.0", heading)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("released version 0.24.0 has no row", errors[0])
+
+    def test_the_repository_history_is_one_row_per_release(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        self.assertEqual(self.sai.check_record(root), [])
 
 
 if __name__ == "__main__":

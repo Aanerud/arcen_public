@@ -130,6 +130,12 @@ description = "arcen-session, default features"
 target_os = "any"
 package = "arcen-session"
 
+[build_profile.shared-session-resume-registry]
+description = "arcen-session with the shared direct-resume authority (resume_registry)"
+target_os = "any"
+package = "arcen-session"
+features = ["resume-registry"]
+
 [build_profile.shared-telemetry]
 description = "arcen-telemetry, default features"
 target_os = "any"
@@ -496,6 +502,20 @@ build_profile = "shared-session"
 template = "cargo-clippy-strict"
 owner = "Shared/Architecture"
 
+[validation.shared-session-resume-registry-test]
+description = "arcen-session tests with the direct-resume authority (decision matrix, races, frozen behaviour)"
+kind = "unit"
+build_profile = "shared-session-resume-registry"
+template = "cargo-test"
+owner = "Shared/Architecture"
+
+[validation.shared-session-resume-registry-clippy]
+description = "arcen-session strict Clippy with the direct-resume authority"
+kind = "lint"
+build_profile = "shared-session-resume-registry"
+template = "cargo-clippy-strict"
+owner = "Shared/Architecture"
+
 [validation.shared-telemetry-test]
 description = "arcen-telemetry tests"
 kind = "unit"
@@ -808,14 +828,14 @@ template = "recorded"
 owner = "Linux Host"
 
 [validation.linux-multi-monitor-lab]
-description = "Linux multi-monitor topology, Xorg multihead and per-monitor capenc"
+description = "Linux multi-monitor topology, Xorg multihead and per-monitor capenc: an exact layout served exactly; a legal layout that cannot be planned whole (four 2560-wide monitors on an 8192-pixel screen) served as the closest fit with the omitted monitors named by the Deck and refused by a strict smoke without --accept-host-layout; a sidecar above the offer refused (deck multi-monitor-smoke --monitor-fixture); the read-back before the hello proved on a dedicated desktop and a joined console with a desk head lit, and a deliberately wrong read-back (a head moved or turned behind the Pier) refused before the hello"
 kind = "hardware"
 build_profile = "linux-pier"
 template = "recorded"
 owner = "Linux Host"
 
 [validation.linux-wayland-multi-monitor-lab]
-description = "A qualified Wayland Pier serving a multi-monitor Deck: `wayland qualify --multi-output` proves concurrent outputs, the offer names them, a Match My Layout request is planned onto placed RecordVirtual outputs, one capenc per output admits and encodes through the fair mux, region input lands on each output, a reattach with another layout reconfigures the outputs in place (desktop kept), and a request beyond the proven outputs degrades whole (deck multi-monitor-smoke --monitor-fixture)"
+description = "A qualified Wayland Pier serving a multi-monitor Deck: `wayland qualify --multi-output` proves concurrent outputs, the offer names them, a Match My Layout request is planned onto placed RecordVirtual outputs, one capenc per output admits and encodes through the fair mux, region input lands on each output, a reattach with another layout reconfigures the outputs in place (desktop kept), and a request beyond the proven outputs degrades whole: Wayland serves no closest fit yet, GAP-070 (deck multi-monitor-smoke --monitor-fixture)"
 kind = "hardware"
 build_profile = "linux-pier-wayland-provider"
 template = "recorded"
@@ -929,7 +949,7 @@ template = "recorded"
 owner = "Windows Host"
 
 [validation.windows-multi-monitor-lab]
-description = "Windows multi-monitor topology, IddCx virtual outputs and per-monitor capture"
+description = "Windows multi-monitor topology, IddCx virtual outputs and per-monitor capture: an exact layout served exactly; on physical outputs a layout that cannot be applied exactly served as the closest fit (an output that can show no monitor passed over, the primary always shown) with the omitted monitors named by the Deck; a sidecar above the offer refused, and on NVIDIA headless before any EDID is written; an exact layout with an odd height served at that height (an even padded stream, the desktop not rounded); a fitted size shown with a visible Deck notice naming it; physical, dummy and IddCx outputs in one layout; the desk handed back as it was after disconnect; and the read-back: a settled layout with no geometry retries past the settle, a wrong CCD turn refused, a display Windows relights (an HDR switch) put back once then refused, and a valid resize served with the Deck naming it"
 kind = "hardware"
 build_profile = "windows-pier"
 template = "recorded"
@@ -1048,7 +1068,7 @@ template = "recorded"
 owner = "macOS Host"
 
 [validation.macos-pier-session-lab]
-description = "macOS Pier Aqua session, QUIC connect, reconnect and multi-monitor"
+description = "macOS Pier Aqua session, QUIC connect, reconnect and multi-monitor: two and four virtual displays exact; a failed display set followed by one smaller set only after the displays are proved back; the locked-user lock screen and the login window each serving the primary on the existing display (physical_outputs) with the others named; the read-back before the hello proving each owned display's mode and place for a 1x, a mixed-scale and a rotated layout, with the pointer landing on each display"
 kind = "hardware"
 build_profile = "macos-pier"
 template = "recorded"

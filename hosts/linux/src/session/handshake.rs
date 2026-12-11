@@ -278,6 +278,9 @@ pub fn build_server_hello(
     // own lifecycle.
     .with_usb_hid_forward(crate::usb_bridge::forwarded::offered(session))
     .with_usb_hard_devices(crate::usb_bridge::forwarded::max_devices())
+    // The bridge gives an OUT transfer back to the kernel with the count in
+    // the Deck's completion (#718 R1-05).
+    .with_usb_out_written_v1()
 }
 
 fn served_encoder_backend_label(

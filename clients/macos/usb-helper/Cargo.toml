@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-usb-helper"
-version = "0.23.2"
+version = "0.24.0"
 edition = "2021"
 publish = false
 license.workspace = true
@@ -16,6 +16,9 @@ description = "Privileged macOS USB capture helper for Arcen Deck Hard USB bridg
 [dependencies]
 arcen-protocol = { path = "../../../shared/protocol", default-features = false }
 arcen-usb-bridge = { path = "../../../shared/usb-bridge" }
+# The one-time nonce book and the release signing requirement that bind a
+# capture to the signed Deck (#712 R5-09); no runtime dependencies.
+arcen-identity = { path = "../../../shared/identity" }
 rusb = { version = "0.9.4", features = ["vendored"] }
 libc = "0.2"
 # Verified, descriptor-pinned root directory for the socket (and the
@@ -26,6 +29,9 @@ rustix = { workspace = true }
 # build; release builds enable it (packaging/macos/build-deck-app.sh), and the
 # helper then captures with IOUSBHost, keeping libusb selectable.
 arcen-usb-iousbhost = { path = "../usb-iousbhost", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = { workspace = true }
 
 [features]
 default = []

@@ -125,6 +125,40 @@ peer pid — pid reuse being the specific race this must avoid — and the socke
 root-created, mode `0600`, owned by the single authorized uid. Peer-uid remains a weaker statement than a code-signing
 requirement, which is what tranche 3 addresses.
 
+*Amended 2026-12-07 (#712 R5-09).* A connection that stays silent is no
+longer given the first attached tablet: the helper refuses it
+(`arcen_usb_bridge::component_ipc::SilentDeck`), unless an operator starts it
+with `--allow-unnamed-capture` for an older Deck. This is defence in depth
+against the compatibility path, not caller authentication: any program of
+the console user that sends an explicit `TAG_SELECT` (a tablet request with
+no ids names the first tablet) is still served. Peer-uid still says only
+*which user* asks; which program asks is the open half of R5-09, planned as a
+code-signing proof (tranche 3's goal).
+
+*Amended 2026-12-07 (#712 R5-09, part 2).* That proof now exists, over Mach
+rather than XPC. Before it captures, a release-signed helper sends the Deck a
+one-time nonce on the socket (`TAG_PROVE`). The Deck sends that nonce in a
+Mach message to the helper's launchd service `tech.arcen.deck.usbhelper`;
+the kernel attaches the sender's audit token, and the helper checks that
+token's code against the Deck's release signing requirement
+(`arcen_identity::code_identity::release_requirement`) and its effective uid
+against the socket's peer uid. The nonce is bound to that one connection and
+expires (`arcen_identity::local_proof::IdentityProofBook`). Without a valid
+proof within two seconds the capture is refused. A development helper skips
+the proof and stays uid-only. *Clarified 2026-12-08:* "development" means the
+helper read its own code signature and it either names no team or a team
+other than Arcen's release team (unsigned, ad hoc, or a developer's own
+certificate), or is a valid signature of Arcen's team whose leaf is not
+Developer ID (Apple Development, as `build-deck-app.sh --dev-sign` signs). A
+helper that cannot read its own code or signature, carries a Developer ID
+signature of Arcen's team that fails the release requirement, or carries a
+signature of Arcen's team that fails validation (its leaf cannot then be
+told), captures nothing: a failed check is never read as a development build.
+The
+Deck and the helper ship together: a Deck older than this does not answer
+`TAG_PROVE` and is refused by a new release helper; a new Deck works with an
+old helper, which never asks.
+
 *Amended 2026-11-09 (security fix).* The socket was `/var/run/arcen-usb-helper.sock`,
 and the helper set its mode and owner with `chmod`/`chown` on that path after
 `bind`. On macOS `/var/run` is `root:daemon` 0775 without the sticky bit, so a

@@ -403,6 +403,66 @@ rollback with Secure Boot on and no test signing). GAP-065 is closed in the
 ledger because the difference it recorded no longer exists in the product;
 the field qualification is tracked in #607.
 
+## Amendment 2026-12-07: which Deck the USB service serves
+
+**Decision (#791, the Windows side of R5-09; #715 R6-02).** The USB
+service checked *who* connects (the console session's user, through a held
+process handle) and *which path* the program runs from, not whose program
+it is, and gave a connection that named no device the first attached
+tablet. Both now follow the macOS helper ([ADR 0011](0011-macos-privileged-usb-helper.md),
+amendments of 2026-12-07):
+
+- **A Deck that names no device is refused** (shared
+  `arcen_usb_bridge::component_ipc::SilentDeck`, default `Refused`). An
+  administrator may give such a Deck the first tablet again by putting a
+  file `allow-unnamed-capture` in the component's folder
+  (`ProgramData\Arcen\USB`), honoured only when only SYSTEM or
+  Administrators can change it; `console --allow-unnamed-capture` does the
+  same for a lab run. A Deck that went away before naming a device is no
+  longer mistaken for one that named none.
+- **A release-signed service serves only the Deck its own publisher
+  signed.** Before anything is captured, the service verifies the
+  Authenticode signature of the image of the process that opened its pipe
+  (`WinVerifyTrust`, no network) and compares the leaf certificate's full
+  subject with its own; the rule is shared
+  (`arcen_identity::code_identity::signed_client`). That path names the
+  running image only while no user can rename or replace it, so the image
+  and every folder above it (below the volume root) must be changeable by
+  SYSTEM, Administrators or `TrustedInstaller` only. A Deck that fails is
+  told `component_ipc::PROOF_REFUSED`. A service that is not itself signed
+  (every Arcen build today: Windows builds ship unsigned, see Consequences)
+  cannot tell a release Deck from another program and keeps the user and
+  path checks alone, as the unsigned macOS helper does.
+- **No nonce proof on Windows.** The macOS helper asks for a `TAG_PROVE`
+  nonce over Mach because a Unix socket's peer credentials do not name the
+  program reliably. The pipe's client process is named by the kernel for
+  the connection (`GetNamedPipeClientProcessId`) and held by handle before
+  it is checked, so a second channel would attribute the proof to the same
+  process and add nothing. The Windows service never sends `TAG_PROVE`.
+- **The opening is watched from the lease on** (shared
+  `component_lease::OpeningPhase`). A revocation, a component stop or the
+  request deadline (`REQUEST_DEADLINE`, the select wait plus one second)
+  cancels the read of the Deck's request; the claim checks the lease once
+  it holds the journal lock and again once the device is bound, and gives a
+  device bound under a revoked lease back at once.
+
+**Why the service's own publisher.** Arcen holds no Windows code-signing
+certificate, so there is no release publisher to name in code. Taking the
+service's own signer as the publisher makes the check active, unchanged,
+for any build signed with `ARCEN_SIGN_CERT_THUMBPRINT`, and the Deck and
+the service are signed together in one MSI. If Arcen obtains a certificate,
+whether to pin its subject in `code_identity` as the macOS team is pinned
+is a Release/Security decision.
+
+**What it does not close.** A program of the same user can still inject
+code into a running, genuine Deck, or duplicate its pipe handle: Windows
+protects a process from its own user only as Protected Process Light, which
+a Deck cannot be. The check binds a capture to the signed Deck program, not
+to an uncompromised one; the macOS hardened runtime has no Windows
+equivalent here. Not yet run on a signed build or on hardware: the signed
+path, the refusal text at a Deck and an interrupted opening are live checks
+for #708.
+
 ## Alternatives considered
 
 - **A Windows Deck written from scratch** in a Windows UI framework: fastest

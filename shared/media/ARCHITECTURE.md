@@ -212,6 +212,70 @@ recovery flag and the frame's keyframe status, returning `SkipUntilKeyframe`
 untouched) or `Decode`. The per-region flag stays with the caller that owns the
 decoder slot.
 
+## Measured encoder-set admission (`encoder_admission.rs`)
+
+`admit_encoder_sets` measures ordered candidate sets, each a
+`RegionMediaRoster` with one opaque `EncoderBindingId` per region, through an
+injected `EncoderMeasurementAdapter`, and decides accept, reassign, step down
+or reject under `EncoderAdmissionThresholds`. `encoder_admission::planning`
+holds what every Pier's plan around it shares (#627):
+
+- `BoundEncoderPlan<P>` keeps each candidate beside the product's native
+  payload `P` (Linux: capenc specs; Windows: stable-output specs and their
+  template), so the one measured decision selects both (`selected`,
+  `selected_media_roster`), and `probe_payload` hands a Pier's probe
+  adapter the payload to launch only after `check_probe_binding` has
+  matched the request to the binding its candidate planned.
+- `default_activity_profiles` is the workload a plan is measured under when
+  no live activity is known: the primary and full-colour regions at full
+  motion, at the lowest rate any candidate gives them, other regions idle at
+  1 FPS.
+
+- `plan_candidate_layouts` (`encoder_admission::candidates`) decides which
+  regions go to which encoder and in which order. A Pier gives each region's
+  committed footprint, the exact stream the encoder sees, its rate and
+  quality intent, and the host's hardware encoder, ceiling and fallback
+  permission. Candidate zero honours the ceiling; each later step moves one
+  more non-full-colour region to `OpenH264`, after every whole-roster
+  hardware codec (an adaptive roster's uniform ladder) has been tried; a
+  host without hardware encode plans one all-software set. The last
+  hardware slot goes to a region that needs hardware (full colour, or a
+  stream `OpenH264` cannot encode), then full colour, the primary and the
+  larger footprint. Each region gets its offered `RegionMediaPlan` and,
+  under a ten-bit 4:4:4 contract, the chroma refusal (`region_chroma`).
+  Both Piers use it, and the Linux auth-time preflight is its
+  `preflight_candidate_zero`, so admission and planning cannot disagree.
+- Slot order is feasibility first on every Pier, and a region a set keeps
+  on hardware whose exact stream the set's codec cannot encode
+  (`codec_dimension_ceiling`) refuses candidate zero by codec and size
+  before anything is measured (a later candidate is then not offered):
+  "the format cannot fit" stays distinct from "measured capacity too low".
+- A hardware region's chroma is `region_chroma` on every Pier, with the
+  refusal it publishes, and it carries the session's resolved primaries
+  and transfer; an `OpenH264` region is BT.709 SDR. A display's applied
+  media plan publishes the session's degradation, else its own encoder
+  degradation, else its own chroma reason (`arcen_outputs::published_region_reason`).
+- `CandidateCompat` names each released difference a Pier still keeps:
+  the resolver's software fit, a 30 FPS software cap and the software-only
+  session-video set. `CandidateCompat::SHARED` is the shared rule
+  (Windows); the Linux Pier selects the released Linux values. Each is a
+  GAP in `scripts/ci/platform-differences.toml` (GAP-074, GAP-077,
+  GAP-079); the 30 FPS cap stays until native CPU evidence exists.
+- `EncoderSetDecision::admission_records` is what every Pier logs about a
+  measured admission: per candidate its aggregate and per-region
+  measurement, or its probe-failure count and each region's failure, a
+  missed threshold, then the decision. The records are
+  `arcen_telemetry::encoder_admission`; `arcen_observability::encoder_admission::log_admission`
+  writes them on the media target with one event name per record.
+
+The native probe and the binding of a layout to outputs stay each Pier's.
+The `local-encoder-candidate-builder` rule in
+`scripts/ci/shared-contracts.toml` keeps the Linux and Windows Piers from
+building candidate templates, hardware-count spec sets or roster activity
+profiles of their own again.
+The macOS Pier proves each VideoToolbox format but does not measure a
+multi-display set yet (GAP-081).
+
 ## Clipboard v1
 
 - `ClipboardPolicy` enforces host-authoritative direction, content, and encoded
@@ -247,6 +311,74 @@ decoder slot.
 - `ClipboardRequest::from_hello` and `policy_from_message` are the pure
   mappings between the client hello, the policy wire message and the shared
   types.
+- `clipboard::relay` is the one checked item and the one bounded writer.
+  `admit_size` checks a negotiated direction, kind and announced size before a
+  native read, before a reassembler starts on an offer and before bytes are
+  appended; a policy whose maximum is outside 1–20 MiB refuses everything, so
+  a policy literal cannot widen the hard limit. `ClipboardItem::checked`
+  is the whole check of completed content (`admit_size` plus
+  `validate_payload`) once per trust boundary; the item's bytes are private,
+  scrubbed on every path including refusal, and its `Debug` prints metadata
+  only. `ClipboardOutbox` holds one active transfer and one replaceable
+  pending item (`LatestClipboard`): the newest sequence ever accepted wins,
+  a newer item preempts the active one at the next step, each step yields one
+  wire message (`Step::Ready`, `Idle`, `Closed`), `abandon(n)` drops only the
+  active transfer `n`, and `close` drops both at once and refuses later
+  offers. It is synchronous. `SharedOutbox` puts it behind one lock and adds
+  the writer's wake-up, `next_step().await`, which an accepted offer or a
+  close wakes, with no async runtime in `arcen-media`; each product keeps its
+  own lane capacity and deadlines, and never holds the lock across a native
+  call or an await. `HARD_MAX_CLIPBOARD_BYTES` is the protocol's constant, re-exported.
+- `clipboard::check` keeps the whole check off the loop that carries a
+  session (#716). A PNG's validation decodes it whole (up to 20 MiB
+  encoded, 64 MiB decoded); inline on a dispatcher it held up control,
+  input and the other clipboard direction. `Admitted::admit` (or
+  `admit_received` on a Deck) is the cheap half on the loop: sequence, the
+  truncation rules and `admit_size`, no decode. `ClipboardChecker` runs the
+  whole check (`ClipboardItem::checked`, `ReceivedHostItem::checked`) on one
+  thread of its own: one item waiting, one being checked, one result ready,
+  newest first, never an older sequence after a newer one, a decoder panic
+  refused as malformed, and whatever waits discarded when it is dropped.
+  `next().await` needs no runtime; `try_next` serves a frame loop. The macOS
+  Pier already ran its decode on its pasteboard thread. `WithDib` is the
+  Windows output: the checked item and its image's `CF_DIBV5` from the one
+  decode that proved the PNG (`Admitted::with_dib`), so a Windows clipboard
+  writes the bitmap without a second decode and never decodes while it holds
+  the clipboard open. Both Decks (`arcen-deck-core`) check a host image on
+  the session's checker and a local image on the controller's, and the
+  macOS Deck chooses a pasteboard PNG over its TIFF by `formats::starts_as_png`
+  (signature and `IHDR`, no decode). A Deck whose clipboard writes a bitmap
+  (`PlatformClipboard::wants_image_bitmap`, the Windows Deck) has the session's
+  checker make a host image's `WithDib<ReceivedHostItem>`
+  (`Admitted::with_dib(true)`), and receives the bitmap through
+  `write_prepared`.
+- Truncation is directional: only text a Deck sends automatically may arrive
+  as an authorised UTF-8 prefix with `truncated=true`; a host copy above the
+  negotiated cap is refused whole (`ItemError::TruncatedHostCopy`), and images
+  are never truncated. An oversized incoming transfer is refused, never taken
+  as a request to truncate. Every Pier builds its items with
+  `ClipboardItem::checked`, so a host copy above the cap is refused on all
+  of them.
+- That rule binds senders: `ClipboardItem::checked` never builds a truncated
+  host copy. A Deck checks what it receives as a `ReceivedHostItem`, which
+  takes host text marked truncated as its UTF-8 prefix, so a Deck keeps
+  working with a 0.23.2 Windows Pier that sends one. A `ReceivedHostItem` has
+  no cursor, so it can never be sent on, and `hosts/` may not name it
+  (`shared-contracts.toml`, `pier-received-host-item`).
+- Consumers (#628): the Linux Pier (network service, Xorg child and Wayland
+  agent), the Windows Pier, the macOS Pier and both Decks through
+  `arcen-deck-core` use this negotiation, item and outbox, each recorded in
+  `consumers.json`. In `shared-contracts.toml`, under `hosts/`, `clients/`
+  and `arcen-deck-core`, `local-clipboard-item-state` refuses a
+  product-local `ClipboardNegotiation`, `ClipboardItem`, `ReceivedHostItem`,
+  `ClipboardOutbox` or `OutboundClipboardTransfer`, and
+  `local-clipboard-writer` refuses a product's own writer: holding a
+  `ClipboardCursor`, calling `into_cursor` or building a
+  `ClipboardTransfer`, the shape of every 0.23.2 Pier writer. The Linux
+  helper link, which sends one mailbox item at a time with no pending item,
+  and its test harness carry the rule's justification comment.
+  What stays native is PD-017: ownership, change notification, formats,
+  thread affinity, wake-up, lane capacity and deadlines.
 
 The crate remains `#![forbid(unsafe_code)]`, deterministic, I/O-free,
 platform-free, and free of native handles. Wire messages, chunking, and
@@ -386,6 +518,19 @@ bounded retained Annex-B output, enforces Baseline within OpenH264's own
 OpenH264's worker threads, and exposes no native pointers. The dependency remains complex unsafe
 C/C++; safe Arcen code does not make it memory-safe. The default graph has no
 OpenH264 or native build dependency.
+
+The non-default `conversion-pool` feature (enabled by `software-h264-source`,
+and by capenc's `nvenc`) adds `video::ConversionPool`: persistent row-band
+threads built on `rayon`'s scoped jobs, so the crate stays free of
+`unsafe`. A software session converts on one, as many threads as the
+encoder, and `convert_bgra_to_i420_rows_on_pool` gives it only the bands that
+hold dirty rows; the canvas encoder (`SoftwareSurfaces`) starts one pool and
+lends it to its full-frame, surface and spare sessions, so a monitor's
+surfaces never hold a pool each. capenc's Windows FP16 CPU fallback and Linux
+RGB10 staging use the same type, so no conversion starts threads per frame.
+The default graph has no `rayon`; the published
+`convert_bgra_to_i420_rows_parallel(..., workers)` stays in it unchanged,
+on scoped threads per call.
 
 See
 [`../../docs/architecture/media-plan-resolution.md`](../../docs/architecture/media-plan-resolution.md)

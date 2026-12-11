@@ -16,7 +16,7 @@
 //! session is locked, and the Deck, told nothing, may reconnect.
 
 use super::{Departure, DetachStep};
-use crate::session_setup::DECK_REASON_CAPTURE_START_FAILED;
+use crate::session_setup::{DECK_REASON_CAPTURE_START_FAILED, DECK_REASON_DISPLAY_MIRRORED};
 
 /// What the Deck is told, as a close reason, when a person stopped the
 /// host's capture (macOS's Stop Sharing). Led by its code, like the other
@@ -58,6 +58,9 @@ pub enum StreamEndCause {
     PeerGone,
     /// Capture or encode failed for another reason.
     MediaFailed,
+    /// Capture found the display the Pier created for the Deck in a mirror
+    /// set as another display's mirror (#842): it has no picture of its own.
+    DisplayMirrored,
     /// Anything else (input, clipboard, protocol, a stalled write).
     Other,
 }
@@ -73,6 +76,10 @@ pub enum StreamEnd {
     CaptureStopped,
     /// Capture or encode failed before a single frame was sent.
     CaptureStartFailed,
+    /// The display the Pier created for the Deck mirrors another display, so
+    /// there was nothing of its own to capture (#842). Named, so the Deck is
+    /// told what to change instead of the generic capture failure.
+    DisplayMirrored,
     /// The Deck's transport went away.
     TransportLost,
     /// The host failed while streaming.
@@ -94,6 +101,7 @@ impl StreamEnd {
             StreamEndCause::Completed => Self::Completed,
             StreamEndCause::CaptureStopped => Self::CaptureStopped,
             StreamEndCause::PeerGone => Self::TransportLost,
+            StreamEndCause::DisplayMirrored => Self::DisplayMirrored,
             StreamEndCause::MediaFailed if frames_sent == 0 => Self::CaptureStartFailed,
             StreamEndCause::MediaFailed | StreamEndCause::Other => Self::Failed,
         }
@@ -106,6 +114,7 @@ impl StreamEnd {
             Self::Completed => "completed",
             Self::CaptureStopped => "capture_stopped",
             Self::TransportLost => "transport_error",
+            Self::DisplayMirrored => "display_mirrored",
             Self::CaptureStartFailed | Self::Failed => "failed",
             Self::SignedIn => "signed_in",
         }
@@ -121,6 +130,7 @@ impl StreamEnd {
         match self {
             Self::CaptureStopped => Some(DECK_REASON_SHARING_STOPPED),
             Self::CaptureStartFailed => Some(DECK_REASON_CAPTURE_START_FAILED),
+            Self::DisplayMirrored => Some(DECK_REASON_DISPLAY_MIRRORED),
             Self::Completed | Self::TransportLost | Self::Failed | Self::SignedIn => None,
         }
     }
@@ -134,9 +144,11 @@ impl StreamEnd {
         match self {
             Self::CaptureStopped => Departure::CaptureStopped,
             Self::SignedIn => Departure::SignedInAtLockScreen,
-            Self::Completed | Self::CaptureStartFailed | Self::TransportLost | Self::Failed => {
-                Departure::DeckLeft
-            }
+            Self::Completed
+            | Self::CaptureStartFailed
+            | Self::DisplayMirrored
+            | Self::TransportLost
+            | Self::Failed => Departure::DeckLeft,
         }
     }
 
@@ -281,6 +293,29 @@ mod tests {
             steps.first(),
             Some(&LeaveStep::Detach(DetachStep::LockSession))
         );
+    }
+
+    // The field loop (#842): a hand-over's reconnect found its new display
+    // mirrored and ended with the generic capture failure. It is named now,
+    // whenever it happens, and it still locks: an attachment that ends
+    // never leaves the session unlocked behind it.
+    #[test]
+    fn a_mirrored_display_is_named_to_the_deck_and_still_locks() {
+        for frames_sent in [0, 1, 9_000] {
+            let end = StreamEnd::classify(StreamEndCause::DisplayMirrored, frames_sent);
+            assert_eq!(end, StreamEnd::DisplayMirrored);
+            assert_eq!(end.reason_class(), "display_mirrored");
+            assert_eq!(end.deck_reason(), Some(DECK_REASON_DISPLAY_MIRRORED));
+            assert!(end.is_failure());
+            assert_eq!(end.departure(), Departure::DeckLeft);
+            assert!(end.departure().locks_session());
+            let steps = leave_steps(Some(end), &DETACH_STEPS);
+            assert_eq!(
+                steps.first(),
+                Some(&LeaveStep::TellDeck(DECK_REASON_DISPLAY_MIRRORED))
+            );
+            assert_eq!(steps.last(), Some(&LeaveStep::ReleaseGuard));
+        }
     }
 
     #[test]

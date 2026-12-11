@@ -614,6 +614,75 @@ fn a_confused_peer_and_a_lost_device_end_the_attachment() {
     ));
 }
 
+/// #784 review: a poll the Pier's relay could not hand to the Deck is not a
+/// device error. Before, the relay's synthetic failure counted toward
+/// [`MAX_INTERRUPT_ERRORS`], so a short USB-backlog stall ended the tablet
+/// it survived when the poll was only lost and renewed.
+#[test]
+fn an_undelivered_poll_is_renewed_without_counting_as_a_device_error() {
+    let (mut adapter, mut deck, _) = enumerated();
+    let start = adapter.devices_created(Instant::now()).unwrap();
+    deck.run(&mut adapter, start).unwrap();
+    for _ in 0..MAX_INTERRUPT_ERRORS * 4 {
+        let position = deck
+            .held
+            .iter()
+            .position(|urb| urb.endpoint == INTUOS5_TOUCH_IN)
+            .unwrap();
+        let urb = deck.held.remove(position);
+        let outputs = adapter
+            .on_completion(urb.urb_id, UrbStatus::Undelivered, &[], Instant::now())
+            .unwrap();
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                HidHostOutput::Submit(next) if next.endpoint == INTUOS5_TOUCH_IN
+            )),
+            "renewed at once: {outputs:?}"
+        );
+        deck.run(&mut adapter, outputs).unwrap();
+    }
+    assert_eq!(adapter.phase(), HidHostPhase::Running);
+    let stats = adapter.stats();
+    assert_eq!(
+        (stats.interrupt_errors, stats.interrupts_undelivered),
+        (0, u64::from(MAX_INTERRUPT_ERRORS * 4))
+    );
+    // It neither counts nor forgives: device errors around it still add up.
+    for _ in 0..MAX_INTERRUPT_ERRORS - 1 {
+        let position = deck
+            .held
+            .iter()
+            .position(|urb| urb.endpoint == INTUOS5_TOUCH_IN)
+            .unwrap();
+        let urb = deck.held.remove(position);
+        let outputs = adapter
+            .on_completion(urb.urb_id, UrbStatus::Io, &[], Instant::now())
+            .unwrap();
+        deck.run(&mut adapter, outputs).unwrap();
+        let position = deck
+            .held
+            .iter()
+            .position(|urb| urb.endpoint == INTUOS5_TOUCH_IN)
+            .unwrap();
+        let urb = deck.held.remove(position);
+        let outputs = adapter
+            .on_completion(urb.urb_id, UrbStatus::Undelivered, &[], Instant::now())
+            .unwrap();
+        deck.run(&mut adapter, outputs).unwrap();
+    }
+    let position = deck
+        .held
+        .iter()
+        .position(|urb| urb.endpoint == INTUOS5_TOUCH_IN)
+        .unwrap();
+    let urb = deck.held.remove(position);
+    assert_eq!(
+        adapter.on_completion(urb.urb_id, UrbStatus::Io, &[], Instant::now()),
+        Err(HidHostError::InterruptFailures { interface: 1 })
+    );
+}
+
 #[test]
 fn shutdown_cancels_every_transfer_and_answers_every_waiting_request() {
     let (mut adapter, mut deck, _) = enumerated();
@@ -870,6 +939,13 @@ fn a_host_without_seats_publishes_only_the_pen_and_vendor_interfaces() {
         vec![0],
         "the touch interface (Apple's 0xFF00 page) and the boot mouse are withheld"
     );
+    // The device owner checks the plan again where it publishes (#712 R5-08).
+    for device in devices {
+        assert_eq!(
+            crate::admit_publication(HidPublishPolicy::PenAndVendorOnly, device),
+            Ok(())
+        );
+    }
     assert_eq!(
         adapter.withheld(),
         &[

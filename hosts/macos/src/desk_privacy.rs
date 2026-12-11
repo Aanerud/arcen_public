@@ -30,6 +30,10 @@
 //!   keyboard input already needs. Where it cannot run (no grant, or a Deck
 //!   whose input goes through virtual HID devices, which it would drop too),
 //!   a best-effort desk keeps its displays dark and reports its input live.
+//!   A filter the window server disabled is enabled again and read back
+//!   every 100 ms; one that stays disabled ends a required desk's session
+//!   and is reported as live input on a best-effort one, apart from the
+//!   displays' verdict.
 //! - **Hand-back:** the session is locked first; a panic locks it before the
 //!   displays come back. When the agent dies, the window server restores the
 //!   tables and removes the tap at once. The agent's lock guard then darkens
@@ -197,8 +201,9 @@ impl DeskPrivacy {
         self.updates.take()
     }
 
-    /// Whether the desk could not be kept private (a display stayed lit, or
-    /// the console went to another account): the Deck's session must end.
+    /// Whether the desk could not be kept private (a display stayed lit, the
+    /// input filter stayed disabled under a required plan, or the console
+    /// went to another account): the Deck's session must end.
     #[must_use]
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
@@ -212,8 +217,8 @@ impl DeskPrivacy {
 
     /// Why the Deck's session must end, once [`Self::is_lost`]: the console
     /// left the account ([`WatchVerdict::ConsoleLeft`]) or a display stayed
-    /// lit ([`WatchVerdict::PrivacyLost`]). The shared
-    /// [`WatchVerdict::deck_refusal`] says what the Deck is told.
+    /// lit or the input filter stayed disabled ([`WatchVerdict::PrivacyLost`]).
+    /// The shared [`WatchVerdict::deck_refusal`] says what the Deck is told.
     ///
     /// [`WatchVerdict::ConsoleLeft`]: desk_privacy::WatchVerdict::ConsoleLeft
     /// [`WatchVerdict::PrivacyLost`]: desk_privacy::WatchVerdict::PrivacyLost
@@ -318,7 +323,7 @@ fn watch(
         &tokio::sync::mpsc::UnboundedSender<DeskPrivacyStatus>,
     ),
 ) {
-    use desk_privacy::{CONSOLE_CHECK, DISPLAY_CHECK, PrivacyWatch, WatchVerdict};
+    use desk_privacy::{CONSOLE_CHECK, DISPLAY_CHECK, DeskPart, PrivacyWatch, WatchVerdict};
     let mut verdicts = PrivacyWatch::default();
     let mut secure_input_seen = false;
     let mut console_read = std::time::Instant::now();
@@ -376,24 +381,40 @@ fn watch(
         }
         // A display that stays lit past the limit ends a required desk's
         // session; a best-effort desk reports it, and its recovery.
-        let verdict = match verdicts.displays(dark.is_ok(), now) {
+        let screens = match verdicts.displays(dark.is_ok(), now) {
             WatchVerdict::PrivacyLost => Some(Err(DeskPrivacyRefusal::DisplaysNotDark)),
             _ if dark.is_ok() => Some(Ok(())),
             // Lit, within the limit: nothing decided yet.
             _ => None,
         };
-        if verdict.is_some_and(|verdict| state.watched(verdict).is_err())
-            && !lost.swap(true, Ordering::AcqRel)
-        {
-            tracing::error!(
-                target: arcen_telemetry::names::target::SESSION,
-                "a desk display stayed lit and the administrator requires desk privacy; the Deck's session ends"
-            );
+        // A filter the window server disabled lets the desk's input through
+        // until it is enabled again: read back, and a part of its own, so a
+        // dark screen never stands for live input.
+        let input = filter.map(|handle| {
+            if handle.keep_enabled() {
+                Ok(())
+            } else {
+                Err(DeskPrivacyRefusal::InputFilterUnavailable)
+            }
+        });
+        let screens_lost =
+            screens.is_some_and(|verdict| state.watched_part(DeskPart::Screens, verdict).is_err());
+        let input_lost =
+            input.is_some_and(|verdict| state.watched_part(DeskPart::Input, verdict).is_err());
+        if (screens_lost || input_lost) && !lost.swap(true, Ordering::AcqRel) {
+            if screens_lost {
+                tracing::error!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    "a desk display stayed lit and the administrator requires desk privacy; the Deck's session ends"
+                );
+            } else {
+                tracing::error!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    "the desk's input filter was disabled and could not be enabled again, and the administrator requires desk privacy; the Deck's session ends"
+                );
+            }
         }
         tell(&mut state, updates);
-        if let Some(handle) = filter {
-            handle.keep_enabled();
-        }
     }
 }
 
@@ -425,7 +446,9 @@ fn tell(
 /// Darkens every display that goes dark while attached and is not yet,
 /// recording each, and proves every one of them dark. Every display is
 /// tried before a failure is reported; a display list that cannot be read
-/// is a failure.
+/// is a failure. A display whose transfer table was written is recorded
+/// whether or not it then reads back dark, so the hand-back verifies it (or
+/// keeps its tables) rather than taking it for lit.
 fn darken_displays(blanked: &std::sync::Mutex<BTreeSet<u32>>) -> Result<(), DeskPrivacyRefusal> {
     let displays = native::online_displays().ok_or(DeskPrivacyRefusal::DisplaysNotDark)?;
     let mut darkened = Vec::new();
@@ -437,17 +460,19 @@ fn darken_displays(blanked: &std::sync::Mutex<BTreeSet<u32>>) -> Result<(), Desk
         if !desk_privacy::blanks_while_attached(fact) {
             continue;
         }
-        if native::display_is_dark(display.id) != Some(true) {
+        let wrote = native::display_is_dark(display.id) != Some(true);
+        if wrote {
             native::darken(display.id);
         }
-        if native::display_is_dark(display.id) != Some(true) {
+        let proved = native::display_is_dark(display.id) == Some(true);
+        if !proved {
             all_dark = false;
-            continue;
         }
-        if blanked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(display.id)
+        if (wrote || proved)
+            && blanked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(display.id)
         {
             darkened.push(display);
         }
@@ -482,16 +507,35 @@ impl DarkDesk {
         darken_displays(&self.blanked).is_ok()
     }
 
-    /// Gives every darkened display its own picture back.
+    /// Gives every darkened display its own picture back. One not proved lit
+    /// stays recorded, with its kept tables, for the next give-back.
     pub fn give_back(&mut self) {
         let blanked = self
             .blanked
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !blanked.is_empty() {
-            give_back_displays(blanked).log();
-            blanked.clear();
+            let given = give_back_displays(blanked);
+            given.log();
+            *blanked = given
+                .still_dark
+                .iter()
+                .chain(&given.unread)
+                .copied()
+                .collect();
         }
+    }
+
+    /// The displays darkened and not yet proved given back: their kept
+    /// tables stay with this process for the next [`Self::give_back`].
+    #[must_use]
+    pub fn unresolved(&self) -> Vec<u32> {
+        self.blanked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
     }
 }
 
@@ -502,9 +546,16 @@ struct GivenBack {
     written_back: Vec<u32>,
     /// Displays still dark after that.
     still_dark: Vec<u32>,
+    /// Displays whose tables could not be read back: not known to be lit.
+    unread: Vec<u32>,
 }
 
 impl GivenBack {
+    /// Every display is known to have its picture back.
+    fn all_lit(&self) -> bool {
+        self.still_dark.is_empty() && self.unread.is_empty()
+    }
+
     fn log(&self) {
         if !self.written_back.is_empty() {
             tracing::info!(
@@ -513,12 +564,19 @@ impl GivenBack {
                 "macOS left desk displays dark after restoring their colour settings (it does not while the session is locked); they have the transfer tables they had before they were darkened"
             );
         }
-        if self.still_dark.is_empty() {
+        if !self.unread.is_empty() {
+            tracing::error!(
+                target: arcen_telemetry::names::target::SESSION,
+                displays = ?self.unread,
+                "a desk display's transfer table could not be read back after it was given back; its kept tables stay for the next give-back"
+            );
+        }
+        if self.all_lit() {
             tracing::info!(
                 target: arcen_telemetry::names::target::SESSION,
                 "the desk's displays have their picture back"
             );
-        } else {
+        } else if !self.still_dark.is_empty() {
             tracing::error!(
                 target: arcen_telemetry::names::target::SESSION,
                 displays = ?self.still_dark,
@@ -537,21 +595,51 @@ impl GivenBack {
 /// `CGDisplayRestoreColorSyncSettings` does not lift a table set while the
 /// session is locked (measured on the lab Mac, #456), and that table
 /// outlives the process that set it.
+/// A display's kept tables are forgotten only once it reads back lit or is
+/// no longer online; one that stays dark or cannot be read keeps them, and
+/// is never reported as given back.
 fn give_back_displays(darkened: &BTreeSet<u32>) -> GivenBack {
     native::restore_all_displays();
+    let online = native::online_displays().map(|displays| {
+        displays
+            .iter()
+            .map(|display| display.id)
+            .collect::<BTreeSet<_>>()
+    });
     let mut given = GivenBack::default();
     for display in darkened.iter().copied() {
         let kept = native::take_kept(display);
-        if native::display_is_dark(display) != Some(true) {
+        if online
+            .as_ref()
+            .is_some_and(|online| !online.contains(&display))
+        {
             continue;
         }
-        let wrote = desk_privacy::tables_to_give_back(kept)
-            .map(|tables| native::write_tables(display, &tables))
-            .is_some();
-        if native::display_is_dark(display) == Some(true) {
-            given.still_dark.push(display);
-        } else if wrote {
-            given.written_back.push(display);
+        let wrote = match native::display_is_dark(display) {
+            Some(false) => continue,
+            None => {
+                native::keep_again(display, kept);
+                given.unread.push(display);
+                continue;
+            }
+            Some(true) => desk_privacy::tables_to_give_back(kept.clone())
+                .map(|tables| native::write_tables(display, &tables))
+                .is_some(),
+        };
+        match native::display_is_dark(display) {
+            Some(false) => {
+                if wrote {
+                    given.written_back.push(display);
+                }
+            }
+            Some(true) => {
+                native::keep_again(display, kept);
+                given.still_dark.push(display);
+            }
+            None => {
+                native::keep_again(display, kept);
+                given.unread.push(display);
+            }
         }
     }
     given
@@ -663,7 +751,7 @@ pub fn probe(listen: Duration, blank: Option<Duration>, capture: bool) -> Privac
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         given.log();
-        report.darkened_and_restored = Some(darkened && given.still_dark.is_empty());
+        report.darkened_and_restored = Some(darkened && given.all_lit());
     }
     report
 }
@@ -823,6 +911,14 @@ mod native {
         kept().remove(&display)
     }
 
+    /// Keeps `tables` for `display` again, unless newer ones were kept
+    /// meanwhile: a give-back that could not prove the display lit.
+    pub(super) fn keep_again(display: u32, tables: Option<TransferTables>) {
+        if let Some(tables) = tables {
+            kept().entry(display).or_insert(tables);
+        }
+    }
+
     /// Whether the display's transfer table reads back dark; `None` when it
     /// cannot be read.
     pub(super) fn display_is_dark(display: u32) -> Option<bool> {
@@ -913,6 +1009,32 @@ mod native {
         unsafe { CGDisplayRestoreColorSyncSettings() };
     }
 
+    /// Set while one filter's start is unresolved (see [`StartPermit`]).
+    static FILTER_STARTING: AtomicBool = AtomicBool::new(false);
+
+    /// The right to start an input filter, held by one start until that
+    /// start is resolved: the filter answered in time, or its thread
+    /// released whatever it made. A start that gave up on its thread leaves
+    /// the permit with it, so a thread held inside `CGEventTapCreate` is
+    /// never joined and never has a second one started beside it: the next
+    /// start is refused until it returns.
+    struct StartPermit(());
+
+    impl StartPermit {
+        fn take() -> Option<Self> {
+            FILTER_STARTING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .ok()
+                .map(|_| Self(()))
+        }
+    }
+
+    impl Drop for StartPermit {
+        fn drop(&mut self) {
+            FILTER_STARTING.store(false, Ordering::Release);
+        }
+    }
+
     /// What the filter's callback reads.
     struct FilterState {
         pid: i64,
@@ -921,6 +1043,20 @@ mod native {
         port: AtomicPtr<c_void>,
         dropped: AtomicU64,
         reenabled: AtomicU64,
+        /// This filter's [`StartPermit`] until its start is resolved.
+        permit: std::sync::Mutex<Option<StartPermit>>,
+    }
+
+    impl FilterState {
+        /// The start is resolved: the next one may begin.
+        fn resolve_start(&self) {
+            drop(
+                self.permit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
+        }
     }
 
     unsafe extern "C" fn filter(
@@ -973,21 +1109,43 @@ mod native {
             self.0.suspended.store(true, Ordering::Release);
         }
 
-        pub(super) fn keep_enabled(&self) {
+        /// Re-enables the filter when the window server disabled it, and
+        /// reads it back: whether it filters now (`false` too when it no
+        /// longer runs).
+        pub(super) fn keep_enabled(&self) -> bool {
             let port = self.0.port.load(Ordering::Acquire);
-            // SAFETY: the port is live until the filter thread clears it.
-            if !port.is_null() && !unsafe { CGEventTapIsEnabled(port) } {
-                // SAFETY: as above.
-                unsafe { CGEventTapEnable(port, true) };
-                self.0.reenabled.fetch_add(1, Ordering::Relaxed);
+            if port.is_null() {
+                return false;
             }
+            // SAFETY: the port is live until the filter thread clears it.
+            if unsafe { CGEventTapIsEnabled(port) } {
+                return true;
+            }
+            // SAFETY: as above.
+            unsafe { CGEventTapEnable(port, true) };
+            self.0.reenabled.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: as above.
+            unsafe { CGEventTapIsEnabled(port) }
         }
     }
 
     impl InputFilter {
         /// Installs the filter on its own thread; `None` when the window
-        /// server refuses it (no Accessibility) or it did not start in time.
+        /// server refuses it (no Accessibility), it did not start in time,
+        /// or an earlier start is still unresolved ([`StartPermit`]). A
+        /// thread that has not answered well, or in time, is told to stop
+        /// and is never waited for: it may be held inside
+        /// `CGEventTapCreate` or its own clean-up, and joining it would hold
+        /// the privacy setup (and its exclusive slot) as long. It releases
+        /// whatever it made itself, then the permit.
         pub(super) fn start(timeout: Duration) -> Option<Self> {
+            let Some(permit) = StartPermit::take() else {
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    "an earlier desk input filter has not finished starting; this one is not started"
+                );
+                return None;
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let state = Arc::new(FilterState {
                 pid: i64::from(std::process::id()),
@@ -995,6 +1153,7 @@ mod native {
                 port: AtomicPtr::new(std::ptr::null_mut()),
                 dropped: AtomicU64::new(0),
                 reenabled: AtomicU64::new(0),
+                permit: std::sync::Mutex::new(Some(permit)),
             });
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let thread = {
@@ -1002,21 +1161,26 @@ mod native {
                 let state = Arc::clone(&state);
                 std::thread::Builder::new()
                     .name("arcen-desk-input".to_owned())
-                    .spawn(move || run_filter(&state, &stop, &ready_tx))
+                    .spawn(move || {
+                        run_filter(&state, &stop, &ready_tx);
+                        state.resolve_start();
+                    })
                     .ok()?
             };
-            let started = ready_rx.recv_timeout(timeout).unwrap_or(false);
-            let filter = Self {
-                stop,
-                state,
-                thread,
-            };
-            if started {
-                Some(filter)
-            } else {
-                let _ = filter.stop();
-                None
+            if ready_rx.recv_timeout(timeout) == Ok(true) {
+                state.resolve_start();
+                return Some(Self {
+                    stop,
+                    state,
+                    thread,
+                });
             }
+            // SeqCst with the worker's loads: an answer not given by now
+            // means the worker sees `stop` before its run loop ever runs; a
+            // late one, within a quarter of a second of it.
+            stop.store(true, Ordering::SeqCst);
+            drop(thread);
+            None
         }
 
         pub(super) fn handle(&self) -> FilterHandle {
@@ -1032,6 +1196,23 @@ mod native {
                 self.state.dropped.load(Ordering::Relaxed),
                 self.state.reenabled.load(Ordering::Relaxed),
             )
+        }
+    }
+
+    /// Disables, invalidates and releases a tap that was never added to a
+    /// run loop.
+    ///
+    /// # Safety
+    ///
+    /// `port` must be a live tap this thread created and owns, used for
+    /// nothing after this call.
+    unsafe fn discard_tap(port: CFMachPortRef) {
+        // SAFETY: the caller hands over a live, owned tap; it is disabled
+        // and invalidated, then its one reference is released.
+        unsafe {
+            CGEventTapEnable(port, false);
+            CFMachPortInvalidate(port);
+            crate::input::release_core_foundation(port.cast_const());
         }
     }
 
@@ -1056,15 +1237,31 @@ mod native {
             let _ = ready.send(false);
             return;
         }
+        if stop.load(Ordering::SeqCst) {
+            // `start` stopped waiting: a tap that arrived late never filters
+            // the desk, and is released here, on its own thread.
+            // SAFETY: `port` is the live tap created above, never added to
+            // a run loop; it is disabled, invalidated and released once.
+            unsafe { discard_tap(port) };
+            return;
+        }
+        // SAFETY: `port` is the live tap created above.
+        let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
+        if source.is_null() {
+            // SAFETY: as above, never added to a run loop.
+            unsafe { discard_tap(port) };
+            let _ = ready.send(false);
+            return;
+        }
         state.port.store(port, Ordering::Release);
-        // SAFETY: `port` is a live tap; the source and the run loop are this
-        // thread's, and both references are released before returning.
+        // SAFETY: `port` is a live tap and `source` its live run-loop
+        // source; the run loop is this thread's, and both references are
+        // released before returning.
         unsafe {
-            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
             CGEventTapEnable(port, true);
             let _ = ready.send(CGEventTapIsEnabled(port));
-            while !stop.load(Ordering::Acquire) {
+            while !stop.load(Ordering::SeqCst) {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
             }
             CGEventTapEnable(port, false);
@@ -1143,9 +1340,15 @@ mod native {
         if port.is_null() {
             return None;
         }
+        // SAFETY: `port` is the live tap created above.
+        let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
+        if source.is_null() {
+            // SAFETY: the live tap created above, never added to a run loop.
+            unsafe { discard_tap(port) };
+            return None;
+        }
         // SAFETY: as in `run_filter`.
         unsafe {
-            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
             CGEventTapEnable(port, true);
             let _ = crate::input::post_pointer_nudge();
@@ -1200,7 +1403,9 @@ mod native {
     impl FilterHandle {
         pub(super) fn suspend(&self) {}
 
-        pub(super) fn keep_enabled(&self) {}
+        pub(super) fn keep_enabled(&self) -> bool {
+            false
+        }
     }
 
     impl InputFilter {
@@ -1244,6 +1449,12 @@ mod native {
     }
 
     pub(super) fn keep_if_lit(_display: u32) {}
+
+    pub(super) fn keep_again(
+        _display: u32,
+        _tables: Option<arcen_session::console_session::desk_privacy::TransferTables>,
+    ) {
+    }
 
     pub(super) fn write_tables(
         _display: u32,

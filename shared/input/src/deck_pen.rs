@@ -7,9 +7,16 @@
 //! vendor-neutral sample every host accepts: a position normalized into the
 //! video's image rectangle, pressure `0..=1`, tilt in degrees, rotation
 //! `0..360`, pen or eraser, proximity, contact and barrel buttons. This
-//! module holds the portable half: the image-rectangle normalization both
-//! Decks share, and the Windows Ink reading (whose ranges are Microsoft's
-//! published ones, converted through [`crate::pen_axes`]).
+//! module holds everything about that which does not need the operating
+//! system, so the two Decks send the same pen by construction (ED-0001):
+//! the image-rectangle normalization, [`DeckPen`] (one sample model,
+//! [`DeckPenSample`], to the wire), [`PenClock`], the mouse rule while a
+//! pen is in range ([`route_mouse_while_pen`]), and both readings of the
+//! operating system's pen: Windows Ink ([`WindowsInkSample`], Microsoft's
+//! published ranges) and `AppKit` ([`AppKitPenPoint`],
+//! [`AppKitPenProximity`], Apple's documented conventions), converted
+//! through [`crate::pen_axes`]. A platform adapter only reads its event
+//! into one of those.
 
 use crate::pen_axes::{
     WINDOWS_INK_PRESSURE_RANGE, normalize_logical, tilt_logical_to_degrees, wrap_rotation_degrees,
@@ -80,9 +87,292 @@ const WINDOWS_INK_TILT_RANGE: crate::pen_axes::LogicalRange =
         None => panic!("tilt range"),
     };
 
-/// Pressure for a pen in contact that reports none, as the W3C Pointer
-/// Events default for a pressed button without pressure support.
-const CONTACT_WITHOUT_PRESSURE: f32 = 0.5;
+/// Pressure for a pen in contact whose operating system reports no pressure
+/// axis, as the W3C Pointer Events default for a pressed button without
+/// pressure support. A pressure the operating system does report, zero
+/// included, is sent as it is.
+pub const CONTACT_WITHOUT_PRESSURE: f32 = 0.5;
+
+/// The side buttons an operating system reports by position for one
+/// sample (what they do is [`PenButtonMap`]'s).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent switches")]
+pub struct PenSideButtons {
+    /// The Windows Ink barrel button.
+    pub barrel: bool,
+    /// The side switch nearer the tip.
+    pub lower: bool,
+    /// The side switch further from the tip.
+    pub upper: bool,
+}
+
+/// One pen reading as a Deck's operating system reports it, decoded by the
+/// platform adapter ([`WindowsInkSample::deck_sample`],
+/// [`AppKitPenPoint::deck_sample`], [`AppKitPenProximity::deck_sample`]);
+/// [`DeckPen`] turns it into the wire the same way on every Deck.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeckPenSample {
+    /// Window X, top-left origin, in the units of the [`ImageRect`].
+    pub x: f64,
+    /// Window Y, top-left origin.
+    pub y: f64,
+    /// The pen is within the digitizer's range.
+    pub in_range: bool,
+    /// Which end of the pen.
+    pub tool: PenTool,
+    /// The operating system's tip switch.
+    pub contact: bool,
+    /// `0..=1`; `None` when the operating system reports no pressure axis.
+    pub pressure: Option<f32>,
+    /// Degrees `-90..=90` (W3C `tiltX`); `None`: not reported.
+    pub tilt_x_degrees: Option<f32>,
+    /// Degrees `-90..=90` (W3C `tiltY`, towards the user); `None`: not
+    /// reported.
+    pub tilt_y_degrees: Option<f32>,
+    /// Degrees `0..360`; `None`: not reported.
+    pub rotation_degrees: Option<f32>,
+    /// Side buttons by position.
+    pub side: PenSideButtons,
+    /// A right or middle click the tablet driver performed with this
+    /// reading (pressed or released); `None` when it says nothing.
+    pub driver_click: Option<(DriverClick, bool)>,
+}
+
+/// A Deck's pen: [`DeckPenSample`]s to [`PenEvent`]s, with the state one
+/// sample cannot carry.
+///
+/// - A sample in range is in proximity; the first one out of range (or
+///   [`Self::leave`], for a window losing the pen) is one clean zeroed leave
+///   at its position. Nothing is sent for a leave with nothing in range.
+/// - Contact is the tip switch, or a positive pressure. A pen in contact
+///   whose system reports no pressure axis presses at
+///   [`CONTACT_WITHOUT_PRESSURE`]; a reported pressure is sent unchanged.
+/// - Barrel buttons go through the session's [`PenButtonMap`]: buttons by
+///   position (`side`), and a right or middle click the tablet driver
+///   performs, carried by a sample or as a mouse click while the pen is in
+///   range ([`Self::on_driver_click`]), held until the driver releases it
+///   or the pen leaves. Entering range, or a change of tool, starts with
+///   nothing held.
+///
+/// Sequence, `coalescable` and the timestamp come from the caller's
+/// metadata; the session's send path ([`PenClock`],
+/// `arcen_deck_core::input::pen_path`) owns them.
+#[derive(Debug, Clone, Copy)]
+pub struct DeckPen {
+    in_proximity: bool,
+    tool: PenTool,
+    map: PenButtonMap,
+    held: PenButtonsHeld,
+    last: Option<PenEvent>,
+    last_position: (f64, f64),
+}
+
+impl Default for DeckPen {
+    fn default() -> Self {
+        Self {
+            in_proximity: false,
+            tool: PenTool::Tip,
+            map: PenButtonMap::default(),
+            held: PenButtonsHeld::default(),
+            last: None,
+            last_position: (0.5, 0.5),
+        }
+    }
+}
+
+impl DeckPen {
+    /// A pen with nothing in range and the default button mapping.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A pen with the session's button mapping.
+    #[must_use]
+    pub fn with_button_map(map: PenButtonMap) -> Self {
+        Self {
+            map,
+            ..Self::default()
+        }
+    }
+
+    /// The session's button mapping (its settings and its host); a pen in
+    /// range keeps what it holds.
+    pub const fn set_button_map(&mut self, map: PenButtonMap) {
+        self.map = map;
+    }
+
+    /// The session's button mapping.
+    #[must_use]
+    pub const fn button_map(&self) -> PenButtonMap {
+        self.map
+    }
+
+    /// Whether a pen is in range.
+    #[must_use]
+    pub const fn in_proximity(&self) -> bool {
+        self.in_proximity
+    }
+
+    /// The end of the pen last in range.
+    #[must_use]
+    pub const fn tool(&self) -> PenTool {
+        self.tool
+    }
+
+    /// Whether the pen in range touches the surface.
+    #[must_use]
+    pub fn touching(&self) -> bool {
+        self.in_proximity && self.last.is_some_and(|event| event.touching)
+    }
+
+    /// Whether the driver's `click` is held on the pen.
+    #[must_use]
+    pub const fn driver_held(&self, click: DriverClick) -> bool {
+        match click {
+            DriverClick::Right => self.held.driver_right,
+            DriverClick::Middle => self.held.driver_middle,
+        }
+    }
+
+    /// Whether the pen holds any click its tablet driver performed.
+    #[must_use]
+    pub const fn holds_driver_click(&self) -> bool {
+        self.held.driver_right || self.held.driver_middle
+    }
+
+    /// One sample; `None` when it cannot be placed or is invalid, or when an
+    /// out-of-range sample follows nothing in range.
+    pub fn on_sample(
+        &mut self,
+        sample: DeckPenSample,
+        image: ImageRect,
+        metadata: LowLatencyMetadata,
+    ) -> Option<PenEvent> {
+        let (x, y) = image.normalize(sample.x, sample.y)?;
+        self.last_position = (x, y);
+        if !sample.in_range {
+            return self.leave_at(x, y, metadata);
+        }
+        if !self.in_proximity || self.tool != sample.tool {
+            self.held = PenButtonsHeld::default();
+        }
+        self.in_proximity = true;
+        self.tool = sample.tool;
+        let pressure = match sample.pressure {
+            Some(pressure) => pressure,
+            None if sample.contact => CONTACT_WITHOUT_PRESSURE,
+            None => 0.0,
+        };
+        self.held.barrel = sample.side.barrel;
+        self.held.lower = sample.side.lower;
+        self.held.upper = sample.side.upper;
+        match sample.driver_click {
+            Some((DriverClick::Right, held)) => self.held.driver_right = held,
+            Some((DriverClick::Middle, held)) => self.held.driver_middle = held,
+            None => {}
+        }
+        let event = PenEvent {
+            x,
+            y,
+            pressure,
+            tilt_x_degrees: sample.tilt_x_degrees.unwrap_or(0.0),
+            tilt_y_degrees: sample.tilt_y_degrees.unwrap_or(0.0),
+            rotation_degrees: sample.rotation_degrees.unwrap_or(0.0),
+            tool: self.tool,
+            in_proximity: true,
+            touching: sample.contact || sample.pressure.is_some_and(|pressure| pressure > 0.0),
+            buttons: self.map.wire_buttons(self.held),
+            metadata,
+        };
+        event.validate().ok()?;
+        self.last = Some(event);
+        Some(event)
+    }
+
+    /// A right or middle click the tablet driver performed as a mouse click
+    /// (`WM_RBUTTONDOWN`, a right-mouse event without tablet data, ...)
+    /// while the pen is in range: the last sample again, with the click on
+    /// the pen. `None` when no pen is in range (the click is the mouse's) or
+    /// nothing changed.
+    pub fn on_driver_click(
+        &mut self,
+        click: DriverClick,
+        pressed: bool,
+        metadata: LowLatencyMetadata,
+    ) -> Option<PenEvent> {
+        if !self.in_proximity {
+            return None;
+        }
+        let held = match click {
+            DriverClick::Right => &mut self.held.driver_right,
+            DriverClick::Middle => &mut self.held.driver_middle,
+        };
+        if *held == pressed {
+            return None;
+        }
+        *held = pressed;
+        let mut event = self.last?;
+        event.buttons = self.map.wire_buttons(self.held);
+        event.metadata = metadata;
+        self.last = Some(event);
+        Some(event)
+    }
+
+    /// The pen left at its last position (the window lost it, focus loss,
+    /// a disconnect); `None` when none was in range.
+    pub fn leave(&mut self, metadata: LowLatencyMetadata) -> Option<PenEvent> {
+        let (x, y) = self.last_position;
+        self.leave_at(x, y, metadata)
+    }
+
+    /// The pen left at a normalized position; `None` when none was in
+    /// range.
+    pub fn leave_at(&mut self, x: f64, y: f64, metadata: LowLatencyMetadata) -> Option<PenEvent> {
+        if !self.in_proximity {
+            return None;
+        }
+        self.in_proximity = false;
+        self.held = PenButtonsHeld::default();
+        self.last = None;
+        let event = PenEvent {
+            x,
+            y,
+            pressure: 0.0,
+            tilt_x_degrees: 0.0,
+            tilt_y_degrees: 0.0,
+            rotation_degrees: 0.0,
+            tool: self.tool,
+            in_proximity: false,
+            touching: false,
+            buttons: 0,
+            metadata,
+        };
+        event.validate().ok()?;
+        Some(event)
+    }
+}
+
+/// Timestamps for a Deck's pen samples: nanoseconds of the Unix epoch at
+/// which the operating system saw the sample (now, less how long it waited
+/// to be dispatched), strictly increasing so no sample is ever stamped
+/// before the one it follows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PenClock {
+    last_ns: u64,
+}
+
+impl PenClock {
+    /// The timestamp of a sample dispatched at `now_epoch_ns` that waited
+    /// `age_ns` before it.
+    pub fn stamp(&mut self, now_epoch_ns: u64, age_ns: u64) -> u64 {
+        let stamp = now_epoch_ns
+            .saturating_sub(age_ns)
+            .max(self.last_ns.saturating_add(1));
+        self.last_ns = stamp;
+        stamp
+    }
+}
 
 /// One pen sample as `GetPointerPenInfo` (or each entry of
 /// `GetPointerPenInfoHistory`, oldest first) reports it.
@@ -109,176 +399,143 @@ pub struct WindowsInkSample {
     pub tilt_y: i32,
 }
 
-/// Windows Ink samples to [`PenEvent`]s, with the proximity a single sample
-/// cannot carry.
-///
-/// A sample in range is in proximity; the first sample out of range (or
-/// [`Self::leave`], for `WM_POINTERLEAVE` and capture loss) is a clean
-/// zeroed leave, as a Mac Deck sends on leaving proximity. The tool is the
-/// eraser while the pen is inverted or erasing, the tip otherwise. Contact
-/// is `POINTER_FLAG_INCONTACT`, or positive pressure.
-///
-/// Barrel buttons go through the session's [`PenButtonMap`]: the Windows Ink
-/// barrel (`PEN_FLAG_BARREL`, or `POINTER_FLAG_SECONDBUTTON` in contact) is
-/// the button the tablet driver set to Right Click, and a right or middle
-/// click the driver performs as a mouse click while the pen is in range
-/// ([`Self::on_driver_click`]; a Wacom side switch set to Middle Click) is
-/// that click on the pen.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WindowsInkMapper {
-    in_proximity: bool,
-    eraser: bool,
-    map: PenButtonMap,
-    held: PenButtonsHeld,
-    last: Option<PenEvent>,
+impl WindowsInkSample {
+    /// The Windows Ink reading as a [`DeckPenSample`]: in range is
+    /// `POINTER_FLAG_INRANGE`, contact `POINTER_FLAG_INCONTACT`, the eraser
+    /// the pen inverted or erasing, the barrel `PEN_FLAG_BARREL` (or the
+    /// second button in contact, which is how Windows reports the barrel
+    /// then), and each axis only where `penMask` says it is valid.
+    #[must_use]
+    pub fn deck_sample(self) -> DeckPenSample {
+        let has = |mask| self.pen_mask & mask != 0;
+        let tilt = |mask, raw: i32| {
+            has(mask).then(|| tilt_logical_to_degrees(i64::from(raw), WINDOWS_INK_TILT_RANGE, None))
+        };
+        DeckPenSample {
+            x: self.x,
+            y: self.y,
+            in_range: self.pointer_flags & POINTER_FLAG_INRANGE != 0,
+            tool: if self.pen_flags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0 {
+                PenTool::Eraser
+            } else {
+                PenTool::Tip
+            },
+            contact: self.pointer_flags & POINTER_FLAG_INCONTACT != 0,
+            pressure: has(PEN_MASK_PRESSURE)
+                .then(|| normalize_logical(i64::from(self.pressure), WINDOWS_INK_PRESSURE_RANGE)),
+            tilt_x_degrees: tilt(PEN_MASK_TILT_X, self.tilt_x),
+            tilt_y_degrees: tilt(PEN_MASK_TILT_Y, self.tilt_y),
+            rotation_degrees: has(PEN_MASK_ROTATION)
+                .then(|| wrap_rotation_degrees(f64::from(self.rotation))),
+            side: PenSideButtons {
+                barrel: self.pen_flags & PEN_FLAG_BARREL != 0
+                    || self.pointer_flags & POINTER_FLAG_SECONDBUTTON != 0,
+                ..PenSideButtons::default()
+            },
+            driver_click: None,
+        }
+    }
 }
 
-impl WindowsInkMapper {
-    /// A mapper with no pen in range and the default button mapping.
+/// `NSEventButtonMaskPenTip`.
+pub const APPKIT_PEN_TIP: u16 = 1 << 0;
+/// `NSEventButtonMaskPenLowerSide`.
+pub const APPKIT_PEN_LOWER_SIDE: u16 = 1 << 1;
+/// `NSEventButtonMaskPenUpperSide`.
+pub const APPKIT_PEN_UPPER_SIDE: u16 = 1 << 2;
+
+/// One `AppKit` tablet point (`NSEventTypeTabletPoint`, or a mouse event
+/// carrying one), as `-[NSEvent ...]` reports it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppKitPenPoint {
+    /// `locationInWindow.x`, in points.
+    pub window_x: f64,
+    /// `locationInWindow.y`, in points, bottom-left origin.
+    pub window_y: f64,
+    /// `pressure`, `0..=1` (`AppKit` scales every tablet's range to it).
+    pub pressure: f32,
+    /// `tilt.x`, `-1..=1`.
+    pub tilt_x: f32,
+    /// `tilt.y`, `-1..=1`, positive away from the user.
+    pub tilt_y: f32,
+    /// `rotation`, degrees in either sign convention.
+    pub rotation_degrees: f32,
+    /// `buttonMask` ([`APPKIT_PEN_TIP`], [`APPKIT_PEN_LOWER_SIDE`],
+    /// [`APPKIT_PEN_UPPER_SIDE`]).
+    pub button_mask: u16,
+    /// A right or middle click the tablet driver performed with this event
+    /// (from its type: a right- or other-mouse event).
+    pub driver_click: Option<(DriverClick, bool)>,
+    /// Pen or eraser (`pointingDeviceType`).
+    pub tool: PenTool,
+}
+
+impl AppKitPenPoint {
+    /// The `AppKit` reading as a [`DeckPenSample`], in a window
+    /// `window_height` points high: Y flipped to a top-left origin, tilt
+    /// from `AppKit`'s unit range to degrees (`tilt.y` reversed to the W3C
+    /// direction), rotation wrapped into `0..360`, contact the tip bit. A
+    /// tablet point is only delivered in range, so it is proof of it.
+    /// Non-finite axes are kept so [`PenEvent::validate`] rejects them.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The session's button mapping (its settings and its host).
-    pub const fn set_button_map(&mut self, map: PenButtonMap) {
-        self.map = map;
-    }
-
-    /// Whether a pen is in range.
-    #[must_use]
-    pub const fn in_proximity(&self) -> bool {
-        self.in_proximity
-    }
-
-    /// Whether the pen in range touches the surface.
-    #[must_use]
-    pub fn touching(&self) -> bool {
-        self.in_proximity && self.last.is_some_and(|event| event.touching)
-    }
-
-    /// Whether the driver's `click` is held on the pen.
-    #[must_use]
-    pub const fn driver_held(&self, click: DriverClick) -> bool {
-        match click {
-            DriverClick::Right => self.held.driver_right,
-            DriverClick::Middle => self.held.driver_middle,
-        }
-    }
-
-    /// A right or middle click the tablet driver performed as a mouse click
-    /// (`WM_RBUTTONDOWN`, `WM_MBUTTONUP`, ...) while the pen is in range: the
-    /// last sample again, with the click on the pen. `None` when no pen is in
-    /// range (the click is the mouse's) or nothing changed.
-    pub fn on_driver_click(
-        &mut self,
-        click: DriverClick,
-        pressed: bool,
-        metadata: LowLatencyMetadata,
-    ) -> Option<PenEvent> {
-        if !self.in_proximity {
-            return None;
-        }
-        let held = match click {
-            DriverClick::Right => &mut self.held.driver_right,
-            DriverClick::Middle => &mut self.held.driver_middle,
-        };
-        if *held == pressed {
-            return None;
-        }
-        *held = pressed;
-        let mut event = self.last?;
-        event.buttons = self.map.wire_buttons(self.held);
-        event.metadata = metadata;
-        self.last = Some(event);
-        Some(event)
-    }
-
-    /// One sample; `None` when it cannot be placed, or when an out-of-range
-    /// sample follows nothing in range.
-    pub fn on_sample(
-        &mut self,
-        sample: WindowsInkSample,
-        image: ImageRect,
-        metadata: LowLatencyMetadata,
-    ) -> Option<PenEvent> {
-        let (x, y) = image.normalize(sample.x, sample.y)?;
-        if sample.pointer_flags & POINTER_FLAG_INRANGE == 0 {
-            return self.leave_at(x, y, metadata);
-        }
-        self.in_proximity = true;
-        self.eraser = sample.pen_flags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0;
-        let has = |mask| sample.pen_mask & mask != 0;
-        let contact = sample.pointer_flags & POINTER_FLAG_INCONTACT != 0;
-        let pressure = if has(PEN_MASK_PRESSURE) {
-            normalize_logical(i64::from(sample.pressure), WINDOWS_INK_PRESSURE_RANGE)
-        } else if contact {
-            CONTACT_WITHOUT_PRESSURE
-        } else {
-            0.0
-        };
-        let tilt = |present, raw: i32| {
-            if present {
-                tilt_logical_to_degrees(i64::from(raw), WINDOWS_INK_TILT_RANGE, None)
+    pub fn deck_sample(self, window_height: f64) -> DeckPenSample {
+        let finite = |raw: f32, convert: fn(f64) -> f32| {
+            if raw.is_finite() {
+                convert(f64::from(raw))
             } else {
-                0.0
+                raw
             }
         };
-        self.held.barrel = sample.pen_flags & PEN_FLAG_BARREL != 0
-            || sample.pointer_flags & POINTER_FLAG_SECONDBUTTON != 0;
-        let event = PenEvent {
-            x,
-            y,
-            pressure,
-            tilt_x_degrees: tilt(has(PEN_MASK_TILT_X), sample.tilt_x),
-            tilt_y_degrees: tilt(has(PEN_MASK_TILT_Y), sample.tilt_y),
-            rotation_degrees: if has(PEN_MASK_ROTATION) {
-                wrap_rotation_degrees(f64::from(sample.rotation))
-            } else {
-                0.0
+        DeckPenSample {
+            x: self.window_x,
+            y: window_height - self.window_y,
+            in_range: true,
+            tool: self.tool,
+            contact: self.button_mask & APPKIT_PEN_TIP != 0,
+            pressure: Some(finite(self.pressure, crate::pen_axes::clamp_pressure)),
+            tilt_x_degrees: Some(finite(self.tilt_x, crate::pen_axes::tilt_unit_to_degrees)),
+            tilt_y_degrees: Some(finite(self.tilt_y, crate::pen_axes::appkit_tilt_y_degrees)),
+            rotation_degrees: Some(finite(self.rotation_degrees, wrap_rotation_degrees)),
+            side: PenSideButtons {
+                barrel: false,
+                lower: self.button_mask & APPKIT_PEN_LOWER_SIDE != 0,
+                upper: self.button_mask & APPKIT_PEN_UPPER_SIDE != 0,
             },
-            tool: self.tool(),
-            in_proximity: true,
-            touching: contact || pressure > 0.0 && has(PEN_MASK_PRESSURE),
-            buttons: self.map.wire_buttons(self.held),
-            metadata,
-        };
-        event.validate().ok()?;
-        self.last = Some(event);
-        Some(event)
-    }
-
-    /// The pen left (`WM_POINTERLEAVE`, `WM_POINTERCAPTURECHANGED`, focus
-    /// loss) at a normalized position; `None` when none was in range.
-    pub fn leave_at(&mut self, x: f64, y: f64, metadata: LowLatencyMetadata) -> Option<PenEvent> {
-        if !self.in_proximity {
-            return None;
+            driver_click: self.driver_click,
         }
-        self.in_proximity = false;
-        self.held = PenButtonsHeld::default();
-        self.last = None;
-        let event = PenEvent {
-            x,
-            y,
-            pressure: 0.0,
-            tilt_x_degrees: 0.0,
-            tilt_y_degrees: 0.0,
-            rotation_degrees: 0.0,
-            tool: self.tool(),
-            in_proximity: false,
-            touching: false,
-            buttons: 0,
-            metadata,
-        };
-        event.validate().ok()?;
-        Some(event)
     }
+}
 
-    const fn tool(self) -> PenTool {
-        if self.eraser {
-            PenTool::Eraser
-        } else {
-            PenTool::Tip
+/// One `AppKit` proximity transition (`NSEventTypeTabletProximity`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppKitPenProximity {
+    /// `locationInWindow.x`, in points.
+    pub window_x: f64,
+    /// `locationInWindow.y`, in points, bottom-left origin.
+    pub window_y: f64,
+    /// `isEnteringProximity`.
+    pub entering: bool,
+    /// Pen or eraser (`pointingDeviceType`).
+    pub tool: PenTool,
+}
+
+impl AppKitPenProximity {
+    /// The transition as a [`DeckPenSample`] that carries no axes or
+    /// buttons of its own (they arrive with tablet points).
+    #[must_use]
+    pub fn deck_sample(self, window_height: f64) -> DeckPenSample {
+        DeckPenSample {
+            x: self.window_x,
+            y: window_height - self.window_y,
+            in_range: self.entering,
+            tool: self.tool,
+            contact: false,
+            pressure: None,
+            tilt_x_degrees: None,
+            tilt_y_degrees: None,
+            rotation_degrees: None,
+            side: PenSideButtons::default(),
+            driver_click: None,
         }
     }
 }
@@ -301,7 +558,7 @@ const WM_MBUTTONDBLCLK: u32 = 0x0209;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PenMouseRoute {
     /// The tablet driver's click on a pen button: the pen's
-    /// ([`WindowsInkMapper::on_driver_click`]).
+    /// ([`DeckPen::on_driver_click`]).
     PenClick(DriverClick, bool),
     /// The mouse's, as without a pen.
     Mouse,
@@ -309,18 +566,19 @@ pub enum PenMouseRoute {
     Drop,
 }
 
-/// Where a mouse message that arrives while `pen` is in range goes.
+/// Where a mouse message that arrives while `pen` is in range goes: the
+/// rule every Deck follows (the session's region runtime applies the same
+/// to every window, `arcen_deck_core::input::region_runtime`).
 ///
-/// The Deck answers every pen `WM_POINTER` message, so Windows promotes none
-/// of them to mouse messages: a click that arrives now is one the tablet
-/// driver performed for a pen button set to a mouse click (Wacom's Right
-/// Click, Middle Click or Left Click), or another mouse's. Right and middle
-/// clicks ride on the pen, so the host sees them from the pen at the pen;
-/// a left click while hovering is the mouse's left button (the pen's own
-/// left click is its tip, so one in contact is dropped); movement stays the
-/// pen's, and a release whose press the pen did not take reaches the mouse.
+/// A right or middle click while the pen is in range is the tablet driver's
+/// click for a pen button (a Wacom side switch set to Right Click or Middle
+/// Click): it rides on the pen, so the host sees it from the pen at the pen.
+/// Movement and a left press are the pen's own pointer (its tip is the left
+/// button), so they are dropped. A release whose press the pen did not take
+/// is the mouse's, so no button stays held on the host; so is the wheel (a
+/// Wacom Pan/Scroll).
 #[must_use]
-pub fn route_mouse_while_pen(msg: u32, pen: &WindowsInkMapper) -> PenMouseRoute {
+pub fn route_mouse_while_pen(msg: u32, pen: &DeckPen) -> PenMouseRoute {
     let release = |click| {
         if pen.driver_held(click) {
             PenMouseRoute::PenClick(click, false)
@@ -333,10 +591,8 @@ pub fn route_mouse_while_pen(msg: u32, pen: &WindowsInkMapper) -> PenMouseRoute 
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => PenMouseRoute::PenClick(DriverClick::Middle, true),
         WM_RBUTTONUP => release(DriverClick::Right),
         WM_MBUTTONUP => release(DriverClick::Middle),
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if pen.touching() => PenMouseRoute::Drop,
-        WM_MOUSEMOVE => PenMouseRoute::Drop,
-        // A hovering left click, a left release, the wheel (a Wacom
-        // Pan/Scroll), the side buttons.
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE => PenMouseRoute::Drop,
+        // A left release, the wheel, the side buttons.
         _ => PenMouseRoute::Mouse,
     }
 }
@@ -480,12 +736,14 @@ mod tests {
 
     #[test]
     fn windows_ink_axes_reach_the_wire_normalized() {
-        let mut mapper = WindowsInkMapper::new();
+        let mut mapper = DeckPen::new();
         let mut raw = sample(IN_CONTACT, 1024);
         raw.tilt_x = -45;
         raw.tilt_y = 90;
         raw.rotation = 359;
-        let event = mapper.on_sample(raw, IMAGE, metadata()).expect("placed");
+        let event = mapper
+            .on_sample(raw.deck_sample(), IMAGE, metadata())
+            .expect("placed");
         assert!((event.pressure - 1.0).abs() < f32::EPSILON);
         assert!((event.tilt_x_degrees + 45.0).abs() < 0.01);
         assert!((event.tilt_y_degrees - 90.0).abs() < 0.01);
@@ -493,16 +751,16 @@ mod tests {
         assert!(event.touching && event.in_proximity);
         assert_eq!((event.x, event.y), (0.5, 0.5));
         let half = mapper
-            .on_sample(sample(IN_CONTACT, 512), IMAGE, metadata())
+            .on_sample(sample(IN_CONTACT, 512).deck_sample(), IMAGE, metadata())
             .expect("placed");
         assert!((half.pressure - 0.5).abs() < 0.001);
     }
 
     #[test]
     fn hover_is_proximity_without_contact() {
-        let mut mapper = WindowsInkMapper::new();
+        let mut mapper = DeckPen::new();
         let event = mapper
-            .on_sample(sample(IN_RANGE, 0), IMAGE, metadata())
+            .on_sample(sample(IN_RANGE, 0).deck_sample(), IMAGE, metadata())
             .expect("placed");
         assert!(event.in_proximity && !event.touching);
         assert_eq!(event.tool, PenTool::Tip);
@@ -510,26 +768,33 @@ mod tests {
 
     #[test]
     fn leaving_range_is_one_clean_leave() {
-        let mut mapper = WindowsInkMapper::new();
-        mapper.on_sample(sample(IN_CONTACT, 300), IMAGE, metadata());
+        let mut mapper = DeckPen::new();
+        mapper.on_sample(sample(IN_CONTACT, 300).deck_sample(), IMAGE, metadata());
         let leave = mapper
-            .on_sample(sample(0, 300), IMAGE, metadata())
+            .on_sample(sample(0, 300).deck_sample(), IMAGE, metadata())
             .expect("a leave");
         assert!(!leave.in_proximity && !leave.touching);
         assert!(leave.pressure.abs() < f32::EPSILON && leave.buttons == 0);
-        assert_eq!(mapper.on_sample(sample(0, 0), IMAGE, metadata()), None);
+        assert_eq!(
+            mapper.on_sample(sample(0, 0).deck_sample(), IMAGE, metadata()),
+            None
+        );
         assert_eq!(mapper.leave_at(0.5, 0.5, metadata()), None);
     }
 
     #[test]
     fn the_eraser_and_the_barrel_button() {
-        let mut mapper = WindowsInkMapper::new();
+        let mut mapper = DeckPen::new();
         let mut raw = sample(IN_RANGE, 0);
         raw.pen_flags = PEN_FLAG_INVERTED;
-        let event = mapper.on_sample(raw, IMAGE, metadata()).expect("placed");
+        let event = mapper
+            .on_sample(raw.deck_sample(), IMAGE, metadata())
+            .expect("placed");
         assert_eq!(event.tool, PenTool::Eraser);
         raw.pen_flags = PEN_FLAG_BARREL;
-        let event = mapper.on_sample(raw, IMAGE, metadata()).expect("placed");
+        let event = mapper
+            .on_sample(raw.deck_sample(), IMAGE, metadata())
+            .expect("placed");
         assert_eq!(
             (event.tool, event.buttons),
             (PenTool::Tip, PEN_BUTTON_RIGHT_CLICK)
@@ -549,7 +814,7 @@ mod tests {
         tap.pen_flags = PEN_FLAG_BARREL;
         let feed = [sample(IN_RANGE, 0), barrel, tap, sample(IN_RANGE, 0)];
         let run = |host| {
-            let mut mapper = WindowsInkMapper::new();
+            let mut mapper = DeckPen::new();
             mapper.set_button_map(PenButtonMap {
                 host,
                 ..PenButtonMap::default()
@@ -557,7 +822,7 @@ mod tests {
             feed.iter()
                 .map(|raw| {
                     mapper
-                        .on_sample(*raw, IMAGE, metadata())
+                        .on_sample(raw.deck_sample(), IMAGE, metadata())
                         .expect("placed")
                         .buttons
                 })
@@ -572,17 +837,21 @@ mod tests {
 
     #[test]
     fn the_barrel_follows_the_setting() {
-        let mut mapper = WindowsInkMapper::new();
+        let mut mapper = DeckPen::new();
         let mut map = PenButtonMap::default();
         map.settings.barrel = PenButtonAction::MiddleClick;
         mapper.set_button_map(map);
         let mut raw = sample(IN_RANGE, 0);
         raw.pen_flags = PEN_FLAG_BARREL;
-        let event = mapper.on_sample(raw, IMAGE, metadata()).expect("placed");
+        let event = mapper
+            .on_sample(raw.deck_sample(), IMAGE, metadata())
+            .expect("placed");
         assert_eq!(event.buttons, PEN_BUTTON_MIDDLE_CLICK);
         map.settings.barrel = PenButtonAction::Off;
         mapper.set_button_map(map);
-        let event = mapper.on_sample(raw, IMAGE, metadata()).expect("placed");
+        let event = mapper
+            .on_sample(raw.deck_sample(), IMAGE, metadata())
+            .expect("placed");
         assert_eq!(event.buttons, 0);
     }
 
@@ -591,14 +860,14 @@ mod tests {
     /// while the pen hovers: it is the pen's click, at the pen.
     #[test]
     fn a_click_the_driver_performs_rides_on_the_pen() {
-        let mut mapper = WindowsInkMapper::new();
+        let mut mapper = DeckPen::new();
         assert_eq!(
             mapper.on_driver_click(DriverClick::Middle, true, metadata()),
             None,
             "no pen in range: the click is the mouse's"
         );
         let hover = mapper
-            .on_sample(sample(IN_RANGE, 0), IMAGE, metadata())
+            .on_sample(sample(IN_RANGE, 0).deck_sample(), IMAGE, metadata())
             .expect("placed");
         let down = mapper
             .on_driver_click(DriverClick::Middle, true, metadata())
@@ -615,7 +884,7 @@ mod tests {
         );
         // Later samples keep it held until the driver releases it.
         let moved = mapper
-            .on_sample(sample(IN_RANGE, 0), IMAGE, metadata())
+            .on_sample(sample(IN_RANGE, 0).deck_sample(), IMAGE, metadata())
             .expect("placed");
         assert_eq!(moved.buttons, PEN_BUTTON_MIDDLE_CLICK);
         let right = mapper
@@ -633,15 +902,15 @@ mod tests {
         let leave = mapper.leave_at(0.5, 0.5, metadata()).expect("leave");
         assert_eq!(leave.buttons, 0);
         let back = mapper
-            .on_sample(sample(IN_RANGE, 0), IMAGE, metadata())
+            .on_sample(sample(IN_RANGE, 0).deck_sample(), IMAGE, metadata())
             .expect("placed");
         assert_eq!(back.buttons, 0);
     }
 
     #[test]
     fn mouse_clicks_while_the_pen_hovers_are_the_drivers_pen_buttons() {
-        let mut pen = WindowsInkMapper::new();
-        pen.on_sample(sample(IN_RANGE, 0), IMAGE, metadata());
+        let mut pen = DeckPen::new();
+        pen.on_sample(sample(IN_RANGE, 0).deck_sample(), IMAGE, metadata());
         assert_eq!(
             route_mouse_while_pen(WM_RBUTTONDOWN, &pen),
             PenMouseRoute::PenClick(DriverClick::Right, true)
@@ -661,11 +930,11 @@ mod tests {
             route_mouse_while_pen(WM_RBUTTONUP, &pen),
             PenMouseRoute::PenClick(DriverClick::Right, false)
         );
-        // A side switch set to Left Click: the mouse's left button while
-        // hovering; in contact the tip is the left button already.
+        // A left press is the pen's own pointer, hovering or not (ED-0001):
+        // only its release may reach the mouse, so nothing stays held.
         assert_eq!(
             route_mouse_while_pen(WM_LBUTTONDOWN, &pen),
-            PenMouseRoute::Mouse
+            PenMouseRoute::Drop
         );
         assert_eq!(
             route_mouse_while_pen(WM_LBUTTONUP, &pen),
@@ -675,7 +944,7 @@ mod tests {
             route_mouse_while_pen(WM_MOUSEMOVE, &pen),
             PenMouseRoute::Drop
         );
-        pen.on_sample(sample(IN_CONTACT, 300), IMAGE, metadata());
+        pen.on_sample(sample(IN_CONTACT, 300).deck_sample(), IMAGE, metadata());
         assert_eq!(
             route_mouse_while_pen(WM_LBUTTONDOWN, &pen),
             PenMouseRoute::Drop
@@ -684,17 +953,97 @@ mod tests {
         assert_eq!(route_mouse_while_pen(0x020A, &pen), PenMouseRoute::Mouse);
     }
 
+    /// One tip-without-pressure rule for every Deck: a pressure the system
+    /// reports is sent as it is (zero included); only a missing pressure
+    /// axis in contact presses at [`CONTACT_WITHOUT_PRESSURE`] (ED-0001).
+    #[test]
+    fn a_reported_pressure_is_kept_and_only_a_missing_one_is_supplied() {
+        let tip = AppKitPenPoint {
+            window_x: 500.0,
+            window_y: 250.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            rotation_degrees: 0.0,
+            button_mask: APPKIT_PEN_TIP,
+            driver_click: None,
+            tool: PenTool::Tip,
+        };
+        let mut pen = DeckPen::new();
+        let reported = pen
+            .on_sample(tip.deck_sample(500.0), IMAGE, metadata())
+            .expect("placed");
+        assert!(reported.touching && reported.pressure.abs() < f32::EPSILON);
+        let mut missing = tip.deck_sample(500.0);
+        missing.pressure = None;
+        let supplied = pen.on_sample(missing, IMAGE, metadata()).expect("placed");
+        assert!((supplied.pressure - CONTACT_WITHOUT_PRESSURE).abs() < f32::EPSILON);
+    }
+
+    /// `AppKit`'s reading: bottom-left origin, unit tilt (`tilt.y` reversed
+    /// to the W3C direction), side switches by position, the proximity
+    /// event carrying no axes; a leave with nothing in range sends nothing.
+    #[test]
+    fn appkit_readings_reach_the_same_pen_model() {
+        let image = ImageRect {
+            left: 0.0,
+            top: 0.0,
+            width: 1000.0,
+            height: 500.0,
+        };
+        let proximity = |entering| AppKitPenProximity {
+            window_x: 250.0,
+            window_y: 375.0,
+            entering,
+            tool: PenTool::Eraser,
+        };
+        let mut pen = DeckPen::new();
+        assert_eq!(
+            pen.on_sample(proximity(false).deck_sample(500.0), image, metadata()),
+            None
+        );
+        let entered = pen
+            .on_sample(proximity(true).deck_sample(500.0), image, metadata())
+            .expect("placed");
+        assert_eq!((entered.x, entered.y), (0.25, 0.25));
+        assert_eq!(entered.tool, PenTool::Eraser);
+        let point = AppKitPenPoint {
+            window_x: 1000.0,
+            window_y: 0.0,
+            pressure: 0.5,
+            tilt_x: 0.5,
+            tilt_y: 0.5,
+            rotation_degrees: -90.0,
+            button_mask: APPKIT_PEN_TIP | APPKIT_PEN_UPPER_SIDE,
+            driver_click: None,
+            tool: PenTool::Eraser,
+        };
+        let event = pen
+            .on_sample(point.deck_sample(500.0), image, metadata())
+            .expect("placed");
+        assert_eq!((event.x, event.y), (1.0, 1.0));
+        assert!((event.tilt_x_degrees - 45.0).abs() < 1e-4);
+        assert!((event.tilt_y_degrees + 45.0).abs() < 1e-4);
+        assert!((event.rotation_degrees - 270.0).abs() < 1e-4);
+        assert!(event.touching);
+        assert_eq!(event.buttons, PEN_BUTTON_MIDDLE_CLICK);
+    }
+
     #[test]
     fn missing_axes_are_neutral_and_contact_still_presses() {
-        let mut mapper = WindowsInkMapper::new();
+        let mut mapper = DeckPen::new();
         let mut raw = sample(IN_CONTACT, 900);
         raw.pen_mask = 0;
         raw.tilt_x = 30;
-        let event = mapper.on_sample(raw, IMAGE, metadata()).expect("placed");
+        let event = mapper
+            .on_sample(raw.deck_sample(), IMAGE, metadata())
+            .expect("placed");
         assert!((event.pressure - 0.5).abs() < f32::EPSILON);
         assert!(event.tilt_x_degrees.abs() < f32::EPSILON && event.touching);
         raw.pointer_flags = IN_RANGE;
-        let hover = mapper.on_sample(raw, IMAGE, metadata()).expect("placed");
+        let hover = mapper
+            .on_sample(raw.deck_sample(), IMAGE, metadata())
+            .expect("placed");
         assert!(!hover.touching && hover.pressure.abs() < f32::EPSILON);
     }
 }

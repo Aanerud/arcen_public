@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,11 +44,17 @@ pub(crate) enum WatchdogWait {
     ParentExited,
 }
 
+/// Waits for the watched process to exit. `armed` says whether the
+/// watched journal may still be at its path: the display watchdog judges it
+/// by its generation (#553), the others by the file alone. A parent gone
+/// before readiness never mutated anything: `discard_unmutated` removes its
+/// journal, where the watchdog can prove it is that parent's.
 #[cfg(windows)]
 pub(crate) fn wait_for_watchdog_parent(
     parent_handle_value: isize,
     ready_handle_value: isize,
-    path: &Path,
+    armed: &dyn Fn() -> bool,
+    discard_unmutated: &dyn Fn() -> Result<(), String>,
 ) -> Result<WatchdogWait, String> {
     use windows::Win32::Foundation::{
         CloseHandle, GetHandleInformation, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -82,9 +89,10 @@ pub(crate) fn wait_for_watchdog_parent(
     }
     // SAFETY: the validated parent handle grants synchronize access.
     if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT {
-        remove_file(path, "unmutated recovery journal")?;
+        discard_unmutated()?;
         return Err(
-            "watchdog parent exited before readiness; unmutated journal removed".to_string(),
+            "watchdog parent exited before readiness; its unmutated journal is not replayed"
+                .to_string(),
         );
     }
     // SAFETY: ready is a validated inherited event handle.
@@ -92,7 +100,7 @@ pub(crate) fn wait_for_watchdog_parent(
         .map_err(|error| format!("signal recovery watchdog readiness: {error}"))?;
     drop(ready);
     loop {
-        if !path.exists() {
+        if !armed() {
             return Ok(WatchdogWait::Disarmed);
         }
         // SAFETY: parent is a validated synchronizable process handle.
@@ -144,6 +152,11 @@ pub struct DisplayRecoveryJournal {
     pub advanced_color: Vec<AdvancedColorRecoveryEntry>,
     #[serde(default)]
     pub advanced_color_only: bool,
+    /// The session process that armed it ([`session_generation`]), which
+    /// its crash watchdog alone may replay (#553). `None` in a journal an
+    /// earlier Pier wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
 impl DisplayRecoveryJournal {
@@ -175,6 +188,7 @@ impl DisplayRecoveryJournal {
             stable_topology: None,
             advanced_color: Vec::new(),
             advanced_color_only: false,
+            generation: Some(session_generation().to_string()),
         }
     }
 
@@ -197,6 +211,7 @@ impl DisplayRecoveryJournal {
             stable_topology: None,
             advanced_color: entries,
             advanced_color_only: true,
+            generation: Some(session_generation().to_string()),
         }
     }
 
@@ -402,10 +417,52 @@ pub fn default_path() -> PathBuf {
     crate::paths::agent_runtime_dir().join("display-recovery.json")
 }
 
+/// This process's journal generation: every display journal it arms carries
+/// it, and so does the command line of every watchdog it starts, so a
+/// watchdog tells its own session's journal from a later session's at the
+/// same path (#553). Random, once per process.
+pub(crate) fn session_generation() -> &'static str {
+    static GENERATION: OnceLock<String> = OnceLock::new();
+    GENERATION.get_or_init(|| {
+        crate::eventlog::random_correlation_id()
+            .as_str()
+            .to_string()
+    })
+}
+
+/// Whose journal is at `path` for a watchdog given `generation` (shared
+/// [`arcen_outputs::display_authority::WatchedJournal`]). A journal that
+/// exists but cannot be read is unproven: it may be a later session's, so
+/// the watchdog keeps watching but never replays or removes it (#553). So
+/// is every journal for a watchdog given no generation.
+pub(crate) fn watched_journal(
+    path: &Path,
+    generation: Option<&str>,
+) -> arcen_outputs::display_authority::WatchedJournal {
+    use arcen_outputs::display_authority::{JournalFound, WatchedJournal};
+    if !path.exists() {
+        return WatchedJournal::Gone;
+    }
+    let found = match read(path) {
+        Ok(journal) => {
+            return WatchedJournal::judge(
+                generation,
+                JournalFound::Stamped(journal.generation.as_deref()),
+            )
+        }
+        Err(_) if !path.exists() => JournalFound::Nothing,
+        Err(_) => JournalFound::Unreadable,
+    };
+    WatchedJournal::judge(generation, found)
+}
+
 pub fn write_atomic(path: &Path, journal: &DisplayRecoveryJournal) -> Result<(), String> {
+    if privileged_replay() {
+        return Err("a privileged replay never writes an agent record".to_string());
+    }
     let payload = serde_json::to_vec_pretty(journal)
         .map_err(|error| format!("serialize display recovery journal: {error}"))?;
-    write_atomic_bytes(
+    write_atomic_agent_record(
         path,
         &payload,
         MAX_JOURNAL_BYTES,
@@ -413,11 +470,60 @@ pub fn write_atomic(path: &Path, journal: &DisplayRecoveryJournal) -> Result<(),
     )
 }
 
+/// The access rule of a record the session agent writes for the service to
+/// replay (the display journal, the window record): its writer, the
+/// service and administrators may change it; every other account may only
+/// read it and remove it (the next account's agent sets a stranded record
+/// aside), never change it in place. A record another account put there
+/// instead is owned by that account, which the service refuses
+/// ([`require_bound_writer`]). The directory itself lets every account
+/// create files (`AgentWritableDirectory`), so the rule is set on the file.
+#[cfg(windows)]
+const AGENT_RECORD_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x130089;;;AU)";
+
+/// [`write_atomic_bytes`] for a record the session agent writes for the
+/// service to replay: created with [`AGENT_RECORD_SDDL`], never with the
+/// directory's inherited rule (#711 R4-01).
+pub(crate) fn write_atomic_agent_record(
+    path: &Path,
+    payload: &[u8],
+    max_bytes: u64,
+    description: &str,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    let security = Some(AGENT_RECORD_SDDL);
+    #[cfg(not(windows))]
+    let security = None;
+    write_atomic_bytes_with(path, payload, max_bytes, description, security)
+}
+
 pub(crate) fn write_atomic_bytes(
     path: &Path,
     payload: &[u8],
     max_bytes: u64,
     description: &str,
+) -> Result<(), String> {
+    write_atomic_bytes_with(path, payload, max_bytes, description, None)
+}
+
+fn create_new_file(path: &Path, security: Option<&str>) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    if let Some(sddl) = security {
+        return platform_security::create_new(path, sddl);
+    }
+    let _ = security;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+fn write_atomic_bytes_with(
+    path: &Path,
+    payload: &[u8],
+    max_bytes: u64,
+    description: &str,
+    security: Option<&str>,
 ) -> Result<(), String> {
     if payload.len() as u64 > max_bytes {
         return Err(format!("{description} exceeds {max_bytes} bytes"));
@@ -432,10 +538,7 @@ pub(crate) fn write_atomic_bytes(
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
     reject_reparse_point(&temporary, description)?;
     let write_result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
+        let mut file = create_new_file(&temporary, security)
             .map_err(|error| format!("create {description} {temporary:?}: {error}"))?;
         file.write_all(payload)
             .map_err(|error| format!("write {description} {temporary:?}: {error}"))?;
@@ -631,17 +734,17 @@ fn require_v7_authority(value: &serde_json::Value) -> Result<(), String> {
 }
 
 pub fn read(path: &Path) -> Result<DisplayRecoveryJournal, String> {
+    read_in(path, PRIVILEGED_REPLAY.get())
+}
+
+fn read_in(
+    path: &Path,
+    replay: Option<&PrivilegedReplay>,
+) -> Result<DisplayRecoveryJournal, String> {
     reject_reparse_point(path, "display recovery journal")?;
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("stat display recovery journal {path:?}: {error}"))?;
-    if metadata.len() > MAX_JOURNAL_BYTES {
-        return Err(format!(
-            "display recovery journal is {} bytes; limit is {MAX_JOURNAL_BYTES}",
-            metadata.len()
-        ));
-    }
-    let payload = std::fs::read(path)
-        .map_err(|error| format!("read display recovery journal {path:?}: {error}"))?;
+    let payload =
+        read_agent_record_in(path, MAX_JOURNAL_BYTES, "display recovery journal", replay)?
+            .ok_or_else(|| format!("stat display recovery journal {path:?}: not found"))?;
     let value: serde_json::Value = serde_json::from_slice(&payload)
         .map_err(|error| format!("parse display recovery journal {path:?}: {error}"))?;
     let version = value
@@ -984,19 +1087,45 @@ fn validate_nvapi_timing_entries(
 }
 
 pub fn remove(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("remove display recovery journal {path:?}: {error}")),
-    }
+    remove_agent_record(path, "display recovery journal")
 }
 
+/// In a privileged replay, which never rewrites the journal: whether this
+/// process has restored its Advanced Color entries, so a journal whose
+/// topology is restored too is removed rather than kept for them.
+static PRIVILEGED_ADVANCED_COLOR_RESTORED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub fn remove_preserving_advanced_color(path: &Path) -> Result<(), String> {
-    match read(path) {
+    remove_preserving_advanced_color_in(
+        path,
+        PRIVILEGED_REPLAY.get(),
+        PRIVILEGED_ADVANCED_COLOR_RESTORED.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+fn remove_preserving_advanced_color_in(
+    path: &Path,
+    replay: Option<&PrivilegedReplay>,
+    advanced_color_restored: bool,
+) -> Result<(), String> {
+    let privileged = replay.is_some();
+    match read_in(path, replay) {
         Ok(journal) => match journal_preserving_advanced_color(journal) {
+            // Its Advanced Color is restored as well: nothing is left to do,
+            // and the journal goes, through the verified handle.
+            Some(_) if privileged && advanced_color_restored => {
+                remove_agent_record_in(path, "display recovery journal", true)
+            }
+            // A privileged replay never rewrites an agent record: one whose
+            // Advanced Color is still outstanding is kept as it is for its
+            // own account's next session.
+            Some(_) if privileged => Ok(()),
             Some(journal) => write_atomic(path, &journal),
-            None => remove(path),
+            None => remove_agent_record_in(path, "display recovery journal", privileged),
         },
+        // A journal the service refused (or could not read) is left alone.
+        Err(error) if privileged => Err(error),
         Err(_) => remove(path),
     }
 }
@@ -1007,15 +1136,21 @@ fn journal_preserving_advanced_color(
     if journal.advanced_color.is_empty() {
         None
     } else {
-        Some(DisplayRecoveryJournal::advanced_color_only(
-            journal.advanced_color,
-        ))
+        // Still the journal of the session that armed it.
+        let mut preserved = DisplayRecoveryJournal::advanced_color_only(journal.advanced_color);
+        preserved.generation = journal.generation;
+        Some(preserved)
     }
 }
 
 pub fn clear_advanced_color_entries(path: &Path) -> Result<(), String> {
     let journal = read(path)?;
     match journal_after_clearing_advanced_color(journal) {
+        Some(_) if privileged_replay() => {
+            // Not written back: remembered for this replay's final removal.
+            PRIVILEGED_ADVANCED_COLOR_RESTORED.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
         Some(journal) => write_atomic(path, &journal),
         None => remove(path),
     }
@@ -1138,6 +1273,519 @@ pub fn mark_deskside_stage(path: &Path, next: DesksideRecoveryStage) -> Result<(
     write_atomic(path, &journal)
 }
 
+/// What a LocalSystem replay (`restore-display --console`) may trust: the
+/// account the broker bound the journal to, and the account whose session
+/// the replay acts in (`None`: the sign-in screen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrivilegedReplay {
+    pub(crate) bound_account: Option<String>,
+    pub(crate) console_account: Option<String>,
+}
+
+static PRIVILEGED_REPLAY: OnceLock<PrivilegedReplay> = OnceLock::new();
+
+/// From now on, in this process, every agent record read
+/// ([`read_agent_record`]: the display journal, the window record) must pass
+/// the shared `record_replay` rule. Set once by a privileged replay before
+/// it reads anything (#711 R4-01).
+pub(crate) fn require_bound_writer(replay: PrivilegedReplay) {
+    let _ = PRIVILEGED_REPLAY.set(replay);
+}
+
+/// Reads an agent record (`Ok(None)`: there is none) from one open handle,
+/// so a privileged replay checks exactly the bytes it applies: whose the file
+/// is and who may change it are read from the same handle as its contents.
+pub(crate) fn read_agent_record(
+    path: &Path,
+    max_bytes: u64,
+    description: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    read_agent_record_in(path, max_bytes, description, PRIVILEGED_REPLAY.get())
+}
+
+/// [`read_agent_record`] for an explicit replay context. In a privileged
+/// replay the file is opened without following a reparse point, must be the
+/// one file at exactly `path` with no reparse point on the way
+/// (`open_verified`), and must pass the shared rule.
+pub(crate) fn read_agent_record_in(
+    path: &Path,
+    max_bytes: u64,
+    description: &str,
+    replay: Option<&PrivilegedReplay>,
+) -> Result<Option<Vec<u8>>, String> {
+    let opened = match replay {
+        Some(_) => open_verified(path, false),
+        None => std::fs::File::open(path),
+    };
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("open {description} {path:?}: {error}")),
+    };
+    let length = file
+        .metadata()
+        .map_err(|error| format!("stat {description} {path:?}: {error}"))?
+        .len();
+    if length > max_bytes {
+        return Err(format!(
+            "{description} is {length} bytes; limit is {max_bytes}"
+        ));
+    }
+    if let Some(replay) = replay {
+        authorize_privileged_read(&file, replay).map_err(|refusal| {
+            format!("{description} {path:?} refused for the service: {refusal}")
+        })?;
+    }
+    let mut payload = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut payload)
+        .map_err(|error| format!("read {description} {path:?}: {error}"))?;
+    if payload.len() as u64 > max_bytes {
+        return Err(format!("{description} exceeds {max_bytes} bytes"));
+    }
+    Ok(Some(payload))
+}
+
+/// Removes an agent record. In a privileged replay (`restore-display
+/// --console`) nothing is removed by path: the file is opened as
+/// [`read_agent_record_in`] opens it, verified, and deleted through that
+/// handle, so a directory swapped for a junction meanwhile is refused and
+/// nothing outside it is touched.
+pub(crate) fn remove_agent_record(path: &Path, description: &str) -> Result<(), String> {
+    remove_agent_record_in(path, description, PRIVILEGED_REPLAY.get().is_some())
+}
+
+pub(crate) fn remove_agent_record_in(
+    path: &Path,
+    description: &str,
+    privileged: bool,
+) -> Result<(), String> {
+    if !privileged {
+        return remove_file(path, description);
+    }
+    match open_verified(path, true) {
+        Ok(file) => delete_by_handle(&file)
+            .map_err(|error| format!("remove {description} {path:?}: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove {description} {path:?}: {error}")),
+    }
+}
+
+/// Whether this process is a privileged replay: it never rewrites an agent
+/// record, and never removes one it refused.
+fn privileged_replay() -> bool {
+    PRIVILEGED_REPLAY.get().is_some()
+}
+
+#[cfg(windows)]
+fn open_verified(path: &Path, delete: bool) -> std::io::Result<std::fs::File> {
+    platform_security::open_verified(path, delete)
+}
+
+#[cfg(not(windows))]
+fn open_verified(path: &Path, _delete: bool) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(windows)]
+fn delete_by_handle(file: &std::fs::File) -> Result<(), String> {
+    platform_security::delete_by_handle(file)
+}
+
+#[cfg(not(windows))]
+fn delete_by_handle(_file: &std::fs::File) -> Result<(), String> {
+    Err("a privileged replay exists only on Windows".to_string())
+}
+
+#[cfg(windows)]
+fn authorize_privileged_read(
+    file: &std::fs::File,
+    replay: &PrivilegedReplay,
+) -> Result<(), String> {
+    use arcen_outputs::display_lease::{record_replay, RecordReplayFacts};
+    let security = platform_security::file_security(file)?;
+    record_replay(&RecordReplayFacts {
+        bound_account: replay.bound_account.as_deref(),
+        writer: security.writer(),
+        others_may_write: security.others_may_write,
+        console_account: replay.console_account.as_deref(),
+    })
+    .map_err(|refusal| refusal.token().to_string())
+}
+
+#[cfg(not(windows))]
+fn authorize_privileged_read(
+    _file: &std::fs::File,
+    _replay: &PrivilegedReplay,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Where the broker records whose session agent may write the display
+/// journal: beside the service's other recovery records, which only the
+/// service can write.
+pub(crate) fn journal_binding_path() -> PathBuf {
+    crate::paths::recovery_dir().join("display-journal.owner")
+}
+
+const MAX_BINDING_BYTES: u64 = 256;
+
+fn is_account_sid(text: &str) -> bool {
+    text.len() <= 184
+        && text.starts_with("S-1-")
+        && text[4..]
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Binds the display journal to `sid`, the account whose session agent
+/// the broker is about to start: only that account's journal (or the
+/// service's own) is replayed by the service (#711 R4-01).
+pub(crate) fn bind_journal_to(sid: &str) -> Result<(), String> {
+    if !is_account_sid(sid) {
+        return Err(format!("{sid:?} is not an account SID"));
+    }
+    write_atomic_bytes(
+        &journal_binding_path(),
+        sid.as_bytes(),
+        MAX_BINDING_BYTES,
+        "display journal binding",
+    )
+}
+
+/// The account the display journal is bound to, if the broker bound one.
+pub(crate) fn journal_bound_account() -> Option<String> {
+    let path = journal_binding_path();
+    reject_reparse_point(&path, "display journal binding").ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() as u64 > MAX_BINDING_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let sid = text.trim();
+    is_account_sid(sid).then(|| sid.to_owned())
+}
+
+#[cfg(windows)]
+mod platform_security {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use std::path::Path;
+
+    use arcen_outputs::display_lease::RecordWriter;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{LocalFree, GENERIC_WRITE, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    };
+
+    const SID_SYSTEM: &str = "S-1-5-18";
+    const SID_ADMINISTRATORS: &str = "S-1-5-32-544";
+    const SID_OWNER_RIGHTS: &str = "S-1-3-4";
+    const SID_CREATOR_OWNER: &str = "S-1-3-0";
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    /// Rights that change a file's contents or who may: write data, append,
+    /// extended attributes, attributes, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE,
+    /// GENERIC_ALL. DELETE is not among them: a file put in a removed one's
+    /// place has a new owner.
+    const WRITE_RIGHTS: u32 =
+        0x2 | 0x4 | 0x10 | 0x100 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
+
+    #[cfg(test)]
+    pub(super) fn process_user_sid_for_tests() -> String {
+        process_user_sid().expect("process user")
+    }
+
+    /// This process's own account (its token's user), for a file's owner.
+    fn process_user_sid() -> std::io::Result<String> {
+        use windows::Win32::Security::TOKEN_QUERY;
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = HANDLE::default();
+        // SAFETY: this process's pseudo-handle; `token` is closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(std::io::Error::other)?;
+        let sid = crate::auth::token_string_sid(token);
+        // SAFETY: the token opened above, closed once.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(token);
+        }
+        sid.map_err(std::io::Error::other)
+    }
+
+    /// Creates `path` (it must not exist) with the access rule `sddl`, owned
+    /// by this process's own account: an elevated agent's default owner is
+    /// Administrators, which the service refuses as a record's writer.
+    pub(super) fn create_new(path: &Path, sddl: &str) -> std::io::Result<std::fs::File> {
+        let sddl = format!("O:{}{sddl}", process_user_sid()?);
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a NUL-terminated SDDL string; the descriptor is freed below.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .map_err(std::io::Error::other)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: a NUL-terminated path; the descriptor lives for the call;
+        // no other process may open the new file for writing meanwhile.
+        let created = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                Some(&attributes),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                HANDLE::default(),
+            )
+        };
+        // SAFETY: allocated by the conversion above, freed once.
+        unsafe {
+            let _ = LocalFree(HLOCAL(descriptor.0));
+        }
+        let handle = created.map_err(std::io::Error::other)?;
+        // SAFETY: a new handle owned from here by the File.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
+    }
+
+    /// Opens the file at `path` for a privileged replay: never through a
+    /// reparse point, sharing only reads, and only when it is one plain file
+    /// (no reparse point, one link) whose final path is `path` itself, so no
+    /// directory on the way is a junction or link.
+    pub(super) fn open_verified(path: &Path, delete: bool) -> std::io::Result<std::fs::File> {
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+            DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, OPEN_EXISTING, READ_CONTROL,
+        };
+        let refuse = |why: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why);
+        if !path.is_absolute() {
+            return Err(refuse(format!("{path:?} is not an absolute path")));
+        }
+        let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+            .chain(std::iter::once(0))
+            .collect();
+        let mut access = GENERIC_READ.0 | READ_CONTROL.0;
+        if delete {
+            access |= DELETE.0;
+        }
+        // SAFETY: a NUL-terminated path; the handle is owned below.
+        let opened = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                access,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                HANDLE::default(),
+            )
+        };
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(error)
+                if error.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                    || error.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            Err(error) => return Err(std::io::Error::other(error)),
+        };
+        // SAFETY: a new handle owned from here by the File.
+        let file = unsafe { std::fs::File::from_raw_handle(handle.0) };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: a live handle; `info` is a valid out-parameter.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(std::io::Error::other)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)
+            != 0
+        {
+            return Err(refuse(format!(
+                "{path:?} is a reparse point or a directory"
+            )));
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(refuse(format!(
+                "{path:?} has {} links",
+                info.nNumberOfLinks
+            )));
+        }
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: a live handle; the buffer's length is passed.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                HANDLE(file.as_raw_handle()),
+                &mut buffer,
+                FILE_NAME_NORMALIZED,
+            )
+        } as usize;
+        if length == 0 || length >= buffer.len() {
+            return Err(refuse(format!(
+                "the final path of {path:?} could not be read"
+            )));
+        }
+        let final_path = String::from_utf16_lossy(&buffer[..length]);
+        let plain = |text: &str| -> String {
+            text.strip_prefix(r"\\?\")
+                .unwrap_or(text)
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        if plain(&final_path) != plain(&path.to_string_lossy()) {
+            return Err(refuse(format!(
+                "{path:?} resolves to {final_path:?}: a junction or link on the way"
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Deletes the file `file` was opened on (with DELETE access), whatever
+    /// its path names now.
+    pub(super) fn delete_by_handle(file: &std::fs::File) -> Result<(), String> {
+        use windows::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        };
+        let disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: windows::Win32::Foundation::BOOLEAN(1),
+        };
+        // SAFETY: a live handle opened with DELETE; the structure and its
+        // size are passed together.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                std::ptr::addr_of!(disposition).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .map_err(|error| format!("delete by handle: {error}"))
+    }
+
+    /// Whose a file is, and whether anyone else may change it.
+    pub(super) struct FileSecurity {
+        owner: String,
+        pub(super) others_may_write: bool,
+    }
+
+    impl FileSecurity {
+        pub(super) fn writer(&self) -> RecordWriter<'_> {
+            if self.owner == SID_SYSTEM || self.owner == SID_ADMINISTRATORS {
+                RecordWriter::Service
+            } else {
+                RecordWriter::Account(&self.owner)
+            }
+        }
+    }
+
+    fn sid_string(sid: PSID) -> Result<String, String> {
+        let mut text = PWSTR::null();
+        // SAFETY: a valid SID from the descriptor; the string is freed below.
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }
+            .map_err(|error| format!("ConvertSidToStringSidW: {error}"))?;
+        // SAFETY: a NUL-terminated string Windows allocated.
+        let value = unsafe { text.to_string() }.map_err(|error| error.to_string());
+        // SAFETY: allocated by ConvertSidToStringSidW, freed once.
+        unsafe {
+            let _ = LocalFree(HLOCAL(text.0.cast()));
+        }
+        value
+    }
+
+    /// The owner and access rule of the open `file`.
+    pub(super) fn file_security(file: &std::fs::File) -> Result<FileSecurity, String> {
+        let mut owner = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a live handle; the out-parameters point into `descriptor`,
+        // freed below.
+        let status = unsafe {
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        let result = (|| {
+            status
+                .ok()
+                .map_err(|error| format!("GetSecurityInfo: {error}"))?;
+            let owner = sid_string(owner)?;
+            // A missing access rule lets everyone in.
+            let mut others_may_write = dacl.is_null();
+            if !dacl.is_null() {
+                // SAFETY: a valid ACL inside the descriptor.
+                let count = u32::from(unsafe { (*dacl).AceCount });
+                for index in 0..count {
+                    let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                    // SAFETY: index is below the ACL's count.
+                    unsafe { GetAce(dacl, index, &mut ace) }
+                        .map_err(|error| format!("GetAce: {error}"))?;
+                    // SAFETY: every ACE starts with a header.
+                    let header = unsafe { &*(ace as *const ACE_HEADER) };
+                    if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                        continue;
+                    }
+                    // SAFETY: an access-allowed ACE.
+                    let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                    if allowed.Mask & WRITE_RIGHTS == 0 {
+                        continue;
+                    }
+                    let trustee =
+                        sid_string(PSID(std::ptr::addr_of!(allowed.SidStart).cast_mut().cast()))?;
+                    let trusted = trustee == owner
+                        || [
+                            SID_SYSTEM,
+                            SID_ADMINISTRATORS,
+                            SID_OWNER_RIGHTS,
+                            SID_CREATOR_OWNER,
+                        ]
+                        .contains(&trustee.as_str());
+                    if !trusted {
+                        others_may_write = true;
+                    }
+                }
+            }
+            Ok(FileSecurity {
+                owner,
+                others_may_write,
+            })
+        })();
+        if !descriptor.0.is_null() {
+            // SAFETY: allocated by GetSecurityInfo, freed once.
+            unsafe {
+                let _ = LocalFree(HLOCAL(descriptor.0));
+            }
+        }
+        result
+    }
+}
+
 pub(crate) fn reject_reparse_point(path: &Path, description: &str) -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -1249,6 +1897,23 @@ pub fn mark_nvapi_cleanup_stage(
     path: &Path,
     next: crate::nvapi::CleanupStage,
 ) -> Result<(), String> {
+    mark_nvapi_cleanup_stage_in(path, next, privileged_replay())
+}
+
+fn mark_nvapi_cleanup_stage_in(
+    path: &Path,
+    next: crate::nvapi::CleanupStage,
+    privileged: bool,
+) -> Result<(), String> {
+    // A privileged replay never rewrites the agent's journal: its progress
+    // lives in that process only (the caller keeps the stage), and a later
+    // replay repeats the steps, each idempotent: the effective EDID and the
+    // original topology are set again, a custom-timing trial is reverted
+    // again (it is reverted even after a save ends it), and a saved timing
+    // is deleted only while it is still there.
+    if privileged {
+        return Ok(());
+    }
     let mut journal = read(path)?;
     let nvapi = journal
         .nvapi
@@ -1388,6 +2053,20 @@ pub fn mark_nvapi_timing_cleanup_stage(
     display_id: u32,
     next: crate::nvapi::CleanupStage,
 ) -> Result<(), String> {
+    mark_nvapi_timing_cleanup_stage_in(path, adapter_luid, display_id, next, privileged_replay())
+}
+
+fn mark_nvapi_timing_cleanup_stage_in(
+    path: &Path,
+    adapter_luid: crate::nvapi::AdapterLuid,
+    display_id: u32,
+    next: crate::nvapi::CleanupStage,
+    privileged: bool,
+) -> Result<(), String> {
+    // As `mark_nvapi_cleanup_stage`: no checkpoint in a privileged replay.
+    if privileged {
+        return Ok(());
+    }
     let mut journal = read(path)?;
     let timing = journal
         .nvapi_timings
@@ -1438,6 +2117,34 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// A journal that reads back, for the tests of this crate.
+#[cfg(test)]
+pub(crate) fn test_journal() -> DisplayRecoveryJournal {
+    DisplayRecoveryJournal::new(
+        r"\\.\DISPLAY6".to_string(),
+        1680,
+        1050,
+        59,
+        &[1, 2, 3],
+        &[4, 5],
+        &[6, 7, 8, 9],
+        None,
+    )
+    .with_stable_topology(StableTopologySnapshot {
+        paths: vec![StableOutputIdentity {
+            adapter_stable_id: "pci:test-adapter".to_string(),
+            monitor_device_path: r"\\?\DISPLAY#TEST#UID1".to_string(),
+            adapter_output_index: 0,
+            output_technology: 4,
+            connector_instance: 1,
+            edid_manufacture_id: 1,
+            edid_product_code_id: 2,
+            edid_sha256: Some("0".repeat(64)),
+            binding: StableOutputBackend::WindowsNative,
+        }],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,30 +2180,292 @@ mod tests {
         );
     }
 
+    /// A directory with the installer's agent-writable rule: every
+    /// authenticated account may create and modify files in it.
+    #[cfg(windows)]
+    fn agent_writable_directory(tag: &str) -> PathBuf {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        let directory =
+            std::env::temp_dir().join(format!("arcen-agent-record-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let sddl: Vec<u16> =
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;0x1301bf;;;AU)"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a NUL-terminated SDDL string; freed below.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .expect("descriptor");
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(directory.as_os_str())
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: a NUL-terminated path; the descriptor lives for the call.
+        unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attributes)) }.expect("directory");
+        // SAFETY: allocated above, freed once.
+        unsafe {
+            let _ = LocalFree(HLOCAL(descriptor.0));
+        }
+        directory
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_in_the_agent_directory_lets_no_other_account_change_it() {
+        let directory = agent_writable_directory("journal");
+        let path = directory.join("display-recovery.json");
+        write_atomic(&path, &journal()).expect("write");
+        let file = std::fs::File::open(&path).expect("open");
+        let security = platform_security::file_security(&file).expect("security");
+        assert!(
+            !security.others_may_write,
+            "another account may change the journal the service replays"
+        );
+        // A file another account left there keeps the directory's rule.
+        let planted = directory.join("planted.json");
+        std::fs::write(&planted, b"{}").expect("plant");
+        let file = std::fs::File::open(&planted).expect("open");
+        assert!(
+            platform_security::file_security(&file)
+                .expect("security")
+                .others_may_write
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_service_refuses_a_journal_it_cannot_trust() {
+        let directory = agent_writable_directory("replay");
+        let path = directory.join("display-recovery.json");
+        write_atomic(&path, &journal()).expect("write");
+        let file = std::fs::File::open(&path).expect("open");
+        let owner = match platform_security::file_security(&file)
+            .expect("security")
+            .writer()
+        {
+            arcen_outputs::display_lease::RecordWriter::Account(sid) => Some(sid.to_owned()),
+            arcen_outputs::display_lease::RecordWriter::Service => None,
+        };
+        let bound = owner
+            .clone()
+            .unwrap_or_else(|| "S-1-5-21-1-2-3-1001".to_owned());
+        let trusted = PrivilegedReplay {
+            bound_account: Some(bound.clone()),
+            console_account: Some(bound.clone()),
+        };
+        // Even an elevated writer (this test runs elevated on the lab) owns
+        // the record as its own account, never as Administrators, and the
+        // service accepts it.
+        assert_eq!(
+            owner.as_deref(),
+            Some(platform_security::process_user_sid_for_tests().as_str())
+        );
+        assert_eq!(authorize_privileged_read(&file, &trusted), Ok(()));
+        assert_eq!(
+            authorize_privileged_read(
+                &file,
+                &PrivilegedReplay {
+                    bound_account: None,
+                    ..trusted.clone()
+                }
+            ),
+            Err("unbound".to_owned())
+        );
+        if owner.is_some() {
+            assert_eq!(
+                authorize_privileged_read(
+                    &file,
+                    &PrivilegedReplay {
+                        console_account: Some("S-1-5-21-1-2-3-1002".to_owned()),
+                        ..trusted.clone()
+                    }
+                ),
+                Err("another_accounts_console".to_owned())
+            );
+            assert_eq!(
+                authorize_privileged_read(
+                    &file,
+                    &PrivilegedReplay {
+                        bound_account: Some("S-1-5-21-1-2-3-1002".to_owned()),
+                        console_account: None,
+                    }
+                ),
+                Err("foreign_writer".to_owned())
+            );
+        }
+        let planted = directory.join("planted.json");
+        std::fs::write(&planted, b"{}").expect("plant");
+        let file = std::fs::File::open(&planted).expect("open");
+        assert_eq!(
+            authorize_privileged_read(&file, &trusted),
+            Err("others_may_write".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// `link` made a junction to `target` (no privilege needed).
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("mklink");
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_privileged_remove_through_a_swapped_junction_touches_nothing() {
+        let base = std::env::temp_dir().join(format!("arcen-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let runtime = base.join("runtime");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let path = runtime.join("display-recovery.json");
+        // A plain file in place is removed through its own handle.
+        std::fs::write(&path, b"{}").expect("journal");
+        remove_agent_record_in(&path, "journal", true).expect("plain remove");
+        assert!(!path.exists());
+        // The directory is swapped for a junction between the service's
+        // read and its remove: the remove refuses and the file the junction
+        // reaches is untouched.
+        std::fs::write(&path, b"{}").expect("journal");
+        let victim = elsewhere.join("display-recovery.json");
+        std::fs::write(&victim, b"keep").expect("victim");
+        std::fs::rename(&runtime, base.join("runtime-moved")).expect("move away");
+        junction(&runtime, &elsewhere);
+        let refused = remove_agent_record_in(&path, "journal", true).expect_err("refused");
+        assert!(refused.contains("junction or link"), "{refused}");
+        assert_eq!(std::fs::read(&victim).expect("victim"), b"keep");
+        let replay = PrivilegedReplay {
+            bound_account: Some("S-1-5-21-1-2-3-1001".to_owned()),
+            console_account: None,
+        };
+        assert!(read_agent_record_in(&path, 64, "journal", Some(&replay)).is_err());
+        // And a refused journal is never removed as a fallback.
+        assert!(remove_preserving_advanced_color_in(&path, Some(&replay), false).is_err());
+        assert_eq!(std::fs::read(&victim).expect("victim"), b"keep");
+        let _ = std::fs::remove_dir(&runtime);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_privileged_replay_checkpoints_nothing_and_completes_every_stage() {
+        use crate::nvapi::CleanupStage;
+        let directory = agent_writable_directory("nvapi");
+        let path = directory.join("display-recovery.json");
+        let mut value = journal();
+        let nvapi = crate::nvapi::test_recovery_data(value.device_name.clone());
+        value.stable_topology.as_mut().expect("stable").paths[0].binding =
+            StableOutputBackend::Nvidia {
+                nvapi_display_id: nvapi.display_id.expect("display id"),
+                nvapi_output_id: 1,
+                nvapi_head: 0,
+            };
+        value.nvapi = Some(nvapi);
+        write_atomic(&path, &value).expect("write");
+        let before = std::fs::read(&path).expect("journal");
+        let timing = nvapi_timing_entry();
+        let mut stage = CleanupStage::Pending;
+        // Each stage in turn, as a restore checkpoints them: none fails, and
+        // the journal the agent wrote is never rewritten.
+        while let Some(next) = stage.next() {
+            mark_nvapi_cleanup_stage_in(&path, next, true).expect("nvapi checkpoint");
+            mark_nvapi_timing_cleanup_stage_in(
+                &path,
+                timing.adapter_luid,
+                timing.display_id,
+                next,
+                true,
+            )
+            .expect("timing checkpoint");
+            stage = next;
+        }
+        assert_eq!(stage, CleanupStage::Complete);
+        assert_eq!(std::fs::read(&path).expect("journal"), before);
+        // Outside a privileged replay the same checkpoints are written.
+        mark_nvapi_cleanup_stage_in(&path, CleanupStage::TopologyRestored, false).expect("written");
+        assert_ne!(std::fs::read(&path).expect("journal"), before);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fully_restored_journal_is_removed_and_an_outstanding_one_kept() {
+        let directory = agent_writable_directory("restored");
+        let path = directory.join("display-recovery.json");
+        let mut value = journal();
+        value.advanced_color = vec![advanced_color_entry()];
+        let owner = platform_security::process_user_sid_for_tests();
+        let replay = PrivilegedReplay {
+            bound_account: Some(owner.clone()),
+            console_account: Some(owner),
+        };
+        // Advanced Color still outstanding: kept, untouched.
+        write_atomic(&path, &value).expect("write");
+        remove_preserving_advanced_color_in(&path, Some(&replay), false).expect("kept");
+        assert!(path.exists());
+        // Advanced Color restored in this replay too: removed.
+        remove_preserving_advanced_color_in(&path, Some(&replay), true).expect("removed");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_journal_is_left_where_it_is() {
+        let directory = agent_writable_directory("refused");
+        let path = directory.join("display-recovery.json");
+        // Planted with the directory's own rule: others may write it.
+        std::fs::write(&path, serde_json::to_vec(&journal()).expect("json")).expect("plant");
+        let replay = PrivilegedReplay {
+            bound_account: Some("S-1-5-21-1-2-3-1001".to_owned()),
+            console_account: None,
+        };
+        let refused =
+            remove_preserving_advanced_color_in(&path, Some(&replay), false).expect_err("refused");
+        assert!(refused.contains("refused for the service"), "{refused}");
+        assert!(path.exists(), "a refused journal must never be removed");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_journal_binding_is_an_account_sid_only() {
+        assert!(is_account_sid(
+            "S-1-5-21-1004336348-1177238915-682003330-1001"
+        ));
+        for bad in ["", "S-1-", "S-1-5--1", "S-1-5-x", "alice", "S-1-5-21 1"] {
+            assert!(!is_account_sid(bad), "{bad:?}");
+        }
+    }
+
     fn journal() -> DisplayRecoveryJournal {
-        DisplayRecoveryJournal::new(
-            r"\\.\DISPLAY6".to_string(),
-            1680,
-            1050,
-            59,
-            &[1, 2, 3],
-            &[4, 5],
-            &[6, 7, 8, 9],
-            None,
-        )
-        .with_stable_topology(StableTopologySnapshot {
-            paths: vec![StableOutputIdentity {
-                adapter_stable_id: "pci:test-adapter".to_string(),
-                monitor_device_path: r"\\?\DISPLAY#TEST#UID1".to_string(),
-                adapter_output_index: 0,
-                output_technology: 4,
-                connector_instance: 1,
-                edid_manufacture_id: 1,
-                edid_product_code_id: 2,
-                edid_sha256: Some("0".repeat(64)),
-                binding: StableOutputBackend::WindowsNative,
-            }],
-        })
+        super::test_journal()
     }
 
     #[test]
@@ -1713,6 +2682,59 @@ mod tests {
         let preserved = journal_preserving_advanced_color(value).expect("advanced color retained");
         assert!(preserved.is_advanced_color_only());
         assert_eq!(preserved.advanced_color.len(), 1);
+    }
+
+    #[test]
+    fn a_watchdog_judges_the_journal_at_its_path_by_the_generation_that_armed_it() {
+        use arcen_outputs::display_authority::WatchedJournal;
+        let path = std::env::temp_dir().join(format!(
+            "arcen-display-recovery-generation-test-{}.json",
+            std::process::id()
+        ));
+        remove(&path).unwrap();
+        let mine = session_generation();
+        assert_eq!(watched_journal(&path, Some(mine)), WatchedJournal::Gone);
+
+        let armed = journal();
+        assert_eq!(armed.generation.as_deref(), Some(mine));
+        write_atomic(&path, &armed).unwrap();
+        assert_eq!(watched_journal(&path, Some(mine)), WatchedJournal::Watched);
+        // A watchdog started without a generation proves no journal its
+        // own, this session's included.
+        assert_eq!(watched_journal(&path, None), WatchedJournal::Unproven);
+
+        // The next session replayed this one's journal and armed its own at
+        // the same path: this session's watchdog never takes it for its own.
+        let mut successor = journal();
+        successor.generation = Some("0b7f2c9e-3a51-4d2e-9f1c-5d6e7a8b9c0d".to_string());
+        write_atomic(&path, &successor).unwrap();
+        assert_eq!(
+            watched_journal(&path, Some(mine)),
+            WatchedJournal::Successor
+        );
+        // Read back with its own generation; rewriting it keeps it.
+        mark_mutation_started(&path).unwrap();
+        assert_eq!(
+            read(&path).unwrap().generation,
+            successor.generation,
+            "a rewrite keeps the generation of the session that armed it"
+        );
+
+        // A journal left with only its Advanced Color entries is still its
+        // session's.
+        let mut with_colour = successor.clone();
+        with_colour.advanced_color = vec![advanced_color_entry()];
+        let preserved = journal_preserving_advanced_color(with_colour).unwrap();
+        assert_eq!(preserved.generation, successor.generation);
+
+        // A journal that cannot be read may be the next session's: watched
+        // for, never taken as this session's.
+        std::fs::write(&path, b"{ not a journal").unwrap();
+        let unreadable = watched_journal(&path, Some(mine));
+        assert_eq!(unreadable, WatchedJournal::Unproven);
+        assert!(unreadable.keeps_watching());
+        assert!(!unreadable.is_watched());
+        remove(&path).unwrap();
     }
 
     #[test]

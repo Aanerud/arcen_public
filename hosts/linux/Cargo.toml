@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-linux"
-version = "0.23.2"
+version = "0.24.0"
 edition = "2021"
 description = "Arcen Pier (Linux) — native Rust QUIC control plane, PAM auth, session/display management, and capenc supervision."
 publish.workspace = true
@@ -80,12 +80,12 @@ arcen-input.workspace = true
 arcen-media = { workspace = true, features = ["audio-opus"] }
 arcen-protocol = { path = "../../shared/protocol", default-features = false }
 arcen-identity.workspace = true
-arcen-session.workspace = true
+arcen-session = { workspace = true, features = ["resume-registry"] }
 arcen-telemetry.workspace = true
 arcen-observability = { workspace = true, features = ["support-bundle"] }
 arcen-outputs.workspace = true
 # `issuer`: the shared certificate issuer behind `new-host-cert`.
-arcen-transport = { workspace = true, default-features = false, features = ["issuer", "quic"] }
+arcen-transport = { workspace = true, default-features = false, features = ["issuer", "quic", "session-message"] }
 arcen-usb-bridge.workspace = true
 bytes.workspace = true
 quinn.workspace = true
@@ -111,7 +111,6 @@ tokio = { version = "1", features = ["io-std", "macros", "net", "rt-multi-thread
 tokio-tungstenite = { version = "0.24", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-ring = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Maintained fork of pam-client. The dependency is Linux-only so host protocol,
@@ -148,3 +147,4 @@ xkeysym = { version = "0.2.1", optional = true }
 
 [dev-dependencies]
 rcgen = "=0.14.8"
+tokio = { version = "1", features = ["test-util"] }

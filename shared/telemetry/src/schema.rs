@@ -285,6 +285,32 @@ impl CanonicalRecord {
         self.severity
     }
 
+    /// Returns the canonical sequence.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Replaces the canonical sequence: a runtime validates and builds a
+    /// record first, then numbers it as it routes it.
+    #[must_use]
+    pub fn with_sequence(mut self, sequence: u64) -> Self {
+        self.sequence = sequence;
+        self
+    }
+
+    /// Returns the tracing target.
+    #[must_use]
+    pub const fn target(&self) -> &TelemetryTarget {
+        &self.target
+    }
+
+    /// Returns the validated message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     /// Serializes one canonical JSON record and trailing newline.
     ///
     /// # Errors

@@ -8,10 +8,10 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use arcen_observability::support_bundle::{
-    self as bundle, BundleLimits, LogCandidate, OutputOption, SupportBundleError,
+    self as bundle, LogCandidate, OutputOption, SupportBundleError,
 };
 use arcen_telemetry::{
     redact_json_document_at, BundleComponent, BundleIdentityKind, BundlePath, BundlePseudonymKey,
@@ -58,25 +58,15 @@ pub fn run(options: &SupportBundleOptions) -> Result<SupportBundleResult, String
         )
     })?;
     set_default_directory_permissions(&output_directory, using_default)?;
-    let generated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock precedes the Unix epoch".to_string())?
-        .as_secs();
-    let mut pseudonym_key = BundlePseudonymKey::zeroed();
-    getrandom::getrandom(pseudonym_key.entropy_buffer())
-        .map_err(|_| "generate support-bundle pseudonymization key".to_string())?;
-    let process_id = std::process::id();
     let sources = BundleSources::host(options.include_crash_dumps);
-    let (path, omission_count) = bundle::write_archive(
+    let (path, omission_count) = bundle::write_pier_bundle(
         &output_directory,
-        |suffix| format!("arcen-support-{generated_at}-{process_id}{suffix}.zip"),
-        |file| {
-            let (file, _, omissions) = build_archive(file, generated_at, pseudonym_key, &sources)
-                .map_err(SupportBundleError::Archive)?;
+        |key| getrandom::getrandom(key).is_ok(),
+        |file, generated_at, key| {
+            let (file, _, omissions) = build_archive(file, generated_at, key, &sources)?;
             Ok((file, omissions))
         },
-    )
-    .map_err(bundle::command_error)?;
+    )?;
     Ok(SupportBundleResult {
         path,
         omission_count,
@@ -131,12 +121,7 @@ impl BundleSources {
 }
 
 fn component() -> BundleComponent {
-    BundleComponent {
-        name: "arcen-pier-linux".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        os: "linux".to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-    }
+    BundleComponent::this_build("arcen-pier-linux", env!("CARGO_PKG_VERSION"))
 }
 
 fn build_archive<W: Write + Seek>(
@@ -146,25 +131,10 @@ fn build_archive<W: Write + Seek>(
     sources: &BundleSources,
 ) -> Result<(W, SupportBundleManifest, usize), String> {
     let mut collector = Collector {
-        inner: bundle::Collector::new(
-            writer,
-            component(),
-            generated_at,
-            BundlePseudonymizer::new(pseudonym_key),
-            BundleLimits::PIER,
-        ),
+        inner: bundle::Collector::new_pier(writer, component(), generated_at, pseudonym_key),
         command_count: 0,
     };
-    collector.notice(
-        "config/tls/key",
-        NoticeKind::Omitted,
-        NoticeCode::PrivateKeyExcluded,
-    )?;
-    collector.notice(
-        "config/tls/cert",
-        NoticeKind::Omitted,
-        NoticeCode::CertificateExcluded,
-    )?;
+    collector.note_pier_tls_exclusions()?;
     collector.notice(
         "runtime/sessions",
         NoticeKind::Omitted,
@@ -185,8 +155,8 @@ fn build_archive<W: Write + Seek>(
         NoticeCode::DiagnosticUnavailable,
     )?;
 
-    collect_logs(&mut collector, sources.logs)?;
-    collect_json_config(&mut collector, &sources.pier_config, "config/pier.json")?;
+    collector.collect_pier_logs(log_listing(sources.logs))?;
+    collector.collect_pier_config(&sources.pier_config)?;
     collect_regular_file(
         &mut collector,
         &sources.xorg_config,
@@ -233,68 +203,28 @@ impl<W: Write + Seek> Collector<W> {
         run_bounded_command(program, arguments)
     }
 }
-fn collect_logs<W: Write + Seek>(
-    collector: &mut Collector<W>,
-    logs: LogListing,
-) -> Result<(), String> {
-    let (logs, candidates_truncated, legacy) = match logs() {
-        Ok(result) => result,
+/// This Pier's managed logs as the shared recipe reads them.
+fn log_listing(logs: LogListing) -> Result<bundle::PierLogListing, bundle::LogListingError> {
+    match logs() {
+        Ok((logs, truncated, legacy)) => Ok(bundle::PierLogListing {
+            logs: logs
+                .into_iter()
+                .map(|log| LogCandidate {
+                    path: log.path,
+                    archive_path: log.archive_path,
+                    size_bytes: log.size_bytes,
+                })
+                .collect(),
+            truncated,
+            legacy,
+        }),
         Err(crate::logging::SupportBundleLogError::PermissionDenied) => {
-            collector.notice(
-                "logs",
-                NoticeKind::PermissionDenied,
-                NoticeCode::SourcePermissionDenied,
-            )?;
-            return Ok(());
+            Err(bundle::LogListingError::PermissionDenied)
         }
         Err(crate::logging::SupportBundleLogError::Unavailable) => {
-            collector.notice(
-                "logs",
-                NoticeKind::Unavailable,
-                NoticeCode::SourceUnavailable,
-            )?;
-            return Ok(());
+            Err(bundle::LogListingError::Unavailable)
         }
-    };
-    if legacy {
-        collector.notice("logs", NoticeKind::Advisory, NoticeCode::LegacyLogMode)?;
     }
-    if candidates_truncated {
-        collector.notice("logs", NoticeKind::Truncated, NoticeCode::LogCandidateLimit)?;
-    }
-    let logs: Vec<LogCandidate> = logs
-        .into_iter()
-        .map(|log| LogCandidate {
-            path: log.path,
-            archive_path: log.archive_path,
-            size_bytes: log.size_bytes,
-        })
-        .collect();
-    bundle::collect_canonical_logs(collector, &logs)?;
-    Ok(())
-}
-
-fn collect_json_config<W: Write + Seek>(
-    collector: &mut Collector<W>,
-    source_path: &Path,
-    archive_path: &str,
-) -> Result<(), String> {
-    let archive = BundlePath::new(archive_path).map_err(SupportBundleError::from)?;
-    let Some(mut document) = bundle::read_json_document(collector, source_path, archive_path)?
-    else {
-        return Ok(());
-    };
-    let redactions = bundle::redact_pier_config(&archive, &mut document)?;
-    let bytes = serde_json::to_vec_pretty(&document)
-        .map_err(|error| format!("serialize redacted Linux config: {error}"))?;
-    collector.add_document(
-        archive.as_str(),
-        BundleSource::Configuration,
-        None,
-        &bytes,
-        redactions,
-    )?;
-    Ok(())
 }
 
 fn collect_regular_file<W: Write + Seek>(
@@ -994,6 +924,7 @@ fn read_bounded_multiline(path: &Path, limit: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn desktop_provider_report_states_the_selection_or_the_refusal() {

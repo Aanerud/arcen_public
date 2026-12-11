@@ -6,6 +6,8 @@
   "validation": [
     "shared-session-test",
     "shared-session-clippy",
+    "shared-session-resume-registry-test",
+    "shared-session-resume-registry-clippy",
     "workspace-boundaries"
   ],
   "consumers": [
@@ -94,7 +96,9 @@
         "local_playback",
         "operator_policy",
         "pier_config",
+        "preauth_snapshot",
         "restore_lease",
+        "resume_registry",
         "session_admission",
         "session_handover",
         "session_setup",
@@ -105,12 +109,54 @@
         "x11_seat",
         "zoneinfo"
       ],
+      "features": [
+        "resume-registry"
+      ],
       "production_uses": [
+        {
+          "id": "login-cgroup-proof",
+          "symbol": "LoginCgroup",
+          "reason": "Console process discovery, the joined input's reader classification and the launcher's agent and logind checks place a process in a session by the shared LoginCgroup, the session's own levels read from the cgroup root, never by a suffix a cgroup elsewhere can end with (#713 R3-08)."
+        },
+        {
+          "id": "linux-firmware-identity",
+          "symbol": "firmware_identity_is_physical",
+          "reason": "Whether the host's SMBIOS identity is physical (chassis type, hypervisor and placeholder names) is the shared deskside rule; the Pier only reads the facts."
+        },
+        {
+          "id": "linux-preauth-console-offer",
+          "symbol": "PreauthSnapshot",
+          "reason": "The joined console's live outputs, read before sign-in for the multi-monitor offer, go through the shared pre-auth snapshot: one read at a time shared by every sign-in that arrives meanwhile, a fresh reading reused for 5 s, each sign-in waiting for a new reading within 3 s, then offered the last good reading no older than 60 s or the start-time heads; a read past its own deadline gives its slot back (#714 R3-09)."
+        },
+        {
+          "id": "linux-resume-registry",
+          "gate": 4,
+          "symbol": "resume_registry::ResumeRegistry",
+          "reason": "The Linux Pier's direct-resume authority is the shared registry (#625): one process key and one slot decide who may consume or rotate a grant; the Pier keeps only its socket, owner mailbox and native session."
+        },
+        {
+          "id": "linux-resume-owner-guard",
+          "gate": 4,
+          "symbol": "owner_guard",
+          "reason": "The connection task that owns a registration holds the shared owner guard from the grant on: when it ends without completing its drain (a panic or an abort), the registration is released, so a dead owner never leaves its desktop Draining and refusing every later grant (#799, #654 review)."
+        },
+        {
+          "id": "linux-resume-takeover-route",
+          "gate": 4,
+          "symbol": "with_detached_owner",
+          "reason": "A fresh sign-in of a detached session's own account asks that owner through the shared registry, which offers only a detached entry, never an attached or resuming one (#625 difference 1)."
+        },
         {
           "id": "session-lifecycle",
           "gate": 4,
           "symbol": "SessionLifecycles",
           "reason": "Each Pier reports its session steps to the shared lifecycle, which enforces ordering and readiness evidence the same way on every host."
+        },
+        {
+          "id": "linux-handshake-disclaimer",
+          "gate": 4,
+          "symbol": "handshake_disclaimer",
+          "reason": "While a Deck can resume its held session the auth_request withholds the disclaimer its grant is bound to, and a credential sign-in on that connection is refused, by the same shared rule as every Pier (#625)."
         },
         {
           "id": "linux-finished-login-screen-leftovers",
@@ -201,6 +247,11 @@
           "gate": 4,
           "symbol": "SwitchLedger",
           "reason": "Every Linux console sign-in is decided by the shared ledger before the launcher runs, so the account's own desktop is always joined, another account is refused while a remote client is attached, and a confirmed, graceful sign-out of another account follows the same transaction and exit proof on every Pier."
+        },
+        {
+          "id": "linux-x-authority-entry",
+          "symbol": "xauthority_entry",
+          "reason": "The X authority of every X server the Linux Pier starts (the dedicated session Xorg and the desk probe) is the shared entry, written by the Pier itself into an exclusively created file, so the cookie never appears on a helper's command line (#713 R3-02)."
         }
       ],
       "paths": [
@@ -292,7 +343,8 @@
           "entry_points": [
             "hosts/linux/src/session/launcher.rs",
             "hosts/linux/src/session/lifecycle.rs",
-            "hosts/linux/src/cli.rs"
+            "hosts/linux/src/cli.rs",
+            "hosts/linux/src/session/resume.rs"
           ],
           "build_profiles": [
             "linux-pier"
@@ -558,6 +610,12 @@
           "reason": "Every installer's exit status comes from the shared transaction's finish(), so a Pier that is not running is never reported installed."
         },
         {
+          "id": "uninstall-confirms-stopped",
+          "gate": 4,
+          "symbol": "confirm_stopped_for_uninstall",
+          "reason": "The Linux uninstaller removes no executable, unit, configuration or state until the shared decision proves the service absent or stopped with no main process left; a failed or inconclusive stop refuses with nothing removed (#799 R3-14)."
+        },
+        {
           "id": "install-provider-plan",
           "gate": 4,
           "symbol": "plan_install_provider",
@@ -596,6 +654,7 @@
         "auth_throttle",
         "console_session",
         "credential_check",
+        "credential_route",
         "desktop_provider",
         "direct_reconnect",
         "host_lifecycle",
@@ -620,6 +679,40 @@
           "gate": 4,
           "symbol": "SessionLifecycles",
           "reason": "Each Pier reports its session steps to the shared lifecycle, which enforces ordering and readiness evidence the same way on every host."
+        },
+        {
+          "id": "macos-owner-death-cover",
+          "gate": 4,
+          "symbol": "OwnerDeathCover",
+          "reason": "A user's agent serves an attachment only when the shared cover rule admits what it armed (the lock guard, the attachment record, or both); one nothing would lock if the agent died is refused before the desk is touched (#712 R5-10)."
+        },
+        {
+          "id": "macos-owner-death-required-desk",
+          "gate": 4,
+          "symbol": "lock_after_owner",
+          "reason": "The lock guard and a restarted agent lock a dead agent's session through the shared lock_after_owner with the attachment's WaitingDesk, so the live hand-back's LockWait decides: a privacy.desk = \"required\" desk whose session refuses to lock stays dark until it locks or the console leaves the account (confirmed on consecutive readings, never on one inconclusive reading, R4-01), never given back unlocked after the grace, and the hold is reported once as an error through OwnerGoneHost::held (R3-09). A give-back that leaves a display dark is retried a bounded number of times while the guard still holds its tables (OwnerGoneHost::all_given_back, R4-08)."
+        },
+        {
+          "id": "macos-owner-death-required-record",
+          "gate": 4,
+          "symbol": "desk_sidecar_path",
+          "reason": "The agent records whether the desk was required private when the Deck attached in a desk sidecar beside the attachment record (the record itself stays in the format every earlier agent reads), and a restarted agent recovers through the shared recover_record and WaitingDesk::recovered, so a formerly required desk stays dark until the session locks whatever the configuration reads by then; no sidecar keeps the configured desk, and the sidecar is removed with the record (shared remove_record) (R4-02)."
+        },
+        {
+          "id": "macos-agent-identity-proof",
+          "gate": 4,
+          "symbol": "IdentityProofBook",
+          "reason": "A release-signed macOS service registers an agent socket only after the agent proved the nonce it gave that socket over Mach, from the socket's own account; the shared book binds each nonce to its socket and account and uses it once (#712 R5-06)."
+        },
+        {
+          "id": "macos-display-mirrored-end",
+          "symbol": "DECK_REASON_DISPLAY_MIRRORED",
+          "reason": "A display the Pier created that stays another display's mirror ends the set-up, or the capture start (StreamEnd::DisplayMirrored), with the typed display_mirrored close reason instead of capture_start_failed; the session is still locked behind it (#842)."
+        },
+        {
+          "id": "macos-attached-desk",
+          "symbol": "plan_desk",
+          "reason": "While a Deck's displays are attached the Deck's primary is the main display and every desk display mirrors it, dark or shown as the shared desk privacy plan says, for the login session only; each desk display gets its mirror set back on the hand-back, and after a dead agent only the mirrors it left are undone (left_behind) (#843)."
         }
       ],
       "paths": [
@@ -744,18 +837,63 @@
         "local_playback",
         "operator_policy",
         "pier_config",
+        "preauth_snapshot",
         "restore_lease",
+        "resume_registry",
         "session_admission",
         "session_handover",
         "session_setup",
         "setup_budget"
       ],
+      "features": [
+        "resume-registry"
+      ],
       "production_uses": [
+        {
+          "id": "windows-preauth-output-offer",
+          "symbol": "PreauthSnapshot",
+          "reason": "The physical outputs and the IddCx readiness, read in session 0 before sign-in for the multi-monitor offer, go through the shared pre-auth snapshot: one read at a time on a blocking worker, shared by every sign-in that arrives meanwhile, a fresh reading reused for 5 s, each sign-in waiting for a new reading within 3 s, then offered the last good outputs reading no older than 60 s (never a stale IddCx readiness) or the read-after-sign-in verdict; a read past its own 15 s deadline gives its slot back (#799 R4-08)."
+        },
+        {
+          "id": "windows-firmware-identity",
+          "symbol": "firmware_identity_is_physical",
+          "reason": "Whether the host's SMBIOS identity is physical (chassis type, hypervisor and placeholder names) is the shared deskside rule; the Pier only reads the facts."
+        },
+        {
+          "id": "windows-resume-registry",
+          "gate": 4,
+          "symbol": "resume_registry::ResumeRegistry",
+          "reason": "The Windows Pier's direct-resume authority is the shared registry (#625): one process key and one slot decide who may consume or rotate a grant; the broker keeps only its socket, owner mailbox and native session."
+        },
+        {
+          "id": "windows-lock-fallback-logon",
+          "gate": 4,
+          "symbol": "console_session::exact_logon::LogonReading",
+          "reason": "When a session will not lock, the broker takes it off the console with WTSDisconnectSession, which names it only by its number: it does so only while a fresh read finds the logon it pinned (account and authentication LUID), never another logon or an unreadable owner (#711 R4-05)."
+        },
+        {
+          "id": "windows-resume-owner-guard",
+          "gate": 4,
+          "symbol": "owner_guard",
+          "reason": "The broker task that owns a registration holds the shared owner guard from the grant on: when it ends without completing its drain (a panic or an abort), the registration is released, so a dead owner never leaves its desktop Draining and refusing every later grant (#799, #654 review)."
+        },
+        {
+          "id": "windows-resume-takeover",
+          "gate": 4,
+          "symbol": "retire_detached",
+          "reason": "A fresh sign-in of the held session's own SID and WTS session retires it in one step under the registry lock, from a snapshot a resume reserved meanwhile makes stale (#625 difference 1)."
+        },
         {
           "id": "session-lifecycle",
           "gate": 4,
           "symbol": "SessionLifecycles",
           "reason": "Each Pier reports its session steps to the shared lifecycle, which enforces ordering and readiness evidence the same way on every host."
+        },
+        {
+          "id": "windows-handshake-disclaimer",
+          "gate": 4,
+          "symbol": "handshake_disclaimer",
+          "reason": "While a Deck can resume its held session the auth_request withholds the disclaimer its grant is bound to, and a credential sign-in on that connection is refused, by the same shared rule as every Pier; a resume refused for the locked session's password sign-in shows the disclaimer again (#625)."
         },
         {
           "id": "windows-agent-setup-budget",
@@ -816,6 +954,12 @@
           "gate": 4,
           "symbol": "BridgeRecord",
           "reason": "The secure-desktop bridge replays only the input records the shared validation accepts, and the agent routes input and proves the desk's hold by the shared prompt phase, so a consent prompt reaches the Deck without widening what it may do (issue #449)."
+        },
+        {
+          "id": "windows-owner-death-cover",
+          "gate": 4,
+          "symbol": "OwnerDeathCover",
+          "reason": "The broker serves an attachment only when the shared cover rule admits what it armed (a session guard, an attachment record, or both); one nothing would lock if the broker died is refused before the desk is touched (#711 R4-02)."
         }
       ],
       "paths": [
@@ -993,6 +1137,12 @@
           "gate": 4,
           "symbol": "InstallTransaction",
           "reason": "Every installer's exit status comes from the shared transaction's finish(), so a Pier that is not running is never reported installed."
+        },
+        {
+          "gate": 4,
+          "id": "upgrade-restores-previous-version",
+          "reason": "A failed upgrade puts back every file it replaced and removes the ones it added, in the shared order, before the service is started again, so the Pier that comes back is the version that was serving (#711 R4-11).",
+          "symbol": "restore_previous_version"
         },
         {
           "gate": 4,

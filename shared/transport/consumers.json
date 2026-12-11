@@ -87,15 +87,41 @@
         "quic::config",
         "quic::lane_runtime",
         "quic::session_lanes",
+        "quic::session_message",
         "tls"
       ],
-      "features": ["issuer", "quic"],
+      "features": ["issuer", "quic", "session-message"],
       "production_uses": [
+        {
+          "id": "linux-tls-system-clock",
+          "symbol": "load_on_system_clock",
+          "reason": "The Pier's TLS material is loaded on the operating system's clock by the shared constructor; the Pier supplies only its file-system checks and its component name."
+        },
+        {
+          "id": "host-tls-material-direct",
+          "symbol": "emit_then_result",
+          "reason": "Both Piers serve the shared HostTlsMaterial directly and report a reload through its ordered emit_then_result (#633 F3); no Pier keeps a forwarding TLS lifecycle type."
+        },
         {
           "id": "lane-session",
           "gate": 3,
           "symbol": "accept_session_lanes",
           "reason": "Every role runs on the shared isolated lanes (ADR 0014); audio has its own lane and is never multiplexed onto video."
+        },
+        {
+          "id": "linux-control-lane-end",
+          "symbol": "arcen_transport::quic::message_error_lane_end",
+          "reason": "How the control lane ended before a sign-in answer (a departure, no session record, a lane failure) is the shared classification, read back from the shared session socket's error; the sign-in wait records 1110 or 1101 by it (#632 B3)."
+        },
+        {
+          "id": "linux-session-message-socket",
+          "symbol": "SessionMessageSocket",
+          "reason": "The session code's message stream over the QUIC control lane is the shared adapter; the Pier adds only its log line for a Deck on another transport layout."
+        },
+        {
+          "id": "linux-preauth-end",
+          "symbol": "preauth_end",
+          "reason": "A connection that ends before its client answered the sign-in is SESSION_PREAUTH_END, classified from the QUIC connection's own close (#503); the reference the Windows and macOS Piers follow (#632 B3)."
         },
         {
           "id": "lane-media-writer",
@@ -196,6 +222,16 @@
           "reason": "Every role runs on the shared isolated lanes (ADR 0014); the daemon and serve accept only the lane carrier."
         },
         {
+          "id": "macos-control-lane-end",
+          "symbol": "arcen_transport::quic::control_lane_end",
+          "reason": "The relay notes how the Deck's side ended by the shared classification, so the service records a Deck that did not sign in as the Linux Pier does (#632 B3)."
+        },
+        {
+          "id": "macos-preauth-end",
+          "symbol": "preauth_end",
+          "reason": "The service owns the Deck's QUIC connection, so it records a Deck that left before answering its sign-in from the connection's own close (#632 B3); never from the relay ending alone."
+        },
+        {
           "id": "lane-relay",
           "gate": 3,
           "symbol": "PierLaneRelay",
@@ -271,15 +307,41 @@
         "quic::lane_relay",
         "quic::lane_runtime",
         "quic::session_lanes",
+        "quic::session_message",
         "tls"
       ],
-      "features": ["quic"],
+      "features": ["quic", "session-message"],
       "production_uses": [
+        {
+          "id": "windows-tls-system-clock",
+          "symbol": "load_on_system_clock",
+          "reason": "The Pier's TLS material is loaded on the operating system's clock by the shared constructor; the Pier supplies only its file-system checks and its component name."
+        },
+        {
+          "id": "host-tls-material-direct",
+          "symbol": "emit_then_result",
+          "reason": "Both Piers serve the shared HostTlsMaterial directly and report a reload through its ordered emit_then_result (#633 F3); no Pier keeps a forwarding TLS lifecycle type."
+        },
         {
           "id": "lane-session",
           "gate": 3,
           "symbol": "accept_session_lanes",
           "reason": "Every role runs on the shared isolated lanes (ADR 0014); the broker accepts only the lane carrier."
+        },
+        {
+          "id": "windows-control-lane-end",
+          "symbol": "arcen_transport::quic::message_error_lane_end",
+          "reason": "The broker reads the shared classification of a failed control lane back from the shared session socket's error, so the sign-in read records a departure, a client that sent no session record and a lane failure as the Linux Pier does (#632 B3)."
+        },
+        {
+          "id": "windows-session-message-socket",
+          "symbol": "SessionMessageSocket",
+          "reason": "The broker's message stream over the QUIC control lane is the shared adapter; the Pier adds only its log line for a Deck on another transport layout."
+        },
+        {
+          "id": "windows-preauth-end",
+          "symbol": "preauth_end",
+          "reason": "The broker owns the Deck's QUIC connection and classifies a sign-in read that ended with the connection from its own close (#632 B3), as the Linux Pier does."
         },
         {
           "id": "lane-relay",
@@ -408,6 +470,13 @@
           "owner": "Windows Host"
         }
       ]
+    },
+    {
+      "package": "arcen-session",
+      "dependency_kind": "normal",
+      "contracts": ["crate"],
+      "optional": true,
+      "enabled_by": ["resume-registry"]
     }
   ]
 }

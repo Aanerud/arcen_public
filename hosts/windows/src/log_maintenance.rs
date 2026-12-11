@@ -621,13 +621,7 @@ fn current_epoch_seconds() -> Result<u64, String> {
 }
 
 fn is_broker_archive_name(name: &str) -> bool {
-    let Some(stem) = name
-        .strip_prefix("arcen-pier-")
-        .and_then(|name| name.strip_suffix(".log"))
-    else {
-        return false;
-    };
-    is_epoch_with_optional_suffix(stem)
+    arcen_telemetry::is_pier_log_archive_name(name)
 }
 
 fn is_active_broker_name(name: &str) -> bool {
@@ -635,63 +629,13 @@ fn is_active_broker_name(name: &str) -> bool {
 }
 
 fn is_session_log_name(name: &str) -> bool {
-    let Some(stem) = name
-        .strip_prefix("arcen-session-agent-")
-        .and_then(|name| name.strip_suffix(".log"))
-    else {
-        return false;
-    };
-    if stem.len() < 36
-        || arcen_telemetry::CorrelationId::parse_uuid(stem[..36].to_string()).is_err()
-    {
-        return false;
-    }
-    let remainder = &stem[36..];
-    remainder.is_empty()
-        || remainder
-            .strip_prefix('-')
-            .is_some_and(is_epoch_with_optional_suffix)
-}
-
-fn is_epoch_with_optional_suffix(value: &str) -> bool {
-    let mut pieces = value.split('-');
-    let Some(epoch) = pieces.next() else {
-        return false;
-    };
-    if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    match (pieces.next(), pieces.next()) {
-        (None, None) => true,
-        (Some(suffix), None) => {
-            !suffix.is_empty()
-                && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                && suffix.parse::<u16>().is_ok_and(|suffix| suffix <= 999)
-        }
-        _ => false,
-    }
+    arcen_telemetry::is_session_agent_log_name(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
-
-    #[test]
-    fn only_owned_log_names_are_recognized() {
-        assert!(is_broker_archive_name("arcen-pier-1720000000.log"));
-        assert!(!is_broker_archive_name("arcen-pier.log"));
-        assert!(is_session_log_name(
-            "arcen-session-agent-01234567-89ab-cdef-8123-456789abcdef.log"
-        ));
-        assert!(is_session_log_name(
-            "arcen-session-agent-01234567-89ab-cdef-8123-456789abcdef-1720000000-1.log"
-        ));
-        assert!(!is_session_log_name("arcen-session-agent-private.log"));
-        assert!(!is_broker_archive_name("arcen-pier-private.log"));
-        assert!(!is_session_log_name("Xorg.log"));
-        assert!(!is_session_log_name("customer.log"));
-    }
 
     #[test]
     fn archive_names_have_a_bounded_collision_suffix() {

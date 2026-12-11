@@ -13,11 +13,17 @@
 //! the policy permits is refused rather than truncated, because half a
 //! clipboard silently replacing a whole one loses someone's work.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arcen_media::clipboard::formats::ClipboardPayloadError;
+use arcen_media::clipboard::latest::LatestClipboard;
+use arcen_media::clipboard::relay::{ClipboardItem, ItemError, SharedOutbox};
 use arcen_media::clipboard::{ClipboardFlow, ClipboardKind, ClipboardNegotiation};
 use arcen_protocol::messages::ClipboardContentKind;
 use serde::Serialize;
 
-use crate::clipboard::{ClipboardError, ClipboardPayload, Pasteboard};
+use crate::clipboard::{ClipboardError, ClipboardPayload, LocalRead, Pasteboard};
 
 /// What the clipboard did while a session ran.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -39,21 +45,80 @@ pub struct ClipboardStats {
     /// chosen not to accept.
     pub malformed: u64,
 }
-/// One clipboard transfer this desktop is offering to the client.
+
+impl ClipboardStats {
+    /// Counts one item the shared check refused, as malformed or refused.
+    fn count_refusal(&mut self, error: ItemError) {
+        if error == ItemError::Payload(ClipboardPayloadError::Malformed) {
+            self.malformed += 1;
+        } else {
+            self.refused += 1;
+        }
+    }
+}
+
+/// A client clipboard on its way to the pasteboard thread.
 ///
-/// The framing lives in [`arcen_protocol::ClipboardTransfer`], beside the
-/// reassembly that has to agree with it. Chunk boundaries, offset arithmetic
-/// and the refusal of an empty payload are protocol decisions, not macOS
-/// ones, and a host that reimplements them is a host that can disagree with
-/// the peer that has to put the pieces back together.
-pub type OutgoingClipboard = arcen_protocol::clipboard::ClipboardTransfer;
-type IncomingClipboard = (u64, ClipboardContentKind, Vec<u8>);
-type OutgoingClipboardSlot = std::sync::Arc<
-    std::sync::Mutex<arcen_media::clipboard::latest::LatestClipboard<OutgoingClipboard>>,
->;
-type IncomingClipboardSlot = std::sync::Arc<
-    std::sync::Mutex<arcen_media::clipboard::latest::LatestClipboard<IncomingClipboard>>,
->;
+/// Text is checked whole on the session loop (UTF-8 is a linear scan). An
+/// image passed only the cheap admission there: its full PNG decode (up to
+/// 20 MiB encoded, 64 MiB decoded) runs on the pasteboard thread, never on
+/// the loop that carries video and input. Its bytes are scrubbed on drop.
+pub enum IncomingClipboard {
+    /// Checked whole.
+    Checked(ClipboardItem),
+    /// Admitted by size and policy; the PNG check is still to run.
+    Image {
+        sequence: u64,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    },
+}
+
+impl IncomingClipboard {
+    const fn sequence(&self) -> u64 {
+        match self {
+            Self::Checked(item) => item.sequence(),
+            Self::Image { sequence, .. } => *sequence,
+        }
+    }
+
+    /// The checked item, running the image's full check here (on the
+    /// pasteboard thread).
+    ///
+    /// # Errors
+    ///
+    /// The [`ItemError`] that refused it.
+    pub fn into_item(self, negotiation: ClipboardNegotiation) -> Result<ClipboardItem, ItemError> {
+        match self {
+            Self::Checked(item) => Ok(item),
+            Self::Image {
+                sequence,
+                mut bytes,
+            } => ClipboardItem::checked(
+                negotiation,
+                ClipboardFlow::ClientToHost,
+                sequence,
+                ClipboardKind::ImagePng,
+                std::mem::take(&mut *bytes),
+                false,
+            ),
+        }
+    }
+}
+
+impl std::fmt::Debug for IncomingClipboard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Checked(item) => formatter.debug_tuple("Checked").field(item).finish(),
+            Self::Image { sequence, bytes } => formatter
+                .debug_struct("Image")
+                .field("sequence", sequence)
+                .field("bytes", &bytes.len())
+                .finish(),
+        }
+    }
+}
+
+type IncomingClipboardSlot = Arc<std::sync::Mutex<LatestClipboard<IncomingClipboard>>>;
 
 /// Carries the clipboard for one session.
 pub struct ClipboardSession {
@@ -95,119 +160,104 @@ impl ClipboardSession {
         self.stats
     }
 
-    /// Returns a clipboard transfer when the local pasteboard has changed.
+    /// Returns a checked item when the local pasteboard has changed.
     ///
-    /// Returns `None` when nothing changed, when the direction is not allowed,
-    /// or when the policy refuses the payload.
-    pub fn poll_local(&mut self) -> Option<OutgoingClipboard> {
+    /// Only the kinds this session may send are read, each capped before it
+    /// is copied: an image-only session exports a mixed pasteboard's image
+    /// without reading its text, and a receive-only one reads nothing. A
+    /// payload above the cap is refused, never truncated: half a clipboard
+    /// silently replacing a whole one loses work.
+    pub fn poll_local(&mut self) -> Option<ClipboardItem> {
         if !self.pasteboard.take_changed() {
             return None;
         }
-        let payload = self.pasteboard.read()?;
-        let kind = match payload {
-            ClipboardPayload::Text(_) => ClipboardKind::TextUtf8,
-            ClipboardPayload::ImagePng(_) => ClipboardKind::ImagePng,
-        };
-        if !self.negotiation.allows(ClipboardFlow::HostToClient, kind) {
-            self.stats.refused += 1;
-            return None;
-        }
-        // Refused rather than truncated: half a clipboard silently replacing a
-        // whole one loses work.
-        if self
+        let text = self
             .negotiation
-            .policy()
-            .check_size(ClipboardFlow::HostToClient, kind, payload.size_bytes())
-            .is_err()
-        {
-            self.stats.refused += 1;
+            .allows(ClipboardFlow::HostToClient, ClipboardKind::TextUtf8);
+        let image = self
+            .negotiation
+            .allows(ClipboardFlow::HostToClient, ClipboardKind::ImagePng);
+        if !text && !image {
             return None;
         }
-
-        self.sequence += 1;
-        let (wire_kind, bytes) = match payload {
-            ClipboardPayload::Text(text) => (ClipboardContentKind::TextUtf8, text.into_bytes()),
-            ClipboardPayload::ImagePng(bytes) => (ClipboardContentKind::ImagePng, bytes),
+        let payload =
+            match self
+                .pasteboard
+                .read_permitted(text, image, self.negotiation.policy().max_bytes)
+            {
+                LocalRead::Nothing => return None,
+                LocalRead::TooLarge { .. } => {
+                    self.stats.refused += 1;
+                    return None;
+                }
+                LocalRead::Payload(payload) => payload,
+            };
+        let (kind, bytes) = match payload {
+            ClipboardPayload::Text(text) => (ClipboardKind::TextUtf8, text.into_bytes()),
+            ClipboardPayload::ImagePng(bytes) => (ClipboardKind::ImagePng, bytes),
         };
-        let transfer = OutgoingClipboard::new(self.sequence, wire_kind, bytes).ok()?;
-        self.stats.sent += 1;
-        Some(transfer)
+        let sequence = self.sequence.checked_add(1)?;
+        // The same whole check as every Pier: an outgoing PNG is validated
+        // too, not only an incoming one.
+        match ClipboardItem::checked(
+            self.negotiation,
+            ClipboardFlow::HostToClient,
+            sequence,
+            kind,
+            bytes,
+            false,
+        ) {
+            Ok(item) => {
+                self.sequence = sequence;
+                self.stats.sent += 1;
+                Some(item)
+            }
+            Err(error) => {
+                self.stats.count_refusal(error);
+                None
+            }
+        }
     }
 
-    /// Applies a clipboard the client offered.
+    /// Writes a client's checked clipboard to this desktop.
     ///
     /// # Errors
     ///
     /// Returns [`ClipboardError`] when the pasteboard refuses the write.
-    pub fn apply_remote(
-        &mut self,
-        sequence: u64,
-        kind: ClipboardContentKind,
-        bytes: Vec<u8>,
-    ) -> Result<(), ClipboardError> {
-        // An offer that does not advance is a repeat, and writing it again
+    /// Checks a client clipboard that still needs it (an image's PNG
+    /// decode), on this thread, then writes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClipboardError`] when the pasteboard refuses the write.
+    pub fn accept_remote(&mut self, incoming: IncomingClipboard) -> Result<(), ClipboardError> {
+        match incoming.into_item(self.negotiation) {
+            Ok(item) => self.apply_remote(&item),
+            Err(error) => {
+                self.stats.count_refusal(error);
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes a client's checked clipboard to this desktop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClipboardError`] when the pasteboard refuses the write.
+    pub fn apply_remote(&mut self, item: &ClipboardItem) -> Result<(), ClipboardError> {
+        // An item that does not advance is a repeat, and writing it again
         // would fight with whatever the person has copied since.
-        if sequence <= self.last_seen {
+        if item.sequence() <= self.last_seen {
             self.stats.duplicates += 1;
             return Ok(());
         }
-        let flow_kind = match kind {
-            ClipboardContentKind::TextUtf8 => ClipboardKind::TextUtf8,
-            ClipboardContentKind::ImagePng => ClipboardKind::ImagePng,
-        };
-        if !self
-            .negotiation
-            .allows(ClipboardFlow::ClientToHost, flow_kind)
-        {
-            self.stats.refused += 1;
-            return Ok(());
-        }
-        if self
-            .negotiation
-            .policy()
-            .check_size(ClipboardFlow::ClientToHost, flow_kind, bytes.len())
-            .is_err()
-        {
-            self.stats.refused += 1;
-            return Ok(());
-        }
-
-        let payload = match kind {
-            ClipboardContentKind::TextUtf8 => {
-                // Bytes that are not UTF-8 are malformed, not refused: the
-                // operator did not decide anything here, the client sent
-                // something that is not what it said it was.
-                let Ok(text) = String::from_utf8(bytes) else {
-                    self.stats.malformed += 1;
-                    return Ok(());
-                };
-                ClipboardPayload::Text(text)
-            }
-            ClipboardContentKind::ImagePng => {
-                // Validated before it reaches the pasteboard. Anything within
-                // the size cap used to be written through untouched, so a
-                // client could put arbitrary bytes labelled `image/png` onto
-                // the desktop's pasteboard and every application that reads it
-                // would be decoding attacker-chosen input. The shared
-                // validator checks the structure, the dimensions and the
-                // decoded size, which is the same check the Linux host runs.
-                if arcen_media::clipboard::validate_png(
-                    &bytes,
-                    arcen_media::clipboard::ImageLimits::default(),
-                )
-                .is_err()
-                {
-                    self.stats.malformed += 1;
-                    return Ok(());
-                }
-                ClipboardPayload::ImagePng(bytes)
-            }
-        };
-
-        // `write_owned` records the change as ours, so the next poll does not
-        // send it straight back and start a loop between the two pasteboards.
-        self.pasteboard.write_owned(&payload)?;
-        self.last_seen = sequence;
+        // `write_owned_bytes` records the change as ours, so the next poll
+        // does not send it straight back and start a loop between the two
+        // pasteboards.
+        self.pasteboard
+            .write_owned_bytes(item.kind(), item.bytes())?;
+        self.last_seen = item.sequence();
         self.stats.received += 1;
         Ok(())
     }
@@ -216,15 +266,20 @@ impl ClipboardSession {
 /// A clipboard running on its own thread.
 ///
 /// `NSPasteboard` objects are not `Send`, so the session cannot be held across
-/// an await point. It lives on a thread instead and is reached over channels,
-/// exactly as capture is, which also keeps pasteboard calls off the async
-/// runtime.
+/// an await point. It lives on a thread instead and is reached through the
+/// shared outbox and a newest-wins slot, exactly as capture is, which also
+/// keeps pasteboard calls off the async runtime.
 pub struct ClipboardWorker {
-    /// Transfers the local desktop has produced.
-    pub outgoing: OutgoingClipboardSlot,
+    /// Local copies for the client: the shared outbox, one active transfer
+    /// and one replaceable pending item.
+    pub outgoing: Arc<SharedOutbox>,
+    negotiation: ClipboardNegotiation,
     incoming: IncomingClipboardSlot,
-    stats: std::sync::Arc<std::sync::Mutex<ClipboardStats>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stats: Arc<std::sync::Mutex<ClipboardStats>>,
+    /// Client items the shared check refused before they reached the thread.
+    refused: Arc<AtomicU64>,
+    malformed: Arc<AtomicU64>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<ClipboardWorkerHandle>,
 }
 
@@ -240,56 +295,37 @@ impl ClipboardWorker {
     /// Starts a clipboard thread polling every `poll` interval.
     #[must_use]
     pub fn start(negotiation: ClipboardNegotiation, poll: std::time::Duration) -> Self {
-        // One slot each way, newest wins. These were bounded FIFO channels with
-        // a comment claiming latest-wins, and the two disagreed: a full
-        // `sync_channel` rejects the *newest* item, so under pressure the peer
-        // got the oldest copies and the one the user actually wanted was the
-        // one thrown away.
-        //
-        // Worse, the claim that a dropped offer would be picked up by the next
-        // poll was false. `poll_local` reads through `take_changed`, which
-        // consumes the pasteboard's change counter, so there was no next poll —
-        // the copy was simply lost until the user copied again.
-        //
-        // The slot is shared rather than written here because none of this is
-        // macOS-specific; Linux reached the same design independently in its
-        // own `ClipboardMailbox`.
-        let outgoing = std::sync::Arc::new(std::sync::Mutex::new(
-            arcen_media::clipboard::latest::LatestClipboard::<OutgoingClipboard>::new(),
-        ));
-        let offer_slot = std::sync::Arc::clone(&outgoing);
-        let incoming = std::sync::Arc::new(std::sync::Mutex::new(
-            arcen_media::clipboard::latest::LatestClipboard::<IncomingClipboard>::new(),
-        ));
-        let apply_slot = std::sync::Arc::clone(&incoming);
-        let stats = std::sync::Arc::new(std::sync::Mutex::new(ClipboardStats::default()));
-        let shared = std::sync::Arc::clone(&stats);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&stop);
+        // Newest wins both ways. A bounded FIFO channel rejects the *newest*
+        // item when full, so under pressure the peer got the oldest copies
+        // and lost the one the user wanted; and `poll_local` consumes the
+        // pasteboard's change counter, so a dropped offer is never re-read.
+        let outgoing = Arc::new(SharedOutbox::new());
+        let offer_slot = Arc::clone(&outgoing);
+        let incoming: IncomingClipboardSlot = Arc::default();
+        let apply_slot = Arc::clone(&incoming);
+        let stats = Arc::new(std::sync::Mutex::new(ClipboardStats::default()));
+        let shared = Arc::clone(&stats);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
 
         let handle = ClipboardWorkerHandle::new(std::thread::spawn(move || {
             let Ok(mut session) = ClipboardSession::new(negotiation) else {
                 // No pasteboard in this session; the desktop still streams.
                 return;
             };
-            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            while !flag.load(Ordering::Relaxed) {
                 // Drained every pass: pasteboard reads and writes autorelease
                 // their objects, and a plain thread's implicit pool keeps every
                 // copied payload alive until the session ends.
                 objc2::rc::autoreleasepool(|_| {
                     let pending = apply_slot.lock().map(|mut slot| slot.take());
-                    if let Ok(Some(item)) = pending {
-                        let (sequence, kind, bytes) = item.payload;
-                        let _ = session.apply_remote(sequence, kind, bytes);
+                    if let Ok(Some(slot)) = pending {
+                        let _ = session.accept_remote(slot.payload);
                     }
-                    if let Some(offer) = session.poll_local() {
-                        // Displacing an unread offer is the design working, not
-                        // a failure: the next paste should be the last thing
-                        // copied.
-                        if let Ok(mut slot) = offer_slot.lock() {
-                            let sequence = offer.sequence();
-                            slot.offer(sequence, offer);
-                        }
+                    if let Some(item) = session.poll_local() {
+                        // Displacing an unsent copy is the design working:
+                        // the next paste should be the last thing copied.
+                        let _ = offer_slot.offer(item);
                     }
                     if let Ok(mut current) = shared.lock() {
                         *current = session.stats();
@@ -301,27 +337,102 @@ impl ClipboardWorker {
 
         Self {
             outgoing,
+            negotiation,
             incoming,
             stats,
+            refused: Arc::default(),
+            malformed: Arc::default(),
             stop,
             handle: Some(handle),
         }
     }
 
-    /// Hands a client's clipboard to the thread.
-    pub fn apply_remote(&self, sequence: u64, kind: ClipboardContentKind, bytes: Vec<u8>) {
+    /// The negotiation this clipboard carries, for the cheap admission of a
+    /// client's offer before its reassembly starts.
+    #[must_use]
+    pub const fn negotiation(&self) -> ClipboardNegotiation {
+        self.negotiation
+    }
+
+    /// Hands a client's completed clipboard to the thread. Runs on the
+    /// session loop, so only cheap checks happen here: the negotiated
+    /// direction, kind and size, the truncation rule, the sequence, and a
+    /// text's UTF-8. An image's PNG decode runs on the pasteboard thread
+    /// ([`IncomingClipboard::into_item`]). A refused one is counted and
+    /// dropped here.
+    pub fn apply_remote(
+        &self,
+        sequence: u64,
+        kind: ClipboardContentKind,
+        bytes: Vec<u8>,
+        truncated: bool,
+    ) {
+        let incoming = match self.admit_remote(sequence, kind.into(), bytes, truncated) {
+            Ok(incoming) => incoming,
+            Err(error) => {
+                let counter = if error == ItemError::Payload(ClipboardPayloadError::Malformed) {
+                    &self.malformed
+                } else {
+                    &self.refused
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
         // Never blocks. A stalled pasteboard must not hold up the session loop
         // that is also carrying video and input: a missed paste is an
         // annoyance, a blocked loop is a frozen desktop.
         if let Ok(mut slot) = self.incoming.lock() {
-            slot.offer(sequence, (sequence, kind, bytes));
+            slot.offer(incoming.sequence(), incoming);
         }
     }
 
-    /// Returns the counters as last published by the thread.
+    /// The session-loop half of the whole check: never a PNG decode.
+    fn admit_remote(
+        &self,
+        sequence: u64,
+        kind: ClipboardKind,
+        bytes: Vec<u8>,
+        truncated: bool,
+    ) -> Result<IncomingClipboard, ItemError> {
+        let mut bytes = zeroize::Zeroizing::new(bytes);
+        match kind {
+            ClipboardKind::TextUtf8 => ClipboardItem::checked(
+                self.negotiation,
+                ClipboardFlow::ClientToHost,
+                sequence,
+                kind,
+                std::mem::take(&mut *bytes),
+                truncated,
+            )
+            .map(IncomingClipboard::Checked),
+            ClipboardKind::ImagePng => {
+                if sequence == 0 {
+                    return Err(ItemError::ZeroSequence);
+                }
+                if truncated {
+                    return Err(ItemError::InvalidTruncation);
+                }
+                arcen_media::clipboard::relay::admit_size(
+                    self.negotiation,
+                    ClipboardFlow::ClientToHost,
+                    kind,
+                    bytes.len(),
+                )
+                .map_err(ItemError::Payload)?;
+                Ok(IncomingClipboard::Image { sequence, bytes })
+            }
+        }
+    }
+
+    /// Returns the counters as last published by the thread, with the
+    /// refusals counted before the thread saw them.
     #[must_use]
     pub fn stats(&self) -> ClipboardStats {
-        self.stats.lock().map(|stats| *stats).unwrap_or_default()
+        let mut stats = self.stats.lock().map(|stats| *stats).unwrap_or_default();
+        stats.refused += self.refused.load(Ordering::Relaxed);
+        stats.malformed += self.malformed.load(Ordering::Relaxed);
+        stats
     }
 }
 
@@ -346,7 +457,13 @@ impl ClipboardWorkerHandle {
 
 impl Drop for ClipboardWorker {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        // Close the outbox and drop a waiting client item now, scrubbed,
+        // rather than when the reaper finishes.
+        self.outgoing.close();
+        if let Ok(mut slot) = self.incoming.lock() {
+            slot.clear();
+        }
         if let Some(handle) = self.handle.take() {
             handle.shutdown();
         }
@@ -355,6 +472,9 @@ impl Drop for ClipboardWorker {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use arcen_media::clipboard::{ClipboardDirections, ClipboardPolicy, ClipboardRequest};
+    use arcen_protocol::clipboard::ClipboardWireMessage;
 
     #[test]
     fn bytes_that_are_not_a_png_never_reach_the_pasteboard() {
@@ -375,34 +495,53 @@ mod tests {
         );
     }
 
-    #[test]
-    fn malformed_is_counted_apart_from_refused() {
-        // A payload that is not what it claims to be is a different report
-        // from one the operator chose not to accept. Folding them together
-        // made a broken client look like a policy decision.
-        let mut stats = ClipboardStats::default();
-        stats.malformed += 1;
-        assert_eq!(stats.malformed, 1);
-        assert_eq!(stats.refused, 0);
-    }
-    /// A negotiation where both ends allow everything, for tests that are
-    /// exercising the pasteboard rather than the policy intersection.
-    fn everything_allowed() -> ClipboardNegotiation {
+    fn negotiation(text: ClipboardDirections, image: ClipboardDirections) -> ClipboardNegotiation {
         ClipboardNegotiation::resolve(
             ClipboardPolicy::default(),
             true,
-            arcen_media::clipboard::ClipboardRequest {
+            ClipboardRequest {
                 protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
-                text: arcen_media::clipboard::ClipboardDirections::both(),
-                image: arcen_media::clipboard::ClipboardDirections::both(),
+                text,
+                image,
             },
         )
-        .expect("an unrestricted negotiation")
+        .expect("a negotiation that carries something")
     }
 
-    use super::*;
-    use arcen_media::clipboard::ClipboardPolicy;
-    use arcen_protocol::CHUNK_BYTES;
+    /// A negotiation where both ends allow everything, for tests that are
+    /// exercising the pasteboard rather than the policy intersection.
+    fn everything_allowed() -> ClipboardNegotiation {
+        negotiation(ClipboardDirections::both(), ClipboardDirections::both())
+    }
+
+    fn item(sequence: u64, text: &str) -> ClipboardItem {
+        ClipboardItem::checked(
+            everything_allowed(),
+            ClipboardFlow::ClientToHost,
+            sequence,
+            ClipboardKind::TextUtf8,
+            text.as_bytes().to_vec(),
+            false,
+        )
+        .expect("a valid item")
+    }
+
+    /// A worker whose thread never touches a pasteboard, for the checks
+    /// that happen before an item reaches the thread.
+    fn idle_worker(stop: Arc<std::sync::atomic::AtomicBool>) -> ClipboardWorker {
+        ClipboardWorker {
+            outgoing: Arc::new(SharedOutbox::new()),
+            negotiation: everything_allowed(),
+            incoming: Arc::default(),
+            stats: Arc::new(std::sync::Mutex::new(ClipboardStats::default())),
+            refused: Arc::default(),
+            malformed: Arc::default(),
+            stop,
+            handle: Some(ClipboardWorkerHandle::new(std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }))),
+        }
+    }
 
     /// There is one system pasteboard, and these tests write to it. Running
     /// them in parallel lets one test read another's clipboard, which looks
@@ -415,34 +554,21 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn session() -> Option<ClipboardSession> {
+    fn session(negotiation: ClipboardNegotiation) -> Option<ClipboardSession> {
         if !crate::desktop_tests_allowed() {
             return None;
         }
-        ClipboardSession::new(everything_allowed()).ok()
+        ClipboardSession::new(negotiation).ok()
     }
 
     #[test]
     fn dropping_worker_signals_stop_without_waiting_for_native_exit() {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker = ClipboardWorker {
-            outgoing: std::sync::Arc::new(std::sync::Mutex::new(
-                arcen_media::clipboard::latest::LatestClipboard::<OutgoingClipboard>::new(),
-            )),
-            incoming: std::sync::Arc::new(std::sync::Mutex::new(
-                arcen_media::clipboard::latest::LatestClipboard::<IncomingClipboard>::new(),
-            )),
-            stats: std::sync::Arc::new(std::sync::Mutex::new(ClipboardStats::default())),
-            stop: std::sync::Arc::clone(&stop),
-            handle: Some(ClipboardWorkerHandle::new(std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }))),
-        };
-
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = idle_worker(Arc::clone(&stop));
         let started = std::time::Instant::now();
         drop(worker);
 
-        assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(stop.load(Ordering::Relaxed));
         assert!(
             started.elapsed() < std::time::Duration::from_millis(100),
             "Drop must not wait for a pasteboard call that ignores cancellation"
@@ -450,18 +576,66 @@ mod tests {
     }
 
     #[test]
+    fn a_client_item_is_checked_before_it_reaches_the_pasteboard_thread() {
+        let worker = idle_worker(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        // Not UTF-8: malformed. The operator decided nothing here; the
+        // client sent bytes that are not what they were labelled as.
+        worker.apply_remote(1, ClipboardContentKind::TextUtf8, vec![0xff, 0xfe], false);
+        // Above the cap: refused, never truncated.
+        let huge = vec![b'x'; ClipboardPolicy::default().max_bytes + 1];
+        worker.apply_remote(2, ClipboardContentKind::ImagePng, huge, false);
+        // An image may not be marked cut short.
+        worker.apply_remote(3, ClipboardContentKind::ImagePng, b"x".to_vec(), true);
+        let stats = worker.stats();
+        assert_eq!((stats.malformed, stats.refused, stats.received), (1, 2, 0));
+        assert!(!worker.incoming.lock().unwrap().is_pending());
+
+        worker.apply_remote(4, ClipboardContentKind::TextUtf8, b"ok".to_vec(), true);
+        let pending = worker.incoming.lock().unwrap().take().unwrap().payload;
+        let IncomingClipboard::Checked(item) = pending else {
+            panic!("text is checked whole on the loop");
+        };
+        assert_eq!(item.bytes(), b"ok");
+        assert!(item.truncated());
+        // An older sequence after a newer one is refused by the slot.
+        worker.apply_remote(4, ClipboardContentKind::TextUtf8, b"again".to_vec(), false);
+        assert!(!worker.incoming.lock().unwrap().is_pending());
+    }
+
+    #[test]
+    fn an_image_is_decoded_on_the_pasteboard_thread_not_the_session_loop() {
+        // The session loop carries video and input: a PNG decode (up to
+        // 64 MiB) must not run there. Bytes that are no PNG pass the loop's
+        // cheap admission and are refused only by the thread's whole check.
+        let worker = idle_worker(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        worker.apply_remote(5, ClipboardContentKind::ImagePng, b"no png".to_vec(), false);
+        assert_eq!(worker.stats(), ClipboardStats::default(), "nothing decoded");
+        let pending = worker.incoming.lock().unwrap().take().unwrap().payload;
+        assert!(matches!(
+            pending,
+            IncomingClipboard::Image { sequence: 5, .. }
+        ));
+        assert!(
+            !format!("{pending:?}").contains("110, 111"),
+            "no payload in Debug"
+        );
+        assert_eq!(
+            pending
+                .into_item(everything_allowed())
+                .map(|item| item.sequence()),
+            Err(ItemError::Payload(ClipboardPayloadError::Malformed))
+        );
+    }
+
+    #[test]
     fn an_injected_clipboard_is_not_sent_straight_back() {
         let _exclusive = exclusive();
         // Otherwise the two pasteboards trade the same text forever.
-        let Some(mut session) = session() else {
+        let Some(mut session) = session(everything_allowed()) else {
             return;
         };
         session
-            .apply_remote(
-                1,
-                ClipboardContentKind::TextUtf8,
-                b"from the client".to_vec(),
-            )
+            .apply_remote(&item(1, "from the client"))
             .expect("apply");
         assert_eq!(session.stats().received, 1);
         assert!(
@@ -473,76 +647,39 @@ mod tests {
     #[test]
     fn a_repeated_offer_is_ignored() {
         let _exclusive = exclusive();
-        let Some(mut session) = session() else {
+        let Some(mut session) = session(everything_allowed()) else {
             return;
         };
-        session
-            .apply_remote(5, ClipboardContentKind::TextUtf8, b"first".to_vec())
-            .expect("apply");
-        session
-            .apply_remote(5, ClipboardContentKind::TextUtf8, b"again".to_vec())
-            .expect("repeat");
-        session
-            .apply_remote(4, ClipboardContentKind::TextUtf8, b"stale".to_vec())
-            .expect("stale");
+        session.apply_remote(&item(5, "first")).expect("apply");
+        session.apply_remote(&item(5, "again")).expect("repeat");
+        session.apply_remote(&item(4, "stale")).expect("stale");
         assert_eq!(session.stats().received, 1);
         assert_eq!(session.stats().duplicates, 2);
     }
 
     #[test]
-    fn text_that_is_not_utf8_is_counted_malformed_rather_than_refused() {
+    fn only_the_permitted_kind_is_read_from_the_pasteboard() {
         let _exclusive = exclusive();
-        let Some(mut session) = session() else {
+        // Images only: the text on the pasteboard is never read, so nothing
+        // is offered and nothing is counted as refused.
+        let Some(mut session) = session(negotiation(
+            ClipboardDirections::default(),
+            ClipboardDirections::both(),
+        )) else {
             return;
         };
-        session
-            .apply_remote(1, ClipboardContentKind::TextUtf8, vec![0xff, 0xfe, 0xfd])
-            .expect("no panic");
-        assert_eq!(session.stats().received, 0);
-        // Not `refused`: the operator decided nothing here. The client sent
-        // bytes that are not the content type they were labelled as, which is
-        // a different report from a policy decision about something
-        // well-formed.
-        assert_eq!(session.stats().malformed, 1);
-        assert_eq!(session.stats().refused, 0);
-    }
-
-    #[test]
-    fn an_image_that_is_not_a_png_is_counted_malformed() {
-        let _exclusive = exclusive();
-        let Some(mut session) = session() else {
-            return;
-        };
-        session
-            .apply_remote(
-                1,
-                ClipboardContentKind::ImagePng,
-                b"definitely not a png".to_vec(),
-            )
-            .expect("no panic");
-        assert_eq!(session.stats().received, 0);
-        assert_eq!(session.stats().malformed, 1);
-    }
-
-    #[test]
-    fn an_oversized_payload_is_refused_rather_than_truncated() {
-        let _exclusive = exclusive();
-        // Half a clipboard silently replacing a whole one loses work.
-        let Some(mut session) = session() else {
-            return;
-        };
-        let huge = vec![b'x'; arcen_media::clipboard::HARD_MAX_CLIPBOARD_BYTES + 1];
-        session
-            .apply_remote(1, ClipboardContentKind::TextUtf8, huge)
-            .expect("no panic");
-        assert_eq!(session.stats().received, 0);
-        assert_eq!(session.stats().refused, 1);
+        Pasteboard::general()
+            .expect("pasteboard")
+            .write(&ClipboardPayload::Text("secret text".to_owned()))
+            .expect("write");
+        assert!(session.poll_local().is_none());
+        assert_eq!(session.stats(), ClipboardStats::default());
     }
 
     #[test]
     fn a_local_copy_becomes_an_offer_the_client_can_read() {
         let _exclusive = exclusive();
-        let Some(mut session) = session() else {
+        let Some(mut session) = session(everything_allowed()) else {
             return;
         };
         // Write through the adapter directly so it registers as a local copy
@@ -552,63 +689,33 @@ mod tests {
             .write(&ClipboardPayload::Text("copied locally".to_owned()))
             .expect("write");
 
-        let Some(transfer) = session.poll_local() else {
+        let Some(item) = session.poll_local() else {
             panic!("a local copy must produce an offer");
         };
-        let offer = serde_json::to_string(&transfer.offer()).expect("serialize");
-        let parsed: serde_json::Value = serde_json::from_str(&offer).expect("json");
-        assert_eq!(parsed["type"], arcen_protocol::messages::CLIPBOARD_DATA);
-        assert_eq!(parsed["size_bytes"], transfer.bytes().len());
-        assert_eq!(transfer.bytes(), b"copied locally");
+        assert_eq!(item.bytes(), b"copied locally");
         assert_eq!(session.stats().sent, 1);
+        let sequence = item.sequence();
+        let mut cursor = item.into_cursor();
+        let Some(Ok(ClipboardWireMessage::Offer(offer))) = cursor.next_message() else {
+            panic!("offer first");
+        };
+        assert_eq!(offer.size_bytes, 14);
 
         // The bytes must leave as framed chunks, not bare. A Deck checks the
         // first byte against `FrameType::Clipboard` and ignores anything else,
         // so an unframed payload is silently dropped on arrival.
-        let chunks = transfer.chunks().expect("chunks");
-        assert_eq!(chunks.len(), 1, "a small payload is one chunk");
+        let Some(Ok(ClipboardWireMessage::Chunk(chunk))) = cursor.next_message() else {
+            panic!("then one chunk");
+        };
         assert_eq!(
-            chunks[0].first().copied(),
+            chunk.first().copied(),
             Some(arcen_protocol::FrameType::Clipboard as u8),
         );
         let (header, payload) =
-            arcen_protocol::decode_clipboard_chunk(&chunks[0]).expect("decodable by the client");
-        assert_eq!(header.sequence, transfer.sequence());
-        assert_eq!(header.total_size as usize, transfer.bytes().len());
+            arcen_protocol::decode_clipboard_chunk(&chunk).expect("decodable by the client");
+        assert_eq!(header.sequence, sequence);
         assert_eq!(header.offset, 0);
         assert_eq!(payload, b"copied locally");
-    }
-
-    #[test]
-    fn a_payload_larger_than_one_chunk_is_split_contiguously() {
-        // The reassembler on the other side requires contiguous, increasing
-        // offsets and refuses anything else, so this is the property that
-        // decides whether a large paste arrives at all.
-        let bytes = vec![b'x'; CHUNK_BYTES + 512];
-        let transfer = OutgoingClipboard::new(7, ClipboardContentKind::TextUtf8, bytes.clone())
-            .expect("transfer");
-        let chunks = transfer.chunks().expect("chunks");
-        assert_eq!(chunks.len(), 2);
-
-        let mut expected_offset = 0usize;
-        let mut reassembled = Vec::new();
-        for chunk in &chunks {
-            let (header, payload) = arcen_protocol::decode_clipboard_chunk(chunk).expect("decode");
-            assert_eq!(header.sequence, 7);
-            assert_eq!(header.offset as usize, expected_offset);
-            assert_eq!(header.total_size as usize, bytes.len());
-            expected_offset += payload.len();
-            reassembled.extend_from_slice(payload);
-        }
-        assert_eq!(reassembled, bytes);
-    }
-
-    #[test]
-    fn an_empty_pasteboard_read_is_never_offered() {
-        // The shared encoder rejects a zero total size, so an empty clipboard
-        // has no valid wire form at all. Constructing the transfer is what
-        // refuses it, which is why `poll_local` can only ever hand back
-        // something that is actually sendable.
-        assert!(OutgoingClipboard::new(1, ClipboardContentKind::TextUtf8, Vec::new()).is_err());
+        assert!(cursor.next_message().is_none());
     }
 }

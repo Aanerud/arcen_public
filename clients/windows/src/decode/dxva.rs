@@ -178,14 +178,50 @@ const _: () = assert!(size_of::<SliceShort>() == 10);
 const _: () = assert!(size_of::<PicParamsH264>() == 1040);
 const _: () = assert!(size_of::<QmatrixH264>() == 224);
 
-/// The bytes of a plain-old-data DXVA structure.
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A DXVA structure whose every byte is initialised: one of the
+/// `repr(C, packed)` integer-only layouts above, and nothing else. Sealed, so
+/// a caller cannot hand [`bytes_of`] a type with padding (#718 R6-10).
+pub trait DxvaBuffer: sealed::Sealed + Copy {}
+
+macro_rules! dxva_buffer {
+    ($($kind:ty),+ $(,)?) => {
+        $(
+            impl sealed::Sealed for $kind {}
+            impl DxvaBuffer for $kind {}
+            const _: () = assert!(align_of::<$kind>() == 1);
+        )+
+    };
+}
+
+dxva_buffer!(
+    PicParamsHevc,
+    PicParamsHevcRangeExt,
+    QmatrixHevc,
+    SliceShort,
+    PicParamsH264,
+    QmatrixH264,
+);
+
+/// The bytes of a DXVA structure.
 #[must_use]
-pub fn bytes_of<T: Copy>(value: &T) -> &[u8] {
-    // SAFETY: every type passed here is a `repr(C, packed)` struct of
-    // integers and integer arrays: no padding, no invalid byte patterns.
+pub fn bytes_of<T: DxvaBuffer>(value: &T) -> &[u8] {
+    slice_bytes_of(std::slice::from_ref(value))
+}
+
+/// The bytes of a contiguous array of DXVA structures, without a copy.
+#[must_use]
+pub fn slice_bytes_of<T: DxvaBuffer>(values: &[T]) -> &[u8] {
+    // SAFETY: `DxvaBuffer` is implemented only for the packed (alignment 1,
+    // asserted) integer-only structures above, so the array has no padding
+    // inside or between elements and every byte is initialised; the result
+    // borrows `values` for its whole length.
     #[allow(unsafe_code)]
     unsafe {
-        std::slice::from_raw_parts(std::ptr::from_ref(value).cast::<u8>(), size_of::<T>())
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values))
     }
 }
 
@@ -461,32 +497,37 @@ impl Bitstream {
     #[must_use]
     pub fn assemble<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut bitstream = Self::default();
+        bitstream.assemble_into(nals);
+        bitstream
+    }
+
+    /// Assembles the slices `nals` in place of the previous picture's,
+    /// keeping the buffers' capacity so a steady stream allocates nothing.
+    pub fn assemble_into<'a>(&mut self, nals: impl IntoIterator<Item = &'a [u8]>) {
+        self.data.clear();
+        self.slices.clear();
         for nal in nals {
-            let start = u32::try_from(bitstream.data.len()).unwrap_or(u32::MAX);
-            bitstream.data.extend_from_slice(&[0, 0, 1]);
-            bitstream.data.extend_from_slice(nal);
-            bitstream.slices.push(SliceShort {
+            let start = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
+            self.data.extend_from_slice(&[0, 0, 1]);
+            self.data.extend_from_slice(nal);
+            self.slices.push(SliceShort {
                 BSNALunitDataLocation: start,
                 SliceBytesInBuffer: u32::try_from(nal.len() + 3).unwrap_or(u32::MAX),
                 wBadSliceChopping: 0,
             });
         }
-        let padding = (128 - bitstream.data.len() % 128) % 128;
-        bitstream.data.resize(bitstream.data.len() + padding, 0);
-        if let Some(last) = bitstream.slices.last_mut() {
+        let padding = (128 - self.data.len() % 128) % 128;
+        self.data.resize(self.data.len() + padding, 0);
+        if let Some(last) = self.slices.last_mut() {
             let size = last.SliceBytesInBuffer;
             last.SliceBytesInBuffer = size + u32::try_from(padding).unwrap_or(0);
         }
-        bitstream
     }
 
-    /// The slice descriptors as bytes.
+    /// The slice descriptors as the driver reads them, without a copy.
     #[must_use]
-    pub fn slice_bytes(&self) -> Vec<u8> {
-        self.slices
-            .iter()
-            .flat_map(|slice| bytes_of(slice).to_vec())
-            .collect()
+    pub fn slice_bytes(&self) -> &[u8] {
+        slice_bytes_of(&self.slices)
     }
 }
 
@@ -584,5 +625,20 @@ mod tests {
         assert_eq!(location, 10);
         assert_eq!(size, 128 - 10);
         assert_eq!(bitstream.slice_bytes().len(), 20);
+        assert_eq!(&bitstream.slice_bytes()[10..14], &10_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_reused_bitstream_matches_a_fresh_one_and_keeps_its_capacity() {
+        let large: &[u8] = &[0x26; 300];
+        let small: &[u8] = &[0x02, 0x01, 0xd0];
+        let mut reused = Bitstream::assemble([large, large]);
+        let (data, slices) = (reused.data.capacity(), reused.slices.capacity());
+        reused.assemble_into([small]);
+        let fresh = Bitstream::assemble([small]);
+        assert_eq!(reused.data, fresh.data);
+        assert_eq!(reused.slice_bytes(), fresh.slice_bytes());
+        assert_eq!(reused.data.capacity(), data);
+        assert_eq!(reused.slices.capacity(), slices);
     }
 }

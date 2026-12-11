@@ -511,7 +511,8 @@ fn stop(owned: &mut Owned, shared: &Shared) {
 
 /// Blocks until a frame or a re-present waits in the slot (`true`) or the
 /// thread is stopped (`false`, after [`stop`]). Presented fences are
-/// reported meanwhile.
+/// reported meanwhile; with none outstanding the thread sleeps until
+/// signalled.
 fn wait_for_work(owned: &mut Owned, shared: &Shared) -> bool {
     let mut slot = lock(&shared.slot);
     loop {
@@ -522,6 +523,15 @@ fn wait_for_work(owned: &mut Owned, shared: &Shared) -> bool {
         }
         if slot.frame.is_some() || slot.represent {
             return true;
+        }
+        if owned.composer.in_flight() == 0 {
+            // Nothing to report: sleep until a frame, a re-present or a stop
+            // is signalled, rather than waking to poll (#718 R6-08).
+            slot = shared
+                .wake
+                .wait(slot)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
         }
         let (guard, _) = shared
             .wake

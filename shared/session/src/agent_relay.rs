@@ -26,8 +26,9 @@
 use arcen_telemetry::PathSignal;
 use serde::{Deserialize, Serialize};
 
-/// Version of the exchange described in this module.
-pub const AGENT_RELAY_VERSION: u16 = 1;
+/// Version of the exchange described in this module. Version 2 adds the
+/// identity proof ([`ServiceMessage::ProveIdentity`], #712 R5-06).
+pub const AGENT_RELAY_VERSION: u16 = 2;
 
 /// Longest control line either side may send, newline included.
 ///
@@ -107,6 +108,14 @@ pub enum ServiceMessage {
         /// This session's id, which the agent's audio side channel names.
         #[serde(default)]
         session: u64,
+        /// The service checks this Deck's password itself and strips it
+        /// from the `auth_response` it relays: the agent admits the sign-in
+        /// only with an [`Self::AuthGranted`] answering its own
+        /// [`AgentMessage::GrantChallenge`], and never checks a password.
+        /// Absent (old services, and every login window's agent): the agent
+        /// checks the password it is relayed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checks_sign_in: bool,
     },
     /// Live transport signal forwarded by a split service to its desktop agent.
     /// Old agents never see this before they have accepted an attachment; old
@@ -162,6 +171,27 @@ pub enum ServiceMessage {
         /// Why, in words an operator can act on.
         reason: String,
     },
+    /// Sent after the registration line when the service requires agents to
+    /// prove who they are: the agent sends `nonce` back to the service over
+    /// a channel the kernel ties to the sending process (on macOS a Mach
+    /// message, whose audit trailer the service checks against the Agent
+    /// Helper's signing requirement), and the service answers
+    /// [`Self::Registered`] once the proof for this socket arrived
+    /// ([`IdentityProofBook`]). A socket's peer credentials name only its
+    /// last user, which a forked holder of the socket can change.
+    ProveIdentity {
+        /// [`IdentityNonce::to_hex`] of this socket's nonce.
+        nonce: String,
+    },
+    /// The answer to [`AgentMessage::GrantChallenge`], on the attached
+    /// Deck's stream: the service proved the Deck's password for the
+    /// agent's own account (an attachment with `checks_sign_in`), and this
+    /// grant stands in for the credential
+    /// ([`crate::credential_route::GrantChallenges::admit`]).
+    AuthGranted {
+        /// The grant.
+        grant: crate::credential_route::AuthGrant,
+    },
     /// The answer to [`AgentMessage::IncumbentCheck`], on the asking
     /// Deck's stream before its `auth_result`: what the service's transport
     /// proved about the Deck of the relayed session `carrier`. A silent one
@@ -177,7 +207,7 @@ pub enum ServiceMessage {
 
 impl ServiceMessage {
     /// Every `type` this enum is tagged with.
-    pub const TYPES: [&'static str; 8] = [
+    pub const TYPES: [&'static str; 10] = [
         "registered",
         "attach",
         "path_signal",
@@ -186,6 +216,8 @@ impl ServiceMessage {
         "hold_sign_in",
         "refused",
         "incumbent_proof",
+        "prove_identity",
+        "auth_granted",
     ];
 
     /// Whether a message `type` belongs to the service's own vocabulary to its
@@ -245,6 +277,181 @@ pub enum AgentMessage {
         /// The relayed session whose Deck holds the slot.
         carrier: u64,
     },
+    /// Sent on an attached Deck's stream after the credential-free
+    /// `auth_response` of an attachment with `checks_sign_in`, to the
+    /// service only: the challenge the service's
+    /// [`ServiceMessage::AuthGranted`] must answer. A fresh nonce for each
+    /// sign-in, issued into the agent's own
+    /// [`crate::credential_route::GrantChallenges`], so a grant is bound
+    /// to this attachment and read on the agent's clock.
+    GrantChallenge {
+        /// [`IdentityNonce::to_hex`] of the challenge.
+        nonce: String,
+    },
+}
+
+impl AgentMessage {
+    /// The `type` of [`Self::SwitchCandidate`].
+    pub const SWITCH_CANDIDATE: &'static str = "switch_candidate";
+}
+
+/// What an agent's message before the attachment claims about the Deck's
+/// sign-in. A relay decodes it by the message's `type` and fields as the
+/// Deck reads them, never by matching raw text: a type written with JSON
+/// escapes is the same message to the Deck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSignInClaim {
+    /// An `auth_result` that accepts the sign-in.
+    Accepted,
+    /// An [`AgentMessage::SwitchCandidate`]: the Deck's password proved
+    /// another account than the agent's.
+    SwitchCandidate,
+    /// Not a plain object: readers disagree about its type, so the relay can
+    /// neither judge it nor forward it.
+    Ambiguous,
+    /// An `auth_result` the Deck cannot read (the protocol's
+    /// `read_auth_result`): never forwarded as something else.
+    Malformed,
+    /// Anything else: a refusal, a prompt, liveness.
+    Other,
+}
+
+/// Why the service ends a Deck's relay over its sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInRefusal {
+    /// The Deck sent another `auth_response` on a connection that already
+    /// answered once.
+    SecondAnswer,
+    /// The Deck sent an `auth_response` after its attachment: the sign-in
+    /// is over, whether or not it answered before.
+    AnswerAfterAttachment,
+    /// The agent accepted a sign-in, or proposed a change of account,
+    /// before the Deck answered on this connection.
+    UnansweredClaim,
+    /// The agent accepted a sign-in the service checks and did not grant.
+    UngrantedAcceptance,
+    /// The agent proposed a change of account where only the service's own
+    /// check may.
+    UnprovedSwitch,
+    /// The agent sent a message whose type readers disagree about.
+    AmbiguousMessage,
+    /// The agent sent an `auth_result` the Deck cannot read.
+    MalformedResult,
+}
+
+impl SignInRefusal {
+    /// In words for the service's log.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::SecondAnswer => "the Deck sent a second auth_response on one connection",
+            Self::AnswerAfterAttachment => "the Deck sent an auth_response after its attachment",
+            Self::UnansweredClaim => "the agent claimed a sign-in result before the Deck answered",
+            Self::UngrantedAcceptance => "the agent accepted a sign-in the service did not grant",
+            Self::UnprovedSwitch => {
+                "the agent proposed a change of account the service did not prove"
+            }
+            Self::AmbiguousMessage => "the agent sent a message whose type is ambiguous",
+            Self::MalformedResult => "the agent sent an auth_result the Deck cannot read",
+        }
+    }
+}
+
+impl std::fmt::Display for SignInRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+/// The service's admission of one Deck connection's sign-in, across every
+/// relay pass on it (a replayed sign-in after a change of account is the
+/// same connection).
+///
+/// - The Deck answers once, before its attachment: every `auth_response`
+///   after the first, and every one after the attachment (the first
+///   included), ends the relay unforwarded.
+/// - An agent accepts a sign-in, or proposes a change of account, only
+///   after the Deck answered on this connection.
+/// - With the service checking the sign-in ([`ServiceMessage::Attach`]
+///   `checks_sign_in`), an agent's acceptance counts only after the service
+///   issued this attachment's [`ServiceMessage::AuthGranted`], and a change
+///   of account is the service's to propose, never the agent's.
+/// - A message whose type readers disagree about, or an `auth_result` the
+///   Deck cannot read, is never judged or forwarded before the attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "four independent facts")]
+pub struct ConnectionSignIn {
+    checks_sign_in: bool,
+    answered: bool,
+    granted: bool,
+    attached: bool,
+}
+
+impl ConnectionSignIn {
+    /// One relay pass: `checks_sign_in` when the service checks the
+    /// password, `answered` when the Deck already answered on this
+    /// connection (a replayed sign-in).
+    #[must_use]
+    pub const fn new(checks_sign_in: bool, answered: bool) -> Self {
+        Self {
+            checks_sign_in,
+            answered,
+            granted: false,
+            attached: false,
+        }
+    }
+
+    /// The Deck sent an `auth_response`: admitted only as the first on this
+    /// connection, before its attachment.
+    ///
+    /// # Errors
+    ///
+    /// [`SignInRefusal::AnswerAfterAttachment`] for any once the Deck is
+    /// attached, [`SignInRefusal::SecondAnswer`] for every later one before.
+    pub fn deck_answer(&mut self) -> Result<(), SignInRefusal> {
+        if self.attached {
+            return Err(SignInRefusal::AnswerAfterAttachment);
+        }
+        if self.answered {
+            return Err(SignInRefusal::SecondAnswer);
+        }
+        self.answered = true;
+        Ok(())
+    }
+
+    /// The Deck was granted its lanes: the sign-in is over.
+    pub fn attach(&mut self) {
+        self.attached = true;
+    }
+
+    /// The service issued this attachment's grant to its agent.
+    pub fn grant_issued(&mut self) {
+        self.granted = true;
+    }
+
+    /// Whether an agent's `claim` before the attachment may stand.
+    ///
+    /// # Errors
+    ///
+    /// Why the relay must end instead of acting on it or forwarding it.
+    pub const fn agent_claim(&self, claim: AgentSignInClaim) -> Result<(), SignInRefusal> {
+        match claim {
+            AgentSignInClaim::Ambiguous => Err(SignInRefusal::AmbiguousMessage),
+            AgentSignInClaim::Malformed => Err(SignInRefusal::MalformedResult),
+            AgentSignInClaim::Accepted if self.checks_sign_in && !self.granted => {
+                Err(SignInRefusal::UngrantedAcceptance)
+            }
+            AgentSignInClaim::SwitchCandidate if self.checks_sign_in => {
+                Err(SignInRefusal::UnprovedSwitch)
+            }
+            AgentSignInClaim::Accepted | AgentSignInClaim::SwitchCandidate if !self.answered => {
+                Err(SignInRefusal::UnansweredClaim)
+            }
+            AgentSignInClaim::Accepted
+            | AgentSignInClaim::SwitchCandidate
+            | AgentSignInClaim::Other => Ok(()),
+        }
+    }
 }
 
 /// Why a registration is refused.
@@ -404,9 +611,36 @@ pub fn select_agent(agents: &[ParkedAgent], console: ConsoleHolder) -> Result<us
         })
 }
 
+/// Whether a registration refusal's `reason` says the agent and the service
+/// speak different versions of this exchange: they come from different
+/// installs, and the agent should be restarted from the installed one.
+#[must_use]
+pub fn refused_for_version(reason: &str) -> bool {
+    reason.starts_with("agent relay version ")
+}
+
+// The nonce and the proof book are portable and shared with every product
+// that binds a local connection to a code-signing proof: they live in
+// `arcen-identity` (#712 R5-09) and are re-exported here unchanged.
+pub use arcen_identity::local_proof::{
+    AttachmentGrant, AttachmentGrants, GRANT_PREAMBLE_LEN, GrantRefusal, IdentityNonce,
+    IdentityProofBook, IssueRefusal, MAX_PENDING_PROOFS, MalformedGrant, PROOF_LIFETIME,
+    ProofOutcome,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_refusal_is_recognised() {
+        assert!(refused_for_version(
+            &RegistrationError::VersionMismatch { agent: 1 }.to_string()
+        ));
+        assert!(!refused_for_version(
+            "a user-session agent must not run as root"
+        ));
+    }
 
     #[test]
     fn a_deck_frame_is_never_mistaken_for_the_service() {
@@ -441,6 +675,14 @@ mod tests {
             ServiceMessage::IncumbentProof {
                 carrier: 7,
                 proof: crate::session_admission::IncumbentProof::Gone,
+            },
+            ServiceMessage::AuthGranted {
+                grant: crate::credential_route::AuthGrant::issue(
+                    "alice".to_owned(),
+                    501,
+                    7,
+                    IdentityNonce::from_bytes([1; 16]),
+                ),
             },
         ];
         for sample in samples {
@@ -556,16 +798,29 @@ mod tests {
         let json = serde_json::to_string(&registration).expect("encode");
         assert_eq!(
             json,
-            r#"{"version":1,"kind":"login_window","agent_version":"0.12.0"}"#
+            r#"{"version":2,"kind":"login_window","agent_version":"0.12.0"}"#
         );
         let attach = serde_json::to_string(&ServiceMessage::Attach {
             peer: "203.0.113.7:50000".to_owned(),
             session: 7,
+            checks_sign_in: false,
         })
         .expect("encode");
         assert_eq!(
             attach,
             r#"{"type":"attach","peer":"203.0.113.7:50000","session":7}"#
+        );
+        let checked: ServiceMessage = serde_json::from_str(
+            r#"{"type":"attach","peer":"203.0.113.7:50000","session":7,"checks_sign_in":true}"#,
+        )
+        .expect("decode");
+        assert_eq!(
+            checked,
+            ServiceMessage::Attach {
+                peer: "203.0.113.7:50000".to_owned(),
+                session: 7,
+                checks_sign_in: true,
+            }
         );
         let channel = serde_json::to_string(&AgentRegistration::audio_channel(
             DesktopSessionKind::User,
@@ -575,12 +830,106 @@ mod tests {
         .expect("encode");
         assert_eq!(
             channel,
-            r#"{"version":1,"kind":"user","agent_version":"0.12.0","audio_for_session":7}"#
+            r#"{"version":2,"kind":"user","agent_version":"0.12.0","audio_for_session":7}"#
+        );
+        let prove = serde_json::to_string(&ServiceMessage::ProveIdentity {
+            nonce: IdentityNonce::from_bytes([0xab; 16]).to_hex(),
+        })
+        .expect("encode");
+        assert_eq!(
+            prove,
+            r#"{"type":"prove_identity","nonce":"abababababababababababababababab"}"#
         );
         let attached = serde_json::to_string(&AgentMessage::Attached).expect("encode");
         assert_eq!(attached, r#"{"type":"attached"}"#);
         let back: ServiceMessage =
             serde_json::from_str(r#"{"type":"registered","version":1}"#).expect("decode");
         assert_eq!(back, ServiceMessage::Registered { version: 1 });
+    }
+
+    /// The Deck answers once per connection, never after the attachment
+    /// and not again on a replayed pass; an agent's result needs the Deck's
+    /// answer, and with the service checking the sign-in its acceptance
+    /// needs the service's grant and a change of account is the service's;
+    /// an ambiguous message or an unreadable result is never judged (b1
+    /// re-review R2-02, R2-03, R3-10, R3-11).
+    #[test]
+    fn a_connection_signs_in_once_and_only_as_the_service_admits() {
+        use AgentSignInClaim::{Accepted, Ambiguous, Malformed, Other, SwitchCandidate};
+        let mut first = ConnectionSignIn::new(false, false);
+        assert_eq!(first.deck_answer(), Ok(()));
+        for _ in 0..3 {
+            assert_eq!(first.deck_answer(), Err(SignInRefusal::SecondAnswer));
+        }
+        let mut replayed = ConnectionSignIn::new(true, true);
+        assert_eq!(replayed.deck_answer(), Err(SignInRefusal::SecondAnswer));
+        // Once attached, every answer is refused, the first included.
+        let mut attached = ConnectionSignIn::new(false, false);
+        attached.attach();
+        assert_eq!(
+            attached.deck_answer(),
+            Err(SignInRefusal::AnswerAfterAttachment)
+        );
+        first.attach();
+        assert_eq!(
+            first.deck_answer(),
+            Err(SignInRefusal::AnswerAfterAttachment)
+        );
+
+        let mut checked = ConnectionSignIn::new(true, false);
+        assert_eq!(checked.deck_answer(), Ok(()));
+        assert_eq!(
+            checked.agent_claim(Accepted),
+            Err(SignInRefusal::UngrantedAcceptance)
+        );
+        assert_eq!(
+            checked.agent_claim(SwitchCandidate),
+            Err(SignInRefusal::UnprovedSwitch)
+        );
+        assert_eq!(checked.agent_claim(Other), Ok(()));
+        checked.grant_issued();
+        assert_eq!(checked.agent_claim(Accepted), Ok(()));
+        assert_eq!(
+            checked.agent_claim(SwitchCandidate),
+            Err(SignInRefusal::UnprovedSwitch)
+        );
+
+        // The agent's own check: a result only after the Deck answered.
+        let mut unchecked = ConnectionSignIn::new(false, false);
+        assert_eq!(
+            unchecked.agent_claim(Accepted),
+            Err(SignInRefusal::UnansweredClaim)
+        );
+        assert_eq!(
+            unchecked.agent_claim(SwitchCandidate),
+            Err(SignInRefusal::UnansweredClaim)
+        );
+        assert_eq!(unchecked.agent_claim(Other), Ok(()));
+        assert_eq!(unchecked.deck_answer(), Ok(()));
+        assert_eq!(unchecked.agent_claim(Accepted), Ok(()));
+        assert_eq!(unchecked.agent_claim(SwitchCandidate), Ok(()));
+        assert_eq!(
+            ConnectionSignIn::new(false, true).agent_claim(Accepted),
+            Ok(())
+        );
+        for admission in [unchecked, checked] {
+            assert_eq!(
+                admission.agent_claim(Ambiguous),
+                Err(SignInRefusal::AmbiguousMessage)
+            );
+            assert_eq!(
+                admission.agent_claim(Malformed),
+                Err(SignInRefusal::MalformedResult)
+            );
+        }
+        let candidate = serde_json::to_string(&AgentMessage::SwitchCandidate {
+            uid: 502,
+            user: "bob".to_owned(),
+            logout_route: false,
+        })
+        .expect("encode");
+        assert!(
+            candidate.starts_with(&format!(r#"{{"type":"{}""#, AgentMessage::SWITCH_CANDIDATE))
+        );
     }
 }

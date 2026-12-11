@@ -114,6 +114,18 @@
         "refine",
         "served_layout",
         "wire"
+      ],
+      "production_uses": [
+        {
+          "id": "usb-out-written-deck",
+          "symbol": "usb_urb_completion_for_pier",
+          "reason": "The Deck sends an OUT written count only to a Pier that states usb_out_written_v1; any other Pier gets, byte for byte, the completion a Deck sent before (#718 R1-05)."
+        },
+        {
+          "id": "usb-out-written-merge",
+          "symbol": "usb_urb_out_written_merge",
+          "reason": "The Deck takes a USB component's written count only for the completion of the same URB that follows it (#718 R1-05)."
+        }
       ]
     },
     {
@@ -260,6 +272,11 @@
       "contracts": ["canvas", "cursor", "messages", "refine", "wire"]
     },
     {
+      "package": "arcen-outputs",
+      "dependency_kind": "normal",
+      "contracts": ["messages"]
+    },
+    {
       "package": "arcen-observability",
       "dependency_kind": "normal",
       "contracts": ["messages"]
@@ -268,6 +285,28 @@
       "package": "arcen-pier-linux",
       "dependency_kind": "normal",
       "contracts": ["build_identity", "canvas", "clipboard", "crate", "cursor", "cursor_position", "lanes", "messages", "served_layout", "wire"],
+      "production_uses": [
+        {
+          "id": "usb-out-written-pier",
+          "symbol": "with_usb_out_written_v1",
+          "reason": "The Pier states usb_out_written_v1 because it gives an OUT transfer back to its host with the written count in the Deck's completion (USB_URB_COMPLETE_OUT_WRITTEN); before, every OUT reported zero bytes (#718 R1-05)."
+        },
+        {
+          "id": "sign-in-collection-limits",
+          "symbol": "AuthResponse",
+          "reason": "Every Pier reads the Deck's sign-in answer through the shared AuthResponse parser, which refuses more than MAX_AUTH_RESPONSE_MONITORS (16) monitors as malformed and keeps at most MAX_DECK_DISPLAY_REFRESH_ENTRIES (16) refresh entries, skipping the rest unread (#714 R1-04); the Windows Pier reads the message type without a JSON tree first. How many displays a session streams is unchanged (MAX_MULTI_MONITOR_COUNT)."
+        },
+        {
+          "id": "sign-in-reader",
+          "symbol": "read_auth_response",
+          "reason": "The Pier reads the sign-in answer through the shared read_auth_response: its type first (classify_session_text, no JSON tree of an answer that may carry the password; #714 R3-10, #753), and only an auth_response is parsed, so a record of another type is the wrong frame and never reaches PAM or resume, whatever fields it has (#713 R3-11)."
+        },
+        {
+          "id": "rejected-sign-in-log",
+          "symbol": "AuthResponseRefusal",
+          "reason": "An unreadable sign-in answer is logged through the shared reader's AuthResponseRefusal, which carries only RejectedRecord, its parse failure's class and position, never serde's message, which quotes the rejected value an unauthenticated Deck chose (#714 R3-12)."
+        }
+      ],
       "paths": [
         {
           "id": "linux-wayland-input",
@@ -418,7 +457,29 @@
     {
       "package": "arcen-pier-macos",
       "dependency_kind": "normal",
-      "contracts": ["build_identity", "clipboard", "crate", "cursor_position", "messages", "wire"],
+      "contracts": ["build_identity", "clipboard", "crate", "cursor_position", "lanes", "messages", "wire"],
+      "production_uses": [
+        {
+          "id": "usb-out-written-pier",
+          "symbol": "with_usb_out_written_v1",
+          "reason": "The Pier states usb_out_written_v1 because its shared completion decoder reads the written-count form (USB_URB_COMPLETE_OUT_WRITTEN), so every Pier of this release states the same (#718 R1-05). Its bridged tablet's HID host reads reports, not OUT counts."
+        },
+        {
+          "id": "sign-in-collection-limits",
+          "symbol": "AuthResponse",
+          "reason": "Every Pier reads the Deck's sign-in answer through the shared AuthResponse parser, which refuses more than MAX_AUTH_RESPONSE_MONITORS (16) monitors as malformed and keeps at most MAX_DECK_DISPLAY_REFRESH_ENTRIES (16) refresh entries, skipping the rest unread (#714 R1-04); the Windows Pier reads the message type without a JSON tree first. How many displays a session streams is unchanged (MAX_MULTI_MONITOR_COUNT)."
+        },
+        {
+          "id": "plain-session-text",
+          "symbol": "classify_session_text",
+          "reason": "The service relay classifies every Deck text with classify_session_text before it reaches an agent: a service-only type, or a message that is not a plain object (an array or a repeated type), is refused, never forwarded; the agent reads control, clipboard and incumbent-proof messages through plain_session_message, so relay and agent read one type and no JSON tree of a credential is built (#714, #753)."
+        },
+        {
+          "id": "sign-in-reader",
+          "symbol": "read_auth_response",
+          "reason": "The Pier reads the sign-in answer through the shared read_auth_response: its type first (classify_session_text, no JSON tree of an answer that may carry the password; #714 R3-10, #753), and only an auth_response is parsed, so a record of another type is the wrong frame and never reaches PAM or resume, whatever fields it has (#713 R3-11)."
+        }
+      ],
       "paths": [
         {
           "id": "macos-pier-auto",
@@ -503,7 +564,30 @@
     {
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
-      "contracts": ["auth", "build_identity", "canvas", "clipboard", "crate", "fsm", "messages", "served_layout", "wire"],
+      "contracts": ["auth", "build_identity", "canvas", "clipboard", "crate", "fsm", "lanes", "messages", "served_layout", "wire"],
+      "production_uses": [
+        {"id": "windows-refine-carry-reset", "symbol": "take_reset_request", "reason": "The Windows agent's framed-v2 reader asks capenc for a refinement reset when the shared fence carry gives a generation up. A record that does not decode, or more distinct fences than MAX_CARRIED_RECORDS after merging, costs the generation: nothing passes until a barrier, and the owed reset is sent once (#715 R1-08)."},
+        {
+          "id": "sign-in-reader",
+          "symbol": "read_auth_response",
+          "reason": "Once the Windows handshake has read the answer's type, the answer is parsed by the shared read_auth_response, the reader every Pier uses (#713 R3-11)."
+        },
+        {
+          "id": "usb-out-written-pier",
+          "symbol": "with_usb_out_written_v1",
+          "reason": "The Pier states usb_out_written_v1 because it gives an OUT transfer back to its host with the written count in the Deck's completion (USB_URB_COMPLETE_OUT_WRITTEN); before, every OUT reported zero bytes (#718 R1-05)."
+        },
+        {
+          "id": "sign-in-collection-limits",
+          "symbol": "AuthResponse",
+          "reason": "Every Pier reads the Deck's sign-in answer through the shared AuthResponse parser, which refuses more than MAX_AUTH_RESPONSE_MONITORS (16) monitors as malformed and keeps at most MAX_DECK_DISPLAY_REFRESH_ENTRIES (16) refresh entries, skipping the rest unread (#714 R1-04); the Windows Pier reads the message type without a JSON tree first. How many displays a session streams is unchanged (MAX_MULTI_MONITOR_COUNT)."
+        },
+        {
+          "id": "plain-session-text",
+          "symbol": "classify_session_text",
+          "reason": "The broker classifies every Deck text with classify_session_text before relaying it to the session agent: a service-only type, or a message that is not a plain object (an array or a repeated type), is refused, never relayed; the agent reads service messages through plain_session_message, and the handshake and private-message readers read the type alone, so broker and agent read one type and no JSON tree of a credential is built (#714, #753)."
+        }
+      ],
       "paths": [
         {
           "id": "windows-auto",
@@ -619,12 +703,22 @@
     {
       "package": "arcen-transport",
       "dependency_kind": "normal",
-      "contracts": ["crate", "lanes", "wire"]
+      "contracts": ["crate", "lanes", "wire"],
+      "production_uses": [
+        {"id": "relay-refine-carry-reset", "symbol": "take_reset_request", "reason": "The split Piers' lane relay asks the agent for a refinement reset (relay_refine_carry) when the shared fence carry gives a generation up, and counts a refused record as dropped. A record that does not decode, or more distinct fences than MAX_CARRIED_RECORDS after merging, costs the generation: nothing passes until a barrier, and the owed reset is sent once (#715 R1-08)."}
+      ]
     },
     {
       "package": "arcen-usb-service",
       "dependency_kind": "normal",
       "contracts": ["wire"],
+      "production_uses": [
+        {
+          "id": "usb-out-written-codec",
+          "symbol": "ProtocolUrbCodec",
+          "reason": "The component encodes completions and OUT written counts with the shared codec, so both components send the same written-count frame (#718 R1-05)."
+        }
+      ],
       "paths": [
         {
           "id": "windows-usb-component",
@@ -645,6 +739,13 @@
       "package": "arcen-usb-helper",
       "dependency_kind": "normal",
       "contracts": ["wire"],
+      "production_uses": [
+        {
+          "id": "usb-out-written-codec",
+          "symbol": "ProtocolUrbCodec",
+          "reason": "The component encodes completions and OUT written counts with the shared codec, so both components send the same written-count frame (#718 R1-05)."
+        }
+      ],
       "paths": [
         {
           "id": "macos-deck-usb-helper",
@@ -753,6 +854,13 @@
           "owner": "Windows Client"
         }
       ]
+    },
+    {
+      "package": "arcen-session",
+      "dependency_kind": "normal",
+      "contracts": ["messages", "served_layout"],
+      "optional": true,
+      "enabled_by": ["resume-registry"]
     }
   ]
 }

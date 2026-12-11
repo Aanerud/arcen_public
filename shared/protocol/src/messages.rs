@@ -69,7 +69,8 @@ pub const KEY_RESET_MODIFIERS: &str = "key_reset_modifiers";
 /// `KeyResetModifiersMsg::reason` asking the host to release everything held
 /// (keys, buttons, pen and region focus), not only keys: sent by a Pier's
 /// lane relay to its session agent when the input lane was replaced or lost
-/// (ADR 0014).
+/// (ADR 0014), and by a Deck that discarded an input backlog behind a
+/// stalled input lane (`arcen_input::InputLaneOutbox`).
 pub const RELEASE_ALL_HELD_INPUT_REASON: &str = "input_lane_recovery";
 pub const TEXT_COMMIT: &str = "text_commit";
 /// Pier notice that a `text_commit` was not (fully) typed, or typed without
@@ -98,6 +99,14 @@ pub const BUILD_IDENTITY_CAPABILITY: &str = "build_identity";
 /// tablet. In a `client_hello`, `true` says the Deck may put a non-tablet
 /// device in `usb_hard_device`; it does so only for a Pier that sent `true`.
 pub const USB_HID_FORWARD_CAPABILITY: &str = "usb_hid_forward_v1";
+
+/// `device_capabilities` key in a `server_hello` (#718 R1-05): `true` says
+/// this Pier reads a URB completion that carries an OUT transfer's written
+/// count ([`crate::wire::USB_URB_COMPLETE_OUT_WRITTEN`]). A Deck sends that
+/// form only to such a Pier; to any other it sends the completion it always
+/// sent, which reports zero bytes written. A Deck states nothing: a Pier
+/// takes the count from whichever completion arrives.
+pub const USB_OUT_WRITTEN_CAPABILITY: &str = "usb_out_written_v1";
 
 /// `device_capabilities` key for several bridged USB devices on one
 /// connection, each with its own lifecycle (ADR 0030). In a `server_hello`
@@ -318,6 +327,22 @@ impl ServerHelloMsg {
             Some(false) => UsbHidForward::Off,
             Some(true) => UsbHidForward::On,
         }
+    }
+
+    /// States [`USB_OUT_WRITTEN_CAPABILITY`]: this Pier reads an OUT
+    /// transfer's written count from a URB completion.
+    #[must_use]
+    pub fn with_usb_out_written_v1(mut self) -> Self {
+        self.device_capabilities
+            .insert(USB_OUT_WRITTEN_CAPABILITY.to_owned(), Value::Bool(true));
+        self
+    }
+
+    /// Whether this Pier reads OUT written counts. Only `true` counts: a
+    /// Pier that predates [`USB_OUT_WRITTEN_CAPABILITY`] refuses them.
+    #[must_use]
+    pub fn usb_out_written_v1(&self) -> bool {
+        capability_flag(&self.device_capabilities, USB_OUT_WRITTEN_CAPABILITY) == Some(true)
     }
 
     /// States [`USB_HARD_DEVICES_CAPABILITY`]: this Pier takes up to `max`
@@ -623,6 +648,55 @@ fn default_microphone_stream_result_type() -> String {
     MICROPHONE_STREAM_RESULT.to_owned()
 }
 
+/// Why a Pier stopped an authorized microphone while the session goes on.
+///
+/// Every Pier tells the Deck with [`Self::deck_message`], a disabled
+/// `microphone_stream_result`: every Deck that has a microphone retires its
+/// capture on it. `microphone_stream_stop` is the Deck's message to the
+/// Pier; Decks did not act on one sent the other way until they were taught
+/// to, so a Pier never relies on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PierMicrophoneStop {
+    /// An implausible ordering jump in the Deck's frames.
+    Discontinuity,
+    /// The Pier's virtual microphone failed, timed out or went away.
+    Playout,
+    /// The Pier's microphone helper failed or its pipe closed.
+    Helper,
+    /// The microphone lane exhausted its recovery.
+    LaneUnavailable,
+}
+
+impl PierMicrophoneStop {
+    /// The reason the Deck is given, from the vocabulary every Deck parses.
+    #[must_use]
+    pub const fn deck_reason(self) -> MicrophoneStreamReason {
+        match self {
+            Self::Playout => MicrophoneStreamReason::BackendUnavailable,
+            Self::Discontinuity | Self::Helper | Self::LaneUnavailable => {
+                MicrophoneStreamReason::CaptureFailure
+            }
+        }
+    }
+
+    /// The stop reason a Pier's own microphone records carry.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Discontinuity => "discontinuity",
+            Self::Playout => "playout_failure",
+            Self::Helper => "helper_failure",
+            Self::LaneUnavailable => "lane_unavailable",
+        }
+    }
+
+    /// The message that stops the Deck's capture.
+    #[must_use]
+    pub fn deck_message(self) -> MicrophoneStreamResultMsg {
+        MicrophoneStreamResultMsg::disabled(self.deck_reason())
+    }
+}
+
 /// Client request to stop one authorized microphone generation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MicrophoneStreamStopMsg {
@@ -655,6 +729,14 @@ impl MicrophoneStreamStopMsg {
                     | MicrophoneStreamReason::PermissionDenied
                     | MicrophoneStreamReason::CaptureFailure
             )
+    }
+
+    /// Whether this is a valid stop for `generation`, the microphone a
+    /// receiver negotiated or runs (`None`: it has none). A Pier treats any
+    /// other stop as a protocol error; a Deck ignores it.
+    #[must_use]
+    pub fn is_valid_for(&self, generation: Option<u32>) -> bool {
+        self.is_valid() && generation == Some(self.generation)
     }
 }
 
@@ -1121,6 +1203,15 @@ pub struct AuthRequest {
     /// Exact bounded host-provided disclaimer text, when operator policy enables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disclaimer: Option<String>,
+    /// The disclaimer only a sign-in on this connection must acknowledge,
+    /// sent instead of [`Self::disclaimer`] while the host holds a session
+    /// a Deck may resume: a resuming Deck ignores it (its grant is bound to
+    /// the disclaimer it acknowledged when it signed in), and a Deck that
+    /// signs in shows it and acknowledges it in
+    /// `AuthResponse.disclaimer_acceptance_sha256`. Same bounds as
+    /// [`Self::disclaimer`]. Older Decks do not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_disclaimer: Option<String>,
     /// Optional pre-auth host multi-monitor-v1 offer. Legacy hosts omit it,
     /// which means clients must remain primary-only during authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1311,8 +1402,10 @@ pub struct AuthResponse {
     pub screen_width: u32,
     pub screen_height: u32,
     /// Full client display layout. Empty when enumeration is unavailable, in
-    /// which case the host falls back to its configured default size.
-    #[serde(default)]
+    /// which case the host falls back to its configured default size. At
+    /// most [`MAX_AUTH_RESPONSE_MONITORS`]: an answer naming more is
+    /// malformed, refused while it is read.
+    #[serde(default, deserialize_with = "deserialize_auth_monitors")]
     pub monitors: Vec<ClientMonitor>,
     /// Additive multi-monitor-v1 auth-time request carrying the requested
     /// topology plus the client's ordered carrier support after the host
@@ -1426,9 +1519,279 @@ pub struct AuthResponse {
     pub account_switch_v1: bool,
 }
 
+/// Whether a sign-in answer that did not parse as an [`AuthResponse`] is
+/// another message (a JSON object of another `type`) rather than an answer
+/// that cannot be read. Only the type is read: no JSON tree of the answer,
+/// which may carry the password, is built, and nothing of it is kept.
+#[must_use]
+pub fn auth_response_is_another_message(text: &str) -> bool {
+    crate::lanes::session_text_type(text).is_some_and(|kind| kind != AUTH_RESPONSE)
+}
+
+/// Why a Deck's sign-in answer was not read ([`read_auth_response`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthResponseRefusal {
+    /// A message of another `type`: the wrong frame, not a sign-in answer.
+    AnotherMessage,
+    /// Not a message, or an `auth_response` that cannot be read; what the
+    /// log may say about it.
+    Malformed(Option<RejectedRecord>),
+}
+
+/// Reads a Deck's answer to the sign-in prompt: its `type` first, which
+/// must be [`AUTH_RESPONSE`], then the answer itself, typed, under the
+/// shared limits. Only the type is read before the typed parse (no JSON
+/// tree of an answer that may carry the password), and nothing of a
+/// refused text is kept.
+///
+/// A record of another type that happens to have every field of an answer
+/// is the wrong frame, never a sign-in (#713 R3-11): before, the Linux Pier
+/// parsed any such record and routed it by its `method`.
+///
+/// # Errors
+///
+/// [`AuthResponseRefusal`]: another message, or a malformed answer.
+pub fn read_auth_response(text: &str) -> Result<AuthResponse, AuthResponseRefusal> {
+    match crate::lanes::session_text_type(text) {
+        None => return Err(AuthResponseRefusal::Malformed(None)),
+        Some(kind) if kind != AUTH_RESPONSE => return Err(AuthResponseRefusal::AnotherMessage),
+        Some(_) => {}
+    }
+    serde_json::from_str::<AuthResponse>(text)
+        .map_err(|error| AuthResponseRefusal::Malformed(Some(RejectedRecord::of(&error))))
+}
+
+/// Why a host's answer was not read as an `auth_result`
+/// ([`read_auth_result`]).
+#[derive(Debug)]
+pub enum AuthResultRefusal {
+    /// A message of another `type`, or with none (`None`): the wrong frame,
+    /// not an answer to the sign-in.
+    AnotherMessage(Option<String>),
+    /// Not JSON, or an `auth_result` that cannot be read.
+    Malformed(serde_json::Error),
+}
+
+/// Reads a host's `auth_result` as the Deck reads it: one JSON tree, whose
+/// `type` must be [`AUTH_RESULT`], then the answer, typed
+/// ([`auth_result_from_value`]). A relay that judges a session's answer
+/// uses this too, so the relay and the Deck never read one answer two ways:
+/// what one cannot read, the other does not act on.
+///
+/// # Errors
+///
+/// [`AuthResultRefusal`]: another message, or a malformed answer.
+pub fn read_auth_result(text: &str) -> Result<AuthResult, AuthResultRefusal> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .map_err(AuthResultRefusal::Malformed)
+        .and_then(auth_result_from_value)
+}
+
+/// [`read_auth_result`] of an answer already read as JSON.
+///
+/// # Errors
+///
+/// [`AuthResultRefusal`]: another message, or a malformed answer.
+pub fn auth_result_from_value(value: serde_json::Value) -> Result<AuthResult, AuthResultRefusal> {
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some(AUTH_RESULT) => {}
+        other => return Err(AuthResultRefusal::AnotherMessage(other.map(str::to_owned))),
+    }
+    serde_json::from_value(value).map_err(AuthResultRefusal::Malformed)
+}
+
+/// What a log may say about a peer record that failed its typed parse: the
+/// failure's class and position, never serde's message, which quotes the
+/// rejected value (`unknown variant "…"`, `invalid type: string "…"`). Before
+/// sign-in that value is an unauthenticated peer's text, and in a sign-in
+/// answer it may be the password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RejectedRecord {
+    /// `syntax`, `data`, `eof` or `io` (`serde_json::error::Category`).
+    pub class: &'static str,
+    /// The 1-based line where parsing stopped.
+    pub line: usize,
+    /// The 1-based column where parsing stopped.
+    pub column: usize,
+}
+
+impl RejectedRecord {
+    /// The loggable part of `error`.
+    #[must_use]
+    pub fn of(error: &serde_json::Error) -> Self {
+        use serde_json::error::Category;
+        Self {
+            class: match error.classify() {
+                Category::Io => "io",
+                Category::Syntax => "syntax",
+                Category::Data => "data",
+                Category::Eof => "eof",
+            },
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
+
+impl fmt::Display for RejectedRecord {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} error at line {} column {}",
+            self.class, self.line, self.column
+        )
+    }
+}
+
+/// How a Deck asks for its displays to be handled
+/// ([`AuthResponse::displays_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplaysMode {
+    /// `single_primary`, or no mode at all (a Deck that predates the field).
+    SinglePrimary,
+    /// `windowed`.
+    Windowed,
+    /// `match_layout`.
+    MatchLayout,
+    /// `pick`.
+    Pick,
+}
+
+/// A `displays_mode` the protocol does not define. Its text is never kept,
+/// logged or sent back: only its length is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownDisplaysMode {
+    /// The length, in bytes, of what the Deck sent.
+    pub len: usize,
+}
+
+impl fmt::Display for UnknownDisplaysMode {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("display mode is not supported by this host")
+    }
+}
+
+impl std::error::Error for UnknownDisplaysMode {}
+
+impl DisplaysMode {
+    /// Reads a Deck's `displays_mode`.
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownDisplaysMode`] for any other text.
+    pub fn parse(mode: &str) -> Result<Self, UnknownDisplaysMode> {
+        match mode {
+            "" | "single_primary" => Ok(Self::SinglePrimary),
+            "windowed" => Ok(Self::Windowed),
+            "match_layout" => Ok(Self::MatchLayout),
+            "pick" => Ok(Self::Pick),
+            other => Err(UnknownDisplaysMode { len: other.len() }),
+        }
+    }
+
+    /// The protocol token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::SinglePrimary => "single_primary",
+            Self::Windowed => "windowed",
+            Self::MatchLayout => "match_layout",
+            Self::Pick => "pick",
+        }
+    }
+
+    /// The refusal a host sends for a mode it does not serve: it names only
+    /// the protocol token, never what the Deck sent.
+    #[must_use]
+    pub fn unsupported(self) -> String {
+        format!(
+            "display mode {:?} is not supported by this host",
+            self.token()
+        )
+    }
+}
+
 /// The most displays [`DeckDisplayRefreshMsg::displays`] is read for; any
 /// further entry is ignored.
 pub const MAX_DECK_DISPLAY_REFRESH_ENTRIES: usize = 16;
+
+/// The most displays [`AuthResponse::monitors`] may list. A sign-in answer
+/// naming more is malformed: it is refused while it is read, before the
+/// entries are kept. No Deck has more displays; how many a session streams
+/// is a separate, smaller limit (`MAX_MULTI_MONITOR_COUNT`).
+pub const MAX_AUTH_RESPONSE_MONITORS: usize = 16;
+
+/// [`AuthResponse::monitors`], refused past [`MAX_AUTH_RESPONSE_MONITORS`].
+fn deserialize_auth_monitors<'de, D>(deserializer: D) -> Result<Vec<ClientMonitor>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct MonitorsVisitor;
+
+    impl<'de> Visitor<'de> for MonitorsVisitor {
+        type Value = Vec<ClientMonitor>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "at most {MAX_AUTH_RESPONSE_MONITORS} monitors")
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut monitors = Vec::new();
+            while let Some(monitor) = sequence.next_element()? {
+                if monitors.len() == MAX_AUTH_RESPONSE_MONITORS {
+                    return Err(de::Error::invalid_length(
+                        MAX_AUTH_RESPONSE_MONITORS + 1,
+                        &self,
+                    ));
+                }
+                monitors.push(monitor);
+            }
+            Ok(monitors)
+        }
+    }
+
+    deserializer.deserialize_seq(MonitorsVisitor)
+}
+
+/// [`DeckDisplayRefreshMsg::displays`]: the first
+/// [`MAX_DECK_DISPLAY_REFRESH_ENTRIES`] entries; any further entry is
+/// skipped while it is read, never kept.
+fn deserialize_refresh_entries<'de, D>(
+    deserializer: D,
+) -> Result<Vec<DeckPanelRefreshMsg>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct RefreshVisitor;
+
+    impl<'de> Visitor<'de> for RefreshVisitor {
+        type Value = Vec<DeckPanelRefreshMsg>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of display refresh rates")
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut displays = Vec::new();
+            while displays.len() < MAX_DECK_DISPLAY_REFRESH_ENTRIES {
+                let Some(display) = sequence.next_element()? else {
+                    return Ok(displays);
+                };
+                displays.push(display);
+            }
+            while sequence.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(displays)
+        }
+    }
+
+    deserializer.deserialize_seq(RefreshVisitor)
+}
 
 /// The highest display refresh a host reads from a Deck; a larger value is
 /// read as this.
@@ -1443,8 +1806,13 @@ pub struct DeckDisplayRefreshMsg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_display_id: Option<u32>,
     /// Each display's refresh, by `ClientMonitor::id` (also
-    /// `RequestedMonitorDescriptorMsg::client_monitor_id`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// `RequestedMonitorDescriptorMsg::client_monitor_id`). Read for the
+    /// first [`MAX_DECK_DISPLAY_REFRESH_ENTRIES`] entries only.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_refresh_entries"
+    )]
     pub displays: Vec<DeckPanelRefreshMsg>,
 }
 
@@ -1532,6 +1900,15 @@ impl Drop for AuthResponse {
 impl zeroize::ZeroizeOnDrop for AuthResponse {}
 
 impl AuthResponse {
+    /// The display mode this sign-in asks for ([`DisplaysMode::parse`]).
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownDisplaysMode`], which keeps nothing of the text.
+    pub fn requested_displays_mode(&self) -> Result<DisplaysMode, UnknownDisplaysMode> {
+        DisplaysMode::parse(&self.displays_mode)
+    }
+
     /// Monitors this sign-in asked to be streamed: its multi-monitor
     /// request's displays, or one without a request (primary only). For
     /// the Pier's session summary.
@@ -5191,6 +5568,17 @@ fn default_reset_reason() -> String {
     "unknown".to_string()
 }
 
+impl KeyResetModifiersMsg {
+    /// Whether this reset asks for everything held to be released (keys,
+    /// buttons, pen and region focus), not only keys: a Pier's lane relay
+    /// after the input lane was lost, or a Deck that discarded an input
+    /// backlog it could not send ([`RELEASE_ALL_HELD_INPUT_REASON`]).
+    #[must_use]
+    pub fn releases_all_held_input(&self) -> bool {
+        self.reason == RELEASE_ALL_HELD_INPUT_REASON
+    }
+}
+
 impl Default for KeyResetModifiersMsg {
     fn default() -> Self {
         Self {
@@ -6713,6 +7101,38 @@ mod tests {
             MicrophoneStreamStopMsg::new(9, MicrophoneStreamReason::CaptureFailure);
         wrong_version.protocol_version += 1;
         assert!(!wrong_version.is_valid());
+        assert!(stop.is_valid_for(Some(9)));
+        assert!(!stop.is_valid_for(Some(10)));
+        assert!(!stop.is_valid_for(None));
+        assert!(!wrong_version.is_valid_for(Some(9)));
+    }
+
+    #[test]
+    fn a_pier_stops_the_deck_microphone_with_a_disabled_result_every_deck_parses() {
+        // A Deck that predates `PierMicrophoneStop` parses the result with
+        // the same struct and retires its capture on `enabled: false`; a
+        // reason it did not know would fail that parse and end its session.
+        for stop in [
+            PierMicrophoneStop::Discontinuity,
+            PierMicrophoneStop::Playout,
+            PierMicrophoneStop::Helper,
+            PierMicrophoneStop::LaneUnavailable,
+        ] {
+            let wire = serde_json::to_value(stop.deck_message()).unwrap();
+            assert_eq!(wire["type"], MICROPHONE_STREAM_RESULT);
+            assert_eq!(wire["enabled"], false);
+            assert!(wire.get("config").is_none());
+            let parsed = serde_json::from_value::<MicrophoneStreamResultMsg>(wire).unwrap();
+            assert_eq!(parsed.reason, stop.deck_reason());
+            assert!(matches!(
+                parsed.reason,
+                MicrophoneStreamReason::CaptureFailure | MicrophoneStreamReason::BackendUnavailable
+            ));
+        }
+        assert_eq!(
+            PierMicrophoneStop::Playout.deck_reason(),
+            MicrophoneStreamReason::BackendUnavailable
+        );
     }
 
     #[test]
@@ -7118,6 +7538,23 @@ mod tests {
         };
         let request_json = serde_json::to_value(&request).unwrap();
         assert_eq!(request_json["disclaimer"], "Exact text\n");
+        assert!(!request_json
+            .as_object()
+            .unwrap()
+            .contains_key("sign_in_disclaimer"));
+
+        let held = AuthRequest {
+            disclaimer: None,
+            sign_in_disclaimer: Some("Exact text\n".to_owned()),
+            ..request
+        };
+        let held_json = serde_json::to_value(&held).unwrap();
+        assert_eq!(held_json["sign_in_disclaimer"], "Exact text\n");
+        assert!(!held_json.as_object().unwrap().contains_key("disclaimer"));
+        assert_eq!(
+            serde_json::from_value::<AuthRequest>(held_json).unwrap(),
+            held
+        );
 
         let mut response = legacy_response;
         response.disclaimer_acceptance_sha256 = Some("ab".repeat(32));
@@ -7400,6 +7837,118 @@ mod tests {
         let json = serde_json::to_value(msg).unwrap();
         assert_eq!(json.get("type").unwrap(), AUTH_RESPONSE);
         assert_eq!(json.get("method").unwrap(), "pam");
+    }
+
+    fn auth_response_with_monitors(count: u32) -> serde_json::Value {
+        let mut response = AuthResponse::pam("artist", "secret");
+        response.monitors = (0..count)
+            .map(|id| ClientMonitor {
+                id,
+                width_px: 1920,
+                height_px: 1080,
+                is_primary: id == 0,
+                ..ClientMonitor::default()
+            })
+            .collect();
+        serde_json::to_value(&response).unwrap()
+    }
+
+    #[test]
+    fn a_sign_in_naming_more_monitors_than_any_deck_has_is_malformed() {
+        let sixteen = auth_response_with_monitors(16);
+        let read: AuthResponse = serde_json::from_value(sixteen).unwrap();
+        assert_eq!(read.monitors.len(), MAX_AUTH_RESPONSE_MONITORS);
+        assert!(serde_json::from_value::<AuthResponse>(auth_response_with_monitors(17)).is_err());
+        let text = auth_response_with_monitors(100_000).to_string();
+        assert!(serde_json::from_str::<AuthResponse>(&text).is_err());
+    }
+
+    #[test]
+    fn display_refresh_keeps_sixteen_entries_and_skips_the_rest_unread() {
+        let mut json = serde_json::to_value(AuthResponse::pam("artist", "secret")).unwrap();
+        let mut displays: Vec<serde_json::Value> = (0..20)
+            .map(|id| serde_json::json!({ "id": id, "refresh_hz": 60 }))
+            .collect();
+        // Past the sixteenth, entries are skipped without being read as one.
+        displays.push(serde_json::json!("not a display"));
+        json["display_refresh_v1"] = serde_json::json!({ "displays": displays });
+        let read: AuthResponse = serde_json::from_value(json).unwrap();
+        let refresh = read.display_refresh_v1.as_ref().unwrap();
+        assert_eq!(refresh.displays.len(), MAX_DECK_DISPLAY_REFRESH_ENTRIES);
+        assert_eq!(refresh.refresh_of(15), Some(60));
+        assert_eq!(refresh.refresh_of(16), None);
+    }
+
+    #[test]
+    fn an_unreadable_sign_in_answer_is_told_from_another_message_by_its_type_only() {
+        assert!(auth_response_is_another_message(
+            r#"{"type":"client_hello","credential":"hunter2"}"#
+        ));
+        assert!(!auth_response_is_another_message(
+            r#"{"type":"auth_response","credential":"hunter2","monitors":7}"#
+        ));
+        assert!(!auth_response_is_another_message(
+            r#"{"credential":"hunter2"}"#
+        ));
+        assert!(!auth_response_is_another_message("hunter2 is not json"));
+        assert!(!auth_response_is_another_message(r#"{"type":7}"#));
+        // An answer refused for naming too many displays is malformed, not
+        // another message.
+        assert!(!auth_response_is_another_message(
+            &auth_response_with_monitors(17).to_string()
+        ));
+    }
+
+    #[test]
+    fn a_rejected_records_loggable_form_never_quotes_what_the_peer_sent() {
+        for hostile in [
+            r#"{"type":"auth_response","method":"pam","username":"artist","credential":"hunter2","screen_width":"hunter2-width","screen_height":1080}"#,
+            r#"{"type":"auth_response","method":"pam","username":"artist","credential":"pw","screen_width":1920,"screen_height":1080,"cursor_preference":"hunter2-cursor"}"#,
+            r#"{"type":"auth_response","monitors":"hunter2-monitors"}"#,
+        ] {
+            let error = serde_json::from_str::<AuthResponse>(hostile).unwrap_err();
+            assert!(
+                error.to_string().contains("hunter2"),
+                "serde's own message quotes the value: {error}"
+            );
+            let rejected = RejectedRecord::of(&error);
+            let logged = rejected.to_string();
+            assert!(!logged.contains("hunter2"), "{logged}");
+            assert_eq!(rejected.class, "data", "{logged}");
+            assert_eq!(
+                (rejected.line, rejected.column),
+                (error.line(), error.column())
+            );
+        }
+        let syntax =
+            serde_json::from_str::<AuthResponse>(r#"{"credential":"hunter2""#).unwrap_err();
+        assert_eq!(RejectedRecord::of(&syntax).class, "eof");
+    }
+
+    #[test]
+    fn an_unknown_display_mode_is_refused_without_repeating_it() {
+        let mut response = AuthResponse::pam("artist", "secret");
+        for (text, mode) in [
+            ("", DisplaysMode::SinglePrimary),
+            ("single_primary", DisplaysMode::SinglePrimary),
+            ("windowed", DisplaysMode::Windowed),
+            ("match_layout", DisplaysMode::MatchLayout),
+            ("pick", DisplaysMode::Pick),
+        ] {
+            response.displays_mode = text.to_owned();
+            assert_eq!(response.requested_displays_mode(), Ok(mode));
+        }
+        response.displays_mode = format!("\"{}", "x".repeat(900_000));
+        let unknown = response.requested_displays_mode().unwrap_err();
+        assert_eq!(unknown.len, 900_001);
+        assert_eq!(
+            unknown.to_string(),
+            "display mode is not supported by this host"
+        );
+        assert_eq!(
+            DisplaysMode::Pick.unsupported(),
+            "display mode \"pick\" is not supported by this host"
+        );
     }
 
     #[test]
@@ -9069,6 +9618,106 @@ mod tests {
             legacy.tablet_mode_requested,
             TabletModeMsg::LocalTermination
         );
+    }
+
+    /// #718 R1-05: OUT written counts go only to a Pier that says it reads
+    /// them; an older Pier (no key) and a Deck's hello are unchanged.
+    #[test]
+    fn usb_out_written_is_one_additive_pier_capability() {
+        let old_pier: ServerHelloMsg =
+            serde_json::from_str(r#"{"type":"server_hello","codec":"h264"}"#).unwrap();
+        assert!(!old_pier.usb_out_written_v1());
+        let pier = old_pier.clone().with_usb_out_written_v1();
+        let back: ServerHelloMsg =
+            serde_json::from_str(&serde_json::to_string(&pier).unwrap()).unwrap();
+        assert!(back.usb_out_written_v1());
+        assert_eq!(
+            serde_json::to_value(&back).unwrap()["device_capabilities"][USB_OUT_WRITTEN_CAPABILITY],
+            Value::Bool(true)
+        );
+        // Anything but `true` is an older Pier.
+        let mut odd = old_pier;
+        odd.device_capabilities
+            .insert(USB_OUT_WRITTEN_CAPABILITY.to_owned(), Value::from(1));
+        assert!(!odd.usb_out_written_v1());
+        let deck = serde_json::to_value(ClientHelloMsg::default()).unwrap();
+        assert!(deck["device_capabilities"]
+            .get(USB_OUT_WRITTEN_CAPABILITY)
+            .is_none());
+    }
+
+    /// #713 R3-11: the shared sign-in reader takes only an `auth_response`.
+    /// A record of another type with every field of an answer parsed as one
+    /// before, and a Pier then routed it by its `method`.
+    #[test]
+    fn the_sign_in_reader_takes_only_an_auth_response() {
+        let answer = AuthResponse::password("artist", "hunter2");
+        let text = serde_json::to_string(&answer).unwrap();
+        assert!(read_auth_response(&text).is_ok_and(|read| read == answer));
+        let mut other = serde_json::to_value(&answer).unwrap();
+        other["type"] = Value::from(AUTH_REQUEST);
+        let other = other.to_string();
+        assert!(serde_json::from_str::<AuthResponse>(&other).is_ok());
+        assert_eq!(
+            read_auth_response(&other).err(),
+            Some(AuthResponseRefusal::AnotherMessage)
+        );
+        assert_eq!(
+            read_auth_response("hunter2").err(),
+            Some(AuthResponseRefusal::Malformed(None))
+        );
+        // An answer that cannot be read is described, never quoted.
+        let Err(AuthResponseRefusal::Malformed(Some(rejected))) =
+            read_auth_response(r#"{"type":"auth_response","method":"pam","username":"hunter2"}"#)
+        else {
+            panic!("an incomplete answer is malformed");
+        };
+        assert!(!rejected.to_string().contains("hunter2"));
+    }
+
+    /// b1 re-review R3-11: a relay and the Deck read a host's answer to
+    /// the sign-in one way. Only an `auth_result` is one, by its decoded
+    /// type; one whose fields cannot be read is malformed, never another
+    /// message; a repeated field is read as the Deck's JSON tree reads it.
+    #[test]
+    fn a_relay_and_the_deck_read_one_auth_result_one_way() {
+        let read = |text: &str| read_auth_result(text);
+        assert!(read(r#"{"type":"auth_result","success":true}"#).is_ok_and(|r| r.success));
+        assert!(read(r#"{"type":"auth\u005fresult","success":true}"#).is_ok_and(|r| r.success));
+        assert!(
+            read(r#"{"type":"auth_result","success":true,"success":false}"#)
+                .is_ok_and(|r| !r.success)
+        );
+        for malformed in [
+            r#"{"type":"auth_result","success":"true"}"#,
+            r#"{"type":"auth_result"}"#,
+            r#"{"type":"auth_result","success":true,"resume_window_secs":-1}"#,
+            "auth_result",
+        ] {
+            assert!(
+                matches!(read(malformed), Err(AuthResultRefusal::Malformed(_))),
+                "{malformed}"
+            );
+        }
+        for (other, kind) in [
+            (
+                r#"{"type":"health_stats","success":true}"#,
+                Some("health_stats"),
+            ),
+            (r#"{"kind":"auth_result","success":true}"#, None),
+            (r#"["auth_result",true]"#, None),
+        ] {
+            assert!(
+                matches!(
+                    read(other),
+                    Err(AuthResultRefusal::AnotherMessage(read_kind))
+                        if read_kind.as_deref() == kind
+                ),
+                "{other}"
+            );
+        }
+        let value = serde_json::json!({"type": AUTH_RESULT, "success": true, "message": "OK"});
+        assert!(auth_result_from_value(value).is_ok_and(|r| r.success && r.message == "OK"));
     }
 
     #[test]

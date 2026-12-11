@@ -2,6 +2,13 @@
 
 **Owner role:** macOS Client
 
+> **Earned differences.** The public release (`scripts/ci/public-baseline.toml`)
+> is the baseline; review every change against it. A bug fix here is a Fix: at
+> most 30 product-code lines in 3 files, no contract change (signature, return
+> meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
+> platform build run. Anything larger stops until the maintainers agree. Rules:
+> root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+
 Own the macOS client UI boundary, media presentation, input capture, HID device
 passthrough (HoIP), client session lifecycle, and macOS packaging coordination in
 this path.
@@ -27,6 +34,29 @@ strict Clippy gates. There is no single-platform `--workspace` build.
   only with a persistent visible warning.
 - Reconnect creates a fresh decoder/inbox and waits for a fresh keyframe.
   Teardown must discard queued frames rather than let stale data delay resume.
+
+## Match My Layout's Separate Spaces gate stays here (PD-053)
+
+Match My Layout with more than one display needs each display to have its own
+fullscreen Space. The macOS Deck reads that from AppKit
+(`NSScreen.screensHaveSeparateSpaces`, main thread only) and gates the
+connection locally (`display::topology::evaluate_match_layout_preflight`). It
+tells apart three cases, each with its own guidance:
+
+- the setting is off;
+- the check could not run (it was not on the main thread);
+- only one display, which is never gated.
+
+The shared preflight (`arcen_deck_core::connect_plan::match_layout_preflight`)
+takes this gate as its `platform_gate`, and the Windows Deck passes one that
+always admits.
+
+Do not move the predicate into `shared/`. Its whole meaning is one macOS
+preference. A shared boolean would lose the off-main-thread case and force
+other Decks to fake a value (#633 G).
+
+Revisit this only when another OS has an evidenced equivalent fullscreen
+precondition, or AppKit's restriction changes.
 
 ## Canvas (ADR 0028 §10)
 
@@ -116,8 +146,16 @@ what the monitor had to queue. Keep it that way:
   keeps pen samples held until text input's release recovery has sent it
   (`complete_pen_pass_at`, bounded at 250 ms once per pending release; focus
   loss clears pending recovery). Held pen samples already own
-  the pointer (`PenInput::holds_authority`), so their mouse-emulation
-  duplicates never reach the host.
+  the pointer (`PenInput::holds_authority`, and the region runtime's
+  `pen_holds_pointer`), so their mouse-emulation duplicates never reach
+  the host.
+- What a pen sample means and what is sent for it is shared with the
+  Windows Deck (`arcen_input::deck_pen::DeckPen`,
+  `arcen_deck_core::input::pen_path`, ED-0001): this crate only reads
+  AppKit into the shared `AppKitPenPoint`/`AppKitPenProximity` and keeps
+  the window routing, the ordering barrier and the Tablet Monitor. While a
+  pen is in range no window's mouse moves or presses the host's pointer;
+  that rule is the shared region runtime's, not a check in a window path.
 - Tests: `pen_samples_at_200_hz_are_forwarded_at_200_hz_while_the_ui_runs_at_30_hz`,
   `samples_after_a_keyboard_edge_wait_for_the_ui_pass_and_keep_their_order`.
 

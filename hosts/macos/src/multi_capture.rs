@@ -110,9 +110,28 @@ pub enum MultiCaptureError {
     Display {
         /// The display that failed.
         display_id: u32,
-        /// What it failed with.
-        detail: String,
+        /// What it failed with, kept typed so a mirrored display (#842)
+        /// still ends the session as one.
+        error: CaptureError,
     },
+}
+
+impl MultiCaptureError {
+    /// As the one capture error the session's end is decided from: a
+    /// display that mirrors another (#842) and a stop `ScreenCaptureKit`
+    /// reported keep their kind; anything else is a start failure naming
+    /// its display.
+    #[must_use]
+    pub fn into_capture_error(self) -> CaptureError {
+        match self {
+            Self::Display {
+                error:
+                    error @ (CaptureError::DisplayMirrored { .. } | CaptureError::StreamStopped(_)),
+                ..
+            } => error,
+            other => CaptureError::StartFailed(other.to_string()),
+        }
+    }
 }
 
 impl std::fmt::Display for MultiCaptureError {
@@ -126,8 +145,8 @@ impl std::fmt::Display for MultiCaptureError {
                 formatter,
                 "{count} displays exceeds the {MAX_CAPTURED_DISPLAYS} this host will drive"
             ),
-            Self::Display { display_id, detail } => {
-                write!(formatter, "display {display_id}: {detail}")
+            Self::Display { display_id, error } => {
+                write!(formatter, "display {display_id}: {error}")
             }
         }
     }
@@ -196,7 +215,7 @@ impl MultiDisplayCapture {
                     }
                     return Err(MultiCaptureError::Display {
                         display_id: config.display_id,
-                        detail: error.to_string(),
+                        error,
                     });
                 }
             }
@@ -287,5 +306,29 @@ mod tests {
         }
         // A machine with no window server session refuses earlier, which is a
         // different and equally explicit outcome.
+    }
+
+    #[test]
+    fn a_mirrored_display_at_start_stays_mirrored_not_a_start_failure() {
+        let mirrored = CaptureError::DisplayMirrored {
+            display_id: 7,
+            master: 1,
+        };
+        assert_eq!(
+            MultiCaptureError::Display {
+                display_id: 7,
+                error: mirrored.clone(),
+            }
+            .into_capture_error(),
+            mirrored
+        );
+        assert!(matches!(
+            MultiCaptureError::Display {
+                display_id: 7,
+                error: CaptureError::DisplayNotFound(7),
+            }
+            .into_capture_error(),
+            CaptureError::StartFailed(detail) if detail.starts_with("display 7: ")
+        ));
     }
 }

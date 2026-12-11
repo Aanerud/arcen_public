@@ -10,9 +10,12 @@
 //! keyboard for whatever is on the console — another user's session after a
 //! Fast User Switch, or the login window — beyond the reach of secure input.
 //! [`HidPublishPolicy::PenAndVendorOnly`] therefore publishes only interfaces
-//! that are pen digitizers or the tablet's own vendor-defined interfaces, and
-//! whose inputs are pen axes, buttons, digitizer usages or usages on the
-//! interface's own vendor page.
+//! that are pen digitizers or the tablet's own vendor-defined interfaces,
+//! whose inputs are digitizer usages, usages on the interface's own vendor
+//! page, or pen axes and buttons inside a Digitizer-page application (macOS
+//! makes pointer motion, clicks and scrolling of Generic Desktop axes and
+//! buttons anywhere else), and that hold no mouse, keyboard or keypad
+//! collection and no relative motion.
 //!
 //! "Vendor-defined" is not the same as "inert": macOS's `IOHIDEventDriver`
 //! gives meaning to Apple's own vendor pages. `0xFF01` (Apple vendor
@@ -42,9 +45,8 @@
 //! driver bound each device and keeps it only when [`bound_driver_verdict`]
 //! does.
 
-use crate::hid_digitizer::{
-    CollectionUsage, InputUsage, parse_with_collections, parse_with_inputs,
-};
+use crate::hid_digitizer::{CollectionUsage, InputUsage, NamingHazards, parse_with_collections};
+use crate::hid_host::BridgedHidDevice;
 use crate::parse_report_descriptor;
 use std::fmt::{Display, Formatter};
 use std::time::{Duration, Instant};
@@ -64,6 +66,8 @@ pub const APPLE_EVENT_PAGES: [u16; 9] = [
 /// Generic Desktop X, Y, Z, Rx, Ry, Rz, Slider, Dial and Wheel: axes only.
 const GENERIC_DESKTOP_AXES: std::ops::RangeInclusive<u16> = 0x30..=0x38;
 const PAGE_KEYBOARD: u16 = 0x07;
+/// Generic Desktop Mouse, Keyboard and Keypad: never part of a pen.
+const NOT_A_PEN: [u16; 3] = [0x02, 0x06, 0x07];
 const PAGE_TELEPHONY: u16 = 0x0B;
 const PAGE_CONSUMER: u16 = 0x0C;
 const GENERIC_DESKTOP_JOYSTICK: u16 = 0x04;
@@ -195,6 +199,102 @@ pub fn publishable(policy: HidPublishPolicy, descriptor: &[u8]) -> Result<(), Pu
     }
 }
 
+/// The usage page and usage of a descriptor's first top-level collection:
+/// what a host publishes as the device's `PrimaryUsagePage` and
+/// `PrimaryUsage`. `(0, 0)` when it has none or cannot be read.
+#[must_use]
+pub fn primary_usage(descriptor: &[u8]) -> (u16, u16) {
+    parse_report_descriptor(descriptor)
+        .ok()
+        .and_then(|summary| {
+            summary
+                .collections
+                .iter()
+                .find(|collection| !collection.nested)
+                .map(|collection| (collection.usage_page, collection.usage))
+        })
+        .unwrap_or((0, 0))
+}
+
+/// Why the process that publishes a planned device refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationRefusal {
+    /// Its report descriptor is outside the host's publish policy.
+    Policy {
+        /// The USB interface number.
+        interface: u8,
+        /// Why the policy refuses it.
+        refusal: PublishRefusal,
+    },
+    /// The primary usage it claims is not the one its descriptor declares.
+    PrimaryUsage {
+        /// The USB interface number.
+        interface: u8,
+        /// The usage page and usage it claims.
+        claimed: (u16, u16),
+        /// The usage page and usage its descriptor declares.
+        derived: (u16, u16),
+    },
+}
+
+impl Display for PublicationRefusal {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Policy { interface, refusal } => {
+                write!(
+                    formatter,
+                    "interface {interface} is not published: {refusal}"
+                )
+            }
+            Self::PrimaryUsage {
+                interface,
+                claimed: (claimed_page, claimed_usage),
+                derived: (page, usage),
+            } => write!(
+                formatter,
+                "interface {interface} is not published: it claims usage \
+                 {claimed_page:#06x}:{claimed_usage:#04x}, but its report descriptor declares \
+                 {page:#06x}:{usage:#04x}"
+            ),
+        }
+    }
+}
+
+/// Whether the process that publishes `device` may publish it under
+/// `policy` (#712 R5-08). The session already applied the policy when it
+/// planned the device; the publishing process checks again because it,
+/// not the session, holds the right to publish a system-wide device, and
+/// its plan arrives over a pipe. Its report descriptor must pass
+/// [`publishable`], and the primary usage it claims must be the one the
+/// descriptor declares ([`primary_usage`]), so no claim outside the
+/// descriptor reaches the HID system.
+///
+/// # Errors
+///
+/// Why not.
+pub fn admit_publication(
+    policy: HidPublishPolicy,
+    device: &BridgedHidDevice,
+) -> Result<(), PublicationRefusal> {
+    publishable(policy, &device.report_descriptor).map_err(|refusal| {
+        PublicationRefusal::Policy {
+            interface: device.interface,
+            refusal,
+        }
+    })?;
+    let claimed = (device.primary_usage_page, device.primary_usage);
+    let derived = primary_usage(&device.report_descriptor);
+    if claimed == derived {
+        Ok(())
+    } else {
+        Err(PublicationRefusal::PrimaryUsage {
+            interface: device.interface,
+            claimed,
+            derived,
+        })
+    }
+}
+
 fn no_pointers(descriptor: &[u8]) -> Result<(), PublishRefusal> {
     let summary = parse_report_descriptor(descriptor).map_err(|_| PublishRefusal::Malformed)?;
     if summary.collections.is_empty() {
@@ -217,11 +317,64 @@ const fn vendor(page: u16) -> bool {
     page >= PAGE_VENDOR_FIRST
 }
 
+/// Whether macOS names this descriptor's collections as this parser does,
+/// read strictly: anything whose naming could differ is refused, rather
+/// than reproduced (#774 review).
+///
+/// macOS names a collection by the Usage Page in force at its Collection
+/// item and the low 16 bits of its first usage (`IOHIDFamily`
+/// `HIDProcessCollection`), an unnamed one by the next usage declared
+/// after it, and does not reset that first usage at End Collection. Its
+/// device usage pairs come from the Application and Physical collections,
+/// or, without any, from the first collection of any type; the primary
+/// usage from the root's first child (`IOHIDDevice`). So:
+/// - no usage may be left pending at an End Collection (or any Main item
+///   other than Input, Output, Feature or Collection), no Delimiter may
+///   appear, no Collection type may be wider than a byte and no Usage Page
+///   wider than 16 bits (macOS keeps the whole value), and no collection
+///   may be named by a usage range (macOS names it by a Usage item a range
+///   never sets): refused as [`PublishRefusal::Malformed`];
+/// - every top-level collection is an Application, named, on the page in
+///   force;
+/// - every nested Application or Physical collection is named, on the page
+///   in force. A nested Logical collection names nothing to macOS.
+///
+/// A refused collection is named as macOS would read it.
+fn named_as_macos_names(
+    collections: &[CollectionUsage],
+    hazards: NamingHazards,
+) -> Result<(), PublishRefusal> {
+    if hazards.any() {
+        return Err(PublishRefusal::Malformed);
+    }
+    for collection in collections {
+        let as_macos = collection.named && collection.page == collection.global_page;
+        let pairs = matches!(
+            collection.kind,
+            CollectionUsage::APPLICATION | CollectionUsage::PHYSICAL
+        );
+        let admitted = if collection.top_level {
+            collection.kind == CollectionUsage::APPLICATION && as_macos
+        } else {
+            !pairs || as_macos
+        };
+        if !admitted {
+            return Err(PublishRefusal::Collection {
+                usage_page: collection.global_page,
+                usage: collection.usage,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn pen_or_vendor(descriptor: &[u8]) -> Result<(), PublishRefusal> {
-    let summary = parse_report_descriptor(descriptor).map_err(|_| PublishRefusal::Malformed)?;
+    let (summary, inputs, collections, hazards) =
+        parse_with_collections(descriptor).map_err(|_| PublishRefusal::Malformed)?;
     if summary.collections.is_empty() {
         return Err(PublishRefusal::Malformed);
     }
+    named_as_macos_names(&collections, hazards)?;
     for collection in &summary.collections {
         if APPLE_EVENT_PAGES.contains(&collection.usage_page) {
             return Err(PublishRefusal::ApplePage {
@@ -236,17 +389,67 @@ fn pen_or_vendor(descriptor: &[u8]) -> Result<(), PublishRefusal> {
             });
         }
     }
+    // A mouse, keyboard or keypad collection of any type at any depth:
+    // macOS makes a mouse or keyboard of it whatever the application around
+    // it is. A Pointer is an absolute pointer, as a pen is.
+    for &CollectionUsage { page, usage, .. } in &collections {
+        if page == PAGE_GENERIC_DESKTOP && NOT_A_PEN.contains(&usage) {
+            return Err(PublishRefusal::Input {
+                usage_page: page,
+                usage,
+            });
+        }
+    }
     for InputUsage {
         page,
         first,
         last,
         application,
-    } in input_usages(descriptor)?
+        relative,
+        pen_parent,
+    } in inputs
     {
+        // Relative motion on any axis is a mouse's or a scroll wheel's,
+        // never a pen's: wherever the field is (inside a collection or at
+        // the top level, which macOS gives the device too), and Constant or
+        // not, since a Constant declaration does not stop a device sending
+        // changing values.
+        if relative
+            && page == PAGE_GENERIC_DESKTOP
+            && first <= *GENERIC_DESKTOP_AXES.end()
+            && last >= *GENERIC_DESKTOP_AXES.start()
+        {
+            return Err(PublishRefusal::Input {
+                usage_page: page,
+                usage: first.max(*GENERIC_DESKTOP_AXES.start()),
+            });
+        }
         if APPLE_EVENT_PAGES.contains(&page) {
             return Err(PublishRefusal::ApplePage {
                 usage_page: page,
                 usage: first,
+            });
+        }
+        // Pen axes and buttons only where macOS's event driver finds a pen
+        // around them (`InputUsage::pen_parent`). Anywhere else it makes
+        // pointer motion and clicks of absolute X to Rz
+        // (`checkMultiAxisElement`) and scrolling of Wheel, Dial or Z
+        // (`parseScrollElement`), absolute or relative: at the top level,
+        // in a vendor Application, in a Digitizer Application that is not
+        // a digitizer device, and in Device Settings or Gesture Character.
+        let under_digitizer = pen_parent;
+        let pointer_or_scroll = page == PAGE_BUTTON
+            || (page == PAGE_GENERIC_DESKTOP
+                && first <= *GENERIC_DESKTOP_AXES.end()
+                && last >= *GENERIC_DESKTOP_AXES.start());
+        if pointer_or_scroll && !under_digitizer {
+            return Err(PublishRefusal::Input {
+                usage_page: page,
+                usage: if page == PAGE_BUTTON {
+                    first
+                } else {
+                    first.max(*GENERIC_DESKTOP_AXES.start())
+                },
             });
         }
         let allowed = (vendor(page) && Some(page) == application)
@@ -266,14 +469,18 @@ fn pen_or_vendor(descriptor: &[u8]) -> Result<(), PublishRefusal> {
 }
 
 fn game_or_vendor(descriptor: &[u8]) -> Result<(), PublishRefusal> {
-    let (summary, inputs, collections) =
+    let (summary, inputs, collections, hazards) =
         parse_with_collections(descriptor).map_err(|_| PublishRefusal::Malformed)?;
     if summary.collections.is_empty() {
         return Err(PublishRefusal::Malformed);
     }
+    named_as_macos_names(&collections, hazards)?;
     // Every collection, of any type and at any depth: Apple's drivers and
     // its vendor-message parser match a collection's usage wherever it is.
-    for &CollectionUsage { page, usage, kind } in &collections {
+    for &CollectionUsage {
+        page, usage, kind, ..
+    } in &collections
+    {
         if page == APPLE_VENDOR_PAGE && APPLE_COLLECTION_USAGES.contains(&usage) {
             return Err(PublishRefusal::ApplePage {
                 usage_page: page,
@@ -366,6 +573,117 @@ fn apple_event_page(page: u16) -> bool {
     page != APPLE_VENDOR_PAGE && APPLE_EVENT_PAGES.contains(&page)
 }
 
+/// Generic Desktop Pointer: an absolute pointer, as a pen is.
+const GENERIC_DESKTOP_POINTER: u16 = 0x01;
+const GENERIC_DESKTOP_MOUSE: u16 = 0x02;
+
+/// What a host's HID system made of a device it published, read back from
+/// the system after publishing (on macOS, the `IOHIDUserDevice`'s registry
+/// `PrimaryUsagePage`/`PrimaryUsage` and `DeviceUsagePairs`, 32-bit there).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublishedNaming {
+    /// The primary usage page and usage.
+    pub primary: (u32, u32),
+    /// Every usage page and usage pair the system matches drivers on.
+    pub pairs: Vec<(u32, u32)>,
+}
+
+/// Why a published device is withdrawn after the host's HID system named it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamingRefusal {
+    /// The system named no usage pair for it.
+    Unnamed,
+    /// The system named it with a usage its publish policy does not admit.
+    Named {
+        /// The usage page.
+        usage_page: u32,
+        /// The usage.
+        usage: u32,
+    },
+}
+
+impl Display for NamingRefusal {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unnamed => formatter.write_str("this host named no usage for it"),
+            Self::Named { usage_page, usage } => write!(
+                formatter,
+                "this host named it a {usage_page:#06x}:{usage:#04x} device, which it does not \
+                 publish"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NamingRefusal {}
+
+/// Whether a device published under `policy` may stay, given what the
+/// host's HID system named it (#785). The descriptor rules
+/// ([`publishable`]) decide what the system will make of a device before
+/// it exists; this checks what it did, so a parser that reads a collection
+/// otherwise than the system cannot make a published pen or controller a
+/// mouse or a keyboard. A Mouse, Keyboard, Keypad or system-control
+/// Generic Desktop usage, or any Consumer usage, is refused under both
+/// macOS policies; so is any usage outside the policy: for
+/// [`HidPublishPolicy::PenAndVendorOnly`], a digitizer or a vendor page
+/// Apple's drivers do not read, with Generic Desktop Pointer as a pair
+/// only; for [`HidPublishPolicy::GameAndVendorOnly`], a Joystick, a
+/// Gamepad or a vendor page Apple's drivers do not read (its own `0xFF00`
+/// collection usages excepted). A device with no pairs is refused.
+///
+/// # Errors
+///
+/// The first usage refused, the primary first.
+pub fn published_naming_verdict(
+    policy: HidPublishPolicy,
+    naming: &PublishedNaming,
+) -> Result<(), NamingRefusal> {
+    if naming.pairs.is_empty() {
+        return Err(NamingRefusal::Unnamed);
+    }
+    let primary = std::iter::once((naming.primary, true));
+    let pairs = naming.pairs.iter().map(|&pair| (pair, false));
+    for ((usage_page, usage), is_primary) in primary.chain(pairs) {
+        let admitted = match (u16::try_from(usage_page), u16::try_from(usage)) {
+            (Ok(page), Ok(usage)) => named_usage_published(policy, page, usage, is_primary),
+            _ => false,
+        };
+        if !admitted {
+            return Err(NamingRefusal::Named { usage_page, usage });
+        }
+    }
+    Ok(())
+}
+
+fn named_usage_published(policy: HidPublishPolicy, page: u16, usage: u16, primary: bool) -> bool {
+    let input_device = page == PAGE_CONSUMER
+        || (page == PAGE_GENERIC_DESKTOP
+            && (NOT_A_PEN.contains(&usage) || GENERIC_DESKTOP_SYSTEM_CONTROLS.contains(&usage)));
+    let quiet_vendor = vendor(page) && !APPLE_EVENT_PAGES.contains(&page);
+    match policy {
+        HidPublishPolicy::AllAuthorized => true,
+        HidPublishPolicy::Nothing => false,
+        HidPublishPolicy::NoPointers => {
+            page != PAGE_DIGITIZER
+                && !(page == PAGE_GENERIC_DESKTOP
+                    && matches!(usage, GENERIC_DESKTOP_POINTER | GENERIC_DESKTOP_MOUSE))
+        }
+        HidPublishPolicy::PenAndVendorOnly => {
+            !input_device
+                && (page == PAGE_DIGITIZER
+                    || quiet_vendor
+                    || (!primary
+                        && page == PAGE_GENERIC_DESKTOP
+                        && usage == GENERIC_DESKTOP_POINTER))
+        }
+        HidPublishPolicy::GameAndVendorOnly => {
+            !input_device
+                && published_pair(page, usage)
+                && !(page == APPLE_VENDOR_PAGE && APPLE_COLLECTION_USAGES.contains(&usage))
+        }
+    }
+}
+
 /// A driver or service a host bound to a device it published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundDriver {
@@ -435,6 +753,10 @@ pub struct DriverRead {
     /// Whether the host had finished matching drivers to it when it was
     /// read (on macOS, the service was not busy).
     pub quiet: bool,
+    /// Whether `drivers` is everything bound to it. A read that failed, was
+    /// cut short or could not find the device is not: it rules no driver
+    /// out, so it never reads as "no driver".
+    pub complete: bool,
 }
 
 /// What a [`DriverGate`] says now.
@@ -460,6 +782,9 @@ pub enum DriverRefusal {
     /// More than [`MAX_HELD_REPORTS`] input reports arrived before the
     /// verdict.
     Overflow,
+    /// A read after [`DriverVerdict::Keep`] was not complete, so a driver
+    /// bound since could not be ruled out.
+    Unread,
 }
 
 impl Display for DriverRefusal {
@@ -472,6 +797,9 @@ impl Display for DriverRefusal {
             Self::Overflow => formatter.write_str(
                 "it sent more input reports than are held before its drivers are checked",
             ),
+            Self::Unread => {
+                formatter.write_str("this host could not read every driver bound to it")
+            }
         }
     }
 }
@@ -505,8 +833,10 @@ pub enum HeldReport {
 ///
 /// A non-inert driver refuses at once. The device is kept only after inert
 /// reads with the host quiet spanning [`DRIVER_SETTLE`], so a driver whose
-/// matching was deferred is seen first. No verdict by [`DRIVER_DEADLINE`]
-/// refuses it.
+/// matching was deferred is seen first. A read that is not complete
+/// ([`DriverRead::complete`]) never counts as inert: it breaks the settle
+/// while pending, and refuses a kept device at once. No verdict by
+/// [`DRIVER_DEADLINE`] refuses it.
 #[derive(Debug)]
 pub struct DriverGate {
     started: Instant,
@@ -542,10 +872,16 @@ impl DriverGate {
         if let Err(refusal) = bound_driver_verdict(&read.drivers) {
             return self.refuse(DriverRefusal::Bound(refusal));
         }
-        if self.verdict == DriverVerdict::Keep {
+        if !read.complete {
+            // It rules no driver out: a kept device goes at once, and a
+            // pending one does not settle on it.
+            if self.verdict == DriverVerdict::Keep {
+                return self.refuse(DriverRefusal::Unread);
+            }
+            self.inert_since = None;
+        } else if self.verdict == DriverVerdict::Keep {
             return &self.verdict;
-        }
-        if read.quiet {
+        } else if read.quiet {
             let since = *self.inert_since.get_or_insert(now);
             if now.duration_since(since) >= DRIVER_SETTLE {
                 self.verdict = DriverVerdict::Keep;
@@ -586,19 +922,21 @@ impl DriverGate {
         }
     }
 
+    /// Refuses the device for `refusal` whatever its verdict, dropping what
+    /// it held; a gate already refused keeps its own reason. One interface
+    /// of a bridged device refused takes every sibling with it: no report
+    /// passes any of them again. Final.
+    pub fn revoke(&mut self, refusal: DriverRefusal) {
+        if !matches!(self.verdict, DriverVerdict::Refused(_)) {
+            self.refuse(refusal);
+        }
+    }
+
     fn refuse(&mut self, refusal: DriverRefusal) -> &DriverVerdict {
         self.held.clear();
         self.verdict = DriverVerdict::Refused(refusal);
         &self.verdict
     }
-}
-
-/// Every usage that names an `Input` main item, with the page of the
-/// Application collection it belongs to, from the shared descriptor walker.
-pub(crate) fn input_usages(descriptor: &[u8]) -> Result<Vec<InputUsage>, PublishRefusal> {
-    parse_with_inputs(descriptor)
-        .map(|(_, inputs)| inputs)
-        .map_err(|_| PublishRefusal::Malformed)
 }
 
 #[cfg(test)]
@@ -617,6 +955,557 @@ mod tests {
         0x09, 0x30, 0x09, 0x31, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x0D,
         0x09, 0x30, 0x26, 0xFF, 0x1F, 0x95, 0x01, 0x81, 0x02, 0xC0, 0xC0,
     ];
+
+    /// "Pens and vendor only" holds inside the application too: a mouse
+    /// collection or relative motion within a pen is a mouse to macOS.
+    /// macOS names a collection by the Usage Page in force at it and its
+    /// first usage's low 16 bits, or by the next usage when it has none. A
+    /// collection this policy would read as a pen or a controller must not
+    /// be a mouse or keyboard to macOS (#774 review).
+    #[test]
+    fn a_collection_macos_would_name_otherwise_is_never_published() {
+        let pen = HidPublishPolicy::PenAndVendorOnly;
+        let game = HidPublishPolicy::GameAndVendorOnly;
+        let tip = [
+            0x05, 0x0D, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+            0x95, 0x07, 0x81, 0x03,
+        ];
+        let build = |head: &[u8], tail: &[u8]| -> Vec<u8> {
+            head.iter().chain(&tip).chain(tail).copied().collect()
+        };
+        // Extended Digitizer:Pen under Generic Desktop: macOS reads GD
+        // Mouse, Keyboard or Keypad, as the application and nested.
+        for usage in [0x02_u8, 0x06, 0x07] {
+            let top = build(
+                &[0x05, 0x01, 0x0B, usage, 0x00, 0x0D, 0x00, 0xA1, 0x01],
+                &[0xC0],
+            );
+            let nested = build(
+                &[
+                    0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0x0B, usage, 0x00, 0x0D, 0x00,
+                    0xA1, 0x00,
+                ],
+                &[0xC0, 0xC0],
+            );
+            for descriptor in [top, nested] {
+                assert_eq!(
+                    publishable(pen, &descriptor),
+                    Err(PublishRefusal::Collection {
+                        usage_page: 0x01,
+                        usage: u16::from(usage)
+                    }),
+                    "{descriptor:02x?}"
+                );
+            }
+        }
+        // A Physical collection without a usage, followed by Button 2:
+        // macOS reads GD Mouse.
+        let unnamed = [
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x09, 0x02,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x95, 0x07, 0x81, 0x03,
+            0xC0, 0xC0,
+        ];
+        assert_eq!(
+            publishable(pen, &unnamed),
+            Err(PublishRefusal::Collection {
+                usage_page: 0x01,
+                usage: 0x00
+            })
+        );
+        // The same in a gamepad, and an extended Button:2 nested in one.
+        let buttons = [
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02,
+            0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+        ];
+        for head in [
+            &[0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0xA1, 0x00][..],
+            &[
+                0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x0B, 0x02, 0x00, 0x09, 0x00, 0xA1, 0x00,
+            ][..],
+        ] {
+            let descriptor: Vec<u8> = head
+                .iter()
+                .chain(&buttons)
+                .chain(&[0xC0, 0xC0])
+                .copied()
+                .collect();
+            assert!(
+                matches!(
+                    publishable(game, &descriptor),
+                    Err(PublishRefusal::Collection {
+                        usage_page: 0x01,
+                        ..
+                    })
+                ),
+                "{descriptor:02x?}"
+            );
+        }
+        // An extended usage on the page in force reads the same to both,
+        // and an unnamed Logical collection names nothing to macOS.
+        let same_page = build(
+            &[0x05, 0x0D, 0x0B, 0x02, 0x00, 0x0D, 0x00, 0xA1, 0x01],
+            &[0xC0],
+        );
+        assert_eq!(publishable(pen, &same_page), Ok(()));
+        let logical = build(
+            &[0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0xA1, 0x02],
+            &[0xC0, 0xC0],
+        );
+        assert_eq!(publishable(pen, &logical), Ok(()));
+    }
+
+    /// Strict naming: a descriptor macOS could name otherwise than this
+    /// parser is refused, whatever the divergence (#774 review).
+    #[test]
+    fn a_descriptor_macos_could_name_otherwise_is_refused_by_both_macos_policies() {
+        let pen = HidPublishPolicy::PenAndVendorOnly;
+        let game = HidPublishPolicy::GameAndVendorOnly;
+        let tip: &[u8] = &[
+            0x05, 0x0D, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+            0x95, 0x07, 0x81, 0x03,
+        ];
+        let buttons: &[u8] = &[
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02,
+            0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+        ];
+        let relative_xy: &[u8] = &[
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02,
+            0x81, 0x06,
+        ];
+        let join = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
+
+        // A top-level Logical collection: without an Application or
+        // Physical one, macOS names the device by it (extended Pen under
+        // GD: GD Mouse).
+        let logical_pen = join(&[
+            &[0x05, 0x01, 0x0B, 0x02, 0x00, 0x0D, 0x00, 0xA1, 0x02],
+            tip,
+            &[0xC0],
+        ]);
+        assert_eq!(
+            publishable(pen, &logical_pen),
+            Err(PublishRefusal::Collection {
+                usage_page: 0x01,
+                usage: 0x02
+            })
+        );
+        let logical_vendor = join(&[
+            &[0x05, 0x01, 0x0B, 0x02, 0x00, 0x80, 0xFF, 0xA1, 0x02],
+            buttons,
+            relative_xy,
+            &[0xC0],
+        ]);
+        assert_eq!(
+            publishable(game, &logical_vendor),
+            Err(PublishRefusal::Collection {
+                usage_page: 0x01,
+                usage: 0x02
+            })
+        );
+
+        // A usage left pending at End Collection names macOS's next
+        // collection (GD Mouse) or input (a relative Wheel).
+        let pending_mouse = join(&[
+            &[0x05, 0x01, 0x09, 0x05, 0xA1, 0x01],
+            buttons,
+            &[
+                0x05, 0x01, 0x09, 0x02, 0xC0, 0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,
+            ],
+            buttons,
+            &[0xC0],
+        ]);
+        assert_eq!(
+            publishable(game, &pending_mouse),
+            Err(PublishRefusal::Malformed)
+        );
+        let pending_wheel = join(&[
+            &[0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x20, 0xA1, 0x00],
+            tip,
+            &[
+                0x05, 0x01, 0x09, 0x38, 0xC0, 0x05, 0x0D, 0x09, 0x30, 0x15, 0x81, 0x25, 0x7F, 0x75,
+                0x08, 0x95, 0x01, 0x81, 0x06, 0xC0,
+            ],
+        ]);
+        assert_eq!(
+            publishable(pen, &pending_wheel),
+            Err(PublishRefusal::Malformed)
+        );
+
+        // A Delimiter: macOS reads alternative usages this parser ignores.
+        let delimited = join(&[
+            &[
+                0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0xA9, 0x01, 0x09, 0x20, 0x09, 0x21, 0xA9, 0x00,
+                0xA1, 0x00,
+            ],
+            tip,
+            &[0xC0, 0xC0],
+        ]);
+        assert_eq!(publishable(pen, &delimited), Err(PublishRefusal::Malformed));
+
+        // The same pen, named plainly, is published.
+        let plain = join(&[
+            &[0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x20, 0xA1, 0x00],
+            tip,
+            &[0xC0, 0xC0],
+        ]);
+        assert_eq!(publishable(pen, &plain), Ok(()));
+    }
+
+    /// macOS's event driver binds for the real pen and then parses every
+    /// element: GD axes, absolute or relative, and buttons without a
+    /// Digitizer-page Application around them become pointer motion,
+    /// clicks and scrolling (`checkMultiAxisElement`, `parseScrollElement`).
+    /// Under `PenAndVendorOnly` they are refused there (#774 review).
+    #[test]
+    fn pen_axes_and_buttons_outside_a_digitizer_application_are_not_published() {
+        let pen = HidPublishPolicy::PenAndVendorOnly;
+        let absolute_xy: &[u8] = &[
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95,
+            0x02, 0x81, 0x02,
+        ];
+        let buttons: &[u8] = &[
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02,
+            0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+        ];
+        let absolute_wheel: &[u8] = &[
+            0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+        ];
+        let vendor_application: &[u8] = &[0x06, 0x0D, 0xFF, 0x09, 0x01, 0xA1, 0x01];
+        let x = Err(PublishRefusal::Input {
+            usage_page: 0x01,
+            usage: 0x30,
+        });
+        // A real pen, then absolute X/Y and buttons at the top level.
+        assert_eq!(
+            publishable(pen, &[STANDARD_PEN, absolute_xy, buttons].concat()),
+            x
+        );
+        // The same inside a vendor Application.
+        assert_eq!(
+            publishable(
+                pen,
+                &[
+                    STANDARD_PEN,
+                    vendor_application,
+                    absolute_xy,
+                    buttons,
+                    &[0xC0]
+                ]
+                .concat()
+            ),
+            x
+        );
+        // An absolute wheel at the top level.
+        assert_eq!(
+            publishable(pen, &[STANDARD_PEN, absolute_wheel].concat()),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x38
+            })
+        );
+        // Buttons alone in a vendor Application.
+        assert_eq!(
+            publishable(
+                pen,
+                &[STANDARD_PEN, vendor_application, buttons, &[0xC0]].concat()
+            ),
+            Err(PublishRefusal::Input {
+                usage_page: 0x09,
+                usage: 0x01
+            })
+        );
+        // Inside the pen's own Digitizer Application they are a pen's.
+        assert_eq!(publishable(pen, STANDARD_PEN), Ok(()));
+
+        // A Digitizer Application that is not a digitizer device (Stylus,
+        // 0x20): macOS finds no pen around a wheel and buttons in it.
+        let stylus_application = [
+            &[0x05, 0x0D, 0x09, 0x20, 0xA1, 0x01][..],
+            absolute_wheel,
+            buttons,
+            &[0xC0],
+        ]
+        .concat();
+        assert_eq!(
+            publishable(pen, &stylus_application),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x38
+            })
+        );
+        // Device Settings (0x23) or Gesture Character (0x24) inside a real
+        // pen: macOS's nearest digitizer parent says no pen.
+        let open_pen = &STANDARD_PEN[..STANDARD_PEN.len() - 1];
+        for (sub, axis) in [(0x23_u8, 0x38_u8), (0x24, 0x38), (0x23, 0x32)] {
+            let descriptor = [
+                open_pen,
+                &[0x09, sub, 0xA1, 0x02, 0x05, 0x01, 0x09, axis],
+                &[
+                    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xC0, 0xC0,
+                ],
+            ]
+            .concat();
+            assert_eq!(
+                publishable(pen, &descriptor),
+                Err(PublishRefusal::Input {
+                    usage_page: 0x01,
+                    usage: u16::from(axis)
+                }),
+                "{descriptor:02x?}"
+            );
+        }
+        // A two-byte Collection type (`A2 01 01`) is an unknown type to
+        // macOS and an Application to a one-byte reading: refused at the
+        // top level, inside a vendor Application, and also around a button
+        // in a real pen (macOS would pass over it to the pen and keep the
+        // button a pen's; refused anyway, as no tablet names a collection
+        // so).
+        let wide = |inner: &[u8]| {
+            [
+                &[0x05, 0x0D, 0x09, 0x02, 0xA2, 0x01, 0x01][..],
+                inner,
+                &[0xC0],
+            ]
+            .concat()
+        };
+        let wheel_in_wide = wide(absolute_wheel);
+        assert_eq!(
+            publishable(pen, &wheel_in_wide),
+            Err(PublishRefusal::Malformed)
+        );
+        let vendor_wide = [vendor_application, &wheel_in_wide, &[0xC0]].concat();
+        assert_eq!(
+            publishable(pen, &vendor_wide),
+            Err(PublishRefusal::Malformed)
+        );
+        let button_in_pen = [open_pen, &wide(buttons), &[0xC0]].concat();
+        assert_eq!(
+            publishable(pen, &button_in_pen),
+            Err(PublishRefusal::Malformed)
+        );
+        assert_eq!(
+            publishable(HidPublishPolicy::GameAndVendorOnly, &vendor_wide),
+            Err(PublishRefusal::Malformed)
+        );
+        // Each naming macOS reads otherwise, after a real pen so its event
+        // driver would bind: a two-byte Collection type, a 32-bit Usage
+        // Page (`0x1000D` to macOS), a collection named by a usage range.
+        let wheel_app = [
+            0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+            0xC0,
+        ];
+        for head in [
+            &[0x05, 0x0D, 0x09, 0x02, 0xA2, 0x01, 0x01][..],
+            &[0x07, 0x0D, 0x00, 0x01, 0x00, 0x09, 0x02, 0xA1, 0x01][..],
+            &[0x05, 0x0D, 0x19, 0x02, 0x29, 0x02, 0xA1, 0x01][..],
+        ] {
+            let descriptor = [STANDARD_PEN, head, &wheel_app].concat();
+            assert_eq!(
+                publishable(pen, &descriptor),
+                Err(PublishRefusal::Malformed),
+                "{descriptor:02x?}"
+            );
+            assert_eq!(
+                publishable(HidPublishPolicy::GameAndVendorOnly, &descriptor),
+                Err(PublishRefusal::Malformed),
+                "{descriptor:02x?}"
+            );
+        }
+        // A Finger (0x22) collection inside the pen is a digitizer's.
+        let finger = [
+            open_pen,
+            &[0x09, 0x22, 0xA1, 0x02, 0x05, 0x01, 0x09, 0x30],
+            &[
+                0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0xC0, 0xC0,
+            ],
+        ]
+        .concat();
+        assert_eq!(publishable(pen, &finger), Ok(()));
+    }
+
+    #[test]
+    fn a_mouse_inside_a_pen_application_is_not_published_on_a_host_without_seats() {
+        let policy = HidPublishPolicy::PenAndVendorOnly;
+        // Digitizer Pen application holding a Physical Mouse with relative
+        // X and Y.
+        let mouse_in_pen = [
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0x09, 0x02, 0xA1, 0x00, 0x09, 0x30,
+            0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0, 0xC0,
+        ];
+        assert_eq!(
+            publishable(policy, &mouse_in_pen),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x02
+            })
+        );
+        // A relative wheel alone in a pen application.
+        let wheel_in_pen = [
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0,
+        ];
+        assert_eq!(
+            publishable(policy, &wheel_in_pen),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x38
+            })
+        );
+        // A Physical Pointer first, then a Physical Mouse: every
+        // collection counts, not only the first one named.
+        let pointer_then_mouse = [
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x09, 0x30,
+            0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xC0,
+            0x09, 0x02, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x95, 0x05, 0x81, 0x03, 0xC0, 0xC0,
+        ];
+        assert_eq!(
+            publishable(policy, &pointer_then_mouse),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x02
+            })
+        );
+        // The Pointer alone, absolute, is a pen's.
+        assert_eq!(
+            publishable(
+                policy,
+                &pointer_then_mouse[..28]
+                    .iter()
+                    .chain(&[0xC0])
+                    .copied()
+                    .collect::<Vec<_>>()
+            ),
+            Ok(())
+        );
+        // Relative Rz, and a relative X declared Constant.
+        let relative_rz = [
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0x09, 0x35, 0x15, 0x81, 0x25, 0x7F,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0,
+        ];
+        assert_eq!(
+            publishable(policy, &relative_rz),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x35
+            })
+        );
+        let constant_relative_x = [
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0x09, 0x30, 0x15, 0x81, 0x25, 0x7F,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x07, 0xC0,
+        ];
+        assert_eq!(
+            publishable(policy, &constant_relative_x),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x30
+            })
+        );
+        // Relative X outside every collection, then a pen: macOS gives
+        // top-level items to the device too.
+        let top_level_relative_x: Vec<u8> = [
+            0x05, 0x01, 0x09, 0x30, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+        ]
+        .iter()
+        .chain(STANDARD_PEN)
+        .copied()
+        .collect();
+        assert_eq!(
+            publishable(policy, &top_level_relative_x),
+            Err(PublishRefusal::Input {
+                usage_page: 0x01,
+                usage: 0x30
+            })
+        );
+        // An absolute wheel stays a pen's (an airbrush's fingerwheel).
+        let absolute_wheel = [
+            0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x01, 0x09, 0x38, 0x15, 0x00, 0x26, 0xFF,
+            0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0xC0,
+        ];
+        assert_eq!(publishable(policy, &absolute_wheel), Ok(()));
+        assert_eq!(publishable(policy, STANDARD_PEN), Ok(()));
+    }
+
+    fn planned(interface: u8, descriptor: &[u8], claimed: (u16, u16)) -> BridgedHidDevice {
+        BridgedHidDevice {
+            index: 0,
+            interface,
+            report_descriptor: descriptor.to_vec(),
+            vendor_id: 0x056a,
+            product_id: 0x0027,
+            version: 0x0100,
+            country_code: 0,
+            primary_usage_page: claimed.0,
+            primary_usage: claimed.1,
+            location_id: 0,
+            manufacturer: String::new(),
+            product: String::new(),
+            serial: String::new(),
+            input_endpoint: crate::EndpointAddress(0x81),
+            input_length: 16,
+        }
+    }
+
+    /// The process that publishes devices checks each one itself, so a plan
+    /// it is handed cannot publish a keyboard or claim a usage its
+    /// descriptor does not declare (#712 R5-08).
+    #[test]
+    fn the_publishing_process_admits_only_what_the_policy_and_the_descriptor_allow() {
+        let pen = HidPublishPolicy::PenAndVendorOnly;
+        assert_eq!(primary_usage(STANDARD_PEN), (0x0D, 0x02));
+        assert_eq!(
+            admit_publication(pen, &planned(0, STANDARD_PEN, (0x0D, 0x02))),
+            Ok(())
+        );
+        // A keyboard claiming to be a pen is refused for what it is.
+        assert_eq!(
+            admit_publication(pen, &planned(2, BOOT_KEYBOARD, (0x0D, 0x02))),
+            Err(PublicationRefusal::Policy {
+                interface: 2,
+                refusal: PublishRefusal::Collection {
+                    usage_page: 0x01,
+                    usage: 0x06
+                }
+            })
+        );
+        // A pen claiming to be a keyboard: macOS would match keyboard
+        // drivers to the claim.
+        assert_eq!(
+            admit_publication(pen, &planned(0, STANDARD_PEN, (0x01, 0x06))),
+            Err(PublicationRefusal::PrimaryUsage {
+                interface: 0,
+                claimed: (0x01, 0x06),
+                derived: (0x0D, 0x02)
+            })
+        );
+        // The claim is checked even where every interface may be published.
+        assert!(matches!(
+            admit_publication(
+                HidPublishPolicy::AllAuthorized,
+                &planned(0, BOOT_KEYBOARD, (0x0D, 0x02))
+            ),
+            Err(PublicationRefusal::PrimaryUsage { .. })
+        ));
+        // Unreadable bytes publish nothing.
+        assert_eq!(
+            admit_publication(pen, &planned(1, &[0x05, 0x0D, 0x09], (0, 0))),
+            Err(PublicationRefusal::Policy {
+                interface: 1,
+                refusal: PublishRefusal::Malformed
+            })
+        );
+        // A forwarded device: a gamepad, never a keyboard.
+        let game = HidPublishPolicy::GameAndVendorOnly;
+        let gamepad = crate::descriptor_fixtures::GAMEPAD;
+        assert_eq!(
+            admit_publication(game, &planned(0, gamepad, primary_usage(gamepad))),
+            Ok(())
+        );
+        assert!(matches!(
+            admit_publication(game, &planned(0, BOOT_KEYBOARD, (0x01, 0x06))),
+            Err(PublicationRefusal::Policy { .. })
+        ));
+    }
 
     #[test]
     fn a_host_without_seats_publishes_pens_and_vendor_interfaces_only() {
@@ -1167,6 +2056,7 @@ windows-style: Ok(())
                 })
                 .collect(),
             quiet,
+            complete: true,
         }
     }
 
@@ -1248,6 +2138,169 @@ windows-style: Ok(())
         assert_eq!(
             gate.verdict(),
             &DriverVerdict::Refused(DriverRefusal::Overflow)
+        );
+    }
+
+    /// A read that could not see every driver never reads as "no driver":
+    /// it does not settle a pending device, and it removes a kept one.
+    #[test]
+    fn an_incomplete_driver_read_never_keeps_a_device() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let incomplete = DriverRead {
+            complete: false,
+            ..read(&[], true)
+        };
+        let mut gate = DriverGate::new(start);
+        assert_eq!(gate.observe(&incomplete, at(0)), &DriverVerdict::Pending);
+        assert_eq!(
+            gate.observe(&incomplete, at(1_500)),
+            &DriverVerdict::Pending
+        );
+        assert_eq!(
+            gate.observe(&incomplete, at(5_000)),
+            &DriverVerdict::Refused(DriverRefusal::Unsettled)
+        );
+
+        let mut gate = DriverGate::new(start);
+        assert_eq!(
+            gate.observe(&read(&[], true), at(0)),
+            &DriverVerdict::Pending
+        );
+        assert_eq!(gate.observe(&incomplete, at(600)), &DriverVerdict::Pending);
+        // The settle starts over after the incomplete read.
+        assert_eq!(
+            gate.observe(&read(&[], true), at(1_200)),
+            &DriverVerdict::Pending
+        );
+        assert_eq!(
+            gate.observe(&read(&[], true), at(2_200)),
+            &DriverVerdict::Keep
+        );
+        assert_eq!(
+            gate.observe(&incomplete, at(3_200)),
+            &DriverVerdict::Refused(DriverRefusal::Unread)
+        );
+        assert_eq!(gate.report(0, vec![1]), HeldReport::Dropped);
+    }
+
+    /// A sibling's refusal revokes a kept or pending gate at once; a gate
+    /// refused on its own keeps its reason.
+    #[test]
+    fn a_revoked_gate_drops_what_it_held_and_passes_nothing() {
+        let start = Instant::now();
+        let mut pending = DriverGate::new(start);
+        assert_eq!(pending.report(0, vec![1]), HeldReport::Held);
+        pending.revoke(DriverRefusal::Unread);
+        assert_eq!(pending.release(), []);
+        assert_eq!(pending.report(0, vec![2]), HeldReport::Dropped);
+        let mut refused = DriverGate::new(start);
+        assert_eq!(
+            refused.observe(&read(&[], false), start + Duration::from_secs(5)),
+            &DriverVerdict::Refused(DriverRefusal::Unsettled)
+        );
+        refused.revoke(DriverRefusal::Unread);
+        assert_eq!(
+            refused.verdict(),
+            &DriverVerdict::Refused(DriverRefusal::Unsettled)
+        );
+    }
+
+    /// What macOS named a published device decides whether it stays
+    /// (#785): a mouse, keyboard, keypad, consumer or system control is
+    /// withdrawn under both macOS policies, and so is anything outside the
+    /// policy, whatever the descriptor rules made of it.
+    #[test]
+    fn a_device_macos_names_a_mouse_or_keyboard_is_withdrawn() {
+        let pen = HidPublishPolicy::PenAndVendorOnly;
+        let game = HidPublishPolicy::GameAndVendorOnly;
+        let named = |primary: (u32, u32), pairs: &[(u32, u32)]| PublishedNaming {
+            primary,
+            pairs: pairs.to_vec(),
+        };
+        let refused = |usage_page, usage| Err(NamingRefusal::Named { usage_page, usage });
+
+        // A pen, with its stylus and an absolute pointer inside; a Wacom
+        // vendor interface; a gamepad; a vendor controller.
+        assert_eq!(
+            published_naming_verdict(pen, &named((0x0D, 0x02), &[(0x0D, 0x02), (0x0D, 0x20)])),
+            Ok(())
+        );
+        assert_eq!(
+            published_naming_verdict(pen, &named((0x0D, 0x02), &[(0x0D, 0x02), (0x01, 0x01)])),
+            Ok(())
+        );
+        assert_eq!(
+            published_naming_verdict(pen, &named((0xFF0D, 0x01), &[(0xFF0D, 0x01)])),
+            Ok(())
+        );
+        assert_eq!(
+            published_naming_verdict(game, &named((0x01, 0x05), &[(0x01, 0x05)])),
+            Ok(())
+        );
+        assert_eq!(
+            published_naming_verdict(game, &named((0xFF00, 0x01), &[(0xFF00, 0x01)])),
+            Ok(())
+        );
+
+        // A mouse, keyboard, keypad, consumer or system control, as a pair
+        // or as the primary usage, under either policy.
+        for (page, usage) in [
+            (0x01, 0x02),
+            (0x01, 0x06),
+            (0x01, 0x07),
+            (0x0C, 0x01),
+            (0x01, 0x80),
+        ] {
+            for policy in [pen, game] {
+                let base = if policy == pen {
+                    (0x0D, 0x02)
+                } else {
+                    (0x01, 0x05)
+                };
+                assert_eq!(
+                    published_naming_verdict(policy, &named(base, &[base, (page, usage)])),
+                    refused(page, usage),
+                    "{policy:?} pair {page:#x}:{usage:#x}"
+                );
+                assert_eq!(
+                    published_naming_verdict(policy, &named((page, usage), &[base])),
+                    refused(page, usage),
+                    "{policy:?} primary {page:#x}:{usage:#x}"
+                );
+            }
+        }
+
+        // Outside the policy: a gamepad or an Apple page on a tablet, a pen
+        // on a forwarded device, Apple's own collections, a pointer as the
+        // primary usage of a pen, a usage beyond 16 bits, or no pairs.
+        assert_eq!(
+            published_naming_verdict(pen, &named((0x0D, 0x02), &[(0x01, 0x05)])),
+            refused(0x01, 0x05)
+        );
+        assert_eq!(
+            published_naming_verdict(pen, &named((0xFF00, 0x01), &[(0xFF00, 0x01)])),
+            refused(0xFF00, 0x01)
+        );
+        assert_eq!(
+            published_naming_verdict(game, &named((0x01, 0x05), &[(0x0D, 0x02)])),
+            refused(0x0D, 0x02)
+        );
+        assert_eq!(
+            published_naming_verdict(game, &named((0x01, 0x05), &[(0xFF00, 0x23)])),
+            refused(0xFF00, 0x23)
+        );
+        assert_eq!(
+            published_naming_verdict(pen, &named((0x01, 0x01), &[(0x0D, 0x02)])),
+            refused(0x01, 0x01)
+        );
+        assert_eq!(
+            published_naming_verdict(game, &named((0x1_0001, 0x05), &[(0x01, 0x05)])),
+            refused(0x1_0001, 0x05)
+        );
+        assert_eq!(
+            published_naming_verdict(game, &named((0x01, 0x05), &[])),
+            Err(NamingRefusal::Unnamed)
         );
     }
 }

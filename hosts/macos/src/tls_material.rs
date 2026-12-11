@@ -209,9 +209,11 @@ impl SecureFileSystem for MacSecureFileSystem {
         {
             return Err(HostTlsError::UnsafeTraversal(kind.label()));
         }
+        // Non-blocking, so a FIFO is refused by `admit` instead of waiting for
+        // a writer; a regular file reads the same either way.
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => HostTlsError::Missing(kind.label()),
@@ -277,6 +279,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory)?;
         Ok(directory)
+    }
+
+    /// A FIFO named as material is refused as not regular; the open does
+    /// not wait for a writer that never comes.
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_fifo_is_refused_without_blocking_the_loader() -> TestResult {
+        let directory = scratch("fifo")?;
+        let fifo = directory.join("host.crt");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
+        // SAFETY: `name` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0, "mkfifo");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(arcen_transport::host_material::read_bounded(
+                &MacSecureFileSystem,
+                &path,
+                MaterialKind::Certificate,
+            ));
+        });
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(5))?;
+        assert_eq!(
+            result.map(|_| ()),
+            Err(HostTlsError::NotRegular("certificate"))
+        );
+        std::fs::remove_dir_all(&directory).ok();
+        Ok(())
     }
 
     #[test]

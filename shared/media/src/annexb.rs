@@ -372,6 +372,16 @@ pub fn split_access_units(codec: NalCodec, data: &[u8]) -> Vec<&[u8]> {
     units
 }
 
+/// Most NAL units one wire access unit may carry (#715, R5-05).
+///
+/// The video lane admits frames of tens of mebibytes, and a NAL unit needs
+/// only four bytes, so without a count a Pier's single frame could ask a Deck
+/// for millions of per-unit entries. HEVC's highest level allows 600 slice
+/// segments in a picture (Table A.8, `MaxSliceSegmentsPerPicture`); an H.264
+/// picture at Arcen's rates carries fewer, and parameter sets, SEI and a
+/// delimiter add a handful. 4096 keeps every multi-slice stream.
+pub const MAX_NAL_UNITS_PER_ACCESS_UNIT: usize = 4096;
+
 /// Why a wire access unit was refused before any decoder saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessUnitError {
@@ -381,6 +391,7 @@ pub enum AccessUnitError {
     NoNalUnits,
     TruncatedHeader { codec: NalCodec, length: usize },
     ForbiddenBit { codec: NalCodec },
+    TooManyNalUnits { limit: usize },
 }
 
 impl std::fmt::Display for AccessUnitError {
@@ -401,6 +412,12 @@ impl std::fmt::Display for AccessUnitError {
             }
             Self::ForbiddenBit { codec } => {
                 write!(formatter, "{codec:?} NAL has forbidden_zero_bit set")
+            }
+            Self::TooManyNalUnits { limit } => {
+                write!(
+                    formatter,
+                    "Annex-B access unit carries more than {limit} NAL units"
+                )
             }
         }
     }
@@ -425,7 +442,17 @@ pub fn parse_access_unit(codec: NalCodec, data: &[u8]) -> Result<Vec<&[u8]>, Acc
     if data[..first_start_code].iter().any(|byte| *byte != 0) {
         return Err(AccessUnitError::DataBeforeStartCode);
     }
-    let nals: Vec<&[u8]> = nal_units(data).collect();
+    // Counted while walking, so a unit with too many is refused before it
+    // costs more than the limit.
+    let mut nals: Vec<&[u8]> = Vec::new();
+    for nal in nal_units(data) {
+        if nals.len() == MAX_NAL_UNITS_PER_ACCESS_UNIT {
+            return Err(AccessUnitError::TooManyNalUnits {
+                limit: MAX_NAL_UNITS_PER_ACCESS_UNIT,
+            });
+        }
+        nals.push(nal);
+    }
     if nals.is_empty() {
         return Err(AccessUnitError::NoNalUnits);
     }
@@ -1206,6 +1233,33 @@ mod tests {
             parse_access_unit(NalCodec::H264, &padded).unwrap(),
             vec![&[0x65, 1][..]]
         );
+    }
+
+    /// A wire frame of tiny NAL units is refused once it passes the unit
+    /// limit, before it costs more entries than that (#715, R5-05); a
+    /// many-slice picture at the limit still parses.
+    #[test]
+    fn an_access_unit_of_too_many_nal_units_is_refused() {
+        let unit_of = |count: usize| {
+            let mut data = Vec::with_capacity(count * 5);
+            for _ in 0..count {
+                data.extend_from_slice(&[0, 0, 0, 1, 0x41]);
+            }
+            data
+        };
+        let at_limit = unit_of(MAX_NAL_UNITS_PER_ACCESS_UNIT);
+        assert_eq!(
+            parse_access_unit(NalCodec::H264, &at_limit).map(|nals| nals.len()),
+            Ok(MAX_NAL_UNITS_PER_ACCESS_UNIT)
+        );
+        assert_eq!(
+            parse_access_unit(NalCodec::H264, &unit_of(MAX_NAL_UNITS_PER_ACCESS_UNIT + 1)),
+            Err(AccessUnitError::TooManyNalUnits {
+                limit: MAX_NAL_UNITS_PER_ACCESS_UNIT
+            })
+        );
+        // A 64 MiB lane frame of them, as a Pier could send.
+        assert!(parse_access_unit(NalCodec::H264, &unit_of(13_000_000)).is_err());
     }
 
     #[test]

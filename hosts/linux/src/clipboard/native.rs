@@ -6,8 +6,9 @@ use super::{
 };
 use arcen_media::clipboard::formats::{
     choose_host_format, decode_host_payload, host_format, offered_names, render_for_host,
-    validate_payload, IMAGE_PNG, TEXT_PLAIN, TEXT_PLAIN_UTF8, UTF8_STRING, X11_STRING, X11_TEXT,
+    IMAGE_PNG, TEXT_PLAIN, TEXT_PLAIN_UTF8, UTF8_STRING, X11_STRING, X11_TEXT,
 };
+use arcen_media::clipboard::relay::admit_size;
 use arcen_media::clipboard::{ClipboardFlow, ClipboardNegotiation};
 use arcen_protocol::clipboard::ClipboardReassembler;
 use arcen_protocol::messages::{ClipboardDataMsg, CLIPBOARD_DATA};
@@ -160,14 +161,13 @@ pub async fn run() -> Result<(), String> {
                         let Ok(offer) = serde_json::from_value::<ClipboardDataMsg>(value) else {
                             continue;
                         };
-                        if negotiation.allows(ClipboardFlow::ClientToHost, offer.kind.into())
-                            && policy
-                            .check_size(
-                                ClipboardFlow::ClientToHost,
-                                offer.kind.into(),
-                                usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
-                            )
-                            .is_ok()
+                        if admit_size(
+                            negotiation,
+                            ClipboardFlow::ClientToHost,
+                            offer.kind.into(),
+                            usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
+                        )
+                        .is_ok()
                         {
                             let _ = reassembler.begin(offer);
                         }
@@ -185,22 +185,15 @@ pub async fn run() -> Result<(), String> {
                                 continue;
                             }
                         };
-                        if validate_payload(
-                            policy,
+                        if let Ok(item) = ClipboardItem::checked(
+                            negotiation,
                             ClipboardFlow::ClientToHost,
+                            completed.sequence,
                             completed.kind.into(),
-                            &completed.bytes,
-                        )
-                        .is_ok()
-                        {
-                            if let Some(item) = ClipboardItem::new(
-                                completed.sequence,
-                                completed.kind,
-                                completed.take_bytes(),
-                                completed.truncated,
-                            ) {
-                                let _ = remote.replace(item);
-                            }
+                            completed.take_bytes(),
+                            completed.truncated,
+                        ) {
+                            let _ = remote.replace(item);
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
@@ -889,8 +882,18 @@ impl X11Worker {
             .next_sequence
             .checked_add(1)
             .ok_or_else(|| "X11 clipboard sequence exhausted".to_string())?;
-        if let Some(item) = ClipboardItem::new(sequence, kind.into(), bytes, false) {
-            let _ = local.enqueue(item);
+        match ClipboardItem::checked(
+            policy,
+            ClipboardFlow::HostToClient,
+            sequence,
+            kind,
+            bytes,
+            false,
+        ) {
+            Ok(item) => {
+                let _ = local.enqueue(item);
+            }
+            Err(error) => refuse_host_copy(error.token()),
         }
         Ok(())
     }
@@ -927,8 +930,7 @@ impl X11Worker {
             success = true;
         } else if let Some(item) = self.remote_item.as_ref() {
             let rendered = self.atoms.name(request.target).and_then(|name| {
-                render_for_host(name, item.kind.into(), &item.bytes)
-                    .map(std::borrow::Cow::into_owned)
+                render_for_host(name, item.kind(), item.bytes()).map(std::borrow::Cow::into_owned)
             });
             if let Some(payload) = rendered {
                 if payload.len() > CHUNK_BYTES && self.send_incr.is_some() {
@@ -1017,7 +1019,7 @@ impl X11Worker {
         let mut targets = vec![self.atoms.targets, self.atoms.timestamp];
         if let Some(item) = self.remote_item.as_ref() {
             targets.extend(
-                offered_names(item.kind.into(), &item.bytes)
+                offered_names(item.kind(), item.bytes())
                     .into_iter()
                     .filter_map(|name| self.atoms.atom(name)),
             );

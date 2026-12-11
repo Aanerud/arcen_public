@@ -6,4 +6,4 @@
 set -euo pipefail
 REPO="$(git rev-parse --show-toplevel)"
 install -m 0755 "$REPO/scripts/review/pre-commit" "$REPO/.git/hooks/pre-commit"
-echo "installed: .git/hooks/pre-commit -> secret-scan + doc-guard"
+echo "installed: .git/hooks/pre-commit -> hygiene + contracts + secret-scan + doc-guard + change budget"

@@ -22,6 +22,7 @@ path = "src/lib.rs"
 # executor, no runtime, and no product crate.
 [dependencies]
 arcen-media.workspace = true
+arcen-protocol.workspace = true
 arcen-telemetry.workspace = true
 
 [lints]

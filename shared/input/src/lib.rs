@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 pub mod bridged_pen;
+pub mod click_sequence;
 pub mod compositor_pressure;
 pub mod cursor;
 pub mod deck_events;
@@ -42,11 +43,14 @@ pub mod text;
 pub mod touchpad;
 pub mod virtual_device;
 
-pub use lane_outbox::{InputLaneOutbox, InputRecordClass, PEN_CONTACT_BACKLOG_CAP};
+pub use lane_outbox::{
+    INPUT_BACKLOG_CAP, INPUT_BACKLOG_MAX_AGE, InputLaneOutbox, InputRecordClass,
+    PEN_CONTACT_BACKLOG_CAP,
+};
 pub use negotiation::{
     CursorModeNegotiationReason, ResolvedCursorMode, ResolvedTabletMode,
-    TabletModeNegotiationReason, deck_pen_mode, resolve_automatic_cursor_mode, resolve_cursor_mode,
-    resolve_tablet_mode,
+    TabletModeNegotiationReason, TabletRefusalNotices, deck_pen_mode,
+    resolve_automatic_cursor_mode, resolve_cursor_mode, resolve_tablet_mode, tablet_mode_result,
 };
 pub use output_local::{OutputLocalPoint, OutputRect, locate_normalized, locate_output};
 pub use pen_edges::{MAX_BARREL_BUTTONS, PenEdge, PenToolState, plan_pen_edges};
@@ -287,6 +291,16 @@ impl From<arcen_protocol::messages::TabletModeMsg> for TabletMode {
     }
 }
 
+impl From<arcen_protocol::messages::InputCapabilityAvailability> for CapabilityAvailability {
+    fn from(availability: arcen_protocol::messages::InputCapabilityAvailability) -> Self {
+        match availability {
+            arcen_protocol::messages::InputCapabilityAvailability::Available => Self::Available,
+            arcen_protocol::messages::InputCapabilityAvailability::Unavailable => Self::Unavailable,
+            arcen_protocol::messages::InputCapabilityAvailability::Unknown => Self::Unknown,
+        }
+    }
+}
+
 impl From<TabletMode> for arcen_protocol::messages::TabletModeMsg {
     fn from(mode: TabletMode) -> Self {
         match mode {
@@ -374,6 +388,26 @@ pub struct PointerRelativeMotion {
     pub dy: i32,
     /// Low-latency metadata.
     pub metadata: LowLatencyMetadata,
+}
+
+/// The highest pointer button a held-button mask carries, numbered as on the
+/// wire (1 left, 2 middle, 3 right, then the side buttons). The mask has bit
+/// `n` for button `n`, and macOS numbers at most 32 mouse buttons
+/// (`CGMouseButton` 0 to 31). A Pier refuses a button above it before
+/// posting anything; it is never folded into another button's bit (b1
+/// re-review R4-09).
+pub const MAX_POINTER_BUTTON: u8 = 31;
+
+/// The bit `button` takes in a held-button mask (bit `n` for wire button
+/// `n`), or `None` for a button no mask carries: `0`, or one above
+/// [`MAX_POINTER_BUTTON`].
+#[must_use]
+pub const fn held_button_bit(button: u8) -> Option<u32> {
+    if button == 0 || button > MAX_POINTER_BUTTON {
+        None
+    } else {
+        Some(1 << button)
+    }
 }
 
 /// Pointer button transition.
@@ -731,6 +765,20 @@ mod tests {
             touching: true,
             buttons: 1,
             metadata: LowLatencyMetadata::default(),
+        }
+    }
+
+    #[test]
+    fn each_carried_button_has_its_own_bit_and_the_rest_are_refused() {
+        let mut seen = 0_u32;
+        for button in 1..=MAX_POINTER_BUTTON {
+            let bit = held_button_bit(button).expect("a carried button");
+            assert_eq!(bit.count_ones(), 1, "button {button}");
+            assert_eq!(seen & bit, 0, "button {button} shares a bit");
+            seen |= bit;
+        }
+        for refused in [0, MAX_POINTER_BUTTON + 1, 40, u8::MAX] {
+            assert_eq!(held_button_bit(refused), None, "button {refused}");
         }
     }
 

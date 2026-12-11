@@ -8,6 +8,9 @@
 # desktop agent for every graphical session, and then checks that what it
 # started is actually running. An installer that reports success for a host
 # that never listens has happened here three times; this one says so.
+#
+# `a && b || refuse` is meant: refuse exits when any step fails.
+# shellcheck disable=SC2015
 set -u
 
 # shellcheck source=packaging/macos/pier/common.sh
@@ -17,94 +20,205 @@ fail() {
   arcen_log "$*" >&2
 }
 
-# Checked first, before anything here touches a file, and reported last, so a
-# host whose files are not this package's is still started and reachable but
-# the install fails instead of claiming a version it did not lay down.
+# Checked first, before anything here touches a file or runs anything the
+# package laid down. Files that are not this package's are never run: not as
+# root (activation, the identity), not as the service account, not inside
+# Core Audio, and not by launchd or PAM at the next boot, login or sign-in.
+# preinstall stopped every job; they stay stopped (arcen_keep_stopped), and
+# the install fails naming the files. Reinstalling a package whose files then
+# verify lays everything down again and starts the host.
 PAYLOAD_MISMATCHES="$(arcen_payload_mismatches "$(dirname "$0")/$ARCEN_PAYLOAD_MANIFEST")"
+if [ -n "$PAYLOAD_MISMATCHES" ]; then
+  arcen_keep_stopped
+  fail "the installed files are not the ones this package carries:"
+  printf '%s\n' "$PAYLOAD_MISMATCHES" | head -10 | sed 's/^/    /' >&2
+  fail "nothing was started, so this Mac is not serving Decks. Another version's" \
+    "files were kept. Remove Arcen Pier first, keeping its configuration and" \
+    "host identity, then install this package again:"
+  case "$PAYLOAD_MISMATCHES" in
+    *"/Contents/Resources/uninstall.sh"*|*"/Contents/Resources/common.sh"*)
+      # The uninstaller is one of the files that did not verify: never
+      # advise running it as root.
+      fail "  the uninstaller is among those files, so do not run it: delete" \
+        "\"$ARCEN_PIER_APP\" and \"$ARCEN_AGENT_APP\" instead" ;;
+    *) fail "  sudo \"$ARCEN_PIER_APP/Contents/Resources/uninstall.sh\"" ;;
+  esac
+  exit 1
+fi
 
 GROUP_ADMIN="admin"
+
+# Every refusal from here on: nothing that did not finish being made safe may
+# start at the next boot or login, nor serve a key that may have been copied.
+refuse() {
+  [ "$#" -eq 0 ] || fail "$*"
+  arcen_keep_stopped
+  fail "nothing was started, so this Mac is not serving Decks"
+  exit 1
+}
+
+# Whether a person could have copied the host key. Read first: the repair
+# below re-owns the evidence away (#712, R5-04).
+IDENTITY_EXPOSURE="$(arcen_identity_exposure)"
 
 # --- Configuration: the machine's, not a person's --------------------------
 #
 # An earlier package handed the whole support directory, key included, to
 # whoever was at the console during install. Every other account's agent then
 # failed to read the key, and the console user could read — and copy — the
-# identity every Deck had pinned. Nothing here belongs to a person any more.
-mkdir -p "$ARCEN_SUPPORT"
-chown root:wheel "$ARCEN_SUPPORT"
-chmod 755 "$ARCEN_SUPPORT"
+# identity every Deck had pinned. Nothing here belongs to a person any more,
+# and root repairs what a person may have left here without following it
+# (common.sh, "A tree a person may once have owned"; #712, R5-02).
+if [ -L "$ARCEN_SUPPORT" ] || { [ -e "$ARCEN_SUPPORT" ] && [ ! -d "$ARCEN_SUPPORT" ]; }; then
+  refuse "refusing to continue: $ARCEN_SUPPORT is not a plain directory"
+fi
+mkdir -p "$ARCEN_SUPPORT" || refuse
+chown -h root:wheel "$ARCEN_SUPPORT" && arcen_strip_acl "$ARCEN_SUPPORT" \
+  && arcen_set_mode 755 "$ARCEN_SUPPORT" || refuse
+# Before tls is repaired and the evidence with it: a rekey refused below is
+# still required by the next install (arcen_identity_exposure reads this).
+if [ -n "$IDENTITY_EXPOSURE" ]; then
+  arcen_require_rekey "$IDENTITY_EXPOSURE" \
+    || refuse "could not record that this host's key must be replaced"
+  # Every file in the configuration, recovery and tls gets a new inode.
+  ARCEN_REINODE_ALL=1
+fi
 
+for file in "$ARCEN_CONFIG" "$ARCEN_CONFIG.bak"; do
+  [ -e "$file" ] || [ -L "$file" ] || continue
+  arcen_take_file "$file" root:wheel 644 || refuse
+done
 # Written only when absent, so an upgrade never replaces an edited file.
 # Without it the host falls back to fail-safe defaults — loopback only — and is
 # unreachable from another machine.
-if [ ! -f "$ARCEN_CONFIG" ]; then
-  cp "$ARCEN_PIER_APP/Contents/Resources/pier.json" "$ARCEN_CONFIG"
+if [ ! -e "$ARCEN_CONFIG" ]; then
+  cp "$ARCEN_PIER_APP/Contents/Resources/pier.json" "$ARCEN_CONFIG" \
+    && chown -h root:wheel "$ARCEN_CONFIG" && arcen_set_mode 644 "$ARCEN_CONFIG" || refuse
 fi
-for file in "$ARCEN_CONFIG" "$ARCEN_CONFIG.bak"; do
-  [ -f "$file" ] || continue
-  chown root:wheel "$file"
-  chmod 644 "$file"
-done
 
-mkdir -p "$ARCEN_RUN"
-chown "$ARCEN_ACCOUNT":wheel "$ARCEN_RUN"
-chmod 755 "$ARCEN_RUN"
+# The service's sockets. Nothing in it outlives the service, which preinstall
+# stopped, so it is made anew rather than repaired.
+rm -rf "$ARCEN_RUN"
+mkdir -m 755 "$ARCEN_RUN" && chown -h "$ARCEN_ACCOUNT":wheel "$ARCEN_RUN" || refuse
 
 # Crash recovery journals for machine-wide redirection are root-owned.
-mkdir -p "$ARCEN_RECOVERY"
-chown root:wheel "$ARCEN_RECOVERY"
-chmod 700 "$ARCEN_RECOVERY"
-find "$ARCEN_RECOVERY" -mindepth 1 -type f -exec chown root:wheel {} +
-find "$ARCEN_RECOVERY" -mindepth 1 -type f -exec chmod 600 {} +
+arcen_claim_tree "$ARCEN_RECOVERY" \
+  && arcen_refuse_unexpected_entries "$ARCEN_RECOVERY" \
+  && arcen_take_tree "$ARCEN_RECOVERY" root:wheel 700 600 || refuse
 arcen_stop_legacy_timezone_helper
-arcen_restore_legacy_timezone_journal || exit 1
+arcen_restore_legacy_timezone_journal || refuse
 rm -f "$ARCEN_LEGACY_TZ_HELPER_PLIST"
 rm -rf "$ARCEN_TZ_SOCKET_DIR"
 
 # --- Host identity: readable by the service alone --------------------------
-mkdir -p "$ARCEN_TLS"
-if [ -d "$ARCEN_TLS" ]; then
-  # Refuse links inside the identity directory rather than follow them as
-  # root: a planted `host.key` link is how a person who once owned this
-  # directory could have steered a root install into another file.
-  if find "$ARCEN_TLS" -mindepth 1 -type l | grep -q .; then
-    fail "refusing to continue: $ARCEN_TLS contains symbolic links"
-    exit 1
-  fi
+# No link, second name or directory inside: a planted `host.key` link is how a
+# person who once owned this directory could have steered a root install into
+# another file.
+arcen_claim_tree "$ARCEN_TLS" && arcen_refuse_unexpected_entries "$ARCEN_TLS" || refuse
+# On an exposed tree, before anything in it is copied or provisioned:
+# provisioning first "recovers" an interrupted transaction, and a journal and
+# backups a former owner left would be restored into a key they know (and
+# whatever they planted is never copied). A tree that is not exposed was
+# written by root and _arcen alone (any entry a person owns makes it
+# exposed), so its interrupted transaction, such as a renewal preinstall's
+# stop cut short, is the machine's own and is recovered as before.
+if [ -n "$IDENTITY_EXPOSURE" ]; then
+  arcen_purge_identity_leftovers || refuse
 fi
-chown -R "$ARCEN_ACCOUNT":"$GROUP_ADMIN" "$ARCEN_TLS"
-chmod 750 "$ARCEN_TLS"
+arcen_take_tree "$ARCEN_TLS" "$ARCEN_ACCOUNT:$GROUP_ADMIN" 750 600 || refuse
 
-if [ ! -f "$ARCEN_TLS/host.crt" ]; then
-  NAME="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
-  set -- --directory "$ARCEN_TLS" --dns "$NAME.local"
-  for interface in en0 en1; do
-    ADDRESS="$(ipconfig getifaddr "$interface" 2>/dev/null || true)"
-    [ -n "$ADDRESS" ] && set -- "$@" --ip "$ADDRESS"
-  done
-  # As the service account: the key is born with the owner that reads it, so
-  # no later ownership change is needed for it to be private.
-  if ! OUTPUT="$(/usr/bin/sudo -u "$ARCEN_ACCOUNT" "$ARCEN_PIER_BIN" new-host-cert "$@" 2>&1)"; then
+NAME="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+HOST_NAMES=(--dns "$NAME.local")
+for interface in en0 en1; do
+  ADDRESS="$(ipconfig getifaddr "$interface" 2>/dev/null || true)"
+  [ -n "$ADDRESS" ] && HOST_NAMES+=(--ip "$ADDRESS")
+done
+# As the service account: the key is born with the owner that reads it, so
+# no later ownership change is needed for it to be private.
+host_cert() {
+  "$ARCEN_SUDO" -u "$ARCEN_ACCOUNT" "$ARCEN_PIER_BIN" new-host-cert --directory "$ARCEN_TLS" "$@" 2>&1
+}
+REKEYED_SHA256=""
+if [ -n "$IDENTITY_EXPOSURE" ]; then
+  # Re-owning a key cannot revoke a copy: a key a person could read is
+  # replaced, never kept, whatever state the pair is in. Every Deck that
+  # pinned the old one refuses this host until it is pinned again, after
+  # comparing the new fingerprint.
+  arcen_log "this host's TLS key may have been copied: $IDENTITY_EXPOSURE"
+  if [ ! -f "$ARCEN_TLS/host.key" ] || [ ! -f "$ARCEN_TLS/host.crt" ]; then
+    # Half a pair cannot be rekeyed; what is left of it is the exposed
+    # identity, so a new one is made instead.
+    rm -f "$ARCEN_TLS/host.key" "$ARCEN_TLS/host.crt" "$ARCEN_TLS/host.cert-sha256" \
+      "$ARCEN_TLS/host.spki-sha256" "$ARCEN_TLS/host.generated-by-arcen" || refuse
+    if ! OUTPUT="$(host_cert "${HOST_NAMES[@]}")"; then
+      fail "could not create a new TLS identity for this host:"
+      echo "$OUTPUT" >&2
+      refuse
+    fi
+  elif ! OUTPUT="$(host_cert --new-key "${HOST_NAMES[@]}")"; then
+    # A pair from before ownership markers is taken over first, by the
+    # ordinary provisioning run, which adopts only a pair the shared
+    # classifier recognises as an earlier Arcen's own self-signed one. An
+    # operator's own pair is kept untouched, so the rekey is refused again
+    # and nothing serves the key until the operator replaces it.
+    if ! OUTPUT="$(host_cert "${HOST_NAMES[@]}")" \
+      || ! OUTPUT="$(host_cert --new-key "${HOST_NAMES[@]}")"; then
+      fail "could not replace this host's TLS key:"
+      echo "$OUTPUT" >&2
+      fail "This pair is not one Arcen made, so Arcen will not replace it. Either remove" \
+        "both files, and the next install makes a new pair of its own:"
+      fail "  sudo rm \"$ARCEN_TLS/host.key\" \"$ARCEN_TLS/host.crt\""
+      fail "or put a new pair of your own in their place, with the key readable by the" \
+        "service alone, and accept it explicitly as this host's identity:"
+      fail "  sudo install -m 600 -o $ARCEN_ACCOUNT -g $GROUP_ADMIN NEW.key \"$ARCEN_TLS/host.key\""
+      fail "  sudo install -m 644 -o $ARCEN_ACCOUNT -g $GROUP_ADMIN NEW.crt \"$ARCEN_TLS/host.crt\""
+      fail "  sudo bash -c '. \"$ARCEN_PIER_APP/Contents/Resources/common.sh\" && arcen_accept_identity'"
+      refuse "then install this package again"
+    fi
+  fi
+  echo "$OUTPUT"
+  REKEYED_SHA256="$(printf '%s\n' "$OUTPUT" | sed -n 's/^certificate sha256: //p')"
+  arcen_log "replaced this host's TLS key and certificate"
+elif [ -e "$ARCEN_TLS/.arcen-cert.transaction" ]; then
+  # The machine's own transaction, cut short (by preinstall's stop, say):
+  # the ordinary run recovers it first, then decides on what it restored.
+  if ! OUTPUT="$(host_cert "${HOST_NAMES[@]}")"; then
+    fail "could not finish this host's interrupted TLS identity change:"
+    echo "$OUTPUT" >&2
+    refuse
+  fi
+  arcen_log "finished an interrupted change of this host's TLS identity"
+elif [ ! -f "$ARCEN_TLS/host.crt" ]; then
+  if ! OUTPUT="$(host_cert "${HOST_NAMES[@]}")"; then
     fail "could not create this host's TLS identity:"
     echo "$OUTPUT" >&2
-    exit 1
+    refuse
   fi
   arcen_log "created this host's TLS identity"
 fi
-[ -f "$ARCEN_TLS/host.crt" ] || { fail "no certificate after provisioning"; exit 1; }
-find "$ARCEN_TLS" -mindepth 1 -maxdepth 1 -type f -exec chown "$ARCEN_ACCOUNT":"$GROUP_ADMIN" {} +
-find "$ARCEN_TLS" -mindepth 1 -maxdepth 1 -type f -exec chmod 644 {} +
-find "$ARCEN_TLS" -mindepth 1 -maxdepth 1 -type f -name '*.key*' -exec chmod 600 {} +
+[ -f "$ARCEN_TLS/host.crt" ] || refuse "no certificate after provisioning"
+# Certificates and pins readable to administrators, keys to the service
+# alone; nothing in the directory carries an ACL.
+while IFS= read -r -d '' file; do
+  case "$file" in *.key*) mode=600 ;; *) mode=644 ;; esac
+  arcen_take_file "$file" "$ARCEN_ACCOUNT:$GROUP_ADMIN" "$mode" || refuse
+done < <(find "$ARCEN_TLS" -mindepth 1 -maxdepth 1 -type f -print0)
+# The key now in use is the one a later install compares against.
+arcen_record_identity || refuse "could not record this host's TLS identity"
+# Only a rekey this install completed meets the requirement, now that the
+# new key is in use and recorded.
+if [ -n "$IDENTITY_EXPOSURE" ]; then
+  rm -rf "$ARCEN_REKEY_REQUIRED" || refuse
+fi
 
 # --- Logs --------------------------------------------------------------------
 # The service writes here; administrators can read it without sudo; agents,
-# which run as people, write under their own ~/Library/Logs instead.
-mkdir -p "$ARCEN_LOGS"
-chown root:wheel "$(dirname "$ARCEN_LOGS")"
-chmod 755 "$(dirname "$ARCEN_LOGS")"
-chown -R "$ARCEN_ACCOUNT":"$GROUP_ADMIN" "$ARCEN_LOGS"
-chmod 750 "$ARCEN_LOGS"
-find "$ARCEN_LOGS" -mindepth 1 -type f -exec chmod 640 {} +
+# which run as people, write under their own ~/Library/Logs instead. An
+# earlier package gave this directory to the person at the console too.
+arcen_claim_dir "$(dirname "$ARCEN_LOGS")" && arcen_set_mode 755 "$(dirname "$ARCEN_LOGS")" \
+  && arcen_claim_tree "$ARCEN_LOGS" \
+  && arcen_refuse_unexpected_entries "$ARCEN_LOGS" --directories \
+  && arcen_take_tree "$ARCEN_LOGS" "$ARCEN_ACCOUNT:$GROUP_ADMIN" 750 640 || refuse
 chown root:wheel "$ARCEN_NEWSYSLOG" 2>/dev/null
 chmod 644 "$ARCEN_NEWSYSLOG" 2>/dev/null
 chown root:wheel "$ARCEN_PAM"
@@ -112,15 +226,15 @@ chmod 644 "$ARCEN_PAM"
 
 # --- What earlier builds left behind ----------------------------------------
 rm -f "$ARCEN_LEGACY_AGENT_PLIST" "$ARCEN_LEGACY_SERVICE_PLIST"
-rm -f /tmp/arcen-pier.out.log /tmp/arcen-pier.err.log
+rm -f "$ARCEN_LEGACY_OUT_LOG" "$ARCEN_LEGACY_ERR_LOG"
 rm -rf "$ARCEN_PIER_APP.prev" "$ARCEN_PIER_APP.prev2" "$ARCEN_AGENT_APP.prev" "$ARCEN_AGENT_APP.prev2" \
   "$ARCEN_LEGACY_AGENT_APP" "$ARCEN_LEGACY_AGENT_APP.prev" "$ARCEN_LEGACY_AGENT_APP.prev2"
 
 # --- Firewall ----------------------------------------------------------------
 # Only when it is on: an operator who turned it off made that decision.
-if /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null | grep -q "enabled"; then
-  /usr/libexec/ApplicationFirewall/socketfilterfw --add "$ARCEN_PIER_BIN" >/dev/null 2>&1 || true
-  /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "$ARCEN_PIER_BIN" >/dev/null 2>&1 || true
+if "$ARCEN_SOCKETFILTERFW" --getglobalstate 2>/dev/null | grep -q "enabled"; then
+  "$ARCEN_SOCKETFILTERFW" --add "$ARCEN_PIER_BIN" >/dev/null 2>&1 || true
+  "$ARCEN_SOCKETFILTERFW" --unblockapp "$ARCEN_PIER_BIN" >/dev/null 2>&1 || true
   arcen_log "allowed incoming connections to the Pier service through the firewall"
 fi
 
@@ -172,14 +286,16 @@ elif [ -z "$AGENT_UIDS" ]; then
   arcen_log "nobody is logged in; each user's desktop agent starts when they log in"
 fi
 
-# Before the note: a host whose files are not this package's is not "installed".
-if [ -n "$PAYLOAD_MISMATCHES" ]; then
-  fail "the installed files are not the ones this package carries:"
-  printf '%s\n' "$PAYLOAD_MISMATCHES" | head -10 | sed 's/^/    /' >&2
-  fail "another version's files were kept. Remove Arcen Pier first, keeping its" \
-    "configuration and host identity, then install this package again:"
-  fail "  sudo \"$ARCEN_PIER_APP/Contents/Resources/uninstall.sh\""
-  exit 1
+if [ -n "$REKEYED_SHA256" ]; then
+  cat <<NOTE
+
+This Mac's TLS key could have been copied by a person who could once read it
+($IDENTITY_EXPOSURE), so it was replaced. Every Deck that pinned this
+Pier will refuse it, or ask again, until it is pinned anew. Before you trust
+it on a Deck, check that the Deck shows this certificate SHA-256:
+  $REKEYED_SHA256
+It is also in $ARCEN_TLS/host.cert-sha256.
+NOTE
 fi
 
 cat <<'NOTE'

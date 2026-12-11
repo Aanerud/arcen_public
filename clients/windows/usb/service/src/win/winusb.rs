@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! A tablet bound to Microsoft's in-box `WinUSB`, as a shared
-//! [`CapturedUsbDevice`]. Every transfer runs overlapped on its own thread
-//! and completes exactly once; cancellation and deadlines use `CancelIoEx`
-//! on that one transfer.
+//! [`CapturedUsbDevice`]. Every transfer runs overlapped on a worker of the
+//! device's small transfer pool and completes exactly once; cancellation and
+//! deadlines use `CancelIoEx` on that one transfer.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use arcen_usb_bridge::captured_facts::{
@@ -35,7 +36,9 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::core::{GUID, PCWSTR};
 
 use super::wide;
@@ -47,8 +50,13 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 /// How long release waits for transfer threads to let go of the handles.
 const RELEASE_DRAIN: Duration = Duration::from_secs(2);
-/// How often (ms) a waiting transfer looks at its cancellation flag.
-const POLL_MILLIS: u32 = 50;
+/// Longest a waiting transfer goes without looking at its cancellation flag
+/// and deadline. [`CapturedUsbDevice::cancel`] wakes it at once; this only
+/// bounds a cancellation that arrives without that call.
+const CANCEL_RECHECK: Duration = Duration::from_secs(1);
+/// Idle transfer workers a device keeps for its next transfers; a busier
+/// moment starts more, which end when they finish (#718 R6-06).
+const IDLE_WORKERS: usize = 8;
 
 /// A raw handle shared between transfer threads. `WinUSB` allows concurrent
 /// overlapped transfers on one interface handle.
@@ -66,6 +74,148 @@ struct File(HANDLE);
 unsafe impl Send for File {}
 // SAFETY: as above.
 unsafe impl Sync for File {}
+
+/// A Win32 event, closed when the last holder lets go.
+struct Event(HANDLE);
+// SAFETY: an event handle is a kernel object reference usable from any
+// thread; `Event` owns it and closes it once.
+unsafe impl Send for Event {}
+// SAFETY: as above; `SetEvent`/`ResetEvent`/waits are thread-safe.
+unsafe impl Sync for Event {}
+
+impl Event {
+    fn new(manual_reset: bool) -> Option<Self> {
+        // SAFETY: an unnamed, initially unsignalled event.
+        unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }
+            .ok()
+            .map(Self)
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: created by `Event::new`, closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A transfer worker's own events, reused for each transfer it runs.
+struct WorkerEvents {
+    /// Manual-reset: the `OVERLAPPED` completion event.
+    transfer: Event,
+    /// Auto-reset: [`CapturedUsbDevice::cancel`] for the transfer it runs.
+    cancel: Arc<Event>,
+}
+
+type Job = Box<dyn FnOnce(&WorkerEvents) + Send>;
+
+/// An idle worker: the way to hand it a transfer. The worker is sent along
+/// with the transfer, so a worker that is not returned to the pool ends.
+struct Worker {
+    jobs: Sender<(Job, Worker)>,
+    cancel: Arc<Event>,
+}
+
+#[derive(Default)]
+struct IdleWorkers {
+    workers: Vec<Worker>,
+    closed: bool,
+}
+
+/// The device's transfer workers: threads and events reused from one
+/// transfer to the next instead of a thread and an event per transfer
+/// (#718 R6-06). The exporter bounds how many transfers are in flight.
+#[derive(Default)]
+struct TransferPool {
+    idle: Mutex<IdleWorkers>,
+    /// The cancel event of the worker running each transfer.
+    running: Mutex<HashMap<UrbId, Arc<Event>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl TransferPool {
+    /// Runs `work` for `urb` on an idle worker, or a new one. When no worker
+    /// can run it, `work` is dropped, and with it the transfer's
+    /// [`PendingCompletion`], which completes it as failed.
+    fn run(self: &Arc<Self>, urb: UrbId, work: impl FnOnce(&WorkerEvents) + Send + 'static) {
+        let idle = {
+            let mut idle = lock(&self.idle);
+            if idle.closed {
+                return;
+            }
+            idle.workers.pop()
+        };
+        let Some(worker) = idle.or_else(|| self.spawn_worker()) else {
+            return;
+        };
+        let cancel = Arc::clone(&worker.cancel);
+        lock(&self.running).insert(urb, Arc::clone(&cancel));
+        let pool = Arc::downgrade(self);
+        let job: Job = Box::new(move |events| {
+            work(events);
+            if let Some(pool) = pool.upgrade() {
+                let mut running = lock(&pool.running);
+                if running
+                    .get(&urb)
+                    .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+                {
+                    running.remove(&urb);
+                }
+            }
+        });
+        let jobs = worker.jobs.clone();
+        // A worker in the pool is waiting for work: this cannot fail.
+        let _ = jobs.send((job, worker));
+    }
+
+    fn spawn_worker(self: &Arc<Self>) -> Option<Worker> {
+        let events = WorkerEvents {
+            transfer: Event::new(true)?,
+            cancel: Arc::new(Event::new(false)?),
+        };
+        let cancel = Arc::clone(&events.cancel);
+        let (jobs, receiver) = channel();
+        let pool = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("usb-transfer".into())
+            .spawn(move || work_loop(&receiver, &events, &pool))
+            .ok()?;
+        Some(Worker { jobs, cancel })
+    }
+
+    /// Wakes the worker running `urb`, which then sees its cancellation.
+    fn cancel(&self, urb: UrbId) {
+        if let Some(event) = lock(&self.running).get(&urb) {
+            // SAFETY: signals a live event; held under the lock, so it is
+            // never a later transfer's.
+            let _ = unsafe { SetEvent(event.0) };
+        }
+    }
+
+    /// Ends the idle workers; busy ones end when their transfer does.
+    fn close(&self) {
+        let mut idle = lock(&self.idle);
+        idle.closed = true;
+        idle.workers.clear();
+    }
+}
+
+fn work_loop(receiver: &Receiver<(Job, Worker)>, events: &WorkerEvents, pool: &Weak<TransferPool>) {
+    while let Ok((job, worker)) = receiver.recv() {
+        job(events);
+        let Some(pool) = pool.upgrade() else {
+            return;
+        };
+        let mut idle = lock(&pool.idle);
+        if idle.closed || idle.workers.len() >= IDLE_WORKERS {
+            return;
+        }
+        idle.workers.push(worker);
+    }
+}
 
 /// The open device and its interface handles, closed when the last transfer
 /// thread and the device let go.
@@ -113,6 +263,7 @@ pub(crate) struct WinUsbDevice {
     /// Endpoint address → owning interface number.
     endpoints: HashMap<u8, u8>,
     release_hook: Mutex<Option<ReleaseHook>>,
+    transfers: Arc<TransferPool>,
 }
 
 impl std::fmt::Debug for WinUsbDevice {
@@ -233,6 +384,7 @@ impl WinUsbDevice {
             raw,
             endpoints,
             release_hook: Mutex::new(Some(release_hook)),
+            transfers: Arc::default(),
         })
     }
     fn handle_for_endpoint(&self, endpoint: EndpointAddress) -> Option<(Arc<Handles>, Interface)> {
@@ -254,6 +406,7 @@ impl WinUsbDevice {
             }
             drop(handles);
         }
+        self.transfers.close();
         let hook = self
             .release_hook
             .lock()
@@ -386,46 +539,72 @@ fn speed(interface: Interface) -> Option<UsbSpeed> {
     }
 }
 
-/// One overlapped transfer: starts it, waits for it while honouring
-/// cancellation and an optional deadline, and returns the outcome.
+/// Milliseconds to wait, rounded up so a deadline is not polled early.
+fn wait_millis(duration: Duration) -> u32 {
+    let millis = duration.as_micros().div_ceil(1_000).max(1);
+    u32::try_from(millis).unwrap_or(u32::MAX)
+}
+
+/// One overlapped transfer on a worker's `events`: starts it, waits for it
+/// while honouring cancellation and an optional deadline, and returns the
+/// outcome. Waits are signalled (completion, `cancel`) or timed to the
+/// deadline; a quiet pending read does not poll.
 fn overlapped(
     handles: &Handles,
     interface: Interface,
     completion: &PendingCompletion,
     deadline: Option<Instant>,
+    events: &WorkerEvents,
     start: impl FnOnce(*const OVERLAPPED) -> windows::core::Result<()>,
 ) -> (BackendStatus, u32) {
-    // SAFETY: a manual-reset, initially unsignalled event.
-    let Ok(event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
-        return (BackendStatus::Io, 0);
-    };
+    // SAFETY: this worker's own events. A cancel signalled for an earlier
+    // transfer is cleared; one for this transfer is seen through the flag,
+    // which the exporter raises before it calls `cancel`.
+    unsafe {
+        let _ = ResetEvent(events.transfer.0);
+        let _ = ResetEvent(events.cancel.0);
+    }
     let overlapped = OVERLAPPED {
-        hEvent: event,
+        hEvent: events.transfer.0,
         ..Default::default()
     };
     let started = start(&raw const overlapped);
-    let outcome = match started {
+    match started {
         Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => (status_of(&error), 0),
         _ => {
+            let waits = [events.transfer.0, events.cancel.0];
             let mut cancelled_by = None;
             loop {
-                // SAFETY: waits on our own event.
-                if unsafe { WaitForSingleObject(event, POLL_MILLIS) } == WAIT_OBJECT_0 {
-                    break;
-                }
-                let reason = if completion.is_cancelled() {
-                    Some(BackendStatus::Cancelled)
-                } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    Some(BackendStatus::TimedOut)
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    if cancelled_by.is_none() {
+                if cancelled_by.is_none() {
+                    let reason = if completion.is_cancelled() {
+                        Some(BackendStatus::Cancelled)
+                    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        Some(BackendStatus::TimedOut)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
                         cancelled_by = Some(reason);
                         // SAFETY: cancels exactly this transfer.
                         let _ = unsafe { CancelIoEx(handles.file.0, Some(&raw const overlapped)) };
                     }
+                }
+                let wait = match (cancelled_by, deadline) {
+                    (None, Some(deadline)) => deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(CANCEL_RECHECK),
+                    _ => CANCEL_RECHECK,
+                };
+                // SAFETY: waits on this worker's own events.
+                let woken = unsafe {
+                    if cancelled_by.is_none() {
+                        WaitForMultipleObjects(&waits, false, wait_millis(wait))
+                    } else {
+                        WaitForSingleObject(events.transfer.0, wait_millis(wait))
+                    }
+                };
+                if woken == WAIT_OBJECT_0 {
+                    break;
                 }
             }
             let mut transferred = 0_u32;
@@ -447,10 +626,7 @@ fn overlapped(
                 ),
             }
         }
-    };
-    // SAFETY: created above; the transfer is no longer in flight.
-    let _ = unsafe { CloseHandle(event) };
-    outcome
+    }
 }
 
 impl CapturedUsbDevice for WinUsbDevice {
@@ -492,7 +668,8 @@ impl CapturedUsbDevice for WinUsbDevice {
                     completion.refuse(BackendRefusal::UnknownTarget);
                     return;
                 };
-                std::thread::spawn(move || {
+                let urb = completion.urb();
+                self.transfers.run(urb, move |events| {
                     let packet = WINUSB_SETUP_PACKET {
                         RequestType: setup.request_type,
                         Request: setup.request,
@@ -504,7 +681,7 @@ impl CapturedUsbDevice for WinUsbDevice {
                     let mut buffer = if is_in { vec![0_u8; in_length] } else { data };
                     let deadline = Some(Instant::now() + timeout.max(Duration::from_millis(1)));
                     let (status, transferred) =
-                        overlapped(&handles, interface, &completion, deadline, |ov| {
+                        overlapped(&handles, interface, &completion, deadline, events, |ov| {
                             // SAFETY: `buffer` outlives the transfer, which
                             // `overlapped` waits for before returning.
                             unsafe {
@@ -517,7 +694,12 @@ impl CapturedUsbDevice for WinUsbDevice {
                                 )
                             }
                         });
-                    let data = if is_in && status == BackendStatus::Completed {
+                    if !is_in {
+                        // What WinUSB says the device took (#718 R1-05).
+                        completion.complete_written(status, transferred as usize);
+                        return;
+                    }
+                    let data = if status == BackendStatus::Completed {
                         buffer.truncate(transferred as usize);
                         buffer
                     } else {
@@ -567,22 +749,24 @@ impl CapturedUsbDevice for WinUsbDevice {
             completion.refuse(BackendRefusal::UnknownTarget);
             return;
         };
-        std::thread::spawn(move || {
+        let urb = completion.urb();
+        self.transfers.run(urb, move |events| {
             let mut buffer = vec![0_u8; length];
             // No deadline: the transfer stays pending until the tablet
             // reports, it is cancelled, or the device goes away.
-            let (status, transferred) = overlapped(&handles, interface, &completion, None, |ov| {
-                // SAFETY: `buffer` outlives the transfer (see `overlapped`).
-                unsafe {
-                    WinUsb_ReadPipe(
-                        interface.0,
-                        endpoint.0,
-                        Some(buffer.as_mut_slice()),
-                        None,
-                        Some(ov),
-                    )
-                }
-            });
+            let (status, transferred) =
+                overlapped(&handles, interface, &completion, None, events, |ov| {
+                    // SAFETY: `buffer` outlives the transfer (see `overlapped`).
+                    unsafe {
+                        WinUsb_ReadPipe(
+                            interface.0,
+                            endpoint.0,
+                            Some(buffer.as_mut_slice()),
+                            None,
+                            Some(ov),
+                        )
+                    }
+                });
             buffer.truncate(transferred as usize);
             completion.complete(
                 status,
@@ -606,19 +790,23 @@ impl CapturedUsbDevice for WinUsbDevice {
             completion.refuse(BackendRefusal::UnknownTarget);
             return;
         };
-        std::thread::spawn(move || {
+        let urb = completion.urb();
+        self.transfers.run(urb, move |events| {
             let deadline = Some(Instant::now() + timeout.max(Duration::from_millis(1)));
-            let (status, _) = overlapped(&handles, interface, &completion, deadline, |ov| {
-                // SAFETY: `data` outlives the transfer (see `overlapped`).
-                unsafe { WinUsb_WritePipe(interface.0, endpoint.0, &data, None, Some(ov)) }
-            });
-            completion.complete(status, Vec::new());
+            let (status, written) =
+                overlapped(&handles, interface, &completion, deadline, events, |ov| {
+                    // SAFETY: `data` outlives the transfer (see `overlapped`).
+                    unsafe { WinUsb_WritePipe(interface.0, endpoint.0, &data, None, Some(ov)) }
+                });
+            // What WinUSB says the device took (#718 R1-05).
+            completion.complete_written(status, written as usize);
         });
     }
 
-    fn cancel(&self, _urb: UrbId) {
-        // Each transfer thread polls its completion's cancellation flag,
-        // which the exporter has already raised, and cancels its own I/O.
+    fn cancel(&self, urb: UrbId) {
+        // The exporter has already raised the transfer's cancellation flag;
+        // wake its worker to see it and cancel its own I/O.
+        self.transfers.cancel(urb);
     }
 
     fn release(mut self: Box<Self>, reason: ReleaseReason) -> ReleaseOutcome {

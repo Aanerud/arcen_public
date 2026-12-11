@@ -1,8 +1,9 @@
 # Audio Input Architecture
 
 Audio Input is an opt-in microphone-v1 subprotocol on the unchanged global
-protocol v3. It applies only to direct macOS Deck connections to Linux and
-Windows Piers.
+protocol v3. It applies only to direct macOS Deck connections to Linux,
+Windows and macOS Piers; the macOS Pier offers it on single-display sessions
+only.
 
 Deck advertises microphone-v1 only after the user enables its launch-only local
 toggle. Microphone consent is never restored from persisted settings, so every
@@ -27,6 +28,46 @@ buffers are zeroed on failure, reset, and drop. Binary and serde
 contracts remain in `arcen-protocol`; unsafe native device work remains in its
 platform owner.
 
+Each Pier drives that behaviour through one receiver,
+`arcen_media::audio::microphone_ingress::MicIngress` (feature `audio-opus`).
+The Pier binds a negotiated stream to the nonzero generation its native owner
+authorized (`ActiveMic::from_binding`, which proves equality only), and the
+receiver then parses, decodes and queues each wire frame, produces exactly one
+20 ms frame per tick (exact silence when nothing is queued) and offers it once
+to the Pier's sink, wiping its scratch afterwards. The sink answers with a
+shared outcome (queued, or a full-queue drop that is counted and never
+replayed) or a shared fault (timed out, unavailable, removed, binding lost,
+unsafe cleanup) carrying the Pier's own native error. The driver-backed
+macOS and Windows sinks report in one shared vocabulary,
+`MicrophoneDeviceError`, which `MicIngress::tick_device` classifies. Only the first terminal
+fault of an attachment is counted, whether it comes from a write or from
+teardown. `begin_stop` closes the receiver to further frames and ticks, wipes
+queued audio and asks the sink for its single clear with the pre-clear queue
+depth. The receiver owns no clock, thread, device, token or credential:
+publication into the operating system, its deadlines, and the proof that
+teardown completed stay with each Pier, because each must prove a different
+owner can hear the audio. Every Pier uses the receiver. The macOS Pier starts
+it before opening its HAL sender, so a refused stream never admits a session
+to the hub. The Linux Pier runs it in the per-user helper. Every Pier uses
+its strict form (`ingest_strict`): an implausible ordering jump stops the
+microphone without decoding the frame or rebasing the order.
+
+A Pier that stops the microphone while the session goes on (an ordering
+jump, a failed virtual microphone or helper, or an exhausted microphone
+lane, `PierMicrophoneStop`) tears its sink down once and tells the Deck with
+a disabled `microphone_stream_result`, which every Deck that has a
+microphone honours by retiring its capture. `microphone_stream_stop` is the
+Deck's message to the Pier: a Pier checks it against the generation it
+negotiated (`MicrophoneStreamStopMsg::is_valid_for`), stops the microphone
+for a valid one and ends the session for any other. A Deck also honours a
+valid stop for the generation it is capturing or starting, which older
+Linux Piers sent instead of the result. Video, input and the rest of the
+session are untouched either way.
+
+Before forwarding a frame to the helper, the Linux network service checks it
+with the decode-free `MicrophonePreflight`, which keeps its own ordering
+anchor; the helper checks every frame again.
+
 Deck uses AVAudioEngine after the host enables the stream and macOS grants
 permission. Capture startup is cancellable and does not block transport keepalives.
 The capture callback validates channel layout and stride, normalizes to the fixed
@@ -42,6 +83,26 @@ into a live process.
 Engine/device/permission/progress failures close capture and send a typed,
 generation-bound microphone-v1 stop control so the Pier immediately withdraws
 publication without ending an otherwise healthy session.
+
+For headless verification, `media-smoke --microphone-tone` replaces capture
+with `arcen_deck_core::microphone::tone::ToneMicrophone`: a 1 kHz sine at
+about −12 dBFS, delivered as v1 frames on the 20 ms capture clock with the
+same sequence, timestamp, stop and finish behaviour as a capture. It opens no
+device, asks for no permission and records nothing, so a Pier's microphone
+endpoint can be read back and checked for exactly that tone. Only the smoke
+command can select it; the Deck's window and settings cannot.
+
+The read-back is each Pier's `probe-microphone` (`arcen-pier` on Linux and
+Windows, `arcen-pier-macos` on macOS): it records the Arcen Microphone endpoint
+the way a recording application does, in the served user's session (on Linux,
+`parec` on the helper's `arcen_microphone_<generation>` pipe source in that
+user's audio server; it loads, unloads and selects nothing), and hands the
+samples to the shared `arcen_media::audio::tone_check`. That check splits the
+recording into 20 ms blocks and counts silence, the tone (its bin carries at
+least 80% of the block's energy) and other sound; one result line and the
+exit status (0 heard, 3 silent, 4 other sound, 2 no recording) are the same on
+every Pier. On macOS the recording process needs the Microphone permission,
+without which the device reads as silence.
 
 Linux runs authenticated per-user recovery whenever the session lease and user
 environment become available, including policy-off, legacy-client, and backend

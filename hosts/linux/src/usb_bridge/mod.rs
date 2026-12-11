@@ -150,7 +150,10 @@ static NATIVE_TABLET: std::sync::OnceLock<arcen_session::pier_config::NativeTabl
 pub fn configure_native_tablet(
     setting: Option<arcen_session::pier_config::NativeTabletSetting>,
 ) -> arcen_session::pier_config::NativeTabletPolicy {
-    let policy = arcen_session::pier_config::NativeTabletPolicy::resolve(setting);
+    let policy = arcen_session::pier_config::NativeTabletPolicy::resolve(
+        setting,
+        arcen_session::pier_config::NativeTabletDefault::Off,
+    );
     *NATIVE_TABLET.get_or_init(|| policy)
 }
 
@@ -158,7 +161,12 @@ pub fn configure_native_tablet(
 /// configuration-less default.
 #[must_use]
 pub fn native_tablet_policy() -> arcen_session::pier_config::NativeTabletPolicy {
-    *NATIVE_TABLET.get_or_init(|| arcen_session::pier_config::NativeTabletPolicy::resolve(None))
+    *NATIVE_TABLET.get_or_init(|| {
+        arcen_session::pier_config::NativeTabletPolicy::resolve(
+            None,
+            arcen_session::pier_config::NativeTabletDefault::Off,
+        )
+    })
 }
 
 /// Whether this binary contains Native tablet, the administrator enabled it,

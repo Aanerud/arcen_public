@@ -25,6 +25,7 @@ release lockfile and update this file before distribution.
 | `x509-parser` 0.18.1 | Rusticata contributors | MIT OR Apache-2.0 | https://github.com/rusticata/x509-parser | Production certificate-policy parsing; retain the selected license notice in distributed dependency notices. |
 | `subtle` 2.6.1 | dalek cryptography contributors | BSD-3-Clause | https://github.com/dalek-cryptography/subtle | Production constant-time pin comparison; retain the BSD 3-Clause notice in distributed dependency notices. |
 | `png` 0.18.1 | png crate contributors | MIT OR Apache-2.0 | https://github.com/image-rs/image-png | Direct pure-Rust clipboard PNG decoder/encoder; retain the selected license notice in distributed dependency notices. |
+| `rayon` 1.12.0, `rayon-core` 1.13.0, with `crossbeam-deque` 0.8.7, `crossbeam-epoch` 0.9.20, `crossbeam-utils` 0.8.22 and `either` 1.17.0 | The Rayon developers; The Crossbeam Project Developers; `either` contributors | MIT OR Apache-2.0 | https://github.com/rayon-rs/rayon ; https://github.com/crossbeam-rs/crossbeam ; https://github.com/rayon-rs/either | The shared persistent conversion pool (`arcen_media::video::ConversionPool`, feature `conversion-pool`): linked into `arcen-capenc` on Windows and Linux through its `nvenc` and `software-h264` features; not in the Decks or the macOS Pier. Retain the selected licence notices in distributed dependency notices. |
 | `x11rb` 0.13.2 | x11rb contributors | MIT OR Apache-2.0 | https://github.com/psychon/x11rb | Direct Linux-only pure-Rust X11/XFixes clipboard client; retain the selected license notice in distributed dependency notices. |
 | `nv-codec-headers` (ffnvcodec) n12.1.14.1 (tag object `e1ff958747e9e08247cea31b6e629d61ece824c0`, commit `7c8e7fc751f803c672b42c37d9199c8a4f98b327`) | NVIDIA Corporation (2010-2023) | MIT | https://github.com/FFmpeg/nv-codec-headers | Clean-room MIT NVENC API declarations, NVENC API version 12.1. Arcen vendors only `include/ffnvcodec/nvEncodeAPI.h` and derives `nvEncodeAPI.rs`, `version.rs` and `guid.rs` from it. The license text is reproduced verbatim in `third_party/nv-codec-headers/LICENSE`. Arcen does **not** redistribute the NVIDIA Video Codec SDK or any SDK-derived header; do not regenerate these bindings from the SDK. `scripts/ci/check-publication-hygiene.sh` enforces that every derived symbol and every provenance tag matches the vendored header. |
 | `nvapi` (NVIDIA NVAPI SDK headers) (`cd6918f60b3c9a0476fdfe7e89bb32330602049d`) | NVIDIA Corporation | MIT | https://github.com/NVIDIA/nvapi | ABI declarations and QueryInterface IDs in `hosts/windows/src/nvapi.rs` and `hosts/windows/src/nvapi_inventory.rs` are derived from NVIDIA's public MIT-licensed NVAPI SDK at that commit; the Rust bindings themselves are original. No NVAPI header, library or binary is vendored or redistributed — only the derived declarations are present, and MIT attribution is required for those. Windows-only; reached through the `nvapi64.dll` already installed with the NVIDIA driver. |
@@ -1020,7 +1021,7 @@ Do not edit this section by hand; regenerate it.
 
 Every package below is reachable from a release artefact through a `normal` or `build` dependency edge on that artefact's target triple, with build-script and proc-macro dependencies resolved for the machine the release is built on (macOS on Apple silicon, Linux x86-64, Windows x86-64 MSVC). Dev-dependencies are excluded because they are not redistributed. The *Artefacts* column records which builds carry the package.
 
-430 third-party packages across 32 distinct licence expressions.
+434 third-party packages across 32 distinct licence expressions.
 
 ### (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0
 
@@ -1312,6 +1313,8 @@ Every package below is reachable from a release artefact through a `normal` or `
 | `cpufeatures` | 0.3.0 | macOS, Windows, Linux | https://github.com/RustCrypto/utils |
 | `crc32fast` | 1.5.0 | macOS, Windows, Linux | https://github.com/srijs/rust-crc32fast |
 | `crossbeam-channel` | 0.5.16 | macOS, Windows, Linux | https://github.com/crossbeam-rs/crossbeam |
+| `crossbeam-deque` | 0.8.7 | Windows, Linux | https://github.com/crossbeam-rs/crossbeam |
+| `crossbeam-epoch` | 0.9.20 | Windows, Linux | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-queue` | 0.3.13 | macOS | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | 0.8.22 | macOS, Windows, Linux | https://github.com/crossbeam-rs/crossbeam |
 | `crypto-common` | 0.1.7 | macOS, Windows, Linux | https://github.com/RustCrypto/traits |
@@ -1404,6 +1407,8 @@ Every package below is reachable from a release artefact through a `normal` or `
 | `rand_pcg` | 0.10.2 | macOS, Windows, Linux | https://github.com/rust-random/rngs |
 | `range-alloc` | 0.1.5 | Windows | https://github.com/gfx-rs/range-alloc |
 | `raw-window-metal` | 1.1.0 | macOS | https://github.com/rust-windowing/raw-window-metal |
+| `rayon` | 1.12.0 | Windows, Linux | https://github.com/rayon-rs/rayon |
+| `rayon-core` | 1.13.0 | Windows, Linux | https://github.com/rayon-rs/rayon |
 | `rcgen` | 0.14.8 | macOS, Windows, Linux | https://github.com/rustls/rcgen |
 | `read-fonts` | 0.39.2 | macOS, Windows | https://github.com/googlefonts/fontations |
 | `regex` | 1.13.1 | macOS, Linux | https://github.com/rust-lang/regex |
@@ -1616,9 +1621,9 @@ Every package below is reachable from a release artefact through a `normal` or `
 
 The tables above are an inventory. MIT, BSD and Apache-2.0 all require the copyright notice and permission text to travel with the distribution, so the texts themselves follow. Packages are grouped by identical licence text; every package sharing a text is listed against it, with its own copyright line preserved.
 
-#### Notice 1 — applies to 103 package(s)
+#### Notice 1 — applies to 107 package(s)
 
-`ahash 0.8.12`, `arrayvec 0.7.8`, `asn1-rs 0.7.2`, `asn1-rs-derive 0.6.0`, `atomic-waker 1.1.2`, `autocfg 1.5.1`, `base64 0.22.1`, `bitflags 1.3.2`, `bitflags 2.13.1`, `cc 1.4.0`, `cexpr 0.6.0`, `cfg-if 1.0.4`, `cmake 0.1.58`, `core-foundation 0.10.1`, `core-foundation 0.9.4`, `core-foundation-sys 0.8.7`, `core-graphics 0.23.2`, `core-graphics 0.25.0`, `core-graphics-types 0.1.3`, `core-graphics-types 0.2.0`, `coreaudio-rs 0.11.3`, `crossbeam-channel 0.5.16`, `crossbeam-queue 0.3.13`, `crossbeam-utils 0.8.22`, `der-parser 10.0.0`, `displaydoc 0.2.7`, `either 1.17.0`, `equivalent 1.0.2`, `errno 0.3.14`, `euclid 0.22.14`, `event-listener 5.4.2`, `event-listener-strategy 0.5.4`, `fastrand 2.5.0`, `find-msvc-tools 0.1.9`, `flate2 1.1.9`, `form_urlencoded 1.2.3`, `futures-lite 2.6.1`, `gethostname 1.1.0`, `glob 0.3.4`, `hashbrown 0.16.1`, `hashbrown 0.17.1`, `heck 0.5.0`, `idna 1.1.0`, `idna_adapter 1.2.1`, `indexmap 2.14.0`, `itertools 0.13.0`, `itertools 0.14.0`, `jobserver 0.1.35`, `lazy_static 1.5.0`, `libpulse-binding 2.30.1`, `libpulse-simple-binding 2.29.0`, `libpulse-simple-sys 1.22.0`, `libpulse-sys 1.23.0`, `linux-raw-sys 0.12.1`, `lock_api 0.4.14`, `log 0.4.33`, `nasm-rs 0.3.2`, `num-bigint 0.4.8`, `num-derive 0.4.2`, `num-integer 0.1.46`, `num-traits 0.2.19`, `nusb 0.1.14`, `oid-registry 0.8.1`, `once_cell 1.21.4`, `ordered-stream 0.2.0`, `parking 2.2.1`, `parking_lot 0.12.5`, `parking_lot_core 0.9.12`, `percent-encoding 2.3.2`, `pkg-config 0.3.33`, `png 0.18.1`, `pollster 0.4.0`, `regex 1.13.1`, `regex-automata 0.4.16`, `regex-syntax 0.8.11`, `renderdoc-sys 1.1.0`, `rustc-hash 1.1.0`, `rustc_version 0.4.1`, `rusticata-macros 4.1.0`, `rustix 1.1.4`, `rustls 0.23.46`, `rustls-native-certs 0.8.4`, `rustls-pemfile 2.2.0`, `scopeguard 1.2.0`, `security-framework 3.7.0`, `security-framework-sys 2.17.0`, `signal-hook-registry 1.4.8`, `smallvec 1.15.2`, `smol_str 0.2.2`, `socket2 0.6.5`, `stable_deref_trait 1.2.1`, `symlink 0.1.0`, `system-deps 7.0.8`, `thread_local 1.1.10`, `tungstenite 0.24.0`, `unicode-segmentation 1.13.3`, `unicode-width 0.2.2`, `url 2.5.9`, `uuid 1.24.0`, `version_check 0.9.5`, `weezl 0.1.12`, `x509-parser 0.18.1`, `yasna 0.6.0`
+`ahash 0.8.12`, `arrayvec 0.7.8`, `asn1-rs 0.7.2`, `asn1-rs-derive 0.6.0`, `atomic-waker 1.1.2`, `autocfg 1.5.1`, `base64 0.22.1`, `bitflags 1.3.2`, `bitflags 2.13.1`, `cc 1.4.0`, `cexpr 0.6.0`, `cfg-if 1.0.4`, `cmake 0.1.58`, `core-foundation 0.10.1`, `core-foundation 0.9.4`, `core-foundation-sys 0.8.7`, `core-graphics 0.23.2`, `core-graphics 0.25.0`, `core-graphics-types 0.1.3`, `core-graphics-types 0.2.0`, `coreaudio-rs 0.11.3`, `crossbeam-channel 0.5.16`, `crossbeam-deque 0.8.7`, `crossbeam-epoch 0.9.20`, `crossbeam-queue 0.3.13`, `crossbeam-utils 0.8.22`, `der-parser 10.0.0`, `displaydoc 0.2.7`, `either 1.17.0`, `equivalent 1.0.2`, `errno 0.3.14`, `euclid 0.22.14`, `event-listener 5.4.2`, `event-listener-strategy 0.5.4`, `fastrand 2.5.0`, `find-msvc-tools 0.1.9`, `flate2 1.1.9`, `form_urlencoded 1.2.3`, `futures-lite 2.6.1`, `gethostname 1.1.0`, `glob 0.3.4`, `hashbrown 0.16.1`, `hashbrown 0.17.1`, `heck 0.5.0`, `idna 1.1.0`, `idna_adapter 1.2.1`, `indexmap 2.14.0`, `itertools 0.13.0`, `itertools 0.14.0`, `jobserver 0.1.35`, `lazy_static 1.5.0`, `libpulse-binding 2.30.1`, `libpulse-simple-binding 2.29.0`, `libpulse-simple-sys 1.22.0`, `libpulse-sys 1.23.0`, `linux-raw-sys 0.12.1`, `lock_api 0.4.14`, `log 0.4.33`, `nasm-rs 0.3.2`, `num-bigint 0.4.8`, `num-derive 0.4.2`, `num-integer 0.1.46`, `num-traits 0.2.19`, `nusb 0.1.14`, `oid-registry 0.8.1`, `once_cell 1.21.4`, `ordered-stream 0.2.0`, `parking 2.2.1`, `parking_lot 0.12.5`, `parking_lot_core 0.9.12`, `percent-encoding 2.3.2`, `pkg-config 0.3.33`, `png 0.18.1`, `pollster 0.4.0`, `rayon 1.12.0`, `rayon-core 1.13.0`, `regex 1.13.1`, `regex-automata 0.4.16`, `regex-syntax 0.8.11`, `renderdoc-sys 1.1.0`, `rustc-hash 1.1.0`, `rustc_version 0.4.1`, `rusticata-macros 4.1.0`, `rustix 1.1.4`, `rustls 0.23.46`, `rustls-native-certs 0.8.4`, `rustls-pemfile 2.2.0`, `scopeguard 1.2.0`, `security-framework 3.7.0`, `security-framework-sys 2.17.0`, `signal-hook-registry 1.4.8`, `smallvec 1.15.2`, `smol_str 0.2.2`, `socket2 0.6.5`, `stable_deref_trait 1.2.1`, `symlink 0.1.0`, `system-deps 7.0.8`, `thread_local 1.1.10`, `tungstenite 0.24.0`, `unicode-segmentation 1.13.3`, `unicode-width 0.2.2`, `url 2.5.9`, `uuid 1.24.0`, `version_check 0.9.5`, `weezl 0.1.12`, `x509-parser 0.18.1`, `yasna 0.6.0`
 
 ```text
 Apache License
@@ -3668,6 +3673,40 @@ DEALINGS IN THE SOFTWARE.
 
 #### Notice 23 — applies to 5 package(s)
 
+`crossbeam-channel 0.5.16`, `crossbeam-deque 0.8.7`, `crossbeam-epoch 0.9.20`, `crossbeam-queue 0.3.13`, `crossbeam-utils 0.8.22`
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2019 The Crossbeam Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+#### Notice 24 — applies to 5 package(s)
+
 `zbus 5.13.2`, `zbus_macros 5.13.2`, `zbus_names 4.3.1`, `zvariant 5.9.2`, `zvariant_derive 5.9.2`
 
 ```text
@@ -3698,7 +3737,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 24 — applies to 4 package(s)
+#### Notice 25 — applies to 4 package(s)
 
 `byteorder 1.5.0`, `byteorder-lite 0.1.0`, `memchr 2.8.3`, `walkdir 2.5.0`
 
@@ -3726,7 +3765,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 25 — applies to 4 package(s)
+#### Notice 26 — applies to 4 package(s)
 
 `fearless_simd 0.4.1`, `kurbo 0.13.1`, `peniko 0.6.1`, `polycool 0.4.0`
 
@@ -3758,7 +3797,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 26 — applies to 4 package(s)
+#### Notice 27 — applies to 4 package(s)
 
 `libpulse-binding 2.30.1`, `libpulse-simple-binding 2.29.0`, `libpulse-simple-sys 1.22.0`, `libpulse-sys 1.23.0`
 
@@ -3784,7 +3823,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 27 — applies to 4 package(s)
+#### Notice 28 — applies to 4 package(s)
 
 `libspa 0.10.1`, `libspa-sys 0.10.1`, `pipewire 0.10.1`, `pipewire-sys 0.10.1`
 
@@ -3811,7 +3850,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 28 — applies to 4 package(s)
+#### Notice 29 — applies to 4 package(s)
 
 `rand 0.10.2`, `rand 0.8.7`, `rand_chacha 0.3.1`, `rand_core 0.6.4`
 
@@ -3844,7 +3883,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 29 — applies to 4 package(s)
+#### Notice 30 — applies to 4 package(s)
 
 `serde_spanned 1.1.2`, `toml 1.1.8+spec-1.1.0`, `toml_datetime 1.1.2+spec-1.1.0`, `toml_parser 1.1.5+spec-1.1.0`
 
@@ -4052,7 +4091,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 30 — applies to 3 package(s)
+#### Notice 31 — applies to 3 package(s)
 
 `apple-cf 0.9.3`, `doom-fish-utils 0.3.3`, `videotoolbox 0.18.1`
 
@@ -4080,7 +4119,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 31 — applies to 3 package(s)
+#### Notice 32 — applies to 3 package(s)
 
 `color 0.3.3`, `half 2.7.1`, `linebender_resource_handle 0.1.1`
 
@@ -4104,40 +4143,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-```
-
-#### Notice 32 — applies to 3 package(s)
-
-`crossbeam-channel 0.5.16`, `crossbeam-queue 0.3.13`, `crossbeam-utils 0.8.22`
-
-```text
-The MIT License (MIT)
-
-Copyright (c) 2019 The Crossbeam Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 ```
 
 #### Notice 33 — applies to 3 package(s)
@@ -4546,6 +4551,38 @@ DEALINGS IN THE SOFTWARE.
 
 #### Notice 39 — applies to 3 package(s)
 
+`lazy_static 1.5.0`, `rayon 1.12.0`, `rayon-core 1.13.0`
+
+```text
+Copyright (c) 2010 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+#### Notice 40 — applies to 3 package(s)
+
 `quinn 0.11.11`, `quinn-proto 0.11.19`, `quinn-udp 0.5.16`
 
 ```text
@@ -4558,7 +4595,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 40 — applies to 3 package(s)
+#### Notice 41 — applies to 3 package(s)
 
 `rand_core 0.10.1`, `rand_core 0.6.4`, `rand_pcg 0.10.2`
 
@@ -4752,7 +4789,7 @@ APPENDIX: How to apply the Apache License to your work.
    identification within third-party archives.
 ```
 
-#### Notice 41 — applies to 3 package(s)
+#### Notice 42 — applies to 3 package(s)
 
 `rustls 0.23.46`, `rustls-native-certs 0.8.4`, `rustls-pemfile 2.2.0`
 
@@ -4784,7 +4821,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 42 — applies to 3 package(s)
+#### Notice 43 — applies to 3 package(s)
 
 `time 0.3.47`, `time-core 0.1.8`, `time-macros 0.2.27`
 
@@ -4810,7 +4847,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 43 — applies to 3 package(s)
+#### Notice 44 — applies to 3 package(s)
 
 `zstd 0.14.3`, `zstd-safe 8.2.0`, `zstd-sys 2.1.2+zstd.1.5.7`
 
@@ -4845,7 +4882,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Notice 44 — applies to 2 package(s)
+#### Notice 45 — applies to 2 package(s)
 
 `adler2 2.0.1`, `proc-macro-crate 3.5.0`
 
@@ -5053,7 +5090,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 45 — applies to 2 package(s)
+#### Notice 46 — applies to 2 package(s)
 
 `bitvec 1.1.1`, `wyz 0.5.1`
 
@@ -5081,7 +5118,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 46 — applies to 2 package(s)
+#### Notice 47 — applies to 2 package(s)
 
 `bytemuck 1.25.2`, `bytemuck_derive 1.11.0`
 
@@ -5097,7 +5134,7 @@ The above copyright notice and this permission notice (including the next paragr
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 47 — applies to 2 package(s)
+#### Notice 48 — applies to 2 package(s)
 
 `bytemuck 1.25.2`, `bytemuck_derive 1.11.0`
 
@@ -5165,7 +5202,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 48 — applies to 2 package(s)
+#### Notice 49 — applies to 2 package(s)
 
 `cfg-expr 0.20.10`, `presser 0.3.1`
 
@@ -5197,7 +5234,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 49 — applies to 2 package(s)
+#### Notice 50 — applies to 2 package(s)
 
 `chacha20 0.10.1`, `zeroize_derive 1.5.0`
 
@@ -5229,7 +5266,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 50 — applies to 2 package(s)
+#### Notice 51 — applies to 2 package(s)
 
 `cpufeatures 0.2.17`, `cpufeatures 0.3.0`
 
@@ -5261,7 +5298,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 51 — applies to 2 package(s)
+#### Notice 52 — applies to 2 package(s)
 
 `error-code 3.3.2`, `xxhash-rust 0.8.18`
 
@@ -5291,7 +5328,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 52 — applies to 2 package(s)
+#### Notice 53 — applies to 2 package(s)
 
 `fdeflate 0.3.7`, `image 0.25.9`
 
@@ -5323,7 +5360,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 53 — applies to 2 package(s)
+#### Notice 54 — applies to 2 package(s)
 
 `hashbrown 0.16.1`, `hashbrown 0.17.1`
 
@@ -5355,7 +5392,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 54 — applies to 2 package(s)
+#### Notice 55 — applies to 2 package(s)
 
 `libusb1-sys 0.7.0`, `rusb 0.9.4`
 
@@ -5383,7 +5420,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 55 — applies to 2 package(s)
+#### Notice 56 — applies to 2 package(s)
 
 `moxcms 0.7.11`, `pxfm 0.1.30`
 
@@ -5416,7 +5453,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Notice 56 — applies to 2 package(s)
+#### Notice 57 — applies to 2 package(s)
 
 `nix 0.29.0`, `nix 0.31.4`
 
@@ -5444,7 +5481,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 57 — applies to 2 package(s)
+#### Notice 58 — applies to 2 package(s)
 
 `nom 7.1.3`, `nom 8.0.0`
 
@@ -5471,7 +5508,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 58 — applies to 2 package(s)
+#### Notice 59 — applies to 2 package(s)
 
 `rand 0.10.2`, `rand 0.8.7`
 
@@ -5654,7 +5691,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 END OF TERMS AND CONDITIONS
 ```
 
-#### Notice 59 — applies to 2 package(s)
+#### Notice 60 — applies to 2 package(s)
 
 `same-file 1.0.6`, `winapi-util 0.1.11`
 
@@ -5682,7 +5719,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 60 — applies to 2 package(s)
+#### Notice 61 — applies to 2 package(s)
 
 `security-framework 3.7.0`, `security-framework-sys 2.17.0`
 
@@ -5709,7 +5746,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 61 — applies to 2 package(s)
+#### Notice 62 — applies to 2 package(s)
 
 `shlex 1.3.0`, `shlex 2.0.1`
 
@@ -5737,7 +5774,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 62 — applies to 2 package(s)
+#### Notice 63 — applies to 2 package(s)
 
 `shlex 1.3.0`, `shlex 2.0.1`
 
@@ -5757,7 +5794,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 63 — applies to 2 package(s)
+#### Notice 64 — applies to 2 package(s)
 
 `tokio 1.53.1`, `tokio-util 0.7.19`
 
@@ -5785,7 +5822,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 64 — applies to 2 package(s)
+#### Notice 65 — applies to 2 package(s)
 
 `vello_common 0.0.9`, `vello_cpu 0.0.9`
 
@@ -5817,7 +5854,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 65 — applies to 2 package(s)
+#### Notice 66 — applies to 2 package(s)
 
 `winnow 0.7.15`, `winnow 1.0.4`
 
@@ -5842,7 +5879,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 66 — applies to 2 package(s)
+#### Notice 67 — applies to 2 package(s)
 
 `x11rb 0.13.2`, `x11rb-protocol 0.13.2`
 
@@ -5874,7 +5911,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 67 — applies to 2 package(s)
+#### Notice 68 — applies to 2 package(s)
 
 `zerocopy 0.8.55`, `zerocopy-derive 0.8.55`
 
@@ -5906,7 +5943,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 68 — applies to 2 package(s)
+#### Notice 69 — applies to 2 package(s)
 
 `zerocopy 0.8.55`, `zerocopy-derive 0.8.55`
 
@@ -6114,7 +6151,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 69 — applies to 1 package(s)
+#### Notice 70 — applies to 1 package(s)
 
 `ahash 0.8.12`
 
@@ -6146,7 +6183,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 70 — applies to 1 package(s)
+#### Notice 71 — applies to 1 package(s)
 
 `arrayvec 0.7.8`
 
@@ -6178,7 +6215,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 71 — applies to 1 package(s)
+#### Notice 72 — applies to 1 package(s)
 
 `async-broadcast 0.7.2`
 
@@ -6206,7 +6243,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 72 — applies to 1 package(s)
+#### Notice 73 — applies to 1 package(s)
 
 `async-broadcast 0.7.2`
 
@@ -6403,7 +6440,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 73 — applies to 1 package(s)
+#### Notice 74 — applies to 1 package(s)
 
 `autocfg 1.5.1`
 
@@ -6435,7 +6472,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 74 — applies to 1 package(s)
+#### Notice 75 — applies to 1 package(s)
 
 `base64 0.22.1`
 
@@ -6463,7 +6500,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 75 — applies to 1 package(s)
+#### Notice 76 — applies to 1 package(s)
 
 `bindgen 0.72.1`
 
@@ -6499,7 +6536,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Notice 76 — applies to 1 package(s)
+#### Notice 77 — applies to 1 package(s)
 
 `bit-set 0.9.1`
 
@@ -6531,7 +6568,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 77 — applies to 1 package(s)
+#### Notice 78 — applies to 1 package(s)
 
 `bit-vec 0.9.1`
 
@@ -6563,7 +6600,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 78 — applies to 1 package(s)
+#### Notice 79 — applies to 1 package(s)
 
 `block-buffer 0.10.4`
 
@@ -6595,7 +6632,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 79 — applies to 1 package(s)
+#### Notice 80 — applies to 1 package(s)
 
 `bytes 1.12.1`
 
@@ -6627,7 +6664,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 80 — applies to 1 package(s)
+#### Notice 81 — applies to 1 package(s)
 
 `cexpr 0.6.0`
 
@@ -6659,7 +6696,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 81 — applies to 1 package(s)
+#### Notice 82 — applies to 1 package(s)
 
 `cfg_aliases 0.2.2`
 
@@ -6675,7 +6712,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 82 — applies to 1 package(s)
+#### Notice 83 — applies to 1 package(s)
 
 `crc32fast 1.5.0`
 
@@ -6703,7 +6740,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 83 — applies to 1 package(s)
+#### Notice 84 — applies to 1 package(s)
 
 `crypto-common 0.1.7`
 
@@ -6735,7 +6772,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 84 — applies to 1 package(s)
+#### Notice 85 — applies to 1 package(s)
 
 `cursor-icon 1.2.0`
 
@@ -6761,7 +6798,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 85 — applies to 1 package(s)
+#### Notice 86 — applies to 1 package(s)
 
 `cursor-icon 1.2.0`
 
@@ -6969,7 +7006,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 86 — applies to 1 package(s)
+#### Notice 87 — applies to 1 package(s)
 
 `data-encoding 2.11.0`
 
@@ -6998,7 +7035,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 87 — applies to 1 package(s)
+#### Notice 88 — applies to 1 package(s)
 
 `deranged 0.5.8`
 
@@ -7024,7 +7061,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 88 — applies to 1 package(s)
+#### Notice 89 — applies to 1 package(s)
 
 `deranged 0.5.8`
 
@@ -7232,7 +7269,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 89 — applies to 1 package(s)
+#### Notice 90 — applies to 1 package(s)
 
 `digest 0.10.7`
 
@@ -7264,7 +7301,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 90 — applies to 1 package(s)
+#### Notice 91 — applies to 1 package(s)
 
 `dlib 0.5.3`
 
@@ -7290,7 +7327,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 91 — applies to 1 package(s)
+#### Notice 92 — applies to 1 package(s)
 
 `document-features 0.2.12`
 
@@ -7316,7 +7353,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 92 — applies to 1 package(s)
+#### Notice 93 — applies to 1 package(s)
 
 `document-features 0.2.12`
 
@@ -7396,7 +7433,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 93 — applies to 1 package(s)
+#### Notice 94 — applies to 1 package(s)
 
 `enumflags2 0.7.12`
 
@@ -7428,7 +7465,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 94 — applies to 1 package(s)
+#### Notice 95 — applies to 1 package(s)
 
 `enumflags2 0.7.12`
 
@@ -7503,7 +7540,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 95 — applies to 1 package(s)
+#### Notice 96 — applies to 1 package(s)
 
 `enumflags2_derive 0.7.12`
 
@@ -7535,7 +7572,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 96 — applies to 1 package(s)
+#### Notice 97 — applies to 1 package(s)
 
 `enumflags2_derive 0.7.12`
 
@@ -7610,7 +7647,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 97 — applies to 1 package(s)
+#### Notice 98 — applies to 1 package(s)
 
 `equivalent 1.0.2`
 
@@ -7642,7 +7679,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 98 — applies to 1 package(s)
+#### Notice 99 — applies to 1 package(s)
 
 `errno 0.3.14`
 
@@ -7674,7 +7711,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 99 — applies to 1 package(s)
+#### Notice 100 — applies to 1 package(s)
 
 `fax 0.2.7`
 
@@ -7688,7 +7725,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 100 — applies to 1 package(s)
+#### Notice 101 — applies to 1 package(s)
 
 `flate2 1.1.9`
 
@@ -7720,7 +7757,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 101 — applies to 1 package(s)
+#### Notice 102 — applies to 1 package(s)
 
 `foldhash 0.2.0`
 
@@ -7746,7 +7783,7 @@ the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
-#### Notice 102 — applies to 1 package(s)
+#### Notice 103 — applies to 1 package(s)
 
 `form_urlencoded 1.2.3`
 
@@ -7778,7 +7815,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 103 — applies to 1 package(s)
+#### Notice 104 — applies to 1 package(s)
 
 `funty 2.0.0`
 
@@ -7806,7 +7843,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 104 — applies to 1 package(s)
+#### Notice 105 — applies to 1 package(s)
 
 `generic-array 0.14.7`
 
@@ -7834,7 +7871,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 105 — applies to 1 package(s)
+#### Notice 106 — applies to 1 package(s)
 
 `getrandom 0.2.17`
 
@@ -7867,7 +7904,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 106 — applies to 1 package(s)
+#### Notice 107 — applies to 1 package(s)
 
 `getrandom 0.4.3`
 
@@ -7900,7 +7937,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 107 — applies to 1 package(s)
+#### Notice 108 — applies to 1 package(s)
 
 `gpu-allocator 0.28.0`
 
@@ -7914,7 +7951,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 108 — applies to 1 package(s)
+#### Notice 109 — applies to 1 package(s)
 
 `gpu-allocator 0.28.0`
 
@@ -8122,7 +8159,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 109 — applies to 1 package(s)
+#### Notice 110 — applies to 1 package(s)
 
 `guillotiere 0.7.0`
 
@@ -8149,7 +8186,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 110 — applies to 1 package(s)
+#### Notice 111 — applies to 1 package(s)
 
 `guillotiere 0.7.0`
 
@@ -8169,7 +8206,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 111 — applies to 1 package(s)
+#### Notice 112 — applies to 1 package(s)
 
 `harfrust 0.7.0`
 
@@ -8177,7 +8214,7 @@ limitations under the License.
 ../LICENSE
 ```
 
-#### Notice 112 — applies to 1 package(s)
+#### Notice 113 — applies to 1 package(s)
 
 `hex 0.4.3`
 
@@ -8204,7 +8241,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 113 — applies to 1 package(s)
+#### Notice 114 — applies to 1 package(s)
 
 `idna_adapter 1.2.1`
 
@@ -8236,7 +8273,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 114 — applies to 1 package(s)
+#### Notice 115 — applies to 1 package(s)
 
 `indexmap 2.14.0`
 
@@ -8268,7 +8305,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 115 — applies to 1 package(s)
+#### Notice 116 — applies to 1 package(s)
 
 `io-kit-sys 0.4.1`
 
@@ -8282,7 +8319,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 116 — applies to 1 package(s)
+#### Notice 117 — applies to 1 package(s)
 
 `io-kit-sys 0.4.1`
 
@@ -8489,38 +8526,6 @@ Apache License
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
-```
-
-#### Notice 117 — applies to 1 package(s)
-
-`lazy_static 1.5.0`
-
-```text
-Copyright (c) 2010 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 ```
 
 #### Notice 118 — applies to 1 package(s)

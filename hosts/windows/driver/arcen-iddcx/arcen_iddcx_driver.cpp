@@ -34,12 +34,19 @@ EVT_IDD_CX_MONITOR_GET_DEFAULT_DESCRIPTION_MODES
 EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES ArcenIddCxMonitorQueryTargetModes;
 EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN ArcenIddCxMonitorAssignSwapChain;
 EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN ArcenIddCxMonitorUnassignSwapChain;
+EVT_WDF_WORKITEM ArcenIddCxRetireMonitors;
 
 namespace {
 
 constexpr wchar_t EndpointModel[] = L"Arcen Dynamic Virtual Display";
 constexpr wchar_t EndpointManufacturer[] = L"Arcen";
 constexpr DWORD SwapChainStartTimeoutMs = 5000;
+constexpr DWORD SwapChainStopTimeoutMs = 5000;
+
+#ifndef STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN
+#define STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN \
+    ((NTSTATUS)0xC01E0012L)
+#endif
 
 [[nodiscard]] bool LuidEquals(const LUID& left,
                               const ARCEN_IDDCX_ADAPTER_LUID& right) noexcept {
@@ -107,8 +114,23 @@ constexpr DWORD SwapChainStartTimeoutMs = 5000;
     return signal;
 }
 
+// Every swapchain the driver accepts is owned by one pump worker. The worker
+// is reference-counted so an owner can retire it without waiting: the owner
+// signals stop and drops its reference, and the worker deletes the swapchain
+// and frees the pump when it actually leaves, however long a stalled graphics
+// driver keeps it in device creation.
 class SwapChainPump final {
 public:
+    enum class StartOutcome {
+        // No worker exists and the swapchain was never touched.
+        NotStarted,
+        // The worker set its device and is draining frames.
+        Running,
+        // The worker exists, failed or has not reported in time; it owns the
+        // swapchain and deletes it when it leaves.
+        Retiring,
+    };
+
     SwapChainPump(const IDDCX_SWAPCHAIN swapChain,
                   const HANDLE surfaceAvailable,
                   const LUID renderAdapter) noexcept
@@ -118,59 +140,76 @@ public:
           stopEvent_(nullptr),
           readyEvent_(nullptr),
           thread_(nullptr),
-          startStatus_(E_FAIL) {}
+          startStatus_(E_FAIL),
+          references_(1) {}
 
-    ~SwapChainPump() {
-        Stop();
-    }
+    SwapChainPump(const SwapChainPump&) = delete;
+    SwapChainPump& operator=(const SwapChainPump&) = delete;
 
-    [[nodiscard]] NTSTATUS Start() noexcept {
+    [[nodiscard]] StartOutcome Start(NTSTATUS* status) noexcept {
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         readyEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (stopEvent_ == nullptr || readyEvent_ == nullptr) {
-            Stop();
-            return STATUS_INSUFFICIENT_RESOURCES;
+            *status = STATUS_INSUFFICIENT_RESOURCES;
+            return StartOutcome::NotStarted;
         }
+        InterlockedIncrement(&references_);
         thread_ = CreateThread(nullptr, 0, ThreadEntry, this, 0, nullptr);
         if (thread_ == nullptr) {
-            Stop();
-            return STATUS_INSUFFICIENT_RESOURCES;
+            InterlockedDecrement(&references_);
+            *status = STATUS_INSUFFICIENT_RESOURCES;
+            return StartOutcome::NotStarted;
         }
         const DWORD wait =
             WaitForSingleObject(readyEvent_, SwapChainStartTimeoutMs);
-        if (wait != WAIT_OBJECT_0 || FAILED(startStatus_)) {
-            const NTSTATUS status =
-                wait == WAIT_OBJECT_0
-                    ? static_cast<NTSTATUS>(startStatus_)
-                    : STATUS_IO_TIMEOUT;
-            Stop();
-            return status;
+        if (wait != WAIT_OBJECT_0) {
+            *status = STATUS_IO_TIMEOUT;
+            return StartOutcome::Retiring;
         }
-        return STATUS_SUCCESS;
+        if (FAILED(startStatus_)) {
+            *status = static_cast<NTSTATUS>(startStatus_);
+            return StartOutcome::Retiring;
+        }
+        *status = STATUS_SUCCESS;
+        return StartOutcome::Running;
     }
 
-    void Stop() noexcept {
+    // Signals the worker to stop and drops the owner's reference. Waits at
+    // most `waitMs` for the worker to leave; zero never waits, so a caller
+    // holding the device lock can retire a pump.
+    void Retire(const DWORD waitMs) noexcept {
         if (stopEvent_ != nullptr) {
             SetEvent(stopEvent_);
         }
-        if (thread_ != nullptr) {
-            WaitForSingleObject(thread_, INFINITE);
-            CloseHandle(thread_);
-            thread_ = nullptr;
+        if (waitMs != 0 && thread_ != nullptr) {
+            (void)WaitForSingleObject(thread_, waitMs);
         }
-        if (readyEvent_ != nullptr) {
-            CloseHandle(readyEvent_);
-            readyEvent_ = nullptr;
-        }
-        if (stopEvent_ != nullptr) {
-            CloseHandle(stopEvent_);
-            stopEvent_ = nullptr;
-        }
+        Release();
     }
 
 private:
+    ~SwapChainPump() {
+        if (thread_ != nullptr) {
+            CloseHandle(thread_);
+        }
+        if (readyEvent_ != nullptr) {
+            CloseHandle(readyEvent_);
+        }
+        if (stopEvent_ != nullptr) {
+            CloseHandle(stopEvent_);
+        }
+    }
+
+    void Release() noexcept {
+        if (InterlockedDecrement(&references_) == 0) {
+            delete this;
+        }
+    }
+
     static DWORD WINAPI ThreadEntry(void* context) noexcept {
-        static_cast<SwapChainPump*>(context)->Run();
+        auto* pump = static_cast<SwapChainPump*>(context);
+        pump->Run();
+        pump->Release();
         return 0;
     }
 
@@ -183,11 +222,23 @@ private:
 
         HRESULT status =
             CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        if (SUCCEEDED(status) && factory == nullptr) {
+            status = E_POINTER;
+        }
         if (SUCCEEDED(status)) {
             for (UINT index = 0;; ++index) {
                 IDXGIAdapter1* candidate = nullptr;
-                if (factory->EnumAdapters1(index, &candidate) ==
-                    DXGI_ERROR_NOT_FOUND) {
+                const HRESULT enumeration =
+                    factory->EnumAdapters1(index, &candidate);
+                if (enumeration == DXGI_ERROR_NOT_FOUND) {
+                    break;
+                }
+                if (FAILED(enumeration) || candidate == nullptr) {
+                    if (candidate != nullptr) {
+                        candidate->Release();
+                    }
+                    status = FAILED(enumeration) ? enumeration
+                                                 : E_POINTER;
                     break;
                 }
                 DXGI_ADAPTER_DESC1 description{};
@@ -203,7 +254,7 @@ private:
                 }
                 candidate->Release();
             }
-            if (adapter == nullptr) {
+            if (SUCCEEDED(status) && adapter == nullptr) {
                 status = DXGI_ERROR_NOT_FOUND;
             }
         }
@@ -214,9 +265,19 @@ private:
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
                 D3D11_SDK_VERSION, &device, &featureLevel,
                 &deviceContext);
+            if (SUCCEEDED(status) && device == nullptr) {
+                status = E_POINTER;
+            }
         }
         if (SUCCEEDED(status)) {
             status = device->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+            if (SUCCEEDED(status) && dxgiDevice == nullptr) {
+                status = E_POINTER;
+            }
+        }
+        if (SUCCEEDED(status) &&
+            WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
+            status = E_ABORT;
         }
         if (SUCCEEDED(status)) {
             IDARG_IN_SWAPCHAINSETDEVICE setDevice{};
@@ -228,13 +289,9 @@ private:
 
         if (SUCCEEDED(status)) {
             const HANDLE events[2] = {stopEvent_, surfaceAvailable_};
-            bool acquired = false;
             for (;;) {
                 const DWORD wait =
                     WaitForMultipleObjects(2, events, FALSE, INFINITE);
-                if (wait == WAIT_OBJECT_0) {
-                    break;
-                }
                 if (wait != WAIT_OBJECT_0 + 1) {
                     break;
                 }
@@ -248,16 +305,16 @@ private:
                 if (FAILED(acquire)) {
                     break;
                 }
-                acquired = true;
+                // The acquired surface carries a reference that belongs to
+                // the driver; the pump only drains, so it returns it at once.
+                if (buffer.MetaData.pSurface != nullptr) {
+                    buffer.MetaData.pSurface->Release();
+                    buffer.MetaData.pSurface = nullptr;
+                }
                 if (FAILED(IddCxSwapChainFinishedProcessingFrame(
                         swapChain_))) {
                     break;
                 }
-            }
-            if (acquired) {
-                IDARG_OUT_RELEASEANDACQUIREBUFFER release{};
-                (void)IddCxSwapChainReleaseAndAcquireBuffer(
-                    swapChain_, &release);
             }
         }
 
@@ -276,6 +333,9 @@ private:
         if (factory != nullptr) {
             factory->Release();
         }
+        // The swapchain is the worker's from assignment on. Deleting it
+        // when processing ends is what tells the OS to assign a new one.
+        WdfObjectDelete(static_cast<WDFOBJECT>(swapChain_));
     }
 
     IDDCX_SWAPCHAIN swapChain_;
@@ -285,6 +345,7 @@ private:
     HANDLE readyEvent_;
     HANDLE thread_;
     HRESULT startStatus_;
+    volatile LONG references_;
 };
 
 struct MonitorSlot {
@@ -292,18 +353,27 @@ struct MonitorSlot {
     ARCEN_IDDCX_MONITOR_DESCRIPTOR Descriptor;
     ARCEN_IDDCX_MONITOR_BINDING Binding;
     SwapChainPump* Pump;
+    uint32_t SwapChainFailures;
+    NTSTATUS LastSwapChainFailure;
+    // The monitor exhausted its swapchain attempts and waits for the retire
+    // work item to depart it.
+    bool RetirePending;
 
     MonitorSlot() noexcept
         : MonitorObject(nullptr),
           Descriptor{},
           Binding{},
-          Pump(nullptr) {}
+          Pump(nullptr),
+          SwapChainFailures(0),
+          LastSwapChainFailure(STATUS_SUCCESS),
+          RetirePending(false) {}
 };
 
 struct DeviceState {
     explicit DeviceState(const WDFDEVICE device) noexcept
         : Device(device),
           AdapterObject(nullptr),
+          RetireWork(nullptr),
           AdapterState(ARCEN_IDDCX_ADAPTER_NOT_STARTED),
           ActiveGeneration(0),
           ActiveMonitorCount(0),
@@ -311,16 +381,28 @@ struct DeviceState {
           ActiveRequest{},
           HasActiveRequest(false),
           Slots{} {
+        InitializeCriticalSection(&TopologyMutex);
         InitializeCriticalSection(&Lock);
     }
 
     ~DeviceState() {
         DeleteCriticalSection(&Lock);
+        DeleteCriticalSection(&TopologyMutex);
     }
 
+    // Serializes topology operations (apply, remove, owner cleanup, stop,
+    // the retire work item) and the status reads, which must not see one
+    // half-done. No IddCx callback takes it and nothing waits for the retire
+    // work item while holding it, so it may be held across
+    // IddCxMonitorDeparture. Taken before Lock, never while holding it
+    // (TopologyLock).
+    CRITICAL_SECTION TopologyMutex;
+    // Guards the state below. IddCx callbacks take it, so it is never held
+    // across a call that may wait on one (IddCxMonitorDeparture).
     CRITICAL_SECTION Lock;
     WDFDEVICE Device;
     IDDCX_ADAPTER AdapterObject;
+    WDFWORKITEM RetireWork;
     uint32_t AdapterState;
     uint32_t ActiveGeneration;
     uint32_t ActiveMonitorCount;
@@ -337,6 +419,11 @@ struct DeviceContext {
 struct MonitorContext {
     DeviceState* State;
     uint32_t ConnectorIndex;
+    // Written once, after IddCxMonitorCreate and before IddCxMonitorArrival,
+    // and never again: the mode callbacks answer from it without a lock.
+    // It lives as long as the IDDCX_MONITOR, while the slot is reset and
+    // reused by the next topology on that connector.
+    ARCEN_IDDCX_MONITOR_DESCRIPTOR Descriptor;
 };
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DeviceContext,
@@ -361,6 +448,21 @@ private:
     DeviceState* state_;
 };
 
+class TopologyLock final {
+public:
+    explicit TopologyLock(DeviceState* state) noexcept : state_(state) {
+        EnterCriticalSection(&state_->TopologyMutex);
+    }
+    ~TopologyLock() {
+        LeaveCriticalSection(&state_->TopologyMutex);
+    }
+    TopologyLock(const TopologyLock&) = delete;
+    TopologyLock& operator=(const TopologyLock&) = delete;
+
+private:
+    DeviceState* state_;
+};
+
 [[nodiscard]] DeviceState* StateFromDevice(
     const WDFDEVICE device) noexcept {
     const auto context = ArcenGetDeviceContext(device);
@@ -379,43 +481,142 @@ private:
 
 void ResetSlot(MonitorSlot& slot) noexcept {
     if (slot.Pump != nullptr) {
-        slot.Pump->Stop();
-        delete slot.Pump;
+        slot.Pump->Retire(0);
         slot.Pump = nullptr;
     }
     slot.MonitorObject = nullptr;
     slot.Descriptor = {};
     slot.Binding = {};
+    slot.SwapChainFailures = 0;
+    slot.LastSwapChainFailure = STATUS_SUCCESS;
+    slot.RetirePending = false;
 }
 
-[[nodiscard]] NTSTATUS DepartAllLocked(DeviceState* state,
-                                       const bool clearOwner) noexcept {
-    NTSTATUS firstFailure = STATUS_SUCCESS;
-    for (auto& slot : state->Slots) {
-        if (slot.Pump != nullptr) {
-            slot.Pump->Stop();
-            delete slot.Pump;
-            slot.Pump = nullptr;
-        }
-        if (slot.MonitorObject != nullptr) {
-            slot.Binding.State = ARCEN_IDDCX_BINDING_DEPARTING;
-            const NTSTATUS status =
-                IddCxMonitorDeparture(slot.MonitorObject);
-            if (!NT_SUCCESS(status) &&
-                NT_SUCCESS(firstFailure)) {
-                firstFailure = status;
-            }
-        }
+// What DetachAllLocked took out of the slots, departed by DepartDetached
+// once the device lock is released.
+struct Departures {
+    std::array<IDDCX_MONITOR, ARCEN_IDDCX_MAX_MONITORS> Monitors{};
+    std::array<SwapChainPump*, ARCEN_IDDCX_MAX_MONITORS> Pumps{};
+};
+
+// Empties every slot and the active topology under the device lock and
+// hands back the monitors and pump workers to stop. A callback for a
+// detached monitor finds its slot released and refuses or ignores it.
+// A pending retire is dropped with its slot: the monitor departs here
+// instead of from the retire work item. The owner stays: the caller
+// releases it (arcen::iddcx::DepartThenRelease, arcen::iddcx::ReleasesOwner).
+[[nodiscard]] Departures DetachAllLocked(DeviceState* state) noexcept {
+    Departures departures;
+    for (size_t index = 0; index < state->Slots.size(); ++index) {
+        auto& slot = state->Slots[index];
+        departures.Pumps[index] = slot.Pump;
+        slot.Pump = nullptr;
+        departures.Monitors[index] = slot.MonitorObject;
         ResetSlot(slot);
     }
     state->ActiveGeneration = 0;
     state->ActiveMonitorCount = 0;
     state->ActiveRequest = {};
     state->HasActiveRequest = false;
-    if (clearOwner) {
-        state->Owner = nullptr;
+    return departures;
+}
+
+// Gives a monitor the OS did not depart back to its connector, failed and
+// with the departure's status. Its swapchain failures read exhausted, so an
+// assignment the OS still makes is abandoned and re-queues the retire work
+// item, never a pump. The caller holds the topology lock from detaching the
+// monitor until here, and only an apply under that lock arrives a monitor,
+// so the slot is still empty.
+void KeepUndepartedLocked(MonitorSlot& slot, const uint32_t connectorIndex,
+                          const IDDCX_MONITOR monitor,
+                          const NTSTATUS status) noexcept {
+    slot.MonitorObject = monitor;
+    const auto context = ArcenGetMonitorContext(monitor);
+    if (context != nullptr) {
+        slot.Descriptor = context->Descriptor;
     }
-    return firstFailure;
+    slot.Binding = {};
+    slot.Binding.ConnectorIndex = connectorIndex;
+    slot.Binding.State = ARCEN_IDDCX_BINDING_FAILED;
+    slot.SwapChainFailures = arcen::iddcx::MaxSwapChainAttempts;
+    slot.LastSwapChainFailure = status;
+    slot.RetirePending = false;
+}
+
+// Stops the detached pumps and departs the detached monitors: the one path
+// every departure takes (replacement, rollback, remove, owner cleanup,
+// adapter stop, retire). A monitor whose departure fails goes back to its
+// slot (KeepUndepartedLocked), so it is departed again by the next change
+// however often that fails, and the failure is returned: no caller arrives
+// a monitor unless this succeeds. Called with the topology lock held and
+// the device lock released: departing destroys the IDDCX_MONITOR and its
+// child IDDCX_SWAPCHAIN, which the OS unassigns through
+// EvtIddCxMonitorUnassignSwapChain (MS Learn "IddCx Objects", IDDCX_MONITOR
+// and IDDCX_SWAPCHAIN), and IddCxMonitorDeparture documents no thread on
+// which that happens. That callback takes the device lock, so holding it
+// here could deadlock the departure.
+[[nodiscard]] NTSTATUS DepartDetached(DeviceState* state,
+                                      const Departures& departures) noexcept {
+    for (auto* pump : departures.Pumps) {
+        if (pump != nullptr) {
+            pump->Retire(0);
+        }
+    }
+    return arcen::iddcx::DepartDetachedMonitors(
+        departures.Monitors, STATUS_SUCCESS,
+        [](const IDDCX_MONITOR monitor) {
+            return IddCxMonitorDeparture(monitor);
+        },
+        [](const NTSTATUS status) { return NT_SUCCESS(status); },
+        [state](const size_t index, const IDDCX_MONITOR monitor,
+                const NTSTATUS status) {
+            DeviceLock lock(state);
+            KeepUndepartedLocked(state->Slots[index],
+                                 static_cast<uint32_t>(index), monitor,
+                                 status);
+        });
+}
+
+// Departs what was detached for `owner`, then releases that owner when
+// arcen::iddcx::ReleasesOwner(end, ...) holds: a withdrawn topology only
+// once every monitor departed, a closed handle's always. Called with the
+// topology lock held and the device lock released.
+[[nodiscard]] NTSTATUS DepartAndRelease(DeviceState* state,
+                                        const arcen::iddcx::TopologyEnd end,
+                                        const WDFFILEOBJECT owner,
+                                        const Departures& departures) noexcept {
+    return arcen::iddcx::DepartThenRelease<NTSTATUS>(
+        end, departures,
+        [state](const Departures& detached) {
+            return DepartDetached(state, detached);
+        },
+        [](const NTSTATUS status) { return NT_SUCCESS(status); },
+        [state, owner] {
+            DeviceLock lock(state);
+            if (state->Owner == owner) {
+                state->Owner = nullptr;
+            }
+        });
+}
+
+// Detaches every monitor under the device lock, then departs them outside
+// it and releases the owner (DepartAndRelease). The caller holds the
+// topology lock. With `onlyOwner`, nothing is departed unless that file
+// object owns the topology.
+[[nodiscard]] NTSTATUS DepartAll(DeviceState* state,
+                                 const arcen::iddcx::TopologyEnd end,
+                                 const WDFFILEOBJECT onlyOwner = nullptr) noexcept {
+    Departures departures;
+    WDFFILEOBJECT owner = nullptr;
+    {
+        DeviceLock lock(state);
+        if (onlyOwner != nullptr && state->Owner != onlyOwner) {
+            return STATUS_SUCCESS;
+        }
+        owner = state->Owner;
+        departures = DetachAllLocked(state);
+    }
+    return DepartAndRelease(state, end, owner, departures);
 }
 
 [[nodiscard]] GUID ContainerIdFor(
@@ -470,6 +671,7 @@ void ResetSlot(MonitorSlot& slot) noexcept {
         ArcenGetMonitorContext(output.MonitorObject);
     context->State = state;
     context->ConnectorIndex = descriptor.ConnectorIndex;
+    context->Descriptor = descriptor;
     slot.MonitorObject = output.MonitorObject;
     slot.Descriptor = descriptor;
     slot.Binding.ConnectorIndex = descriptor.ConnectorIndex;
@@ -525,86 +727,115 @@ void ResetSlot(MonitorSlot& slot) noexcept {
         state->AdapterObject, &update);
 }
 
-[[nodiscard]] NTSTATUS ApplyRequestLocked(
+// Replaces the topology. Called with the topology lock held and the device
+// lock released: the device lock is taken for each step that touches the
+// state and released around every departure (DepartDetached).
+[[nodiscard]] NTSTATUS ApplyRequest(
     DeviceState* state,
     const WDFFILEOBJECT owner,
     const ARCEN_IDDCX_APPLY_REQUEST& request,
     ARCEN_IDDCX_TOPOLOGY_RESPONSE* response) noexcept {
-    if (state->AdapterState != ARCEN_IDDCX_ADAPTER_READY ||
-        state->AdapterObject == nullptr) {
-        return STATUS_DEVICE_NOT_READY;
+    bool hadPrevious = false;
+    ARCEN_IDDCX_APPLY_REQUEST previous{};
+    WDFFILEOBJECT previousOwner = nullptr;
+    Departures departures;
+    {
+        DeviceLock lock(state);
+        if (state->AdapterState != ARCEN_IDDCX_ADAPTER_READY ||
+            state->AdapterObject == nullptr) {
+            return STATUS_DEVICE_NOT_READY;
+        }
+        if (state->Owner != nullptr && state->Owner != owner) {
+            return STATUS_DEVICE_BUSY;
+        }
+        hadPrevious = state->HasActiveRequest;
+        previous = state->ActiveRequest;
+        previousOwner = state->Owner;
+        departures = DetachAllLocked(state);
     }
-    if (state->Owner != nullptr && state->Owner != owner) {
-        return STATUS_DEVICE_BUSY;
-    }
-
-    const bool hadPrevious = state->HasActiveRequest;
-    const ARCEN_IDDCX_APPLY_REQUEST previous =
-        state->ActiveRequest;
-    const WDFFILEOBJECT previousOwner = state->Owner;
-    const NTSTATUS departure =
-        DepartAllLocked(state, false);
+    const NTSTATUS departure = DepartDetached(state, departures);
     if (!NT_SUCCESS(departure)) {
         return departure;
     }
 
-    state->Owner = owner;
-    state->ActiveRequest = request;
-    state->HasActiveRequest = true;
-    state->ActiveGeneration = request.Generation;
-    state->ActiveMonitorCount = request.MonitorCount;
-    IDARG_IN_ADAPTERSETRENDERADAPTER render{};
-    render.PreferredRenderAdapter =
-        ToWindowsLuid(request.RenderAdapter);
-    IddCxAdapterSetRenderAdapter(state->AdapterObject,
-                                &render);
-
     NTSTATUS status = STATUS_SUCCESS;
-    for (uint32_t index = 0; index < request.MonitorCount;
-         ++index) {
-        status = ArriveMonitorLocked(state,
-                                    request.Monitors[index]);
-        if (!NT_SUCCESS(status)) {
-            break;
-        }
-    }
-    if (NT_SUCCESS(status)) {
-        status = ApplyDisplayConfigLocked(state, request);
-    }
-    if (NT_SUCCESS(status)) {
-        response->RollbackStatus = STATUS_SUCCESS;
-        return STATUS_SUCCESS;
-    }
-
-    (void)DepartAllLocked(state, false);
-    NTSTATUS rollbackStatus = STATUS_SUCCESS;
-    if (hadPrevious) {
-        state->Owner = previousOwner;
-        state->ActiveRequest = previous;
+    {
+        DeviceLock lock(state);
+        state->Owner = owner;
+        state->ActiveRequest = request;
         state->HasActiveRequest = true;
-        state->ActiveGeneration = previous.Generation;
-        state->ActiveMonitorCount = previous.MonitorCount;
-        IDARG_IN_ADAPTERSETRENDERADAPTER restoreRender{};
-        restoreRender.PreferredRenderAdapter =
-            ToWindowsLuid(previous.RenderAdapter);
+        state->ActiveGeneration = request.Generation;
+        state->ActiveMonitorCount = request.MonitorCount;
+        IDARG_IN_ADAPTERSETRENDERADAPTER render{};
+        render.PreferredRenderAdapter =
+            ToWindowsLuid(request.RenderAdapter);
         IddCxAdapterSetRenderAdapter(state->AdapterObject,
-                                    &restoreRender);
-        for (uint32_t index = 0;
-             index < previous.MonitorCount; ++index) {
-            rollbackStatus = ArriveMonitorLocked(
-                state, previous.Monitors[index]);
-            if (!NT_SUCCESS(rollbackStatus)) {
+                                    &render);
+
+        for (uint32_t index = 0; index < request.MonitorCount;
+             ++index) {
+            status = ArriveMonitorLocked(state,
+                                        request.Monitors[index]);
+            if (!NT_SUCCESS(status)) {
                 break;
             }
         }
-        if (NT_SUCCESS(rollbackStatus)) {
-            rollbackStatus =
-                ApplyDisplayConfigLocked(state, previous);
+        if (NT_SUCCESS(status)) {
+            status = ApplyDisplayConfigLocked(state, request);
         }
-        if (!NT_SUCCESS(rollbackStatus)) {
-            (void)DepartAllLocked(state, true);
+        if (NT_SUCCESS(status)) {
+            response->RollbackStatus = STATUS_SUCCESS;
+            return STATUS_SUCCESS;
+        }
+        departures = DetachAllLocked(state);
+    }
+    // Nothing arrives again unless every monitor of the failed apply
+    // departed. One that did not stays in its slot and its failure is the
+    // rollback status; the caller keeps the topology, so its remove, its
+    // next apply or its handle cleanup departs that monitor again.
+    NTSTATUS rollbackStatus = DepartDetached(state, departures);
+    if (!NT_SUCCESS(rollbackStatus)) {
+        DeviceLock lock(state);
+        state->Owner = owner;
+    } else if (hadPrevious) {
+        departures = {};
+        {
+            DeviceLock lock(state);
+            state->Owner = previousOwner;
+            state->ActiveRequest = previous;
+            state->HasActiveRequest = true;
+            state->ActiveGeneration = previous.Generation;
+            state->ActiveMonitorCount = previous.MonitorCount;
+            IDARG_IN_ADAPTERSETRENDERADAPTER restoreRender{};
+            restoreRender.PreferredRenderAdapter =
+                ToWindowsLuid(previous.RenderAdapter);
+            IddCxAdapterSetRenderAdapter(state->AdapterObject,
+                                        &restoreRender);
+            for (uint32_t index = 0;
+                 index < previous.MonitorCount; ++index) {
+                rollbackStatus = ArriveMonitorLocked(
+                    state, previous.Monitors[index]);
+                if (!NT_SUCCESS(rollbackStatus)) {
+                    break;
+                }
+            }
+            if (NT_SUCCESS(rollbackStatus)) {
+                rollbackStatus =
+                    ApplyDisplayConfigLocked(state, previous);
+            }
+            if (!NT_SUCCESS(rollbackStatus)) {
+                departures = DetachAllLocked(state);
+            }
+        }
+        if (!NT_SUCCESS(DepartDetached(state, departures))) {
+            DeviceLock lock(state);
+            state->Owner = owner;
+        } else if (!NT_SUCCESS(rollbackStatus)) {
+            DeviceLock lock(state);
+            state->Owner = nullptr;
         }
     } else {
+        DeviceLock lock(state);
         state->Owner = nullptr;
     }
     response->RollbackStatus = rollbackStatus;
@@ -794,6 +1025,20 @@ NTSTATUS ArcenIddCxDeviceAdd(
     ArcenGetDeviceContext(device)->State = state;
     GlobalState = state;
 
+    // Parented to the device, so the framework flushes it before the
+    // device's cleanup frees the state.
+    WDF_WORKITEM_CONFIG retireConfig;
+    WDF_WORKITEM_CONFIG_INIT(&retireConfig, ArcenIddCxRetireMonitors);
+    retireConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES retireAttributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&retireAttributes);
+    retireAttributes.ParentObject = device;
+    status = WdfWorkItemCreate(&retireConfig, &retireAttributes,
+                               &state->RetireWork);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     DECLARE_CONST_UNICODE_STRING(
         symbolicLink,
         L"\\DosDevices\\Global\\ArcenIddCx");
@@ -822,8 +1067,8 @@ void ArcenIddCxDeviceCleanup(
         return;
     }
     {
-        DeviceLock lock(state);
-        (void)DepartAllLocked(state, true);
+        TopologyLock topology(state);
+        (void)DepartAll(state, arcen::iddcx::TopologyEnd::Withdrawn);
     }
     if (GlobalState == state) {
         GlobalState = nullptr;
@@ -903,8 +1148,8 @@ NTSTATUS ArcenIddCxDeviceD0Exit(
     if (state == nullptr) {
         return STATUS_SUCCESS;
     }
-    DeviceLock lock(state);
-    (void)DepartAllLocked(state, true);
+    TopologyLock topology(state);
+    (void)DepartAll(state, arcen::iddcx::TopologyEnd::Withdrawn);
     return STATUS_SUCCESS;
 }
 
@@ -916,10 +1161,12 @@ void ArcenIddCxFileCleanup(
     if (state == nullptr) {
         return;
     }
-    DeviceLock lock(state);
-    if (state->Owner == fileObject) {
-        (void)DepartAllLocked(state, true);
-    }
+    // The final cleanup gives up the handle's ownership even when a
+    // departure fails: the undeparted monitor stays on its connector and the
+    // next apply, from any handle, departs it first.
+    TopologyLock topology(state);
+    (void)DepartAll(state, arcen::iddcx::TopologyEnd::OwnerClosed,
+                    fileObject);
 }
 
 void ArcenIddCxDeviceIoControl(
@@ -953,6 +1200,7 @@ void ArcenIddCxDeviceIoControl(
             CompleteRequest(request, retrieve);
             return;
         }
+        TopologyLock topology(state);
         DeviceLock lock(state);
         *output = {};
         output->Size = sizeof(*output);
@@ -1003,6 +1251,7 @@ void ArcenIddCxDeviceIoControl(
             return;
         }
         *output = {};
+        TopologyLock topology(state);
         DeviceLock lock(state);
         FillResponseLocked(state, output);
         output->OperationStatus = STATUS_SUCCESS;
@@ -1048,10 +1297,11 @@ void ArcenIddCxDeviceIoControl(
             return;
         }
         *output = {};
-        DeviceLock lock(state);
-        const NTSTATUS operation = ApplyRequestLocked(
+        TopologyLock topology(state);
+        const NTSTATUS operation = ApplyRequest(
             state, WdfRequestGetFileObject(request),
             *input, output);
+        DeviceLock lock(state);
         FillResponseLocked(state, output);
         output->OperationStatus = operation;
         CompleteRequest(request, STATUS_SUCCESS,
@@ -1095,18 +1345,33 @@ void ArcenIddCxDeviceIoControl(
             return;
         }
         *output = {};
-        DeviceLock lock(state);
+        TopologyLock topology(state);
+        const WDFFILEOBJECT caller =
+            WdfRequestGetFileObject(request);
         NTSTATUS operation = STATUS_SUCCESS;
-        if (state->Owner !=
-            WdfRequestGetFileObject(request)) {
-            operation = STATUS_ACCESS_DENIED;
-        } else if (input->Generation != 0 &&
-                   input->Generation !=
-                       state->ActiveGeneration) {
-            operation = STATUS_REVISION_MISMATCH;
-        } else {
-            operation = DepartAllLocked(state, true);
+        Departures departures;
+        {
+            DeviceLock lock(state);
+            switch (arcen::iddcx::DecideRemove(
+                state->Owner == caller, input->Generation,
+                state->ActiveGeneration)) {
+            case arcen::iddcx::RemoveDecision::NotOwner:
+                operation = STATUS_ACCESS_DENIED;
+                break;
+            case arcen::iddcx::RemoveDecision::StaleGeneration:
+                operation = STATUS_REVISION_MISMATCH;
+                break;
+            case arcen::iddcx::RemoveDecision::Depart:
+                departures = DetachAllLocked(state);
+                break;
+            }
         }
+        if (NT_SUCCESS(operation)) {
+            operation = DepartAndRelease(
+                state, arcen::iddcx::TopologyEnd::Withdrawn, caller,
+                departures);
+        }
+        DeviceLock lock(state);
         FillResponseLocked(state, output);
         output->OperationStatus = operation;
         output->RollbackStatus = operation;
@@ -1160,17 +1425,22 @@ NTSTATUS ArcenIddCxAdapterCommitModes(
     return STATUS_SUCCESS;
 }
 
+// IddCx documents no thread or serialization for the two mode callbacks
+// (EVT_IDD_CX_MONITOR_GET_DEFAULT_DESCRIPTION_MODES,
+// EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES) relative to a departure on another
+// thread, which resets the slot. Both answer from the descriptor in the
+// monitor's own context, which no one writes after arrival.
 NTSTATUS ArcenIddCxMonitorGetDefaultDescriptionModes(
     IDDCX_MONITOR monitor,
     const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* input,
     IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* output) {
-    MonitorSlot* slot = SlotFromMonitor(monitor);
-    if (slot == nullptr || input == nullptr ||
+    const auto context = ArcenGetMonitorContext(monitor);
+    if (context == nullptr || input == nullptr ||
         output == nullptr) {
         return STATUS_INVALID_PARAMETER;
     }
     return CopyMonitorModes(
-        slot->Descriptor,
+        context->Descriptor,
         input->DefaultMonitorModeBufferInputCount,
         input->pDefaultMonitorModes,
         &output->DefaultMonitorModeBufferOutputCount,
@@ -1182,18 +1452,39 @@ NTSTATUS ArcenIddCxMonitorQueryTargetModes(
     IDDCX_MONITOR monitor,
     const IDARG_IN_QUERYTARGETMODES* input,
     IDARG_OUT_QUERYTARGETMODES* output) {
-    MonitorSlot* slot = SlotFromMonitor(monitor);
-    if (slot == nullptr || input == nullptr ||
+    const auto context = ArcenGetMonitorContext(monitor);
+    if (context == nullptr || input == nullptr ||
         output == nullptr) {
         return STATUS_INVALID_PARAMETER;
     }
     return CopyTargetModes(
-        slot->Descriptor,
+        context->Descriptor,
         input->TargetModeBufferInputCount,
         input->pTargetModes,
         &output->TargetModeBufferOutputCount);
 }
 
+static void RecordSwapChainFailureLocked(MonitorSlot* slot,
+                                         const NTSTATUS status) noexcept {
+    slot->Binding.State = ARCEN_IDDCX_BINDING_FAILED;
+    slot->Binding.Flags = 0;
+    if (slot->SwapChainFailures < arcen::iddcx::MaxSwapChainAttempts) {
+        ++slot->SwapChainFailures;
+    }
+    slot->LastSwapChainFailure =
+        NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+}
+
+// IddCx bugchecks the driver for any assignment failure other than
+// STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN (EVT_IDD_CX_MONITOR_
+// ASSIGN_SWAPCHAIN, Remarks, Windows 10 1903 on), so every refusal abandons
+// the swapchain and the OS assigns a fresh one. Once a worker exists it owns
+// the swapchain: the callback returns success and the worker deletes it,
+// which also brings a fresh assignment. After MaxSwapChainAttempts
+// consecutive failures on one monitor the swapchain is still abandoned, the
+// binding reads failed, and the retire work item departs the monitor outside
+// this callback, so the OS stops assigning it. The device lock is never held
+// across a wait.
 NTSTATUS ArcenIddCxMonitorAssignSwapChain(
     IDDCX_MONITOR monitor,
     const IDARG_IN_SETSWAPCHAIN* input) {
@@ -1204,42 +1495,95 @@ NTSTATUS ArcenIddCxMonitorAssignSwapChain(
         return STATUS_INVALID_PARAMETER;
     }
     DeviceState* state = context->State;
-    DeviceLock lock(state);
-    if (!LuidEquals(input->RenderAdapterLuid,
-                    state->ActiveRequest.RenderAdapter)) {
-        slot->Binding.ActualRenderAdapter =
-            ToContractLuid(input->RenderAdapterLuid);
-        slot->Binding.State =
-            ARCEN_IDDCX_BINDING_FAILED;
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    if (slot->Pump != nullptr) {
-        slot->Pump->Stop();
-        delete slot->Pump;
+    SwapChainPump* previous = nullptr;
+    NTSTATUS refusal = STATUS_SUCCESS;
+    bool retire = false;
+    {
+        DeviceLock lock(state);
+        if (slot->MonitorObject != monitor) {
+            return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+        }
+        previous = slot->Pump;
         slot->Pump = nullptr;
+        slot->Binding.Flags = 0;
+        const auto assignment = arcen::iddcx::DecideSwapChainAssignment(
+            slot->SwapChainFailures,
+            LuidEquals(input->RenderAdapterLuid,
+                       state->ActiveRequest.RenderAdapter));
+        if (assignment ==
+            arcen::iddcx::SwapChainAssignment::AbandonAndRetire) {
+            slot->Binding.State = ARCEN_IDDCX_BINDING_FAILED;
+            slot->RetirePending = true;
+            retire = state->RetireWork != nullptr;
+            refusal =
+                STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+        } else if (assignment ==
+                   arcen::iddcx::SwapChainAssignment::
+                       AbandonForRenderAdapter) {
+            slot->Binding.ActualRenderAdapter =
+                ToContractLuid(input->RenderAdapterLuid);
+            RecordSwapChainFailureLocked(
+                slot, STATUS_DEVICE_CONFIGURATION_ERROR);
+            // Ask again for the requested adapter before the OS builds
+            // the next swapchain.
+            if (state->AdapterObject != nullptr &&
+                state->HasActiveRequest) {
+                IDARG_IN_ADAPTERSETRENDERADAPTER render{};
+                render.PreferredRenderAdapter =
+                    ToWindowsLuid(state->ActiveRequest.RenderAdapter);
+                IddCxAdapterSetRenderAdapter(state->AdapterObject,
+                                            &render);
+            }
+            refusal =
+                STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+        }
     }
+    if (previous != nullptr) {
+        previous->Retire(SwapChainStopTimeoutMs);
+    }
+    if (retire) {
+        WdfWorkItemEnqueue(state->RetireWork);
+    }
+    if (!NT_SUCCESS(refusal)) {
+        return refusal;
+    }
+
     auto* pump = new (std::nothrow) SwapChainPump(
         input->hSwapChain, input->hNextSurfaceAvailable,
         input->RenderAdapterLuid);
     if (pump == nullptr) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        DeviceLock lock(state);
+        if (slot->MonitorObject == monitor) {
+            RecordSwapChainFailureLocked(
+                slot, STATUS_INSUFFICIENT_RESOURCES);
+        }
+        return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
     }
-    const NTSTATUS status = pump->Start();
-    if (!NT_SUCCESS(status)) {
-        delete pump;
+    NTSTATUS status = STATUS_SUCCESS;
+    const auto outcome = pump->Start(&status);
+
+    DeviceLock lock(state);
+    const bool current = slot->MonitorObject == monitor;
+    if (outcome == SwapChainPump::StartOutcome::Running && current) {
+        slot->Pump = pump;
+        slot->SwapChainFailures = 0;
+        slot->LastSwapChainFailure = STATUS_SUCCESS;
+        slot->Binding.ActualRenderAdapter =
+            ToContractLuid(input->RenderAdapterLuid);
+        slot->Binding.Flags =
+            ARCEN_IDDCX_BINDING_SWAPCHAIN_READY |
+            ARCEN_IDDCX_BINDING_RENDER_ADAPTER_MATCHED;
         slot->Binding.State =
-            ARCEN_IDDCX_BINDING_FAILED;
-        return status;
+            ARCEN_IDDCX_BINDING_PRESENT;
+        return STATUS_SUCCESS;
     }
-    slot->Pump = pump;
-    slot->Binding.ActualRenderAdapter =
-        ToContractLuid(input->RenderAdapterLuid);
-    slot->Binding.Flags =
-        ARCEN_IDDCX_BINDING_SWAPCHAIN_READY |
-        ARCEN_IDDCX_BINDING_RENDER_ADAPTER_MATCHED;
-    slot->Binding.State =
-        ARCEN_IDDCX_BINDING_PRESENT;
-    return STATUS_SUCCESS;
+    if (current) {
+        RecordSwapChainFailureLocked(slot, status);
+    }
+    pump->Retire(0);
+    return outcome == SwapChainPump::StartOutcome::NotStarted
+               ? STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN
+               : STATUS_SUCCESS;
 }
 
 NTSTATUS ArcenIddCxMonitorUnassignSwapChain(
@@ -1250,13 +1594,63 @@ NTSTATUS ArcenIddCxMonitorUnassignSwapChain(
         context->State == nullptr) {
         return STATUS_INVALID_PARAMETER;
     }
-    DeviceLock lock(context->State);
-    if (slot->Pump != nullptr) {
-        slot->Pump->Stop();
-        delete slot->Pump;
+    SwapChainPump* pump = nullptr;
+    {
+        DeviceLock lock(context->State);
+        if (slot->MonitorObject != monitor) {
+            return STATUS_SUCCESS;
+        }
+        pump = slot->Pump;
         slot->Pump = nullptr;
+        slot->Binding.Flags = 0;
+        slot->Binding.ActualRenderAdapter = {};
     }
-    slot->Binding.Flags = 0;
-    slot->Binding.ActualRenderAdapter = {};
+    if (pump != nullptr) {
+        pump->Retire(SwapChainStopTimeoutMs);
+    }
     return STATUS_SUCCESS;
+}
+
+// Departs every monitor that exhausted its swapchain attempts. It runs as a
+// work item because a monitor must not be departed from its own assignment
+// callback. The slot is released under the device lock and the monitor
+// departed outside it, through the common path (DepartDetached); the
+// binding stays failed so the service reads why. The topology lock is held
+// from before the slot is released until the monitor has departed, so an
+// apply cannot find the connector free and arrive a new monitor on it while
+// the old one is still present. A departure that fails gives the monitor
+// back to its slot with that status, as every departure does: the
+// connector stays taken, and the next apply, remove or adapter stop departs
+// it again first and refuses to arrive anything while that fails.
+void ArcenIddCxRetireMonitors(WDFWORKITEM workItem) {
+    DeviceState* state = StateFromDevice(
+        static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(workItem)));
+    if (state == nullptr) {
+        return;
+    }
+    TopologyLock topology(state);
+    Departures departures;
+    std::array<SwapChainPump*, ARCEN_IDDCX_MAX_MONITORS> pumps{};
+    {
+        DeviceLock lock(state);
+        for (size_t index = 0; index < state->Slots.size(); ++index) {
+            auto& slot = state->Slots[index];
+            if (!slot.RetirePending) {
+                continue;
+            }
+            slot.RetirePending = false;
+            departures.Monitors[index] = slot.MonitorObject;
+            pumps[index] = slot.Pump;
+            slot.MonitorObject = nullptr;
+            slot.Pump = nullptr;
+            slot.Binding.State = ARCEN_IDDCX_BINDING_FAILED;
+            slot.Binding.Flags = 0;
+        }
+    }
+    for (auto* pump : pumps) {
+        if (pump != nullptr) {
+            pump->Retire(SwapChainStopTimeoutMs);
+        }
+    }
+    (void)DepartDetached(state, departures);
 }

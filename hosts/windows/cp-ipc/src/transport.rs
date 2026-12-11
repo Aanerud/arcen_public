@@ -84,6 +84,11 @@ impl<S: Read + Write> StreamFrames<S> {
     pub fn into_inner(self) -> S {
         self.stream
     }
+
+    /// The underlying stream, for a caller that bounds its reads.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
 }
 
 impl<S: Read + Write> FrameIo for StreamFrames<S> {

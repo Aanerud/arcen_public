@@ -29,7 +29,9 @@ pub use activity::{
     ACTIVITY_ROLLING_WINDOW, ActivityClass, ActivityDiagnostics, ActivityGrid, ActivityHint,
     CadenceRecommendation, DIRTY_RATIO_BASIS_POINTS, DirtyRatio,
 };
-pub use cadence::{EmitMode, IdleCadence, SubmissionGate, SubmissionMode};
+pub use cadence::{
+    ConversionCounts, ConvertAtSubmission, EmitMode, IdleCadence, SubmissionGate, SubmissionMode,
+};
 pub use classes::{BlockClass, BlockClassMap, ClassConfig, ClassSummary};
 pub use damage::{
     DEFAULT_AUDIT_PERIOD, DamageMap, DamageSummary, DamageTracker, DirtyBlockRows, DirtyBlocks,
@@ -38,7 +40,10 @@ pub use external::{
     DamageMetadataStatus, ExternalDamage, MAX_MOVE_RECTS, MoveRect, PendingExternalDamage,
     PixelRect, coalesced_rect_metadata_status, report_only_dirty_regions_status,
 };
-pub use grid::{BLOCK_SIZE, BgraFrame, BlockBounds, BlockGrid, KeelError};
+pub use grid::{
+    BLOCK_SIZE, BgraFrame, BlockBounds, BlockGrid, KeelError, copy_bgra_into_packed,
+    patch_is_cheaper,
+};
 pub use hash::{HashKernel, KernelPreference};
 pub use history::{BlockHistory, BlockPaint, BlockRecord, HISTORY_WINDOW, PaintKind};
 pub use ledger::{Inserted, LedgerError, SlotId, TileKey, TileLedger};

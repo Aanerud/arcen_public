@@ -104,11 +104,33 @@
 # (PierDevices, admit_forwarded_device with GameAndVendorOnly, ForwardedHidSession,
 # bound_driver_verdict in the child). It joins hosts/linux/src/net/usb_devices.rs in one
 # shared dispatcher once the Windows Pier's adapter fixes the common shape.
+# hosts/macos/src/agent_identity.rs is the macOS service's and agent's I/O for the
+# shared agent_relay::IdentityProofBook (#712 R5-06): the process-wide book with its
+# clock, the OS random nonce, the registration's bounded wait, and the thread that runs
+# the agent's Mach proof (microphone_input::prove_agent_identity, which holds the Mach
+# and Security calls). Every decision is the shared book's; it moves to shared/ with a
+# second Pier whose agents prove themselves to a service the same way.
+# hosts/macos/src/hid_grant.rs is the same I/O for the hid-injector child's grant (#777):
+# the service's process-wide shared AttachmentGrants with its clock and OS random nonce,
+# the agent's task-local attachment, and the child's pipe read and refusal words around
+# shared calls (AttachmentGrant::preamble, AttachmentGrants::issue/redeem). The Mach and
+# Security calls stay in microphone_input; it moves to shared/ with agent_identity.rs.
 # hosts/windows/src/usb_forward/mod.rs is the Windows Pier's own service-agent message
 # pair for usbip.exe (the agent runs as the user, usbip-win2's controller is
 # administrators-only, so the LocalSystem service runs each command) and the plan an
 # attachment starts with. Every forwarding decision is a shared call; the messages exist
 # only because of the Windows service/agent split, which no other Pier has.
+# hosts/windows/src/clipboard_queue.rs is the Windows Pier's clipboard runtime glue
+# around shared calls: the tokio wake-up beside relay::SharedOutbox (arcen-media carries no
+# runtime, and #628 keeps notification, lane capacity and deadlines in each product), and
+# one-line wrappers over ClipboardNegotiation::resolve and ClipboardItem::checked. It is a
+# separate file only so the off-Windows stub can re-export the real types instead of
+# mirroring fake ones. The Linux Pier's equivalent lives in its clipboard.rs.
+# hosts/windows/src/preauth_read.rs is the Windows Pier's tokio glue around the shared
+# arcen_session::preauth_snapshot (#799 R4-08): it runs the claimed pre-sign-in read
+# (DXGI/CCD outputs, IddCx readiness) on a blocking worker and wakes the sign-ins waiting
+# for it. arcen-session carries no runtime; every freshness, single-flight and stale
+# decision is the shared type's. The Linux Pier's equivalent lives in its net/server.rs.
 hosts/capenc/src/annexb.rs 80
 hosts/capenc/src/wayland/cursor.rs 126
 hosts/capenc/src/wayland/evidence.rs 190
@@ -145,14 +167,16 @@ hosts/linux/src/session/lifecycle.rs 890
 hosts/linux/src/session/monitor_mux.rs 61
 hosts/linux/src/session/multi_monitor.rs 387
 hosts/linux/src/session/output_provider.rs 94
-hosts/linux/src/session/resume.rs 981
+hosts/linux/src/session/resume.rs 269
 hosts/linux/src/session/wayland/output.rs 206
 hosts/linux/src/session/wayland/output_client.rs 99
 hosts/linux/src/session/wayland/qualify/multi_output.rs 346
 hosts/linux/src/session/wayland/remote.rs 367
 hosts/linux/src/session/xorg_multihead.rs 112
+hosts/macos/src/agent_identity.rs 47
 hosts/macos/src/blocking.rs 184
 hosts/macos/src/forwarded_devices.rs 605
+hosts/macos/src/hid_grant.rs 95
 hosts/macos/src/input/keymap.rs 117
 hosts/macos/src/input/pen.rs 94
 hosts/macos/src/input_session.rs 233
@@ -168,12 +192,14 @@ hosts/windows/credential-provider/src/fields.rs 283
 hosts/windows/iddcx-provider/src/abi.rs 252
 hosts/windows/iddcx-provider/src/edid.rs 192
 hosts/windows/iddcx-provider/src/model.rs 447
+hosts/windows/src/clipboard_queue.rs 73
 hosts/windows/src/first_login.rs 145
 hosts/windows/src/latest.rs 208
 hosts/windows/src/multi_monitor_capenc.rs 458
 hosts/windows/src/multi_monitor_gate.rs 426
 hosts/windows/src/multi_monitor_input.rs 398
 hosts/windows/src/observability.rs 430
-hosts/windows/src/resume.rs 956
+hosts/windows/src/preauth_read.rs 106
+hosts/windows/src/resume.rs 233
 hosts/windows/src/session_handover.rs 131
 hosts/windows/src/usb_forward/mod.rs 120

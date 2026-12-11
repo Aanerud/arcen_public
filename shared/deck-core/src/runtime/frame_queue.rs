@@ -8,15 +8,16 @@
     reason = "a poisoned media inbox lock is unrecoverable; moved verbatim from the macOS Deck"
 )]
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arcen_protocol::messages::ServedStreamPipeline;
+use arcen_protocol::messages::{MAX_MULTI_MONITOR_COUNT, ServedStreamPipeline, ServerHelloMsg};
 use arcen_protocol::{
     AUDIO_HEADER_SIZE, AudioHeader, FrameType, ProtocolError, VideoHeader, decode_audio_header,
     decode_video_header,
 };
+use bytes::Bytes;
 
 /// Matches the shared pipeline contract (`arcen_media::video::pipeline::
 /// DECK_BURST_ABSORB`): ~500 ms at 60 fps, so the burst a Wi-Fi stall
@@ -36,18 +37,95 @@ pub const CANVAS_BYTE_LIMIT: usize = 4 * arcen_protocol::canvas::MAX_CANVAS_FRAM
 
 const MEDIA_BURST_GAP: Duration = Duration::from_millis(2);
 
+/// Which wire video routes (monitor ids) one connection's inbox accepts.
+/// A packet on any other route is refused before it is queued, before it is
+/// charged to any route's budget and before it can supersede anything
+/// queued, so a Pier cannot make the Deck hold video for monitors it never
+/// negotiated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum VideoRouteAdmission {
+    /// Before the Pier's hello has been read: route 0 and, first come, at
+    /// most [`MAX_MULTI_MONITOR_COUNT`] other routes.
+    #[default]
+    Unverified,
+    /// A session without an applied multi-monitor topology: route 0 only.
+    Legacy,
+    /// A session with an applied multi-monitor topology: route 0 and each
+    /// applied monitor, at the topology's generation and that monitor's own
+    /// stream epoch (the media worker's router applies the same fence).
+    Applied {
+        generation: u64,
+        epochs: BTreeMap<u16, u64>,
+    },
+}
+
+impl VideoRouteAdmission {
+    /// The routes the Pier's hello negotiated. A hello whose multi-monitor
+    /// capability does not decode admits route 0 only.
+    #[must_use]
+    pub fn from_server_hello(hello: &ServerHelloMsg) -> Self {
+        let Ok(Some(capability)) = hello.multi_monitor_v1() else {
+            return Self::Legacy;
+        };
+        capability
+            .applied_topology()
+            .map_or(Self::Legacy, |applied| Self::Applied {
+                generation: applied.topology_generation(),
+                epochs: applied
+                    .monitors()
+                    .iter()
+                    .map(|monitor| (monitor.session_monitor_id, monitor.media_plan.stream_epoch))
+                    .collect(),
+            })
+    }
+
+    /// Whether `monitor_id` may be one of this connection's routes at all.
+    fn names(&self, monitor_id: u16) -> bool {
+        monitor_id == 0
+            || match self {
+                Self::Unverified => true,
+                Self::Legacy => false,
+                Self::Applied { epochs, .. } => epochs.contains_key(&monitor_id),
+            }
+    }
+
+    fn admits(&self, header: &VideoHeader, seen_routes: &BTreeSet<u16>) -> bool {
+        let monitor_id = header.monitor_id;
+        if monitor_id == 0 {
+            return true;
+        }
+        match self {
+            Self::Unverified => {
+                seen_routes.contains(&monitor_id)
+                    || seen_routes.iter().filter(|route| **route != 0).count()
+                        < MAX_MULTI_MONITOR_COUNT
+            }
+            Self::Legacy => false,
+            Self::Applied { generation, epochs } => {
+                header.topology_generation == *generation
+                    && epochs.get(&monitor_id) == Some(&header.stream_epoch)
+            }
+        }
+    }
+}
+
+/// One media record, sharing the lane's buffer: a payload is a view of the
+/// received frame after its header, never a copy of it (R2-15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaPacket {
     Video {
         header: VideoHeader,
-        payload: Vec<u8>,
+        payload: Bytes,
     },
     Audio {
         header: AudioHeader,
-        payload: Vec<u8>,
+        payload: Bytes,
     },
     /// A canvas record (ADR 0028), whole; decoded by the media worker.
-    Canvas { monitor_id: u16, bytes: Vec<u8> },
+    Canvas {
+        monitor_id: u16,
+        bytes: Bytes,
+    },
 }
 
 impl MediaPacket {
@@ -71,22 +149,37 @@ impl MediaPacket {
     #[must_use]
     pub fn payload(&self) -> &[u8] {
         match self {
-            Self::Video { payload, .. } | Self::Audio { payload, .. } => payload,
-            Self::Canvas { bytes, .. } => bytes,
+            Self::Video { payload, .. } | Self::Audio { payload, .. } => &payload[..],
+            Self::Canvas { bytes, .. } => &bytes[..],
         }
     }
 }
 
+/// [`parse_media_frame`] of a borrowed record, which it copies once.
 pub fn parse_media_packet(data: &[u8]) -> Result<Option<MediaPacket>, ProtocolError> {
+    parse_media_frame(Bytes::copy_from_slice(data))
+}
+
+/// `data` from `offset` on, sharing its buffer; empty past its end.
+fn tail(data: &Bytes, offset: usize) -> Bytes {
+    if offset <= data.len() {
+        data.slice(offset..)
+    } else {
+        Bytes::new()
+    }
+}
+
+/// Parses one owned media record without copying its payload.
+pub fn parse_media_frame(data: Bytes) -> Result<Option<MediaPacket>, ProtocolError> {
     let Some(frame_type) = data.first().copied() else {
         return Err(ProtocolError::ShortHeader);
     };
     match FrameType::try_from(frame_type)? {
         FrameType::Audio => {
-            let header = decode_audio_header(data)?;
+            let header = decode_audio_header(&data)?;
             Ok(Some(MediaPacket::Audio {
                 header,
-                payload: data.get(AUDIO_HEADER_SIZE..).unwrap_or_default().to_vec(),
+                payload: tail(&data, AUDIO_HEADER_SIZE),
             }))
         }
         FrameType::VideoFull
@@ -97,13 +190,10 @@ pub fn parse_media_packet(data: &[u8]) -> Result<Option<MediaPacket>, ProtocolEr
         | FrameType::RegionVideoH264
         | FrameType::RegionVideoH265
         | FrameType::RegionVideoAv1 => {
-            let header = decode_video_header(data)?;
+            let header = decode_video_header(&data)?;
             Ok(Some(MediaPacket::Video {
                 header,
-                payload: data
-                    .get(header.encoded_len()..)
-                    .unwrap_or_default()
-                    .to_vec(),
+                payload: tail(&data, header.encoded_len()),
             }))
         }
         FrameType::Clipboard
@@ -124,11 +214,11 @@ pub fn parse_media_packet(data: &[u8]) -> Result<Option<MediaPacket>, ProtocolEr
         | FrameType::AudioUpstream => Err(ProtocolError::UnknownFrameType(frame_type)),
         // Canvas records (ADR 0028) are queued whole; the inbox refuses
         // them for a connection that did not send `canvas_v1`.
-        FrameType::Canvas => crate::canvas::record_monitor(data)
+        FrameType::Canvas => crate::canvas::record_monitor(&data)
             .map(|monitor_id| {
                 Some(MediaPacket::Canvas {
                     monitor_id,
-                    bytes: data.to_vec(),
+                    bytes: data,
                 })
             })
             .ok_or(ProtocolError::ShortHeader),
@@ -148,6 +238,9 @@ pub struct IncomingMediaTelemetry {
     pub malformed_packets: u64,
     pub malformed_video_packets: u64,
     pub malformed_audio_packets: u64,
+    /// Video packets refused because their route was not negotiated
+    /// ([`VideoRouteAdmission`]); also counted in `video_dropped_*`.
+    pub video_unrouted_packets: u64,
     /// Canvas records queued (ADR 0028).
     pub canvas_received: u64,
     /// Canvas records discarded before the media worker: superseded by a
@@ -177,13 +270,13 @@ pub struct IncomingMediaTelemetry {
 
 #[derive(Debug)]
 pub struct IncomingMediaBatch {
-    pub video: Vec<(VideoHeader, Vec<u8>)>,
+    pub video: Vec<(VideoHeader, Bytes)>,
     /// Canvas records `(monitor, record)`, in lane order.
-    pub canvas: Vec<(u16, Vec<u8>)>,
+    pub canvas: Vec<(u16, Bytes)>,
     /// Monitors whose queued canvas records were discarded since the last
     /// batch: their canvas is lost until a reset.
     pub canvas_lost_monitor_ids: Vec<u16>,
-    pub audio: Vec<(AudioHeader, Vec<u8>)>,
+    pub audio: Vec<(AudioHeader, Bytes)>,
     pub video_discontinuity: bool,
     pub video_discontinuity_monitor_ids: Vec<u16>,
     pub idr_needed: bool,
@@ -193,6 +286,10 @@ pub struct IncomingMediaBatch {
     /// How long the oldest video packet of the batch waited in the inbox:
     /// how far the decoder is behind the stream (`None` without video).
     pub oldest_video_wait: Option<Duration>,
+    /// The largest root stream this Deck asked for since the last batch
+    /// (each side; [`IncomingMediaSender::note_display_request`]), to raise
+    /// the root bound before any video of this batch is decoded.
+    pub display_request: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -226,9 +323,9 @@ struct SharedInbox {
 struct InboxInner {
     limits: IncomingMediaLimits,
     /// Each packet with the instant it was queued.
-    video: VecDeque<(VideoHeader, Vec<u8>, Instant)>,
-    audio: VecDeque<(AudioHeader, Vec<u8>)>,
-    canvas: VecDeque<(u16, Vec<u8>)>,
+    video: VecDeque<(VideoHeader, Bytes, Instant)>,
+    audio: VecDeque<(AudioHeader, Bytes)>,
+    canvas: VecDeque<(u16, Bytes)>,
     canvas_accepting: bool,
     /// Monitors whose canvas records are discarded until their next reset.
     canvas_awaiting_reset: BTreeSet<u16>,
@@ -237,6 +334,7 @@ struct InboxInner {
     audio_bytes: usize,
     canvas_bytes: usize,
     telemetry: IncomingMediaTelemetry,
+    routes: VideoRouteAdmission,
     seen_video_routes: BTreeSet<u16>,
     awaiting_keyframes: BTreeSet<u16>,
     pending_video_discontinuities: BTreeSet<u16>,
@@ -249,6 +347,7 @@ struct InboxInner {
     current_video_burst_packets: usize,
     last_audio_enqueued_at: Option<Instant>,
     current_audio_burst_packets: usize,
+    display_request: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -328,6 +427,7 @@ pub fn incoming_media_inbox_with_limits(
             audio_bytes: 0,
             canvas_bytes: 0,
             telemetry: IncomingMediaTelemetry::default(),
+            routes: VideoRouteAdmission::default(),
             seen_video_routes: BTreeSet::new(),
             awaiting_keyframes: BTreeSet::from([0]),
             pending_video_discontinuities: BTreeSet::new(),
@@ -340,6 +440,7 @@ pub fn incoming_media_inbox_with_limits(
             current_video_burst_packets: 0,
             last_audio_enqueued_at: None,
             current_audio_burst_packets: 0,
+            display_request: None,
         }),
         refine: arcen_media::refine::hub::DeckRefineHub::new(),
         canvas: Mutex::new(crate::canvas::CanvasRequest::default()),
@@ -414,6 +515,23 @@ impl IncomingMediaSender {
             .canvas_accepting = accepting;
     }
 
+    /// This Deck is about to ask the Pier for a `width` x `height` root
+    /// stream (`display_update`). Noted before the request leaves, so the
+    /// batch that holds the first picture at the new size carries it too
+    /// (`crate::decode::RootStreamBound`). A size with a zero side is no
+    /// request.
+    pub fn note_display_request(&self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut inner = self.shared.inner.lock().expect("media inbox poisoned");
+        inner.display_request = Some(
+            inner
+                .display_request
+                .map_or((width, height), |(w, h)| (w.max(width), h.max(height))),
+        );
+    }
+
     pub fn set_limits(&self, limits: IncomingMediaLimits) {
         let mut inner = self.shared.inner.lock().expect("media inbox poisoned");
         inner.limits = IncomingMediaLimits {
@@ -424,8 +542,38 @@ impl IncomingMediaSender {
         };
     }
 
+    /// Fixes the routes this connection admits, from the Pier's hello,
+    /// before any video lane is read. Anything already queued on a route it
+    /// does not admit is dropped, with its route state.
+    pub fn set_video_routes(&self, routes: VideoRouteAdmission) {
+        let mut inner = self.shared.inner.lock().expect("media inbox poisoned");
+        let refused: Vec<u16> = inner
+            .seen_video_routes
+            .iter()
+            .copied()
+            .filter(|&monitor_id| !routes.names(monitor_id))
+            .collect();
+        inner.routes = routes;
+        for monitor_id in refused {
+            let (packets, bytes) = inner.clear_video_route(monitor_id);
+            inner.telemetry.video_dropped_packets += packets as u64;
+            inner.telemetry.video_dropped_bytes += bytes as u64;
+            inner.seen_video_routes.remove(&monitor_id);
+            inner.awaiting_keyframes.remove(&monitor_id);
+            inner.pending_video_discontinuities.remove(&monitor_id);
+            inner.pending_idr_routes.remove(&monitor_id);
+            inner.telemetry_dirty = true;
+        }
+    }
+
+    /// [`Self::enqueue_frame`] of a borrowed record, which it copies once.
     pub fn enqueue_bytes(&self, bytes: &[u8]) -> Result<IncomingMediaEnqueue, ProtocolError> {
-        match parse_media_packet(bytes)? {
+        self.enqueue_frame(Bytes::copy_from_slice(bytes))
+    }
+
+    /// Queues one owned lane record; its payload keeps the lane's buffer.
+    pub fn enqueue_frame(&self, frame: Bytes) -> Result<IncomingMediaEnqueue, ProtocolError> {
+        match parse_media_frame(frame)? {
             Some(MediaPacket::Canvas { .. })
                 if !self
                     .shared
@@ -590,6 +738,7 @@ impl IncomingMediaReceiver {
             malformed_error,
             telemetry: inner.current_telemetry(),
             oldest_video_wait,
+            display_request: inner.display_request.take(),
         }
     }
 
@@ -604,10 +753,17 @@ impl IncomingMediaReceiver {
 }
 
 impl InboxInner {
-    fn enqueue_video(&mut self, header: VideoHeader, payload: Vec<u8>, now: Instant) -> bool {
+    fn enqueue_video(&mut self, header: VideoHeader, payload: Bytes, now: Instant) -> bool {
         self.telemetry.video_received += 1;
         self.observe_video_arrival(now);
         let monitor_id = header.monitor_id;
+        if !self.routes.admits(&header, &self.seen_video_routes) {
+            self.telemetry.video_unrouted_packets += 1;
+            self.telemetry.video_dropped_packets += 1;
+            self.telemetry.video_dropped_bytes += payload.len() as u64;
+            self.telemetry_dirty = true;
+            return false;
+        }
         let first_for_route = self.seen_video_routes.insert(monitor_id);
         if first_for_route {
             self.awaiting_keyframes.insert(monitor_id);
@@ -635,6 +791,8 @@ impl InboxInner {
             self.telemetry.video_superseded_bytes += cleared_bytes as u64;
             self.awaiting_keyframes.remove(&monitor_id);
             self.pending_idr_routes.remove(&monitor_id);
+            // Its own route is empty now; room comes from other routes.
+            self.make_attachment_room(monitor_id, packet_bytes, now);
             if self.video.is_empty() {
                 self.video_first_enqueued_at = Some(now);
             }
@@ -658,6 +816,13 @@ impl InboxInner {
             return false;
         }
 
+        if !self.make_attachment_room(monitor_id, packet_bytes, now) {
+            // This route held the most and lost its chain: the delta
+            // cannot be decoded without it.
+            self.telemetry.video_dropped_packets += 1;
+            self.telemetry.video_dropped_bytes += packet_bytes as u64;
+            return false;
+        }
         if self.video.is_empty() {
             self.video_first_enqueued_at = Some(now);
         }
@@ -667,11 +832,61 @@ impl InboxInner {
         true
     }
 
+    /// Video packets the inbox holds across every route: one route's
+    /// limit for each monitor a session may negotiate.
+    const fn attachment_video_packets(&self) -> usize {
+        self.limits
+            .video_packets
+            .saturating_mul(MAX_MULTI_MONITOR_COUNT)
+    }
+
+    /// Keeps the whole inbox within the attachment-wide budget (the
+    /// pipeline's video bytes, [`Self::attachment_video_packets`]) before
+    /// `packet_bytes` more are queued, by discarding whole prediction
+    /// chains, the route holding the most bytes first, each with its own
+    /// loss and keyframe request. Returns `false` when `monitor_id`'s own
+    /// chain was discarded.
+    fn make_attachment_room(&mut self, monitor_id: u16, packet_bytes: usize, now: Instant) -> bool {
+        let mut kept_own_chain = true;
+        while self.video.len() >= self.attachment_video_packets()
+            || self
+                .video_bytes
+                .checked_add(packet_bytes)
+                .is_none_or(|bytes| bytes > self.limits.video_bytes)
+        {
+            let Some(largest) = self.largest_video_route() else {
+                break;
+            };
+            self.record_video_overflow(now);
+            let (cleared, cleared_bytes) = self.clear_video_route(largest);
+            self.telemetry.video_dropped_packets += cleared as u64;
+            self.telemetry.video_dropped_bytes += cleared_bytes as u64;
+            self.mark_video_loss(largest);
+            kept_own_chain &= largest != monitor_id;
+        }
+        kept_own_chain
+    }
+
+    /// The route holding the most queued bytes (the lowest id on a tie).
+    fn largest_video_route(&self) -> Option<u16> {
+        let mut usage: BTreeMap<u16, usize> = BTreeMap::new();
+        for (header, payload, _) in &self.video {
+            let bytes = usage.entry(header.monitor_id).or_default();
+            *bytes = bytes.saturating_add(payload.len());
+        }
+        usage
+            .into_iter()
+            .max_by(|(left_id, left), (right_id, right)| {
+                left.cmp(right).then_with(|| right_id.cmp(left_id))
+            })
+            .map(|(monitor_id, _)| monitor_id)
+    }
+
     /// Queues one canvas record. A reset supersedes what its monitor has
     /// queued (it starts the canvas over) and ends a wait for one; past
     /// [`CANVAS_BYTE_LIMIT`] the monitor's queued records are discarded and
     /// its canvas is lost until the next reset.
-    fn enqueue_canvas(&mut self, monitor_id: u16, bytes: Vec<u8>) -> bool {
+    fn enqueue_canvas(&mut self, monitor_id: u16, bytes: Bytes) -> bool {
         self.telemetry.canvas_received += 1;
         self.telemetry_dirty = true;
         let reset = crate::canvas::record_is_reset(&bytes);
@@ -716,7 +931,7 @@ impl InboxInner {
         (records, bytes)
     }
 
-    fn enqueue_audio(&mut self, header: AudioHeader, payload: Vec<u8>, now: Instant) -> bool {
+    fn enqueue_audio(&mut self, header: AudioHeader, payload: Bytes, now: Instant) -> bool {
         self.telemetry.audio_received += 1;
         self.observe_audio_arrival(now);
         let packet_bytes = payload.len();
@@ -926,7 +1141,7 @@ mod tests {
                 topology_generation: u64::from(monitor_id != 0),
                 stream_epoch: u64::from(monitor_id != 0),
             },
-            payload: vec![timestamp_ms as u8; payload_len],
+            payload: vec![timestamp_ms as u8; payload_len].into(),
         }
     }
 
@@ -936,7 +1151,7 @@ mod tests {
                 codec: AudioCodec::Pcm,
                 timestamp_ms,
             },
-            payload: vec![timestamp_ms as u8; payload_len],
+            payload: vec![timestamp_ms as u8; payload_len].into(),
         }
     }
 
@@ -1041,6 +1256,19 @@ mod tests {
         assert_eq!(video_timestamps(&batch), vec![1, 2, 3]);
         assert!(!batch.video_discontinuity);
         assert!(!batch.idr_needed);
+    }
+
+    #[test]
+    fn a_display_request_rides_with_the_video_that_follows_it() {
+        let (tx, rx) = incoming_media_inbox_with_limits(limits(4, 16, 2));
+        tx.note_display_request(3840, 1080);
+        tx.note_display_request(0, 4000);
+        tx.note_display_request(1920, 2160);
+        tx.enqueue(video(1, true, 1));
+        let batch = rx.take_batch();
+        assert_eq!(batch.display_request, Some((3840, 2160)));
+        assert_eq!(video_timestamps(&batch), vec![1]);
+        assert_eq!(rx.take_batch().display_request, None, "taken once");
     }
 
     #[test]
@@ -1163,6 +1391,104 @@ mod tests {
         let recovered = rx.take_batch();
         assert_eq!(recovered.video[0].0.monitor_id, 1);
         assert!(!recovered.idr_needed);
+    }
+
+    fn routes_and_timestamps(batch: &IncomingMediaBatch) -> Vec<(u16, u32)> {
+        batch
+            .video
+            .iter()
+            .map(|(header, _)| (header.monitor_id, header.timestamp_ms))
+            .collect()
+    }
+
+    #[test]
+    fn every_route_together_stays_within_the_attachment_budget() {
+        let (tx, rx) = incoming_media_inbox_with_limits(limits(30, 100, 2));
+        for monitor in 1..=4_u16 {
+            assert!(
+                tx.enqueue(video_for_monitor(monitor, u32::from(monitor), true, 60))
+                    .accepted
+            );
+            assert!(rx.snapshot().video_bytes <= 100);
+        }
+
+        let batch = rx.take_batch();
+        assert_eq!(routes_and_timestamps(&batch), vec![(4, 4)]);
+        assert_eq!(batch.idr_needed_monitor_ids, vec![1, 2, 3]);
+        assert_eq!(batch.video_discontinuity_monitor_ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_route_holding_the_most_pays_for_an_attachment_overflow() {
+        let (tx, rx) = incoming_media_inbox_with_limits(limits(30, 100, 2));
+        tx.enqueue(video_for_monitor(1, 1, true, 50));
+        tx.enqueue(video_for_monitor(1, 2, false, 40));
+        tx.enqueue(video_for_monitor(2, 10, true, 5));
+        assert!(tx.enqueue(video_for_monitor(2, 11, false, 10)).accepted);
+
+        let batch = rx.take_batch();
+        assert_eq!(routes_and_timestamps(&batch), vec![(2, 10), (2, 11)]);
+        assert_eq!(batch.idr_needed_monitor_ids, vec![1]);
+        assert!(batch.telemetry.video_bytes <= 100);
+    }
+
+    #[test]
+    fn before_the_hello_only_as_many_monitors_as_a_session_may_have_are_held() {
+        let (tx, rx) = incoming_media_inbox_with_limits(limits(30, 1000, 2));
+        for monitor in 1..=6_u16 {
+            tx.enqueue(video_for_monitor(monitor, u32::from(monitor), true, 1));
+        }
+        assert!(tx.enqueue(video(0, true, 1)).accepted);
+
+        let batch = rx.take_batch();
+        assert_eq!(
+            routes_and_timestamps(&batch),
+            vec![(1, 1), (2, 2), (3, 3), (4, 4), (0, 0)]
+        );
+        assert_eq!(batch.telemetry.video_unrouted_packets, 2);
+    }
+
+    #[test]
+    fn a_negotiated_session_refuses_other_monitors_and_stale_epochs_before_queueing() {
+        let (tx, rx) = incoming_media_inbox_with_limits(limits(30, 1000, 2));
+        tx.enqueue(video_for_monitor(5, 1, true, 1));
+        tx.set_video_routes(VideoRouteAdmission::Applied {
+            generation: 1,
+            epochs: BTreeMap::from([(1, 1), (2, 1)]),
+        });
+        tx.enqueue(video_for_monitor(1, 2, true, 1));
+        tx.enqueue(video_for_monitor(1, 3, false, 1));
+        let mut stale = video_for_monitor(1, 4, true, 1);
+        if let MediaPacket::Video { header, .. } = &mut stale {
+            header.stream_epoch = 9;
+        }
+        assert!(!tx.enqueue(stale).accepted);
+        let mut old_topology = video_for_monitor(2, 5, true, 1);
+        if let MediaPacket::Video { header, .. } = &mut old_topology {
+            header.topology_generation = 2;
+        }
+        assert!(!tx.enqueue(old_topology).accepted);
+        assert!(!tx.enqueue(video_for_monitor(3, 6, true, 1)).accepted);
+
+        let batch = rx.take_batch();
+        // The stale keyframe superseded nothing; monitor 5, queued before
+        // the hello, was dropped with its route.
+        assert_eq!(routes_and_timestamps(&batch), vec![(1, 2), (1, 3)]);
+        assert!(!batch.video_discontinuity);
+        assert!(!batch.idr_needed);
+        assert_eq!(batch.telemetry.video_unrouted_packets, 3);
+    }
+
+    #[test]
+    fn a_session_without_negotiated_monitors_admits_only_route_zero() {
+        let (tx, rx) = incoming_media_inbox_with_limits(limits(30, 1000, 2));
+        tx.set_video_routes(VideoRouteAdmission::Legacy);
+        assert!(!tx.enqueue(video_for_monitor(1, 1, true, 1)).accepted);
+        assert!(tx.enqueue(video(2, true, 1)).accepted);
+
+        let batch = rx.take_batch();
+        assert_eq!(routes_and_timestamps(&batch), vec![(0, 2)]);
+        assert_eq!(batch.telemetry.video_unrouted_packets, 1);
     }
 
     #[test]
@@ -1317,7 +1643,7 @@ mod tests {
         };
         let outcome = tx.enqueue(MediaPacket::Video {
             header,
-            payload: vec![0; 3],
+            payload: vec![0; 3].into(),
         });
         assert!(outcome.notify);
 
@@ -1518,7 +1844,7 @@ mod tests {
         assert!(tx.enqueue_bytes(&record).unwrap().accepted);
         assert_eq!(rx.canvas_queued_bytes(0), 64);
         let batch = rx.take_batch();
-        assert_eq!(batch.canvas, [(0, record)]);
+        assert_eq!(batch.canvas, [(0, Bytes::from(record))]);
         assert_eq!(rx.canvas_queued_bytes(0), 0);
     }
 
@@ -1534,7 +1860,14 @@ mod tests {
             assert!(tx.enqueue_bytes(record).unwrap().accepted);
         }
         let batch = rx.take_batch();
-        assert_eq!(batch.canvas, [(2, other), (1, reset), (1, after)]);
+        assert_eq!(
+            batch.canvas,
+            [
+                (2, Bytes::from(other)),
+                (1, Bytes::from(reset)),
+                (1, Bytes::from(after))
+            ]
+        );
         assert_eq!(batch.telemetry.canvas_dropped, 1);
         assert!(batch.canvas_lost_monitor_ids.is_empty());
     }

@@ -229,7 +229,8 @@ mod lab {
         }));
         let marker = [7_u8; arcen_media::clipboard::ECHO_MARKER_BYTES];
 
-        // 1. Our own text write: readable, marked, no change for the controller.
+        // 1. Our own text write: readable and marked. It moves the token like
+        // any copy; the controller drops it by its marker.
         let before = clipboard.change_token();
         let text = "Arcen ✓ 日本語 🚀 Ærø";
         check(
@@ -237,11 +238,8 @@ mod lab {
             clipboard.write(&marker, ClipboardContentKind::TextUtf8, text.as_bytes()),
             &mut failures,
         );
-        check(
-            "own_write_keeps_token",
-            clipboard.change_token() == before,
-            &mut failures,
-        );
+        let own = clipboard.change_token();
+        check("own_write_moves_token", own != before, &mut failures);
         check(
             "read_text_unicode",
             clipboard.read_text().as_deref().map(String::as_str) == Some(text),
@@ -272,7 +270,7 @@ mod lab {
         );
         check(
             "foreign_moves_token",
-            clipboard.change_token() != before,
+            clipboard.change_token() != own,
             &mut failures,
         );
         check(
@@ -295,8 +293,8 @@ mod lab {
             &mut failures,
         );
         check(
-            "png_write_keeps_token",
-            clipboard.change_token() == token,
+            "png_write_moves_token",
+            clipboard.change_token() != token,
             &mut failures,
         );
         check(

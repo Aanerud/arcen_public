@@ -520,15 +520,15 @@ where
     loop {
         match socket.next().await? {
             Ok(Message::Text(text)) => {
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                    continue;
-                };
-                if value.get("type").and_then(serde_json::Value::as_str)
+                // Only the type is read first: no JSON tree of a message
+                // that is not the reply (another sign-in answer, with its
+                // password) is built.
+                if arcen_protocol::lanes::session_text_type(&text).as_deref()
                     != Some(ACCOUNT_SWITCH_REPLY)
                 {
                     continue;
                 }
-                match serde_json::from_value::<AccountSwitchReplyMsg>(value) {
+                match serde_json::from_str::<AccountSwitchReplyMsg>(&text) {
                     Ok(reply) if reply.validate().is_ok() => return Some(reply),
                     _ => {
                         tracing::warn!(target: SESSION, "a malformed account switch reply; it counts as no answer");
@@ -545,6 +545,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Waiting for the reply, another message (a second sign-in answer,
+    /// with its password) is passed over by its type alone: no JSON tree of
+    /// it is built (#740 review).
+    #[tokio::test]
+    async fn the_reply_is_found_by_type_without_a_json_tree_of_other_messages() {
+        let offer_id = "0".repeat(arcen_protocol::messages::ACCOUNT_SWITCH_OFFER_ID_CHARS);
+        let reply = format!(
+            r#"{{"type":"{ACCOUNT_SWITCH_REPLY}","offer_id":"{offer_id}","choice":"cancel"}}"#
+        );
+        let mut socket = stream(vec![
+            Ok(Message::Text(
+                r#"{"type":"auth_response","username":"alice","credential":"hunter2"}"#.into(),
+            )),
+            Ok(Message::Text(reply)),
+        ]);
+        let found = next_reply(&mut socket).await.expect("the reply");
+        assert_eq!(found.offer_id, offer_id);
+        assert_eq!(found.choice, AccountSwitchChoiceMsg::Cancel);
+        let source = include_str!("account_switch.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(!production.contains("serde_json::Value"));
+    }
 
     fn stream(
         messages: Vec<Result<Message, tokio_tungstenite::tungstenite::Error>>,

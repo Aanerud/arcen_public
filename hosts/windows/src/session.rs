@@ -8,20 +8,18 @@ use std::sync::{RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use arcen_identity::{DisclaimerAcceptance, PreparedDisclaimer};
-use arcen_input::{
-    mutual_capability, negotiate_tablet_mode, CapabilityAvailability as InputCapabilityTruth,
-    InputSequenceTracker, TabletMode as InputTabletMode,
-};
+use arcen_input::InputSequenceTracker;
 use arcen_media::audio::{
     AudioPolicy, AudioProtocolMode, ConfiguredAudioPolicy, MicrophonePolicy, OpusEncoder,
     ResolvedAudioStream, MAX_OPUS_PACKET_BYTES,
 };
 use arcen_media::clipboard::ClipboardFlow;
 use arcen_media::video::{
-    color_contract_is_servable, resolve_client_color_request_with_matrix_caps, ClientColorRequest,
-    ColorCeiling, ColorMatrixCapabilities, EncoderBackend, ResolvedMediaPlan,
+    color_contract_is_servable, resolve_quality_colour, ColorCeiling, EncoderBackend,
+    QualityColourPreference, ResolvedMediaPlan,
 };
-use arcen_media::{BitDepth, ColorMatrix, ColorRange, EncodeIntent};
+use arcen_media::{BitDepth, EncodeIntent};
+use arcen_outputs::display_authority::ApplyBasis;
 use arcen_outputs::{FairRoster, RosterError};
 use arcen_protocol::fsm::ServerState;
 use arcen_protocol::messages::{
@@ -35,7 +33,7 @@ use arcen_protocol::messages::{
     RegionPointerButtonMsg, RegionPointerEnterMsg, RegionPointerLeaveMsg, RegionPointerMotionMsg,
     RegionPointerScrollMsg, RequestFullFrameMsg, ResumeErrorCode, SequencedInput,
     ServedPipelineMsg, ServerColorCaps, ServerHelloMsg, ServerMultiMonitorMsg,
-    TabletModeCapabilitiesMsg, TabletModeMsg, TabletModeReason, TabletModeResultMsg, TextCommitMsg,
+    TabletModeCapabilitiesMsg, TabletModeMsg, TabletModeResultMsg, TextCommitMsg,
     AUTH_METHOD_RESUME, AUTH_REQUEST, AUTH_RESPONSE, AUTH_RESULT, CLIENT_HELLO, CLIPBOARD_DATA,
     DISPLAY_UPDATE, GESTURE_MAGNIFY, GESTURE_ROTATE, GESTURE_SMART_ZOOM, GESTURE_SWIPE,
     HEALTH_PING, HEALTH_PONG, HEALTH_STATS, INPUT_PROTOCOL_VERSION, KEY_RESET_MODIFIERS,
@@ -56,13 +54,15 @@ use arcen_session::console_session::lock_wait::{
     agent_end, AgentEnd, LockAttempt, LockFirstEnd, LockWait, LockWaitEnd, LockWaitVerdict,
     WaitingDesk, HELD_LOCK_RETRY,
 };
+use arcen_session::console_session::owner_death;
 use arcen_session::console_session::{ConsoleRefusal, Departure, DepartureScreen, DetachStep};
 use arcen_session::deskside::{
     DesksideControl, DesksideEffect, DesksideEvent, DesksideLeaseSpec, DesksideProtection,
 };
 use arcen_session::direct_reconnect::{
-    DirectReconnect, FreshAuthenticatedReconnectDecision, ReconnectEvent, ReconnectPolicy,
-    ReconnectState, ResumeHoldEnd,
+    handshake_disclaimer, DirectReconnect, FreshAuthenticatedReconnectDecision,
+    HandshakeDisclaimer, ReconnectEvent, ReconnectPolicy, ReconnectState, ResumeHoldEnd,
+    FRESH_SIGN_IN_WITHOUT_DISCLAIMER_REFUSAL,
 };
 use arcen_session::restore_lease::{LeaseOwnerId, StateFingerprint};
 use arcen_session::session_setup::SetupRefusal;
@@ -89,11 +89,15 @@ use crate::input::{Injector, PenInjector};
 use crate::latest::{LatestQueue, VideoPushResult, VideoQueue};
 use crate::logging::{AUDIO, CAPENC, DISPLAY, INPUT, SESSION};
 use crate::multi_monitor_input::RegionInputAdapter;
+use crate::resume::WindowsResumeRegistry as _;
 use crate::windows_session::{
     AgentAttachmentAction, AgentAttachmentCommand, AgentAttachmentState, AgentAttachmentStatus,
     AgentControl, AgentHealth, AgentReady, AgentStart, AgentStreamingReady, WindowsSessionIdentity,
 };
 use crate::{HostConfig, LifecycleEmitter};
+use arcen_media::clipboard::check::{Admitted, Checked, ClipboardChecker, WithDib};
+use arcen_media::clipboard::relay::ItemError;
+use arcen_media::clipboard::ClipboardKind;
 use arcen_session::session_admission::{
     DetachedTakeoverRefusal, AUTH_RESPONSE_TIMEOUT, CREDENTIAL_CHECK_TIMEOUT,
     HANDSHAKE_MESSAGE_TIMEOUT, INTERACTIVE_AUTH_RESPONSE_TIMEOUT,
@@ -299,6 +303,14 @@ async fn shutdown_microphone(
     .map_err(|error| AttachmentError::FatalCleanup(format!("microphone cleanup failed: {error:?}")))
 }
 
+/// What tells the Deck the Pier stopped its microphone while the session
+/// goes on: the disabled result every Deck honours.
+fn microphone_stop_notice(stop: arcen_protocol::messages::PierMicrophoneStop) -> WriterControl {
+    WriterControl::Message(Message::Text(
+        serde_json::to_string(&stop.deck_message()).expect("microphone result serializes"),
+    ))
+}
+
 fn microphone_failure_event(
     error: crate::microphone_input::MicrophoneIngressError,
 ) -> &'static str {
@@ -380,23 +392,57 @@ fn clear_resume_material(response: &mut AuthResponse) {
     response.resume_requested = false;
 }
 
+/// This connection's `auth_request`, and what it did with the disclaimer.
+///
+/// Whether a Deck may resume the held session is read once, before the
+/// request; a registry that cannot answer fails closed (the disclaimer is
+/// shown, and a returning Deck refuses it).
+fn connection_auth_request(
+    disclaimer: Option<&PreparedDisclaimer>,
+    resume_supported: bool,
+    registry: &crate::resume::ResumeRegistry,
+    multi_monitor_v1: Option<AuthMultiMonitorOfferMsg>,
+) -> (AuthRequest, HandshakeDisclaimer) {
+    let detached_resume = registry
+        .resume_handshake_available()
+        .unwrap_or_else(|registry_error| {
+            tracing::error!(
+                target: SESSION,
+                ?registry_error,
+                "resume authority availability check failed closed"
+            );
+            false
+        });
+    (
+        build_auth_request(
+            disclaimer,
+            resume_supported,
+            detached_resume,
+            multi_monitor_v1,
+        ),
+        handshake_disclaimer(disclaimer.is_some(), detached_resume),
+    )
+}
+
 fn build_auth_request(
     disclaimer: Option<&PreparedDisclaimer>,
     resume_supported: bool,
     detached_resume: bool,
     multi_monitor_v1: Option<AuthMultiMonitorOfferMsg>,
 ) -> AuthRequest {
+    let offer = handshake_disclaimer(disclaimer.is_some(), detached_resume);
     AuthRequest {
         msg_type: AUTH_REQUEST.to_string(),
-        auth_methods: vec!["pam".to_string(), "token".to_string()],
+        auth_methods: arcen_protocol::auth::offered_sign_in_methods(),
         challenge: arcen_protocol::auth::generate_challenge(),
         salt: String::new(),
         auth_mode: Some("pam".to_string()),
-        disclaimer: if detached_resume {
-            None
-        } else {
-            disclaimer.map(|value| value.text().to_string())
-        },
+        disclaimer: disclaimer
+            .filter(|_| offer.carries_disclaimer())
+            .map(|value| value.text().to_string()),
+        sign_in_disclaimer: disclaimer
+            .filter(|_| offer.carries_sign_in_disclaimer())
+            .map(|value| value.text().to_string()),
         multi_monitor_v1,
     }
     .with_resume_support(resume_supported)
@@ -1369,6 +1415,77 @@ fn log_outputs_read_after_sign_in(
     }
 }
 
+/// How long one pre-sign-in reading of the outputs or IddCx readiness is
+/// served as it is to every connection (#799 R4-08).
+const PREAUTH_READ_REUSE: Duration = Duration::from_secs(5);
+
+/// How long a sign-in waits for a new pre-sign-in reading before its prompt
+/// is sent without it.
+const PREAUTH_READ_WAIT: Duration = Duration::from_secs(3);
+
+/// How long one pre-sign-in read may run before it is reported as
+/// overrunning (a hung display driver); it keeps its slot until its worker
+/// exits, so no second native read starts beside it.
+const PREAUTH_READ_DEADLINE: Duration = Duration::from_secs(15);
+
+/// How old a successful outputs reading may be to stand in for one that did
+/// not arrive within [`PREAUTH_READ_WAIT`].
+const PREAUTH_OUTPUTS_STALE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The physical outputs, read in session 0 for the multi-monitor offer: one
+/// read at a time shared by every connection that arrives meanwhile, reused
+/// for [`PREAUTH_READ_REUSE`], waited for at most [`PREAUTH_READ_WAIT`],
+/// then the last good reading no older than [`PREAUTH_OUTPUTS_STALE_LIMIT`],
+/// else unreadable, which keeps the offer and leaves the outputs to the
+/// signed-in session (shared `preauth_outputs_verdict`). Before, every
+/// connection ran its own full GPU probe before its password prompt. The
+/// adapter filter is the service's own and fixed for its lifetime.
+async fn preauth_physical_outputs(
+    allowed_adapters: Vec<String>,
+) -> Result<
+    arcen_outputs::windows_topology::PhysicalOutputInventory,
+    crate::multi_monitor_gate::OutputInventoryError,
+> {
+    static OUTPUTS: crate::preauth_read::PreauthRead<
+        arcen_outputs::windows_topology::PhysicalOutputInventory,
+        crate::multi_monitor_gate::OutputInventoryError,
+    > = crate::preauth_read::PreauthRead::new(
+        PREAUTH_READ_REUSE,
+        PREAUTH_OUTPUTS_STALE_LIMIT,
+        PREAUTH_READ_WAIT,
+        PREAUTH_READ_DEADLINE,
+    );
+    OUTPUTS
+        .read(
+            "the physical outputs",
+            move || crate::gpu_probe::read_physical_output_inventory(&allowed_adapters),
+            crate::multi_monitor_gate::OutputInventoryError::Unreadable,
+        )
+        .await
+}
+
+/// The IddCx driver's strict readiness, read for the multi-monitor offer off
+/// the async executor (its `DeviceIoControl` is synchronous) and shared as
+/// [`preauth_physical_outputs`] is. A strict gate is never served stale: a
+/// readiness not read within [`PREAUTH_READ_WAIT`] withholds the offer for
+/// that connection.
+async fn preauth_iddcx_readiness(config: crate::config::WindowsIddCxConfig) -> Result<(), String> {
+    static READINESS: crate::preauth_read::PreauthRead<(), String> =
+        crate::preauth_read::PreauthRead::new(
+            PREAUTH_READ_REUSE,
+            Duration::ZERO,
+            PREAUTH_READ_WAIT,
+            PREAUTH_READ_DEADLINE,
+        );
+    READINESS
+        .read(
+            "IddCx readiness",
+            move || crate::iddcx::probe_strict_readiness(&config),
+            std::convert::identity,
+        )
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_broker(
     mut ws: crate::resume::DirectSessionSocket,
@@ -1391,7 +1508,7 @@ async fn run_broker(
     let mut multi_monitor_gate =
         crate::multi_monitor_gate::MultiMonitorGate::from_config(&cfg.multi_monitor, cfg.encoder);
     if cfg.iddcx.enabled {
-        if let Err(error) = crate::iddcx::probe_strict_readiness(&cfg.iddcx) {
+        if let Err(error) = preauth_iddcx_readiness(cfg.iddcx.clone()).await {
             tracing::warn!(
                 target: DISPLAY,
                 %error,
@@ -1402,12 +1519,7 @@ async fn run_broker(
         }
     }
     if cfg.multi_monitor.advertise_enabled && !cfg.iddcx.enabled {
-        let allowed = cfg.multi_monitor.allowed_adapters.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            crate::gpu_probe::read_physical_output_inventory(&allowed)
-        })
-        .await
-        .map_err(|error| format!("join multi-monitor inventory probe: {error}"))?;
+        let read = preauth_physical_outputs(cfg.multi_monitor.allowed_adapters.clone()).await;
         let (gate, verdict) = crate::multi_monitor_gate::gate_after_preauth_read(
             multi_monitor_gate,
             read.as_ref(),
@@ -1454,21 +1566,41 @@ async fn run_broker(
         allowed_adapters = ?cfg.multi_monitor.allowed_adapters,
         "effective Windows multi-monitor admission policy"
     );
-    let request = build_auth_request(
+    // The offer exactly as sent: the session agent admits against it.
+    let sent_multi_monitor_offer = multi_monitor_offer.clone();
+    let (request, handshake) = connection_auth_request(
         disclaimer.as_deref(),
         resume_supported,
-        false,
+        &resume_registry,
         multi_monitor_offer,
     );
-    send_json(&mut ws, &request, "auth_request").await?;
+    if let Err(error) = send_json(&mut ws, &request, "auth_request").await {
+        // The prompt never reached the Deck: it left before signing in, as
+        // the Linux Pier records it.
+        let close = ws.path_signal_connection().close_reason();
+        record_preauth_end(emitter, peer, "send_auth_request", close.as_ref());
+        return Err(error);
+    }
 
     let auth_response_timeout = if disclaimer.is_some() {
         INTERACTIVE_AUTH_RESPONSE_TIMEOUT
     } else {
         AUTH_RESPONSE_TIMEOUT
     };
-    let mut response: AuthResponse =
-        recv_typed(&mut ws, AUTH_RESPONSE, auth_response_timeout).await?;
+    let mut response: AuthResponse = match recv_auth_response(
+        &mut ws,
+        auth_response_timeout,
+        arcen_transport::quic::message_error_lane_end,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(failure) => {
+            let close = ws.path_signal_connection().close_reason();
+            record_auth_read_failure(emitter, peer, &failure, close.as_ref());
+            return Err(failure.to_string());
+        }
+    };
     let (session_log_id, replaced) = resolve_session_log_id(response.session_log_id.as_deref())?;
     if replaced {
         tracing::warn!(
@@ -1499,15 +1631,35 @@ async fn run_broker(
             let prepared =
                 resume_registry.prepare_resume(&response, &host_identity, &session_log_id);
             clear_resume_secrets(&mut response);
+            // The returning Deck's own desk privacy choice: the held desk
+            // is resumed only under the plan it asks for.
+            let deck_desk_privacy =
+                arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
+                    response.desk_privacy_request.as_deref(),
+                );
             match prepared {
-                Ok(permit) => match resume_registry.handoff(permit, ws, session_log_id) {
-                    Ok(()) => Ok(()),
-                    Err((socket, rejection)) => {
-                        let mut socket = *socket;
-                        rejection.notify_terminal_owner();
-                        send_resume_rejection(&mut socket, rejection.message, rejection.code).await
+                Ok(permit) => {
+                    match resume_registry.hand_off(permit, ws, session_log_id, deck_desk_privacy) {
+                        Ok(()) => Ok(()),
+                        Err(undelivered) => {
+                            if let Some(drain_error) = undelivered.drain_error {
+                                tracing::error!(
+                                    target: SESSION,
+                                    ?drain_error,
+                                    "resume handoff owner vanished and registry drain failed"
+                                );
+                            }
+                            let mut socket = undelivered.payload;
+                            undelivered.rejection.notify_terminal_owner();
+                            send_resume_rejection(
+                                &mut socket,
+                                undelivered.rejection.message,
+                                undelivered.rejection.code,
+                            )
+                            .await
+                        }
                     }
-                },
+                }
                 Err(rejection) => {
                     rejection.notify_terminal_owner();
                     send_resume_rejection(&mut ws, rejection.message, rejection.code).await
@@ -1517,10 +1669,32 @@ async fn run_broker(
         .instrument(span)
         .await;
     }
+    // The held session's own account may still take it over with its
+    // password, but only after acknowledging the disclaimer (sent for a
+    // sign-in only while the session is held; checked below).
+    if !handshake.admits_fresh_sign_in(response.disclaimer_acceptance_sha256.is_some()) {
+        clear_resume_secrets(&mut response);
+        return async {
+            tracing::info!(
+                target: SESSION,
+                %peer,
+                "a sign-in without the disclaimer was refused: this connection withheld it for the held session's resume"
+            );
+            send_resume_rejection(
+                &mut ws,
+                FRESH_SIGN_IN_WITHOUT_DISCLAIMER_REFUSAL,
+                ResumeErrorCode::Unsupported,
+            )
+            .await
+        }
+        .instrument(span)
+        .await;
+    }
     let acknowledged_disclaimer = validate_disclaimer_acknowledgment(disclaimer, &response)?;
     run_correlated_broker(
         ws,
         cfg,
+        sent_multi_monitor_offer,
         peer,
         preauth_guard,
         agent_lease,
@@ -1543,6 +1717,7 @@ async fn run_broker(
 async fn run_correlated_broker(
     mut ws: crate::resume::DirectSessionSocket,
     mut cfg: HostConfig,
+    sent_multi_monitor_offer: Option<AuthMultiMonitorOfferMsg>,
     peer: &str,
     preauth_guard: Arc<crate::auth::PreauthGuard>,
     agent_lease: Arc<BrokerAgentLease>,
@@ -1602,13 +1777,12 @@ async fn run_correlated_broker(
                 retry_after_secs = refusal.retry_after.as_secs(),
                 "sign-in refused without checking the password: too many recent failures"
             );
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 session_log_id.clone(),
-                Some(&response.username),
+                None,
                 peer,
-                "throttle",
-                "too_many_attempts",
+                arcen_telemetry::session_failure::CommonFailure::Throttled,
             );
             return Ok(());
         }
@@ -1634,17 +1808,10 @@ async fn run_correlated_broker(
                 target: SESSION,
                 %peer,
                 %error,
-                reason_class = error.reason_class,
+                reason_class = arcen_telemetry::session_failure::classify(error.failure).reason_class(),
                 "authentication rejected"
             );
-            emit_session_auth_fail(
-                emitter,
-                session_log_id.clone(),
-                Some(&response.username),
-                peer,
-                "credential_verification",
-                error.reason_class,
-            );
+            emit_common_auth_fail(emitter, session_log_id.clone(), None, peer, error.failure);
             return Ok(());
         }
     };
@@ -1672,13 +1839,12 @@ async fn run_correlated_broker(
                 %error,
                 "auth-time video request rejected before display or encoder creation"
             );
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 session_log_id.clone(),
                 Some(&response.username),
                 peer,
-                refusal.log_stage(),
-                refusal.log_reason_class(),
+                refusal.common_failure(),
             );
             return Ok(());
         }
@@ -1903,7 +2069,12 @@ async fn run_correlated_broker(
     let active_session_id =
         arcen_identity::ActiveHostSessionId::new(format!("windows-wts:{}", identity.session_id))
             .map_err(|_| "active Windows session identity is invalid".to_string())?;
-    let cleanup_active_session_id = active_session_id.clone();
+    // Only the registration this connection was issued is cleaned up; a
+    // connection without one leaves the registry alone (#625).
+    let mut cleanup_registration: Option<crate::resume::Registration> = None;
+    // Frees that registration if this task ends without completing its
+    // drain (a panic or an abort), so the desktop never stays `Draining`.
+    let mut _owner_guard = None;
     let native_principal = arcen_identity::NativePrincipal::Windows {
         sid: arcen_identity::WindowsSid::new(native_user_sid.clone())
             .map_err(|_| "bound Windows SID is invalid".to_string())?,
@@ -2104,6 +2275,38 @@ async fn run_correlated_broker(
         .await
         .map_err(|_| "session guard task failed".to_string())?
     };
+    // Nothing may serve a session that nothing would lock if this broker
+    // died (#711): refused here, before the desk's speakers or the agent,
+    // and a session this sign-in unlocked is locked again (`early_lock`).
+    match owner_guard.cover().admit() {
+        Ok(cover) => tracing::info!(
+            target: SESSION,
+            %peer,
+            windows_session_id = identity.session_id,
+            cover = cover.token(),
+            "the attachment is covered if this broker dies"
+        ),
+        Err(refusal) => {
+            tracing::error!(
+                target: SESSION,
+                %peer,
+                windows_session_id = identity.session_id,
+                %refusal,
+                reason_class = owner_death::UNCOVERED_REASON_CLASS,
+                "session refused: nothing would lock the session if this broker died"
+            );
+            emit_session_auth_fail(
+                emitter,
+                session_log_id.clone(),
+                Some(&response.username),
+                peer,
+                "desktop",
+                owner_death::UNCOVERED_REASON_CLASS,
+            );
+            send_session_setup_failure(&mut ws, owner_death::DECK_REASON_UNCOVERED).await?;
+            return Ok(());
+        }
+    }
     // The desk's speakers go silent before the session's agent starts and
     // stay so until the session is locked again (`hand_back_session`).
     let local_playback_policy = cfg.local_playback;
@@ -2244,6 +2447,16 @@ async fn run_correlated_broker(
     }
     let mut active_log = agent_lease.register_active_log(agent_log_path, agent_log_user_sid)?;
     crate::console_recovery::wait_until_idle().await;
+    // The display journal this agent may write is bound to its account: the
+    // service replays only that account's own journal (#711 R4-01).
+    if let Err(error) = crate::recovery::bind_journal_to(&native_user_sid) {
+        tracing::warn!(
+            target: SESSION,
+            %peer,
+            %error,
+            "the display journal could not be bound to this account; the service will not replay it behind the lock, and the account's next session does"
+        );
+    }
     let mut launched = match crate::windows_session::spawn(
         selected,
         &session_log_id,
@@ -2263,16 +2476,23 @@ async fn run_correlated_broker(
     crate::secure_desktop::start_bridge(identity.session_id, launched.process_id, identity_binding);
     let hand_back_session_id = identity.session_id;
     let hand_back_sid = native_user_sid.clone();
+    // The logon the attachment was armed for: the session is locked, or
+    // taken off the console, only while that logon holds it (R4-05).
+    let hand_back_logon = owner_guard.logon_id();
     // The plan the agent applies to the desk (`privacy.desk`, ADR 0025 §5):
-    // a required one is never handed back before the lock.
-    let hand_back_desk_plan = (!cfg.deskside.enabled).then(|| {
-        cfg.desk_privacy.plan(
+    // a required one is never handed back before the lock. The agent keeps
+    // it for its life, so a returning Deck resumes only under the same plan.
+    let held_desk = (!cfg.deskside.enabled).then(|| {
+        arcen_session::console_session::desk_privacy::HeldDeskPrivacy::new(
+            cfg.desk_privacy,
             crate::deskside::desk_exposure(&identity),
             arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
                 response.desk_privacy_request.as_deref(),
             ),
         )
     });
+    let hand_back_desk_plan =
+        held_desk.map(arcen_session::console_session::desk_privacy::HeldDeskPrivacy::plan);
     let mut locked_first = false;
     early_lock.armed = false;
     // The binding has settled: the agent runs in this session, whether this
@@ -2311,6 +2531,7 @@ async fn run_correlated_broker(
             &session_log_id,
             agent_controls.borrow().clone(),
             active_transport,
+            sent_multi_monitor_offer,
         );
         send_json(&mut agent_ws, &start, "windows_session_agent_start").await?;
         let ready_text = match recv_agent_readiness(&mut agent_ws, &session_log_id).await {
@@ -2324,12 +2545,11 @@ async fn run_correlated_broker(
         let ready_value: serde_json::Value = serde_json::from_str(&ready_text)
             .map_err(|error| format!("decode session agent readiness: {error}"))?;
         if ready_value.get("type").and_then(serde_json::Value::as_str) == Some(AGENT_ERROR_TYPE) {
-            let error = ready_value
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("session agent failed before readiness")
-                .to_string();
-            send_session_setup_failure(&mut ws, &error).await?;
+            let error =
+                relay_agent_failure(&mut ws, &ready_value, &identity.user, |user, failure| {
+                    emit_common_auth_fail(emitter, session_log_id.clone(), user, peer, failure);
+                })
+                .await?;
             return Err(error);
         }
         let ready: AgentReady = serde_json::from_value(ready_value)
@@ -2361,13 +2581,13 @@ async fn run_correlated_broker(
             identity_binding,
             identity.session_id,
         );
-        let (resume_grant, mut resume_commands) =
+        let (resume_grant, resume_registration, mut resume_commands) =
             if let Some((holder_nonce, topology)) = resume_opt_in {
                 let (disclaimer_digest, disclaimer_version) = resume_disclaimer_binding.clone();
                 let policy = ReconnectPolicy::new(cfg.reconnect_window_secs)
                     .map_err(|error| format!("invalid reconnect policy: {error}"))?;
                 let (owner, commands) = mpsc::unbounded_channel();
-                let grant = resume_registry
+                let issued = resume_registry
                     .issue_initial(
                         crate::resume::ResumeBindings {
                             host_identity: host_identity.clone(),
@@ -2379,13 +2599,15 @@ async fn run_correlated_broker(
                             topology,
                         },
                         policy,
-                        owner,
+                        crate::resume::OwnerMailbox::new(owner),
                         &session_log_id,
                     )
                     .map_err(|_| "could not issue direct resume grant".to_string())?;
-                (Some(grant), Some(commands))
+                cleanup_registration = Some(issued.registration.clone());
+                _owner_guard = Some(resume_registry.owner_guard(&issued.registration));
+                (Some(issued.grant), Some(issued.registration), Some(commands))
             } else {
-                (None, None)
+                (None, None, None)
             };
         send_auth_result_with_resume(
             &mut ws,
@@ -2406,10 +2628,14 @@ async fn run_correlated_broker(
             windows_domain = %identity.domain,
             "authenticated broker session is relaying to per-session agent"
         );
-        let incumbent = ws
-            .path_signal_connection()
-            .map(|connection| agent_lease.incumbent.register(&native_user_sid, connection));
-        let result = if let Some(commands) = resume_commands.as_mut() {
+        let incumbent = Some(
+            agent_lease
+                .incumbent
+                .register(&native_user_sid, ws.path_signal_connection()),
+        );
+        let result = if let (Some(commands), Some(registration)) =
+            (resume_commands.as_mut(), resume_registration)
+        {
             let windows_user = identity.user.clone();
             let mut hold = None;
             let result = relay_resumable_client_and_agent(
@@ -2417,7 +2643,9 @@ async fn run_correlated_broker(
                 &mut agent_ws,
                 identity,
                 native_user_sid,
-                active_session_id,
+                hand_back_logon,
+                registration,
+                held_desk,
                 &mut agent_controls,
                 commands,
                 &resume_registry,
@@ -2436,8 +2664,8 @@ async fn run_correlated_broker(
             }
             result
         } else {
-            let lanes = ws.lanes();
-            let path_signal_connection = ws.path_signal_connection();
+            let lanes = Some(ws.lanes().clone());
+            let path_signal_connection = Some(ws.path_signal_connection());
             let result = relay_client_and_agent(
                 &mut ws,
                 &mut agent_ws,
@@ -2496,7 +2724,7 @@ async fn run_correlated_broker(
                     WaitingDesk::new(true, hand_back_desk_plan),
                     departure,
                     &mut session_shutdown,
-                    || lock_session_task(hand_back_session_id, &hand_back_sid),
+                    || lock_session_task(hand_back_session_id, &hand_back_sid, hand_back_logon),
                     |held| agent_permit.set_lock_refused(held),
                     1,
                 )
@@ -2509,7 +2737,7 @@ async fn run_correlated_broker(
     }
     .await;
     let cleanup_result =
-        finish_resume_cleanup(&resume_registry, &cleanup_active_session_id, || {
+        finish_resume_cleanup(&resume_registry, cleanup_registration.as_ref(), || {
             finish_agent_resources(launched, timezone_lease)
         })
         .await;
@@ -2519,6 +2747,7 @@ async fn run_correlated_broker(
         WaitingDesk::new(true, hand_back_desk_plan),
         hand_back_session_id,
         hand_back_sid,
+        hand_back_logon,
         &agent_lease,
         local_playback_lease,
         &mut session_shutdown,
@@ -2543,17 +2772,21 @@ async fn run_correlated_broker(
 
 async fn finish_resume_cleanup<Cleanup, CleanupFuture>(
     registry: &crate::resume::ResumeRegistry,
-    active_session_id: &arcen_identity::ActiveHostSessionId,
+    registration: Option<&crate::resume::Registration>,
     cleanup: Cleanup,
 ) -> Result<(), crate::resume::ResumeRegistryError>
 where
     Cleanup: FnOnce() -> CleanupFuture,
     CleanupFuture: std::future::Future<Output = ()>,
 {
-    let begin_result = registry.begin_drain(active_session_id);
+    let Some(registration) = registration else {
+        cleanup().await;
+        return Ok(());
+    };
+    let begin_result = registry.begin_drain(registration);
     cleanup().await;
     begin_result?;
-    registry.complete_drain(active_session_id)
+    registry.complete_drain(registration)
 }
 
 async fn finish_agent_resources(
@@ -2588,9 +2821,61 @@ const HELD_SESSION_LOCKED: &str = "held_session_locked";
 const HELD_SESSION_LOCKED_REASON: &str =
     "The session was locked when the connection dropped. Sign in again to unlock it.";
 
-/// The resume code for [`HELD_SESSION_LOCKED_REASON`]: this host cannot
-/// resume a locked session without the password.
-const HELD_SESSION_LOCKED_CODE: ResumeErrorCode = ResumeErrorCode::Unsupported;
+/// The resume code for [`HELD_SESSION_LOCKED_REASON`] and
+/// [`DESK_PRIVACY_CHANGED_REASON`]: this host cannot resume the held
+/// desktop without a sign-in.
+const SIGN_IN_AGAIN_CODE: ResumeErrorCode = ResumeErrorCode::Unsupported;
+
+/// The reason class logged when a returning Deck asks for another desk
+/// privacy than the held desk's (shared
+/// `HeldDeskPrivacy::returning`).
+const DESK_PRIVACY_CHANGED: &str = "desk_privacy_changed";
+
+/// What a returning Deck is told when it asks for another desk privacy
+/// than the one the held desk keeps: the session agent cannot change it,
+/// and the sign-in that takes the held desktop over plans the desk anew.
+const DESK_PRIVACY_CHANGED_REASON: &str =
+    "The desk privacy setting changed while the connection was down. Sign in again to apply it.";
+
+/// What a credential-free resume of a held desktop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturningDeck {
+    /// Attach the returning Deck.
+    Attach,
+    /// Refuse the resume and keep holding: the Deck signs in again, and
+    /// that sign-in takes the held desktop over.
+    SignInAgain {
+        reason_class: &'static str,
+        reason: &'static str,
+    },
+    /// The session is no longer the Deck's: refuse and end the hold.
+    Refuse,
+}
+
+/// The answer to a Deck returning to a held desktop read as `reading`: the
+/// shared held-lock rule, then (only for a desktop it may attach to) the
+/// desk privacy it asks for against the plan the agent keeps (#625).
+fn returning_deck(
+    reading: HeldReading,
+    held_desk: Option<arcen_session::console_session::desk_privacy::HeldDeskPrivacy>,
+    returning: arcen_session::console_session::desk_privacy::DeckDeskPrivacy,
+) -> ReturningDeck {
+    use arcen_session::console_session::desk_privacy::ReturningDeskPrivacy;
+    match held_resume(reading, UnlockAuthority::OwnersPassword) {
+        HeldResume::Refuse => ReturningDeck::Refuse,
+        HeldResume::SignInAgain => ReturningDeck::SignInAgain {
+            reason_class: HELD_SESSION_LOCKED,
+            reason: HELD_SESSION_LOCKED_REASON,
+        },
+        HeldResume::Attach => match held_desk.map(|desk| desk.returning(returning)) {
+            Some(ReturningDeskPrivacy::SignInAgain) => ReturningDeck::SignInAgain {
+                reason_class: DESK_PRIVACY_CHANGED,
+                reason: DESK_PRIVACY_CHANGED_REASON,
+            },
+            Some(ReturningDeskPrivacy::Resume) | None => ReturningDeck::Attach,
+        },
+    }
+}
 
 /// The lock-first hand-back as the broker runs it (ADR 0025 §4, shared
 /// `hand_back_order`): [`lock_before_agent_exit`], and then, under
@@ -2976,15 +3261,17 @@ where
     }
 }
 
-/// `lock_session` for `windows_session_id` and `user_sid`, off the runtime.
+/// `lock_session` for `windows_session_id`, `user_sid` and, when known,
+/// the logon `user_logon`, off the runtime.
 fn lock_session_task(
     windows_session_id: u32,
     user_sid: &str,
+    user_logon: Option<u64>,
 ) -> impl std::future::Future<Output = Result<crate::windows_session::LockOutcome, String>> {
     let sid = user_sid.to_string();
     async move {
         tokio::task::spawn_blocking(move || {
-            crate::windows_session::lock_session(windows_session_id, &sid)
+            crate::windows_session::lock_session(windows_session_id, &sid, user_logon)
         })
         .await
         .map_err(|_| "session lock task failed".to_string())
@@ -3285,6 +3572,7 @@ async fn hand_back_session(
     desk: WaitingDesk,
     windows_session_id: u32,
     user_sid: String,
+    user_logon: Option<u64>,
     agent_lease: &BrokerAgentLease,
     local_playback_lease: Option<crate::local_playback::LocalPlaybackLease>,
     session_shutdown: &mut watch::Receiver<bool>,
@@ -3343,7 +3631,7 @@ async fn hand_back_session(
             DetachStep::LockSession if departure.locks_session() => {
                 let sid = user_sid.clone();
                 let lock = tokio::task::spawn_blocking(move || {
-                    crate::windows_session::lock_session(windows_session_id, &sid)
+                    crate::windows_session::lock_session(windows_session_id, &sid, user_logon)
                 });
                 // Windows signs the session out itself once it shuts down;
                 // the stop record must not wait for a lock it overtakes.
@@ -3384,7 +3672,7 @@ async fn hand_back_session(
                                 windows_session_id,
                                 departure,
                                 session_shutdown,
-                                || lock_session_task(windows_session_id, &user_sid),
+                                || lock_session_task(windows_session_id, &user_sid, user_logon),
                                 1,
                             )
                             .await;
@@ -4021,7 +4309,7 @@ fn spawn_failed_sign_in_watch(
                     generation,
                 },
                 deadline,
-                || crate::windows_session::lock_session(windows_session_id, &user_sid),
+                || crate::windows_session::lock_session(windows_session_id, &user_sid, None),
                 std::time::Instant::now,
                 std::thread::sleep,
             );
@@ -4054,7 +4342,7 @@ impl Drop for EarlyLock {
         let _ = std::thread::Builder::new()
             .name("refused-sign-in-lock".to_string())
             .spawn(move || {
-                match crate::windows_session::lock_session(windows_session_id, &user_sid) {
+                match crate::windows_session::lock_session(windows_session_id, &user_sid, None) {
                     Ok(outcome) => tracing::info!(
                         target: SESSION,
                         windows_session_id,
@@ -4407,7 +4695,7 @@ async fn enter_off_secure_desktop(
         screen = screen.token(),
         "a secure desktop has the input of the account's unlocked session; it is locked before this sign-in joins it"
     );
-    let locked = lock_session_task(windows_session_id, user_sid).await;
+    let locked = lock_session_task(windows_session_id, user_sid, None).await;
     if !matches!(&locked, Ok(outcome) if outcome.attempt() == LockAttempt::Locked) {
         tracing::warn!(
             target: SESSION,
@@ -4602,6 +4890,29 @@ fn emit_session_auth_fail(
     );
 }
 
+/// Emits `SESSION_AUTH_FAIL` (1101) for a failure every Pier observes, named
+/// by the shared vocabulary (`arcen_telemetry::session_failure`). `user` is
+/// `None` until the credential is proved: a claimed user name is not an
+/// identity, and a failed sign-in's log must not collect them (as on the
+/// Linux Pier).
+fn emit_common_auth_fail(
+    emitter: &LifecycleEmitter,
+    session_log_id: CorrelationId,
+    user: Option<&str>,
+    peer: &str,
+    failure: arcen_telemetry::session_failure::CommonFailure,
+) {
+    let record = arcen_telemetry::session_failure::classify(failure);
+    emit_session_auth_fail(
+        emitter,
+        session_log_id,
+        user,
+        peer,
+        record.stage(),
+        record.reason_class(),
+    );
+}
+
 /// Emits `CP_LOGON_OK` (1300) when the Credential Provider cold logon
 /// returns a SID-matched unlocked session.
 fn emit_cp_logon_ok(
@@ -4706,7 +5017,7 @@ where
 {
     let start_text = recv_text(&mut ws, AGENT_START_TIMEOUT).await?;
     AGENT_SETUP.begin(std::time::Instant::now());
-    let start: AgentStart = serde_json::from_str(&start_text)
+    let mut start: AgentStart = serde_json::from_str(&start_text)
         .map_err(|error| format!("decode session agent start: {error}"))?;
     if start.msg_type != AgentStart::TYPE {
         return Err("first agent IPC message was not a valid start packet".to_string());
@@ -4766,7 +5077,31 @@ where
         config.font_smoothing,
         crate::font_smoothing::WindowsSmoothing,
     );
-    let resolved_output = match crate::display::resolve_output_selector(&config.output_selector) {
+    // #553: a Deck that enumerated no display is served the host's own
+    // desktop, whose size the encoder admission and the plan below depend
+    // on. It is read under the display authority, after an earlier
+    // session's journal is replayed, and the authority is held on through
+    // the apply: no other writer changes that size in between, and a
+    // restore another writer finished first is read as it left it.
+    let prologue = if deck_enumerated_no_display(&start.auth_response) {
+        Some(or_report!(
+            ws,
+            ApplyPrologue::begin(ApplyBasis::HostDesktop).await
+        ))
+    } else {
+        None
+    };
+    // Every display read below runs off the executor, bounded
+    // (`signed_in_display_read`); an outer error is a read that overran.
+    let selector = config.output_selector.clone();
+    let resolved = or_report!(
+        ws,
+        signed_in_display_read("resolving the configured desktop output", move || Ok(
+            crate::display::resolve_output_selector(&selector)
+        ))
+        .await
+    );
+    let resolved_output = match resolved {
         Ok(output) => output,
         Err(initial_error) => {
             tracing::warn!(
@@ -4774,9 +5109,29 @@ where
                 error = %initial_error,
                 "configured Windows desktop output was not available; attempting display recovery before refusing auth"
             );
-            match crate::display::recover_pending_display_journal()
-                .and_then(|()| crate::display::resolve_output_selector(&config.output_selector))
-            {
+            let selector = config.output_selector.clone();
+            // #553: an earlier session's watchdog or the service may still be
+            // replaying this journal; the replay here waits for it, or runs
+            // in the hold this setup's prologue already took.
+            let display_authority = {
+                let now = Instant::now();
+                let longest = AGENT_SETUP
+                    .wait_deadline(now, crate::display_authority::Writer::Apply.longest_wait())
+                    .saturating_duration_since(now);
+                ApplyPrologue::authority_for_change(prologue.as_ref(), longest).await
+            };
+            let recovered = or_report!(
+                ws,
+                signed_in_display_read(
+                    "display recovery before output selection",
+                    holding_authority(display_authority, move || Ok(
+                        crate::display::recover_pending_display_journal()
+                            .and_then(|()| crate::display::resolve_output_selector(&selector))
+                    ))
+                )
+                .await
+            );
+            match recovered {
                 Ok(output) => {
                     tracing::info!(
                         target: SESSION,
@@ -4785,11 +5140,17 @@ where
                     output
                 }
                 Err(recovery_error) => {
-                    if let Some(refusal) = crate::nvapi_inventory::inventory()
+                    let refusal =
+                        signed_in_display_read("reading the NVIDIA display targets", || {
+                            Ok(crate::nvapi_inventory::inventory()
+                                .ok()
+                                .as_ref()
+                                .and_then(crate::nvapi_headless::displayless_gpu_refusal))
+                        })
+                        .await
                         .ok()
-                        .as_ref()
-                        .and_then(crate::nvapi_headless::displayless_gpu_refusal)
-                    {
+                        .flatten();
+                    if let Some(refusal) = refusal {
                         let error = format!("{refusal} ({initial_error})");
                         send_agent_failure(&mut ws, &error).await;
                         return Err(error);
@@ -4808,11 +5169,32 @@ where
             }
         }
     };
+    let host_chose_size =
+        match adopt_host_desktop(&mut start.auth_response, resolved_output.desktop_rect) {
+            Ok(Some(size)) => {
+                tracing::info!(
+                    target: SESSION,
+                    %size,
+                    device = %resolved_output.device_name,
+                    "the Deck enumerated no display; serving this host's own desktop size"
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                send_agent_failure(&mut ws, &error).await;
+                return Err(error);
+            }
+        };
     // Log every attached output, not just the chosen one. A positional
     // `output_index` moves when the set of attached displays changes, and
     // without the full list a wrong pick is indistinguishable from a host that
     // has no GPU output at all.
-    let available_outputs = crate::display::enumerate_outputs().unwrap_or_default();
+    let available_outputs = signed_in_display_read("listing the attached outputs", || {
+        Ok(crate::display::enumerate_outputs().unwrap_or_default())
+    })
+    .await
+    .unwrap_or_default();
     for output in &available_outputs {
         tracing::info!(
             target: SESSION,
@@ -5011,6 +5393,7 @@ where
         display_encoder,
         start.peer,
         start.auth_response,
+        start.sent_multi_monitor_offer,
         start.windows_session,
         start.agent_log_path,
         active_transport,
@@ -5022,6 +5405,8 @@ where
         initial_qos_targets,
         emitter,
         adapter_is_nvidia,
+        host_chose_size,
+        prologue,
     )
     .await
 }
@@ -5165,24 +5550,18 @@ impl ActiveDisplayLease {
     /// exact timing wrote one for the request. A multi-display exact timing
     /// writes an SDR EDID, which claims no HDR, so that display's "no HDR
     /// support" is final, as is a display whose own EDID it still is.
+    /// `measured` is the session's displays as read now (bounded, by the
+    /// caller); `None` when they could not be read in time.
     fn arcen_display_identity(
         &self,
         iddcx: bool,
         headless: arcen_outputs::windows_advanced_colour::EdidWrite,
         desired_hdr: bool,
+        measured: Option<&arcen_outputs::display_truth::DisplayTruth>,
     ) -> Vec<bool> {
         use arcen_outputs::windows_advanced_colour::{DisplayIdentity, EdidWrite};
-        let measured = crate::display_truth::read()
-            .map_err(|error| {
-                tracing::debug!(
-                    target: DISPLAY,
-                    %error,
-                    "session display EDIDs could not be read; the identity follows what the session wrote"
-                );
-            })
-            .ok();
         let edid_now = |device_name: &str| {
-            measured.as_ref().and_then(|truth| {
+            measured.and_then(|truth| {
                 truth
                     .outputs
                     .iter()
@@ -5281,6 +5660,24 @@ impl ActiveDisplayLease {
             Self::Single(_) => Ok(()),
             Self::Multi(display) => display.commit(),
         }
+    }
+}
+
+/// The offer the session agent admits a Match My Layout request against:
+/// the one the broker recorded as sent. A start without that record (a
+/// broker older than this agent) refuses a request rather than guess the
+/// offer; without a request there is nothing to admit.
+fn sent_offer_for_admission(
+    sent: Option<crate::windows_session::SentMultiMonitorOffer>,
+    requested: bool,
+) -> Result<Option<AuthMultiMonitorOfferMsg>, String> {
+    match sent {
+        Some(sent) => Ok(sent.offer),
+        None if requested => Err(
+            "multi-monitor topology admission failed: the broker did not record the offer it sent"
+                .to_owned(),
+        ),
+        None => Ok(None),
     }
 }
 
@@ -5431,11 +5828,10 @@ async fn wait_for_previous_physical_topology_settle(
     loop {
         attempts = attempts.saturating_add(1);
         let adapters = allowed_adapters.clone();
-        let probed = tokio::task::spawn_blocking(move || {
-            crate::gpu_probe::physical_output_inventory(&adapters)
+        let probed = signed_in_display_read("reading the outputs while they settle", move || {
+            Ok(crate::gpu_probe::physical_output_inventory(&adapters))
         })
-        .await
-        .map_err(|error| format!("join topology settle probe: {error}"))?;
+        .await?;
         let settle_error = match probed {
             Ok(inventory) => match physical_topology_settled(&inventory, expected_outputs) {
                 Ok(()) => {
@@ -5469,6 +5865,7 @@ async fn run_authenticated_agent<S>(
     mut display_encoder: arcen_media::video::EncoderRequest,
     peer: String,
     response: AuthResponse,
+    sent_multi_monitor_offer: Option<crate::windows_session::SentMultiMonitorOffer>,
     windows_session: WindowsSessionIdentity,
     agent_log_path: String,
     mut active_transport: &'static str,
@@ -5480,6 +5877,8 @@ async fn run_authenticated_agent<S>(
     initial_qos_targets: arcen_telemetry::QosTargets,
     emitter: LifecycleEmitter,
     display_adapter_is_nvidia: bool,
+    host_chose_size: bool,
+    prologue: Option<ApplyPrologue>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -5553,7 +5952,31 @@ where
         .unwrap_or_default();
     let multi_monitor_gate =
         crate::multi_monitor_gate::MultiMonitorGate::from_config(&cfg.multi_monitor, cfg.encoder);
-    let multi_monitor_offer = crate::multi_monitor_gate::build_offer(&multi_monitor_gate);
+    // The offer the broker sent before authentication, never one built again
+    // here: the Deck's layout is admitted against what it was offered.
+    let multi_monitor_offer = or_report!(
+        ws,
+        sent_offer_for_admission(
+            sent_multi_monitor_offer,
+            response.multi_monitor_v1.is_some()
+        )
+    );
+    // A provider that creates the outputs it plans on (NVIDIA headless,
+    // IddCx) checks the Deck's own request against that offer before it
+    // creates any, so a request the offer never allowed changes no display.
+    if let Some(requested) = response.multi_monitor_v1.as_ref() {
+        if cfg.iddcx.enabled || cfg.multi_monitor.nvidia_headless_effective() {
+            if let Err(reason) = crate::multi_monitor_gate::negotiate_before_creating_outputs(
+                &multi_monitor_gate,
+                multi_monitor_offer.as_ref(),
+                requested,
+            ) {
+                let error = format!("multi-monitor topology admission failed: {reason}");
+                send_agent_failure(&mut ws, &error).await;
+                return Err(error);
+            }
+        }
+    }
     // Every SDR monitor's display is created at the rate it is served at,
     // as a single display is; HDR10 keeps the exact refresh the Deck asked
     // for (its 10-bit link is admitted at that refresh).
@@ -5563,38 +5986,51 @@ where
         }
         other => other.cloned(),
     };
-    let mut nvidia_headless_planning = None;
-    // #553: what the desktop shows before this session changes a display.
-    // A desktop black after the change is judged only when it was lit here,
-    // never when it is black by choice. Replaying an earlier session's
-    // journal is this session's first display change, so a pending journal
-    // waits for the read; otherwise it runs beside the display truth read.
-    let mut composed_baseline = crate::composed_desktop::PendingBaseline::start();
-    if crate::recovery::default_path().exists() {
-        composed_baseline.settle().await;
+    // Nor one the displays it would create cannot serve, refused before
+    // this session changes, replays or reads any display (#744).
+    if let Some(served) = served_multi_monitor.as_ref() {
+        if let Err(refusal) = refuse_before_creating_displays(&cfg, display_encoder, served) {
+            send_agent_refusal(&mut ws, &refusal).await;
+            return Err(refusal.message());
+        }
     }
-    // Contract part 1 (ADR 0025 §14): a journal an earlier session left is
-    // applied before anything is read or changed here. One that cannot be
-    // applied is set aside untouched and the Deck is told
-    // (`display_restore_pending`); this session then starts from the
-    // displays as they are, reads them, and proves its own restore against
-    // that reading when the Deck leaves.
-    or_report!(
-        ws,
-        tokio::task::spawn_blocking(crate::display::recover_pending_display_journal)
-            .await
-            .map_err(|error| format!("display journal recovery task failed: {error}"))
-            .and_then(|recovered| recovered)
-    );
-    let display_truth_before = tokio::task::spawn_blocking(crate::display_truth::read_before)
-        .await
-        .ok()
-        .flatten();
+    let mut nvidia_headless_planning = None;
+    // #553: one writer of the session's displays at a time, taken here or,
+    // for a Deck that enumerated no display, before the host's desktop was
+    // read (`run_agent`); an earlier session's journal is replayed under it
+    // (`ApplyPrologue`).
+    let ApplyPrologue {
+        authority: display_authority,
+        mut composed_baseline,
+    } = match prologue {
+        Some(prologue) => prologue,
+        None => or_report!(ws, ApplyPrologue::begin(ApplyBasis::DeckRequest).await),
+    };
+    // The display work below runs in this transaction: a lease it makes
+    // rolls back inside this hold while it lasts, and nothing else in this
+    // process joins it (#553).
+    let display_transaction = display_authority
+        .as_ref()
+        .map(crate::display_authority::DisplayAuthority::transaction)
+        .unwrap_or_default();
+    let display_truth_before = optional_display_read(
+        &AGENT_DISPLAY_READ_GATE,
+        SIGNED_IN_DISPLAY_READ_DEADLINE,
+        "reading the displays before the session",
+        None,
+        crate::display_truth::read_before,
+    )
+    .await;
     let composed_baseline = composed_baseline.settle().await;
     // What NVIDIA headless provisioning actually wrote on the session's
     // displays, never what the configuration allows (shared
     // `DisplayIdentity::of_session_display`).
     let mut headless_edid_write = arcen_outputs::windows_advanced_colour::EdidWrite::None;
+    // Whose outputs a committed Match My Layout is shown on (#739).
+    let multi_monitor_outputs = crate::multi_monitor_gate::shown_outputs(
+        cfg.iddcx.enabled,
+        cfg.multi_monitor.nvidia_headless_effective(),
+    );
     let mut multi_monitor_committed = if let Some(requested_multi_monitor) =
         served_multi_monitor.as_ref()
     {
@@ -5617,7 +6053,11 @@ where
             return Err(error);
         }
         if cfg.iddcx.enabled {
-            if let Err(error) = crate::iddcx::validate_inherited_control(true) {
+            let validated = signed_in_display_read("opening the IddCx provider control", || {
+                crate::iddcx::validate_inherited_control(true)
+            })
+            .await;
+            if let Err(error) = validated {
                 let error = format!("open inherited IddCx provider control: {error}");
                 send_agent_failure(&mut ws, &error).await;
                 return Err(error);
@@ -5687,8 +6127,10 @@ where
             let contracts = or_report!(ws, contracts);
             let manager = Arc::clone(&display_manager);
             let owner = session_log_id.clone();
+            let transaction = display_transaction.clone();
             let lease = tokio::task::spawn_blocking(move || {
-                manager.prepare_nvidia_headless_multi(&adapter, contracts, owner)
+                transaction
+                    .scope(|| manager.prepare_nvidia_headless_multi(&adapter, contracts, owner))
             })
             .await
             .map_err(|error| format!("join NVIDIA headless provisioning: {error}"))
@@ -5707,7 +6149,11 @@ where
             // These providers create the outputs they plan on: a plan that
             // fails there is a fault, not a host with fewer outputs.
             let inventory = match if cfg.iddcx.enabled {
-                crate::iddcx::planning_inventory(&cfg.iddcx)
+                let iddcx = cfg.iddcx.clone();
+                signed_in_display_read("resolving the IddCx render adapter", move || {
+                    crate::iddcx::planning_inventory(&iddcx)
+                })
+                .await
             } else {
                 wait_for_previous_physical_topology_settle(
                     cfg.multi_monitor.allowed_adapters.clone(),
@@ -5746,9 +6192,14 @@ where
                     Some((plan, carrier))
                 }
                 crate::multi_monitor_gate::MultiMonitorOutcome::Degraded(reason) => {
-                    let error = format!("multi-monitor topology admission failed: {reason}");
-                    send_agent_failure(&mut ws, &error).await;
-                    return Err(error);
+                    tracing::warn!(
+                        target: DISPLAY,
+                        %reason,
+                        "multi-monitor topology admission failed"
+                    );
+                    let refusal = refused_planned_topology(&reason);
+                    send_agent_refusal(&mut ws, &refusal).await;
+                    return Err(refusal.message());
                 }
                 crate::multi_monitor_gate::MultiMonitorOutcome::NotRequested => None,
             }
@@ -5769,9 +6220,9 @@ where
                 served_multi_monitor.as_ref(),
             )) {
                 Ok(served) => served,
-                Err(error) => {
-                    send_agent_failure(&mut ws, &error).await;
-                    return Err(error);
+                Err(refusal) => {
+                    send_agent_refusal(&mut ws, &refusal).await;
+                    return Err(refusal.message());
                 }
             }
         }
@@ -5785,6 +6236,7 @@ where
             return Err(error);
         }
     };
+    plan.host_chose_size = host_chose_size;
     if multi_monitor_committed.is_none() {
         if let Some(degradation) = plan.degradation.as_ref() {
             tracing::warn!(
@@ -5873,11 +6325,16 @@ where
         request.deck_refresh_hz = request.refresh_hz;
         request.hdr_stream_fps = hdr_stream_fps(cfg.fps);
         let selector = cfg.output_selector.clone();
-        let synthesizes_edid = tokio::task::spawn_blocking(move || {
-            crate::display::edid_synthesis_permitted(&selector, display_adapter_is_nvidia)
-        })
-        .await
-        .unwrap_or(true);
+        // Unknown in time is yes, as an unreadable answer is: fitting is the
+        // safe direction.
+        let synthesizes_edid = optional_display_read(
+            &AGENT_DISPLAY_READ_GATE,
+            SIGNED_IN_DISPLAY_READ_DEADLINE,
+            "reading whether the session display may be given an EDID",
+            true,
+            move || crate::display::edid_synthesis_permitted(&selector, display_adapter_is_nvidia),
+        )
+        .await;
         if !synthesizes_edid {
             tracing::info!(
                 target: DISPLAY,
@@ -5960,12 +6417,16 @@ where
     }
     if desk_dark_required && multi_monitor_committed.is_none() {
         let configured = cfg.output_selector.clone();
-        if let Some(virtual_output) = tokio::task::spawn_blocking(move || {
-            crate::deskside::virtual_output_instead_of(&configured)
-        })
+        // Bounded like every setup read: one that does not finish keeps the
+        // configured output, and the dark-desk proof below decides.
+        if let Some(virtual_output) = optional_display_read(
+            &AGENT_DISPLAY_READ_GATE,
+            SIGNED_IN_DISPLAY_READ_DEADLINE,
+            "choosing a virtual display for the private desk",
+            None,
+            move || crate::deskside::virtual_output_instead_of(&configured),
+        )
         .await
-        .ok()
-        .flatten()
         {
             tracing::info!(
                 target: SESSION,
@@ -6048,8 +6509,11 @@ where
         let manager = Arc::clone(&display_manager);
         let owner = session_log_id.clone();
         let adapter_for_task = adapter.clone();
+        let transaction = display_transaction.clone();
         let reconciled = tokio::task::spawn_blocking(move || {
-            manager.prepare_nvidia_headless_multi(&adapter_for_task, vec![contract], owner)
+            transaction.scope(|| {
+                manager.prepare_nvidia_headless_multi(&adapter_for_task, vec![contract], owner)
+            })
         })
         .await;
         let reconciled = or_report!(
@@ -6131,21 +6595,17 @@ where
             send_agent_failure(&mut ws, &error).await;
             return Err(error);
         }
-        let capture_output = or_report!(
+        let selector = cfg.output_selector.clone();
+        let deskside = cfg.deskside.clone();
+        let identity = windows_session.clone();
+        let evidence = or_report!(
             ws,
-            crate::display::resolve_output_selector(&cfg.output_selector)
+            signed_in_display_read("collecting the deskside display evidence", move || {
+                let capture_output = crate::display::resolve_output_selector(&selector)?;
+                crate::deskside::collect_evidence(&deskside, &identity, &capture_output)
+            })
+            .await
         );
-        let evidence = match crate::deskside::collect_evidence(
-            &cfg.deskside,
-            &windows_session,
-            &capture_output,
-        ) {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                send_agent_failure(&mut ws, &error).await;
-                return Err(error);
-            }
-        };
         let decision = cfg.deskside.policy().decide(Ok(evidence.physical()));
         let owner = or_report!(
             ws,
@@ -6296,41 +6756,48 @@ where
     // A re-plan claims its setup extension from inside the blocking display
     // transaction; the broker hears of it while the transaction runs (#609).
     let (setup_claims, mut setup_claims_rx) = tokio::sync::mpsc::unbounded_channel();
-    let acquiring = tokio::task::spawn_blocking(move || match multi_plan_for_display {
-        Some(plan) => match headless_planning_for_display {
-            Some(lease) => lease
-                .acquire(&plan, display_session_log_id)
+    let transaction = display_transaction.clone();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the display transaction runs to completion on a blocking worker and is awaited, as before; only its transaction scope is new"
+    )]
+    let acquiring = tokio::task::spawn_blocking(move || {
+        transaction.scope(|| match multi_plan_for_display {
+            Some(plan) => match headless_planning_for_display {
+                Some(lease) => lease
+                    .acquire(&plan, display_session_log_id)
+                    .map(ActiveDisplayLease::Multi),
+                None => acquire_multi_replanning(
+                    &display_manager,
+                    plan,
+                    iddcx_config,
+                    replan_for_display,
+                    &display_session_log_id,
+                    &setup_claims,
+                )
                 .map(ActiveDisplayLease::Multi),
-            None => acquire_multi_replanning(
-                &display_manager,
-                plan,
-                iddcx_config,
-                replan_for_display,
-                &display_session_log_id,
-                &setup_claims,
-            )
-            .map(ActiveDisplayLease::Multi),
-        },
-        None => match headless_planning_for_display {
-            Some(lease) => lease
-                .acquire_single(
-                    output_selector,
-                    request,
-                    policy,
-                    display_session_log_id,
-                    display_recovery,
-                )
-                .map(ActiveDisplayLease::Single),
-            None => display_manager
-                .acquire_with_deskside(
-                    output_selector,
-                    request,
-                    policy,
-                    display_session_log_id,
-                    display_recovery,
-                )
-                .map(ActiveDisplayLease::Single),
-        },
+            },
+            None => match headless_planning_for_display {
+                Some(lease) => lease
+                    .acquire_single(
+                        output_selector,
+                        request,
+                        policy,
+                        display_session_log_id,
+                        display_recovery,
+                    )
+                    .map(ActiveDisplayLease::Single),
+                None => display_manager
+                    .acquire_with_deskside(
+                        output_selector,
+                        request,
+                        policy,
+                        display_session_log_id,
+                        display_recovery,
+                    )
+                    .map(ActiveDisplayLease::Single),
+            },
+        })
     });
     let mut display = match forward_setup_claims(&mut ws, acquiring, &mut setup_claims_rx).await {
         Ok(Ok(display)) => display,
@@ -6416,18 +6883,43 @@ where
                 "Windows Advanced Color was applied inside the exact display transaction"
             );
         } else {
-            let identity =
-                display.arcen_display_identity(cfg.iddcx.enabled, headless_edid_write, desired_hdr);
+            let measured = optional_display_read(
+                &AGENT_DISPLAY_READ_GATE,
+                SIGNED_IN_DISPLAY_READ_DEADLINE,
+                "reading the session displays' EDIDs",
+                None,
+                || {
+                    crate::display_truth::read()
+                        .map_err(|error| {
+                            tracing::debug!(
+                                target: DISPLAY,
+                                %error,
+                                "session display EDIDs could not be read; the identity follows what the session wrote"
+                            );
+                        })
+                        .ok()
+                },
+            )
+            .await;
+            let identity = display.arcen_display_identity(
+                cfg.iddcx.enabled,
+                headless_edid_write,
+                desired_hdr,
+                measured.as_ref(),
+            );
             let session_log_id_for_advanced_color = session_log_id.clone();
             let names = device_names.clone();
             let marks = identity.clone();
+            let transaction = display_transaction.clone();
             let advanced_color = tokio::task::spawn_blocking(move || {
-                advanced_color_for_session(
-                    &names,
-                    desired_hdr,
-                    &marks,
-                    &session_log_id_for_advanced_color,
-                )
+                transaction.scope(|| {
+                    advanced_color_for_session(
+                        &names,
+                        desired_hdr,
+                        &marks,
+                        &session_log_id_for_advanced_color,
+                    )
+                })
             })
             .await;
             match advanced_color {
@@ -6457,13 +6949,16 @@ where
                     );
                     let session_log_id_for_advanced_color = session_log_id.clone();
                     let names = device_names.clone();
+                    let transaction = display_transaction.clone();
                     let sdr = tokio::task::spawn_blocking(move || {
-                        advanced_color_for_session(
-                            &names,
-                            false,
-                            &identity,
-                            &session_log_id_for_advanced_color,
-                        )
+                        transaction.scope(|| {
+                            advanced_color_for_session(
+                                &names,
+                                false,
+                                &identity,
+                                &session_log_id_for_advanced_color,
+                            )
+                        })
                     })
                     .await;
                     match sdr {
@@ -6519,9 +7014,12 @@ where
     // Switching a session display's HDR state can make Windows lay the
     // desktop out again and bring back a display the plan turned off (the
     // desk's own), so the desktop the session's input and capture describe is
-    // proved, and put back, before either starts.
+    // proved, and put back, before either starts, inside this session's
+    // display transaction.
     #[cfg(windows)]
-    if let Err(error) = hold_multi_display_layout(&mut display, resolved_display_hdr_intent(&cfg)) {
+    if let Err(error) = display_transaction
+        .scope(|| hold_multi_display_layout(&mut display, resolved_display_hdr_intent(&cfg)))
+    {
         let restore = display.restore_with_advanced_color(&mut advanced_color_guard);
         let error = match restore {
             Ok(()) => error,
@@ -6531,23 +7029,23 @@ where
         return Err(error);
     }
     if desk_dark_required {
-        use arcen_session::console_session::desk_privacy::DeskPrivacyRefusal;
+        use arcen_session::console_session::desk_privacy::DeskProof;
         // Desk privacy never detaches an output the session is served from
         // (shared `desk_outputs_to_hide`): with Match My Layout every Deck
         // display's output is the session's own, and a single display keeps
         // only its own. The proof below finds a monitor behind any of them.
         let served = display.device_names();
-        let hide =
-            tokio::task::spawn_blocking(move || crate::deskside::desk_outputs_to_hide(&served))
-                .await
-                .ok()
-                .flatten();
-        let detached = match hide.as_deref() {
-            Some([]) => Ok(false),
-            _ => display
-                .single_mut()
-                .map_or(Ok(false), DisplayLease::detach_desk_monitors),
-        };
+        let detached = detach_desk_for_privacy(
+            &AGENT_DISPLAY_READ_GATE,
+            SIGNED_IN_DISPLAY_READ_DEADLINE,
+            move || crate::deskside::desk_outputs_to_hide(&served),
+            || {
+                display
+                    .single_mut()
+                    .map_or(Ok(false), DisplayLease::detach_desk_monitors)
+            },
+        )
+        .await;
         match detached {
             Ok(true) => tracing::info!(
                 target: SESSION,
@@ -6555,17 +7053,24 @@ where
                 "desk privacy: the desk's monitors are detached from the desktop while the Deck is attached"
             ),
             Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(target: SESSION, sid = %session_log_id, %error, "desk privacy: the desk's monitors could not be detached");
-                if let Err(refusal) =
-                    crate::deskside::desk_privacy_shortfall(DeskPrivacyRefusal::DeskDetachFailed)
-                {
+            Err(refusal) => {
+                tracing::warn!(target: SESSION, sid = %session_log_id, reason = refusal.token(), "desk privacy: the desk's monitors were not detached");
+                if let Err(refusal) = crate::deskside::desk_privacy_shortfall(refusal) {
                     tracing::error!(target: SESSION, sid = %session_log_id, "desk privacy is required and the desk's monitors could not be detached; refused");
-                    let _ = display.restore_with_advanced_color(&mut advanced_color_guard);
-                    lock_then_release_desk(&mut deskside_hooks, &session_log_id);
-                    let error = refusal.deck_reason();
-                    send_agent_failure(&mut ws, &error).await;
-                    return Err(error);
+                    let rollback = display_rollback(
+                        display,
+                        advanced_color_guard,
+                        display_authority,
+                        display_transaction.clone(),
+                    );
+                    return Err(refuse_required_desk_privacy(
+                        &mut ws,
+                        &AGENT_DISPLAY_READ_GATE,
+                        refusal,
+                        rollback,
+                        || lock_then_release_desk(&mut deskside_hooks, &session_log_id),
+                    )
+                    .await);
                 }
             }
         }
@@ -6575,35 +7080,56 @@ where
             .as_ref()
             .map(crate::deskside::InputHookGuard::proof)
         {
-            let live = tokio::task::spawn_blocking(move || {
-                let mut outcome = proof.probe();
-                for _ in 1..3 {
-                    if outcome.is_ok() {
-                        break;
+            let live = bounded_desk_proof(
+                &AGENT_DISPLAY_READ_GATE,
+                SIGNED_IN_DISPLAY_READ_DEADLINE,
+                DeskProof::InputBlocked,
+                move || {
+                    let mut outcome = proof.probe();
+                    for _ in 1..3 {
+                        if outcome.is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        outcome = proof.probe();
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    outcome = proof.probe();
-                }
-                outcome
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("hook proof task failed: {error}")));
-            if let Err(error) = live {
-                tracing::warn!(target: SESSION, sid = %session_log_id, %error, "desk privacy: the input hooks did not prove live");
-                if let Err(refusal) = crate::deskside::desk_privacy_shortfall(
-                    DeskPrivacyRefusal::InputBlockUnavailable,
-                ) {
+                    outcome.map_err(|error| {
+                        tracing::warn!(target: SESSION, %error, "desk privacy: the input hooks did not prove live");
+                        DeskProof::InputBlocked.unfinished()
+                    })
+                },
+            )
+            .await;
+            if let Err(refusal) = live {
+                tracing::warn!(target: SESSION, sid = %session_log_id, reason = refusal.token(), "desk privacy: the desk's input was not proved blocked");
+                if let Err(refusal) = crate::deskside::desk_privacy_shortfall(refusal) {
                     tracing::error!(target: SESSION, sid = %session_log_id, "desk privacy is required and the desk's input could not be proved blocked; refused");
-                    let _ = display.restore_with_advanced_color(&mut advanced_color_guard);
-                    lock_then_release_desk(&mut deskside_hooks, &session_log_id);
-                    let error = refusal.deck_reason();
-                    send_agent_failure(&mut ws, &error).await;
-                    return Err(error);
+                    let rollback = display_rollback(
+                        display,
+                        advanced_color_guard,
+                        display_authority,
+                        display_transaction.clone(),
+                    );
+                    return Err(refuse_required_desk_privacy(
+                        &mut ws,
+                        &AGENT_DISPLAY_READ_GATE,
+                        refusal,
+                        rollback,
+                        || lock_then_release_desk(&mut deskside_hooks, &session_log_id),
+                    )
+                    .await);
                 }
             }
         }
-        match tokio::task::spawn_blocking(crate::deskside::prove_desk_dark).await {
-            Ok(Ok(proof)) => {
+        match bounded_desk_proof(
+            &AGENT_DISPLAY_READ_GATE,
+            SIGNED_IN_DISPLAY_READ_DEADLINE,
+            DeskProof::DeskDark,
+            crate::deskside::prove_desk_dark,
+        )
+        .await
+        {
+            Ok(proof) => {
                 tracing::info!(
                     target: SESSION,
                     sid = %session_log_id,
@@ -6611,11 +7137,7 @@ where
                 );
                 crate::deskside::hold_dark_desk(Some(proof), desk_watch_on_refusal);
             }
-            outcome => {
-                let refusal = match outcome {
-                    Ok(Err(refusal)) => refusal,
-                    _ => DeskPrivacyRefusal::DeskMonitorUnknown,
-                };
+            Err(refusal) => {
                 if let Err(refusal) = crate::deskside::desk_privacy_shortfall(refusal) {
                     tracing::error!(
                         target: SESSION,
@@ -6623,11 +7145,20 @@ where
                         reason = refusal.token(),
                         "desk privacy: a monitor at the desk (or a dummy plug) would show the session and the administrator requires desk privacy; refused"
                     );
-                    let _ = display.restore_with_advanced_color(&mut advanced_color_guard);
-                    lock_then_release_desk(&mut deskside_hooks, &session_log_id);
-                    let error = refusal.deck_reason();
-                    send_agent_failure(&mut ws, &error).await;
-                    return Err(error);
+                    let rollback = display_rollback(
+                        display,
+                        advanced_color_guard,
+                        display_authority,
+                        display_transaction.clone(),
+                    );
+                    return Err(refuse_required_desk_privacy(
+                        &mut ws,
+                        &AGENT_DISPLAY_READ_GATE,
+                        refusal,
+                        rollback,
+                        || lock_then_release_desk(&mut deskside_hooks, &session_log_id),
+                    )
+                    .await);
                 }
                 tracing::warn!(
                     target: SESSION,
@@ -6692,21 +7223,8 @@ where
     // composed or was already black before the change; a desktop that went
     // from lit to black and stays black past the settle gets the shell
     // notified and an error the field log keeps.
-    {
-        let session_log_id = session_log_id.to_string();
-        let (done, judged) = tokio::sync::oneshot::channel();
-        let watch = std::thread::Builder::new()
-            .name("composed-desktop".to_string())
-            .spawn(move || {
-                let _ = done.send(crate::composed_desktop::watch_after_display_change(
-                    &session_log_id,
-                    composed_baseline,
-                ));
-            });
-        if watch.is_ok() {
-            let _ = judged.await;
-        }
-    }
+    let watched_mode = display.report().applied;
+    watch_composed_desktop(&emitter, &session_log_id, composed_baseline).await;
     // The negotiation may have settled on a fallback mode; never promise a
     // stream outside the OpenH264 contract.
     if display_encoder == arcen_media::video::EncoderRequest::SoftwareH264 && !display.is_multi() {
@@ -6719,8 +7237,10 @@ where
         let media = match prepare_multi_monitor_media(
             &cfg,
             display_encoder,
+            multi_monitor_offer.as_ref(),
             multi_plan,
             *carrier,
+            multi_monitor_outputs,
             authoritative_cursor,
             &session_log_id,
             &multi_monitor_quality,
@@ -6766,6 +7286,15 @@ where
         display_encoder = selected_encoder;
         prepared
     };
+    // An encoder fallback may have set another mode (OpenH264's): the
+    // desktop is judged on the mode the session serves (#553).
+    if display.report().applied != watched_mode {
+        watch_composed_desktop(&emitter, &session_log_id, composed_baseline).await;
+    }
+    // The displays are set and judged, the fallback's change included: the
+    // next writer may go on. An error before here rolls the displays back
+    // inside this hold (the lease drops first).
+    drop(display_authority);
     emit_display_armed(
         &emitter,
         session_log_id.clone(),
@@ -6824,8 +7353,10 @@ where
                     prepare_multi_monitor_media(
                         &cfg,
                         display_encoder,
+                        multi_monitor_offer.as_ref(),
                         multi_plan,
                         *carrier,
+                        multi_monitor_outputs,
                         authoritative_cursor,
                         &attachment_session_log_id,
                         &multi_monitor_quality,
@@ -7081,6 +7612,13 @@ where
     // first, and only then releases the desk (`leave_desk`, #545).
     let protection = &mut deskside_protection;
     let hooks = &mut deskside_hooks;
+    let restore_watch = (
+        session_log_id.to_string(),
+        crate::composed_desktop::Recorder {
+            emitter: emitter.clone(),
+            correlation_id: session_log_id.clone(),
+        },
+    );
     let ((left_to_service, restore, restore_truth), input_restore) = leave_desk(
         crate::secure_desktop::own_screen,
         lock_own_session_task,
@@ -7096,8 +7634,40 @@ where
                 display.leave_to_service(advanced_color_guard.take());
                 Ok(())
             } else {
+                let (restore_sid, restore_recorder) = restore_watch;
                 tokio::task::spawn_blocking(move || {
-                    display.restore_with_advanced_color(&mut advanced_color_guard)
+                    use crate::display_authority::{DisplayAuthority, Writer};
+                    // #553: no other process changes the displays while
+                    // this session gives them back, and the next session's
+                    // apply waits until the shell has been judged on them.
+                    let (authority, _) =
+                        DisplayAuthority::acquire(Writer::Restore, Writer::Restore.longest_wait());
+                    let transaction = authority
+                        .as_ref()
+                        .map(DisplayAuthority::transaction)
+                        .unwrap_or_default();
+                    let restored = transaction.scope(move || {
+                        // The wallpaper is read only once the displays are back.
+                        let restored = crate::composed_desktop::restore_then_baseline(|| {
+                            display.restore_with_advanced_color(&mut advanced_color_guard)
+                        });
+                        // A lease whose restore failed rolls back as it
+                        // drops: inside this hold, never after it.
+                        drop(display);
+                        drop(advanced_color_guard);
+                        restored
+                    });
+                    let restored = restored.map(|((), baseline)| {
+                        crate::composed_desktop::watch_after_restore(
+                            &restore_sid,
+                            baseline,
+                            Some(restore_recorder),
+                        );
+                    });
+                    if let Some(authority) = authority {
+                        authority.release();
+                    }
+                    restored
                 })
                 .await
                 .map_err(|error| format!("display restore task failed: {error}"))
@@ -7309,7 +7879,10 @@ where
     let usb_forward_unavailable = crate::usb_forward::unavailable_reason(&cfg.hid_forward).await;
     hello = hello
         .with_usb_hid_forward(usb_forward_unavailable.is_none())
-        .with_usb_hard_devices(cfg.hid_forward.max_devices());
+        .with_usb_hard_devices(cfg.hid_forward.max_devices())
+        // The USB/IP reply carries an OUT transfer's count from the Deck's
+        // completion (#718 R1-05).
+        .with_usb_out_written_v1();
     send_json(ws, &hello, "server_hello").await?;
     let client_hello: ClientHelloMsg =
         match recv_attachment_handshake(ws, CLIENT_HELLO, HANDSHAKE_MESSAGE_TIMEOUT).await? {
@@ -7360,15 +7933,20 @@ where
     }
     validate_client_cursor(&client_hello, authoritative_cursor)?;
     let client_tablet_capabilities = client_hello.effective_tablet_mode_capabilities();
+    // Native tablet needs the same Windows Ink pen device: the Pier reads
+    // the bridged pen itself and injects it there (no driver), unless the
+    // administrator turned it off.
+    let native_tablet_offer = native_tablet_availability(
+        crate::native_tablet_policy(cfg.native_tablet),
+        pen_available,
+    );
     let host_tablet_capabilities = TabletModeCapabilitiesMsg {
         local_termination: if pen_available {
             InputCapabilityAvailability::Available
         } else {
             InputCapabilityAvailability::Unavailable
         },
-        // Native tablet needs the same Windows Ink pen device: the Pier
-        // reads the bridged pen itself and injects it there (no driver).
-        usb_tablet_bridge: if pen_available {
+        usb_tablet_bridge: if native_tablet_offer.is_ok() {
             InputCapabilityAvailability::Available
         } else {
             InputCapabilityAvailability::Unavailable
@@ -7380,13 +7958,10 @@ where
         client_tablet_capabilities,
         host_tablet_capabilities,
     );
-    let native_tablet = negotiate_native_tablet(
-        &client_hello,
-        &native_tablet_availability(pen_available),
-        &mut tablet_mode_result,
-    );
-    let client_hello_size = validate_client_hello(&client_hello, requested)?;
-    let clipboard = ClipboardNegotiation::from_client(cfg.clipboard_policy, &client_hello);
+    let native_tablet =
+        negotiate_native_tablet(&client_hello, &native_tablet_offer, &mut tablet_mode_result);
+    let client_hello_size = validate_client_hello(&client_hello, requested, plan.host_chose_size)?;
+    let clipboard = crate::clipboard::negotiate(cfg.clipboard_policy, &client_hello);
     if client_hello.session_log_id.as_deref() != Some(session_log_id.as_str()) {
         tracing::warn!(
             target: SESSION,
@@ -7412,7 +7987,10 @@ where
     // its own `client_hello` decode capability. New Decks already supplied
     // this request at auth time, before display/encoder creation; this copy is
     // a consistency echo. Legacy Decks retain the informational late path.
-    let requested_bit_depth = BitDepth::from_token(&quality.bit_depth);
+    // The three colour axes, parsed once for the resolver and the
+    // warnings below.
+    let preference = QualityColourPreference::from_quality(&quality);
+    let requested_bit_depth = preference.bit_depth;
     if requested_bit_depth.is_none() {
         tracing::warn!(
             target: SESSION,
@@ -7421,7 +7999,7 @@ where
             "quality_settings bit_depth token not recognised — treating as no client preference"
         );
     }
-    let requested_color_range = ColorRange::from_token(&quality.color_range);
+    let requested_color_range = preference.color_range;
     if requested_color_range.is_none() {
         tracing::warn!(
             target: SESSION,
@@ -7430,7 +8008,7 @@ where
             "quality_settings color_range token not recognised — treating as no client preference"
         );
     }
-    let requested_color_matrix = ColorMatrix::from_token(&quality.color_matrix);
+    let requested_color_matrix = preference.color_matrix;
     if requested_color_matrix.is_none() {
         tracing::warn!(
             target: SESSION,
@@ -7486,28 +8064,16 @@ where
     // Policy precedence, then the absolute client-capability cross-check:
     // never grant more than `client_hello` claimed this client can decode,
     // regardless of what policy would otherwise serve.
-    let (resolved_bit_depth, resolved_color_range, resolved_color_matrix) =
-        resolve_client_color_request_with_matrix_caps(
-            cfg.color_policy,
-            ColorCeiling {
-                bit_depth: cfg.bit_depth,
-                color_range: cfg.color_range,
-                color_matrix: cfg.color_matrix,
-            },
-            ClientColorRequest {
-                bit_depth: requested_bit_depth,
-                color_range: requested_color_range,
-                color_matrix: requested_color_matrix,
-                supports_main10: client_hello.supports_main10,
-                supports_main12: client_hello.supports_main12,
-                supports_full_range: client_hello.supports_full_range,
-                supports_identity_matrix: client_hello.supports_identity_matrix,
-            },
-            ColorMatrixCapabilities {
-                bt601: client_hello.supports_bt601_matrix,
-                bt2020_ncl: client_hello.supports_bt2020_ncl_matrix,
-            },
-        );
+    let (resolved_bit_depth, resolved_color_range, resolved_color_matrix) = resolve_quality_colour(
+        cfg.color_policy,
+        ColorCeiling {
+            bit_depth: cfg.bit_depth,
+            color_range: cfg.color_range,
+            color_matrix: cfg.color_matrix,
+        },
+        preference,
+        &client_hello,
+    );
     // Validate coherence and backend capability: an incoherent request (e.g.
     // an identity matrix below 4:4:4) or one this concrete backend cannot
     // serve (e.g. 12-bit on NVENC) is not something the resolved contract
@@ -7865,7 +8431,9 @@ where
                         .await?;
                     }
                     AgentAttachmentAction::Validate => {
-                        let valid = validate_held_output(cfg, display_encoder, display_report).is_ok()
+                        let valid = validate_held_output(cfg, display_encoder, display_report)
+                            .await
+                            .is_ok()
                             && verify_deskside_supervision(
                                 cfg,
                                 deskside_hook_proof.as_ref(),
@@ -8108,16 +8676,54 @@ where
     let _ = send_json(ws, &failure, "windows_session_agent_error").await;
 }
 
-fn validate_auth_response(response: &AuthResponse) -> Result<SessionDisplayPlan, String> {
-    if response.method == AUTH_METHOD_RESUME {
-        return Err("resume authentication must use the resume registry".to_string());
+/// [`send_agent_failure`] for a setup refusal: the message leads with its
+/// code, and the kind travels typed ([`AGENT_REFUSAL_FIELD`]) so the broker
+/// records it without reading the text.
+async fn send_agent_refusal<S>(ws: &mut WebSocketStream<S>, refusal: &SetupRefusal)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let failure = agent_refusal_message(refusal);
+    let _ = send_json(ws, &failure, "windows_session_agent_error").await;
+}
+
+/// The agent failure [`send_agent_refusal`] sends.
+fn agent_refusal_message(refusal: &SetupRefusal) -> serde_json::Value {
+    let mut failure = serde_json::json!({
+        "type": AGENT_ERROR_TYPE,
+        "message": refusal.message(),
+    });
+    failure[AGENT_REFUSAL_FIELD] = serde_json::Value::from(refusal.code());
+    failure
+}
+
+fn validate_auth_response(response: &AuthResponse) -> Result<(), String> {
+    // Only the password method is checked here, and a method this host
+    // never offered is refused before any password is checked or counted
+    // against the sign-in throttle (#711 R4-09). The method is not echoed.
+    match arcen_protocol::auth::SignInMethod::of(&response.method) {
+        arcen_protocol::auth::SignInMethod::Password => {}
+        arcen_protocol::auth::SignInMethod::Resume => {
+            return Err("resume authentication must use the resume registry".to_string());
+        }
+        arcen_protocol::auth::SignInMethod::Unsupported => {
+            return Err(
+                "this host signs in with the account's password; the requested sign-in method \
+                 is not one it offered"
+                    .to_string(),
+            );
+        }
     }
     if response.resume_grant.is_some() {
         return Err("initial authentication carried a resume grant".to_string());
     }
-    if !response.resume_requested && response.resume_holder_nonce.is_some() {
-        return Err("resume holder nonce was supplied without opt-in".to_string());
-    }
+    // A malformed opt-in refuses the sign-in, as on every Pier; a Deck that
+    // did not ask to resume signs in without a grant (#625).
+    crate::resume::initial_resume_opt_in(
+        response.resume_requested,
+        response.resume_holder_nonce.as_deref(),
+    )
+    .map_err(|refusal| refusal.message().to_string())?;
     if response.username.is_empty() || response.credential.is_empty() {
         return Err("empty Windows username or credential".to_string());
     }
@@ -8129,7 +8735,12 @@ fn validate_auth_response(response: &AuthResponse) -> Result<SessionDisplayPlan,
     if response.username.contains('\0') || response.credential.contains('\0') {
         return Err("Windows username or credential contains a NUL character".to_string());
     }
-    session_display_plan(response)
+    if deck_enumerated_no_display(response) {
+        // Its size is the served output's, which only the signed-in session
+        // reads (`adopt_host_desktop`); the rest is checked now.
+        return session_display_degradation(response).map(drop);
+    }
+    session_display_plan(response).map(drop)
 }
 
 /// One host display to arm for the session. Single-display milestone plans
@@ -8152,6 +8763,10 @@ struct SessionDisplayPlan {
     /// Why this session is served without the Deck's exact display (a
     /// GPU that may not have an EDID written).
     exact_display_limit: Option<arcen_outputs::edid_provisioning::ExactDisplayLimit>,
+    /// The Deck enumerated no display, so the size is this host's own
+    /// ([`adopt_host_desktop`]) and its `client_hello` size is only a
+    /// placeholder.
+    host_chose_size: bool,
 }
 
 #[derive(Debug)]
@@ -8355,11 +8970,10 @@ async fn read_signed_in_outputs(
     let deadline = Instant::now() + SIGNED_IN_OUTPUT_READ_WINDOW;
     loop {
         let allowed = allowed_adapters.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            crate::gpu_probe::read_physical_output_inventory(&allowed)
+        let read = signed_in_display_read("reading the signed-in outputs", move || {
+            Ok(crate::gpu_probe::read_physical_output_inventory(&allowed))
         })
-        .await
-        .map_err(|error| format!("join multi-monitor inventory probe: {error}"))?;
+        .await?;
         match read {
             Err(crate::multi_monitor_gate::OutputInventoryError::Unreadable(_))
                 if Instant::now() < deadline =>
@@ -8402,7 +9016,7 @@ fn serve_admitted_topology(
         arcen_outputs::windows_topology::WindowsTopologyPlan,
         MultiMonitorCarrierMsg,
     )>,
-    String,
+    SetupRefusal,
 > {
     use crate::multi_monitor_gate::ServedTopology;
     match served {
@@ -8431,9 +9045,74 @@ fn serve_admitted_topology(
                 %reason,
                 "Match My Layout refused: this host has no output to show it on"
             );
-            Err(SetupRefusal::multi_monitor(ServedTopology::deck_reason(&reason)).message())
+            Err(SetupRefusal::multi_monitor(ServedTopology::deck_reason(
+                &reason,
+            )))
         }
     }
+}
+
+/// A Match My Layout request the planned providers (IddCx, or the physical
+/// outputs once a previous session's layout settled) could not admit:
+/// refused with the shared `multi_monitor_refused` code and the Deck's
+/// wording of the reason, as an attached-output refusal is
+/// ([`serve_admitted_topology`]).
+fn refused_planned_topology(
+    reason: &crate::multi_monitor_gate::MultiMonitorDegradeReason,
+) -> SetupRefusal {
+    SetupRefusal::multi_monitor(crate::multi_monitor_gate::ServedTopology::deck_reason(
+        reason,
+    ))
+}
+
+/// The field of an agent failure that names a setup refusal's kind by its
+/// code, typed beside the free-text message, which may quote values the
+/// Deck chose.
+const AGENT_REFUSAL_FIELD: &str = "refusal";
+
+/// The sign-in failure a session agent's failure before readiness is
+/// recorded as (`SESSION_AUTH_FAIL`), read from the refusal kind the agent
+/// sent typed ([`send_agent_refusal`]), never from the message text: a
+/// refused Match My Layout request is `validate_multi_monitor_request` /
+/// `setup_refused`, as on the Linux and macOS Piers. Any other agent
+/// failure is a fault, not a refused request, and is `None`.
+fn agent_setup_refusal(
+    failure: &serde_json::Value,
+) -> Option<arcen_telemetry::session_failure::CommonFailure> {
+    use arcen_session::session_setup::{MULTI_MONITOR_REFUSED, VIDEO_REQUEST_REFUSED};
+    use arcen_telemetry::session_failure::CommonFailure;
+    match failure.get(AGENT_REFUSAL_FIELD)?.as_str()? {
+        MULTI_MONITOR_REFUSED => Some(CommonFailure::MultiMonitorSetupRefused),
+        VIDEO_REQUEST_REFUSED => Some(CommonFailure::VideoSetupRefused),
+        _ => None,
+    }
+}
+
+/// The broker's answer to a session agent that failed before readiness:
+/// the Deck is told (`session_setup_failed`), and a refusal the agent named
+/// ([`agent_setup_refusal`]) is recorded once, by `record` with the proved
+/// account, whether or not the Deck could still be told. Returns the
+/// agent's message, or the send's error.
+async fn relay_agent_failure<S>(
+    deck: &mut S,
+    failure: &serde_json::Value,
+    user: &str,
+    record: impl FnOnce(Option<&str>, arcen_telemetry::session_failure::CommonFailure),
+) -> Result<String, String>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let message = failure
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("session agent failed before readiness")
+        .to_string();
+    let sent = send_session_setup_failure(deck, &message).await;
+    if let Some(refused) = agent_setup_refusal(failure) {
+        record(Some(user), refused);
+    }
+    sent.map(|()| message)
 }
 
 /// While a Match My Layout session streams, reads the desktop back and, when
@@ -8668,16 +9347,110 @@ pub(crate) fn check_setup_request_echo(
     Ok(())
 }
 
-fn session_display_plan(response: &AuthResponse) -> Result<SessionDisplayPlan, String> {
+/// Judges the desktop the session's display change left (#553): one sample
+/// when it is composed or was already black before the change; a desktop
+/// that went from lit to black and stays black past the settle gets the
+/// shell notified and an error the field log keeps. Bounded beyond the
+/// watch's own deadline: a nudge broadcasts to every top-level window, and
+/// a hung one must not hold the session.
+async fn watch_composed_desktop(
+    emitter: &LifecycleEmitter,
+    session_log_id: &CorrelationId,
+    baseline: arcen_outputs::composed_desktop::Baseline,
+) {
+    let recorder = crate::composed_desktop::Recorder {
+        emitter: emitter.clone(),
+        correlation_id: session_log_id.clone(),
+    };
+    let session_log_id = session_log_id.to_string();
+    let (done, judged) = tokio::sync::oneshot::channel();
+    let watch = std::thread::Builder::new()
+        .name("composed-desktop".to_string())
+        .spawn(move || {
+            let _ = done.send(crate::composed_desktop::watch_after_display_change(
+                &session_log_id,
+                baseline,
+                Some(recorder),
+            ));
+        });
+    if watch.is_ok() {
+        let _ = tokio::time::timeout(
+            arcen_outputs::composed_desktop::ComposedDesktopWatch::budget()
+                + Duration::from_secs(2),
+            judged,
+        )
+        .await;
+    }
+}
+
+/// Whether the Deck enumerated no display: no monitor and a zero edge, the
+/// shared `RequestedDesktop::HostChoice`. A Deck without one (headless, or a
+/// Mac whose displays are asleep) is served this host's own desktop, as the
+/// Linux and macOS Piers serve theirs, instead of being refused as a 0x0
+/// display.
+fn deck_enumerated_no_display(response: &AuthResponse) -> bool {
+    use arcen_outputs::requested_desktop::RequestedDesktop;
+    response.monitors.is_empty()
+        && RequestedDesktop::from_legacy_ceiling(
+            response.screen_width,
+            response.screen_height,
+            u32::MAX,
+        ) == RequestedDesktop::HostChoice
+}
+
+/// Writes the size of `host`, the output the session is served on, into a
+/// request from a Deck that enumerated no display, so every later step
+/// plans the host's own desktop. Only the signed-in session can read it.
+/// `None` when the Deck named a size.
+fn adopt_host_desktop(
+    response: &mut AuthResponse,
+    host: crate::display::DesktopRect,
+) -> Result<Option<DisplaySize>, String> {
+    let host_chose_size = deck_enumerated_no_display(response);
+    adopt_restored_host_desktop(response, host_chose_size, host)
+}
+
+/// [`adopt_host_desktop`] again once an earlier session's journal has been
+/// replayed: the host chose the size before the replay (`host_chose_size`,
+/// the request then carries the size it read), and serves its desktop as
+/// the replay left it, never at the earlier session's mode. `None` when the
+/// Deck named a size.
+fn adopt_restored_host_desktop(
+    response: &mut AuthResponse,
+    host_chose_size: bool,
+    host: crate::display::DesktopRect,
+) -> Result<Option<DisplaySize>, String> {
+    if !host_chose_size {
+        return Ok(None);
+    }
+    let size = DisplaySize::validate(host.width.unsigned_abs(), host.height.unsigned_abs())
+        .map_err(|error| {
+            format!("the Deck enumerated no display and this host's own desktop cannot be served: {error}")
+        })?;
+    response.screen_width = size.width;
+    response.screen_height = size.height;
+    Ok(Some(size))
+}
+
+/// The display-mode checks of [`session_display_plan`] that do not depend
+/// on the size, and the degradation they imply.
+fn session_display_degradation(
+    response: &AuthResponse,
+) -> Result<Option<DisplayPlanDegradation>, String> {
     if response.monitors.len() > 8 {
         return Err("client monitor count exceeds safety limit".to_string());
     }
     let mut degradation = None;
-    match response.displays_mode.as_str() {
-        // Legacy clients (including the dormant Windows Deck) send no mode;
-        // treat that as streaming the primary display.
-        "" | "single_primary" | "windowed" => {}
-        "match_layout" => {
+    // The shared vocabulary: an unknown mode is refused without repeating
+    // what the Deck sent (#714 R3-12). Legacy clients send no mode, which is
+    // the primary display.
+    match response
+        .requested_displays_mode()
+        .map_err(|unknown| unknown.to_string())?
+    {
+        arcen_protocol::messages::DisplaysMode::SinglePrimary
+        | arcen_protocol::messages::DisplaysMode::Windowed => {}
+        arcen_protocol::messages::DisplaysMode::MatchLayout => {
             if response.monitors.len() > 1 {
                 degradation = Some(DisplayPlanDegradation {
                     requested_mode: response.displays_mode.clone(),
@@ -8688,12 +9461,15 @@ fn session_display_plan(response: &AuthResponse) -> Result<SessionDisplayPlan, S
                 });
             }
         }
-        other => {
-            return Err(format!(
-                "display mode {other:?} is not supported by this host"
-            ));
+        unsupported @ arcen_protocol::messages::DisplaysMode::Pick => {
+            return Err(unsupported.unsupported());
         }
     }
+    Ok(degradation)
+}
+
+fn session_display_plan(response: &AuthResponse) -> Result<SessionDisplayPlan, String> {
+    let degradation = session_display_degradation(response)?;
     let mut request = DisplayRequest::new(response.screen_width, response.screen_height)?;
     // The EDID is the first link of the HDR chain and the only one this host
     // controls: Windows offers Advanced Color only where the sink claims it.
@@ -8720,6 +9496,7 @@ fn session_display_plan(response: &AuthResponse) -> Result<SessionDisplayPlan, S
             }],
             degradation,
             exact_display_limit: None,
+            host_chose_size: false,
         });
     };
     if monitor.width_px != request.size.width || monitor.height_px != request.size.height {
@@ -8755,6 +9532,7 @@ fn session_display_plan(response: &AuthResponse) -> Result<SessionDisplayPlan, S
         }],
         degradation,
         exact_display_limit: None,
+        host_chose_size: false,
     })
 }
 
@@ -8895,7 +9673,12 @@ fn auto_software_cause() -> arcen_media::video::BackendUnavailableReason {
 fn validate_client_hello(
     client_hello: &ClientHelloMsg,
     authenticated: DisplaySize,
+    host_chose_size: bool,
 ) -> Result<DisplaySize, String> {
+    // A Deck that enumerated no display sends its placeholder size here.
+    if host_chose_size {
+        return Ok(authenticated);
+    }
     let size = DisplaySize::validate(client_hello.screen_width, client_hello.screen_height)?;
     if size != authenticated {
         return Err(format!(
@@ -9104,14 +9887,23 @@ const NATIVE_TABLET_NOTICES: arcen_input::bridged_pen::HostPenNotices =
              not used.",
     };
 
-/// Whether this attachment may offer Native tablet: it needs the session's
-/// Windows Ink pen device, nothing else.
-fn native_tablet_availability(pen_available: bool) -> Result<(), String> {
-    if pen_available {
+/// Whether this attachment may offer Native tablet: the administrator's
+/// `usb.native_tablet` (shared policy, on unless `disabled`) and the
+/// session's Windows Ink pen device, nothing else. An explicit `enabled`
+/// this session cannot provide is logged as a warning.
+fn native_tablet_availability(
+    policy: arcen_session::pier_config::NativeTabletPolicy,
+    pen_available: bool,
+) -> Result<(), String> {
+    let capability = if pen_available {
         Ok(())
     } else {
         Err(NATIVE_TABLET_NO_PEN_DEVICE.to_owned())
+    };
+    if let Some(warning) = policy.unprovidable_warning(&capability) {
+        tracing::warn!(target: INPUT, "{warning}");
     }
+    policy.offer(capability)
 }
 
 /// Settles Native tablet for this attachment: the Deck's device is
@@ -9271,85 +10063,28 @@ fn log_native_tablet(
     }
 }
 
+/// What this Windows Pier says when its side of a tablet mode is missing.
+/// The Deck shows it verbatim; a host-side Native tablet reason is replaced
+/// by the precise one later (`bridged_tablet::negotiate`).
+const WINDOWS_TABLET_REFUSALS: arcen_input::TabletRefusalNotices<'static> =
+    arcen_input::TabletRefusalNotices {
+        local_termination:
+            "local termination unavailable: Windows Ink synthetic pen backend did not initialize",
+        usb_tablet_bridge: "Native tablet (USB bridged) unavailable: this Windows desktop has no Windows Ink pen device. Use Tablet support instead.",
+    };
+
+/// The shared `tablet_mode_result` in this Pier's words.
 fn resolve_windows_tablet_mode_result(
     requested: TabletModeMsg,
     client_capabilities: TabletModeCapabilitiesMsg,
     host_capabilities: TabletModeCapabilitiesMsg,
 ) -> TabletModeResultMsg {
-    let negotiation = negotiate_tablet_mode(
-        tablet_mode_to_input(requested),
-        mutual_capability(
-            capability_to_input(client_capabilities.local_termination),
-            capability_to_input(host_capabilities.local_termination),
-        ),
-        mutual_capability(
-            capability_to_input(client_capabilities.usb_tablet_bridge),
-            capability_to_input(host_capabilities.usb_tablet_bridge),
-        ),
-    );
-    let reason = if negotiation.accepted {
-        TabletModeReason::default()
-    } else {
-        let message = match requested {
-            TabletModeMsg::LocalTermination
-                if client_capabilities.local_termination
-                    != InputCapabilityAvailability::Available =>
-            {
-                "local termination unavailable: client did not advertise detected tablet/input-v3 pen support"
-            }
-            TabletModeMsg::LocalTermination => {
-                "local termination unavailable: Windows Ink synthetic pen backend did not initialize"
-            }
-            // Reaches the operator verbatim: the Deck shows this reason
-            // rather than inventing its own, so it has to say what is
-            // missing and what to do instead. A host-side reason is
-            // replaced by the precise one (`bridged_tablet::negotiate`).
-            TabletModeMsg::UsbTabletBridge
-                if host_capabilities.usb_tablet_bridge != InputCapabilityAvailability::Available =>
-            {
-                "Native tablet (USB bridged) unavailable: this Windows desktop has no Windows Ink pen device. Use Tablet support instead."
-            }
-            TabletModeMsg::UsbTabletBridge => {
-                "Native tablet (USB bridged) unavailable: the Deck did not offer a captured USB tablet. Use Tablet support instead."
-            }
-            TabletModeMsg::DisabledMouseCompat => {
-                "mouse compatibility mode negotiation failed unexpectedly"
-            }
-        };
-        TabletModeReason::try_from(message.to_string()).unwrap_or_default()
-    };
-    TabletModeResultMsg {
+    arcen_input::tablet_mode_result(
         requested,
-        active: tablet_mode_from_input(negotiation.active),
-        accepted: negotiation.accepted,
-        reason,
-        reconnect_required: requested == TabletModeMsg::UsbTabletBridge && !negotiation.accepted,
-        ..TabletModeResultMsg::default()
-    }
-}
-
-const fn tablet_mode_to_input(mode: TabletModeMsg) -> InputTabletMode {
-    match mode {
-        TabletModeMsg::LocalTermination => InputTabletMode::LocalTermination,
-        TabletModeMsg::UsbTabletBridge => InputTabletMode::UsbTabletBridge,
-        TabletModeMsg::DisabledMouseCompat => InputTabletMode::DisabledMouseCompat,
-    }
-}
-
-const fn tablet_mode_from_input(mode: InputTabletMode) -> TabletModeMsg {
-    match mode {
-        InputTabletMode::LocalTermination => TabletModeMsg::LocalTermination,
-        InputTabletMode::UsbTabletBridge => TabletModeMsg::UsbTabletBridge,
-        InputTabletMode::DisabledMouseCompat => TabletModeMsg::DisabledMouseCompat,
-    }
-}
-
-const fn capability_to_input(availability: InputCapabilityAvailability) -> InputCapabilityTruth {
-    match availability {
-        InputCapabilityAvailability::Available => InputCapabilityTruth::Available,
-        InputCapabilityAvailability::Unavailable => InputCapabilityTruth::Unavailable,
-        InputCapabilityAvailability::Unknown => InputCapabilityTruth::Unknown,
-    }
+        client_capabilities,
+        host_capabilities,
+        &WINDOWS_TABLET_REFUSALS,
+    )
 }
 
 const fn runtime_input_capability(available: bool) -> InputCapabilityAvailability {
@@ -9406,6 +10141,7 @@ fn served_pipeline_message(
     cfg: &HostConfig,
     primary: &ResolvedMediaPlan,
     aggregate: Option<arcen_media::video::AcceleratorClass>,
+    software_only: bool,
 ) -> ServedPipelineMsg {
     let message = ServedPipelineMsg::new(
         served_stream_pipeline(cfg, primary, aggregate),
@@ -9415,34 +10151,77 @@ fn served_pipeline_message(
             .then_some("Windows encoder acceleration is unknown".to_string()),
     )
     .with_encoder(served_encoder_backend_label(primary, aggregate));
-    if let Some(reason) = served_downgrade_reason(cfg) {
-        ServedPipelineMsg {
-            reason: Some(reason.to_owned()),
-            ..message
+    match served_downgrade_reason(cfg, software_only) {
+        Some(reason) => {
+            let message = ServedPipelineMsg {
+                reason: Some(reason.token().to_owned()),
+                ..message
+            };
+            // The remedy belongs to the HDR reason only.
+            if reason == arcen_media::video::AdmissionReason::HdrDisplayUnsupported {
+                message.with_detail(arcen_protocol::messages::HDR_DISPLAY_UNSUPPORTED_DETAIL)
+            } else {
+                message
+            }
         }
-        .with_detail(arcen_protocol::messages::HDR_DISPLAY_UNSUPPORTED_DETAIL)
-    } else {
-        message
+        None => message,
     }
 }
 
-/// This session's plan-time downgrade, the shared
-/// [`arcen_media::video::AdmissionReason`] token that `served_pipeline` and
-/// every display's applied media plan name: HDR served as Grading on displays
-/// that offer none (`serve_hdr_request_as_grading`).
-fn served_downgrade_reason(cfg: &HostConfig) -> Option<&'static str> {
-    cfg.hdr_served_as_grading
-        .then(|| arcen_media::video::AdmissionReason::HdrDisplayUnsupported.token())
+/// Whether every one of a session's `plans` encodes in software (OpenH264):
+/// by the operator's `video.encoder`, by Auto finding no hardware encoder, or
+/// by a hardware encoder that was unavailable for this capture. A session
+/// with any hardware encoder is not, even though its served pipeline is
+/// Software: the displays that fell back name their own reason.
+fn plans_encode_in_software_only<'a>(
+    plans: impl IntoIterator<Item = &'a ResolvedMediaPlan>,
+) -> bool {
+    let mut any = false;
+    for plan in plans {
+        if plan.backend.accelerator_class() != arcen_media::video::AcceleratorClass::Software {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// This session's downgrade, the shared
+/// [`arcen_media::video::AdmissionReason`] that `served_pipeline` and every
+/// display's applied media plan name:
+/// - `software_encoder_only` when the session encodes in software only
+///   (`software_only`) and the Deck asked for a named contract other than
+///   Software (shared [`arcen_media::video::AdmissionReason::software_encoder_only`]),
+///   as on the Linux Pier (#767). It names what is finally served, so it
+///   comes first;
+/// - else HDR served as Grading on displays that offer none
+///   (`serve_hdr_request_as_grading`).
+fn served_downgrade_reason(
+    cfg: &HostConfig,
+    software_only: bool,
+) -> Option<arcen_media::video::AdmissionReason> {
+    software_only
+        .then(|| arcen_media::video::AdmissionReason::software_encoder_only(cfg.requested_pipeline))
+        .flatten()
+        .or_else(|| {
+            cfg.hdr_served_as_grading
+                .then_some(arcen_media::video::AdmissionReason::HdrDisplayUnsupported)
+        })
 }
 
 /// The degradation every display of a multi-display hello names (#583):
-/// the session's plan-time downgrade before the encoder set's frame-rate
+/// the session's downgrade ([`served_downgrade_reason`]; `software_only`:
+/// every display encodes in software) before the encoder set's frame-rate
 /// step-down, by the shared precedence ([`arcen_media::session_degradation`]).
 pub(crate) fn multi_monitor_degradation(
     cfg: &HostConfig,
+    software_only: bool,
     fps_stepdown: Option<&arcen_media::EncoderFpsStepdown>,
 ) -> Option<&'static str> {
-    arcen_media::session_degradation(served_downgrade_reason(cfg), fps_stepdown)
+    arcen_media::session_degradation(
+        served_downgrade_reason(cfg, software_only).map(arcen_media::video::AdmissionReason::token),
+        fps_stepdown,
+    )
 }
 
 fn qp_map_policy_for_capenc(
@@ -9539,6 +10318,7 @@ fn build_server_hello_with_aggregate(
     } else {
         InputCapabilityAvailability::Unavailable
     };
+    let native_tablet = crate::native_tablet_policy(cfg.native_tablet).enabled && pen_available;
     let display_capability = serde_json::json!({
         "requested": {
             "width": display.requested.width,
@@ -9639,9 +10419,10 @@ fn build_server_hello_with_aggregate(
         experimental_raw_hid: false,
         // Native tablet: the Pier reads a bridged pen itself and injects it
         // through the Windows Ink pen device (`bridged_tablet`), so it is
-        // offered exactly when that device exists. A Deck captures its
-        // tablet only for a host that says so.
-        usb_hard_v1: pen_available,
+        // offered exactly when that device exists and the administrator has
+        // not disabled it (`usb.native_tablet`). A Deck captures its tablet
+        // only for a host that says so.
+        usb_hard_v1: native_tablet,
         supports_display_update: windows_display_update_supported(display),
         requires_auth: true,
         encoder_backend: served_encoder_backend_label(media_plan, aggregate_backend),
@@ -9719,7 +10500,11 @@ fn build_server_hello_with_aggregate(
         },
         tablet_mode_capabilities: TabletModeCapabilitiesMsg {
             local_termination: pen_capability,
-            usb_tablet_bridge: pen_capability,
+            usb_tablet_bridge: if native_tablet {
+                InputCapabilityAvailability::Available
+            } else {
+                InputCapabilityAvailability::Unavailable
+            },
             disabled_mouse_compat: InputCapabilityAvailability::Available,
         },
         clipboard: Some(crate::clipboard::policy_message(cfg.clipboard_policy)),
@@ -10160,9 +10945,15 @@ async fn send_served_pipeline_update(
     cfg: &HostConfig,
     primary: &ResolvedMediaPlan,
     aggregate: Option<arcen_media::video::AcceleratorClass>,
+    software_only: bool,
 ) -> Result<(), String> {
-    let text = serde_json::to_string(&served_pipeline_message(cfg, primary, aggregate))
-        .map_err(|error| format!("serialize served_pipeline: {error}"))?;
+    let text = serde_json::to_string(&served_pipeline_message(
+        cfg,
+        primary,
+        aggregate,
+        software_only,
+    ))
+    .map_err(|error| format!("serialize served_pipeline: {error}"))?;
     tokio::time::timeout(
         WS_WRITE_TIMEOUT,
         control.send(WriterControl::Message(Message::Text(text.into()))),
@@ -10265,10 +11056,525 @@ enum PreparedVideo {
     Multi {
         pipelines: Vec<PreparedVideoPipeline>,
         capability: ServerMultiMonitorMsg,
+        restart: Box<MonitorRestartContext>,
     },
 }
 
+/// What a Match My Layout session needs to restart one monitor's pipeline on
+/// its own (#685): the shared restart state, each monitor's spec and the
+/// template the set was started with, and where its outputs are read from.
+struct MonitorRestartContext {
+    restarts: arcen_media::video::MonitorRestarts,
+    /// What each monitor was first served with: its video contract and
+    /// cursor authority, which every replacement must serve again.
+    served: Vec<(arcen_media::SessionMonitorId, ResolvedMediaPlan)>,
+    specs: Vec<crate::multi_monitor_capenc::MonitorPipelineSpec>,
+    template: crate::multi_monitor_capenc::MonitorPipelineTemplate,
+    inventory: MonitorInventorySource,
+    clock: Instant,
+}
+
+/// Where a replacement's output binding is re-resolved from: the same
+/// inventory the set was started against, read again.
+#[derive(Clone)]
+enum MonitorInventorySource {
+    IddCx(crate::config::WindowsIddCxConfig),
+    Physical(Vec<String>),
+}
+
+impl MonitorInventorySource {
+    fn for_config(cfg: &HostConfig) -> Self {
+        if cfg.iddcx.enabled {
+            Self::IddCx(cfg.iddcx.clone())
+        } else {
+            Self::Physical(cfg.multi_monitor.allowed_adapters.clone())
+        }
+    }
+
+    fn read(&self) -> Result<arcen_outputs::windows_topology::PhysicalOutputInventory, String> {
+        match self {
+            Self::IddCx(config) => crate::iddcx::active_inventory(config),
+            Self::Physical(adapters) => crate::gpu_probe::physical_output_inventory(adapters),
+        }
+    }
+}
+
+/// A Deck-facing reason when a Match My Layout session's monitors end
+/// together because one cannot be replaced (#685), as on Linux.
+const MONITOR_CAPTURE_KEEPS_FAILING: &str = "video capture keeps failing on the host";
+
+/// The pause before another try at replacing a monitor's pipeline, as on
+/// Linux.
+const MONITOR_RESTART_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// How long a replacement's output re-probe may take, its wait for an
+/// earlier re-probe included, before every monitor ends together.
+const MONITOR_REPROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// One native display read at a time in the signed-in agent: a monitor's
+/// output re-probe, or a read of the session's setup. The permit moves into
+/// the blocking worker, so a read that overran its deadline still holds it
+/// until its native call returns and no second read runs beside it.
+static AGENT_DISPLAY_READ_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// How long one display read of the signed-in session's setup may take, its
+/// wait for an earlier read included, as the pre-sign-in reads are bounded
+/// (`preauth_read`): a display stack that hangs ends the session with a
+/// reason instead of stalling the agent's executor.
+const SIGNED_IN_DISPLAY_READ_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Why a bounded display read returned no reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoundedReadError {
+    /// The read, its gate wait or its worker failed.
+    Failed(String),
+    /// The read did not finish within its deadline; its worker may still be
+    /// inside the native call, holding the gate.
+    Overran,
+}
+
+/// Runs one native display read on a blocking worker behind `gate`, for at
+/// most `deadline` from the call, the wait for the gate included. The
+/// executor never waits on the native call itself.
+async fn bounded_display_read<T: Send + 'static>(
+    gate: &'static tokio::sync::Semaphore,
+    deadline: Duration,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, BoundedReadError> {
+    let probed = tokio::time::timeout(deadline, async move {
+        let permit = gate
+            .acquire()
+            .await
+            .map_err(|error| format!("wait for the display read: {error}"))?;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the gate permit moves into the worker, so a worker that outlives the deadline keeps every later display read from starting beside it"
+        )]
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read()
+        });
+        worker
+            .await
+            .map_err(|error| format!("join the display read: {error}"))?
+    })
+    .await;
+    match probed {
+        Ok(read) => read.map_err(BoundedReadError::Failed),
+        Err(_) => Err(BoundedReadError::Overran),
+    }
+}
+
+/// One display read of the signed-in session's setup, off the executor and
+/// bounded by [`SIGNED_IN_DISPLAY_READ_DEADLINE`]; `what` names it in the
+/// error of a read that overran.
+async fn signed_in_display_read<T: Send + 'static>(
+    what: &'static str,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    bounded_display_read(
+        &AGENT_DISPLAY_READ_GATE,
+        SIGNED_IN_DISPLAY_READ_DEADLINE,
+        read,
+    )
+    .await
+    .map_err(|error| match error {
+        BoundedReadError::Failed(error) => error,
+        BoundedReadError::Overran => {
+            tracing::error!(
+                target: DISPLAY,
+                what,
+                deadline_ms = SIGNED_IN_DISPLAY_READ_DEADLINE.as_millis(),
+                "a display read overran its deadline; the session does not wait for it"
+            );
+            format!(
+                "{what} did not finish within {} seconds",
+                SIGNED_IN_DISPLAY_READ_DEADLINE.as_secs()
+            )
+        }
+    })
+}
+
+/// What a session holds before its first display change (#553): the
+/// display authority, held through the apply until its result is proved
+/// (the composed-desktop watch), and the desktop as it was before anything
+/// changed.
+struct ApplyPrologue {
+    authority: Option<crate::display_authority::DisplayAuthority>,
+    composed_baseline: crate::composed_desktop::PendingBaseline,
+}
+
+impl ApplyPrologue {
+    /// Takes the authority, reads the desktop and replays a journal an
+    /// earlier session left, for an apply on `basis`.
+    async fn begin(basis: ApplyBasis) -> Result<Self, String> {
+        let now = Instant::now();
+        let longest = AGENT_SETUP
+            .wait_deadline(now, crate::display_authority::Writer::Apply.longest_wait())
+            .saturating_duration_since(now);
+        Self::begin_with(
+            basis,
+            longest,
+            crate::composed_desktop::PendingBaseline::start,
+            || crate::recovery::default_path().exists(),
+            crate::display::recover_pending_display_journal,
+        )
+        .await
+    }
+
+    /// One writer of the session's displays at a time. An earlier
+    /// session's restore, its crash watchdog (which outlives a terminated
+    /// agent) or the service's LocalSystem replay of its journal finishes
+    /// before this session reads, replays or changes a display, and none of
+    /// them starts until this change is proved. A wait past `longest` (the
+    /// setup budget) goes on without it, unless the apply is built on the
+    /// host's own desktop (shared `ApplyBasis::may_go_on`): that session is
+    /// refused before anything is read or changed.
+    async fn begin_with(
+        basis: ApplyBasis,
+        longest: Duration,
+        read_baseline: impl FnOnce() -> crate::composed_desktop::PendingBaseline,
+        journal_pending: impl FnOnce() -> bool,
+        replay: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let (authority, acquired) = crate::display_authority::DisplayAuthority::acquire_async(
+            crate::display_authority::Writer::Apply,
+            longest,
+        )
+        .await;
+        if !basis.may_go_on(acquired) {
+            return Err(format!(
+                "the host's own desktop could not be read under the display authority ({}): \
+                 another writer is changing it, and the session is not planned on a size that \
+                 may not hold (#553)",
+                acquired.token()
+            ));
+        }
+        // What the desktop shows before this session changes a display. A
+        // desktop black after the change is judged only when it was lit
+        // here, never when it is black by choice. Replaying an earlier
+        // session's journal is this session's first display change, so a
+        // pending journal waits for the read; otherwise it runs beside the
+        // display truth read.
+        let mut composed_baseline = read_baseline();
+        if journal_pending() {
+            composed_baseline.settle().await;
+        }
+        // Contract part 1 (ADR 0025 §14): a journal an earlier session left
+        // is applied before anything is read or changed here. One that
+        // cannot be applied is set aside untouched and the Deck is told
+        // (`display_restore_pending`); this session then starts from the
+        // displays as they are, reads them, and proves its own restore
+        // against that reading when the Deck leaves.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the replay is this session's first display change, under its authority, awaited to completion as before"
+        )]
+        let replayed = tokio::task::spawn_blocking(replay);
+        replayed
+            .await
+            .map_err(|error| format!("display journal recovery task failed: {error}"))
+            .and_then(|recovered| recovered)?;
+        Ok(Self {
+            authority,
+            composed_baseline,
+        })
+    }
+
+    /// The authority for a display change the setup makes before its apply
+    /// (the output-selection recovery): inside the hold `prologue` already
+    /// took, never a wait for the mutex its own holder thread owns; without
+    /// a prologue, its own, waiting at most `longest`.
+    async fn authority_for_change(
+        prologue: Option<&Self>,
+        longest: Duration,
+    ) -> Option<crate::display_authority::DisplayAuthority> {
+        let transaction = prologue
+            .and_then(|prologue| prologue.authority.as_ref())
+            .map(crate::display_authority::DisplayAuthority::transaction)
+            .unwrap_or_default();
+        crate::display_authority::DisplayAuthority::acquire_in_async(
+            crate::display_authority::Writer::Apply,
+            longest,
+            transaction,
+        )
+        .await
+        .0
+    }
+}
+
+/// A display read the session's setup can do without (`fallback` when it
+/// fails or overruns): on a blocking worker behind `gate`, for at most
+/// `deadline`, as every other setup read (`signed_in_display_read`), so a
+/// display stack that hangs never holds the setup past the broker's wait.
+async fn optional_display_read<T: Send + 'static>(
+    gate: &'static tokio::sync::Semaphore,
+    deadline: Duration,
+    what: &'static str,
+    fallback: T,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    match bounded_display_read(gate, deadline, move || Ok(read())).await {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::warn!(
+                target: DISPLAY,
+                what,
+                error = ?error,
+                deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+                "an optional display read of the setup did not finish in time; the session goes on without it"
+            );
+            fallback
+        }
+    }
+}
+
+/// A desk-privacy proof of the setup (shared `DeskProof`), run as every
+/// setup read is ([`bounded_display_read`]): one that fails to run or does
+/// not finish within `deadline` proved nothing, and gives the proof's own
+/// refusal (`DeskProof::unfinished`), which the caller routes through the
+/// desk privacy refusal like any other.
+async fn bounded_desk_proof<T: Send + 'static>(
+    gate: &'static tokio::sync::Semaphore,
+    deadline: Duration,
+    proof: arcen_session::console_session::desk_privacy::DeskProof,
+    run: impl FnOnce() -> Result<T, arcen_session::console_session::desk_privacy::DeskPrivacyRefusal>
+        + Send
+        + 'static,
+) -> Result<T, arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
+    match bounded_display_read(gate, deadline, move || Ok(run())).await {
+        Ok(proved) => proved,
+        Err(error) => {
+            tracing::warn!(
+                target: DISPLAY,
+                ?proof,
+                error = ?error,
+                deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+                "a desk privacy proof did not finish in time; the desk is not taken as private"
+            );
+            Err(proof.unfinished())
+        }
+    }
+}
+
+/// Takes the desk's monitors off the desktop for desk privacy (shared
+/// `desk_detach`): reads the outputs to hide as every setup read is
+/// ([`bounded_display_read`]), then runs `detach` on this thread. A read
+/// that overran its deadline means the display stack hangs, and `detach`
+/// reads and changes that same stack without a bound, so it is never run:
+/// the desk is not private, and the refusal goes through the desk privacy
+/// shortfall like any other.
+async fn detach_desk_for_privacy(
+    gate: &'static tokio::sync::Semaphore,
+    deadline: Duration,
+    read: impl FnOnce() -> Option<Vec<String>> + Send + 'static,
+    detach: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
+    use arcen_session::console_session::desk_privacy::{
+        desk_detach, DeskDetach, DeskHideReading, DeskPrivacyRefusal,
+    };
+    let reading = match bounded_display_read(gate, deadline, move || Ok(read())).await {
+        Ok(Some(hide)) => DeskHideReading::Read(hide),
+        Ok(None) => DeskHideReading::Unreadable,
+        Err(BoundedReadError::Failed(error)) => {
+            tracing::warn!(target: DISPLAY, %error, "the desk's outputs to hide could not be read; every other monitor is detached");
+            DeskHideReading::Unreadable
+        }
+        Err(BoundedReadError::Overran) => {
+            tracing::warn!(
+                target: DISPLAY,
+                deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+                "reading the desk's outputs to hide did not finish in time; nothing is detached and the desk is not taken as private"
+            );
+            DeskHideReading::Unfinished
+        }
+    };
+    match desk_detach(&reading) {
+        DeskDetach::Nothing => Ok(false),
+        DeskDetach::Detach => detach().map_err(|error| {
+            tracing::warn!(target: DISPLAY, %error, "desk privacy: the desk's monitors could not be detached");
+            DeskPrivacyRefusal::DeskDetachFailed
+        }),
+        DeskDetach::Unproved(refusal) => Err(refusal),
+    }
+}
+
+/// What the setup's display reads left of the display stack when required
+/// desk privacy refuses the Deck (shared `RefusedDisplayStack`). Every
+/// setup display read and desk proof runs behind `gate`
+/// ([`bounded_display_read`]), and a worker that overran its deadline keeps
+/// the permit until its native call returns: a gate with no free permit is
+/// a stack that hung.
+fn refused_display_stack(
+    gate: &tokio::sync::Semaphore,
+) -> arcen_session::console_session::desk_privacy::RefusedDisplayStack {
+    use arcen_session::console_session::desk_privacy::RefusedDisplayStack;
+    if gate.available_permits() == 0 {
+        RefusedDisplayStack::Hung
+    } else {
+        RefusedDisplayStack::Answering
+    }
+}
+
+/// Refuses a Deck whose required desk privacy could not be made, after the
+/// session changed the displays. The rollback runs on a blocking worker of
+/// its own, which owns everything it restores (the lease, the Advanced
+/// Color guard, the display authority), so the executor never waits on it;
+/// the refusal waits for it as the shared `refusal_rollback_wait` decides
+/// (bounded on a stack that answers, so the desk's displays are put back
+/// before the lock where Windows allows it; not at all on a stack that
+/// hung). Then `lock` locks the session and gives the desk its input back
+/// ([`lock_then_release_desk`]), and the Deck is told. Returns the Deck's
+/// reason.
+async fn refuse_required_desk_privacy<S>(
+    ws: &mut WebSocketStream<S>,
+    gate: &'static tokio::sync::Semaphore,
+    refusal: arcen_session::console_session::desk_privacy::DeskPrivacyRefusal,
+    rollback: impl FnOnce() -> Result<(), String> + Send + 'static,
+    lock: impl FnOnce(),
+) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let stack = refused_display_stack(gate);
+    let wait = arcen_session::console_session::desk_privacy::refusal_rollback_wait(stack);
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the rollback owns what it restores and is awaited at most the shared bound; one that outlasts it goes on beside the refusal"
+    )]
+    let mut rolling_back = tokio::task::spawn_blocking(rollback);
+    let rolled_back = if wait.is_zero() {
+        None
+    } else {
+        tokio::time::timeout(wait, &mut rolling_back).await.ok()
+    };
+    match rolled_back {
+        Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(error))) => {
+            tracing::warn!(target: DISPLAY, %error, "desk privacy refusal: the display rollback failed; the journal replay restores the rest");
+        }
+        Some(Err(error)) => {
+            tracing::warn!(target: DISPLAY, %error, "desk privacy refusal: the display rollback task failed");
+        }
+        None => tracing::warn!(
+            target: DISPLAY,
+            ?stack,
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "desk privacy refusal: the session is locked and the Deck told while the display rollback still runs"
+        ),
+    }
+    lock();
+    let error = refusal.deck_reason();
+    send_agent_failure(ws, &error).await;
+    error
+}
+
+/// The rollback of a refused session's display changes, for
+/// [`refuse_required_desk_privacy`]: it restores the displays and the
+/// Advanced Color state inside `transaction`, holding `authority` until
+/// everything it owns is dropped, on whatever thread runs it.
+fn display_rollback(
+    display: ActiveDisplayLease,
+    advanced_color: Option<ActiveAdvancedColorGuard>,
+    authority: Option<crate::display_authority::DisplayAuthority>,
+    transaction: crate::display_authority::Transaction,
+) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+    move || {
+        let _authority = authority;
+        let mut display = display;
+        let mut advanced_color = advanced_color;
+        transaction.scope(|| {
+            let restored = display.restore_with_advanced_color(&mut advanced_color);
+            drop(advanced_color);
+            drop(display);
+            restored
+        })
+    }
+}
+
+/// A display change for the bounded display worker that keeps `authority`
+/// for as long as the change itself runs (#553): a journal replay that
+/// overruns the read's deadline goes on writing, and keeps the authority
+/// until it ends, not merely until the session stops waiting for it.
+fn holding_authority<T>(
+    authority: Option<crate::display_authority::DisplayAuthority>,
+    change: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> impl FnOnce() -> Result<T, String> + Send + 'static {
+    move || {
+        let _authority = authority;
+        change()
+    }
+}
+
+/// Why a replacement did not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplacementStartError {
+    /// The start failed; another try may succeed.
+    Failed(String),
+    /// The output re-probe did not finish within
+    /// [`MONITOR_REPROBE_DEADLINE`]: another try would wait on the same
+    /// stuck native read, so every monitor ends together.
+    ReprobeOverran,
+}
+
+/// Runs one output re-probe on a blocking worker behind `gate`, for at most
+/// `deadline` from the call, the wait for the gate included.
+async fn bounded_output_reprobe<T: Send + 'static>(
+    gate: &'static tokio::sync::Semaphore,
+    deadline: Duration,
+    probe: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, ReplacementStartError> {
+    bounded_display_read(gate, deadline, probe)
+        .await
+        .map_err(|error| match error {
+            BoundedReadError::Failed(error) => {
+                ReplacementStartError::Failed(format!("re-probe the monitor's output: {error}"))
+            }
+            BoundedReadError::Overran => ReplacementStartError::ReprobeOverran,
+        })
+}
+
+/// One replacement start for one monitor: the monitor, the run it starts
+/// as, the restart attempt, and the started pipeline or why it did not
+/// start.
+type MonitorReplacement = (
+    arcen_media::SessionMonitorId,
+    u32,
+    usize,
+    Result<crate::multi_monitor_capenc::StartedMonitorPipeline, ReplacementStartError>,
+);
+
+/// The replacement starts in flight, polled by the attachment loop itself
+/// (a capture start need not be `Send`).
+type MonitorReplacements = futures_util::stream::FuturesUnordered<
+    std::pin::Pin<Box<dyn std::future::Future<Output = MonitorReplacement>>>,
+>;
+
 impl PreparedVideo {
+    /// The restart state of a Match My Layout session; `None` for a single
+    /// display, whose engine exit ends the attachment.
+    fn restart_context_mut(&mut self) -> Option<&mut MonitorRestartContext> {
+        match self {
+            Self::Single(_) => None,
+            Self::Multi { restart, .. } => Some(restart.as_mut()),
+        }
+    }
+
+    /// Puts `replacement` in place of its monitor's pipeline and returns the
+    /// one it replaces.
+    fn replace_pipeline(
+        &mut self,
+        replacement: PreparedVideoPipeline,
+    ) -> Option<PreparedVideoPipeline> {
+        let Self::Multi { pipelines, .. } = self else {
+            return None;
+        };
+        let slot = pipelines
+            .iter_mut()
+            .find(|pipeline| pipeline.monitor_id == replacement.monitor_id)?;
+        Some(std::mem::replace(slot, replacement))
+    }
+
     fn primary_plan(&self) -> ResolvedMediaPlan {
         match self {
             Self::Single(pipeline) => pipeline.plan,
@@ -10283,6 +11589,12 @@ impl PreparedVideo {
 
     fn aggregate_accelerator_class(&self) -> Option<arcen_media::video::AcceleratorClass> {
         aggregate_plan_acceleration(self.pipelines().iter().map(|pipeline| &pipeline.plan))
+    }
+
+    /// Whether every display of this session encodes in software
+    /// ([`plans_encode_in_software_only`]).
+    fn encodes_in_software_only(&self) -> bool {
+        plans_encode_in_software_only(self.pipelines().iter().map(|pipeline| &pipeline.plan))
     }
 
     fn primary_pipeline_telemetry(&self) -> crate::capenc::PipelineTelemetrySnapshot {
@@ -10526,12 +11838,18 @@ enum RoutedFrameEvent {
         idr: crate::capenc::IdrRequester,
         ack: oneshot::Sender<()>,
     },
-    Closed(u16),
+    /// A monitor's frames stopped: its engine exited. `run` is the route's
+    /// run of the monitor's pipeline (0 for the one started with the
+    /// topology), which the shared restart fence reads (#685).
+    Closed { monitor_id: u16, run: u32 },
 }
 
 struct RoutedFrameIngress {
     receiver: mpsc::Receiver<RoutedFrameEvent>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Kept so one monitor's route can be replaced (#685); every route still
+    /// reports its end before it stops.
+    sender: mpsc::Sender<RoutedFrameEvent>,
+    tasks: Vec<(u16, tokio::task::JoinHandle<()>)>,
 }
 
 impl RoutedFrameIngress {
@@ -10547,72 +11865,110 @@ impl RoutedFrameIngress {
     fn start(video: &PreparedVideo, outbound: &Arc<OutboundVideoMux>) -> Self {
         let pipelines = video.pipelines();
         let (sender, receiver) = mpsc::channel(pipelines.len().max(1));
-        let mut tasks = Vec::with_capacity(pipelines.len());
-        for pipeline in pipelines {
-            outbound.apply_backlog_budget(pipeline.monitor_id, pipeline.plan.fps);
-            let sender = sender.clone();
-            let outbound = Arc::clone(outbound);
-            let frames = Arc::clone(&pipeline.frames);
-            let monitor_id = pipeline.monitor_id;
-            let plan = pipeline.plan;
-            let idr = pipeline.capenc.idr();
-            let initial_frame = pipeline.initial_frame.clone();
-            tasks.push(tokio::spawn(async move {
-                if let Some(frame) = initial_frame {
-                    let (ack, acknowledged) = oneshot::channel();
-                    if sender
-                        .send(RoutedFrameEvent::Frame {
-                            monitor_id,
-                            plan,
-                            frame,
-                            idr: idr.clone(),
-                            ack,
-                        })
-                        .await
-                        .is_err()
-                        || acknowledged.await.is_err()
-                    {
-                        return;
-                    }
-                }
-                loop {
-                    let Some(frame) = frames.pop().await else {
-                        let _ = sender.send(RoutedFrameEvent::Closed(monitor_id)).await;
-                        break;
-                    };
-                    if !crate::latest::video_backlog_legacy() {
-                        outbound
-                            .wait_for_record_room(
-                                monitor_id,
-                                arcen_media::video::OutboundVideoRecord::new(
-                                    frame.canvas,
-                                    frame.keyframe,
-                                ),
-                            )
-                            .await;
-                    }
-                    let (ack, acknowledged) = oneshot::channel();
-                    if sender
-                        .send(RoutedFrameEvent::Frame {
-                            monitor_id,
-                            plan,
-                            frame,
-                            idr: idr.clone(),
-                            ack,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    if acknowledged.await.is_err() {
-                        break;
-                    }
-                }
-            }));
+        let tasks = pipelines
+            .iter()
+            .map(|pipeline| {
+                (
+                    pipeline.monitor_id,
+                    Self::spawn_route(&sender, outbound, pipeline, 0),
+                )
+            })
+            .collect();
+        Self {
+            receiver,
+            sender,
+            tasks,
         }
-        drop(sender);
-        Self { receiver, tasks }
+    }
+
+    /// Routes a replacement pipeline of one monitor, as `run`, in place of
+    /// the route that ended (#685). The other monitors' routes are untouched.
+    fn replace_route(
+        &mut self,
+        outbound: &Arc<OutboundVideoMux>,
+        pipeline: &PreparedVideoPipeline,
+        run: u32,
+    ) {
+        let task = Self::spawn_route(&self.sender, outbound, pipeline, run);
+        match self
+            .tasks
+            .iter_mut()
+            .find(|(monitor_id, _)| *monitor_id == pipeline.monitor_id)
+        {
+            Some((_, previous)) => std::mem::replace(previous, task).abort(),
+            None => self.tasks.push((pipeline.monitor_id, task)),
+        }
+    }
+
+    fn spawn_route(
+        sender: &mpsc::Sender<RoutedFrameEvent>,
+        outbound: &Arc<OutboundVideoMux>,
+        pipeline: &PreparedVideoPipeline,
+        run: u32,
+    ) -> tokio::task::JoinHandle<()> {
+        outbound.apply_backlog_budget(pipeline.monitor_id, pipeline.plan.fps);
+        let sender = sender.clone();
+        let outbound = Arc::clone(outbound);
+        let frames = Arc::clone(&pipeline.frames);
+        let monitor_id = pipeline.monitor_id;
+        let plan = pipeline.plan;
+        let idr = pipeline.capenc.idr();
+        let initial_frame = pipeline.initial_frame.clone();
+        tokio::spawn(async move {
+            if let Some(frame) = initial_frame {
+                let (ack, acknowledged) = oneshot::channel();
+                if sender
+                    .send(RoutedFrameEvent::Frame {
+                        monitor_id,
+                        plan,
+                        frame,
+                        idr: idr.clone(),
+                        ack,
+                    })
+                    .await
+                    .is_err()
+                    || acknowledged.await.is_err()
+                {
+                    return;
+                }
+            }
+            loop {
+                let Some(frame) = frames.pop().await else {
+                    let _ = sender
+                        .send(RoutedFrameEvent::Closed { monitor_id, run })
+                        .await;
+                    break;
+                };
+                if !crate::latest::video_backlog_legacy() {
+                    outbound
+                        .wait_for_record_room(
+                            monitor_id,
+                            arcen_media::video::OutboundVideoRecord::new(
+                                frame.canvas,
+                                frame.keyframe,
+                            ),
+                        )
+                        .await;
+                }
+                let (ack, acknowledged) = oneshot::channel();
+                if sender
+                    .send(RoutedFrameEvent::Frame {
+                        monitor_id,
+                        plan,
+                        frame,
+                        idr: idr.clone(),
+                        ack,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if acknowledged.await.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     async fn pop(&mut self) -> Option<RoutedFrameEvent> {
@@ -10622,10 +11978,256 @@ impl RoutedFrameIngress {
 
 impl Drop for RoutedFrameIngress {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for (_, task) in &self.tasks {
             task.abort();
         }
     }
+}
+
+/// Acts on the shared restart decision about one monitor's pipeline (#685):
+/// starts its replacement in the background (after
+/// [`MONITOR_RESTART_RETRY_DELAY`] for another try), so the other monitors'
+/// frames and the Deck's input keep flowing; ignores a stale or duplicate
+/// end; or ends every monitor together with the Deck-facing reason as `Err`.
+/// The first try clears the monitor's queue, so nothing of the ended run is
+/// served after its end.
+fn act_on_monitor_restart(
+    decision: arcen_media::video::MonitorRestartDecision,
+    context: &MonitorRestartContext,
+    replacements: &mut MonitorReplacements,
+    outbound: &OutboundVideoMux,
+    monitor: arcen_media::SessionMonitorId,
+    retry: bool,
+    session_log_id: &CorrelationId,
+) -> Result<(), String> {
+    use arcen_media::video::MonitorRestartDecision;
+    let (run, attempt) = match decision {
+        MonitorRestartDecision::Restart { run, attempt, .. } => (run, attempt),
+        MonitorRestartDecision::Stale(stale) => {
+            tracing::debug!(
+                target: CAPENC,
+                sid = %session_log_id,
+                monitor = monitor.get(),
+                reason = stale.token(),
+                "a monitor pipeline end from a pipeline no longer served is ignored"
+            );
+            return Ok(());
+        }
+        MonitorRestartDecision::Duplicate => {
+            tracing::debug!(
+                target: CAPENC,
+                sid = %session_log_id,
+                monitor = monitor.get(),
+                "a monitor pipeline end already handled is ignored"
+            );
+            return Ok(());
+        }
+        MonitorRestartDecision::EndAll(reason) => {
+            tracing::warn!(
+                target: CAPENC,
+                sid = %session_log_id,
+                monitor = monitor.get(),
+                reason = reason.token(),
+                "a monitor's video capture could not be replaced; every monitor ends together"
+            );
+            return Err(MONITOR_CAPTURE_KEEPS_FAILING.to_string());
+        }
+    };
+    if !retry {
+        outbound.clear_route(monitor.get());
+    }
+    let Some(spec) = context
+        .specs
+        .iter()
+        .find(|spec| spec.session_monitor_id == monitor)
+        .cloned()
+    else {
+        tracing::error!(
+            target: CAPENC,
+            sid = %session_log_id,
+            monitor = monitor.get(),
+            "a monitor to restart has no pipeline spec; every monitor ends together"
+        );
+        return Err(MONITOR_CAPTURE_KEEPS_FAILING.to_string());
+    };
+    tracing::warn!(
+        target: CAPENC,
+        sid = %session_log_id,
+        monitor = monitor.get(),
+        run,
+        attempt,
+        "a monitor's video capture ended; starting a replacement on the same output while the other monitors keep streaming"
+    );
+    let template = context.template.clone();
+    let inventory = context.inventory.clone();
+    replacements.push(Box::pin(async move {
+        if retry {
+            tokio::time::sleep(MONITOR_RESTART_RETRY_DELAY).await;
+        }
+        let started: Result<
+            crate::multi_monitor_capenc::StartedMonitorPipeline,
+            ReplacementStartError,
+        > = async {
+            let fresh_inventory = bounded_output_reprobe(
+                &AGENT_DISPLAY_READ_GATE,
+                MONITOR_REPROBE_DEADLINE,
+                move || inventory.read(),
+            )
+            .await?;
+            crate::multi_monitor_capenc::start_replacement(&spec, &fresh_inventory, &template)
+                .await
+                .map_err(|error| ReplacementStartError::Failed(error.to_string()))
+        }
+        .await;
+        (monitor, run, attempt, started)
+    }));
+    Ok(())
+}
+
+/// Why a replacement may not serve `monitor`: it resolved another video
+/// contract or cursor authority than the monitor was served with (shared
+/// `served_contract_mismatch`), or the monitor was never served. `None`
+/// when it serves what the Deck was told.
+fn served_contract_refusal(
+    served: &[(arcen_media::SessionMonitorId, ResolvedMediaPlan)],
+    monitor: arcen_media::SessionMonitorId,
+    replacement: &ResolvedMediaPlan,
+) -> Option<&'static str> {
+    let Some((_, served)) = served.iter().find(|(served, _)| *served == monitor) else {
+        return Some("not_served");
+    };
+    arcen_media::video::served_contract_mismatch(served, replacement)
+        .map(arcen_media::video::BindingMismatch::token)
+}
+
+/// Adopts a finished replacement start (#685): a replacement that did not
+/// start, came up bound differently from the monitor's original pipeline
+/// (shared `MonitorRestarts::check_replacement`), or would serve another
+/// video contract or cursor authority (shared `served_contract_mismatch`),
+/// is stopped and counts as a failed try; an adopted one takes the monitor's place and its
+/// route resumes with its startup IDR. `Ok(true)` when the pipelines
+/// changed; `Err` with the Deck-facing reason when every monitor ends.
+#[allow(clippy::too_many_arguments)] // One replacement's state, each from the attachment loop.
+async fn adopt_monitor_replacement(
+    video_pipelines: &mut PreparedVideo,
+    frame_ingress: &mut RoutedFrameIngress,
+    outbound: &Arc<OutboundVideoMux>,
+    replacements: &mut MonitorReplacements,
+    monitor: arcen_media::SessionMonitorId,
+    run: u32,
+    attempt: usize,
+    started: Result<crate::multi_monitor_capenc::StartedMonitorPipeline, ReplacementStartError>,
+    session_log_id: &CorrelationId,
+) -> Result<bool, String> {
+    use arcen_media::video::ReplacementRefused;
+    let Some(context) = video_pipelines.restart_context_mut() else {
+        if let Ok(started) = started {
+            let mut capenc = started.capenc;
+            capenc.shutdown().await;
+        }
+        return Ok(false);
+    };
+    let started = match started {
+        Ok(started) => started,
+        Err(ReplacementStartError::ReprobeOverran) => {
+            tracing::error!(
+                target: CAPENC,
+                sid = %session_log_id,
+                monitor = monitor.get(),
+                run,
+                attempt,
+                deadline_ms = MONITOR_REPROBE_DEADLINE.as_millis(),
+                "a monitor's output re-probe overran its deadline; every monitor ends together"
+            );
+            return Err(MONITOR_CAPTURE_KEEPS_FAILING.to_string());
+        }
+        Err(ReplacementStartError::Failed(error)) => {
+            tracing::warn!(
+                target: CAPENC,
+                sid = %session_log_id,
+                %error,
+                monitor = monitor.get(),
+                run,
+                attempt,
+                "a monitor's replacement capture failed to start"
+            );
+            let decision = context
+                .restarts
+                .on_replacement_failed(monitor, context.clock.elapsed());
+            act_on_monitor_restart(
+                decision,
+                context,
+                replacements,
+                outbound,
+                monitor,
+                true,
+                session_log_id,
+            )?;
+            return Ok(false);
+        }
+    };
+    let binding = crate::multi_monitor_capenc::monitor_binding(&started.selector, &started.plan);
+    let refused = match context.restarts.check_replacement(monitor, run, &binding) {
+        Err(ReplacementRefused::Rebound(mismatch)) => Some(mismatch.token()),
+        Err(ReplacementRefused::NotRestarting) => Some("not_restarting"),
+        Ok(()) => served_contract_refusal(&context.served, monitor, &started.plan),
+    };
+    if let Some(reason) = refused {
+        tracing::warn!(
+            target: CAPENC,
+            sid = %session_log_id,
+            monitor = monitor.get(),
+            run,
+            reason,
+            "a monitor's replacement capture came up on another binding or would serve another contract; it is not served"
+        );
+        let mut capenc = started.capenc;
+        capenc.shutdown().await;
+        let decision = context
+            .restarts
+            .on_replacement_failed(monitor, context.clock.elapsed());
+        act_on_monitor_restart(
+            decision,
+            context,
+            replacements,
+            outbound,
+            monitor,
+            true,
+            session_log_id,
+        )?;
+        return Ok(false);
+    }
+    // `start_replacement` held the replacement to a startup IDR, which its
+    // route queues first: the lane resumes from that keyframe.
+    let _ = context.restarts.on_recovered(monitor, run);
+    let replacement = PreparedVideoPipeline {
+        monitor_id: monitor.get(),
+        capenc: started.capenc,
+        frames: started.frames,
+        initial_frame: Some(started.initial_frame),
+        plan: started.plan,
+        qp_map: started.qp_map,
+    };
+    match video_pipelines.replace_pipeline(replacement) {
+        Some(mut previous) => previous.capenc.shutdown().await,
+        None => return Err(MONITOR_CAPTURE_KEEPS_FAILING.to_string()),
+    }
+    if let Some(pipeline) = video_pipelines
+        .pipelines()
+        .iter()
+        .find(|pipeline| pipeline.monitor_id == monitor.get())
+    {
+        frame_ingress.replace_route(outbound, pipeline, run);
+    }
+    tracing::info!(
+        target: CAPENC,
+        sid = %session_log_id,
+        monitor = monitor.get(),
+        run,
+        attempt,
+        "a monitor's video capture was replaced; its lane resumed with a keyframe"
+    );
+    Ok(true)
 }
 
 /// Probes and creates the synthetic `PT_PEN` pointer device for the selected
@@ -10688,7 +12290,8 @@ async fn prepare_attachment_media(
     let mut attempt_cfg = cfg.clone();
     loop {
         let display_report = display.report();
-        let resolved_output = validate_held_output(&attempt_cfg, display_encoder, display_report)?;
+        let resolved_output =
+            validate_held_output(&attempt_cfg, display_encoder, display_report).await?;
         if let Some(binding) = deskside_capture_binding {
             crate::deskside::verify_protected(&cfg.deskside, &cfg.output_selector, binding)?;
         }
@@ -10886,11 +12489,82 @@ async fn prepare_attachment_media(
     }
 }
 
+/// What this Pier refuses of a Match My Layout request (`served`: the
+/// request at the refresh each display is created at) before a provider
+/// that creates the session's displays (NVIDIA headless, IddCx) changes,
+/// replays or reads any display, as a typed `multi_monitor_refused`:
+///
+/// - what encoder planning would refuse for candidate zero, with the reason
+///   it gives (`encoder_admission::preflight_created_displays`, the Linux
+///   Pier's sign-in check), such as a 5K display under exact H.264;
+/// - on NVIDIA headless, a display its EDID cannot describe, with the limit
+///   (`nvapi_headless::describable`).
+///
+/// A Pier that shows the layout on its own outputs creates none: `Ok`.
+fn refuse_before_creating_displays(
+    cfg: &HostConfig,
+    display_encoder: arcen_media::video::EncoderRequest,
+    served: &arcen_protocol::messages::AuthMultiMonitorRequestMsg,
+) -> Result<(), SetupRefusal> {
+    let nvidia_headless = cfg.multi_monitor.nvidia_headless_effective();
+    if !(cfg.iddcx.enabled || nvidia_headless) {
+        return Ok(());
+    }
+    let monitors = served.requested_topology().monitors();
+    crate::encoder_admission::preflight_created_displays(
+        monitors,
+        &crate::encoder_admission::PreflightEncoder {
+            encoder: multi_monitor_display_encoder(display_encoder),
+            codec: cfg.codec,
+            video_selection: cfg.video_selection,
+            client_video: cfg
+                .auth_video_request
+                .as_ref()
+                .map(|request| request.capabilities),
+            hardware_context_ceiling: cfg.multi_monitor.nvenc_session_limit,
+            allow_software_fallback: cfg.multi_monitor.allow_software_fallback
+                && cfg.exact_pins_allow_software_h264(),
+        },
+    )
+    .map_err(|error| {
+        SetupRefusal::multi_monitor(format!("multi-monitor resource admission failed: {error}"))
+    })?;
+    if nvidia_headless {
+        let hdr10 = resolved_display_hdr_intent(cfg);
+        for monitor in monitors {
+            crate::nvapi_headless::describable(
+                monitor.width_px,
+                monitor.height_px,
+                monitor.refresh_hz.max(1),
+                hdr10,
+            )
+            .map_err(SetupRefusal::multi_monitor)?;
+        }
+    }
+    Ok(())
+}
+
+/// The encoder a multi-monitor session runs its displays on: Media
+/// Foundation hardware (Alpha) serves single-display sessions, so a
+/// multi-monitor session on such a host runs every display on OpenH264
+/// until per-monitor MFT sessions are qualified.
+fn multi_monitor_display_encoder(
+    display_encoder: arcen_media::video::EncoderRequest,
+) -> arcen_media::video::EncoderRequest {
+    if display_encoder == arcen_media::video::EncoderRequest::MediaFoundationHardware {
+        arcen_media::video::EncoderRequest::SoftwareH264
+    } else {
+        display_encoder
+    }
+}
+
 async fn prepare_multi_monitor_media(
     cfg: &HostConfig,
     display_encoder: arcen_media::video::EncoderRequest,
+    offer: Option<&AuthMultiMonitorOfferMsg>,
     plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
     carrier: MultiMonitorCarrierMsg,
+    outputs: arcen_outputs::ShownOutputs,
     cursor_mode: CursorMode,
     session_log_id: &CorrelationId,
     quality_intents: &BTreeMap<String, arcen_protocol::messages::MonitorQualityIntentMsg>,
@@ -10906,20 +12580,14 @@ async fn prepare_multi_monitor_media(
     // so a software session's template is pinned here rather than trusting a
     // configured codec/chroma that a late NVENC fallback may have outlived.
     // Any 4:4:4 client intent is still refused by `plan_encoder_sets`.
-    // Media Foundation hardware (Alpha) serves single-display sessions; a
-    // multi-monitor session on such a host runs every display on OpenH264
-    // until per-monitor MFT sessions are qualified.
-    let display_encoder =
-        if display_encoder == arcen_media::video::EncoderRequest::MediaFoundationHardware {
-            tracing::info!(
-                target: SESSION,
-                "multi-monitor: Media Foundation hardware (Alpha) serves single-display \
-                 sessions only; every display uses OpenH264"
-            );
-            arcen_media::video::EncoderRequest::SoftwareH264
-        } else {
-            display_encoder
-        };
+    if display_encoder == arcen_media::video::EncoderRequest::MediaFoundationHardware {
+        tracing::info!(
+            target: SESSION,
+            "multi-monitor: Media Foundation hardware (Alpha) serves single-display \
+             sessions only; every display uses OpenH264"
+        );
+    }
+    let display_encoder = multi_monitor_display_encoder(display_encoder);
     let (codec, chroma) = match display_encoder {
         arcen_media::video::EncoderRequest::NativeNvenc => (cfg.codec, cfg.chroma),
         arcen_media::video::EncoderRequest::SoftwareH264 => {
@@ -11039,12 +12707,24 @@ async fn prepare_multi_monitor_media(
         cfg.multi_monitor.allow_software_fallback && cfg.exact_pins_allow_software_h264(),
     )
     .map_err(|error| format!("plan multi-monitor encoder set: {error}"))?;
-    let fresh_inventory = if cfg.iddcx.enabled {
-        crate::iddcx::active_inventory(&cfg.iddcx)
-    } else {
-        crate::gpu_probe::physical_output_inventory(&cfg.multi_monitor.allowed_adapters)
-    }
-    .map_err(|error| format!("re-probe multi-monitor capture outputs: {error}"))?;
+    // Off the executor and bounded, as a monitor's replacement re-probes
+    // (N-06): a hung output read ends the setup with a reason.
+    let inventory = MonitorInventorySource::for_config(cfg);
+    let fresh_inventory = bounded_display_read(
+        &AGENT_DISPLAY_READ_GATE,
+        MONITOR_REPROBE_DEADLINE,
+        move || inventory.read(),
+    )
+    .await
+    .map_err(|error| match error {
+        BoundedReadError::Failed(error) => {
+            format!("re-probe multi-monitor capture outputs: {error}")
+        }
+        BoundedReadError::Overran => format!(
+            "re-probe multi-monitor capture outputs: no answer within {} seconds",
+            MONITOR_REPROBE_DEADLINE.as_secs()
+        ),
+    })?;
     let thresholds = arcen_media::EncoderAdmissionThresholds::from_qos_targets(cfg.qos_targets);
     let (encoder_plan, fresh_inventory, decision) = tokio::task::spawn_blocking(move || {
         let decision = encoder_plan.admit_runtime(thresholds, &fresh_inventory);
@@ -11054,7 +12734,7 @@ async fn prepare_multi_monitor_media(
     .map_err(|error| format!("join multi-monitor encoder admission: {error}"))?;
     let decision =
         decision.map_err(|error| format!("measure multi-monitor encoder set: {error}"))?;
-    crate::encoder_admission::emit_admission_telemetry(&decision);
+    arcen_observability::encoder_admission::log_admission(&decision.admission_records());
     let fps_stepdown = decision.fps_stepdown();
     // The accepted candidate's specs *and* the negotiated media roster it was
     // admitted with: the roster names each region's committed bitrate budget,
@@ -11098,6 +12778,23 @@ async fn prepare_multi_monitor_media(
         .ok_or_else(|| "multi-monitor plan has no primary output".to_string())?;
     let mut started = supervisor.into_pipelines();
     started.sort_by_key(|pipeline| pipeline.session_monitor_id != primary_id);
+    // Each monitor's binding as started: a replacement must come up equal
+    // (#685, shared `MonitorRestarts`).
+    let restart_bindings = started
+        .iter()
+        .map(|pipeline| {
+            (
+                pipeline.session_monitor_id,
+                crate::multi_monitor_capenc::monitor_binding(&pipeline.selector, &pipeline.plan),
+            )
+        })
+        .collect::<Vec<_>>();
+    // And what each serves the Deck: a replacement serves it again or not
+    // at all (shared `served_contract_mismatch`).
+    let served_plans = started
+        .iter()
+        .map(|pipeline| (pipeline.session_monitor_id, pipeline.plan))
+        .collect::<Vec<_>>();
 
     let mut media = Vec::with_capacity(started.len());
     let mut pipelines: Vec<PreparedVideoPipeline> = Vec::with_capacity(started.len());
@@ -11207,12 +12904,23 @@ async fn prepare_multi_monitor_media(
             degraded: false,
         });
     }
+    // The capability this session was offered: an admitted plan always
+    // had one, which the broker sent and the agent carried.
+    let offer = offer.ok_or_else(|| {
+        "build applied multi-monitor capability: no offer recorded for an admitted plan".to_string()
+    })?;
     let capability = crate::multi_monitor_gate::build_applied_capability(
+        offer,
         plan,
         carrier,
+        outputs,
         &media,
         &negotiated_media,
-        multi_monitor_degradation(cfg, fps_stepdown.as_ref()),
+        multi_monitor_degradation(
+            cfg,
+            plans_encode_in_software_only(media.iter().map(|(_, plan)| plan)),
+            fps_stepdown.as_ref(),
+        ),
         &region_reasons,
     )
     .map_err(|error| format!("build applied multi-monitor capability: {error}"))?;
@@ -11235,6 +12943,14 @@ async fn prepare_multi_monitor_media(
     let video = PreparedVideo::Multi {
         pipelines,
         capability,
+        restart: Box::new(MonitorRestartContext {
+            restarts: arcen_media::video::MonitorRestarts::new(plan.generation, restart_bindings),
+            served: served_plans,
+            specs: specs.clone(),
+            template: selected_template.clone(),
+            inventory: MonitorInventorySource::for_config(cfg),
+            clock: Instant::now(),
+        }),
     };
     video.request_keyframe_all("multi_monitor_initial_idr");
     Ok(PreparedAttachmentMedia {
@@ -11256,7 +12972,7 @@ async fn prepare_resized_attachment_media(
     let encoder = resize_encoder_for(current_plan)
         .ok_or_else(|| "active encoder cannot be recreated for display_update".to_string())?;
     let display_report = display.report();
-    let resolved_output = validate_held_output(cfg, encoder, display_report)?;
+    let resolved_output = validate_held_output(cfg, encoder, display_report).await?;
     if let Some(binding) = deskside_capture_binding {
         crate::deskside::verify_protected(&cfg.deskside, &cfg.output_selector, binding)?;
     }
@@ -11311,24 +13027,15 @@ fn emit_encoder_admission_fps_reduced(
     selected_candidate_index: usize,
     monitor_count: usize,
 ) {
-    let mut fields = StructuredFields::default();
-    let _ = fields.insert(
-        "requested_fps",
-        FieldValue::Integer(i64::from(stepdown.requested_fps)),
-    );
-    let _ = fields.insert(
-        "admitted_fps",
-        FieldValue::Integer(i64::from(stepdown.admitted_fps)),
-    );
-    let _ = fields.insert("reason", FieldValue::String(stepdown.reason.to_owned()));
-    let _ = fields.insert(
-        "candidate",
-        FieldValue::Integer(i64::try_from(selected_candidate_index).unwrap_or(i64::MAX)),
-    );
-    let _ = fields.insert(
-        "monitor_count",
-        FieldValue::Integer(i64::try_from(monitor_count).unwrap_or(i64::MAX)),
-    );
+    let Some(fields) = arcen_telemetry::lifecycle_fields::encoder_admission_fps_reduced(
+        stepdown.requested_fps,
+        stepdown.admitted_fps,
+        stepdown.reason,
+        selected_candidate_index,
+        monitor_count,
+    ) else {
+        return;
+    };
     crate::emit_lifecycle_event(
         emitter,
         LifecycleEventKind::EncoderAdmissionFpsReduced,
@@ -11362,12 +13069,28 @@ async fn recover_previous_attachment_media(
     .map_err(|error| format!("restart previous media generation: {error}"))
 }
 
-fn validate_held_output(
+/// Proves the held display is still the output the session serves. The
+/// DXGI enumeration runs on the bounded display worker
+/// ([`signed_in_display_read`]): a display stack that hangs ends the setup
+/// or resume with a reason instead of stalling the agent's executor.
+async fn validate_held_output(
     cfg: &HostConfig,
     display_encoder: arcen_media::video::EncoderRequest,
     display_report: &DisplayReport,
 ) -> Result<crate::display::ResolvedOutput, String> {
-    let resolved_output = crate::display::resolve_output_selector(&cfg.output_selector)?;
+    let selector = cfg.output_selector.clone();
+    let resolved_output = signed_in_display_read("validating the held display output", move || {
+        crate::display::resolve_output_selector(&selector)
+    })
+    .await?;
+    held_output_matches(resolved_output, display_encoder, display_report)
+}
+
+fn held_output_matches(
+    resolved_output: crate::display::ResolvedOutput,
+    display_encoder: arcen_media::video::EncoderRequest,
+    display_report: &DisplayReport,
+) -> Result<crate::display::ResolvedOutput, String> {
     if !resolved_output
         .device_name
         .eq_ignore_ascii_case(&display_report.device_name)
@@ -11438,10 +13161,12 @@ fn validate_held_output(
 }
 
 /// A desk privacy refusal after the desk's input was blocked: the session
-/// is locked before the desk gets its keyboard and mouse back (the display
-/// was restored first: Windows refuses display changes once it is locked),
-/// so the desk is never handed an unlocked session; the broker's hand-back
-/// then finds it secured.
+/// is locked before the desk gets its keyboard and mouse back, so the desk
+/// is never handed an unlocked session; the broker's hand-back then finds
+/// it secured. The display rollback had its bounded chance first
+/// ([`refuse_required_desk_privacy`]: Windows refuses display changes once
+/// the session is locked); one still running is restored by the journal
+/// replay behind the lock.
 fn lock_then_release_desk(
     hooks: &mut Option<crate::deskside::InputHookGuard>,
     session_log_id: &CorrelationId,
@@ -11535,14 +13260,45 @@ where
     }
 }
 
-/// The adaptive bitrate task of one attachment, stopped when dropped.
+/// The adaptive bitrate task of one attachment, stopped when dropped, and
+/// where it hears that one of its pipelines was replaced.
 #[allow(clippy::too_many_arguments)]
-struct RateTask(Option<tokio::task::JoinHandle<()>>);
+struct RateTask(
+    Option<tokio::task::JoinHandle<()>>,
+    tokio::sync::mpsc::UnboundedSender<(usize, crate::capenc::BitrateRequester)>,
+);
 
 impl RateTask {
     fn abort(&mut self) {
         if let Some(task) = self.0.take() {
             task.abort();
+        }
+    }
+
+    /// Pipeline `index` was replaced by a new encoder reached through
+    /// `bitrate`: the task keeps its controller and sends the replacement
+    /// the current targets (shared `PipelineRateSync::relaunched`). `false`
+    /// when the task no longer runs.
+    fn relaunched(&self, index: usize, bitrate: crate::capenc::BitrateRequester) -> bool {
+        self.0.as_ref().is_some_and(|task| !task.is_finished())
+            && self.1.send((index, bitrate)).is_ok()
+    }
+}
+
+/// Points the rate task at every replaced pipeline's new encoder and makes
+/// [`arcen_media::rate_control::PipelineRateSync`] forget what that
+/// pipeline had applied, so its next sync sends the replacement, which runs
+/// at its launch rates, the current targets. A relaunch outside the set is
+/// ignored.
+fn follow_relaunches<S>(
+    senders: &mut [S],
+    sync: &mut arcen_media::rate_control::PipelineRateSync,
+    relaunches: &mut tokio::sync::mpsc::UnboundedReceiver<(usize, S)>,
+) {
+    while let Ok((index, sender)) = relaunches.try_recv() {
+        if let Some(slot) = senders.get_mut(index) {
+            *slot = sender;
+            sync.relaunched(index);
         }
     }
 }
@@ -11753,6 +13509,16 @@ where
     if clipboard_runtime.is_none() {
         clipboard.close();
     }
+    // A Deck item's whole check, and an image's bitmap, are made on a
+    // checker thread of its own, never on this loop (#716). Without one the
+    // Deck's copies are not taken.
+    let clipboard_checker = clipboard_runtime.as_ref().and_then(|_| {
+        ClipboardChecker::start()
+            .map_err(|error| {
+                tracing::warn!(target: SESSION, %error, "clipboard checker not started");
+            })
+            .ok()
+    });
     let clipboard_reassembler = clipboard_negotiation
         .map(|negotiation| {
             arcen_protocol::clipboard::ClipboardReassembler::new(negotiation.policy().max_bytes)
@@ -11794,17 +13560,25 @@ where
     // The rate the rate task last asked the encoder for (Detail shedding or
     // the governor's), which the governor judges against.
     let asked_fps = Arc::new(AtomicU32::new(media_plan.fps));
-    if cfg.hdr_served_as_grading {
-        // The hello says Grading; this says why, for the Deck to show.
+    let software_only = video_pipelines.encodes_in_software_only();
+    if let Some(reason) = served_downgrade_reason(cfg, software_only) {
+        // The hello names what is served (Grading for HDR, Software); this
+        // says why, for the Deck to show.
         if let Err(error) = send_served_pipeline_update(
             &control_tx,
             cfg,
             &media_plan,
             video_pipelines.aggregate_accelerator_class(),
+            software_only,
         )
         .await
         {
-            tracing::warn!(target: SESSION, %error, "the Deck could not be told why HDR is served as Grading");
+            tracing::warn!(
+                target: SESSION,
+                %error,
+                reason = reason.token(),
+                "the Deck could not be told why its request is served as it is"
+            );
         }
     }
     let mut governor = arcen_media::video::PipelineId::from_served_wire(&served_stream_pipeline(
@@ -11831,11 +13605,12 @@ where
             fallback_motion_priority,
         );
         let bitrate_video = video_pipelines.pipelines().len();
-        let bitrate_sender = video_pipelines
+        let mut bitrate_sender = video_pipelines
             .pipelines()
             .iter()
             .map(|pipeline| pipeline.capenc.bitrate())
             .collect::<Vec<_>>();
+        let (relaunch_tx, mut relaunches) = tokio::sync::mpsc::unbounded_channel();
         let latest_path_signal = Arc::clone(&latest_path_signal);
         let governed_fps = Arc::clone(&governed_fps);
         let asked_fps = Arc::clone(&asked_fps);
@@ -11855,7 +13630,7 @@ where
                 arcen_media::refine::RefinePlan::Off(_) => None,
             }
         });
-        RateTask(Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let policy = arcen_media::video::operational_rate_control_policy(
                 Some(&served_pipeline),
                 plan.width,
@@ -11971,7 +13746,9 @@ where
                     let want_fps = detail.map_or(host_fps, |detail| detail.fps);
                     asked_fps.store(want_fps, Ordering::Relaxed);
                     // Every tick, not only on a change: a pipeline whose
-                    // mailbox was full catches up with the latest target.
+                    // mailbox was full catches up with the latest target,
+                    // and a replaced one is sent it again.
+                    follow_relaunches(&mut bitrate_sender, &mut pipeline_sync, &mut relaunches);
                     let outcome = pipeline_sync.sync(
                         want_bps,
                         Some(want_fps),
@@ -12032,7 +13809,8 @@ where
                     }
                 }
             }
-        })))
+        });
+        RateTask(Some(task), relaunch_tx)
     };
     let mut rate_task = spawn_rate_task(media_plan, &video_pipelines);
 
@@ -12091,6 +13869,9 @@ where
     let mut health = tokio::time::interval(std::time::Duration::from_secs(2));
     let mut idr_retry_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     idr_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Replacement starts of Match My Layout monitors whose pipeline ended
+    // (#685), run beside this loop so the other monitors keep streaming.
+    let mut monitor_replacements = MonitorReplacements::new();
     let mut microphone_tick = tokio::time::interval(std::time::Duration::from_millis(20));
     microphone_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     microphone_tick.tick().await;
@@ -12150,7 +13931,7 @@ where
             emitter,
             LifecycleEventKind::NetworkPathActive,
             session_log_id.clone(),
-            crate::netinfo::lifecycle_fields(&network),
+            arcen_telemetry::NetworkPathChange::Active(network).fields(),
             Some(user.to_owned()),
             local_hostname(),
             Some(peer.to_owned()),
@@ -12225,6 +14006,16 @@ where
                 let output = usb_forwarding.handle(event).await;
                 send_usb_forward_output(&control_tx, output).await?;
             }
+            checked = next_checked_clipboard(clipboard_checker.as_ref()) => match checked {
+                Ok(prepared) => {
+                    if let Some(runtime) = clipboard_runtime.as_ref() {
+                        let _ = runtime.inject(prepared);
+                    }
+                }
+                Err(refused) => {
+                    clipboard_item_rejected(refused.sequence, refused.kind, refused.error);
+                }
+            },
             _ = native_tablet_tick.tick(), if native_tablet.needs_poll() => {
                 let output = native_tablet.poll(std::time::Instant::now());
                 send_native_tablet_output(
@@ -12295,20 +14086,14 @@ where
                             reason = ?error,
                             "Windows microphone playout failed"
                         );
+                        let stop = arcen_protocol::messages::PierMicrophoneStop::Playout;
                         if let Err(error) =
-                            shutdown_microphone(&mut microphone, "playout_failure").await
+                            shutdown_microphone(&mut microphone, stop.label()).await
                         {
                             fatal_cleanup = Some(error.to_string());
                             break Err(error.to_string());
                         }
-                        if control_tx.send(WriterControl::Message(Message::Text(
-                            serde_json::to_string(
-                                &arcen_protocol::messages::MicrophoneStreamResultMsg::disabled(
-                                    arcen_protocol::messages::MicrophoneStreamReason::BackendUnavailable,
-                                ),
-                            )
-                            .expect("microphone result serializes"),
-                        ))).await.is_err() {
+                        if control_tx.send(microphone_stop_notice(stop)).await.is_err() {
                             break Err(
                                 "outbound writer closed before microphone disable".to_string()
                             );
@@ -12332,6 +14117,42 @@ where
                     break Err(error);
                 }
             }
+            Some((monitor, run, attempt, started)) = monitor_replacements.next(), if !monitor_replacements.is_empty() => {
+                match adopt_monitor_replacement(
+                    &mut video_pipelines,
+                    &mut frame_ingress,
+                    &video,
+                    &mut monitor_replacements,
+                    monitor,
+                    run,
+                    attempt,
+                    started,
+                    session_log_id,
+                )
+                .await
+                {
+                    // The rate controller keeps what it learned of the path
+                    // and sends the replacement's encoder the current
+                    // targets; only a stopped task is started again.
+                    Ok(true) => {
+                        let relaunched = video_pipelines
+                            .pipelines()
+                            .iter()
+                            .position(|pipeline| pipeline.monitor_id == monitor.get())
+                            .is_some_and(|index| {
+                                rate_task.relaunched(
+                                    index,
+                                    video_pipelines.pipelines()[index].capenc.bitrate(),
+                                )
+                            });
+                        if !relaunched {
+                            rate_task = spawn_rate_task(media_plan, &video_pipelines);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(reason) => break Err(reason),
+                }
+            }
             routed = frame_ingress.pop() => {
                 let Some(routed) = routed else {
                     break Err("capenc frame router exited".to_string());
@@ -12344,8 +14165,36 @@ where
                         idr,
                         ack,
                     } => (monitor_id, plan, frame, idr, ack),
-                    RoutedFrameEvent::Closed(monitor_id) => {
-                        break Err(format!("capenc engine exited for monitor {monitor_id}"));
+                    RoutedFrameEvent::Closed { monitor_id, run } => {
+                        // One Match My Layout monitor restarts on its own
+                        // binding while the others stream (#685); a single
+                        // display's exit ends the attachment.
+                        let monitor = arcen_media::SessionMonitorId::new(monitor_id).ok();
+                        let (Some(context), Some(monitor)) =
+                            (video_pipelines.restart_context_mut(), monitor)
+                        else {
+                            break Err(format!("capenc engine exited for monitor {monitor_id}"));
+                        };
+                        let decision = context.restarts.on_pipeline_ended(
+                            arcen_media::video::MonitorPipelineEnded {
+                                monitor,
+                                generation: context.restarts.generation(),
+                                run,
+                            },
+                            context.clock.elapsed(),
+                        );
+                        if let Err(reason) = act_on_monitor_restart(
+                            decision,
+                            context,
+                            &mut monitor_replacements,
+                            &video,
+                            monitor,
+                            false,
+                            session_log_id,
+                        ) {
+                            break Err(reason);
+                        }
+                        continue;
                     }
                 };
                 if !cursor_result_sent {
@@ -12426,15 +14275,20 @@ where
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        match serde_json::from_str::<arcen_session::agent_relay::ServiceMessage>(&text) {
-                            Ok(arcen_session::agent_relay::ServiceMessage::PathSignal { signal, .. }) => {
+                        // Only a plain object, read as the broker's relay
+                        // read it (shared `plain_session_message`).
+                        match arcen_protocol::lanes::plain_session_message::<arcen_session::agent_relay::ServiceMessage>(
+                            &text,
+                            arcen_session::agent_relay::ServiceMessage::is_service_type,
+                        ) {
+                            Some(arcen_session::agent_relay::ServiceMessage::PathSignal { signal, .. }) => {
                                 *latest_path_signal
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                     Some(signal);
                                 continue;
                             }
-                            Ok(arcen_session::agent_relay::ServiceMessage::VideoReleased { released, .. }) => {
+                            Some(arcen_session::agent_relay::ServiceMessage::VideoReleased { released, .. }) => {
                                 video.release_relayed(released);
                                 continue;
                             }
@@ -12468,9 +14322,7 @@ where
                        if let Some(value) = microphone_stop {
                            let stop = serde_json::from_value::<MicrophoneStreamStopMsg>(value);
                            match stop {
-                               Ok(stop)
-                                   if stop.is_valid()
-                                       && microphone_generation == Some(stop.generation) =>
+                               Ok(stop) if stop.is_valid_for(microphone_generation) =>
                                {
                                    if let Err(error) =
                                        shutdown_microphone(&mut microphone, "client_stop").await
@@ -12652,6 +14504,17 @@ where
                                 reason = %update.reason,
                                 "mid-session stream resize begin"
                             );
+                            // #553: the resize and its rollback are one change
+                            // of the session's displays, held to its end.
+                            let _resize_authority = {
+                                use crate::display_authority::{DisplayAuthority, Writer};
+                                DisplayAuthority::acquire_async(
+                                    Writer::Apply,
+                                    Writer::Apply.longest_wait(),
+                                )
+                                .await
+                                .0
+                            };
 
                             let single = video_pipelines
                                 .single_mut()
@@ -12709,6 +14572,7 @@ where
                                                 cfg,
                                                 &media_plan,
                                                 aggregate_backend,
+                                                video_pipelines.encodes_in_software_only(),
                                             )
                                             .await?;
                                         }
@@ -12809,6 +14673,7 @@ where
                                                     cfg,
                                                     &media_plan,
                                                     aggregate_backend,
+                                                    video_pipelines.encodes_in_software_only(),
                                                 )
                                                 .await?;
                                             }
@@ -12877,6 +14742,7 @@ where
                                     cfg,
                                     &media_plan,
                                     aggregate_backend,
+                                    video_pipelines.encodes_in_software_only(),
                                 )
                                 .await?;
                             }
@@ -12985,7 +14851,32 @@ where
                         } else if bytes.first().copied() == Some(FrameType::AudioUpstream as u8) {
                             if let Some(ingress) = microphone.as_mut() {
                                 match ingress.ingest(&bytes) {
-                                    Ok(arcen_media::audio::MicrophoneIngestOutcome::DroppedWrongGeneration) => {
+                                    Ok(crate::microphone_input::IngressEvent::Stop(cause)) => {
+                                        tracing::warn!(
+                                            target: AUDIO,
+                                            event = "mic_frame_rejected",
+                                            sid = %session_log_id,
+                                            generation = ingress.generation(),
+                                            reason = ?cause,
+                                            "microphone ordering discontinuity stopped the microphone"
+                                        );
+                                        let stop = arcen_protocol::messages::PierMicrophoneStop::Discontinuity;
+                                        if let Err(error) =
+                                            shutdown_microphone(&mut microphone, stop.label()).await
+                                        {
+                                            fatal_cleanup = Some(error.to_string());
+                                            break Err(error.to_string());
+                                        }
+                                        if control_tx.send(microphone_stop_notice(stop)).await.is_err() {
+                                            break Err(
+                                                "outbound writer closed before microphone disable"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                    Ok(crate::microphone_input::IngressEvent::Observed(
+                                        arcen_media::audio::MicrophoneIngestOutcome::DroppedWrongGeneration,
+                                    )) => {
                                         if let Some(suppressed) = microphone_order_warning.observe() {
                                             tracing::warn!(
                                                 target: AUDIO,
@@ -12995,19 +14886,6 @@ where
                                                 reason = "wrong_generation",
                                                 suppressed_since_last = suppressed,
                                                 "microphone frame rejected"
-                                            );
-                                        }
-                                    }
-                                    Ok(arcen_media::audio::MicrophoneIngestOutcome::Reset) => {
-                                        if let Some(suppressed) = microphone_order_warning.observe() {
-                                            tracing::warn!(
-                                                target: AUDIO,
-                                                event = "mic_frame_rejected",
-                                                sid = %session_log_id,
-                                                generation = ingress.generation(),
-                                                reason = "discontinuity",
-                                                suppressed_since_last = suppressed,
-                                                "microphone ordering discontinuity reset"
                                             );
                                         }
                                     }
@@ -13047,12 +14925,16 @@ where
                                 }
                             }
                         } else if bytes.first().copied() == Some(FrameType::Clipboard as u8) {
-                            handle_clipboard_chunk(
-                                &bytes,
-                                clipboard_negotiation,
-                                clipboard_reassembler.as_mut(),
-                                clipboard_runtime.as_ref(),
-                            );
+                            if let (Some(admitted), Some(checker)) = (
+                                handle_clipboard_chunk(
+                                    &bytes,
+                                    clipboard_negotiation,
+                                    clipboard_reassembler.as_mut(),
+                                ),
+                                clipboard_checker.as_ref(),
+                            ) {
+                                let _ = checker.submit(admitted);
+                            }
                         } else {
                             tracing::warn!(target: SESSION, "unexpected client binary frame dropped");
                         }
@@ -13120,23 +15002,24 @@ where
                     let transition = match (&network_snapshot, &next_network) {
                         (Some(old), Some(new)) if old != new => Some((
                             LifecycleEventKind::NetworkPathChanged,
-                            crate::netinfo::changed_fields(old, new),
+                            arcen_telemetry::NetworkPathChange::Changed { old, new }.fields(),
                         )),
                         (Some(old), None) => {
                             network_lost_at = Some(now_ms_u64());
                             Some((
                                 LifecycleEventKind::NetworkPathLost,
-                                crate::netinfo::lost_fields(old),
+                                arcen_telemetry::NetworkPathChange::Lost(old).fields(),
                             ))
                         }
                         (None, Some(new)) => Some((
                             LifecycleEventKind::NetworkPathRestored,
-                            crate::netinfo::restored_fields(
-                                new,
-                                network_lost_at
+                            arcen_telemetry::NetworkPathChange::Restored {
+                                snapshot: new,
+                                gap_ms: network_lost_at
                                     .take()
                                     .map_or(0, |lost| now_ms_u64().saturating_sub(lost)),
-                            ),
+                            }
+                            .fields(),
                         )),
                         _ => None,
                     };
@@ -13595,22 +15478,18 @@ fn handle_clipboard_offer(
         );
         return;
     };
-    if !negotiation.allows(ClipboardFlow::ClientToHost, offer.kind)
-        || negotiation
-            .policy()
-            .check_size(
-                ClipboardFlow::ClientToHost,
-                clipboard_kind(offer.kind),
-                usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
-            )
-            .is_err()
-    {
+    if let Err(error) = arcen_media::clipboard::relay::admit_size(
+        negotiation,
+        ClipboardFlow::ClientToHost,
+        offer.kind.into(),
+        usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
+    ) {
         tracing::warn!(
             target: SESSION,
             sequence = offer.sequence,
             kind = ?offer.kind,
             size = offer.size_bytes,
-            reason = "policy",
+            reason = error.token(),
             "clipboard offer rejected"
         );
         return;
@@ -13628,22 +15507,35 @@ fn handle_clipboard_offer(
     }
 }
 
-fn is_clipboard_data_message(text: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return false;
-    };
-    arcen_protocol::messages::msg_type(&value) == Some(CLIPBOARD_DATA)
+/// Whether the broker refuses a Deck's text instead of relaying it: a
+/// message only the service may send, or one that is not a plain object,
+/// which the agent could read as one (shared `classify_session_text`).
+fn client_text_is_refused(text: &str) -> bool {
+    use arcen_protocol::lanes::SessionText;
+    match arcen_protocol::lanes::classify_session_text(text) {
+        SessionText::Typed(kind) => {
+            arcen_session::agent_relay::ServiceMessage::is_service_type(&kind)
+        }
+        SessionText::NotAPlainObject => true,
+        SessionText::Untyped | SessionText::Unreadable => false,
+    }
 }
 
+fn is_clipboard_data_message(text: &str) -> bool {
+    arcen_protocol::lanes::session_text_type(text).as_deref() == Some(CLIPBOARD_DATA)
+}
+
+/// A Deck's clipboard chunk on the session loop: reassembled and admitted
+/// by the cheap checks only. The whole check, and an image's `CF_DIBV5`,
+/// come from one decode on the session's clipboard checker (#716), never
+/// here.
 fn handle_clipboard_chunk(
     bytes: &[u8],
     negotiation: Option<ClipboardNegotiation>,
     reassembler: Option<&mut arcen_protocol::clipboard::ClipboardReassembler>,
-    runtime: Option<&WindowsClipboardRuntime>,
-) {
-    let (Some(negotiation), Some(reassembler), Some(runtime)) = (negotiation, reassembler, runtime)
-    else {
-        return;
+) -> Option<Admitted<WithDib<ClipboardItem>>> {
+    let (Some(negotiation), Some(reassembler)) = (negotiation, reassembler) else {
+        return None;
     };
     let Ok((header, payload)) = decode_clipboard_chunk(bytes) else {
         tracing::warn!(
@@ -13651,32 +15543,28 @@ fn handle_clipboard_chunk(
             reason = "invalid_chunk",
             "clipboard chunk rejected"
         );
-        return;
+        return None;
     };
-    if !negotiation.allows(ClipboardFlow::ClientToHost, header.kind)
-        || negotiation
-            .policy()
-            .check_size(
-                ClipboardFlow::ClientToHost,
-                clipboard_kind(header.kind),
-                usize::try_from(header.total_size).unwrap_or(usize::MAX),
-            )
-            .is_err()
-    {
+    if let Err(error) = arcen_media::clipboard::relay::admit_size(
+        negotiation,
+        ClipboardFlow::ClientToHost,
+        header.kind.into(),
+        usize::try_from(header.total_size).unwrap_or(usize::MAX),
+    ) {
         reassembler.abort();
         tracing::warn!(
             target: SESSION,
             sequence = header.sequence,
             kind = ?header.kind,
             size = header.total_size,
-            reason = "policy",
+            reason = error.token(),
             "clipboard chunk rejected"
         );
-        return;
+        return None;
     }
     let mut completed = match reassembler.push(header, payload) {
         Ok(Some(completed)) => completed,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(error) => {
             reassembler.abort();
             tracing::warn!(
@@ -13687,64 +15575,40 @@ fn handle_clipboard_chunk(
                 reason = %error,
                 "clipboard chunk rejected"
             );
-            return;
+            return None;
         }
     };
-    let policy = negotiation.policy();
-    let valid = match completed.kind {
-        arcen_protocol::messages::ClipboardContentKind::TextUtf8 => {
-            std::str::from_utf8(&completed.bytes).is_ok()
-        }
-        arcen_protocol::messages::ClipboardContentKind::ImagePng => {
-            arcen_media::clipboard::validate_png(
-                &completed.bytes,
-                arcen_media::clipboard::ImageLimits {
-                    max_encoded_bytes: policy.max_bytes,
-                    ..arcen_media::clipboard::ImageLimits::default()
-                },
-            )
-            .is_ok()
-        }
-    };
-    if !valid
-        || policy
-            .check_size(
-                ClipboardFlow::ClientToHost,
-                clipboard_kind(completed.kind),
-                completed.bytes.len(),
-            )
-            .is_err()
-    {
-        tracing::warn!(
-            target: SESSION,
-            sequence = completed.sequence,
-            kind = ?completed.kind,
-            size = completed.bytes.len(),
-            reason = "content_validation",
-            "clipboard item rejected before native injection"
-        );
-        return;
-    }
-    if let Some(item) = ClipboardItem::new(
+    Admitted::admit(
+        negotiation,
+        ClipboardFlow::ClientToHost,
         completed.sequence,
-        completed.kind,
+        completed.kind.into(),
         completed.take_bytes(),
         completed.truncated,
-    ) {
-        let _ = runtime.inject(item);
-    }
+    )
+    .map(|admitted| admitted.with_dib())
+    .map_err(|error| clipboard_item_rejected(completed.sequence, completed.kind.into(), error))
+    .ok()
 }
 
-fn clipboard_kind(
-    kind: arcen_protocol::messages::ClipboardContentKind,
-) -> arcen_media::clipboard::ClipboardKind {
-    match kind {
-        arcen_protocol::messages::ClipboardContentKind::TextUtf8 => {
-            arcen_media::clipboard::ClipboardKind::TextUtf8
-        }
-        arcen_protocol::messages::ClipboardContentKind::ImagePng => {
-            arcen_media::clipboard::ClipboardKind::ImagePng
-        }
+fn clipboard_item_rejected(sequence: u64, kind: ClipboardKind, error: ItemError) {
+    tracing::warn!(
+        target: SESSION,
+        sequence,
+        ?kind,
+        reason = error.token(),
+        "clipboard item rejected before native injection"
+    );
+}
+
+/// The next result of the session's clipboard checker; never ready without
+/// one.
+async fn next_checked_clipboard(
+    checker: Option<&ClipboardChecker<WithDib<ClipboardItem>>>,
+) -> Checked<WithDib<ClipboardItem>> {
+    match checker {
+        Some(checker) => checker.next().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -14382,6 +16246,14 @@ impl OutboundVideoMux {
             .sum()
     }
 
+    /// Clears one route's buffered frames without closing it: a monitor
+    /// whose pipeline ended serves nothing of the ended run while its
+    /// replacement starts, and resumes with the replacement's keyframe
+    /// (#685). The other routes are untouched.
+    fn clear_route(&self, monitor_id: u16) -> usize {
+        self.roster.get(monitor_id).map_or(0, |queue| queue.clear())
+    }
+
     /// Atomically tears down every route: closes and discards any buffered
     /// frames in **every** queue this mux routes, not only the one whose
     /// pipeline actually ended.
@@ -14726,17 +16598,11 @@ fn frame_message(
     // `arcen_media::video`, beside the same decisions the other Piers make.
     // Three hosts wrote this out separately against one decoder that has to
     // accept all of them.
-    let Some(codec) = arcen_media::video::FramedVideoCodec::from_codec(plan.video.codec) else {
+    let Some(profile) = arcen_media::video::VideoWireProfile::for_video(&plan.video) else {
         return Vec::new();
     };
     arcen_media::video::video_frame_message(
-        arcen_media::video::VideoWireProfile {
-            codec,
-            chroma: plan.video.chroma,
-            bit_depth: plan.video.bit_depth,
-            range: plan.video.range,
-            matrix: plan.video.matrix,
-        },
+        profile,
         arcen_media::video::VideoWireRoute {
             monitor_id,
             topology_generation,
@@ -14885,7 +16751,7 @@ struct InboundAction {
 /// state to be released (the broker's lane relay), not only keys (a Deck's
 /// own stuck-modifier guard).
 fn releases_all_held_input(message: &KeyResetModifiersMsg) -> bool {
-    message.reason == arcen_protocol::messages::RELEASE_ALL_HELD_INPUT_REASON
+    message.releases_all_held_input()
 }
 
 /// Releases every held key, button, pen and region focus state.
@@ -15576,7 +17442,7 @@ async fn send_successor_auth_result_or_drain<S>(
     resumed: bool,
     timeout: Duration,
     registry: &crate::resume::ResumeRegistry,
-    active_session_id: &arcen_identity::ActiveHostSessionId,
+    registration: &crate::resume::Registration,
 ) -> Result<(), crate::resume::ResumeRegistryError>
 where
     S: Sink<Message> + Unpin,
@@ -15597,7 +17463,7 @@ where
     {
         return Ok(());
     }
-    registry.begin_drain(active_session_id)?;
+    registry.begin_drain(registration)?;
     Err(crate::resume::ResumeRegistryError::SuccessorDelivery)
 }
 
@@ -15831,7 +17697,7 @@ enum RelayOutcome {
 #[derive(Clone, Copy)]
 struct ResumeRefreshContext<'a> {
     registry: &'a crate::resume::ResumeRegistry,
-    active_session_id: &'a arcen_identity::ActiveHostSessionId,
+    registration: &'a crate::resume::Registration,
     window_secs: u32,
 }
 
@@ -15893,7 +17759,9 @@ async fn relay_resumable_client_and_agent<A>(
     agent: &mut WebSocketStream<A>,
     windows_session: WindowsSessionIdentity,
     native_user_sid: String,
-    active_session_id: arcen_identity::ActiveHostSessionId,
+    native_user_logon: Option<u64>,
+    registration: crate::resume::Registration,
+    held_desk: Option<arcen_session::console_session::desk_privacy::HeldDeskPrivacy>,
     controls: &mut watch::Receiver<AgentControl>,
     commands: &mut mpsc::UnboundedReceiver<crate::resume::OwnerCommand>,
     registry: &crate::resume::ResumeRegistry,
@@ -15921,8 +17789,8 @@ where
     let result = async {
         'session: loop {
         // Per attachment: a resumed Deck arrives on a new connection.
-        let lanes = client.lanes();
-        let path_signal_connection = client.path_signal_connection();
+        let lanes = Some(client.lanes().clone());
+        let path_signal_connection = Some(client.path_signal_connection());
         match relay_one_attachment(
             &mut client,
             agent,
@@ -15933,7 +17801,7 @@ where
                 commands,
                 refresh: ResumeRefreshContext {
                     registry,
-                    active_session_id: &active_session_id,
+                    registration: &registration,
                     window_secs: reconnect_window_secs,
                 },
             }),
@@ -15998,7 +17866,7 @@ where
                     break Err("unexpected transport loss is not resumable".to_string());
                 }
                 registry
-                    .mark_detached(&active_session_id)
+                    .mark_detached(&registration)
                     .map_err(|error| format!("could not expose detached resume slot: {error:?}"))?;
                 // Every departure locks, a lost transport too (ADR 0025 §4,
                 // GAP-044): the agent stays, keeping the desk private behind
@@ -16029,7 +17897,11 @@ where
                         HoldStep::LockSession => {
                             let windows_session_id = windows_session.session_id;
                             lock_held_session(windows_session_id, || {
-                                lock_session_task(windows_session_id, &native_user_sid)
+                                lock_session_task(
+                                    windows_session_id,
+                                    &native_user_sid,
+                                    native_user_logon,
+                                )
                             })
                             .await;
                         }
@@ -16108,9 +17980,9 @@ where
                                     })
                                     .await
                                     .unwrap_or(HeldReading::Changed);
-                                    match held_resume(reading, UnlockAuthority::OwnersPassword) {
-                                        HeldResume::Attach => {}
-                                        HeldResume::Refuse => {
+                                    match returning_deck(reading, held_desk, handoff.deck_desk_privacy) {
+                                        ReturningDeck::Attach => {}
+                                        ReturningDeck::Refuse => {
                                             let refusal = ConsoleRefusal::SessionChanged;
                                             tracing::warn!(
                                                 target: SESSION,
@@ -16125,26 +17997,31 @@ where
                                             *departure = Departure::SessionChanged;
                                             break 'session Err("native session identity changed".to_string());
                                         }
-                                        HeldResume::SignInAgain => {
-                                            // Only the password unlocks it: the Deck signs
-                                            // in again, which unlocks the same session and
-                                            // takes this held desktop over.
+                                        ReturningDeck::SignInAgain { reason_class, reason } => {
+                                            // Only the password unlocks a locked session,
+                                            // and only a new agent plans the desk for a
+                                            // changed privacy choice: the Deck signs in
+                                            // again, which takes this held desktop over.
                                             tracing::info!(
                                                 target: SESSION,
                                                 sid = %handoff.session_log_id,
-                                                reason_class = HELD_SESSION_LOCKED,
-                                                "the returning Deck is asked to sign in again: its session is locked, and only its password unlocks it; the hold continues"
+                                                reason_class,
+                                                "the returning Deck is asked to sign in again: its session is locked, or it asks for another desk privacy than the held desk keeps; the hold continues"
                                             );
+                                            // Before the Deck reads the refusal: its
+                                            // sign-in's handshake must already show
+                                            // the disclaimer.
+                                            let kept = registry.keep_for_fresh_sign_in(&registration);
                                             let _ = send_resume_rejection(
                                                 &mut handoff.socket,
-                                                HELD_SESSION_LOCKED_REASON,
-                                                HELD_SESSION_LOCKED_CODE,
+                                                reason,
+                                                SIGN_IN_AGAIN_CODE,
                                             ).await;
                                             let _ = reconnect.apply(
                                                 ReconnectEvent::ResumeFailed,
                                                 registry.monotonic_now(),
                                             );
-                                            registry.mark_detached(&active_session_id).map_err(|error| {
+                                            kept.map_err(|error| {
                                                 format!("could not keep the held resume slot: {error:?}")
                                             })?;
                                             hold_end = ResumeHoldEnd::OwnerFailed;
@@ -16189,7 +18066,7 @@ where
                                         true,
                                         WS_WRITE_TIMEOUT,
                                         registry,
-                                        &active_session_id,
+                                        &registration,
                                     ).await {
                                         let _ = reconnect.apply(
                                             ReconnectEvent::OwnerCrashed,
@@ -16213,12 +18090,10 @@ where
                                     ).await?;
                                     client = handoff.socket;
                                     resumed_session_log_id = Some(handoff.session_log_id.clone());
-                                    if let (Some(incumbent), Some(connection)) =
-                                        (incumbent, client.path_signal_connection())
-                                    {
-                                        incumbent.replace_connection(connection);
+                                    if let Some(incumbent) = incumbent {
+                                        incumbent.replace_connection(client.path_signal_connection());
                                     }
-                                    registry.mark_attached(&active_session_id).map_err(|error| {
+                                    registry.mark_attached(&registration).map_err(|error| {
                                         format!("could not mark resumed slot attached: {error:?}")
                                     })?;
                                     let _ = reconnect.apply(
@@ -16335,7 +18210,7 @@ where
         held: since.elapsed(),
         session_log_id: resumed_session_log_id,
     });
-    match registry.begin_drain(&active_session_id) {
+    match registry.begin_drain(&registration) {
         Ok(()) => result,
         Err(error) => {
             tracing::error!(
@@ -16593,7 +18468,7 @@ where
                     .as_ref()
                     .expect("refresh interval requires resumable context")
                     .refresh;
-                let grant = match refresh.registry.refresh_grant(refresh.active_session_id) {
+                let grant = match refresh.registry.refresh_grant(refresh.registration) {
                     Ok(grant) => grant,
                     Err(error) => return RelayOutcome::ResumeAuthorityFailure(error),
                 };
@@ -16605,7 +18480,7 @@ where
                     false,
                     write_timeout,
                     refresh.registry,
-                    refresh.active_session_id,
+                    refresh.registration,
                 )
                 .await
                 {
@@ -16647,12 +18522,7 @@ where
                         || AgentHealth::decode(text.as_ref()).is_some()
                         || AgentAttachmentCommand::is_reserved(text.as_ref())
                         || crate::usb_forward::is_reserved(text.as_ref())
-                        || serde_json::from_str::<serde_json::Value>(text.as_ref())
-                            .ok()
-                            .and_then(|value| value.get("type")?.as_str().map(str::to_owned))
-                            .is_some_and(|kind| {
-                                arcen_session::agent_relay::ServiceMessage::is_service_type(&kind)
-                            })
+                        || client_text_is_refused(text.as_ref())
                     {
                         return RelayOutcome::AgentFailure(
                             "client attempted to send reserved broker-agent control".to_string()
@@ -16961,6 +18831,184 @@ where
     }
 }
 
+/// How reading a Deck's answer to the sign-in prompt failed (#632 B3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthReadFailure {
+    /// No answer before the prompt's deadline.
+    Timeout,
+    /// The lane ended, or the Deck closed it, before an answer.
+    Closed,
+    /// Another message arrived where the answer was expected.
+    WrongFrame,
+    /// The answer could not be read.
+    Malformed,
+    /// The lane failed: how, when the control lane said
+    /// ([`arcen_transport::quic::control_lane_end`]), and the transport's
+    /// detail, never the Deck's.
+    Transport(Option<arcen_transport::quic::ControlLaneEnd>, String),
+}
+
+impl std::fmt::Display for AuthReadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(formatter, "timed out waiting for {AUTH_RESPONSE}"),
+            Self::Closed => formatter.write_str("connection closed during handshake"),
+            Self::WrongFrame => write!(
+                formatter,
+                "expected {AUTH_RESPONSE} during handshake, received another message"
+            ),
+            Self::Malformed => write!(formatter, "invalid {AUTH_RESPONSE} during handshake"),
+            Self::Transport(_, detail) => write!(formatter, "WebSocket receive: {detail}"),
+        }
+    }
+}
+
+/// Reads the Deck's answer to the sign-in prompt, typed: what it sent is
+/// classified, never kept (it carries the password, and a wrong frame's
+/// content is untrusted).
+async fn recv_auth_response<S, E>(
+    ws: &mut S,
+    timeout: Duration,
+    lane_end: impl Fn(&E) -> Option<arcen_transport::quic::ControlLaneEnd>,
+) -> Result<AuthResponse, AuthReadFailure>
+where
+    S: Stream<Item = Result<Message, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    // `auth_response` carries the password: wipe the frame.
+                    let text = zeroize::Zeroizing::new(text);
+                    // Only the type is read first, skipping the rest unread
+                    // (no JSON tree of the whole answer); the answer itself
+                    // is then parsed typed, with the shared limits.
+                    let Some(actual) = arcen_protocol::lanes::session_text_type(text.as_str())
+                    else {
+                        return Err(AuthReadFailure::Malformed);
+                    };
+                    match handshake_step(text.as_str(), &actual, AUTH_RESPONSE, false) {
+                        HandshakeStep::PassOver => continue,
+                        HandshakeStep::Detach | HandshakeStep::Refuse(_) => {
+                            return Err(AuthReadFailure::WrongFrame);
+                        }
+                        HandshakeStep::Take => {}
+                    }
+                    // The shared reader, as on every Pier (#713 R3-11).
+                    return arcen_protocol::messages::read_auth_response(text.as_str())
+                        .map_err(|_| AuthReadFailure::Malformed);
+                }
+                Some(Ok(Message::Close(_))) | None => return Err(AuthReadFailure::Closed),
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => {
+                    return Err(AuthReadFailure::Transport(
+                        lane_end(&error),
+                        error.to_string(),
+                    ));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| AuthReadFailure::Timeout)?
+}
+
+/// The one record a failed read of the sign-in answer gets, the same as on
+/// the Linux Pier (#632 B3, which closed GAP-066):
+/// - the lane ended, or failed because the connection itself ended:
+///   `SESSION_PREAUTH_END` (1110), classified from the connection's own
+///   close (`arcen_transport::quic::preauth_end`). Not a failed sign-in;
+/// - a timeout, a wrong or unreadable answer: `SESSION_AUTH_FAIL` (1101)
+///   under the shared name;
+/// - a lane that failed while its connection stayed up:
+///   `await_auth_response` / `transport_error`.
+fn auth_read_record(
+    failure: &AuthReadFailure,
+    close: Option<&quinn::ConnectionError>,
+) -> Result<arcen_telemetry::lifecycle_fields::PreauthEnd, (&'static str, &'static str)> {
+    use arcen_telemetry::session_failure::{classify, CommonFailure};
+    let common = |failure: CommonFailure| {
+        let record = classify(failure);
+        Err((record.stage(), record.reason_class()))
+    };
+    use arcen_transport::quic::ControlLaneEnd;
+    match failure {
+        AuthReadFailure::Closed => Ok(arcen_transport::quic::preauth_end(close)),
+        // As the Linux Pier: only the connection's own end is a departure;
+        // a client that sent no session record (another transport layout
+        // included) is a failed sign-in even once the connection closed.
+        AuthReadFailure::Transport(Some(ControlLaneEnd::ConnectionLost), _) => {
+            Ok(arcen_transport::quic::preauth_end(close))
+        }
+        AuthReadFailure::Transport(Some(ControlLaneEnd::Malformed), _) => {
+            Err(("await_auth_response", "protocol_error"))
+        }
+        AuthReadFailure::Transport(Some(ControlLaneEnd::Failed) | None, _) => {
+            Err(("await_auth_response", "transport_error"))
+        }
+        AuthReadFailure::Timeout => common(CommonFailure::AuthResponseTimeout),
+        AuthReadFailure::WrongFrame => common(CommonFailure::WrongAuthFrame),
+        AuthReadFailure::Malformed => common(CommonFailure::MalformedAuthResponse),
+    }
+}
+
+/// `SESSION_PREAUTH_END` (1110) for a Deck that left at `stage`, from the
+/// connection's own close.
+fn record_preauth_end(
+    emitter: &LifecycleEmitter,
+    peer: &str,
+    stage: &'static str,
+    close: Option<&quinn::ConnectionError>,
+) {
+    emit_preauth_end(
+        emitter,
+        peer,
+        stage,
+        arcen_transport::quic::preauth_end(close),
+    );
+}
+
+fn emit_preauth_end(
+    emitter: &LifecycleEmitter,
+    peer: &str,
+    stage: &'static str,
+    end: arcen_telemetry::lifecycle_fields::PreauthEnd,
+) {
+    let Some(fields) = arcen_telemetry::lifecycle_fields::session_preauth_end(stage, end) else {
+        return;
+    };
+    crate::emit_lifecycle_event_with_context(
+        emitter,
+        LifecycleEventKind::SessionPreauthEnd,
+        crate::eventlog::random_correlation_id(),
+        fields,
+        None,
+        local_hostname(),
+        Some(peer.to_owned()),
+        None,
+    );
+}
+
+fn record_auth_read_failure(
+    emitter: &LifecycleEmitter,
+    peer: &str,
+    failure: &AuthReadFailure,
+    close: Option<&quinn::ConnectionError>,
+) {
+    match auth_read_record(failure, close) {
+        Ok(end) => emit_preauth_end(emitter, peer, "await_auth_response", end),
+        Err((stage, reason_class)) => emit_session_auth_fail(
+            emitter,
+            crate::eventlog::random_correlation_id(),
+            None,
+            peer,
+            stage,
+            reason_class,
+        ),
+    }
+}
+
 /// The agent's handshake reader over the broker's socket: as [`recv_typed`],
 /// but the broker's own detach is honoured. The broker detaches the agent
 /// when the Deck leaves (its transport is lost and the session is held, or
@@ -17060,19 +19108,26 @@ where
                 Some(Ok(Message::Text(text))) => {
                     // `auth_response` carries the password: wipe the frame.
                     let text = zeroize::Zeroizing::new(text);
-                    let envelope: serde_json::Value = serde_json::from_str(text.as_str())
-                        .map_err(|error| format!("invalid JSON during handshake: {error}"))?;
-                    let actual = envelope
-                        .get("type")
-                        .and_then(|value| value.as_str())
-                        .ok_or_else(|| "handshake message missing type".to_string())?;
-                    match handshake_step(text.as_str(), actual, expected_type, from_broker) {
+                    // Only the type is read first, skipping the rest unread:
+                    // no JSON tree of a message that is not the one waited
+                    // for (another sign-in answer, with its password) is
+                    // built (#740 review). The message is then parsed typed.
+                    let Some(actual) = arcen_protocol::lanes::session_text_type(text.as_str())
+                    else {
+                        return Err(
+                            match serde_json::from_str::<serde::de::IgnoredAny>(text.as_str()) {
+                                Ok(_) => "handshake message missing type".to_string(),
+                                Err(error) => format!("invalid JSON during handshake: {error}"),
+                            },
+                        );
+                    };
+                    match handshake_step(text.as_str(), &actual, expected_type, from_broker) {
                         HandshakeStep::PassOver => continue,
                         HandshakeStep::Detach => return Ok(HandshakeRead::Detached),
                         HandshakeStep::Refuse(error) => return Err(error),
                         HandshakeStep::Take => {}
                     }
-                    return serde_json::from_value(envelope)
+                    return serde_json::from_str(text.as_str())
                         .map(HandshakeRead::Message)
                         .map_err(|error| format!("invalid {expected_type}: {error}"));
                 }
@@ -17095,6 +19150,48 @@ fn log_state(peer: &str, state: ServerState) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_disabled_native_tablet_refuses_a_forwarded_tablet_with_the_administrators_reason() {
+        use arcen_session::pier_config::NativeTabletSetting;
+        let disabled = crate::native_tablet_policy(Some(NativeTabletSetting::Disabled));
+        let reason = disabled.disabled_reason().expect("disabled has a reason");
+        let offer = native_tablet_availability(disabled, true);
+        assert_eq!(offer, Err(reason.to_owned()));
+
+        let client = TabletModeCapabilitiesMsg {
+            local_termination: InputCapabilityAvailability::Available,
+            usb_tablet_bridge: InputCapabilityAvailability::Available,
+            disabled_mouse_compat: InputCapabilityAvailability::Available,
+        };
+        let host = TabletModeCapabilitiesMsg {
+            local_termination: InputCapabilityAvailability::Available,
+            usb_tablet_bridge: InputCapabilityAvailability::Unavailable,
+            disabled_mouse_compat: InputCapabilityAvailability::Available,
+        };
+        let mut result =
+            resolve_windows_tablet_mode_result(TabletModeMsg::UsbTabletBridge, client, host);
+        assert!(negotiate_native_tablet(
+            &native_hello(Some(native_intuos5())),
+            &offer,
+            &mut result
+        )
+        .is_none());
+        assert!(!result.accepted);
+        assert_ne!(result.active, TabletModeMsg::UsbTabletBridge);
+        assert!(
+            result.reason.as_str().contains(reason),
+            "{}",
+            result.reason.as_str()
+        );
+
+        let enabled = crate::native_tablet_policy(Some(NativeTabletSetting::Enabled));
+        assert_eq!(native_tablet_availability(enabled, true), Ok(()));
+        assert_eq!(
+            native_tablet_availability(enabled, false),
+            Err(NATIVE_TABLET_NO_PEN_DEVICE.to_owned())
+        );
+    }
+
+    #[test]
     fn a_journal_left_off_the_sessions_desktop_is_replayed_behind_a_lock_that_comes_first() {
         use arcen_session::console_session::DepartureScreen;
         // #529: decided by the console's own state only (the agent or its
@@ -17106,6 +19203,507 @@ mod tests {
         ));
         // A journal on the user's own desktop is the watchdog's to replay.
         assert!(!super::journal_left_off_desktop(DepartureScreen::Desktop));
+    }
+
+    #[tokio::test]
+    async fn a_hung_output_reprobe_ends_the_set_without_a_second_probe_beside_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        let hung = || -> Result<u32, String> {
+            PROBES.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(1)
+        };
+        let deadline = Duration::from_millis(50);
+        let started = Instant::now();
+        assert_eq!(
+            super::bounded_output_reprobe(&GATE, deadline, hung).await,
+            Err(super::ReplacementStartError::ReprobeOverran)
+        );
+        assert!(started.elapsed() < Duration::from_millis(300));
+        // The first native probe still runs: the next one waits for it and
+        // overruns too, without starting.
+        assert_eq!(
+            super::bounded_output_reprobe(&GATE, deadline, hung).await,
+            Err(super::ReplacementStartError::ReprobeOverran)
+        );
+        assert_eq!(PROBES.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            super::bounded_output_reprobe(&GATE, Duration::from_secs(5), || Ok(2)).await,
+            Ok(2)
+        );
+        assert_eq!(
+            super::bounded_output_reprobe(&GATE, Duration::from_secs(5), || Err::<u32, _>(
+                "no outputs".to_owned()
+            ))
+            .await,
+            Err(super::ReplacementStartError::Failed(
+                "re-probe the monitor's output: no outputs".to_owned()
+            ))
+        );
+    }
+
+    /// An optional setup read (the displays before the session, their
+    /// EDIDs, EDID eligibility) that never finishes holds no setup: the
+    /// session goes on with the fallback within the deadline (#553).
+    #[tokio::test]
+    async fn an_optional_setup_read_that_never_finishes_holds_no_setup() {
+        static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let permitted = super::optional_display_read(
+            &GATE,
+            Duration::from_millis(50),
+            "a hung EDID eligibility read",
+            true,
+            move || {
+                let _ = finished.recv();
+                false
+            },
+        )
+        .await;
+        assert!(permitted, "an overrun read is the safe fallback");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        finish.send(()).unwrap();
+        assert_eq!(
+            super::optional_display_read(&GATE, Duration::from_secs(5), "a read", None, || Some(3))
+                .await,
+            Some(3)
+        );
+    }
+
+    /// A desk privacy proof that never finishes proved nothing: within its
+    /// deadline it gives the proof's own refusal, which a required desk
+    /// refuses the Deck for, never a proved desk.
+    #[tokio::test]
+    async fn a_desk_proof_that_never_finishes_is_refused_as_unproved() {
+        use arcen_session::console_session::desk_privacy::{DeskPrivacyRefusal, DeskProof};
+        static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        static INPUT_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        for (gate, proof, refusal) in [
+            (
+                &GATE,
+                DeskProof::DeskDark,
+                DeskPrivacyRefusal::DeskMonitorUnknown,
+            ),
+            (
+                &INPUT_GATE,
+                DeskProof::InputBlocked,
+                DeskPrivacyRefusal::InputBlockUnavailable,
+            ),
+        ] {
+            let (finish, finished) = std::sync::mpsc::channel::<()>();
+            let started = Instant::now();
+            let proved =
+                super::bounded_desk_proof(gate, Duration::from_millis(50), proof, move || {
+                    let _ = finished.recv();
+                    Ok(())
+                })
+                .await;
+            assert_eq!(proved, Err(refusal));
+            assert!(started.elapsed() < Duration::from_millis(500));
+            finish.send(()).unwrap();
+        }
+        assert_eq!(
+            super::bounded_desk_proof(&GATE, Duration::from_secs(5), DeskProof::DeskDark, || {
+                Ok(7)
+            })
+            .await,
+            Ok(7)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replay_past_its_deadline_keeps_the_display_authority_until_it_ends() {
+        use crate::display_authority::{test_support, DisplayAuthority, Writer};
+        static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let _serial = test_support::serial();
+        // Before the channel: a failed assertion drops the sender first, so
+        // the runtime's drop does not wait on a replay that never ends.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (authority, _) = DisplayAuthority::acquire(Writer::Apply, Duration::from_secs(1));
+        assert!(authority.is_some(), "the test's own authority is free");
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let replay = super::holding_authority(authority, move || {
+            let _ = finished.recv();
+            Ok(())
+        });
+        let read = runtime.block_on(super::bounded_display_read(
+            &GATE,
+            Duration::from_millis(50),
+            replay,
+        ));
+        assert!(matches!(read, Err(super::BoundedReadError::Overran)));
+        assert!(
+            test_support::held(),
+            "the replay still writes: no other process may change the displays"
+        );
+        finish.send(()).unwrap();
+        assert!(test_support::released_within(Duration::from_secs(2)));
+        drop(runtime);
+    }
+
+    /// The desk's outputs to hide read past their deadline: the display
+    /// stack hangs, so the desk's monitors are not detached (that reads and
+    /// changes the same stack, unbounded), and the desk is refused as not
+    /// private. A read that finishes detaches as before.
+    #[tokio::test]
+    async fn a_hide_read_that_never_finishes_never_detaches_on_the_hung_stack() {
+        use arcen_session::console_session::desk_privacy::DeskPrivacyRefusal;
+        static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let detached = std::sync::atomic::AtomicBool::new(false);
+        let started = Instant::now();
+        let outcome = super::detach_desk_for_privacy(
+            &GATE,
+            Duration::from_millis(50),
+            move || {
+                let _ = finished.recv();
+                Some(vec![r"\\.\DISPLAY2".to_string()])
+            },
+            || {
+                detached.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await;
+        assert_eq!(outcome, Err(DeskPrivacyRefusal::DeskDetachFailed));
+        assert!(
+            !detached.load(std::sync::atomic::Ordering::SeqCst),
+            "the desk was detached on a display stack that hangs"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        finish.send(()).unwrap();
+
+        for (read, expected) in [
+            (Some(Vec::new()), Ok(false)),
+            (Some(vec![r"\\.\DISPLAY2".to_string()]), Ok(true)),
+            (None, Ok(true)),
+        ] {
+            let outcome = super::detach_desk_for_privacy(
+                &GATE,
+                Duration::from_secs(5),
+                move || read,
+                || Ok(true),
+            )
+            .await;
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    /// Required desk privacy refuses the Deck on a display stack that hung:
+    /// the desk-dark probe never returned, and the display rollback does not
+    /// either. The Deck gets its refusal and the session's lock is asked for
+    /// while both are still blocked; the rollback goes on off the executor.
+    /// On a stack that answers, the rollback still runs before the lock.
+    #[test]
+    fn a_required_refusal_on_a_hung_stack_never_waits_for_the_rollback() {
+        use arcen_session::console_session::desk_privacy::{DeskPrivacyRefusal, DeskProof};
+        static HUNG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        static ANSWERING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // After the runtime: a failed assertion drops the senders first, so
+        // the runtime's drop does not wait on a probe or a rollback that
+        // never ends.
+        let (release_probe, probe_released) = std::sync::mpsc::channel::<()>();
+        let (release_rollback, rollback_released) = std::sync::mpsc::channel::<()>();
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let locked = Arc::new(AtomicBool::new(false));
+        let (told, refusing) = runtime.block_on({
+            let rolled_back = Arc::clone(&rolled_back);
+            let locked = Arc::clone(&locked);
+            async move {
+                let (broker_io, agent_io) = tokio::io::duplex(4_096);
+                let mut broker =
+                    WebSocketStream::from_raw_socket(broker_io, Role::Client, None).await;
+                let mut agent =
+                    WebSocketStream::from_raw_socket(agent_io, Role::Server, None).await;
+                let refusal = super::bounded_desk_proof(
+                    &HUNG,
+                    Duration::from_millis(50),
+                    DeskProof::DeskDark,
+                    move || {
+                        let _ = probe_released.recv();
+                        Ok(())
+                    },
+                )
+                .await
+                .expect_err("the hung probe proved nothing");
+                let refusing = tokio::spawn(async move {
+                    super::refuse_required_desk_privacy(
+                        &mut agent,
+                        &HUNG,
+                        refusal,
+                        move || {
+                            let _ = rollback_released.recv();
+                            rolled_back.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                        || locked.store(true, Ordering::SeqCst),
+                    )
+                    .await
+                });
+                let told = tokio::time::timeout(Duration::from_secs(2), broker.next()).await;
+                (told, refusing)
+            }
+        });
+        let told = told
+            .expect("the Deck was not told while the probe and the rollback were blocked")
+            .expect("the agent's socket ended")
+            .expect("read the agent's refusal");
+        assert!(
+            told.to_text()
+                .unwrap()
+                .contains(DeskPrivacyRefusal::DeskMonitorUnknown.token()),
+            "{told:?}"
+        );
+        assert!(
+            locked.load(Ordering::SeqCst),
+            "the lock was not asked for before the rollback ended"
+        );
+        assert!(!rolled_back.load(Ordering::SeqCst));
+        let reason = runtime.block_on(refusing).unwrap();
+        assert_eq!(reason, DeskPrivacyRefusal::DeskMonitorUnknown.deck_reason());
+        release_rollback.send(()).unwrap();
+        release_probe.send(()).unwrap();
+        let ended = Instant::now();
+        while !rolled_back.load(Ordering::SeqCst) {
+            assert!(
+                ended.elapsed() < Duration::from_secs(2),
+                "the rollback never ran"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reason = runtime.block_on({
+            let order = Arc::clone(&order);
+            async move {
+                let (_broker_io, agent_io) = tokio::io::duplex(4_096);
+                let mut agent =
+                    WebSocketStream::from_raw_socket(agent_io, Role::Server, None).await;
+                let rollback_order = Arc::clone(&order);
+                super::refuse_required_desk_privacy(
+                    &mut agent,
+                    &ANSWERING,
+                    DeskPrivacyRefusal::DeskMonitorLit,
+                    move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        rollback_order.lock().unwrap().push("rollback");
+                        Ok(())
+                    },
+                    || order.lock().unwrap().push("lock"),
+                )
+                .await
+            }
+        });
+        assert_eq!(reason, DeskPrivacyRefusal::DeskMonitorLit.deck_reason());
+        assert_eq!(*order.lock().unwrap(), ["rollback", "lock"]);
+        drop(runtime);
+    }
+
+    /// For a Deck that enumerated no display the setup's prologue holds the
+    /// authority; the output-selection recovery runs in that hold, never
+    /// waiting out its budget for the mutex its own holder thread owns.
+    #[cfg(windows)]
+    #[test]
+    fn the_output_recovery_runs_in_the_prologues_hold() {
+        use crate::display_authority::test_support;
+        let _serial = test_support::serial();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let prologue = runtime
+            .block_on(super::ApplyPrologue::begin_with(
+                super::ApplyBasis::HostDesktop,
+                Duration::from_secs(5),
+                || {
+                    crate::composed_desktop::PendingBaseline::Read(
+                        arcen_outputs::composed_desktop::Baseline::Unknown,
+                    )
+                },
+                || false,
+                || Ok(()),
+            ))
+            .unwrap();
+        let started = Instant::now();
+        let recovery = runtime.block_on(super::ApplyPrologue::authority_for_change(
+            Some(&prologue),
+            Duration::from_secs(2),
+        ));
+        assert!(
+            recovery.is_some(),
+            "the recovery went on without the authority"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        recovery.unwrap().release();
+        assert!(test_support::held(), "the prologue still holds it");
+        drop(prologue);
+        assert!(test_support::released_within(Duration::from_secs(2)));
+        drop(runtime);
+    }
+
+    /// The host's own desktop is read for a Deck that enumerated no display
+    /// only once an earlier session's journal was replayed under the
+    /// authority, and the authority is still held for the apply then: no
+    /// other writer changes the size the admission and the plan use.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_chosen_size_is_read_under_the_authority_the_apply_keeps() {
+        use crate::display_authority::test_support;
+        let _serial = test_support::serial();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let prologue = runtime
+            .block_on(super::ApplyPrologue::begin_with(
+                super::ApplyBasis::HostDesktop,
+                Duration::from_secs(5),
+                || {
+                    crate::composed_desktop::PendingBaseline::Read(
+                        arcen_outputs::composed_desktop::Baseline::Unknown,
+                    )
+                },
+                || true,
+                || {
+                    if test_support::held() {
+                        Ok(())
+                    } else {
+                        Err("the journal was replayed without the authority".to_string())
+                    }
+                },
+            ))
+            .unwrap();
+        assert!(prologue.authority.is_some());
+        assert!(
+            test_support::held(),
+            "the host's desktop is read, and the display applied, under the authority"
+        );
+        drop(prologue);
+        assert!(test_support::released_within(Duration::from_secs(2)));
+        drop(runtime);
+    }
+
+    /// A Deck that enumerated no display is planned on the host's own
+    /// desktop: while another writer keeps the authority, nothing is read
+    /// or replayed and the session is refused. A Deck that asked for a size
+    /// goes on without it, as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_chosen_size_is_never_read_without_the_authority() {
+        use crate::display_authority::{test_support, DisplayAuthority, Writer};
+        let _serial = test_support::serial();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (other_writer, _) = DisplayAuthority::acquire(Writer::Restore, Duration::from_secs(1));
+        let other_writer = other_writer.expect("the other writer holds the authority");
+        let touched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let begin = |basis: super::ApplyBasis| {
+            let read = std::sync::Arc::clone(&touched);
+            let replayed = std::sync::Arc::clone(&touched);
+            runtime.block_on(super::ApplyPrologue::begin_with(
+                basis,
+                Duration::from_millis(100),
+                move || {
+                    read.store(true, std::sync::atomic::Ordering::SeqCst);
+                    crate::composed_desktop::PendingBaseline::Read(
+                        arcen_outputs::composed_desktop::Baseline::Unknown,
+                    )
+                },
+                || false,
+                move || {
+                    replayed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            ))
+        };
+        let refused = begin(super::ApplyBasis::HostDesktop);
+        assert!(refused.is_err());
+        assert!(
+            !touched.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing is read or replayed without the authority"
+        );
+        let unordered = begin(super::ApplyBasis::DeckRequest).expect("a Deck's size goes on");
+        assert!(unordered.authority.is_none());
+        drop(unordered);
+        other_writer.release();
+        assert!(test_support::released_within(Duration::from_secs(2)));
+        drop(runtime);
+    }
+
+    #[test]
+    fn a_replacement_serving_another_contract_or_cursor_authority_is_refused() {
+        let served = super::test_media_plan(
+            arcen_media::video::EncoderBackend::NativeNvenc,
+            arcen_media::VideoCodec::H264,
+            arcen_media::ChromaSubsampling::Yuv420,
+            1920,
+            1080,
+            60,
+        );
+        let monitor = arcen_media::SessionMonitorId::new(1).unwrap();
+        let set = [(monitor, served)];
+        assert_eq!(super::served_contract_refusal(&set, monitor, &served), None);
+        // Same output and encoding (its binding passes) but the pointer
+        // moves into the video, which the Deck was not told.
+        let host_cursor = super::ResolvedMediaPlan {
+            cursor_mode: super::CursorMode::Host,
+            cursor_in_video: true,
+            ..served
+        };
+        assert_eq!(
+            super::served_contract_refusal(&set, monitor, &host_cursor),
+            Some("cursor_authority")
+        );
+        let mut ten_bit = served;
+        ten_bit.video.bit_depth = arcen_media::BitDepth::Ten;
+        assert_eq!(
+            super::served_contract_refusal(&set, monitor, &ten_bit),
+            Some("video_contract")
+        );
+        let other = arcen_media::SessionMonitorId::new(2).unwrap();
+        assert_eq!(
+            super::served_contract_refusal(&set, other, &served),
+            Some("not_served")
+        );
+    }
+
+    #[test]
+    fn a_replaced_pipeline_is_sent_the_current_targets_through_its_new_encoder() {
+        let mut senders = vec!["first", "second"];
+        let mut sync = arcen_media::rate_control::PipelineRateSync::new(2, 4_000_000, 60);
+        let applied = sync.sync(2_000_000, Some(30), |_, _| true, |_, _| true);
+        assert_eq!(applied.pending, 0);
+        let (relaunch, mut relaunches) = tokio::sync::mpsc::unbounded_channel();
+        relaunch.send((1, "replacement")).unwrap();
+        relaunch.send((7, "elsewhere")).unwrap();
+        super::follow_relaunches(&mut senders, &mut sync, &mut relaunches);
+        assert_eq!(senders, ["first", "replacement"]);
+        let mut sent = Vec::new();
+        sync.sync(
+            2_000_000,
+            Some(30),
+            |index, bps| {
+                sent.push((senders[index], bps));
+                true
+            },
+            |_, _| true,
+        );
+        // Only the replacement, at the learned target, not the start rate.
+        assert_eq!(sent, [("replacement", 2_000_000)]);
     }
 
     #[tokio::test]
@@ -17360,6 +19958,208 @@ mod tests {
         );
     }
 
+    /// The sign-in answer's read is typed (#632 B3): another message, an
+    /// unreadable answer and a closed lane are told apart, and nothing the
+    /// Deck sent is kept in the error.
+    #[tokio::test]
+    async fn the_sign_in_answer_is_read_typed_and_never_echoed() {
+        use tokio_tungstenite::tungstenite::Message;
+        for (frames, expected) in [
+            (
+                vec![r#"{"type":"client_hello","secret":"hunter2"}"#],
+                AuthReadFailure::WrongFrame,
+            ),
+            (vec!["hunter2 is not json"], AuthReadFailure::Malformed),
+            (
+                vec![r#"{"username":"hunter2"}"#],
+                AuthReadFailure::Malformed,
+            ),
+            (
+                vec![r#"{"type":"auth_response","username":7}"#],
+                AuthReadFailure::Malformed,
+            ),
+            (Vec::new(), AuthReadFailure::Closed),
+        ] {
+            let messages = frames
+                .into_iter()
+                .map(|frame| Ok::<Message, String>(Message::Text(frame.into())))
+                .collect::<Vec<_>>();
+            let mut stream = futures_util::stream::iter(messages);
+            let failure = recv_auth_response(&mut stream, Duration::from_secs(1), |_| None)
+                .await
+                .expect_err("not an answer");
+            assert_eq!(failure, expected);
+            assert!(!failure.to_string().contains("hunter2"), "{failure}");
+        }
+    }
+
+    /// The shared sign-in limits apply to the Windows Pier's read too: an
+    /// answer naming more displays than any Deck has is malformed, and one
+    /// within the limit is read.
+    #[tokio::test]
+    async fn a_sign_in_answer_naming_too_many_displays_is_malformed() {
+        use tokio_tungstenite::tungstenite::Message;
+        let answer = |count: usize| {
+            let monitor = serde_json::json!({
+                "id": 1, "x": 0, "y": 0, "width_px": 1920, "height_px": 1080,
+                "scale": 1.0, "refresh_hz": 60, "is_primary": false, "name": "display",
+            });
+            serde_json::json!({
+                "type": "auth_response", "method": "pam", "username": "artist",
+                "credential": "hunter2", "screen_width": 1920, "screen_height": 1080,
+                "monitors": vec![monitor; count],
+            })
+            .to_string()
+        };
+        let read = |text: String| async move {
+            let mut stream =
+                futures_util::stream::iter(vec![Ok::<Message, String>(Message::Text(text.into()))]);
+            recv_auth_response(&mut stream, Duration::from_secs(1), |_| None).await
+        };
+        let within = read(answer(arcen_protocol::messages::MAX_AUTH_RESPONSE_MONITORS))
+            .await
+            .expect("sixteen displays are read");
+        assert_eq!(
+            within.monitors.len(),
+            arcen_protocol::messages::MAX_AUTH_RESPONSE_MONITORS
+        );
+        assert_eq!(
+            read(answer(
+                arcen_protocol::messages::MAX_AUTH_RESPONSE_MONITORS + 1
+            ))
+            .await
+            .expect_err("too many displays"),
+            AuthReadFailure::Malformed
+        );
+    }
+
+    /// What the broker refuses from a Deck: the service's own messages, and
+    /// any message that is not a plain object, which the agent could read
+    /// as one of them; and the agent reads a service message only from a
+    /// plain object (#753 review).
+    #[test]
+    fn a_client_message_that_is_not_a_plain_object_is_refused() {
+        for refused in [
+            r#"{"type":"video_released","session":1,"released":9}"#,
+            r#"{"type":"health_ping","type":"video_released","session":1,"released":9}"#,
+            r#"["video_released",1,9]"#,
+        ] {
+            assert!(client_text_is_refused(refused), "{refused}");
+            if refused.starts_with('[') || refused.contains("health_ping") {
+                assert!(arcen_protocol::lanes::plain_session_message::<
+                    arcen_session::agent_relay::ServiceMessage,
+                >(
+                    refused,
+                    arcen_session::agent_relay::ServiceMessage::is_service_type
+                )
+                .is_none());
+            }
+        }
+        assert!(!client_text_is_refused(
+            r#"{"type":"health_ping","sequence":1}"#
+        ));
+        assert!(!client_text_is_refused("not json"));
+    }
+
+    /// A handshake read classifies each message by its type alone: a
+    /// sign-in answer where another message is awaited is refused without a
+    /// JSON tree of it (or its password) being built, and the awaited one
+    /// is parsed typed (#740 review).
+    #[tokio::test]
+    async fn a_handshake_read_classifies_by_type_without_a_json_tree() {
+        use tokio_tungstenite::tungstenite::Message;
+        let read = |texts: Vec<&'static str>| async move {
+            let mut stream = futures_util::stream::iter(
+                texts
+                    .into_iter()
+                    .map(|text| Ok::<Message, String>(Message::Text(text.into())))
+                    .collect::<Vec<_>>(),
+            );
+            recv_typed::<_, _, arcen_protocol::messages::AccountSwitchReplyMsg>(
+                &mut stream,
+                arcen_protocol::messages::ACCOUNT_SWITCH_REPLY,
+                Duration::from_secs(1),
+            )
+            .await
+        };
+        let refused = read(vec![
+            r#"{"type":"auth_response","username":"alice","credential":"hunter2"}"#,
+        ])
+        .await
+        .expect_err("not the reply");
+        assert!(!refused.contains("hunter2"), "{refused}");
+        assert_eq!(
+            read(vec!["[1]"]).await.expect_err("no type"),
+            "handshake message missing type"
+        );
+        assert!(read(vec!["hunter2"])
+            .await
+            .expect_err("not json")
+            .starts_with("invalid JSON during handshake"));
+        let source = include_str!("session.rs");
+        let body = &source[source.find("async fn recv_handshake<").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("serde_json::Value"));
+    }
+
+    /// One record per failed read, the same as the Linux Pier: a departure
+    /// only with the connection's close (or a clean lane end), a failed
+    /// sign-in under the shared name otherwise.
+    #[test]
+    fn a_failed_sign_in_read_gets_the_linux_pier_s_record() {
+        use arcen_telemetry::lifecycle_fields::PreauthEnd;
+        assert_eq!(
+            auth_read_record(&AuthReadFailure::Closed, None),
+            Ok(PreauthEnd::ClientClosed)
+        );
+        assert_eq!(
+            auth_read_record(
+                &AuthReadFailure::Closed,
+                Some(&quinn::ConnectionError::TimedOut)
+            ),
+            Ok(PreauthEnd::ConnectionLost)
+        );
+        use arcen_transport::quic::ControlLaneEnd;
+        assert_eq!(
+            auth_read_record(
+                &AuthReadFailure::Transport(Some(ControlLaneEnd::ConnectionLost), "lost".into()),
+                Some(&quinn::ConnectionError::Reset)
+            ),
+            Ok(PreauthEnd::ConnectionLost)
+        );
+        assert_eq!(
+            auth_read_record(
+                &AuthReadFailure::Transport(Some(ControlLaneEnd::Malformed), "layout".into()),
+                Some(&quinn::ConnectionError::Reset)
+            ),
+            Err(("await_auth_response", "protocol_error")),
+            "another transport layout is a failed sign-in even once the connection closed"
+        );
+        assert_eq!(
+            auth_read_record(
+                &AuthReadFailure::Transport(Some(ControlLaneEnd::Failed), "lane".into()),
+                Some(&quinn::ConnectionError::Reset)
+            ),
+            Err(("await_auth_response", "transport_error"))
+        );
+        assert_eq!(
+            auth_read_record(&AuthReadFailure::Transport(None, "lane".into()), None),
+            Err(("await_auth_response", "transport_error"))
+        );
+        assert_eq!(
+            auth_read_record(&AuthReadFailure::Timeout, None),
+            Err(("await_auth_response", "timeout"))
+        );
+        assert_eq!(
+            auth_read_record(&AuthReadFailure::WrongFrame, None),
+            Err(("await_auth_response", "protocol_error"))
+        );
+        assert_eq!(
+            auth_read_record(&AuthReadFailure::Malformed, None),
+            Err(("parse_auth_response", "protocol_error"))
+        );
+    }
+
     #[tokio::test]
     async fn an_unexpected_message_still_fails_the_handshake() {
         use tokio_tungstenite::tungstenite::Message;
@@ -17375,6 +20175,7 @@ mod tests {
     }
 
     use super::*;
+    use arcen_media::{ColorMatrix, ColorRange};
 
     fn build_server_hello(
         cfg: &HostConfig,
@@ -17866,9 +20667,10 @@ mod tests {
 
     #[test]
     fn native_tablet_needs_only_the_sessions_windows_ink_pen() {
-        assert_eq!(native_tablet_availability(true), Ok(()));
+        let default = crate::native_tablet_policy(None);
+        assert_eq!(native_tablet_availability(default, true), Ok(()));
         assert_eq!(
-            native_tablet_availability(false),
+            native_tablet_availability(default, false),
             Err(NATIVE_TABLET_NO_PEN_DEVICE.to_owned())
         );
         for notice in [
@@ -17962,7 +20764,7 @@ mod tests {
         };
         assert!(negotiate_native_tablet(
             &native_hello(Some(native_intuos5())),
-            &native_tablet_availability(false),
+            &native_tablet_availability(crate::native_tablet_policy(None), false),
             &mut result
         )
         .is_none());
@@ -18178,6 +20980,28 @@ mod tests {
     }
 
     #[test]
+    fn an_attachment_nothing_would_lock_is_refused_before_it_is_served() {
+        let source = include_str!("session.rs");
+        let production = &source[..source.find("#[cfg(test)]").expect("tests")];
+        let arm = production
+            .find("crate::owner_guard::OwnerGuard::arm(")
+            .expect("the owner guard is armed");
+        let admit = production[arm..]
+            .find("owner_guard.cover().admit()")
+            .expect("its cover is admitted")
+            + arm;
+        let refused = production[admit..]
+            .find("owner_death::DECK_REASON_UNCOVERED")
+            .expect("an uncovered attachment is refused")
+            + admit;
+        let speakers = production[arm..]
+            .find("LocalPlaybackLease::begin(")
+            .expect("the desk's speakers")
+            + arm;
+        assert!(admit < refused && refused < speakers);
+    }
+
+    #[test]
     fn production_paths_remain_coupled_to_awaited_microphone_cleanup() {
         let source = include_str!("session.rs");
         let production = source
@@ -18188,8 +21012,8 @@ mod tests {
             production
                 .matches("shutdown_microphone(&mut microphone,")
                 .count(),
-            7,
-            "post-acquisition, mux/clipboard setup, playout, client-stop, and final teardown paths must stay awaited"
+            8,
+            "post-acquisition, mux/clipboard setup, playout, discontinuity, client-stop, and final teardown paths must stay awaited"
         );
         assert!(
             production.contains("take_and_stop_microphone(microphone, |mut microphone| async move")
@@ -18300,6 +21124,7 @@ mod tests {
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         let start = AgentStart::new(
             "peer".to_string(),
@@ -18323,6 +21148,7 @@ mod tests {
                 0,
             ),
             CAPABILITY_TRANSPORT_QUIC,
+            None,
         );
         let json = serde_json::to_string(&start).unwrap();
         assert!(!json.contains("holder-secret"));
@@ -18357,6 +21183,32 @@ mod tests {
         legacy["video_backlog_legacy"] = serde_json::Value::Bool(true);
         let legacy: AgentStart = serde_json::from_value(legacy).unwrap();
         assert!(legacy.video_backlog_legacy);
+    }
+
+    /// #626: the session agent admits a Deck's layout against the offer the
+    /// broker sent, carried in the start packet, never one it builds again;
+    /// a start packet without that record refuses a layout request.
+    #[test]
+    fn the_agent_admits_against_the_offer_the_broker_sent() {
+        let sent = AuthMultiMonitorOfferMsg::new(
+            2,
+            vec![arcen_protocol::messages::RotationMsg::Degrees0],
+            vec![arcen_protocol::messages::MultiMonitorCarrierMsg::MuxedReliableStream],
+        )
+        .unwrap();
+        let record = crate::windows_session::SentMultiMonitorOffer {
+            offer: Some(sent.clone()),
+        };
+        let carried: crate::windows_session::SentMultiMonitorOffer =
+            serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        assert_eq!(
+            sent_offer_for_admission(Some(carried), true),
+            Ok(Some(sent))
+        );
+        let withheld = crate::windows_session::SentMultiMonitorOffer { offer: None };
+        assert_eq!(sent_offer_for_admission(Some(withheld), true), Ok(None));
+        assert!(sent_offer_for_admission(None, true).is_err());
+        assert_eq!(sent_offer_for_admission(None, false), Ok(None));
     }
 
     #[tokio::test]
@@ -18458,6 +21310,36 @@ mod tests {
         }
     }
 
+    /// #711 R4-09: the broker offers only what it serves (the password,
+    /// and resume when it holds one), and refuses any other method before a
+    /// password is checked or the throttle counts it. Before, it offered
+    /// `token` and sent every non-resume method to Windows logon.
+    #[test]
+    fn only_offered_sign_in_methods_reach_the_password_check() {
+        assert_eq!(
+            build_auth_request(None, false, false, None).auth_methods,
+            ["pam"]
+        );
+        assert_eq!(
+            build_auth_request(None, true, false, None).auth_methods,
+            ["pam", "resume"]
+        );
+        let password = AuthResponse::pam("artist", "secret");
+        assert!(!validate_auth_response(&password)
+            .err()
+            .is_some_and(|error| error.contains("not one it offered")));
+        for method in ["token", "password", "none", ""] {
+            let mut response = AuthResponse::pam("artist", "secret");
+            response.method = method.to_owned();
+            let refused = validate_auth_response(&response).unwrap_err();
+            assert!(
+                refused.contains("not one it offered"),
+                "{method}: {refused}"
+            );
+            assert!(!refused.contains("token"), "the method is not echoed");
+        }
+    }
+
     #[test]
     fn resume_auth_route_is_credential_free_and_never_enters_windows_auth() {
         let response = AuthResponse::resume("03".repeat(32), "opaque");
@@ -18496,10 +21378,58 @@ mod tests {
         let detached = build_auth_request(Some(&disclaimer), true, true, None);
         assert!(detached.supports_resume());
         assert!(detached.disclaimer.is_none());
+        assert!(detached.sign_in_disclaimer.is_some());
 
         let disabled = build_auth_request(Some(&disclaimer), false, false, None);
         assert!(!disabled.supports_resume());
         assert!(disabled.disclaimer.is_some());
+    }
+
+    #[test]
+    fn a_held_session_withholds_the_disclaimer_only_while_its_deck_can_resume() {
+        let disclaimer = PreparedDisclaimer::from_bytes(
+            arcen_identity::DisclaimerLocale::new("en_US").unwrap(),
+            b"Authorized use only",
+        )
+        .unwrap();
+        let handshake = |registry: &crate::resume::ResumeRegistry| {
+            connection_auth_request(Some(&disclaimer), true, registry, None)
+        };
+
+        let empty = crate::resume::ResumeRegistry::new().unwrap();
+        let (request, offer) = handshake(&empty);
+        assert_eq!(request.disclaimer.as_deref(), Some("Authorized use only"));
+        assert!(request.sign_in_disclaimer.is_none());
+        assert!(offer.admits_fresh_sign_in(true));
+
+        let (registry, _bindings, active_session_id) = registered_windows_resume();
+        let (request, offer) = handshake(&registry);
+        assert!(request.disclaimer.is_some());
+        assert!(offer.admits_fresh_sign_in(true));
+
+        // The Deck's transport is lost: it may resume, and a returning Deck
+        // refuses a resume challenge that carries a disclaimer.
+        registry.mark_detached(&active_session_id).unwrap();
+        let (request, offer) = handshake(&registry);
+        assert!(request.supports_resume());
+        assert!(request.disclaimer.is_none());
+        // The disclaimer is sent for a sign-in only (#625): a
+        // sign-in that acknowledged it continues to the acknowledgement
+        // check; one that acknowledged none, an older Deck's, is refused.
+        assert_eq!(
+            request.sign_in_disclaimer.as_deref(),
+            Some("Authorized use only")
+        );
+        assert!(offer.admits_fresh_sign_in(true));
+        assert!(!offer.admits_fresh_sign_in(false));
+
+        // Its resume was refused for the password sign-in (the session is
+        // locked): that sign-in is shown and acknowledges the disclaimer.
+        registry.keep_for_fresh_sign_in(&active_session_id).unwrap();
+        let (request, offer) = handshake(&registry);
+        assert_eq!(request.disclaimer.as_deref(), Some("Authorized use only"));
+        assert!(request.sign_in_disclaimer.is_none());
+        assert!(offer.admits_fresh_sign_in(true));
     }
 
     #[test]
@@ -18694,7 +21624,7 @@ mod tests {
     fn registered_windows_resume() -> (
         Arc<crate::resume::ResumeRegistry>,
         crate::resume::ResumeBindings,
-        arcen_identity::ActiveHostSessionId,
+        crate::resume::Registration,
     ) {
         let registry = crate::resume::ResumeRegistry::new().unwrap();
         let response = AuthResponse::resume("03".repeat(32), "placeholder");
@@ -18712,17 +21642,17 @@ mod tests {
             disclaimer_version,
             topology: crate::resume::TopologyBinding::from_response(&response).unwrap(),
         };
-        let active_session_id = bindings.active_session_id.clone();
         let (owner, _commands) = mpsc::unbounded_channel();
-        registry
+        let registration = registry
             .issue_initial(
                 bindings.clone(),
                 ReconnectPolicy::new(1).unwrap(),
-                owner,
+                crate::resume::OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([1; 16]),
             )
-            .unwrap();
-        (registry, bindings, active_session_id)
+            .unwrap()
+            .registration;
+        (registry, bindings, registration)
     }
 
     struct RecordingSink(Arc<StdMutex<Vec<Message>>>);
@@ -18944,8 +21874,9 @@ mod tests {
         let mut response = AuthResponse::pam("user", "password");
         response.screen_width = 3600;
         response.screen_height = 2338;
+        validate_auth_response(&response).unwrap();
         assert_eq!(
-            validate_auth_response(&response).unwrap().monitors[0]
+            session_display_plan(&response).unwrap().monitors[0]
                 .request
                 .size,
             DisplaySize {
@@ -18954,7 +21885,9 @@ mod tests {
             }
         );
 
-        let response = AuthResponse::pam("user", "password");
+        let mut response = AuthResponse::pam("user", "password");
+        response.screen_width = 200;
+        response.screen_height = 100;
         assert!(validate_auth_response(&response).is_err());
 
         let mut response = AuthResponse::pam("user", "password");
@@ -18976,6 +21909,83 @@ mod tests {
                 .expect_err("NUL refused")
                 .contains("NUL"));
         }
+    }
+
+    /// A Deck returning to a held desktop: the held-lock rule first, then
+    /// its desk privacy choice against the plan the agent keeps. A Deck
+    /// that now asks for privacy is never attached to a desk held visible,
+    /// nor kept private after turning privacy off; it signs in again (#625).
+    #[test]
+    fn a_returning_deck_resumes_only_under_the_desk_privacy_it_asks_for() {
+        use arcen_session::console_session::desk_privacy::{
+            DeckDeskPrivacy::{Private, Visible},
+            DeskExposure, DeskPrivacyPolicy, HeldDeskPrivacy,
+        };
+        let held = |deck| {
+            Some(HeldDeskPrivacy::new(
+                DeskPrivacyPolicy::default(),
+                DeskExposure::PhysicalDesk,
+                deck,
+            ))
+        };
+        let unlocked = HeldReading::Ours { locked: false };
+        let changed = ReturningDeck::SignInAgain {
+            reason_class: DESK_PRIVACY_CHANGED,
+            reason: DESK_PRIVACY_CHANGED_REASON,
+        };
+        assert_eq!(
+            returning_deck(unlocked, held(Private), Private),
+            ReturningDeck::Attach
+        );
+        assert_eq!(
+            returning_deck(unlocked, held(Visible), Visible),
+            ReturningDeck::Attach
+        );
+        assert_eq!(returning_deck(unlocked, held(Visible), Private), changed);
+        assert_eq!(returning_deck(unlocked, held(Private), Visible), changed);
+        // Pinned deskside plans no desk privacy of its own.
+        assert_eq!(
+            returning_deck(unlocked, None, Private),
+            ReturningDeck::Attach
+        );
+        assert_eq!(
+            returning_deck(HeldReading::Ours { locked: true }, held(Visible), Private),
+            ReturningDeck::SignInAgain {
+                reason_class: HELD_SESSION_LOCKED,
+                reason: HELD_SESSION_LOCKED_REASON,
+            }
+        );
+        assert_eq!(
+            returning_deck(HeldReading::Changed, held(Visible), Private),
+            ReturningDeck::Refuse
+        );
+    }
+
+    /// A malformed resume opt-in refuses the sign-in before authentication,
+    /// as on the Linux Pier; it no longer signs in without a grant. A Deck
+    /// that did not ask to resume still signs in (#625).
+    #[test]
+    fn a_malformed_resume_opt_in_refuses_the_sign_in() {
+        let sign_in = |requested: bool, nonce: Option<String>| {
+            let mut response = AuthResponse::pam("user", "password");
+            response.screen_width = 3600;
+            response.screen_height = 2338;
+            response.resume_requested = requested;
+            response.resume_holder_nonce = nonce;
+            validate_auth_response(&response).map(|_| ())
+        };
+        assert_eq!(sign_in(false, None), Ok(()));
+        assert_eq!(sign_in(true, Some("01".repeat(32))), Ok(()));
+        for nonce in [None, Some("malformed".to_string()), Some("0A".repeat(32))] {
+            assert_eq!(
+                sign_in(true, nonce),
+                Err("invalid resume holder nonce".to_string())
+            );
+        }
+        assert_eq!(
+            sign_in(false, Some("01".repeat(32))),
+            Err("resume holder nonce supplied without opt-in".to_string())
+        );
     }
 
     fn client_monitor(width_px: u32, height_px: u32, is_primary: bool) -> ClientMonitor {
@@ -19002,6 +22012,15 @@ mod tests {
         response.displays_mode = mode.to_string();
         response.monitors = monitors;
         response
+    }
+
+    #[test]
+    fn an_unknown_display_mode_is_refused_without_repeating_it() {
+        let hostile = format!("\"hunter2{}", "x".repeat(100_000));
+        let error = session_display_plan(&display_response(&hostile, Vec::new())).unwrap_err();
+        assert_eq!(error, "display mode is not supported by this host");
+        let error = session_display_plan(&display_response("pick", Vec::new())).unwrap_err();
+        assert_eq!(error, "display mode \"pick\" is not supported by this host");
     }
 
     fn prepared_disclaimer() -> Arc<PreparedDisclaimer> {
@@ -19172,7 +22191,7 @@ mod tests {
             ..ClientHelloMsg::default()
         };
         assert_eq!(
-            validate_client_hello(&matching, authenticated).unwrap(),
+            validate_client_hello(&matching, authenticated, false).unwrap(),
             authenticated
         );
 
@@ -19181,14 +22200,147 @@ mod tests {
             screen_height: 1080,
             ..ClientHelloMsg::default()
         };
-        assert!(validate_client_hello(&mismatched, authenticated).is_err());
+        assert!(validate_client_hello(&mismatched, authenticated, false).is_err());
 
         let odd = ClientHelloMsg {
             screen_width: 3599,
             screen_height: 2338,
             ..ClientHelloMsg::default()
         };
-        assert!(validate_client_hello(&odd, authenticated).is_err());
+        assert!(validate_client_hello(&odd, authenticated, false).is_err());
+        // A Deck that enumerated no display sends the placeholder size.
+        assert_eq!(
+            validate_client_hello(&mismatched, authenticated, true).unwrap(),
+            authenticated
+        );
+    }
+
+    /// A Deck that enumerated no display (a headless Deck, or a Mac whose
+    /// displays are asleep) sends 0x0 and no monitor: the shared
+    /// `RequestedDesktop::HostChoice`. It is served the host's own desktop,
+    /// not refused as "client display 0x0 is below 320x240" (night E D1).
+    #[test]
+    fn a_deck_without_a_display_is_served_the_hosts_own_desktop() {
+        let mut response = display_response("single_primary", Vec::new());
+        response.screen_width = 0;
+        response.screen_height = 0;
+        validate_auth_response(&response).expect("signs in without a display size");
+
+        let host = crate::display::DesktopRect {
+            left: -2560,
+            top: 0,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            adopt_host_desktop(&mut response, host).unwrap(),
+            Some(DisplaySize {
+                width: 2560,
+                height: 1440
+            })
+        );
+        let plan = session_display_plan(&response).unwrap();
+        assert_eq!(
+            plan.monitors[0].request.size,
+            DisplaySize {
+                width: 2560,
+                height: 1440
+            }
+        );
+
+        // The rest of the plan is still checked before sign-in.
+        let mut unknown = display_response("pick", Vec::new());
+        unknown.screen_width = 0;
+        assert!(validate_auth_response(&unknown).is_err());
+        // A host desktop it cannot serve is refused, not served at 0x0.
+        let mut unreadable = display_response("single_primary", Vec::new());
+        unreadable.screen_height = 0;
+        let error = adopt_host_desktop(
+            &mut unreadable,
+            crate::display::DesktopRect {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("enumerated no display"), "{error}");
+    }
+
+    /// The host's desktop was read before an earlier session's journal was
+    /// replayed, at the mode that session's Deck had set; the replay put
+    /// the host's own mode back. The plan serves the restored size.
+    #[test]
+    fn a_host_chosen_size_follows_the_desktop_the_journal_replay_restored() {
+        let mut response = display_response("single_primary", Vec::new());
+        response.screen_width = 0;
+        response.screen_height = 0;
+        let left_by_the_earlier_session = crate::display::DesktopRect {
+            left: 0,
+            top: 0,
+            width: 1280,
+            height: 720,
+        };
+        assert!(
+            adopt_host_desktop(&mut response, left_by_the_earlier_session)
+                .unwrap()
+                .is_some()
+        );
+        let restored = crate::display::DesktopRect {
+            left: 0,
+            top: 0,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            adopt_restored_host_desktop(&mut response, true, restored).unwrap(),
+            Some(DisplaySize {
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert_eq!(
+            session_display_plan(&response).unwrap().monitors[0]
+                .request
+                .size,
+            DisplaySize {
+                width: 2560,
+                height: 1440
+            }
+        );
+
+        // A Deck that named its size keeps it through the replay.
+        let mut named = display_response("single_primary", Vec::new());
+        let asked = (named.screen_width, named.screen_height);
+        assert_eq!(
+            adopt_restored_host_desktop(&mut named, false, restored).unwrap(),
+            None
+        );
+        assert_eq!((named.screen_width, named.screen_height), asked);
+    }
+
+    #[test]
+    fn a_deck_that_names_its_display_keeps_its_size() {
+        let host = crate::display::DesktopRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut legacy = display_response("single_primary", Vec::new());
+        assert_eq!(adopt_host_desktop(&mut legacy, host).unwrap(), None);
+        assert_eq!((legacy.screen_width, legacy.screen_height), (3600, 2338));
+
+        // A zero-sized monitor is not a missing display: still refused.
+        let mut monitor = client_monitor(3600, 2338, true);
+        monitor.width_px = 0;
+        monitor.height_px = 0;
+        let mut zero = display_response("single_primary", vec![monitor]);
+        zero.screen_width = 0;
+        zero.screen_height = 0;
+        assert_eq!(adopt_host_desktop(&mut zero, host).unwrap(), None);
+        assert!(validate_auth_response(&zero).is_err());
     }
 
     #[test]
@@ -19374,6 +22526,7 @@ mod tests {
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         assert_eq!(next_adaptive_nvenc_codec(&config), Some(VideoCodec::H265));
         config.codec = VideoCodec::H265;
@@ -19414,6 +22567,95 @@ mod tests {
         assert!(message.ends_with("within 19750ms"), "{message}");
     }
 
+    /// A Match My Layout request the agent refuses, on attached outputs or
+    /// on the planned providers, reaches the Deck led by its code and is
+    /// recorded once, with the proved account, as
+    /// `validate_multi_monitor_request` / `setup_refused` (as on the Linux
+    /// and macOS Piers), even when the Deck can no longer be told, and even
+    /// when a display id the Deck chose quotes another refusal's code. An
+    /// agent fault is not a refused request and is not recorded.
+    #[tokio::test]
+    async fn a_refused_layout_from_the_agent_is_recorded_once_as_a_refused_setup() {
+        use crate::multi_monitor_gate::{MultiMonitorDegradeReason, ServedTopology};
+        use arcen_outputs::windows_topology::WindowsTopologyError;
+        use arcen_telemetry::session_failure::{classify, CommonFailure};
+        let attached = serve_admitted_topology(ServedTopology::Refused(
+            MultiMonitorDegradeReason::NoInventoryAvailable,
+        ))
+        .unwrap_err();
+        let planned = refused_planned_topology(&MultiMonitorDegradeReason::PlanningFailed(
+            WindowsTopologyError::EmptyInventory,
+        ));
+        assert!(planned
+            .message()
+            .ends_with(": the PC has no monitor to show your displays on"));
+        let deck_named = refused_planned_topology(&MultiMonitorDegradeReason::PlanningFailed(
+            WindowsTopologyError::NoMatchingMode {
+                client_display_id: "a: hdr_not_activated: x".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                offered_refresh_hz: Vec::new(),
+            },
+        ));
+        for refusal in [&attached, &planned, &deck_named] {
+            for deck_reachable in [true, false] {
+                let failure = agent_refusal_message(refusal);
+                let sent = Arc::new(StdMutex::new(Vec::new()));
+                let mut records = Vec::new();
+                let record = |user: Option<&str>, failure| {
+                    records.push((user.map(str::to_owned), failure));
+                };
+                let relayed = if deck_reachable {
+                    let mut deck = RecordingSink(Arc::clone(&sent));
+                    relay_agent_failure(&mut deck, &failure, "artist", record).await
+                } else {
+                    relay_agent_failure(&mut RejectingSink, &failure, "artist", record).await
+                };
+                assert_eq!(
+                    records,
+                    [(
+                        Some("artist".to_owned()),
+                        CommonFailure::MultiMonitorSetupRefused
+                    )],
+                    "{refusal}"
+                );
+                let record = classify(records[0].1);
+                assert_eq!(
+                    (record.stage(), record.reason_class()),
+                    ("validate_multi_monitor_request", "setup_refused")
+                );
+                if !deck_reachable {
+                    assert!(relayed.is_err());
+                    continue;
+                }
+                assert_eq!(relayed.unwrap(), refusal.message());
+                let sent = sent.lock().unwrap();
+                let Message::Text(text) = &sent[0] else {
+                    panic!("expected a text auth result");
+                };
+                let value: serde_json::Value = serde_json::from_str(text).unwrap();
+                let message = value["message"].as_str().unwrap();
+                assert!(message.starts_with("multi_monitor_refused: "), "{message}");
+            }
+        }
+        let fault = serde_json::json!({
+            "type": AGENT_ERROR_TYPE,
+            "message": "probe multi-monitor outputs: multi_monitor_refused: x",
+        });
+        let mut records = Vec::new();
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        relay_agent_failure(
+            &mut RecordingSink(sent),
+            &fault,
+            "artist",
+            |user: Option<&str>, failure| records.push((user.map(str::to_owned), failure)),
+        )
+        .await
+        .unwrap();
+        assert!(records.is_empty());
+    }
+
     #[test]
     fn an_sdr_display_runs_at_the_served_rate_where_an_edid_carries_it() {
         use crate::display::{served_display_refresh_hz, DisplayRequest, DisplaySize};
@@ -19432,6 +22674,95 @@ mod tests {
         request.sdr_stream_fps = 120;
         assert_eq!(request.refresh_for(request.size), Ok(120));
         assert_eq!(request.refresh_for(size(3456, 2234)), Ok(60));
+    }
+
+    /// #744: an SDR 5K display on NVIDIA headless passes the gate the agent
+    /// runs before it replays a journal or reads or creates a display (its
+    /// EDID carries a DisplayID extension, GAP-084; HDR10 keeps the base
+    /// block's limit, `nvapi_headless::describable`); an exact H.264 session
+    /// meets the encoder's codec-size refusal there, as on Linux; a Pier
+    /// showing the layout on its own outputs creates none and is not refused
+    /// here.
+    #[test]
+    fn a_5k_headless_display_is_admitted_or_refused_before_any_display_changes() {
+        use arcen_protocol::messages::{
+            AuthMultiMonitorRequestMsg, ClientDisplayId, MonitorQualityIntentMsg,
+            MultiMonitorCarrierMsg, RequestedMonitorDescriptorMsg, RequestedMonitorTopologyMsg,
+            RotationMsg, SafeAreaPolicyMsg,
+        };
+        use arcen_session::session_setup::MULTI_MONITOR_REFUSED;
+        let mut cfg = crate::parse_args_from(
+            [
+                "--no-config",
+                "--tls-cert",
+                "host.crt",
+                "--tls-key",
+                "host.key",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("args")
+        .config;
+        let monitor =
+            |id: &str, x: i32, (width_px, height_px): (u32, u32)| RequestedMonitorDescriptorMsg {
+                client_display_id: ClientDisplayId::new(id.to_owned()).expect("id"),
+                client_monitor_id: x.unsigned_abs(),
+                x,
+                y: 0,
+                width_px,
+                height_px,
+                logical_width: width_px,
+                logical_height: height_px,
+                scale: 1.0,
+                refresh_hz: 60,
+                rotation: RotationMsg::Degrees0,
+                is_primary: x == 0,
+                name: id.to_owned(),
+                width_mm: 0.0,
+                height_mm: 0.0,
+                vendor: 0,
+                model: 0,
+                serial: 0,
+                edid: String::new(),
+                color: None,
+                safe_area_policy: SafeAreaPolicyMsg::StandardFullscreen,
+                quality_intent: MonitorQualityIntentMsg::HostDefault,
+            };
+        let request = AuthMultiMonitorRequestMsg::new(
+            RequestedMonitorTopologyMsg::new(vec![
+                monitor("primary", 0, (1280, 720)),
+                monitor("5k", 1280, (5120, 2880)),
+            ])
+            .expect("topology"),
+            vec![MultiMonitorCarrierMsg::MuxedReliableStream],
+        )
+        .expect("request");
+        let nvenc = arcen_media::video::EncoderRequest::NativeNvenc;
+
+        cfg.iddcx.enabled = false;
+        cfg.multi_monitor.nvidia_headless_enabled = Some(false);
+        assert!(!cfg.multi_monitor.nvidia_headless_effective());
+        refuse_before_creating_displays(&cfg, nvenc, &request)
+            .expect("the host's own outputs are not created here");
+
+        cfg.multi_monitor.nvidia_headless_enabled = Some(true);
+        assert!(cfg.multi_monitor.nvidia_headless_effective());
+        cfg.codec = VideoCodec::H265;
+        cfg.video_selection = arcen_protocol::messages::VideoSelectionIntent::Exact;
+        assert!(!resolved_display_hdr_intent(&cfg));
+        // An SDR 5K display is described by a DisplayID extension (GAP-084).
+        refuse_before_creating_displays(&cfg, nvenc, &request)
+            .expect("an SDR 5K headless display is created");
+
+        cfg.codec = VideoCodec::H264;
+        let refusal = refuse_before_creating_displays(&cfg, nvenc, &request).unwrap_err();
+        assert_eq!(refusal.code(), MULTI_MONITOR_REFUSED);
+        assert_eq!(
+            refusal.detail(),
+            "multi-monitor resource admission failed: the requested h264 cannot encode a \
+             5120x2880 monitor on NVENC (at most 4096x4096)"
+        );
     }
 
     #[test]
@@ -19609,6 +22940,7 @@ mod tests {
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
 
         assert!(
@@ -19635,6 +22967,98 @@ mod tests {
         assert!(
             request.hdr10,
             "resolved HDR service must upgrade an initially-SDR request to the HDR EDID"
+        );
+    }
+
+    /// A session that encodes in software only tells the Deck why its Auto
+    /// or Speed request is served as Software (#767), without the HDR
+    /// remedy; a session with a hardware encoder, and a Software request,
+    /// name no such reason.
+    #[test]
+    fn a_software_only_session_names_software_encoder_only() {
+        use arcen_media::video::{AcceleratorClass, EncoderBackend, PipelineId};
+        let mut cfg = crate::parse_args_from(
+            [
+                "--no-config",
+                "--tls-cert",
+                "host.crt",
+                "--tls-key",
+                "host.key",
+                "--encoder",
+                "software-h264",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("args")
+        .config;
+        let plan = |backend| {
+            test_media_plan(
+                backend,
+                arcen_media::VideoCodec::H264,
+                arcen_media::ChromaSubsampling::Yuv420,
+                1920,
+                1080,
+                30,
+            )
+        };
+        let software = plan(EncoderBackend::OpenH264);
+        let hardware = plan(EncoderBackend::NativeNvenc);
+        assert!(plans_encode_in_software_only([&software]));
+        for pipeline in [PipelineId::Auto, PipelineId::Speed] {
+            cfg.requested_pipeline = Some(pipeline);
+            let message =
+                served_pipeline_message(&cfg, &software, Some(AcceleratorClass::Software), true);
+            assert_eq!(
+                message.served,
+                arcen_protocol::messages::ServedStreamPipeline::Software,
+                "{pipeline:?}"
+            );
+            assert_eq!(
+                message.reason.as_deref(),
+                Some("software_encoder_only"),
+                "{pipeline:?}"
+            );
+            assert_eq!(message.detail, None, "{pipeline:?}");
+            assert_eq!(
+                multi_monitor_degradation(&cfg, true, None),
+                Some("software_encoder_only"),
+                "{pipeline:?}"
+            );
+        }
+
+        // Several displays, one on a hardware encoder: Software is served,
+        // and each display that fell back names its own reason.
+        assert!(!plans_encode_in_software_only([&software, &hardware]));
+        assert!(!plans_encode_in_software_only(std::iter::empty()));
+        assert_eq!(
+            served_pipeline_message(&cfg, &software, Some(AcceleratorClass::Software), false)
+                .reason,
+            None
+        );
+
+        // Software asked for is served as asked.
+        cfg.requested_pipeline = Some(PipelineId::Software);
+        assert_eq!(
+            served_pipeline_message(&cfg, &software, Some(AcceleratorClass::Software), true).reason,
+            None
+        );
+
+        // NVENC serves Auto with no reason; HDR served as Grading keeps its
+        // own reason and remedy.
+        cfg.requested_pipeline = Some(PipelineId::Auto);
+        assert!(!plans_encode_in_software_only([&hardware]));
+        assert_eq!(
+            served_pipeline_message(&cfg, &hardware, Some(AcceleratorClass::Hardware), false)
+                .reason,
+            None
+        );
+        cfg.hdr_served_as_grading = true;
+        let hdr = served_pipeline_message(&cfg, &hardware, Some(AcceleratorClass::Hardware), false);
+        assert_eq!(hdr.reason.as_deref(), Some("hdr_display_unsupported"));
+        assert_eq!(
+            hdr.detail.as_deref(),
+            Some(arcen_protocol::messages::HDR_DISPLAY_UNSUPPORTED_DETAIL)
         );
     }
 
@@ -19690,6 +23114,7 @@ mod tests {
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -19754,6 +23179,7 @@ mod tests {
             }],
             degradation: None,
             exact_display_limit: None,
+            host_chose_size: false,
         };
         let native_media = test_media_plan(
             arcen_media::video::EncoderBackend::NativeNvenc,
@@ -20115,6 +23541,37 @@ mod tests {
         assert!(pen_hello.usb_hard_v1);
         assert_eq!(
             pen_hello.tablet_mode_capabilities.usb_tablet_bridge,
+            InputCapabilityAvailability::Available
+        );
+
+        // `usb.native_tablet = "disabled"`: the same session offers no
+        // Native tablet, and its pen stays on Tablet support.
+        let disabled_cfg = HostConfig {
+            native_tablet: Some(arcen_session::pier_config::NativeTabletSetting::Disabled),
+            ..mf_cfg.clone()
+        };
+        let disabled_hello = build_server_hello(
+            &disabled_cfg,
+            &report,
+            &plan,
+            &identity,
+            r"C:\logs\arcen-session-agent.log",
+            &native_media,
+            false,
+            true,
+            false,
+        );
+        assert!(!disabled_hello.usb_hard_v1);
+        assert_eq!(
+            disabled_hello.tablet_mode_capabilities.usb_tablet_bridge,
+            InputCapabilityAvailability::Unavailable
+        );
+        assert_eq!(
+            disabled_hello.tablet_mode_capabilities.local_termination,
+            InputCapabilityAvailability::Available
+        );
+        assert_eq!(
+            disabled_hello.input_capabilities.pen,
             InputCapabilityAvailability::Available
         );
     }
@@ -20510,6 +23967,7 @@ mod tests {
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -20763,6 +24221,7 @@ mod tests {
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -21026,7 +24485,7 @@ mod tests {
             .issue_initial(
                 bindings,
                 ReconnectPolicy::new(1).unwrap(),
-                owner,
+                crate::resume::OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([2; 16]),
             )
             .is_ok());
@@ -21063,7 +24522,7 @@ mod tests {
             .issue_initial(
                 bindings,
                 ReconnectPolicy::new(1).unwrap(),
-                owner,
+                crate::resume::OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([2; 16]),
             )
             .is_ok());
@@ -21121,10 +24580,30 @@ mod tests {
         let carry: crate::capenc::RefineCarry = Arc::new(StdMutex::new(
             arcen_protocol::refine::carry::RefineVideoCarry::new(),
         ));
-        carry
-            .lock()
-            .unwrap()
-            .push(0, [vec![FrameType::RefineBarrier as u8, 1]]);
+        carry.lock().unwrap().push(
+            0,
+            [arcen_protocol::refine::RefineBarrier {
+                scope: arcen_protocol::refine::RefineScope {
+                    monitor_id: 0,
+                    topology_generation: 1,
+                    stream_epoch: 1,
+                    generation: std::num::NonZeroU32::new(2).unwrap(),
+                },
+                reason: arcen_protocol::refine::BarrierReason::Recovery,
+                contract: arcen_protocol::refine::RefineContractBytes {
+                    domain: 1,
+                    depth: 10,
+                    transfer: 1,
+                    primaries: 1,
+                    matrix: 0,
+                    range: 1,
+                    chroma: 2,
+                },
+                source_width: 160,
+                source_height: 160,
+            }
+            .encode()],
+        );
         let (lane_tx, lane_rx) = mpsc::channel(2);
         lane_tx
             .send(vec![FrameType::RefineTiles as u8, 9])
@@ -22421,7 +25900,7 @@ mod tests {
         let cleanup_calls = Arc::new(AtomicUsize::new(0));
         let observed_calls = Arc::clone(&cleanup_calls);
 
-        finish_resume_cleanup(&registry, &active_session_id, || async {
+        finish_resume_cleanup(&registry, Some(&active_session_id), || async {
             observed_calls.fetch_add(1, Ordering::AcqRel);
             assert!(!registry.resume_handshake_available().unwrap());
             let (owner, _commands) = mpsc::unbounded_channel();
@@ -22430,7 +25909,7 @@ mod tests {
                     .issue_initial(
                         bindings.clone(),
                         ReconnectPolicy::new(1).unwrap(),
-                        owner,
+                        crate::resume::OwnerMailbox::new(owner),
                         &CorrelationId::from_uuid_v4_bytes([2; 16]),
                     )
                     .unwrap_err(),
@@ -22447,10 +25926,41 @@ mod tests {
             .issue_initial(
                 bindings,
                 ReconnectPolicy::new(1).unwrap(),
-                owner,
+                crate::resume::OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([3; 16]),
             )
             .is_ok());
+    }
+
+    /// A connection that was never issued a grant cleans up its agent and
+    /// leaves the registry alone: it cannot drain a desktop another
+    /// connection registered (#625).
+    #[tokio::test]
+    async fn cleanup_without_a_registration_leaves_the_registry_alone() {
+        let (registry, bindings, registration) = registered_windows_resume();
+        registry.mark_detached(&registration).unwrap();
+        let cleanup_calls = AtomicUsize::new(0);
+
+        finish_resume_cleanup(&registry, None, || async {
+            cleanup_calls.fetch_add(1, Ordering::AcqRel);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(cleanup_calls.load(Ordering::Acquire), 1);
+        assert!(registry.resume_handshake_available().unwrap());
+        let (owner, _commands) = mpsc::unbounded_channel();
+        assert_eq!(
+            registry
+                .issue_initial(
+                    bindings,
+                    ReconnectPolicy::new(1).unwrap(),
+                    crate::resume::OwnerMailbox::new(owner),
+                    &CorrelationId::from_uuid_v4_bytes([2; 16]),
+                )
+                .unwrap_err(),
+            crate::resume::ResumeRegistryError::Busy
+        );
     }
 
     #[tokio::test]
@@ -22483,237 +25993,6 @@ mod tests {
 
     mod color_negotiation {
         use super::*;
-        use crate::ColorPolicy;
-        use arcen_media::video::{cap_bit_depth_to_client, resolve_client_color_request};
-
-        /// An elevated ceiling distinct on every axis from the conservative
-        /// baseline, so a test asserting "the ceiling was served" cannot be
-        /// confused with "the baseline was served".
-        fn elevated_ceiling() -> ColorCeiling {
-            ColorCeiling {
-                bit_depth: BitDepth::Ten,
-                color_range: ColorRange::Full,
-                color_matrix: ColorMatrix::Bt2020Ncl,
-            }
-        }
-
-        /// A client that claims every decode capability, so tests about
-        /// policy precedence are not incidentally also testing the
-        /// capability cross-check.
-        fn permissive_client() -> ClientColorRequest {
-            ClientColorRequest {
-                bit_depth: None,
-                color_range: None,
-                color_matrix: None,
-                supports_main10: true,
-                supports_main12: true,
-                supports_full_range: true,
-                supports_identity_matrix: true,
-            }
-        }
-
-        #[test]
-        fn always_on_forces_the_ceiling_regardless_of_a_lesser_client_request() {
-            let request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Eight),
-                color_range: Some(ColorRange::Limited),
-                color_matrix: Some(ColorMatrix::Bt709),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), request),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
-            );
-        }
-
-        #[test]
-        fn always_off_forces_the_conservative_baseline_regardless_of_a_greater_client_request() {
-            let request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Twelve),
-                color_range: Some(ColorRange::Full),
-                color_matrix: Some(ColorMatrix::Bt2020Ncl),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOff, elevated_ceiling(), request),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-        }
-
-        #[test]
-        fn default_on_defaults_to_the_ceiling_but_honours_an_explicit_lesser_request() {
-            let no_request = permissive_client();
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOn,
-                    elevated_ceiling(),
-                    no_request
-                ),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
-            );
-            let explicit_request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Eight),
-                color_range: Some(ColorRange::Limited),
-                color_matrix: Some(ColorMatrix::Bt601),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOn,
-                    elevated_ceiling(),
-                    explicit_request
-                ),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt601)
-            );
-        }
-
-        #[test]
-        fn default_off_defaults_conservative_but_lets_a_client_negotiate_up_to_the_ceiling() {
-            let no_request = permissive_client();
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOff,
-                    elevated_ceiling(),
-                    no_request
-                ),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-            let explicit_request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Ten),
-                color_range: Some(ColorRange::Full),
-                color_matrix: Some(ColorMatrix::Bt2020Ncl),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOff,
-                    elevated_ceiling(),
-                    explicit_request
-                ),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
-            );
-        }
-
-        #[test]
-        fn client_capability_cross_check_overrides_every_policy_including_always_on() {
-            // `AlwaysOn` would otherwise force the ten-bit/full-range
-            // ceiling, but a client that never claimed either capability in
-            // `client_hello` must not receive them regardless of policy: the
-            // cross-check is an absolute ceiling, not one more policy input.
-            let request = ClientColorRequest {
-                bit_depth: None,
-                color_range: None,
-                color_matrix: None,
-                supports_main10: false,
-                supports_main12: false,
-                supports_full_range: false,
-                supports_identity_matrix: false,
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), request),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt2020Ncl)
-            );
-        }
-
-        #[test]
-        fn bit_depth_cap_steps_down_one_level_at_a_time_rather_than_collapsing_to_eight() {
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Twelve, true, false),
-                BitDepth::Ten,
-                "no twelve-bit support but ten-bit support must land on ten, not eight"
-            );
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Twelve, false, false),
-                BitDepth::Eight
-            );
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Twelve, true, true),
-                BitDepth::Twelve
-            );
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Ten, false, true),
-                BitDepth::Eight,
-                "supports_main12 alone cannot license ten-bit"
-            );
-        }
-
-        #[test]
-        fn client_capability_cross_check_caps_full_range_and_identity_matrix() {
-            let ceiling = ColorCeiling {
-                bit_depth: BitDepth::Eight,
-                color_range: ColorRange::Full,
-                color_matrix: ColorMatrix::Identity,
-            };
-            let request = ClientColorRequest {
-                bit_depth: None,
-                color_range: None,
-                color_matrix: None,
-                supports_main10: true,
-                supports_main12: true,
-                supports_full_range: false,
-                supports_identity_matrix: false,
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, ceiling, request),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-        }
-
-        #[test]
-        fn unrecognised_token_is_modelled_as_no_preference_and_still_obeys_policy() {
-            // The caller maps an unparsable `quality_settings` token to
-            // `None` (after logging it distinctly) rather than a silent
-            // hardcoded default -- `None` must still flow through the same
-            // policy precedence as a genuinely absent field, not bypass it.
-            let unparsed = ClientColorRequest {
-                bit_depth: None, // stands in for `BitDepth::from_token("garbled")`
-                color_range: None,
-                color_matrix: None,
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), unparsed),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl),
-                "always-on must still force its ceiling for an unrecognised token"
-            );
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::DefaultOff, elevated_ceiling(), unparsed),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709),
-                "default-off must still fall back to the conservative baseline"
-            );
-        }
-
-        #[test]
-        fn client_with_only_wire_default_colour_fields_reproduces_todays_behaviour() {
-            // A client sending exactly the wire defaults (`"8"`/`"limited"`/
-            // `"bt709"` -- what every client that predates this feature
-            // sends) against an untouched host configuration (`DefaultOff`,
-            // and a ceiling that is itself already the conservative
-            // baseline) must resolve to exactly the pre-existing behaviour.
-            let untouched_ceiling = ColorCeiling {
-                bit_depth: BitDepth::Eight,
-                color_range: ColorRange::Limited,
-                color_matrix: ColorMatrix::Bt709,
-            };
-            let wire_default_request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Eight),
-                color_range: Some(ColorRange::Limited),
-                color_matrix: Some(ColorMatrix::Bt709),
-                supports_main10: false,
-                supports_main12: false,
-                supports_full_range: false,
-                supports_identity_matrix: false,
-            };
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOff,
-                    untouched_ceiling,
-                    wire_default_request
-                ),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-        }
-
         #[test]
         fn identity_matrix_below_444_is_rejected_as_incoherent() {
             let plan = test_media_plan(
@@ -23042,8 +26321,8 @@ mod lane_relay_tests {
         .unwrap();
         let (pier, pier_control) = accept.await.unwrap();
         let mut socket =
-            crate::resume::DirectSessionSocket::quic(SessionLaneSocket::new(pier, pier_control));
-        let lanes = socket.lanes();
+            crate::resume::direct_session_socket(SessionLaneSocket::new(pier, pier_control));
+        let lanes = Some(socket.lanes().clone());
 
         let (broker_end, agent_end) = tokio::io::duplex(64 * 1024);
         let mut agent = WebSocketStream::from_raw_socket(agent_end, Role::Server, None).await;
@@ -24000,5 +27279,94 @@ mod read_outputs_within_tests {
         });
         assert!(matches!(read, Err(OutputInventoryError::NoOutputs(_))));
         assert_eq!(reads, 1);
+    }
+}
+
+#[cfg(test)]
+mod clipboard_check_tests {
+    use super::*;
+
+    /// #716: a Deck's image is only admitted on the session loop; the PNG
+    /// decode, and the bitmap the clipboard thread writes, come from the
+    /// session's clipboard checker. On main the loop decoded it itself
+    /// (`ClipboardItem::checked`), and the clipboard thread decoded it
+    /// again while it held the clipboard open.
+    #[tokio::test]
+    async fn a_deck_image_is_decoded_on_the_checker_not_the_session_loop() {
+        use arcen_media::clipboard::{
+            ClipboardContent, ClipboardDirection, ClipboardDirections, ClipboardPolicy,
+            ClipboardRequest,
+        };
+        use arcen_protocol::clipboard::{ClipboardTransfer, ClipboardWireMessage};
+        let negotiation = ClipboardNegotiation::resolve(
+            ClipboardPolicy::new(ClipboardDirection::Both, ClipboardContent::All, 1024 * 1024)
+                .unwrap(),
+            true,
+            ClipboardRequest {
+                protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
+                text: ClipboardDirections::both(),
+                image: ClipboardDirections::both(),
+            },
+        )
+        .unwrap();
+        let checker = ClipboardChecker::start().unwrap();
+        let deliver = |sequence: u64, bytes: Vec<u8>| {
+            let mut reassembler =
+                arcen_protocol::clipboard::ClipboardReassembler::new(1024 * 1024).unwrap();
+            let mut cursor = ClipboardTransfer::new(
+                sequence,
+                arcen_protocol::messages::ClipboardContentKind::ImagePng,
+                bytes,
+            )
+            .unwrap()
+            .into_cursor();
+            let mut admitted = None;
+            while let Some(message) = cursor.next_message() {
+                match message.unwrap() {
+                    ClipboardWireMessage::Offer(offer) => reassembler.begin(offer).unwrap(),
+                    ClipboardWireMessage::Chunk(chunk) => {
+                        admitted = handle_clipboard_chunk(
+                            &chunk,
+                            Some(negotiation),
+                            Some(&mut reassembler),
+                        );
+                    }
+                }
+            }
+            let admitted = admitted.expect("admitted on the loop, not decoded there");
+            assert_eq!(admitted.sequence(), sequence);
+            assert!(checker.submit(admitted));
+        };
+        deliver(9, b"not a png at all".to_vec());
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            next_checked_clipboard(Some(&checker)),
+        )
+        .await
+        .expect("checked")
+        .map(|prepared| prepared.item().sequence())
+        .expect_err("a malformed PNG is refused by the checker");
+        assert_eq!((refused.sequence, refused.error.token()), (9, "malformed"));
+
+        // A 1x1 RGBA PNG.
+        let png = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f, 0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47,
+            0xba, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        deliver(10, png);
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(10),
+            next_checked_clipboard(Some(&checker)),
+        )
+        .await
+        .expect("checked")
+        .expect("a valid PNG is checked");
+        assert_eq!(prepared.item().sequence(), 10);
+        // The bitmap the clipboard thread writes: a 124-byte BITMAPV5HEADER
+        // and one BGRA pixel, made before the clipboard is opened.
+        assert_eq!(prepared.dib().map(<[u8]>::len), Some(124 + 4));
     }
 }

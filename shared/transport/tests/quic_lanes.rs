@@ -351,6 +351,20 @@ const CONTROL: u8 = 0x43;
 const MIC: u8 = 0x4D;
 const BULK: u8 = 0x42;
 
+/// The lanes are streams only: neither end advertises DATAGRAM support, so
+/// no peer can queue datagrams that nothing reads (#799 R1-10).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lane_carrier_offers_no_datagrams() {
+    let pair = pair(Duration::from_secs(2)).await;
+    assert_eq!(pair.pier_connection.max_datagram_size(), None);
+    assert_eq!(pair.deck_connection.max_datagram_size(), None);
+    assert!(
+        pair.deck_connection
+            .send_datagram(Bytes::from_static(b"unread"))
+            .is_err()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn video_without_stream_credit_does_not_block_audio_input_or_control() {
     let pair = pair(Duration::from_secs(2)).await;

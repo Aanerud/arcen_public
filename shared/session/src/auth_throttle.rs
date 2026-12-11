@@ -20,7 +20,7 @@
 //! Every Pier answers a throttled sign-in with [`THROTTLED_MESSAGE`] and
 //! without checking the password.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -29,6 +29,23 @@ use std::time::{Duration, Instant};
 /// nothing about the credential, which was not checked.
 pub const THROTTLED_MESSAGE: &str =
     "too many failed sign-ins; wait a few minutes before trying again";
+
+/// The longest account name, in bytes, any Pier checks or remembers. A
+/// longer name is refused before the throttle or the password check
+/// ([`account_name_admissible`]); no account database has one.
+pub const MAX_ACCOUNT_NAME_BYTES: usize = 256;
+
+/// Whether a Deck's account name may be checked: not empty and at most
+/// [`MAX_ACCOUNT_NAME_BYTES`]. A longer one is refused, never truncated:
+/// a truncated name could check another account than the one typed.
+#[must_use]
+pub const fn account_name_admissible(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_ACCOUNT_NAME_BYTES
+}
+
+/// The one key every account name longer than [`MAX_ACCOUNT_NAME_BYTES`]
+/// counts against. It holds a NUL, which a folded name never does.
+const OVERSIZED_ACCOUNT: &str = "\0oversized";
 
 /// How strict the back-off is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +105,15 @@ impl ThrottleKey {
     ///
     /// The name ends at its first NUL, as it does for the C APIs that check
     /// it, so `bob\0anything` is `bob` here too.
+    ///
+    /// A name longer than [`MAX_ACCOUNT_NAME_BYTES`] is not folded or kept:
+    /// every such name counts against one shared key, so whatever a caller
+    /// passes, a remembered key is never longer than that bound.
     #[must_use]
     pub fn account(name: &str) -> Self {
+        if name.len() > MAX_ACCOUNT_NAME_BYTES {
+            return Self::Account(OVERSIZED_ACCOUNT.to_owned());
+        }
         let name = name.split('\0').next().unwrap_or_default().trim();
         let name = name.rsplit_once('\\').map_or(name, |(_, user)| user);
         let name = name.split_once('@').map_or(name, |(user, _)| user);
@@ -125,14 +149,40 @@ struct Entry {
     failures: u32,
     last_failure: Duration,
     blocked_until: Duration,
+    /// Tells apart entries with equal times in the indexes below.
+    serial: u64,
+}
+
+impl Entry {
+    /// When the entry is forgotten: a while after its last failure, and
+    /// never while it is backing off.
+    fn expires_at(&self, forget_after: Duration) -> Duration {
+        self.last_failure
+            .saturating_add(forget_after)
+            .max(self.blocked_until)
+    }
 }
 
 /// Failure history, keyed by source and by account.
+///
+/// Every remembered key is in two ordered indexes beside the table: by
+/// expiry, and either by the end of its back-off (while it is backing off)
+/// or by its last failure (once it is not). Forgetting stale keys, counting
+/// the places a new key may take and choosing the key to evict then take
+/// work in proportion to what changes, not to how many keys are remembered,
+/// so a table full of recent failures does not lengthen the lock every
+/// sign-in takes (#799 R1-14).
 #[derive(Debug, Clone, Default)]
 pub struct AuthThrottle {
     policy: AuthThrottlePolicy,
     entries: HashMap<ThrottleKey, Entry>,
     in_flight: HashMap<ThrottleKey, u32>,
+    by_expiry: BTreeMap<(Duration, u64), ThrottleKey>,
+    backing_off: BTreeMap<(Duration, u64), ThrottleKey>,
+    evictable: BTreeMap<(Duration, u64), ThrottleKey>,
+    /// The latest time the indexes were brought up to.
+    swept_to: Duration,
+    next_serial: u64,
 }
 
 impl AuthThrottle {
@@ -141,8 +191,7 @@ impl AuthThrottle {
     pub fn new(policy: AuthThrottlePolicy) -> Self {
         Self {
             policy,
-            entries: HashMap::new(),
-            in_flight: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -206,7 +255,7 @@ impl AuthThrottle {
     /// Whether a failure against every one of `keys` could be recorded now:
     /// each is already remembered, or there is a free place or one held by
     /// a key that is not backing off.
-    fn has_room_for(&self, keys: &[ThrottleKey], now: Duration) -> bool {
+    fn has_room_for(&mut self, keys: &[ThrottleKey], now: Duration) -> bool {
         let new_keys = keys
             .iter()
             .filter(|key| !self.entries.contains_key(*key))
@@ -215,14 +264,10 @@ impl AuthThrottle {
             return true;
         }
         let free = self.policy.max_keys.saturating_sub(self.entries.len());
-        free >= new_keys
-            || free
-                + self
-                    .entries
-                    .values()
-                    .filter(|entry| entry.blocked_until <= now)
-                    .count()
-                >= new_keys
+        free >= new_keys || {
+            self.sweep(now);
+            free + self.evictable.len() >= new_keys
+        }
     }
 
     /// Records a failed attempt against every key.
@@ -239,10 +284,14 @@ impl AuthThrottle {
             {
                 continue;
             }
-            let entry = self.entries.entry(key.clone()).or_insert(Entry {
-                failures: 0,
-                last_failure: now,
-                blocked_until: Duration::ZERO,
+            let mut entry = self.unindex(key).unwrap_or_else(|| {
+                self.next_serial = self.next_serial.wrapping_add(1);
+                Entry {
+                    failures: 0,
+                    last_failure: now,
+                    blocked_until: Duration::ZERO,
+                    serial: self.next_serial,
+                }
             });
             entry.failures = entry.failures.saturating_add(1);
             entry.last_failure = now;
@@ -256,33 +305,88 @@ impl AuthThrottle {
                     .min(self.policy.max_delay);
                 entry.blocked_until = now.saturating_add(delay);
             }
+            self.index(key.clone(), entry);
         }
     }
 
     /// Clears the history of every key after a successful sign-in.
     pub fn record_success(&mut self, keys: &[ThrottleKey]) {
         for key in keys {
-            self.entries.remove(key);
+            self.unindex(key);
+        }
+    }
+
+    /// Remembers `entry` for `key` in the table and its indexes.
+    fn index(&mut self, key: ThrottleKey, entry: Entry) {
+        let serial = entry.serial;
+        self.by_expiry.insert(
+            (entry.expires_at(self.policy.forget_after), serial),
+            key.clone(),
+        );
+        if entry.blocked_until > self.swept_to {
+            self.backing_off
+                .insert((entry.blocked_until, serial), key.clone());
+        } else {
+            self.evictable
+                .insert((entry.last_failure, serial), key.clone());
+        }
+        self.entries.insert(key, entry);
+    }
+
+    /// Forgets `key`, from the table and its indexes; returns what was
+    /// remembered.
+    fn unindex(&mut self, key: &ThrottleKey) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        let serial = entry.serial;
+        self.by_expiry
+            .remove(&(entry.expires_at(self.policy.forget_after), serial));
+        if self
+            .backing_off
+            .remove(&(entry.blocked_until, serial))
+            .is_none()
+        {
+            self.evictable.remove(&(entry.last_failure, serial));
+        }
+        Some(entry)
+    }
+
+    /// Brings the indexes up to `now`: keys whose back-off has ended become
+    /// evictable. Each key moves at most once per recorded failure.
+    fn sweep(&mut self, now: Duration) {
+        if now <= self.swept_to {
+            return;
+        }
+        self.swept_to = now;
+        while let Some(entry) = self.backing_off.first_entry() {
+            if entry.key().0 > now {
+                break;
+            }
+            let ((_, serial), key) = entry.remove_entry();
+            if let Some(entry) = self.entries.get(&key) {
+                self.evictable.insert((entry.last_failure, serial), key);
+            }
         }
     }
 
     fn forget_stale(&mut self, now: Duration) {
-        let forget_after = self.policy.forget_after;
-        self.entries.retain(|_, entry| {
-            now.saturating_sub(entry.last_failure) < forget_after || entry.blocked_until > now
-        });
+        self.sweep(now);
+        while let Some(entry) = self.by_expiry.first_entry() {
+            if entry.key().0 > now {
+                break;
+            }
+            let key = entry.remove();
+            self.unindex(&key);
+        }
     }
 
     /// Forgets the key with the oldest failure among those not backing off.
     /// Returns whether one was forgotten.
     fn evict_oldest_unblocked(&mut self, now: Duration) -> bool {
-        let oldest = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.blocked_until <= now)
-            .min_by_key(|(_, entry)| entry.last_failure)
-            .map(|(key, _)| key.clone());
-        oldest.is_some_and(|key| self.entries.remove(&key).is_some())
+        self.sweep(now);
+        let Some((_, key)) = self.evictable.pop_first() else {
+            return false;
+        };
+        self.unindex(&key).is_some()
     }
 }
 
@@ -532,6 +636,29 @@ mod tests {
         assert_ne!(ThrottleKey::account("alice"), bob);
     }
 
+    /// However long a name a caller passes, the key remembered for it is
+    /// bounded: every name past the limit shares one key, which a real name
+    /// never equals. A name at the limit is its own key.
+    #[test]
+    fn an_account_key_is_bounded_whatever_the_caller_passes() {
+        let key_len = |key: &ThrottleKey| match key {
+            ThrottleKey::Account(name) | ThrottleKey::Source(name) => name.len(),
+        };
+        let huge = "a".repeat(1 << 20);
+        let other = "b".repeat(MAX_ACCOUNT_NAME_BYTES + 1);
+        assert!(key_len(&ThrottleKey::account(&huge)) <= MAX_ACCOUNT_NAME_BYTES);
+        assert_eq!(ThrottleKey::account(&huge), ThrottleKey::account(&other));
+        let longest = "c".repeat(MAX_ACCOUNT_NAME_BYTES);
+        assert_eq!(
+            ThrottleKey::account(&longest),
+            ThrottleKey::Account(longest.clone())
+        );
+        assert_ne!(ThrottleKey::account(&longest), ThrottleKey::account(&huge));
+        assert!(account_name_admissible(&longest));
+        assert!(!account_name_admissible(&other));
+        assert!(!account_name_admissible(""));
+    }
+
     #[test]
     fn sources_are_keyed_by_address_and_ipv6_by_its_64() {
         let v4: IpAddr = "203.0.113.9".parse().expect("v4");
@@ -685,6 +812,154 @@ mod tests {
         assert!(!full.entries.contains_key(&fresh[0]));
         // Once the waits have passed the places are free again.
         assert_eq!(full.begin_check(&fresh, at(3)), Ok(()));
+    }
+
+    /// The table as a plain scan decides it: what the indexes must agree
+    /// with. Ties in the oldest failure go to the key remembered first.
+    #[derive(Default)]
+    struct ScanModel {
+        entries: HashMap<ThrottleKey, (Entry, u64)>,
+        created: u64,
+    }
+
+    impl ScanModel {
+        fn forget_stale(&mut self, policy: &AuthThrottlePolicy, now: Duration) {
+            self.entries.retain(|_, (entry, _)| {
+                now.saturating_sub(entry.last_failure) < policy.forget_after
+                    || entry.blocked_until > now
+            });
+        }
+
+        fn has_room_for(
+            &self,
+            policy: &AuthThrottlePolicy,
+            keys: &[ThrottleKey],
+            now: Duration,
+        ) -> bool {
+            let new_keys = keys
+                .iter()
+                .filter(|key| !self.entries.contains_key(*key))
+                .count();
+            let free = policy.max_keys.saturating_sub(self.entries.len());
+            new_keys == 0
+                || free
+                    + self
+                        .entries
+                        .values()
+                        .filter(|(entry, _)| entry.blocked_until <= now)
+                        .count()
+                    >= new_keys
+        }
+
+        fn record_failure(
+            &mut self,
+            policy: &AuthThrottlePolicy,
+            keys: &[ThrottleKey],
+            now: Duration,
+        ) {
+            self.forget_stale(policy, now);
+            for key in keys {
+                if !self.entries.contains_key(key) && self.entries.len() >= policy.max_keys {
+                    let oldest = self
+                        .entries
+                        .iter()
+                        .filter(|(_, (entry, _))| entry.blocked_until <= now)
+                        .min_by_key(|(_, (entry, created))| (entry.last_failure, *created))
+                        .map(|(key, _)| key.clone());
+                    let Some(oldest) = oldest else { continue };
+                    self.entries.remove(&oldest);
+                }
+                self.created += 1;
+                let created = self.created;
+                let (entry, _) = self.entries.entry(key.clone()).or_insert((
+                    Entry {
+                        failures: 0,
+                        last_failure: now,
+                        blocked_until: Duration::ZERO,
+                        serial: 0,
+                    },
+                    created,
+                ));
+                entry.failures += 1;
+                entry.last_failure = now;
+                let over = entry.failures.saturating_sub(policy.free_failures);
+                if over > 0 {
+                    let delay = policy
+                        .base_delay
+                        .saturating_mul(1_u32 << (over - 1).min(16))
+                        .min(policy.max_delay);
+                    entry.blocked_until = now + delay;
+                }
+            }
+        }
+    }
+
+    /// The indexed table decides exactly as a scan of every key would, over
+    /// a long mixed run that fills it, backs keys off and lets them expire
+    /// (#799 R1-14).
+    #[test]
+    fn the_indexed_table_decides_as_a_full_scan_would() {
+        let policy = AuthThrottlePolicy {
+            max_keys: 6,
+            forget_after: Duration::from_secs(40),
+            ..AuthThrottlePolicy::default()
+        };
+        let mut throttle = AuthThrottle::new(policy);
+        let mut model = ScanModel::default();
+        let names: Vec<ThrottleKey> = (0..10)
+            .map(|index| ThrottleKey::account(&format!("n{index}")))
+            .collect();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut now = Duration::ZERO;
+        for _ in 0..20_000 {
+            now += Duration::from_millis(next() % 3_000);
+            let first = &names[usize::try_from(next() % 10).unwrap()];
+            let second = &names[usize::try_from(next() % 10).unwrap()];
+            let keys = [first.clone(), second.clone()];
+            match next() % 4 {
+                0 => {
+                    let backing_off = throttle.retry_after(&keys, now).is_some();
+                    let admitted = throttle.begin_check(&keys, now);
+                    if !backing_off {
+                        model.forget_stale(&policy, now);
+                        let expected = model.has_room_for(&policy, &keys, now);
+                        assert_eq!(admitted.is_ok(), expected, "admission at {now:?}");
+                    }
+                    if admitted.is_ok() {
+                        throttle.end_check(&keys);
+                    }
+                }
+                1 => {
+                    for key in &keys {
+                        model.entries.remove(key);
+                    }
+                    throttle.record_success(&keys);
+                }
+                _ => {
+                    model.record_failure(&policy, &keys, now);
+                    throttle.record_failure(&keys, now);
+                }
+            }
+            assert_eq!(throttle.entries.len(), model.entries.len());
+            assert_eq!(throttle.by_expiry.len(), throttle.entries.len());
+            assert_eq!(
+                throttle.backing_off.len() + throttle.evictable.len(),
+                throttle.entries.len()
+            );
+            for key in &names {
+                assert_eq!(
+                    throttle.entries.get(key).map(|entry| entry.blocked_until),
+                    model.entries.get(key).map(|(entry, _)| entry.blocked_until),
+                    "{key:?} at {now:?}"
+                );
+            }
+        }
     }
 
     #[test]

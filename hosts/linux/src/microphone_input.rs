@@ -13,19 +13,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use arcen_media::audio::microphone_ingress::{
+    FrameError, IngressEvent, MicIngress, SinkError, SinkFault, SinkWrite, StopCause, TickError,
+};
 use arcen_media::audio::ResolvedMicrophoneStream;
 #[cfg(any(test, target_os = "linux"))]
 use arcen_media::audio::MICROPHONE_STATS_INTERVAL;
 #[cfg(target_os = "linux")]
-use arcen_media::audio::{
-    AudioBitrateTier, MicrophoneDecoder, MicrophoneIngestOutcome, MicrophoneStatsTracker,
-    MICROPHONE_V1_FRAME_SAMPLES,
-};
+use arcen_media::audio::{AudioBitrateTier, MicrophoneIngestOutcome, MICROPHONE_V1_FRAME_SAMPLES};
 use arcen_media::audio::{
     MicrophoneStats, MICROPHONE_JITTER_MAX_FRAMES, MICROPHONE_JITTER_TARGET_FRAMES,
 };
-#[cfg(target_os = "linux")]
-use arcen_protocol::decode_microphone_frame;
 use arcen_protocol::AudioCodec;
 use arcen_telemetry::CorrelationId;
 use serde::{Deserialize, Serialize};
@@ -693,12 +692,12 @@ async fn spawn_inner(
             return Err(format!("microphone agent stderr unavailable ({outcome:?})"));
         }
     };
+    // The agent runs as the session's user: its lines are counted, each
+    // read with a bound (#713 R3-06).
     let stderr = tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(stderr_pipe).lines();
         let mut line_count = 0u64;
-        while let Ok(Some(line)) = lines.next_line().await {
+        crate::bounded_io::for_each_bounded_line(stderr_pipe, |_line| {
             line_count = line_count.saturating_add(1);
-            drop(line);
             if line_count == 1 || line_count.is_multiple_of(100) {
                 tracing::debug!(
                     target: crate::logging::target::AUDIO,
@@ -707,7 +706,8 @@ async fn spawn_inner(
                     "Linux microphone helper emitted diagnostics"
                 );
             }
-        }
+        })
+        .await;
     });
     let mut stdout = tokio::io::BufReader::new(stdout);
     let mut line = Vec::new();
@@ -1199,8 +1199,8 @@ async fn run_linux_child(args: &[String]) -> Result<(), String> {
         generation,
         reason: arcen_protocol::messages::MicrophoneStreamReason::Enabled,
     };
-    let mut decoder = match MicrophoneDecoder::new(stream) {
-        Ok(decoder) => decoder,
+    let mut ingress = match MicIngress::start_bound(generation, stream) {
+        Ok(ingress) => ingress,
         Err(_) => {
             drop(fifo);
             let error = "initialize microphone decoder".to_string();
@@ -1214,7 +1214,7 @@ async fn run_linux_child(args: &[String]) -> Result<(), String> {
     let input = match open_nonblocking_stdin() {
         Ok(input) => input,
         Err(error) => {
-            decoder.clear();
+            let _ = ingress.begin_stop();
             drop(fifo);
             let cleanup = lease.restore().await;
             return Err(match cleanup {
@@ -1234,7 +1234,7 @@ async fn run_linux_child(args: &[String]) -> Result<(), String> {
     );
     use std::io::Write;
     if let Err(error) = std::io::stdout().flush() {
-        decoder.clear();
+        let _ = ingress.begin_stop();
         drop(fifo);
         let ready_error = format!("flush microphone readiness: {error}");
         let cleanup = lease.restore().await;
@@ -1246,18 +1246,16 @@ async fn run_linux_child(args: &[String]) -> Result<(), String> {
     let (helper_telemetry, helper_telemetry_rx) =
         mpsc::channel::<HelperTelemetry>(HELPER_TELEMETRY_QUEUE_DEPTH);
     let mut helper_telemetry_writer = tokio::spawn(write_helper_telemetry(helper_telemetry_rx));
-    let mut stats = MicrophoneStatsTracker::default();
     if !try_emit_helper_telemetry(
         &helper_telemetry,
         HelperTelemetry::SourceReady { codec, generation },
     ) {
-        stats.record_telemetry_drops(1);
+        ingress.record_telemetry_drops(1);
     }
 
     let (frames, mut receiver) = mpsc::channel::<FramedMicrophonePacket>(FRAME_QUEUE_DEPTH);
     let reader = tokio::spawn(read_framed_nonblocking_input(input, frames));
     let mut fifo = fifo;
-    let mut output = [0i16; MICROPHONE_V1_FRAME_SAMPLES];
     let mut bytes = [0u8; MICROPHONE_V1_FRAME_SAMPLES * 2];
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     let mut stats_tick = tokio::time::interval(MICROPHONE_STATS_INTERVAL);
@@ -1273,132 +1271,102 @@ async fn run_linux_child(args: &[String]) -> Result<(), String> {
         tokio::select! {
             frame = receiver.recv() => {
                 let Some(frame) = frame else { break Ok(()); };
-                stats.record_received(frame.as_slice().len());
-                match decode_microphone_frame(frame.as_slice()) {
-                    Ok((header, payload)) => match decoder.ingest(header, payload) {
-                        Ok(MicrophoneIngestOutcome::Reset) => {
-                            stats.record_ingest(MicrophoneIngestOutcome::RejectedDiscontinuity, 0);
-                            if let Some(suppressed) = sequence_rejection_log.observe() {
-                                if !try_emit_helper_telemetry(
-                                    &helper_telemetry,
-                                    HelperTelemetry::FrameRejected {
-                                        class: HelperRejectionClass::Sequence,
-                                        generation,
-                                        suppressed_since_last: suppressed,
-                                    },
-                                ) {
-                                    stats.record_telemetry_drops(1);
-                                }
-                            }
-                            break Err("microphone ordering discontinuity".to_string());
+                // A discontinuity stops this microphone without decoding the
+                // frame; every count is the shared receiver's.
+                let rejection = match ingress.ingest_strict(frame.as_slice()) {
+                    Ok(IngressEvent::Stop(StopCause::Discontinuity)) => {
+                        Some((HelperRejectionClass::Sequence, true))
+                    }
+                    Ok(IngressEvent::Observed(MicrophoneIngestOutcome::DroppedWrongGeneration)) => {
+                        Some((HelperRejectionClass::Sequence, false))
+                    }
+                    Ok(IngressEvent::Observed(_)) => None,
+                    Err(FrameError::Decode(_)) => Some((HelperRejectionClass::Decode, false)),
+                    Err(FrameError::Malformed) => Some((HelperRejectionClass::Protocol, false)),
+                    Err(FrameError::Closed) => break Ok(()),
+                };
+                if let Some((class, terminal)) = rejection {
+                    let log = match class {
+                        HelperRejectionClass::Sequence => &mut sequence_rejection_log,
+                        HelperRejectionClass::Decode => &mut decode_rejection_log,
+                        HelperRejectionClass::Protocol => &mut protocol_rejection_log,
+                    };
+                    if let Some(suppressed) = log.observe() {
+                        if !try_emit_helper_telemetry(
+                            &helper_telemetry,
+                            HelperTelemetry::FrameRejected {
+                                class,
+                                generation,
+                                suppressed_since_last: suppressed,
+                            },
+                        ) {
+                            ingress.record_telemetry_drops(1);
                         }
-                        Ok(outcome) => {
-                            stats.record_ingest(outcome, frame.as_slice().len());
-                            if matches!(
-                                outcome,
-                                MicrophoneIngestOutcome::DroppedWrongGeneration
-                            ) {
-                                if let Some(suppressed) = sequence_rejection_log.observe() {
-                                    if !try_emit_helper_telemetry(
-                                        &helper_telemetry,
-                                        HelperTelemetry::FrameRejected {
-                                            class: HelperRejectionClass::Sequence,
-                                            generation,
-                                            suppressed_since_last: suppressed,
-                                        },
-                                    ) {
-                                        stats.record_telemetry_drops(1);
-                                    }
-                                }
-                            }
-                        }
-                        Err(_error) => {
-                            stats.record_decoder_error();
-                            if let Some(suppressed) = decode_rejection_log.observe() {
-                                if !try_emit_helper_telemetry(
-                                    &helper_telemetry,
-                                    HelperTelemetry::FrameRejected {
-                                        class: HelperRejectionClass::Decode,
-                                        generation,
-                                        suppressed_since_last: suppressed,
-                                    },
-                                ) {
-                                    stats.record_telemetry_drops(1);
-                                }
-                            }
-                        }
-                    },
-                    Err(_) => {
-                        stats.record_decoder_error();
-                        if let Some(suppressed) = protocol_rejection_log.observe() {
-                            if !try_emit_helper_telemetry(
-                                &helper_telemetry,
-                                HelperTelemetry::FrameRejected {
-                                    class: HelperRejectionClass::Protocol,
-                                    generation,
-                                    suppressed_since_last: suppressed,
-                                },
-                            ) {
-                                stats.record_telemetry_drops(1);
-                            }
-                        }
+                    }
+                    if terminal {
+                        break Err("microphone ordering discontinuity".to_string());
                     }
                 }
             }
             _ = tick.tick() => {
-                let frame_output = match decoder.pop_into(&mut output) {
-                    Ok(frame_output) => frame_output,
-                    Err(_) => {
-                        stats.record_decoder_error();
+                let ticked = ingress.tick(|frame| {
+                    for (target, sample) in bytes.chunks_exact_mut(2).zip(frame) {
+                        target.copy_from_slice(&sample.to_le_bytes());
+                    }
+                    let written = fifo.write_frame(&bytes);
+                    bytes.zeroize();
+                    match written {
+                        Ok(FifoWriteOutcome::Written) => Ok(SinkWrite::Queued),
+                        Ok(FifoWriteOutcome::RecoveredBackpressure) => {
+                            Ok(SinkWrite::RetriedAfterPressure)
+                        }
+                        Err(error) => Err(SinkError {
+                            fault: SinkFault::IoFailure,
+                            native: error,
+                        }),
+                    }
+                });
+                match ticked {
+                    Ok(_) => {}
+                    Err(TickError::Decode(_)) => {
                         break Err("microphone playout failed".to_string());
                     }
-                };
-                stats.record_output(frame_output);
-                for (target, sample) in bytes.chunks_exact_mut(2).zip(output) {
-                    target.copy_from_slice(&sample.to_le_bytes());
-                }
-                match fifo.write_frame(&bytes) {
-                    Ok(FifoWriteOutcome::Written) => {}
-                    Ok(FifoWriteOutcome::RecoveredBackpressure) => {
-                        stats.record_backend_timeout();
+                    Err(TickError::Sink(error)) => {
+                        break Err(format!("write microphone source: {}", error.native));
                     }
-                    Err(error) => {
-                        stats.record_backend_underrun();
-                        break Err(format!("write microphone source: {error}"));
-                    }
+                    Err(TickError::Closed) => break Ok(()),
                 }
-                output.zeroize();
-                bytes.zeroize();
             }
             _ = stats_tick.tick() => {
                 let event = HelperTelemetry::Stats {
                     codec,
                     generation,
-                    stats: stats.take_interval().into(),
-                    jitter_depth: decoder.queued_frames(),
+                    stats: ingress.take_interval_stats().into(),
+                    jitter_depth: ingress.queued_frames(),
                     final_snapshot: false,
                     duration_ms: started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                     stop_reason: HelperStopReason::Running,
                 };
                 if !try_emit_helper_telemetry(&helper_telemetry, event) {
-                    stats.record_telemetry_drops(1);
+                    ingress.record_telemetry_drops(1);
                 }
             }
         }
     };
     reader.abort();
     let _ = reader.await;
-    decoder.clear();
-    output.zeroize();
+    let pre_clear_depth = ingress
+        .begin_stop()
+        .map_or(0, |clear| clear.pre_clear_depth);
     bytes.zeroize();
     drop(fifo);
     let cleanup = lease.restore().await;
     if cleanup.is_ok() {
         if !try_emit_helper_telemetry(&helper_telemetry, HelperTelemetry::SourceRestored) {
-            stats.record_telemetry_drops(1);
+            ingress.record_telemetry_drops(1);
         }
     } else if !try_emit_helper_telemetry(&helper_telemetry, HelperTelemetry::RestoreFailure) {
-        stats.record_telemetry_drops(1);
+        ingress.record_telemetry_drops(1);
     }
     let stop_reason = match (&playout_result, &cleanup) {
         (Ok(()), Ok(())) => "input_closed",
@@ -1415,8 +1383,11 @@ async fn run_linux_child(args: &[String]) -> Result<(), String> {
     let final_event = HelperTelemetry::Stats {
         codec,
         generation,
-        stats: stats.total().into(),
-        jitter_depth: decoder.queued_frames(),
+        stats: ingress.total_stats().into(),
+        // Frames still queued when playout stopped, as the macOS and
+        // Windows Piers report it (#630; this used to be read after the
+        // clear and was always zero).
+        jitter_depth: pre_clear_depth,
         final_snapshot: true,
         duration_ms: started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         stop_reason,

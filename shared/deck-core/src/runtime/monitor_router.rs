@@ -286,7 +286,16 @@ impl<D: VideoDecoderBackend> MonitorFrameRouter<D> {
     ) -> Self {
         let slots = admission
             .routes()
-            .map(|route| (route, MonitorSlot::with_decoder(decoder_for_route(route))))
+            .map(|route| {
+                let mut decoder = decoder_for_route(route);
+                if let Some((width, height)) = admission
+                    .plan(route)
+                    .and_then(|plan| crate::decode::stream_geometry_bound(plan.width, plan.height))
+                {
+                    decoder.set_stream_geometry(route.wire_monitor_id(), width, height);
+                }
+                (route, MonitorSlot::with_decoder(decoder))
+            })
             .collect();
         Self {
             admission,
@@ -448,6 +457,19 @@ impl<D: VideoDecoderBackend> MonitorFrameRouter<D> {
         route: MonitorRoute,
     ) -> Option<&DecodedVideoFrame<D::NativeFrame>> {
         self.slots.get(&route)?.latest_frame.as_ref()
+    }
+
+    /// Moves `route`'s latest frame out of its slot, for a caller that
+    /// presents the frame [`Self::route_and_decode`] just reported as
+    /// [`RouteOutcome::FreshFrame`]: presentation gets the picture itself,
+    /// never a deep copy of a CPU raster that also stays cached (R2-05). The
+    /// slot then holds no frame until its next fresh decode, so a later
+    /// [`Self::latest_frame`] reads `None` rather than a stale picture.
+    pub fn take_latest_frame_for_route(
+        &mut self,
+        route: MonitorRoute,
+    ) -> Option<DecodedVideoFrame<D::NativeFrame>> {
+        self.slots.get_mut(&route)?.latest_frame.take()
     }
 
     /// Frames successfully routed to `monitor_id`'s slot, or `None` when the
@@ -947,6 +969,33 @@ mod tests {
     }
 
     #[test]
+    fn taking_a_routed_frame_moves_it_out_of_only_its_slot() {
+        let ids = [sid(1), sid(2)];
+        let mut router = TestRouter::new(gen_id(1), &ids).expect("valid roster");
+        router
+            .route_decoded_frame(gen_id(1), sid(1), frame(0xAA))
+            .expect("routes to monitor 1");
+        router
+            .route_decoded_frame(gen_id(1), sid(2), frame(0xBB))
+            .expect("routes to monitor 2");
+
+        let taken = router
+            .take_latest_frame_for_route(MonitorRoute::Negotiated(sid(1)))
+            .expect("frame present");
+        assert_eq!(taken.rgba, vec![0xAA; 16]);
+        assert!(router.latest_frame(sid(1)).is_none());
+        assert!(
+            router
+                .take_latest_frame_for_route(MonitorRoute::Negotiated(sid(1)))
+                .is_none()
+        );
+        assert_eq!(
+            router.latest_frame(sid(2)).expect("untouched").rgba,
+            vec![0xBB; 16]
+        );
+    }
+
+    #[test]
     fn four_monitor_routing_is_isolated_per_monitor() {
         let ids: Vec<_> = (1..=4).map(sid).collect();
         let mut router = TestRouter::new(gen_id(1), &ids).expect("valid roster");
@@ -1003,6 +1052,47 @@ mod tests {
             }
         );
         assert!(router.latest_frame(sid(1)).is_none());
+    }
+
+    #[test]
+    fn each_monitor_decoder_learns_its_negotiated_size_before_any_frame() {
+        let mut roster = mixed_media_roster();
+        let mut plans = roster.plans().to_vec();
+        plans[1].width = 2560;
+        plans[1].height = 1440;
+        roster = RegionMediaRoster::new(plans).expect("valid roster");
+        let router = TestRouter::new_with_media_roster(gen_id(1), &roster).expect("valid roster");
+        let geometry = |id| {
+            router
+                .slots
+                .get(&MonitorRoute::Negotiated(sid(id)))
+                .expect("admitted")
+                .decoder
+                .stream_geometry
+        };
+        assert_eq!(geometry(1), Some((1, 1920, 1080)));
+        assert_eq!(geometry(2), Some((2, 2560, 1440)));
+    }
+
+    #[test]
+    fn a_hostile_plan_size_is_clamped_before_a_decoder_sees_it() {
+        use arcen_protocol::messages::{MAX_STREAM_HEIGHT, MAX_STREAM_WIDTH};
+        let mut plans = mixed_media_roster().plans().to_vec();
+        plans[0].width = u32::MAX;
+        plans[0].height = u32::MAX;
+        plans[1].width = 0;
+        let roster = RegionMediaRoster::new(plans).expect("valid roster");
+        let router = TestRouter::new_with_media_roster(gen_id(1), &roster).expect("valid roster");
+        let geometry = |id| {
+            router
+                .slots
+                .get(&MonitorRoute::Negotiated(sid(id)))
+                .expect("admitted")
+                .decoder
+                .stream_geometry
+        };
+        assert_eq!(geometry(1), Some((1, MAX_STREAM_WIDTH, MAX_STREAM_HEIGHT)));
+        assert_eq!(geometry(2), None, "a zero side sets no bound");
     }
 
     #[test]

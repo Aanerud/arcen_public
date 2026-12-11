@@ -42,13 +42,31 @@ const BUSY_WAIT_MS: u32 = 2_000;
 pub(crate) async fn connect(
     request: &CaptureRequest,
 ) -> Result<ComponentClient<NamedPipeClient>, String> {
-    open_component(|| async { verified() }, PEER, request).await
+    open_component(verified, PEER, request).await
 }
 
-/// One verified pipe instance.
-fn verified() -> Result<NamedPipeClient, String> {
-    let handle = open()?;
-    verify_server(handle.0)?;
+/// A verified pipe handle on its way from the blocking pool to the runtime.
+struct VerifiedPipe(OwnedHandle);
+// SAFETY: a pipe handle is a kernel object reference usable from any thread;
+// it is owned by exactly one `VerifiedPipe` and closed once.
+unsafe impl Send for VerifiedPipe {}
+
+/// One verified pipe instance. The busy-pipe wait and the service query
+/// block, so they run on the blocking pool, never on an async worker
+/// (#718 R6-09); the handle is adopted here, in the runtime's I/O context.
+async fn verified() -> Result<NamedPipeClient, String> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "bounded (one BUSY_WAIT_MS wait and one service query); a handle opened after \
+                  the caller gave up is closed when the task ends"
+    )]
+    let VerifiedPipe(handle) = tokio::task::spawn_blocking(|| {
+        let handle = open()?;
+        verify_server(handle.0)?;
+        Ok::<_, String>(VerifiedPipe(handle))
+    })
+    .await
+    .map_err(|error| format!("open the {PEER} pipe: {error}"))??;
     let raw = handle.0.0;
     std::mem::forget(handle);
     // SAFETY: `raw` is an overlapped pipe handle we own; tokio takes

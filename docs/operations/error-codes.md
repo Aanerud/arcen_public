@@ -189,9 +189,9 @@ desktop it could not keep away from the console's administrator rights.
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `binary_unavailable` | The session launcher is not installed where the Pier expects it. | Rerun the installer, or fix `platform.session.launcher_bin`. |
-| `rejected` | The account or password was refused by PAM. | Check the account and password; read the system journal for the PAM service (`platform.auth.pam_service`, default `login`). |
+| `rejected` | The account or password was refused by PAM. From this release `SESSION_AUTH_FAIL` names it `credential_verification` / `invalid_credentials`, as every Pier does ([Sign-in failure names](#sign-in-failure-names-the-same-on-every-pier)); the launcher's own line still says `rejected`. | Check the account and password; read the system journal for the PAM service (`platform.auth.pam_service`, default `login`). |
 | `protocol_error` | The Pier and its launcher disagreed (often a partially upgraded install). | Rerun the installer so the Pier and launcher are the same build, then restart the service. |
-| `timeout` | The launcher did not answer in time. | Check host load and the launcher's log; a hung PAM module (for example an unreachable directory server) shows here. |
+| `timeout` | The launcher did not answer in time. From this release `SESSION_AUTH_FAIL` names a PAM check that did not answer `credential_verification` / `sign_in_service_unavailable`, as every Pier does. | Check host load and the launcher's log; a hung PAM module (for example an unreachable directory server) shows here. |
 | `io_error` | The launcher process failed to run. | Read the Pier log for the operating-system error. |
 | `identity_invalid` | The authenticated account cannot have a desktop: root, an unknown user, or a user whose runtime directory or session bus is missing or unsafe. | Use an ordinary account; check `/run/user/<uid>` ownership and that `systemd --user` starts for it. |
 | `agent_error` | The per-session agent failed to start or answer. | Read the newest session log under `/run/arcen/sessions/<sid>/`. |
@@ -261,19 +261,94 @@ account's own desktop has such a client attached, named the same way) and
 `console_session_changed` (a returning Deck whose session was signed out,
 locked or moved at the desk meanwhile). Its `local_playback_refused` means an
 output device refused to mute; set `audio.local_playback` to `audible` or
-read the Pier log's `local playback` lines.
+read the Pier log's `local playback` lines. Its `owner_guard_unarmed` means the
+broker could start neither its session guard nor its attachment record, so
+nothing would lock the session if the service stopped: the session is
+refused (and locked again if the sign-in unlocked it); the Pier log names
+what failed (`session guard`, `attachment could not be recorded`).
 
 **A macOS Pier** refuses another account's sign-in with
 `console_other_user` and names the account signed in at the Mac (said only
 after the password was proved). A Match My Layout request it cannot build is
 refused before the Deck is told it signed in, with `multi_monitor_refused`
 and the reason; a display capture or encoder that does not start closes the
-session with `capture_start_failed`. "The host's sound system restarted;
+session with `capture_start_failed`, and a display of its own that stays a
+mirror of another display with `display_mirrored`. "The host's sound system restarted;
 reconnect in a few seconds" means the desktop agent found its Core Audio
 connection stale (Core Audio was restarted, for example by an install) and
 is restarting itself; reconnect.
 
 **The Deck's layout on a console.** When a console cannot take a matched layout, the sign-in ends with "Match My Layout could not be negotiated with this host: its console cannot take this layout." The Deck then offers Primary Display Only, which serves one picture. The Pier log (`the console cannot take the Deck's layout; it is left as it is`) names why: `console_outputs_insufficient` (fewer connected outputs than the Deck has monitors: connect monitors, or on a headless host install with `--console-outputs 4` and restart the display manager while nobody is signed in), `console_screen_too_large` (the monitors together need a larger X screen than the console's X server can show; NVIDIA's limit is reported by `xrandr` as the screen's maximum, 30720x17280 on the lab's V100D; Arcen's own login session grows its screen to each Deck's layout up to that limit, other consoles keep theirs), `console_layout_refused` (the NVIDIA driver refused the MetaMode), `console_layout_unproven` (RandR did not show it afterwards, or a monitor reached past the X screen) or `console_layout_unavailable` (the console's own layout could not be read or journalled). The console's own layout is put back in every case; `nvidia-settings -q CurrentMetaMode` on the console display shows the current one.
+
+## Sign-in failure names, the same on every Pier
+
+From this release a failed sign-in's `SESSION_AUTH_FAIL` (1101) carries the
+same `stage` and `reason_class` for the same fact on the Linux, Windows and
+macOS Piers (`arcen_telemetry::session_failure`). The event id, severity and
+fields are unchanged; some names and counts change on purpose. A dashboard or
+query that counts sign-in failures should read the old names for older logs
+and the new ones from this release. A failure only one Pier can observe keeps
+that Pier's own name.
+
+| Fact | New `stage` / `reason_class` | Was (Linux) | Was (Windows) | Was (macOS) |
+| --- | --- | --- | --- | --- |
+| Wrong user name or password | `credential_verification` / `invalid_credentials` | `pam_authenticate` / `rejected` | unchanged | `authenticate` / `rejected` |
+| The sign-in service could not check it, or did not answer in time | `credential_verification` / `sign_in_service_unavailable` | `pam_authenticate` / `timeout` or `auth_unavailable` | unchanged | `authenticate` / `rejected` |
+| Too many attempts; the password was not checked | `throttle` / `too_many_attempts` | unchanged | unchanged | `authenticate` / `rejected` |
+| No answer to the sign-in prompt in time | `await_auth_response` / `timeout` | unchanged | not logged as 1101 | `handshake` / `rejected` |
+| Another message instead of the sign-in answer | `await_auth_response` / `protocol_error` | unchanged | not logged as 1101 | `handshake` / `rejected` |
+| A sign-in answer that cannot be read | `parse_auth_response` / `protocol_error` | unchanged | not logged as 1101 | `handshake` / `rejected` |
+| The whole handshake's own deadline passed (not a slow password check) | `application_handshake_timeout` / `timeout` | not observed | not observed | `application_handshake_timeout` / `rejected` |
+| Signed in; the video request cannot be served | `validate_video_request` / `setup_refused` | unchanged | unchanged | unchanged |
+| Signed in; the Match My Layout request cannot be admitted | `validate_multi_monitor_request` / `setup_refused` | unchanged | not logged as 1101 | unchanged |
+
+Also from this release:
+
+- The Windows Pier no longer puts the user name a Deck typed into a failed
+  sign-in's record before the password is proved (wrong password, sign-in
+  service unavailable, too many attempts), as the Linux Pier already did;
+  neither Pier writes it to the log line of a failed password check either
+  (`LogonUser failed`, `PAM authentication rejected`, `timed out`, `error`).
+  Records and lines after the password is proved keep the account.
+- A message of another type where the sign-in answer was expected is
+  `await_auth_response` / `protocol_error` on every Pier; an answer that is
+  not a message, or cannot be read, is `parse_auth_response` /
+  `protocol_error`. A binary frame there is also `await_auth_response` /
+  `protocol_error` on the Linux Pier, while the macOS Pier's relay and the
+  Windows Pier's broker skip binary frames and keep waiting for the answer
+  (until the prompt's deadline). The Windows Pier logs these three as
+  `SESSION_AUTH_FAIL` from this release; before, its broker wrote only a
+  warning.
+- A Match My Layout request the Windows Pier's session agent cannot admit
+  (no output to show it on, or a layout the IddCx or physical outputs cannot
+  plan) is `SESSION_AUTH_FAIL` `validate_multi_monitor_request` /
+  `setup_refused` from this release, recorded by the broker when the agent
+  refuses it, as the Linux and macOS Piers record it; before, the Deck was
+  told but nothing was recorded. A refusal on the planned providers now also
+  reaches the Deck with the `multi_monitor_refused` code, so the Deck words
+  it and offers Primary Display Only as it does for attached outputs.
+- The macOS Pier's own failures keep reviewed names: `authenticate` /
+  `not_console_owner`, `account_not_permitted` or `malformed_input`;
+  `session_admission` / `host_busy`, `host_lock_refused` or
+  `host_still_ending`; `handshake` / `peer_closed` or `transport_error`;
+  `await_client_hello` / `protocol_error`; `offer` / `no_displays` or
+  `encoder_unavailable`; `validate_video_request` / `invalid_request`.
+  Before, all of these read `handshake` / `rejected` or `authenticate` /
+  `rejected`. It also no longer prints the message type a Deck sent in
+  place of its sign-in answer.
+- A client that leaves before signing in (a Deck's connection test, a
+  client that closed, a lost connection) is `SESSION_PREAUTH_END` (1110),
+  not a failed sign-in, on every Pier: the Linux Pier as before, the Windows
+  Pier from its broker and the macOS Pier from its service, each classified
+  from the QUIC connection's own close. A control lane that carried no
+  session record (a partial, oversized or malformed frame, another
+  transport layout) is a failed sign-in, `await_auth_response` /
+  `protocol_error`, and one that failed while the connection stayed up is
+  `await_auth_response` / `transport_error`, on every Pier (the shared
+  `arcen_transport::quic::control_lane_end`). The macOS Pier's `handshake` /
+  `peer_closed` above is no longer logged; a sign-in its service refuses
+  for too many attempts is logged by the service as `throttle` /
+  `too_many_attempts`.
 
 ## Taking over a disconnected desktop
 
@@ -413,7 +488,7 @@ it under Session as "last connection ended". The Pier logs the GPU's own
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
-| `software_encoder_only` | The host only has the software encoder: `video.encoder` is `software-h264`, or no GPU encoder was tried for this display. | Set `video.encoder` to `auto` on a host with a supported NVIDIA GPU, or connect with Auto or Speed. |
+| `software_encoder_only` | The host only has the software encoder: `video.encoder` is `software-h264`, or no GPU encoder was tried for this display. As the reason of a served Auto or Speed request (the Deck shows it beside Software), it also covers a Windows Pier whose GPU encoder was unavailable for the session and fell back to OpenH264. | Set `video.encoder` to `auto` on a host with a supported NVIDIA GPU, or connect with Auto or Speed. |
 | `gpu_display_unsupported` | The GPU path cannot capture this desktop at its size or depth: on Windows the display cannot give a ten-bit (FP16 scRGB) capture surface; on Linux the desktop is over the ten-bit capture budget or eight-bit. | Use a smaller Deck size (turn off Retina streaming for this connection) or a single display; on Windows check that the session display is the Arcen virtual display. |
 | `gpu_sessions_in_use` | Every GPU encoder session is in use — a consumer GPU's concurrent-session limit, or other encoders on the same GPU. | Close other encoding sessions (other Arcen sessions, recorders, streaming software), or use a GPU without a session limit. |
 | `gpu_encoder_unavailable` | No usable GPU encoder for this display: no NVIDIA adapter owns it, the driver failed to open the encoder, or a vGPU is unlicensed. | Check `nvidia-smi` (licence state on a vGPU, driver loaded) and that the configured adapter is the NVIDIA one. |
@@ -455,6 +530,7 @@ reports them. `arcen-pier diagnose displays --json` prints the same reading
 | `display_restore_incomplete` | After a Deck left, the displays read back differently from before it attached. The Pier log names each difference (`output field: before -> after`). Linux keeps the console's layout journal as the record, and the next Deck's layout is restored to it, not to what was left. | Compare `arcen-pier diagnose displays` with the `displays before the session` log line, set the display back in the system's display settings, and report it with a support bundle. |
 | `display_mode_unavailable` | The display offers no mode of the requested size, so the Pier serves the nearest one it offers, or the one it had. The log names the requested and served size and refresh. | Choose a Deck size the display offers, or use a display (or virtual display) that offers it. |
 | `display_not_created` | The macOS Pier could not create a virtual display of the requested size, so it serves its own display at the size that display has. | Read the reason in the Pier log next to this code. |
+| `display_mirrored` | The macOS Pier: the display it created for the Deck stayed a mirror of another display after it took it out of the mirror set three times, so there is nothing of its own to capture. macOS applies a Mirror chosen earlier in Displays settings to every display Arcen creates. The session is refused before anything is shown (a Match My Layout sign-in as `multi_monitor_refused` with this reason); at the capture start it ends with this reason and is locked, as every departure is. During a session the Pier undoes a Mirror and the session goes on; one it cannot undo is logged once. | In System Settings › Displays on the host, set the Arcen display to Extended (not Mirror), then reconnect. The Pier log names the display and the one it mirrors. |
 
 ## Linux installer refusals
 
@@ -498,7 +574,7 @@ recipes. Informational events are listed there.
 | Event | Meaning | What to do |
 | --- | --- | --- |
 | 1002 `SERVICE_FAILED` | **Error.** The Pier service failed to start or stopped on an error (`stage`, `reason_class`). | Run `arcen-pier validate-config --config <path>`; read the start-up log. |
-| 1101 `SESSION_AUTH_FAIL` | **Warning.** A sign-in was refused, or a client held the connection without signing in until the Pier's limit (`stage` `await_auth_response`, `reason_class` `timeout`). A client that leaves before signing in, such as a Deck's connection test, is not a failed sign-in: the Linux Pier records it as `SESSION_PREAUTH_END` (1110, information), with `reason_class` `connection_test`, `client_closed` or `connection_lost`. | See [Linux sign-in refusals](#linux-sign-in-refusals); on Windows, the credential-provider or `LogonUser` stage. |
+| 1101 `SESSION_AUTH_FAIL` | **Warning.** A sign-in was refused, or a client held the connection without signing in until the Pier's limit (`stage` `await_auth_response`, `reason_class` `timeout`). A client that leaves before signing in, such as a Deck's connection test, is not a failed sign-in: every Pier records it as `SESSION_PREAUTH_END` (1110, information), with `reason_class` `connection_test`, `client_closed` or `connection_lost`. | See [Linux sign-in refusals](#linux-sign-in-refusals); on Windows, the credential-provider or `LogonUser` stage. |
 | 1104 `SESSION_INTERRUPTED` | **Warning.** A session dropped without an orderly close. | Check the network path; the Deck reconnects within `auth.reconnect_window_secs`. |
 | 1202 `DISPLAY_RESTORE_DEGRADED` | **Warning.** The host's displays were restored, but not exactly. | Check the host's display layout. |
 | 1203 `DISPLAY_RESTORE_FAILED` | **Error.** The host's displays could not be restored after a session. | Restore the layout by hand; read the display-restore log; report it. |
@@ -521,3 +597,4 @@ recipes. Informational events are listed there.
 | 2001 `LANE_FAILED` | **Warning.** A lane failed mid-session. | Check the network; the session usually carries on. |
 | 2002 `LANE_STARVED` | **Warning.** A lane could not keep up. | Check bandwidth and host load; choose Speed. |
 | 2005 `DESKTOP_PROVIDER_UNAVAILABLE` | **Error.** The Linux Pier has no desktop provider it can serve. | See [Wayland provider blockers](#wayland-provider-blockers) and the start-up log. |
+| 2006 `SHELL_DESKTOP_BLACK` | **Warning.** The Windows shell drew the session's desktop black after a display change (`phase` `apply` or `restore`), or before one although it is set to draw a wallpaper (`baseline` `stuck`); `outcome` says whether notifying the shell (`recovered_after_notify`) or repainting its background (`recovered_after_refresh`) brought it back (#553). | `still_black`: restart `explorer.exe` in the user's session (Task Manager › Windows Explorer › Restart) and send the Pier and agent logs. |

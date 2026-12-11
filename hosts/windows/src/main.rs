@@ -8,82 +8,16 @@ mod auth;
 mod capenc;
 #[cfg(windows)]
 mod clipboard;
-/// Non-Windows stub: mirrors enough of `clipboard.rs`'s public API to allow `session.rs`
-/// (which is not platform-gated) to compile for cross-platform testing. Nothing here runs.
+/// Non-Windows stub: only the Win32 runtime is missing off Windows. The
+/// negotiation, item and writer are the real shared ones
+/// (`clipboard_queue`), so `session.rs` compiles and tests against them.
 #[cfg(not(windows))]
 mod clipboard {
-    use arcen_media::clipboard::{ClipboardFlow, ClipboardPolicy};
-    use arcen_protocol::messages::{ClientHelloMsg, ClipboardContentKind, ClipboardPolicyMsg};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use tokio::sync::Notify;
-    use tokio_tungstenite::tungstenite::Message;
 
-    #[derive(Clone, Copy)]
-    pub struct ClipboardNegotiation {
-        pub(crate) policy: ClipboardPolicy,
-    }
-    impl ClipboardNegotiation {
-        pub fn from_client(_policy: ClipboardPolicy, _hello: &ClientHelloMsg) -> Option<Self> {
-            None
-        }
-        pub const fn policy(self) -> ClipboardPolicy {
-            self.policy
-        }
-        pub fn allows(self, _flow: ClipboardFlow, _kind: ClipboardContentKind) -> bool {
-            false
-        }
-    }
-
-    pub fn policy_message(_policy: ClipboardPolicy) -> ClipboardPolicyMsg {
-        unreachable!("clipboard is Windows-only")
-    }
-
-    pub struct ClipboardItem {
-        pub sequence: u64,
-        pub kind: ClipboardContentKind,
-        pub bytes: Vec<u8>,
-        pub truncated: bool,
-    }
-    impl ClipboardItem {
-        pub fn new(
-            _seq: u64,
-            _kind: ClipboardContentKind,
-            _bytes: Vec<u8>,
-            _truncated: bool,
-        ) -> Option<Self> {
-            None
-        }
-    }
-
-    pub struct ClipboardWriterQueue {
-        closed: AtomicBool,
-        notify: Notify,
-    }
-    impl ClipboardWriterQueue {
-        pub fn new() -> Arc<Self> {
-            Arc::new(Self {
-                closed: AtomicBool::new(false),
-                notify: Notify::new(),
-            })
-        }
-        pub async fn pop(&self) -> Result<Option<Message>, String> {
-            loop {
-                let notified = self.notify.notified();
-                if self.closed.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                notified.await;
-            }
-        }
-        pub fn close(&self) {
-            self.closed.store(true, Ordering::Release);
-            self.notify.notify_waiters();
-        }
-        pub fn enqueue(&self, _item: ClipboardItem) -> bool {
-            false
-        }
-    }
+    pub use crate::clipboard_queue::{
+        negotiate, policy_message, ClipboardItem, ClipboardNegotiation, ClipboardWriterQueue,
+    };
 
     pub struct WindowsClipboardRuntime;
     impl WindowsClipboardRuntime {
@@ -93,12 +27,13 @@ mod clipboard {
         ) -> Result<Self, String> {
             Err("Windows clipboard not available on this platform".to_string())
         }
-        pub fn inject(&self, _item: ClipboardItem) -> bool {
+        pub fn inject(&self, _item: arcen_media::clipboard::check::WithDib<ClipboardItem>) -> bool {
             false
         }
         pub fn shutdown(&mut self) {}
     }
 }
+mod clipboard_queue;
 mod composed_desktop;
 mod config;
 mod console_recovery;
@@ -107,6 +42,7 @@ mod cursor_watcher;
 mod deskside;
 mod diagnostics;
 mod display;
+mod display_authority;
 mod display_truth;
 mod edid;
 mod encoder_admission;
@@ -151,11 +87,14 @@ mod logging;
 #[cfg(windows)]
 mod logon_activation;
 mod microphone_input;
+mod microphone_probe;
 mod multi_monitor_capenc;
 mod multi_monitor_gate;
 mod multi_monitor_input;
 mod netinfo;
 mod nvapi;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod nvapi_broker;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod nvapi_headless;
 // Only the Windows maintenance command consumes this module; the portable
@@ -182,6 +121,7 @@ mod paths {
         arcen_data_root().join("agent")
     }
 }
+mod preauth_read;
 mod recovery;
 mod resume;
 mod secure_desktop;
@@ -475,6 +415,22 @@ pub struct HostConfig {
     pub software_cpu_share: arcen_media::canvas::CpuShare,
     /// `usb.hid_devices`: USB HID device forwarding (ADR 0030); absent, on.
     pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
+    /// `usb.native_tablet`: absent, Native tablet is on whenever the
+    /// session's Windows Ink pen device exists; `disabled` turns it off.
+    pub native_tablet: Option<arcen_session::pier_config::NativeTabletSetting>,
+}
+
+/// `usb.native_tablet` on the Windows Pier: Native tablet attaches no USB
+/// device to the kernel here (the Pier reads the pen itself, ADR 0023), so
+/// it is on by default wherever the session can provide it.
+#[must_use]
+pub fn native_tablet_policy(
+    setting: Option<arcen_session::pier_config::NativeTabletSetting>,
+) -> arcen_session::pier_config::NativeTabletPolicy {
+    arcen_session::pier_config::NativeTabletPolicy::resolve(
+        setting,
+        arcen_session::pier_config::NativeTabletDefault::OnWhenCapable,
+    )
 }
 
 impl HostConfig {
@@ -529,35 +485,19 @@ impl HostConfig {
     }
 
     pub(crate) fn requested_encode_intent(&self) -> arcen_media::EncodeIntent {
-        if let Some(active) = self.active_pipeline.as_ref() {
-            if let Some(pipeline) = arcen_media::video::PipelineId::from_served_wire(active) {
-                return arcen_media::video::pipeline_contract(pipeline).intent;
-            }
-        } else if let Some(pipeline) = self.requested_pipeline {
-            return arcen_media::video::pipeline_contract(pipeline).intent;
-        }
-        self.auth_video_request
-            .as_ref()
-            .and_then(|request| {
-                arcen_media::EncodeIntent::from_token(&request.quality.encode_intent)
-            })
-            .unwrap_or_default()
+        arcen_media::video::session_encode_intent(
+            self.active_pipeline.as_ref(),
+            self.requested_pipeline,
+            self.auth_video_request.as_ref(),
+        )
     }
 
     pub(crate) fn requested_motion_priority(&self) -> arcen_media::video::MotionPriority {
-        if let Some(active) = self.active_pipeline.as_ref() {
-            if let Some(pipeline) = arcen_media::video::PipelineId::from_served_wire(active) {
-                return arcen_media::video::pipeline_contract(pipeline).priority;
-            }
-        } else if let Some(pipeline) = self.requested_pipeline {
-            return arcen_media::video::pipeline_contract(pipeline).priority;
-        }
-        self.auth_video_request
-            .as_ref()
-            .and_then(|request| {
-                arcen_media::video::MotionPriority::from_token(&request.quality.motion_priority)
-            })
-            .unwrap_or_default()
+        arcen_media::video::session_motion_priority(
+            self.active_pipeline.as_ref(),
+            self.requested_pipeline,
+            self.auth_video_request.as_ref(),
+        )
     }
 
     pub(crate) fn apply_software_h264_backend(
@@ -914,6 +854,8 @@ enum MaintenanceCommand {
         ready_handle: isize,
         journal: std::path::PathBuf,
         session_log_id: arcen_telemetry::CorrelationId,
+        /// The journal generation of the process it watches (#553).
+        generation: Option<String>,
     },
     #[cfg(all(windows, debug_assertions))]
     CrashDisplayTest,
@@ -921,6 +863,8 @@ enum MaintenanceCommand {
         read_handle: isize,
         write_handle: isize,
         iddcx_control_handle: Option<isize>,
+        /// The agent's end of the broker's EDID write channel (#765).
+        nvapi_edid_handles: Option<(isize, isize)>,
         session_log_id: arcen_telemetry::CorrelationId,
         log_path: std::path::PathBuf,
         profile: arcen_telemetry::OperationalProfile,
@@ -933,6 +877,9 @@ enum MaintenanceCommand {
     DiagnoseHost {
         json: bool,
     },
+    /// Records the Arcen Microphone endpoint and checks it for the smoke tone.
+    #[cfg(windows)]
+    ProbeMicrophone(arcen_media::audio::tone_check::ProbeRequest),
     #[cfg(windows)]
     NvapiInventory {
         json: bool,
@@ -1116,8 +1063,23 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
             let mut ready_handle = None;
             let mut journal = None;
             let mut session_log_id = None;
+            let mut generation = None;
             while let Some(argument) = arguments.next() {
                 match argument.as_str() {
+                    "--generation" => {
+                        let value = arguments
+                            .next()
+                            .ok_or_else(|| "--generation requires a value".to_string())?;
+                        if value.is_empty()
+                            || value.len() > 64
+                            || !value
+                                .bytes()
+                                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                        {
+                            return Err("invalid --generation".to_string());
+                        }
+                        generation = Some(value);
+                    }
                     "--resource" => {
                         resource = Some(recovery::WatchdogResource::parse(
                             &arguments
@@ -1174,6 +1136,7 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
                     .ok_or_else(|| "restore-watchdog requires --journal".to_string())?,
                 session_log_id: session_log_id
                     .ok_or_else(|| "restore-watchdog requires --session-log-id".to_string())?,
+                generation,
             }))
         }
         #[cfg(all(windows, debug_assertions))]
@@ -1187,6 +1150,8 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
             let mut read_handle = None;
             let mut write_handle = None;
             let mut iddcx_control_handle = None;
+            let mut nvapi_edid_read = None;
+            let mut nvapi_edid_write = None;
             let mut session_log_id = None;
             let mut log_path = None;
             let mut profile = None;
@@ -1217,6 +1182,24 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
                                 .ok_or_else(|| "--iddcx-control requires a value".to_string())?
                                 .parse()
                                 .map_err(|_| "invalid --iddcx-control".to_string())?,
+                        );
+                    }
+                    "--nvapi-edid-read" => {
+                        nvapi_edid_read = Some(
+                            arguments
+                                .next()
+                                .ok_or_else(|| "--nvapi-edid-read requires a value".to_string())?
+                                .parse::<isize>()
+                                .map_err(|_| "invalid --nvapi-edid-read".to_string())?,
+                        );
+                    }
+                    "--nvapi-edid-write" => {
+                        nvapi_edid_write = Some(
+                            arguments
+                                .next()
+                                .ok_or_else(|| "--nvapi-edid-write requires a value".to_string())?
+                                .parse::<isize>()
+                                .map_err(|_| "invalid --nvapi-edid-write".to_string())?,
                         );
                     }
                     "--session-log-id" => {
@@ -1255,6 +1238,15 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
                 write_handle: write_handle
                     .ok_or_else(|| "session-agent requires --ipc-write".to_string())?,
                 iddcx_control_handle,
+                nvapi_edid_handles: match (nvapi_edid_read, nvapi_edid_write) {
+                    (Some(read), Some(write)) => Some((read, write)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(
+                            "--nvapi-edid-read and --nvapi-edid-write go together".to_string()
+                        )
+                    }
+                },
                 session_log_id: session_log_id
                     .ok_or_else(|| "session-agent requires --session-log-id".to_string())?,
                 log_path: log_path
@@ -1266,6 +1258,27 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
         "service" => Ok(Some(MaintenanceCommand::Service)),
         #[cfg(windows)]
         "validate-config" => Ok(Some(MaintenanceCommand::ValidateConfig)),
+        #[cfg(windows)]
+        "probe-microphone" => {
+            let rest = arguments.collect::<Vec<_>>();
+            if rest
+                .iter()
+                .any(|argument| argument == "-h" || argument == "--help")
+            {
+                eprintln!(
+                    "USAGE:\n  arcen-pier {}\n\n\
+                     Records the Arcen Microphone endpoint as a recording application \
+                     does and checks it for the headless Deck smoke's tone \
+                     (media-smoke --microphone-tone). Run it in the signed-in user's \
+                     session. Exit 0 heard, 3 silent, 4 other sound, 2 no recording.",
+                    arcen_media::audio::tone_check::PROBE_USAGE
+                );
+                std::process::exit(0);
+            }
+            Ok(Some(MaintenanceCommand::ProbeMicrophone(
+                arcen_media::audio::tone_check::ProbeRequest::parse(&rest)?,
+            )))
+        }
         #[cfg(windows)]
         "diagnose-host" => {
             let mut json = false;
@@ -1783,6 +1796,7 @@ where
     let mut lossless_refinement = true;
     let mut software_cpu_share = arcen_media::canvas::CpuShare::default();
     let mut hid_forward = arcen_usb_bridge::HidForwardPolicy::default();
+    let mut native_tablet = None;
     let mut clipboard_policy = arcen_media::clipboard::ClipboardPolicy::default();
     let mut timezone_redirection = false;
     let mut font_smoothing = font_smoothing::FontSmoothingPolicy::default();
@@ -1891,6 +1905,7 @@ where
         software_cpu_share =
             arcen_media::canvas::CpuShare::from_setting(file.video.software_cpu_share_percent());
         hid_forward = file.usb.hid_forward_policy();
+        native_tablet = file.usb.native_tablet;
         if let Some(value) = file.video.desktop_encoding {
             if arcen_media::video::DesktopSignalEncoding::from_token(&value.to_ascii_lowercase())
                 != Some(arcen_media::video::DesktopSignalEncoding::Sdr)
@@ -2343,6 +2358,7 @@ where
         deck_canvas: None,
         software_cpu_share,
         hid_forward,
+        native_tablet,
     };
     #[cfg(not(test))]
     resolve_multi_monitor_adapter_at_startup(&mut config)?;
@@ -2825,6 +2841,7 @@ fn main() {
             read_handle,
             write_handle,
             iddcx_control_handle,
+            nvapi_edid_handles,
             session_log_id,
             log_path,
             profile,
@@ -2835,6 +2852,7 @@ fn main() {
                     read_handle,
                     write_handle,
                     iddcx_control_handle,
+                    nvapi_edid_handles,
                     session_log_id,
                     log_path,
                     profile,
@@ -2870,6 +2888,11 @@ fn main() {
                     &[read_handle, write_handle]
                         .into_iter()
                         .chain(iddcx_control_handle)
+                        .chain(
+                            nvapi_edid_handles
+                                .into_iter()
+                                .flat_map(|(read, write)| [read, write]),
+                        )
                         .collect::<Vec<_>>(),
                 );
                 let span = tracing::info_span!(
@@ -2884,6 +2907,7 @@ fn main() {
                             read_handle,
                             write_handle,
                             iddcx_control_handle,
+                            nvapi_edid_handles,
                             session_log_id,
                             log_controller.clone(),
                         )
@@ -2950,7 +2974,7 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            if let Err(error) = tls::TlsLifecycle::load(args.tls.clone()) {
+            if let Err(error) = tls::load(args.tls.clone()) {
                 eprintln!("config validation failed: TLS configuration: {error}");
                 std::process::exit(1);
             }
@@ -2999,6 +3023,10 @@ fn main() {
                 )
             );
             return;
+        }
+        #[cfg(windows)]
+        Ok(Some(MaintenanceCommand::ProbeMicrophone(request))) => {
+            std::process::exit(microphone_probe::run(request));
         }
         #[cfg(windows)]
         Ok(Some(MaintenanceCommand::DiagnoseHost { json })) => {
@@ -3151,9 +3179,15 @@ fn main() {
                 MaintenanceCommand::RestoreDisplay {
                     journal, console, ..
                 } => {
-                    // Started by the service in the console session: take the
-                    // console's input desktop, and move windows only on the
-                    // user's own desktop, never on the sign-in screen's.
+                    // Started by the service in the console session, as
+                    // LocalSystem: it applies only what the account the
+                    // broker bound wrote, in that account's session or on the
+                    // sign-in screen (#711 R4-01).
+                    if console {
+                        recovery::require_bound_writer(console_recovery::privileged_replay());
+                    }
+                    // Take the console's input desktop, and move windows only
+                    // on the user's own desktop, never on the sign-in screen's.
                     let move_windows = if console {
                         match console_recovery::attach_input_desktop() {
                             Ok(desktop) => desktop.eq_ignore_ascii_case("Default"),
@@ -3251,11 +3285,13 @@ fn main() {
                     ready_handle,
                     journal,
                     session_log_id,
+                    generation,
                 } => match resource {
                     recovery::WatchdogResource::Display => display::run_restore_watchdog(
                         parent_handle,
                         ready_handle,
                         journal,
+                        generation.as_deref(),
                         session_log_id,
                         &emitter,
                     ),
@@ -3283,6 +3319,8 @@ fn main() {
                 MaintenanceCommand::ValidateConfig => unreachable!("handled above"),
                 #[cfg(windows)]
                 MaintenanceCommand::DiagnoseHost { .. } => unreachable!("handled above"),
+                #[cfg(windows)]
+                MaintenanceCommand::ProbeMicrophone(_) => unreachable!("handled above"),
                 #[cfg(windows)]
                 MaintenanceCommand::NvapiInventory { .. } => unreachable!("handled above"),
                 #[cfg(windows)]
@@ -3517,17 +3555,17 @@ where
     {
         tracing::debug!(target: NET, "rustls crypto provider already installed");
     }
-    let tls_lifecycle = Arc::new(
-        tls::TlsLifecycle::load(args.tls.clone())
+    let tls_material = Arc::new(
+        tls::load(args.tls.clone())
             .map_err(|error| format!("tls configuration failed: {error}"))?,
     );
     service::report_start_progress();
-    tls_lifecycle.emit_startup(&emitter);
+    tls::emit(&emitter, tls_material.startup_event());
     let quic_bind =
         arcen_transport::quic::resolve_pier_bind_address(&args.host, args.direct_quic_port())
             .await?;
-    let quic_config = tls_lifecycle
-        .rustls_server_config_for_quic()
+    let quic_config = tls_material
+        .server_config()
         .map_err(|error| format!("build QUIC rustls config: {error}"))
         .and_then(arcen_transport::quic::pier_server_config)?;
     let quic_endpoint = quinn::Endpoint::server(quic_config, quic_bind)
@@ -3689,10 +3727,10 @@ where
                         }
                     }
                     service::ServiceControlRequest::ReloadTls => {
-                        let lifecycle = Arc::clone(&tls_lifecycle);
+                        let material = Arc::clone(&tls_material);
                         let reload_emitter = emitter.clone();
                         match tokio::task::spawn_blocking(move || {
-                            lifecycle.reload(&reload_emitter)
+                            tls::reload(&material, &reload_emitter)
                         }).await {
                             Ok(Ok(())) => tracing::info!(
                                 target: NET,
@@ -3726,7 +3764,7 @@ where
             }
             _ = tls_health_interval.tick() => {
                 emitter.emit_loss_notices();
-                tls_lifecycle.check_and_emit_status(&emitter);
+                tls::emit(&emitter, tls_material.status_events());
                 emit_service_health_snapshot(&emitter, agent_lease.service_health());
                 continue;
             }
@@ -3778,7 +3816,7 @@ where
                         }
                     };
                     let preauth_guard = auth::PreauthGuard::new(preauth_permit);
-                    let connection_tls = Arc::clone(&tls_lifecycle);
+                    let connection_tls = Arc::clone(&tls_material);
                     let config = args.config.clone();
                     let disclaimer = args.disclaimer.clone();
                     let profile = agent_lease.current_profile();
@@ -3915,7 +3953,7 @@ where
                         );
                         tracing::info!(target: NET, %peer, "QUIC session lanes ready");
                         session::run(
-                            crate::resume::DirectSessionSocket::quic(socket),
+                            crate::resume::direct_session_socket(socket),
                             config,
                             disclaimer,
                             peer.to_string(),
@@ -4128,6 +4166,7 @@ async fn run_session_agent(
     read_handle: isize,
     write_handle: isize,
     iddcx_control_handle: Option<isize>,
+    nvapi_edid_handles: Option<(isize, isize)>,
     session_log_id: arcen_telemetry::CorrelationId,
     log_controller: logging::LogController,
 ) -> Result<(), String> {
@@ -4136,6 +4175,9 @@ async fn run_session_agent(
     let emitter = eventlog::LifecycleEmitter::init_process_local(log_controller.handle());
     if let Some(handle) = iddcx_control_handle {
         iddcx::install_inherited_control_handle(handle)?;
+    }
+    if let Some((read, write)) = nvapi_edid_handles {
+        nvapi_broker::install_agent_client(read, write)?;
     }
     let stream = ipc::PipeStream::from_inherited_handles(read_handle, write_handle)?;
     let mut config = WebSocketConfig::default();
@@ -4150,6 +4192,7 @@ async fn run_session_agent(
     _read_handle: isize,
     _write_handle: isize,
     _iddcx_control_handle: Option<isize>,
+    _nvapi_edid_handles: Option<(isize, isize)>,
     _session_log_id: arcen_telemetry::CorrelationId,
     _log_controller: logging::LogController,
 ) -> Result<(), String> {
@@ -4698,6 +4741,14 @@ mod tests {
         assert!(parse().is_err());
         std::fs::write(disclaimer_dir.join("en_US.txt"), [0xff]).expect("invalid disclaimer");
         assert!(parse().is_err());
+        // Every Deck refuses a line break, a trailing newline included.
+        std::fs::write(disclaimer_dir.join("en_US.txt"), b"Authorized use only.\n")
+            .expect("multi-line disclaimer");
+        assert!(
+            parse().err().is_some_and(
+                |error| error.contains("disclaimer content contains a control character")
+            )
+        );
         std::fs::write(
             disclaimer_dir.join("en_US.txt"),
             vec![b'x'; arcen_identity::MAX_DISCLAIMER_CONTENT_BYTES + 1],
@@ -5146,18 +5197,18 @@ mod tests {
         };
         for stepdown in [None, Some(&stepdown)] {
             assert_eq!(
-                crate::session::multi_monitor_degradation(&config, stepdown),
+                crate::session::multi_monitor_degradation(&config, false, stepdown),
                 Some("hdr_display_unsupported"),
                 "{stepdown:?}"
             );
         }
         let served_as_asked = unpinned_config();
         assert_eq!(
-            crate::session::multi_monitor_degradation(&served_as_asked, Some(&stepdown)),
+            crate::session::multi_monitor_degradation(&served_as_asked, false, Some(&stepdown)),
             Some(arcen_media::ENCODER_CAPACITY_FPS_DEGRADATION_REASON)
         );
         assert_eq!(
-            crate::session::multi_monitor_degradation(&served_as_asked, None),
+            crate::session::multi_monitor_degradation(&served_as_asked, false, None),
             None
         );
     }

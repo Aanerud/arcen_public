@@ -209,9 +209,13 @@ impl PierLifecycle {
             (PierLifecycleState::SessionReady, PierLifecycleEvent::StreamReady) => {
                 PierLifecycleState::Streaming
             }
-            (PierLifecycleState::Streaming, PierLifecycleEvent::TransportLost) => {
-                PierLifecycleState::Recovering
-            }
+            // A resumed transport lost again before it streamed (the Deck
+            // vanished during setup) leaves the session where it was: held
+            // for the next resume.
+            (
+                PierLifecycleState::Streaming | PierLifecycleState::Recovering,
+                PierLifecycleEvent::TransportLost,
+            ) => PierLifecycleState::Recovering,
             (
                 PierLifecycleState::Authenticating
                 | PierLifecycleState::PreparingSession
@@ -695,6 +699,37 @@ mod tests {
         );
         assert_eq!(table.ended("a").to, Ok(PierLifecycleState::Listening));
         assert_eq!(table.tracked(), 0);
+    }
+
+    #[test]
+    fn a_resume_lost_during_setup_stays_held_for_the_next_one() {
+        // #747: a resumed Deck vanished before its stream started.
+        let table = SessionLifecycles::new();
+        let _ = table.authenticated("c");
+        let _ = table.stream_started("c", READY);
+        assert_eq!(
+            table.transport_lost("c").to,
+            Ok(PierLifecycleState::Recovering)
+        );
+        assert_eq!(
+            table.authenticated("c").to,
+            Ok(PierLifecycleState::Recovering)
+        );
+        let report = table.transport_lost("c");
+        assert_eq!(report.from, Some(PierLifecycleState::Recovering));
+        assert_eq!(report.to, Ok(PierLifecycleState::Recovering));
+        assert_eq!(
+            table.stream_started("c", READY).to,
+            Ok(PierLifecycleState::Streaming),
+            "a later resume still streams"
+        );
+        let mut setup = PierLifecycle {
+            state: PierLifecycleState::Authenticating,
+        };
+        assert!(
+            setup.apply(PierLifecycleEvent::TransportLost).is_err(),
+            "a fresh session that never streamed has nothing to hold"
+        );
     }
 
     #[test]

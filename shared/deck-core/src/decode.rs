@@ -364,6 +364,86 @@ pub trait VideoDecoderBackend {
     fn collapsed_decode_callbacks(&self) -> u64 {
         0
     }
+
+    /// The largest picture, in pixels, the Pier may send on the stream this
+    /// decoder serves: `monitor_id` 0 is the single picture of a session
+    /// without per-monitor routing ([`RootStreamBound`]), any other id a
+    /// negotiated monitor (its media plan's size, fixed for the session).
+    /// The media worker sets it before the stream's first access unit, and
+    /// again when it grows (the root stream after this Deck asks for a
+    /// larger one) or the session's negotiation changes it, always through
+    /// [`stream_geometry_bound`]: never zero, never above
+    /// `MAX_STREAM_WIDTH` x `MAX_STREAM_HEIGHT`. A stream the Pier gave no
+    /// usable size gets no call.
+    ///
+    /// A backend may refuse, before it allocates for it, a picture whose
+    /// displayed (cropped) size exceeds this; the coded size may exceed it
+    /// by the codec's block alignment (16 pixels for H.264, up to 64 for
+    /// HEVC and AV1). The default ignores it.
+    fn set_stream_geometry(&mut self, monitor_id: u16, width: u32, height: u32) {
+        let _ = (monitor_id, width, height);
+    }
+}
+
+/// A Pier-declared picture size as a [`VideoDecoderBackend::set_stream_geometry`]
+/// bound: `None` for a zero side (no bound is set, so the backend keeps its
+/// own codec ceiling), otherwise each side clamped to the largest stream the
+/// protocol allows (`MAX_STREAM_WIDTH` x `MAX_STREAM_HEIGHT`).
+#[must_use]
+pub fn stream_geometry_bound(width: u32, height: u32) -> Option<(u32, u32)> {
+    use arcen_protocol::messages::{MAX_STREAM_HEIGHT, MAX_STREAM_WIDTH};
+    (width != 0 && height != 0)
+        .then(|| (width.min(MAX_STREAM_WIDTH), height.min(MAX_STREAM_HEIGHT)))
+}
+
+/// The largest single picture ([`VideoDecoderBackend::set_stream_geometry`]
+/// for monitor 0) a Pier may send on a session's root stream (#781): the
+/// hello's screen size, raised to every size this Deck asks for with a
+/// `display_update` when the Pier accepts them. A request raises it before
+/// it leaves the Deck ([`Self::request`]), so a picture at the new size
+/// never meets the old bound, whatever order the Pier's answer and its
+/// first keyframe arrive in. It only grows: a picture still in flight at an
+/// earlier size stays admitted, and a Pier serves a size it was asked for
+/// or a smaller one fitted to its encoder, never a larger one, so its
+/// answer (`display_update_result`) raises nothing. Validated by
+/// [`stream_geometry_bound`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootStreamBound {
+    size: (u32, u32),
+    resizable: bool,
+}
+
+impl RootStreamBound {
+    /// The bound after `hello`; `None` when the hello names no usable size
+    /// (the backend keeps its own ceiling).
+    #[must_use]
+    pub fn from_hello(hello: &arcen_protocol::messages::ServerHelloMsg) -> Option<Self> {
+        stream_geometry_bound(hello.screen_width, hello.screen_height).map(|size| Self {
+            size,
+            resizable: hello.supports_display_update,
+        })
+    }
+
+    /// The bound now.
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// This Deck is about to ask for a `width` x `height` stream: the new
+    /// bound when it grew, `None` when it did not (a size within it, an
+    /// unusable size, or a Pier that takes no updates).
+    pub fn request(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if !self.resizable {
+            return None;
+        }
+        let (width, height) = stream_geometry_bound(width, height)?;
+        let grown = (self.size.0.max(width), self.size.1.max(height));
+        (grown != self.size).then(|| {
+            self.size = grown;
+            grown
+        })
+    }
 }
 
 /// Creates decoders on the media worker thread.
@@ -659,5 +739,60 @@ mod tests {
         // A host that reports neither axis is BT.709 SDR.
         let legacy = hello(serde_json::json!({ "active_bit_depth": "8" }));
         assert_eq!(SessionColor::from_hello(&legacy), SessionColor::default());
+    }
+
+    #[test]
+    fn the_root_stream_is_bounded_by_the_hello_and_the_sizes_this_deck_asked_for() {
+        let mut hello: arcen_protocol::messages::ServerHelloMsg =
+            serde_json::from_value(serde_json::json!({
+                "type": "server_hello",
+                "screen_width": 2560,
+                "screen_height": 1440,
+            }))
+            .expect("minimal server_hello parses");
+        // A Pier that takes no display updates: its hello's size, always.
+        let mut fixed = RootStreamBound::from_hello(&hello).expect("a usable size");
+        assert_eq!(fixed.size(), (2560, 1440));
+        assert_eq!(fixed.request(3840, 2160), None);
+        assert_eq!(fixed.size(), (2560, 1440));
+        // #781: a Pier that resizes no longer gets the protocol's maximum;
+        // the hello's size, then every size this Deck asked for.
+        hello.supports_display_update = true;
+        let mut bound = RootStreamBound::from_hello(&hello).expect("a usable size");
+        assert_eq!(bound.size(), (2560, 1440));
+        assert_eq!(bound.request(1920, 1080), None, "smaller: no change");
+        assert_eq!(bound.request(3840, 2160), Some((3840, 2160)));
+        // A portrait request after a landscape one bounds each side.
+        assert_eq!(bound.request(2160, 3840), Some((3840, 3840)));
+        assert_eq!(bound.request(0, 4000), None, "an unusable size");
+        assert_eq!(
+            bound.request(u32::MAX, u32::MAX),
+            Some((
+                arcen_protocol::messages::MAX_STREAM_WIDTH,
+                arcen_protocol::messages::MAX_STREAM_HEIGHT
+            ))
+        );
+    }
+
+    #[test]
+    fn a_hostile_hello_never_becomes_a_zero_or_oversized_bound() {
+        use arcen_protocol::messages::{MAX_STREAM_HEIGHT, MAX_STREAM_WIDTH};
+        let hello = |width: u32, height: u32| -> arcen_protocol::messages::ServerHelloMsg {
+            serde_json::from_value(serde_json::json!({
+                "type": "server_hello",
+                "screen_width": width,
+                "screen_height": height,
+            }))
+            .expect("server_hello parses")
+        };
+        let root = |hello| RootStreamBound::from_hello(&hello).map(|bound| bound.size());
+        assert_eq!(root(hello(0, 1080)), None);
+        assert_eq!(root(hello(1920, 0)), None);
+        assert_eq!(
+            root(hello(u32::MAX, u32::MAX)),
+            Some((MAX_STREAM_WIDTH, MAX_STREAM_HEIGHT))
+        );
+        assert_eq!(root(hello(u32::MAX, 1080)), Some((MAX_STREAM_WIDTH, 1080)));
+        assert_eq!(stream_geometry_bound(0, 0), None);
     }
 }

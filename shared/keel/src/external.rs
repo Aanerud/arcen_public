@@ -307,8 +307,8 @@ impl ExternalDamage {
                 actual: damage.grid(),
             });
         }
-        for index in damage.dirty_blocks() {
-            set_bit(&mut self.dirty_bits, index);
+        for (word, &other) in self.dirty_bits.iter_mut().zip(damage.bits) {
+            *word |= other;
         }
         Ok(())
     }
@@ -383,15 +383,9 @@ impl ExternalDamage {
     #[must_use]
     pub fn summary(&self) -> DamageSummary {
         let map = self.damage_map();
-        let dirty_blocks = map.dirty_blocks().count();
+        let dirty_blocks = map.dirty_block_count();
         let dirty_block_rows = (0..self.grid.blocks_tall())
-            .filter(|block_y| {
-                (0..self.grid.blocks_wide()).any(|block_x| {
-                    self.grid
-                        .block_index(block_x, *block_y)
-                        .is_some_and(|index| map.is_dirty(index))
-                })
-            })
+            .filter(|block_y| map.row_is_dirty(*block_y))
             .count();
         DamageSummary {
             dirty_blocks,
@@ -615,6 +609,36 @@ mod tests {
             height: usize::MAX,
         });
         assert_eq!(damage.damage_map().dirty_blocks().collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn sparse_words_iterate_count_and_merge_across_the_tail_word() {
+        // 69 x 3 blocks: 207 bits over four words, the last holding 15.
+        let mut damage = ExternalDamage::new(1100, 40).unwrap();
+        for (x, y) in [(0, 0), (1024, 0), (976, 16), (1088, 32)] {
+            damage.mark_rect(PixelRect {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            });
+        }
+        let expected = [0, 64, 130, 206];
+        assert_eq!(
+            damage.damage_map().dirty_blocks().collect::<Vec<_>>(),
+            expected
+        );
+        let summary = damage.summary();
+        assert_eq!(summary.dirty_blocks, 4);
+        assert_eq!(summary.dirty_block_rows, 3);
+
+        let mut merged = ExternalDamage::new(1100, 40).unwrap();
+        merged.merge_from(damage.damage_map()).unwrap();
+        assert_eq!(
+            merged.damage_map().dirty_blocks().collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(merged.summary(), summary);
     }
 
     #[test]

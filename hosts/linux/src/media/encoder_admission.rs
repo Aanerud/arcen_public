@@ -2,28 +2,33 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Pure Linux integration for aggregate encoder-set admission.
 //!
-//! Candidate construction reuses `multi_capenc`'s exact pipeline planner.
-//! Every hardware binding therefore remains tied to the committed dedicated
-//! Xorg head/output index; no measurement adapter is allowed to auto-select a
-//! different GPU or backend.
+//! Which regions go to which encoder is the shared candidate generator
+//! (`arcen_media::plan_candidate_layouts`); each layout is bound to
+//! `multi_capenc`'s exact pipeline specs. Every hardware binding therefore
+//! remains tied to the committed dedicated Xorg head/output index or virtual
+//! output; no measurement adapter is allowed to auto-select a different GPU
+//! or backend.
 
-use arcen_media::video::{adaptive_roster_codec_ladder, EncoderBackend};
+use arcen_media::video::EncoderBackend;
+#[cfg(test)]
+use arcen_media::BoundEncoderSet;
 use arcen_media::{
-    admit_encoder_sets, ActivityClass, BitrateBudgetKbps, ChromaSubsampling, DirtyRatio,
-    EncoderAdmissionError, EncoderAdmissionThresholds, EncoderBindingId, EncoderMeasurementAdapter,
-    EncoderProbeFailure, EncoderProbeRequest, EncoderProbeTrace, EncoderSetAttemptOutcome,
-    EncoderSetCandidate, EncoderSetDecision, MediaContractError, MediaStreamEpoch,
-    RegionActivityProfile, RegionActivityProfiles, RegionAdmissionPriority, RegionEncoderBinding,
-    RegionGeneration, RegionId, RegionMediaPlan, RegionMediaRoster, VideoCodec, VideoConfiguration,
+    plan_candidate_layouts, BoundEncoderPlan, CandidateLayout, CandidatePlanError, CandidatePolicy,
+    CandidateVideo, ChromaSubsampling, CodecChoice, DefaultWorkloadError, EncoderAdmissionError,
+    EncoderAdmissionThresholds, EncoderBindingId, EncoderMeasurementAdapter, EncoderProbeFailure,
+    EncoderProbeRequest, EncoderProbeTrace, EncoderSetCandidate, EncoderSetDecision,
+    MediaContractError, MediaStreamEpoch, RegionActivityProfiles, RegionEncoderBinding,
+    RegionMediaRoster, SlotPlanError, VideoCodec, WorkloadRegion,
 };
+use arcen_outputs::RegionReason;
 use thiserror::Error;
 
 use crate::display::topology::LinuxTopologyPlan;
 
 use super::capenc::EncoderSelection;
 use super::multi_capenc::{
-    build_pipeline_specs_with_resources, MonitorPipelineSpec, MonitorPipelineTemplate,
-    MultiCapencConfigError,
+    build_pipeline_specs, candidate_region, roster_hardware, MonitorPipelineSpec,
+    MonitorPipelineTemplate, MultiCapencConfigError,
 };
 
 #[derive(Debug, Error)]
@@ -61,41 +66,78 @@ pub enum LinuxEncoderAdmissionError {
         max_width: u32,
         max_height: u32,
     },
+    /// A full-colour display in a session that is not 4:4:4 (the shared
+    /// `region_chroma` rule). A session served as Auto relaxes full-colour
+    /// marks before planning (`plan_under_served_contract`).
+    #[error("monitor {monitor_id} requires full colour in a session that is not 4:4:4")]
+    FullColorRequiresYuv444 { monitor_id: u16 },
 }
 
+impl From<DefaultWorkloadError> for LinuxEncoderAdmissionError {
+    fn from(error: DefaultWorkloadError) -> Self {
+        match error {
+            DefaultWorkloadError::Region(error) => Self::Region(error),
+            DefaultWorkloadError::MissingRegion(monitor_id) => Self::MissingPipelineSpec {
+                monitor_id: monitor_id.get(),
+            },
+            DefaultWorkloadError::Admission(error) => Self::Admission(error),
+        }
+    }
+}
+
+/// What launches one Linux candidate: its capenc specs, and each display's
+/// own chroma reason its applied media plan publishes.
 #[derive(Clone, Debug)]
-struct PlannedEncoderSet {
-    candidate: EncoderSetCandidate,
+struct PlannedPipelines {
     specs: Vec<MonitorPipelineSpec>,
+    chroma_reasons: Vec<RegionReason>,
 }
 
-/// Ordered Linux candidate sets plus the exact capenc specs behind each one.
+impl std::ops::Deref for PlannedPipelines {
+    type Target = [MonitorPipelineSpec];
+
+    fn deref(&self) -> &Self::Target {
+        &self.specs
+    }
+}
+
+/// Ordered Linux candidate sets plus the exact capenc specs behind each one,
+/// on the shared [`BoundEncoderPlan`].
 #[derive(Clone, Debug)]
 pub struct LinuxEncoderAdmissionPlan {
-    sets: Vec<PlannedEncoderSet>,
-    profiles: RegionActivityProfiles,
+    plan: BoundEncoderPlan<PlannedPipelines>,
 }
 
 impl LinuxEncoderAdmissionPlan {
     #[must_use]
     pub fn candidate_count(&self) -> usize {
-        self.sets.len()
+        self.plan.candidate_count()
     }
 
     #[must_use]
     pub fn primary_specs(&self) -> &[MonitorPipelineSpec] {
-        &self.sets[0].specs
+        &self.plan.primary().specs
     }
 
     #[must_use]
     pub const fn activity_profiles(&self) -> &RegionActivityProfiles {
-        &self.profiles
+        self.plan.activity_profiles()
     }
 
     #[must_use]
     pub fn selected_specs(&self, decision: &EncoderSetDecision) -> Option<&[MonitorPipelineSpec]> {
-        let index = decision.selected_candidate_index()?;
-        self.sets.get(index).map(|set| set.specs.as_slice())
+        self.plan
+            .selected(decision)
+            .map(|pipelines| pipelines.specs.as_slice())
+    }
+
+    /// Each display's chroma reason in the encoder set this decision
+    /// accepted: a 4:2:0 request refused inside a ten-bit 4:4:4 contract.
+    #[must_use]
+    pub fn selected_chroma_reasons(&self, decision: &EncoderSetDecision) -> &[RegionReason] {
+        self.plan
+            .selected(decision)
+            .map_or(&[], |pipelines| pipelines.chroma_reasons.as_slice())
     }
 
     /// The negotiated media roster of the encoder set this decision accepted.
@@ -110,8 +152,7 @@ impl LinuxEncoderAdmissionPlan {
         &self,
         decision: &EncoderSetDecision,
     ) -> Option<&RegionMediaRoster> {
-        let index = decision.selected_candidate_index()?;
-        self.sets.get(index).map(|set| set.candidate.roster())
+        self.plan.selected_media_roster(decision)
     }
 
     /// Runs the shared concurrent measurement framework over these exact
@@ -126,10 +167,7 @@ impl LinuxEncoderAdmissionPlan {
         thresholds: EncoderAdmissionThresholds,
         adapter: &A,
     ) -> Result<EncoderSetDecision, LinuxEncoderAdmissionError> {
-        let candidates = self.sets.iter().map(|set| set.candidate.clone()).collect();
-        Ok(admit_encoder_sets(
-            candidates, profiles, thresholds, adapter,
-        )?)
+        Ok(self.plan.admit(profiles, thresholds, adapter)?)
     }
 
     /// Executes the production bounded child-process probes.
@@ -143,7 +181,12 @@ impl LinuxEncoderAdmissionPlan {
         thresholds: EncoderAdmissionThresholds,
     ) -> Result<EncoderSetDecision, LinuxEncoderAdmissionError> {
         let adapter = LinuxChildProbeAdapter { plan: self };
-        self.admit(&self.profiles, thresholds, &adapter)
+        self.admit(self.plan.activity_profiles(), thresholds, &adapter)
+    }
+
+    #[cfg(test)]
+    fn sets(&self) -> &[BoundEncoderSet<PlannedPipelines>] {
+        self.plan.sets()
     }
 }
 
@@ -156,35 +199,31 @@ impl EncoderMeasurementAdapter for LinuxChildProbeAdapter<'_> {
         &self,
         request: &EncoderProbeRequest,
     ) -> Result<EncoderProbeTrace, EncoderProbeFailure> {
-        let set = self.plan.sets.get(request.candidate_index).ok_or_else(|| {
-            EncoderProbeFailure::invalid("probe candidate index is outside the Linux plan")
-        })?;
-        let spec = set
-            .specs
+        let spec = self
+            .plan
+            .plan
+            .probe_payload(request)?
             .iter()
             .find(|spec| spec.session_monitor_id == request.plan.session_monitor_id)
             .ok_or_else(|| EncoderProbeFailure::invalid("Linux probe pipeline spec is missing"))?;
-        let expected_binding = set
-            .candidate
-            .binding(request.plan.session_monitor_id)
-            .ok_or_else(|| EncoderProbeFailure::invalid("Linux probe binding is missing"))?;
-        if expected_binding != &request.binding_id {
-            return Err(EncoderProbeFailure::invalid(
-                "Linux probe binding differs from the planned candidate",
-            ));
-        }
         let mut command = super::capenc::admission_probe_command(&spec.config)
             .map_err(|error| EncoderProbeFailure::context_open(error.to_string()))?;
         arcen_capenc::admission_probe::run_admission_probe_child(command.as_std_mut(), request)
     }
 }
 
-/// Builds ordered Linux candidates from the exact multi-capenc resource
-/// planner.
+/// Builds ordered Linux candidates.
 ///
-/// Candidate zero honors the operator's optional hardware ceiling. Later
-/// candidates progressively move only non-full-color regions to exact
-/// OpenH264 plans. No count is inferred from a vendor name or model.
+/// Which regions go to NVENC or OpenH264, in which order, is the shared
+/// [`plan_candidate_layouts`] under the rule for the roster's encoder
+/// ([`super::multi_capenc::roster_hardware`]). On NVENC, under the released
+/// Linux rule, candidate zero honors the operator's optional hardware
+/// ceiling, and later candidates progressively move only non-full-color
+/// regions to exact OpenH264 plans. A software-only roster is the shared
+/// checked all-software set: OpenH264's own contract on every display.
+/// No count is inferred from a vendor name or model. This Pier states its
+/// committed monitors and binds each layout to the exact capenc specs of
+/// its dedicated Xorg heads or virtual outputs.
 ///
 /// A *further-degraded* candidate is only offered when every region it moves
 /// to OpenH264 fits that encoder's exact limits. One whose geometry OpenH264
@@ -192,299 +231,186 @@ impl EncoderMeasurementAdapter for LinuxChildProbeAdapter<'_> {
 /// declines to measure, never a reason to refuse the whole session. Candidate
 /// zero is the one mandatory set: its refusal is exactly the refusal
 /// [`super::multi_capenc::validate_monitor_resource_policy`] already returns
-/// for the same ceiling at admission time, so auth-time admission and
-/// attachment-time planning can never disagree about whether the operator's
-/// configured ceiling can serve a committed topology.
+/// for the same ceiling at admission time (both are the shared candidate-zero
+/// rule), so auth-time admission and attachment-time planning can never
+/// disagree about whether the operator's configured ceiling can serve a
+/// committed topology.
 ///
 /// # Errors
 ///
-/// Returns the existing multi-capenc policy error or a media/binding contract
-/// error.
+/// Returns the multi-capenc policy error or a media/binding contract error.
 pub fn plan_encoder_sets(
     topology: &LinuxTopologyPlan,
     template: &MonitorPipelineTemplate,
     hardware_context_ceiling: Option<u8>,
     allow_software_fallback: bool,
 ) -> Result<LinuxEncoderAdmissionPlan, LinuxEncoderAdmissionError> {
-    let monitor_count = topology.monitors.len();
-    let hardware_max = hardware_context_ceiling
-        .map_or(monitor_count, usize::from)
-        .min(monitor_count);
-    let full_color_required = topology
+    let Some(codec) = VideoCodec::from_token(&template.codec) else {
+        return Err(LinuxEncoderAdmissionError::UnsupportedCodec {
+            monitor_id: topology
+                .monitors
+                .first()
+                .map_or(0, |monitor| monitor.session_monitor_id.get()),
+            codec: template.codec.clone(),
+        });
+    };
+    let nvenc = template.encoder == EncoderSelection::NativeNvenc;
+    let adaptive = nvenc
+        && template.video_selection
+            == arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance;
+    let regions = topology
         .monitors
         .iter()
-        .filter(|monitor| {
-            monitor.quality_intent
-                == arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired
-        })
-        .count();
-    if full_color_required > hardware_max {
-        return Err(MultiCapencConfigError::FullColorExceedsNvencLimit {
-            required: full_color_required,
-            limit: hardware_max,
-        }
-        .into());
-    }
-    if monitor_count > hardware_max && !allow_software_fallback {
-        return Err(MultiCapencConfigError::SoftwareFallbackDisabled {
-            requested: monitor_count,
-            limit: hardware_max,
-        }
-        .into());
-    }
-
-    let hardware_counts =
-        if template.encoder == EncoderSelection::NativeNvenc && allow_software_fallback {
-            (full_color_required..=hardware_max)
-                .rev()
-                .collect::<Vec<_>>()
+        .map(|monitor| candidate_region(monitor, template.fps_for(&monitor.client_display_id)))
+        .collect::<Vec<_>>();
+    let (hardware, compat) = roster_hardware(template.encoder, hardware_context_ceiling);
+    let policy = CandidatePolicy {
+        hardware,
+        allow_software_fallback,
+        video: CandidateVideo {
+            codec,
+            chroma: if template.yuv444 {
+                ChromaSubsampling::Yuv444
+            } else {
+                ChromaSubsampling::Yuv420
+            },
+            bit_depth: template.bit_depth,
+        },
+        codec_choice: if adaptive {
+            CodecChoice::AdaptiveRoster {
+                client: template.client_video,
+            }
         } else {
-            vec![hardware_max]
-        };
+            CodecChoice::Exact
+        },
+        range: template.color_range,
+        matrix: template.color_matrix,
+        primaries: template.color_primaries,
+        transfer: template.transfer,
+        epoch: MediaStreamEpoch::new(topology.generation.get())?,
+        compat,
+    };
+    let layouts = plan_candidate_layouts(&regions, &policy)?;
 
-    let codec_templates = adaptive_codec_templates(topology, template);
-    if let [only] = codec_templates.as_slice() {
-        refuse_oversize_codec(topology, only)?;
-    }
-    let mut sets = Vec::with_capacity(hardware_counts.len() * codec_templates.len());
-    // Exhaust same-GPU codec options before moving any region to software.
-    // This preserves the product ranking: hardware AV1 -> hardware HEVC ->
-    // hardware H.264 -> mixed/software candidates.
-    for hardware_count in &hardware_counts {
-        for codec_template in &codec_templates {
-            let limit = u8::try_from(*hardware_count).unwrap_or(u8::MAX);
-            let specs = match build_pipeline_specs_with_resources(
-                topology,
-                codec_template,
-                Some(limit),
-                allow_software_fallback,
-            ) {
-                Ok(specs) => specs,
-                Err(MultiCapencConfigError::SoftwareGeometryWouldClamp { .. })
-                    if !sets.is_empty() =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let candidate = candidate_from_specs(topology, &specs)?;
-            sets.push(PlannedEncoderSet { candidate, specs });
+    let mut sets = Vec::with_capacity(layouts.len());
+    for layout in &layouts {
+        let mut codec_template = template.clone();
+        if adaptive {
+            codec_template.codec = layout.video.codec.token().to_string();
         }
+        codec_template.yuv444 = layout.video.chroma == ChromaSubsampling::Yuv444;
+        codec_template.bit_depth = layout.video.bit_depth;
+        let mut specs = build_pipeline_specs(topology, &codec_template)?;
+        // Each display's capenc encodes exactly the plan the set offers it:
+        // a display on OpenH264, in a mixed set or a software-only roster,
+        // gets OpenH264's contract, not the session's video (GAP-077).
+        for (spec, assignment) in specs.iter_mut().zip(&layout.regions) {
+            let plan = assignment.plan;
+            if plan.backend == EncoderBackend::OpenH264 {
+                spec.config.encoder = EncoderSelection::SoftwareH264;
+                spec.config.codec = plan.video.codec.token().to_string();
+            }
+            spec.config.yuv444 = plan.video.chroma == ChromaSubsampling::Yuv444;
+            spec.config.fps = plan.fps;
+            spec.config.bit_depth = plan.video.bit_depth;
+            spec.config.color_matrix = plan.video.matrix;
+            spec.config.qp_map = codec_template.qp_map_for_config(&spec.config);
+        }
+        let candidate = candidate_from_layout(topology, layout, &specs)?;
+        let chroma_reasons = layout
+            .regions
+            .iter()
+            .filter_map(|assignment| {
+                assignment.chroma_refusal.map(|refusal| RegionReason {
+                    session_monitor_id: assignment.plan.session_monitor_id,
+                    reason: refusal.token(),
+                    degraded: false,
+                })
+            })
+            .collect();
+        sets.push((
+            candidate,
+            PlannedPipelines {
+                specs,
+                chroma_reasons,
+            },
+        ));
     }
     debug_assert!(
         !sets.is_empty(),
         "candidate zero is either planned or returned as an error"
     );
-    let profiles = activity_profiles(topology, &sets)?;
-    Ok(LinuxEncoderAdmissionPlan { sets, profiles })
+    let regions = topology.monitors.iter().map(|monitor| WorkloadRegion {
+        session_monitor_id: monitor.session_monitor_id,
+        primary: monitor.primary,
+        full_color: monitor.quality_intent
+            == arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired,
+    });
+    let plan = BoundEncoderPlan::with_default_workload(sets, topology.generation.get(), regions)?;
+    Ok(LinuxEncoderAdmissionPlan { plan })
 }
 
-/// Expand one adaptive NVENC preference into uniform, whole-roster codec
-/// candidates. The aggregate admission framework measures candidate zero for
-/// every region before moving to candidate one, so no monitor can independently
-/// fall back to a different codec. A codec that cannot encode the largest
-/// monitor is no candidate; past H.264's ceiling the roster climbs to a codec
-/// the Deck decodes (`adaptive_codec_ladder_for_size`).
-fn adaptive_codec_templates(
-    topology: &LinuxTopologyPlan,
-    template: &MonitorPipelineTemplate,
-) -> Vec<MonitorPipelineTemplate> {
-    if template.encoder != EncoderSelection::NativeNvenc
-        || template.video_selection
-            != arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance
-    {
-        return vec![template.clone()];
-    }
-
-    let Some(preferred) = VideoCodec::from_token(&template.codec) else {
-        return vec![template.clone()];
-    };
-    let ladder = adaptive_roster_codec_ladder(
-        preferred,
-        EncoderBackend::NativeNvenc,
-        topology
-            .monitors
-            .iter()
-            .map(|monitor| (monitor.width, monitor.height)),
-        template.client_video,
-    );
-    ladder
-        .iter()
-        .map(|codec| {
-            let mut candidate = template.clone();
-            candidate.codec = codec.token().to_string();
-            candidate.yuv444 = false;
-            if *codec == VideoCodec::H264 {
-                candidate.bit_depth = arcen_media::BitDepth::Eight;
+impl From<CandidatePlanError> for LinuxEncoderAdmissionError {
+    fn from(error: CandidatePlanError) -> Self {
+        match error {
+            CandidatePlanError::FullColorExceedsHardwareCeiling { required, ceiling } => {
+                Self::Pipeline(
+                    SlotPlanError::FullColorExceedsHardwareCeiling { required, ceiling }.into(),
+                )
             }
-            candidate
-        })
-        .collect()
-}
-
-/// Refuses, before any encoder is probed, a roster whose one NVENC codec
-/// cannot encode its largest monitor (`codec_dimension_ceiling`): an exact
-/// H.264 request on 5120 px monitors otherwise fails `InitializeEncoder`
-/// and reads as a capacity refusal.
-fn refuse_oversize_codec(
-    topology: &LinuxTopologyPlan,
-    template: &MonitorPipelineTemplate,
-) -> Result<(), LinuxEncoderAdmissionError> {
-    if template.encoder != EncoderSelection::NativeNvenc {
-        return Ok(());
-    }
-    let Some(codec) = VideoCodec::from_token(&template.codec) else {
-        return Ok(());
-    };
-    let (max_width, max_height) =
-        arcen_media::video::codec_dimension_ceiling(EncoderBackend::NativeNvenc, codec);
-    match topology.monitors.iter().find(|monitor| {
-        !arcen_media::video::codec_fits_dimensions(
-            EncoderBackend::NativeNvenc,
-            codec,
-            monitor.width,
-            monitor.height,
-        )
-    }) {
-        Some(monitor) => Err(LinuxEncoderAdmissionError::CodecExceedsEncoder {
-            codec: template.codec.clone(),
-            width: monitor.width,
-            height: monitor.height,
-            max_width,
-            max_height,
-        }),
-        None => Ok(()),
-    }
-}
-
-fn activity_profiles(
-    topology: &LinuxTopologyPlan,
-    sets: &[PlannedEncoderSet],
-) -> Result<RegionActivityProfiles, LinuxEncoderAdmissionError> {
-    let generation = RegionGeneration::new(topology.generation.get())?;
-    let mut profiles = Vec::with_capacity(topology.monitors.len());
-    for monitor in &topology.monitors {
-        let full_color = monitor.quality_intent
-            == arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired;
-        let active = monitor.primary || full_color;
-        let target_fps = if active {
-            sets.iter()
-                .filter_map(|set| {
-                    set.candidate
-                        .roster()
-                        .plan(monitor.session_monitor_id)
-                        .map(|plan| plan.fps)
-                })
-                .min()
-                .ok_or(LinuxEncoderAdmissionError::MissingPipelineSpec {
-                    monitor_id: monitor.session_monitor_id.get(),
-                })?
-        } else {
-            1
-        };
-        profiles.push(RegionActivityProfile {
-            session_monitor_id: monitor.session_monitor_id,
-            region_generation: generation,
-            region_id: RegionId::new(u32::from(monitor.session_monitor_id.get()))?,
-            activity_class: if active {
-                ActivityClass::FullMotion
-            } else {
-                ActivityClass::Idle
-            },
-            dirty_ratio: if active {
-                DirtyRatio::FULL
-            } else {
-                DirtyRatio::ZERO
-            },
-            target_fps,
-            priority: if full_color {
-                RegionAdmissionPriority::FullColorRequired
-            } else {
-                RegionAdmissionPriority::Standard
-            },
-        });
-    }
-    Ok(RegionActivityProfiles::new(profiles)?)
-}
-
-pub fn emit_admission_telemetry(decision: &EncoderSetDecision) {
-    for attempt in decision.attempts() {
-        match &attempt.outcome {
-            EncoderSetAttemptOutcome::Passed(measurements)
-            | EncoderSetAttemptOutcome::ThresholdFailed { measurements, .. } => {
-                tracing::info!(
-                    target: crate::logging::target::CAPENC,
-                    candidate = attempt.candidate_index,
-                    passed = attempt.outcome.passed(),
-                    p50_encode_ms = ?measurements.p50_encode_latency.as_millis(),
-                    p95_encode_ms = ?measurements.p95_encode_latency.as_millis(),
-                    p50_queue_ms = ?measurements.p50_queue_age.as_millis(),
-                    p95_queue_ms = ?measurements.p95_queue_age.as_millis(),
-                    delivered_millifps = measurements.delivered_millifps,
-                    fairness_basis_points = measurements.fairness_basis_points,
-                    "aggregate encoder admission measurement"
-                );
-                for region in &measurements.per_region {
-                    tracing::info!(
-                        target: crate::logging::target::CAPENC,
-                        candidate = attempt.candidate_index,
-                        monitor_id = region.session_monitor_id.get(),
-                        p50_encode_ms = ?region.p50_encode_latency.as_millis(),
-                        p95_encode_ms = ?region.p95_encode_latency.as_millis(),
-                        p50_queue_ms = ?region.p50_queue_age.as_millis(),
-                        p95_queue_ms = ?region.p95_queue_age.as_millis(),
-                        delivered_millifps = region.delivered_millifps,
-                        delivery_ratio_basis_points = region.delivery_ratio_basis_points,
-                        "region encoder admission measurement"
-                    );
+            CandidatePlanError::FullColorWithoutHardwareEncoder { session_monitor_id } => {
+                Self::Pipeline(
+                    SlotPlanError::FullColorWithoutHardwareEncoder { session_monitor_id }.into(),
+                )
+            }
+            CandidatePlanError::SoftwareFallbackDisabled { requested, ceiling } => Self::Pipeline(
+                SlotPlanError::SoftwareFallbackDisabled { requested, ceiling }.into(),
+            ),
+            CandidatePlanError::SoftwareGeometryUnsupported {
+                session_monitor_id,
+                width,
+                height,
+            } => Self::Pipeline(
+                SlotPlanError::SoftwareGeometryUnsupported {
+                    session_monitor_id,
+                    width,
+                    height,
+                }
+                .into(),
+            ),
+            CandidatePlanError::FullColorRequiresYuv444 { session_monitor_id } => {
+                Self::FullColorRequiresYuv444 {
+                    monitor_id: session_monitor_id.get(),
                 }
             }
-            EncoderSetAttemptOutcome::ProbeFailed { failures } => {
-                tracing::warn!(
-                    target: crate::logging::target::CAPENC,
-                    candidate = attempt.candidate_index,
-                    failures = failures.len(),
-                    "aggregate encoder admission probe failed"
-                );
-                // Without the per-region cause, a rejected candidate is
-                // indistinguishable from a slow one in the field: name the
-                // exact region, failure kind and detail that refused.
-                for failure in failures {
-                    tracing::warn!(
-                        target: crate::logging::target::CAPENC,
-                        candidate = attempt.candidate_index,
-                        monitor_id = failure.session_monitor_id.get(),
-                        kind = ?failure.failure.kind,
-                        detail = %failure.failure.detail,
-                        "region encoder admission probe failed"
-                    );
-                }
-            }
+            CandidatePlanError::CodecExceedsEncoder {
+                codec,
+                width,
+                height,
+                max_width,
+                max_height,
+            } => Self::CodecExceedsEncoder {
+                codec: codec.token().to_owned(),
+                width,
+                height,
+                max_width,
+                max_height,
+            },
+            CandidatePlanError::Media(error) => Self::Media(error),
         }
     }
-    tracing::info!(
-        target: crate::logging::target::CAPENC,
-        decision = match decision {
-            EncoderSetDecision::Accept { .. } => "accept",
-            EncoderSetDecision::Reassign { .. } => "reassign",
-            EncoderSetDecision::StepDown { .. } => "step_down",
-            EncoderSetDecision::Reject { .. } => "reject",
-        },
-        selected_candidate = ?decision.selected_candidate_index(),
-        admitted_fps = decision.fps_stepdown().map(|step| step.admitted_fps),
-        requested_fps = decision.fps_stepdown().map(|step| step.requested_fps),
-        "aggregate encoder admission decision"
-    );
 }
 
-fn candidate_from_specs(
+/// Binds one shared candidate layout to the committed heads or virtual
+/// outputs its specs capture.
+fn candidate_from_layout(
     topology: &LinuxTopologyPlan,
+    layout: &CandidateLayout,
     specs: &[MonitorPipelineSpec],
 ) -> Result<EncoderSetCandidate, LinuxEncoderAdmissionError> {
-    let epoch = MediaStreamEpoch::new(topology.generation.get())?;
     let mut plans = Vec::with_capacity(topology.monitors.len());
     let mut bindings = Vec::with_capacity(topology.monitors.len());
-    for monitor in &topology.monitors {
+    for (monitor, assignment) in topology.monitors.iter().zip(&layout.regions) {
         let spec = specs
             .iter()
             .find(|spec| spec.session_monitor_id == monitor.session_monitor_id)
@@ -524,38 +450,7 @@ fn candidate_from_specs(
                 });
             }
         };
-        let codec = VideoCodec::from_token(&spec.config.codec).ok_or_else(|| {
-            LinuxEncoderAdmissionError::UnsupportedCodec {
-                monitor_id: monitor.session_monitor_id.get(),
-                codec: spec.config.codec.clone(),
-            }
-        })?;
-        let chroma = if spec.config.yuv444 {
-            ChromaSubsampling::Yuv444
-        } else {
-            ChromaSubsampling::Yuv420
-        };
-        plans.push(RegionMediaPlan::new(
-            monitor.session_monitor_id,
-            epoch,
-            backend,
-            VideoConfiguration {
-                codec,
-                chroma,
-                bit_depth: spec.config.bit_depth,
-                range: spec.config.color_range,
-                matrix: spec.config.color_matrix,
-                ..VideoConfiguration::legacy_h264()
-            },
-            spec.config.width,
-            spec.config.height,
-            spec.config.fps,
-            BitrateBudgetKbps::nominal_for_geometry(
-                spec.config.width,
-                spec.config.height,
-                spec.config.fps,
-            ),
-        )?);
+        plans.push(assignment.plan);
         bindings.push(RegionEncoderBinding {
             session_monitor_id: monitor.session_monitor_id,
             binding_id: EncoderBindingId::new(format!(
@@ -585,6 +480,7 @@ mod tests {
 
     use super::*;
     use crate::display::topology::LinuxMonitorPlan;
+    use arcen_media::EncoderSetAttemptOutcome;
 
     fn sid(value: u16) -> SessionMonitorId {
         SessionMonitorId::new(value).expect("monitor id")
@@ -824,6 +720,28 @@ mod tests {
         assert_eq!(kept, asked);
     }
 
+    /// The auth-time resource admission the Pier runs at sign-in for this
+    /// topology and session template, with software fallback allowed.
+    fn admitted_at_sign_in(
+        topology: &LinuxTopologyPlan,
+        template: &MonitorPipelineTemplate,
+        ceiling: Option<u8>,
+    ) -> Result<(), MultiCapencConfigError> {
+        crate::media::multi_capenc::validate_monitor_resource_policy(
+            topology,
+            template.encoder,
+            ceiling,
+            true,
+            crate::media::multi_capenc::candidate_zero_nvenc_codec(
+                topology,
+                template.encoder,
+                &template.codec,
+                template.video_selection,
+                template.client_video,
+            ),
+        )
+    }
+
     fn thresholds() -> EncoderAdmissionThresholds {
         EncoderAdmissionThresholds {
             measurement_window: Duration::from_secs(1),
@@ -842,16 +760,16 @@ mod tests {
         let plan = plan_encoder_sets(&topology(), &template(), None, true).expect("plan");
         assert_eq!(plan.candidate_count(), 2);
 
-        let fallback = &plan.sets[1];
+        let fallback = &plan.sets()[1];
         assert_eq!(
-            fallback.specs[0].config.encoder,
+            fallback.payload[0].config.encoder,
             EncoderSelection::SoftwareH264
         );
         assert_eq!(
-            fallback.specs[1].config.encoder,
+            fallback.payload[1].config.encoder,
             EncoderSelection::NativeNvenc
         );
-        assert!(fallback.specs[1].config.yuv444);
+        assert!(fallback.payload[1].config.yuv444);
         assert!(fallback
             .candidate
             .binding(sid(2))
@@ -895,21 +813,21 @@ mod tests {
             plan_encoder_sets(&topology, &template, None, false).expect("adaptive codec plan");
         assert_eq!(plan.candidate_count(), 3);
         assert_eq!(
-            plan.sets
+            plan.sets()
                 .iter()
-                .map(|set| set.specs[0].config.codec.as_str())
+                .map(|set| set.payload[0].config.codec.as_str())
                 .collect::<Vec<_>>(),
             ["av1", "h265", "h264"]
         );
-        for set in &plan.sets {
-            let codec = &set.specs[0].config.codec;
+        for set in plan.sets() {
+            let codec = &set.payload[0].config.codec;
             assert!(
-                set.specs.iter().all(|spec| spec.config.codec == *codec),
+                set.payload.iter().all(|spec| spec.config.codec == *codec),
                 "one aggregate candidate must never mix codecs across monitors"
             );
         }
-        assert!(plan.sets[2]
-            .specs
+        assert!(plan.sets()[2]
+            .payload
             .iter()
             .all(|spec| spec.config.bit_depth == arcen_media::BitDepth::Eight));
     }
@@ -946,9 +864,9 @@ mod tests {
         let codecs = |template: &MonitorPipelineTemplate| {
             plan_encoder_sets(&topology, template, None, false)
                 .expect("plan")
-                .sets
+                .sets()
                 .iter()
-                .map(|set| set.specs[0].config.codec.clone())
+                .map(|set| set.payload[0].config.codec.clone())
                 .collect::<Vec<_>>()
         };
         template.client_video = Some(arcen_protocol::messages::ClientVideoCapabilitiesMsg {
@@ -1090,14 +1008,14 @@ mod tests {
                 .all(|spec| spec.config.encoder == EncoderSelection::NativeNvenc),
             "candidate zero keeps every region on hardware"
         );
-        let reassigned = &plan.sets[1];
+        let reassigned = &plan.sets()[1];
         assert_eq!(
-            reassigned.specs[0].config.encoder,
+            reassigned.payload[0].config.encoder,
             EncoderSelection::NativeNvenc,
             "the oversize primary is never reassigned to OpenH264"
         );
         assert_eq!(
-            reassigned.specs[1].config.encoder,
+            reassigned.payload[1].config.encoder,
             EncoderSelection::SoftwareH264,
             "only the region OpenH264 can encode exactly is reassigned"
         );
@@ -1123,16 +1041,37 @@ mod tests {
         );
     }
 
-    /// Candidate zero stays mandatory: when the operator's own ceiling forces a
-    /// region OpenH264 cannot encode exactly onto software, planning still
-    /// refuses — the identical refusal `validate_monitor_resource_policy`
-    /// returns at admission time, so the two can never disagree.
+    /// #627 step 5a, feasibility first: when the operator's ceiling leaves
+    /// one hardware slot, it goes to the region OpenH264 cannot encode
+    /// exactly (here the 6016x3384 secondary), not to the primary. 0.23.2 gave
+    /// it to the primary and refused the session; auth-time admission and
+    /// attachment-time planning still agree.
     #[test]
-    fn candidate_zero_infeasibility_still_refuses_and_matches_admission() {
+    fn the_last_slot_goes_to_the_region_software_cannot_take_and_admission_agrees() {
         let mut topology = oversize_primary_topology();
         topology.monitors[0].primary = false;
         topology.monitors[1].primary = true;
 
+        let plan = plan_encoder_sets(&topology, &template(), Some(1), true)
+            .expect("the oversize secondary takes the slot");
+        assert_eq!(plan.candidate_count(), 1);
+        assert_eq!(
+            plan.primary_specs()[0].config.encoder,
+            EncoderSelection::NativeNvenc
+        );
+        assert_eq!(
+            plan.primary_specs()[1].config.encoder,
+            EncoderSelection::SoftwareH264
+        );
+        assert!(
+            admitted_at_sign_in(&topology, &template(), Some(1)).is_ok(),
+            "auth-time admission admits exactly what attachment-time planning plans"
+        );
+
+        // Two regions OpenH264 cannot take and one slot: still refused, by
+        // both.
+        topology.monitors[1].width = 6_016;
+        topology.monitors[1].height = 3_384;
         let planned = plan_encoder_sets(&topology, &template(), Some(1), true);
         assert!(matches!(
             planned,
@@ -1144,10 +1083,565 @@ mod tests {
                 }
             ))
         ));
-        assert!(
-            crate::media::multi_capenc::validate_monitor_resource_policy(&topology, Some(1), true)
-                .is_err(),
-            "auth-time admission refuses exactly what attachment-time planning refuses"
-        );
+        assert!(admitted_at_sign_in(&topology, &template(), Some(1)).is_err());
+    }
+
+    /// v0.23.2 characterisation (#627 step 1): what this planner produces
+    /// today, pinned as small tables before any of it moves to shared code.
+    /// The same scenario names appear in the Windows planner's tests; a
+    /// row marked `DIVERGENCE n` is where the two Piers differ today on the
+    /// same input, numbered as in #627's "Differences to decide explicitly".
+    /// They are pinned as they are, not smoothed over.
+    mod characterisation {
+        use arcen_media::RegionMediaPlan;
+
+        use super::*;
+
+        /// `id backend codec chroma depth range matrix WxH@fps budget`.
+        fn region(plan: &RegionMediaPlan) -> String {
+            let video = plan.video;
+            format!(
+                "{} {} {} {:?} {:?} {:?} {:?} {}x{}@{} {}",
+                plan.session_monitor_id.get(),
+                plan.backend.ready_token(),
+                video.codec.token(),
+                video.chroma,
+                video.bit_depth,
+                video.range,
+                video.matrix,
+                plan.width,
+                plan.height,
+                plan.fps,
+                plan.bitrate_budget.get(),
+            )
+        }
+
+        /// Every candidate set in order, one row per region.
+        fn sets(plan: &LinuxEncoderAdmissionPlan) -> Vec<Vec<String>> {
+            plan.sets()
+                .iter()
+                .map(|set| set.candidate.roster().plans().iter().map(region).collect())
+                .collect()
+        }
+
+        /// `id class target_fps priority`.
+        fn workload(plan: &LinuxEncoderAdmissionPlan) -> Vec<String> {
+            plan.activity_profiles()
+                .profiles()
+                .iter()
+                .map(|profile| {
+                    format!(
+                        "{} {:?} {} {:?}",
+                        profile.session_monitor_id.get(),
+                        profile.activity_class,
+                        profile.target_fps,
+                        profile.priority
+                    )
+                })
+                .collect()
+        }
+
+        /// The native launch payload: `id head out=n encoder codec 444 depth fps`.
+        fn payload(specs: &[MonitorPipelineSpec]) -> Vec<String> {
+            specs
+                .iter()
+                .map(|spec| {
+                    format!(
+                        "{} {} out={} {:?} {} 444={} {:?} {}fps",
+                        spec.session_monitor_id.get(),
+                        spec.head,
+                        spec.output_index,
+                        spec.config.encoder,
+                        spec.config.codec,
+                        spec.config.yuv444,
+                        spec.config.bit_depth,
+                        spec.config.fps,
+                    )
+                })
+                .collect()
+        }
+
+        /// `kind selected=n passed=[..]` after measuring with `adapter`.
+        fn decide<A: EncoderMeasurementAdapter>(
+            plan: &LinuxEncoderAdmissionPlan,
+            adapter: &A,
+        ) -> (String, EncoderSetDecision) {
+            let decision = plan
+                .admit(plan.activity_profiles(), thresholds(), adapter)
+                .expect("decision");
+            let kind = match decision {
+                EncoderSetDecision::Accept { .. } => "accept",
+                EncoderSetDecision::Reassign { .. } => "reassign",
+                EncoderSetDecision::StepDown { .. } => "step_down",
+                EncoderSetDecision::Reject { .. } => "reject",
+            };
+            let passed = decision
+                .attempts()
+                .iter()
+                .map(|attempt| attempt.outcome.passed())
+                .collect::<Vec<_>>();
+            (
+                format!(
+                    "{kind} selected={:?} passed={passed:?}",
+                    decision.selected_candidate_index()
+                ),
+                decision,
+            )
+        }
+
+        fn layout(monitors: Vec<LinuxMonitorPlan>) -> LinuxTopologyPlan {
+            LinuxTopologyPlan {
+                backend: crate::display::topology::LinuxTopologyBackend::DedicatedXorg,
+                generation: TopologyGeneration::new(7).expect("generation"),
+                virtual_width: monitors.iter().map(|monitor| monitor.width).sum(),
+                virtual_height: monitors
+                    .iter()
+                    .map(|monitor| monitor.height)
+                    .max()
+                    .unwrap_or(0),
+                monitors,
+            }
+        }
+
+        fn standard(id: u16, primary: bool, width: u32, height: u32) -> LinuxMonitorPlan {
+            sized_monitor(
+                id,
+                &format!("DFP-{}", id - 1),
+                primary,
+                MonitorQualityIntentMsg::HostDefault,
+                width,
+                height,
+            )
+        }
+
+        fn mixed_intents() -> LinuxTopologyPlan {
+            let mut topology = layout(vec![
+                standard(1, true, 1_920, 1_080),
+                standard(2, false, 1_920, 1_080),
+            ]);
+            topology.monitors[0].quality_intent = MonitorQualityIntentMsg::BandwidthOptimized;
+            topology.monitors[1].quality_intent = MonitorQualityIntentMsg::FullColorRequired;
+            topology
+        }
+
+        /// Exact NVENC HEVC 4:4:4, limited BT.709, at `depth`.
+        fn exact_hevc_444(depth: arcen_media::BitDepth) -> MonitorPipelineTemplate {
+            let mut template = template();
+            template.bit_depth = depth;
+            template.color_range = arcen_media::ColorRange::Limited;
+            template
+        }
+
+        fn rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|set| set.iter().map(|row| (*row).to_owned()).collect())
+                .collect()
+        }
+
+        #[test]
+        fn mixed_intents_exact_hevc_444_eight_bit() {
+            let plan = plan_encoder_sets(
+                &mixed_intents(),
+                &exact_hevc_444(arcen_media::BitDepth::Eight),
+                None,
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[
+                    &[
+                        "1 native-nvenc h265 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                        "2 native-nvenc h265 Yuv444 Eight Limited Bt709 1920x1080@60 6220",
+                    ],
+                    // DIVERGENCE 6: Linux caps a reassigned software region
+                    // at 30 FPS; Windows keeps OpenH264's 60.
+                    &[
+                        "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@30 3110",
+                        "2 native-nvenc h265 Yuv444 Eight Limited Bt709 1920x1080@60 6220",
+                    ],
+                ])
+            );
+            // DIVERGENCE 6, as workload: the primary's target is the lowest
+            // rate any candidate gives it, 30 here, 60 on Windows.
+            assert_eq!(
+                workload(&plan),
+                [
+                    "1 FullMotion 30 Standard",
+                    "2 FullMotion 60 FullColorRequired"
+                ]
+            );
+
+            let (trace, decision) = decide(&plan, &PassAdapter);
+            assert_eq!(trace, "accept selected=Some(0) passed=[true]");
+            assert_eq!(
+                payload(plan.selected_specs(&decision).expect("specs")),
+                [
+                    "1 DFP-0 out=0 NativeNvenc h265 444=false Eight 60fps",
+                    "2 DFP-1 out=1 NativeNvenc h265 444=true Eight 60fps",
+                ]
+            );
+            let (trace, decision) = decide(&plan, &StallPrimaryAdapter);
+            assert_eq!(trace, "reassign selected=Some(1) passed=[false, true]");
+            assert_eq!(
+                payload(plan.selected_specs(&decision).expect("specs")),
+                [
+                    "1 DFP-0 out=0 SoftwareH264 h264 444=false Eight 30fps",
+                    "2 DFP-1 out=1 NativeNvenc h265 444=true Eight 60fps",
+                ]
+            );
+            assert_eq!(
+                plan.selected_media_roster(&decision)
+                    .expect("roster")
+                    .plans()
+                    .iter()
+                    .map(region)
+                    .collect::<Vec<_>>(),
+                sets(&plan)[1]
+            );
+        }
+
+        #[test]
+        fn grading_bandwidth_display_on_hardware() {
+            let plan = plan_encoder_sets(
+                &mixed_intents(),
+                &exact_hevc_444(arcen_media::BitDepth::Ten),
+                None,
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[
+                    // DIVERGENCE 5, resolved in #627 step 5b: a bandwidth
+                    // display inside a ten-bit 4:4:4 contract is refused and
+                    // served 4:4:4 with a reason, as on Windows (0.23.2 Linux
+                    // served it 4:2:0).
+                    &[
+                        "1 native-nvenc h265 Yuv444 Ten Limited Bt709 1920x1080@60 6220",
+                        "2 native-nvenc h265 Yuv444 Ten Limited Bt709 1920x1080@60 6220",
+                    ],
+                    &[
+                        "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@30 3110",
+                        "2 native-nvenc h265 Yuv444 Ten Limited Bt709 1920x1080@60 6220",
+                    ],
+                ])
+            );
+            let (_, decision) = decide(&plan, &PassAdapter);
+            assert_eq!(
+                plan.selected_chroma_reasons(&decision),
+                [RegionReason {
+                    session_monitor_id: sid(1),
+                    reason: "chroma_420_outside_full_color_contract",
+                    degraded: false,
+                }]
+            );
+            assert_eq!(
+                payload(plan.selected_specs(&decision).expect("specs")),
+                [
+                    "1 DFP-0 out=0 NativeNvenc h265 444=true Ten 60fps",
+                    "2 DFP-1 out=1 NativeNvenc h265 444=true Ten 60fps",
+                ]
+            );
+        }
+
+        /// DIVERGENCE 1, resolved in #627 step 5a: one hardware slot, a small
+        /// primary and a portrait secondary OpenH264 cannot encode (3840
+        /// high). The slot goes to the secondary, as on Windows; 0.23.2 gave
+        /// it to the primary and refused.
+        #[test]
+        fn small_primary_and_portrait_secondary_on_one_slot() {
+            let topology = layout(vec![
+                standard(1, true, 1_512, 950),
+                standard(2, false, 2_160, 3_840),
+            ]);
+            let plan = plan_encoder_sets(
+                &topology,
+                &exact_hevc_444(arcen_media::BitDepth::Eight),
+                Some(1),
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[&[
+                    "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1512x950@30 2154",
+                    "2 native-nvenc h265 Yuv444 Eight Limited Bt709 2160x3840@60 24883",
+                ]])
+            );
+            assert!(
+                admitted_at_sign_in(
+                    &topology,
+                    &exact_hevc_444(arcen_media::BitDepth::Eight),
+                    Some(1)
+                )
+                .is_ok(),
+                "auth-time preflight admits the same topology"
+            );
+        }
+
+        #[test]
+        fn adaptive_hevc_two_standard_displays() {
+            let topology = layout(vec![
+                standard(1, true, 1_920, 1_080),
+                standard(2, false, 1_920, 1_080),
+            ]);
+            let mut adaptive = exact_hevc_444(arcen_media::BitDepth::Eight);
+            adaptive.video_selection =
+                arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance;
+            let plan = plan_encoder_sets(&topology, &adaptive, None, true).expect("plan");
+            let nvenc = |id, codec| {
+                format!("{id} native-nvenc {codec} Yuv420 Eight Limited Bt709 1920x1080@60 6220")
+            };
+            let software = |id| {
+                format!("{id} openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@30 3110")
+            };
+            // Every uniform hardware codec before any software, then one
+            // region fewer on hardware per step. The last two sets are the
+            // same all-software roster, once per codec template.
+            assert_eq!(
+                sets(&plan),
+                vec![
+                    vec![nvenc(1, "h265"), nvenc(2, "h265")],
+                    vec![nvenc(1, "h264"), nvenc(2, "h264")],
+                    vec![nvenc(1, "h265"), software(2)],
+                    vec![nvenc(1, "h264"), software(2)],
+                    vec![software(1), software(2)],
+                    vec![software(1), software(2)],
+                ]
+            );
+            assert_eq!(
+                workload(&plan),
+                ["1 FullMotion 30 Standard", "2 Idle 1 Standard"]
+            );
+        }
+
+        fn software_only() -> MonitorPipelineTemplate {
+            let mut template = exact_hevc_444(arcen_media::BitDepth::Eight);
+            template.encoder = EncoderSelection::SoftwareH264;
+            template.codec = "h264".to_owned();
+            template.yuv444 = false;
+            template
+        }
+
+        #[test]
+        fn software_only_host() {
+            let topology = layout(vec![
+                standard(1, true, 1_920, 1_080),
+                standard(2, false, 1_920, 1_080),
+            ]);
+            let plan = plan_encoder_sets(&topology, &software_only(), None, false).expect("plan");
+            // The same as Windows on this input: one all-software set at the
+            // template's rate (a software-only host is not capped at 30).
+            assert_eq!(
+                sets(&plan),
+                rows(&[&[
+                    "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                    "2 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                ]])
+            );
+        }
+
+        /// DIVERGENCE 2, resolved (GAP-077): a software-only Linux host
+        /// refuses a full-colour display, as Windows does, instead of
+        /// serving it 4:2:0. At sign-in and at attachment the reason names
+        /// the display and OpenH264, not an NVENC ceiling this Pier ignores.
+        #[test]
+        fn software_only_host_with_a_full_colour_display() {
+            let mut topology = layout(vec![
+                standard(1, true, 1_920, 1_080),
+                standard(2, false, 1_920, 1_080),
+            ]);
+            topology.monitors[1].quality_intent = MonitorQualityIntentMsg::FullColorRequired;
+            let refused = |error: &MultiCapencConfigError| {
+                matches!(
+                    error,
+                    MultiCapencConfigError::FullColorRequiresHardwareEncoder { session_monitor_id }
+                        if session_monitor_id.get() == 2
+                ) && !error.to_string().contains("NVENC")
+            };
+            for ceiling in [None, Some(1)] {
+                match plan_encoder_sets(&topology, &software_only(), ceiling, true) {
+                    Err(LinuxEncoderAdmissionError::Pipeline(error)) => {
+                        assert!(refused(&error), "attachment: {error}");
+                    }
+                    other => panic!("attachment: {other:?}"),
+                }
+                let error = crate::media::multi_capenc::validate_monitor_resource_policy(
+                    &topology,
+                    EncoderSelection::SoftwareH264,
+                    ceiling,
+                    true,
+                    None,
+                )
+                .expect_err("sign-in refuses it too");
+                assert!(refused(&error), "sign-in: {error}");
+            }
+        }
+
+        /// #743: a software-only host given the session video of an Auto or
+        /// Speed request (HEVC; ten-bit 4:4:4 here, the strongest a Deck
+        /// asks for) plans OpenH264's own contract on every display, at no
+        /// more than its 60 FPS, and every display's capenc is configured
+        /// for exactly that: before, each was asked to encode the session's
+        /// HEVC on OpenH264 and every candidate failed to open.
+        #[test]
+        fn software_only_host_with_the_session_video_of_an_auto_request() {
+            let topology = layout(vec![
+                standard(1, true, 1_920, 1_080),
+                standard(2, false, 2_560, 1_440),
+            ]);
+            let mut session = exact_hevc_444(arcen_media::BitDepth::Ten);
+            session.encoder = EncoderSelection::SoftwareH264;
+            session.fps = 120;
+            for ceiling in [None, Some(1)] {
+                for fallback in [false, true] {
+                    let plan = plan_encoder_sets(&topology, &session, ceiling, fallback)
+                        .expect("a software-only roster is planned whatever NVENC limits say");
+                    assert_eq!(
+                        sets(&plan),
+                        rows(&[&[
+                            "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@60 6220",
+                            "2 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 2560x1440@60 11059",
+                        ]])
+                    );
+                    for spec in plan.primary_specs() {
+                        assert_eq!(spec.config.encoder, EncoderSelection::SoftwareH264);
+                        assert_eq!(spec.config.codec, "h264");
+                        assert!(!spec.config.yuv444);
+                        assert_eq!(spec.config.bit_depth, arcen_media::BitDepth::Eight);
+                        assert_eq!(spec.config.fps, 60);
+                    }
+                    let template = &session;
+                    assert!(
+                        crate::media::multi_capenc::validate_monitor_resource_policy(
+                            &topology,
+                            template.encoder,
+                            ceiling,
+                            fallback,
+                            None,
+                        )
+                        .is_ok(),
+                        "sign-in admits what attachment plans ({ceiling:?}, {fallback})"
+                    );
+                }
+            }
+        }
+
+        /// DIVERGENCE 4, resolved in #627 step 5a: an exact H.264 pin on a 5K
+        /// display is refused by codec and size before any probe, on both
+        /// Piers (Windows planned it and left the refusal to the encoder).
+        #[test]
+        fn exact_h264_on_a_5k_primary() {
+            let topology = layout(vec![
+                standard(1, true, 5_120, 2_880),
+                standard(2, false, 1_920, 1_080),
+            ]);
+            let mut h264 = exact_hevc_444(arcen_media::BitDepth::Eight);
+            h264.codec = "h264".to_owned();
+            h264.yuv444 = false;
+            let planned = plan_encoder_sets(&topology, &h264, None, false);
+            assert!(
+                matches!(
+                    planned,
+                    Err(LinuxEncoderAdmissionError::CodecExceedsEncoder {
+                        width: 5_120,
+                        height: 2_880,
+                        max_width: 4_096,
+                        max_height: 4_096,
+                        ..
+                    })
+                ),
+                "{planned:?}"
+            );
+        }
+
+        /// #705 review: an exact H.264 pin, one NVENC slot and fallback
+        /// allowed, a small primary beside a 5120x2880 secondary. Feasibility
+        /// first gives the slot to the secondary, which H.264 cannot encode:
+        /// sign-in refuses with the same codec-and-size reason attachment
+        /// gives, before any Xorg is committed (0.23.2 refused it at sign-in
+        /// too, as `SoftwareGeometryWouldClamp`).
+        #[test]
+        fn exact_h264_with_a_5k_secondary_on_one_slot_is_refused_at_sign_in_as_at_attach() {
+            let topology = layout(vec![
+                standard(1, true, 1_920, 1_080),
+                standard(2, false, 5_120, 2_880),
+            ]);
+            let mut h264 = exact_hevc_444(arcen_media::BitDepth::Eight);
+            h264.codec = "h264".to_owned();
+            h264.yuv444 = false;
+            let attach = plan_encoder_sets(&topology, &h264, Some(1), true);
+            assert!(
+                matches!(
+                    attach,
+                    Err(LinuxEncoderAdmissionError::CodecExceedsEncoder {
+                        width: 5_120,
+                        height: 2_880,
+                        max_width: 4_096,
+                        max_height: 4_096,
+                        ..
+                    })
+                ),
+                "{attach:?}"
+            );
+            let sign_in = admitted_at_sign_in(&topology, &h264, Some(1));
+            assert!(
+                matches!(
+                    sign_in,
+                    Err(MultiCapencConfigError::CodecExceedsEncoder {
+                        width: 5_120,
+                        height: 2_880,
+                        max_width: 4_096,
+                        max_height: 4_096,
+                        ..
+                    })
+                ),
+                "{sign_in:?}"
+            );
+            assert_eq!(
+                sign_in.unwrap_err().to_string(),
+                attach.map(|_| ()).unwrap_err().to_string(),
+                "sign-in and attachment give the same reason"
+            );
+        }
+
+        /// DIVERGENCE 3: a display a line short. Linux plans and binds the
+        /// committed geometry as is, 1079 lines on OpenH264 too; Windows
+        /// encodes the even-padded stream, 1080.
+        #[test]
+        fn odd_height_secondary_on_one_slot() {
+            let topology = layout(vec![
+                standard(1, true, 1_920, 1_080),
+                standard(2, false, 1_920, 1_079),
+            ]);
+            let plan = plan_encoder_sets(
+                &topology,
+                &exact_hevc_444(arcen_media::BitDepth::Eight),
+                Some(1),
+                true,
+            )
+            .expect("plan");
+            assert_eq!(
+                sets(&plan),
+                rows(&[
+                    &[
+                        "1 native-nvenc h265 Yuv444 Eight Limited Bt709 1920x1080@60 6220",
+                        "2 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1079@30 3107",
+                    ],
+                    &[
+                        "1 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1080@30 3110",
+                        "2 openh264-sw-h264 h264 Yuv420 Eight Limited Bt709 1920x1079@30 3107",
+                    ],
+                ])
+            );
+            assert_eq!(
+                payload(&plan.sets()[0].payload),
+                [
+                    "1 DFP-0 out=0 NativeNvenc h265 444=true Eight 60fps",
+                    "2 DFP-1 out=1 SoftwareH264 h264 444=false Eight 30fps",
+                ]
+            );
+        }
     }
 }

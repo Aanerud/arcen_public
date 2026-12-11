@@ -469,49 +469,24 @@ struct Login {
     user_manager: Option<u32>,
 }
 
-/// Places a process from its `/proc/<pid>/cgroup` record (the unified
-/// `0::` hierarchy, or systemd's own on a legacy host). Only root creates
-/// the `user-<uid>.slice` and `session-<id>.scope` levels; what an account
-/// creates in its delegated `user@<uid>.service` stays below it, so a path
-/// is read by its first levels only.
+/// Places a process from its `/proc/<pid>/cgroup` record, by the levels
+/// only root creates, read from the root of the hierarchy (shared
+/// [`arcen_session::login_cgroup::LoginCgroup`], the same reading the
+/// console's process discovery uses): what an account creates in its
+/// delegated `user@<uid>.service` stays below it.
 fn login_of(cgroup: &str) -> Login {
-    let Some(path) = cgroup
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .filter(|path| *path != "/")
-        .or_else(|| {
-            cgroup
-                .lines()
-                .find_map(|line| line.split_once(":name=systemd:").map(|(_, path)| path))
-        })
-    else {
-        return Login::default();
-    };
-    let mut levels = path.trim_start_matches('/').split('/');
-    if levels.next() != Some("user.slice") {
-        return Login::default();
-    }
-    let Some(uid) = levels
-        .next()
-        .and_then(|slice| slice.strip_prefix("user-")?.strip_suffix(".slice"))
-        .and_then(|uid| uid.parse::<u32>().ok())
-    else {
-        return Login::default();
-    };
-    let session = levels.next().and_then(|scope| {
-        let id = scope.strip_prefix("session-")?.strip_suffix(".scope")?;
-        (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-            .then(|| id.to_owned())
-    });
-    match session {
-        Some(session) => Login {
-            session: Some(session),
-            user_manager: None,
+    match arcen_session::login_cgroup::LoginCgroup::parse(cgroup) {
+        Some(login) => match login.session() {
+            Some(session) => Login {
+                session: Some(session.to_owned()),
+                user_manager: None,
+            },
+            None => Login {
+                session: None,
+                user_manager: Some(login.uid()),
+            },
         },
-        None => Login {
-            session: None,
-            user_manager: Some(uid),
-        },
+        None => Login::default(),
     }
 }
 

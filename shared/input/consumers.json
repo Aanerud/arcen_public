@@ -116,6 +116,13 @@
         "text",
         "virtual_device"
       ],
+      "production_uses": [
+        {
+          "id": "tablet-mode-result",
+          "symbol": "tablet_mode_result",
+          "reason": "Every Pier builds its tablet_mode_result from both endpoints' claims through the shared resolver (#633 B), in its own refusal words; no Pier negotiates or blames an endpoint itself."
+        }
+      ],
       "paths": [
         {
           "id": "linux-wayland-input",
@@ -185,6 +192,7 @@
       "package": "arcen-pier-macos",
       "dependency_kind": "normal",
       "contracts": [
+        "click_sequence",
         "crate",
         "cursor",
         "hid_digitizer",
@@ -198,6 +206,19 @@
         "region_wire",
         "tablet_pointer",
         "text"
+      ],
+      "production_uses": [
+        {
+          "id": "tablet-mode-result",
+          "symbol": "tablet_mode_result",
+          "reason": "Every Pier builds its tablet_mode_result from both endpoints' claims through the shared resolver (#633 B), in its own refusal words; no Pier negotiates or blames an endpoint itself."
+        },
+        {
+          "id": "macos-click-count",
+          "symbol": "ClickSequence",
+          "scope": "hosts/macos/src/input",
+          "reason": "The macOS Pier states each synthetic press's and release's click count (kCGMouseEventClickState) from the shared click-sequence tracker (#845); CoreGraphics derives none for a posted event, and no Pier counts clicks itself."
+        }
       ],
       "paths": [
         {
@@ -256,6 +277,13 @@
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
       "contracts": ["bridged_pen", "crate", "keyboard", "region", "region_pipeline", "region_state"],
+      "production_uses": [
+        {
+          "id": "tablet-mode-result",
+          "symbol": "tablet_mode_result",
+          "reason": "Every Pier builds its tablet_mode_result from both endpoints' claims through the shared resolver (#633 B), in its own refusal words; no Pier negotiates or blames an endpoint itself."
+        }
+      ],
       "paths": [
         {
           "id": "windows-grading",
@@ -341,6 +369,20 @@
       "dependency_kind": "source",
       "contracts": ["crate"],
       "includes": ["tests/fixtures/runtime/region_input.json"]
+    },
+    {
+      "package": "arcen-pier-linux-installer",
+      "dependency_kind": "normal",
+      "contracts": ["virtual_device"],
+      "paths": [
+        {
+          "id": "linux-installer-wacom-pen",
+          "entry_points": ["packaging/linux/installer/src/main.rs"],
+          "build_profiles": ["linux-pier-installer"],
+          "validation": ["linux-pier-installer-build"],
+          "owner": "Linux Host"
+        }
+      ]
     },
     {
       "package": "arcen-pier-linux-installer",

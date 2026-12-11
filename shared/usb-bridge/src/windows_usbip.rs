@@ -281,6 +281,59 @@ pub fn port_of(ports: &[ImportedPort], tcp_port: u16, busid: &UsbipBusId) -> Opt
         .map(|imported| imported.port)
 }
 
+/// What one `usbip port` run says about a lease's device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportListing {
+    /// Listed, on this hub port.
+    Present(u16),
+    /// The list was read and does not name it.
+    Absent,
+    /// The list could not be read: the device may still be imported.
+    Unknown,
+}
+
+impl ImportListing {
+    /// The reading of `listed`, the output of `usbip port` (`None`: it
+    /// could not be had), for the device imported from the endpoint on
+    /// `tcp_port` as `busid`. A list that could not be read is never an
+    /// absence.
+    #[must_use]
+    pub fn read(listed: Option<&str>, tcp_port: u16, busid: &UsbipBusId) -> Self {
+        listed.map_or(Self::Unknown, |stdout| {
+            port_of(&parse_imported_ports(stdout), tcp_port, busid)
+                .map_or(Self::Absent, Self::Present)
+        })
+    }
+}
+
+/// Whether a release may retire its lease (forget it, drop its journal
+/// entry): only once the driver's reconnects were stopped (`stopped`) and
+/// `usbip port` was read and no longer lists the device. Otherwise the
+/// reason the lease is kept and the release retried.
+///
+/// # Errors
+///
+/// The device is listed, the list could not be read, or the reconnects
+/// could not be stopped.
+pub fn release_verdict<E: Display>(
+    stopped: Result<(), E>,
+    listing: ImportListing,
+) -> Result<(), String> {
+    match (stopped, listing) {
+        (_, ImportListing::Present(port)) => Err(format!(
+            "usbip port still lists hub port {port} after the detach"
+        )),
+        (_, ImportListing::Unknown) => Err(
+            "usbip port could not be read after the detach, so the device is not known to be gone"
+                .to_owned(),
+        ),
+        (Err(error), ImportListing::Absent) => {
+            Err(format!("stopping the reconnects failed: {error}"))
+        }
+        (Ok(()), ImportListing::Absent) => Ok(()),
+    }
+}
+
 /// Devices imported from a loopback endpoint: only Arcen's route serves
 /// one, so a Pier that starts, or whose session agent ended, detaches each.
 pub fn loopback_imports(ports: &[ImportedPort]) -> impl Iterator<Item = &ImportedPort> {

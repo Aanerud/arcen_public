@@ -1129,6 +1129,20 @@ impl PipelineRateSync {
         }
     }
 
+    /// Pipeline `index` was replaced by a new encoder, which starts at its
+    /// launch rates rather than the ones its predecessor accepted: nothing
+    /// is known applied any more, so the next [`Self::sync`] sends it the
+    /// current targets. An index outside the set is ignored.
+    pub fn relaunched(&mut self, index: usize) {
+        if let (Some(bps), Some(fps)) = (
+            self.applied_bps.get_mut(index),
+            self.applied_fps.get_mut(index),
+        ) {
+            *bps = None;
+            *fps = None;
+        }
+    }
+
     /// Sends every pipeline whatever it still lacks of the wanted state.
     /// `send_bitrate`/`send_framerate` return whether the pipeline accepted the value.
     pub fn sync(
@@ -1253,6 +1267,33 @@ mod tests {
                 pending: 0
             }
         );
+    }
+
+    #[test]
+    fn a_relaunched_pipeline_is_sent_the_current_targets_again() {
+        let mut sync = PipelineRateSync::new(2, 4_000_000, 30);
+        let outcome = sync.sync(2_000_000, Some(15), |_, _| true, |_, _| true);
+        assert_eq!(outcome.pending, 0);
+        // Pipeline 1's encoder was replaced and runs at its launch rates.
+        sync.relaunched(1);
+        sync.relaunched(7);
+        let mut bitrates = Vec::new();
+        let mut framerates = Vec::new();
+        let outcome = sync.sync(
+            2_000_000,
+            Some(15),
+            |index, bps| {
+                bitrates.push((index, bps));
+                true
+            },
+            |index, fps| {
+                framerates.push((index, fps));
+                true
+            },
+        );
+        assert_eq!(bitrates, vec![(1, 2_000_000)]);
+        assert_eq!(framerates, vec![(1, 15)]);
+        assert_eq!(outcome.pending, 0);
     }
 
     const START: u64 = 4_665_600;

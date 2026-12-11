@@ -1038,6 +1038,90 @@ pub fn metamode_mode_token(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
+/// The size a single-display screen shows, read back from its live NVIDIA
+/// `MetaMode` (the driver's `token=value … ::` prefix already removed):
+/// exactly one active head, `head`, at the origin, with exactly one
+/// `ViewPortIn` and a panning domain (when stated) of the same size. Only
+/// then is the X screen, which a capture of it sees, that size.
+///
+/// `None` for anything else: a second active head (one `ViewPortIn` among
+/// several heads does not say what the screen shows), another head, a head
+/// off the origin, a screen panned larger than its viewport, or a
+/// malformed `MetaMode`. A head whose mode is `NULL` is off and not
+/// counted.
+#[must_use]
+pub fn single_head_viewport(metamode: &str, head: &str) -> Option<(u32, u32)> {
+    let mut active = metamode_heads(metamode)?
+        .into_iter()
+        .filter(|(_, mode)| mode.split_whitespace().next() != Some("NULL"));
+    let (name, mode) = active.next()?;
+    if active.next().is_some() || name != head {
+        return None;
+    }
+    let (placement, attributes) = match mode.split_once('{') {
+        Some((placement, rest)) => (placement, Some(rest.strip_suffix('}')?)),
+        None => (mode, None),
+    };
+    let mut viewports = attributes?
+        .split(',')
+        .filter_map(|attribute| attribute.trim().strip_prefix("ViewPortIn="));
+    let viewport = metamode_size(viewports.next()?)?;
+    if viewports.next().is_some() {
+        return None;
+    }
+    let mut tokens = placement.split_whitespace();
+    tokens.next()?;
+    for token in tokens {
+        if let Some(panning) = token.strip_prefix('@') {
+            if metamode_size(panning)? != viewport {
+                return None;
+            }
+        } else if token != "+0+0" {
+            return None;
+        }
+    }
+    Some(viewport)
+}
+
+/// A `MetaMode`'s heads as `(name, the rest)`, split on the commas outside
+/// braces; `None` when its braces do not balance or a head has no name.
+fn metamode_heads(metamode: &str) -> Option<Vec<(&str, &str)>> {
+    let mut heads = Vec::new();
+    let mut depth = 0_u32;
+    let mut start = 0;
+    for (index, character) in metamode.char_indices() {
+        match character {
+            '{' => depth = depth.checked_add(1)?,
+            '}' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                heads.push(&metamode[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    heads.push(&metamode[start..]);
+    heads
+        .into_iter()
+        .map(|head| {
+            let (name, mode) = head.split_once(':')?;
+            let name = name.trim();
+            (!name.is_empty()).then_some((name, mode.trim()))
+        })
+        .collect()
+}
+
+/// A `WxH` size, both edges non-zero.
+fn metamode_size(value: &str) -> Option<(u32, u32)> {
+    let (width, height) = value.trim().split_once('x')?;
+    let width = width.parse::<u32>().ok()?;
+    let height = height.parse::<u32>().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 /// The mode of exactly the monitor's size an output lists under a name a
 /// `MetaMode` can carry, the refresh nearest the monitor's.
 fn native_mode(
@@ -1639,6 +1723,50 @@ mod single_display_tests {
         // One output: the whole screen is that picture, nothing to choose.
         assert_eq!(single_display_output(&outputs[..1]), None);
         assert_eq!(single_display_output(&[]), None);
+    }
+
+    /// R3-03: a read-back size is only what one active head at the origin
+    /// shows; one `ViewPortIn` among several heads is not.
+    #[test]
+    fn a_read_back_size_is_taken_only_from_one_head_at_the_origin() {
+        assert_eq!(
+            single_head_viewport(
+                "DPY-0: 3840x2160 @1280x720 +0+0 {ViewPortIn=1280x720, ViewPortOut=3840x2160+0+0}",
+                "DPY-0"
+            ),
+            Some((1280, 720))
+        );
+        // A switched-off head is not shown.
+        assert_eq!(
+            single_head_viewport(
+                "DPY-0: nvidia-auto-select {ViewPortIn=1280x720, ViewPortOut=3840x2160+0+0}, \
+                 DPY-1: NULL",
+                "DPY-0"
+            ),
+            Some((1280, 720))
+        );
+        for ambiguous in [
+            // A second active head: the screen is wider than the viewport.
+            "DPY-0: 3840x2160 @1280x720 +0+0 {ViewPortIn=1280x720, ViewPortOut=3840x2160+0+0}, \
+             DPY-1: 1920x1080 @1920x1080 +1280+0",
+            "DPY-1: 1920x1080 +0+0, DPY-0: 3840x2160 +1920+0 {ViewPortIn=1280x720}",
+            // Another head than the one held.
+            "DPY-1: 3840x2160 @1280x720 +0+0 {ViewPortIn=1280x720}",
+            // Off the origin, or panned beyond the viewport.
+            "DPY-0: 3840x2160 @1280x720 +1280+0 {ViewPortIn=1280x720}",
+            "DPY-0: 3840x2160 @3840x2160 +0+0 {ViewPortIn=1280x720}",
+            // No viewport, two, or a malformed MetaMode.
+            "DPY-0: 3840x2160 @3840x2160 +0+0",
+            "DPY-0: 3840x2160 {ViewPortIn=1280x720, ViewPortIn=1920x1080}",
+            "DPY-0: 3840x2160 {ViewPortIn=1280x720",
+            "",
+        ] {
+            assert_eq!(
+                single_head_viewport(ambiguous, "DPY-0"),
+                None,
+                "{ambiguous}"
+            );
+        }
     }
 }
 

@@ -41,23 +41,22 @@
 use arcen_media::video::EncoderRequest;
 use arcen_media::video::ResolvedMediaPlan;
 use arcen_media::{
-    MediaContractError, RegionMediaRoster, RequestedMonitorTopology, Rotation, SessionMonitorId,
-    TopologyGeneration, MAX_MULTI_MONITOR_COUNT,
+    negotiate_regions, MediaContractError, NegotiatedRegions, NegotiationFailure,
+    RegionMediaRoster, SessionMonitorId, TopologyGeneration,
 };
 use arcen_outputs::admission::{
-    admit_regions, offer_max_monitors, preauth_outputs_verdict, AdmissionGates, AdmissionOutcome,
-    DegradeReason, GateClosed, OfferEncoder, OfferPolicy, PreauthOutputs, PreauthOutputsVerdict,
-    RegionAdmissionPolicy,
+    admit_offered, negotiate_offered, offer_max_monitors, preauth_outputs_verdict, AdmissionGates,
+    AdmissionOutcome, Availability, DegradeReason, GateClosed, OfferEncoder, OfferPolicy,
+    OfferedRegionPolicy, PreauthOutputs, PreauthOutputsVerdict,
 };
 use arcen_outputs::applied::{
     assemble_applied_regions, AppliedRegion, AppliedRegionAssembler, OriginTranslation,
+    RegionReasons,
 };
 use arcen_protocol::messages::{
-    AdvertisedMultiMonitorOffer, AppliedMonitorDescriptorMsg, AppliedMonitorMediaPlanMsg,
-    AppliedMonitorTopologyMsg, AuthMultiMonitorOfferMsg, AuthMultiMonitorRequestMsg,
-    ClientDisplayId, ClientDisplayIdError, MultiMonitorCarrierMsg, MultiMonitorValidationError,
-    RequestedMonitorDescriptorMsg, RequestedMonitorTopologyMsg, RotationMsg, ServerMultiMonitorMsg,
-    TopologyBackendKindMsg,
+    AppliedMonitorDescriptorMsg, AppliedMonitorTopologyMsg, AuthMultiMonitorOfferMsg,
+    AuthMultiMonitorRequestMsg, ClientDisplayId, ClientDisplayIdError, MultiMonitorCarrierMsg,
+    MultiMonitorValidationError, RotationMsg, ServerMultiMonitorMsg, TopologyBackendKindMsg,
 };
 
 use crate::config::WindowsMultiMonitorConfig;
@@ -65,6 +64,7 @@ use crate::multi_monitor_capenc::MULTI_MONITOR_CARRIER_READY;
 use arcen_outputs::windows_topology::{
     self, PhysicalOutputInventory, WindowsMonitorPlan, WindowsTopologyError, WindowsTopologyPlan,
 };
+use arcen_outputs::ShownOutputs;
 
 /// Carrier A is the production-compatible shape shared with Linux and Deck:
 /// independent per-output workers feed monitor-tagged frames through the
@@ -87,7 +87,7 @@ pub const MAX_NVIDIA_HEADLESS_MONITORS: u8 = 2;
 pub struct MultiMonitorGate {
     pub advertise_enabled: bool,
     /// Operator ceiling on the advertised monitor count. `None` advertises
-    /// [`MAX_MULTI_MONITOR_COUNT`]; `Some(n)` advertises `min(n,
+    /// [`arcen_media::MAX_MULTI_MONITOR_COUNT`]; `Some(n)` advertises `min(n,
     /// MAX_MULTI_MONITOR_COUNT)` so a host with a known smaller physical
     /// output count never offers a layout it cannot apply.
     pub max_monitors: Option<u8>,
@@ -150,7 +150,7 @@ pub enum MultiMonitorOutcome {
     /// The requested topology was fully, atomically planned onto this host's
     /// probed physical output inventory, using `carrier` — the host-selected
     /// element of the client/host common carrier intersection computed via
-    /// [`AdvertisedMultiMonitorOffer::select_carrier`]. Reaching this variant
+    /// [`arcen_media::negotiate_regions`]. Reaching this variant
     /// already required the carrier gate to be open, so callers may apply it.
     Planned {
         plan: WindowsTopologyPlan,
@@ -214,7 +214,7 @@ impl std::error::Error for MultiMonitorDegradeReason {
 /// Builds this host's pre-auth `multi_monitor_v1` offer for `AuthRequest`, or
 /// `None` when the shared offer policy ([`offer_max_monitors`]) withholds it.
 ///
-/// The advertised `max_monitors` is [`MAX_MULTI_MONITOR_COUNT`] unless the
+/// The advertised `max_monitors` is [`arcen_media::MAX_MULTI_MONITOR_COUNT`] unless the
 /// operator declared a smaller [`MultiMonitorGate::max_monitors`] ceiling. It
 /// is deliberately not derived from a live probe: this offer is built before
 /// authentication, in session 0, where this host cannot see the interactive
@@ -308,9 +308,11 @@ pub enum ServedTopology {
         plan: WindowsTopologyPlan,
         carrier: MultiMonitorCarrierMsg,
     },
-    /// The layout could not be applied exactly; this host's outputs show as
-    /// many of the Deck's monitors as it has, each at its own mode, one
-    /// stream each (the Deck names any monitor left out).
+    /// The layout could not be applied exactly; this host's outputs show
+    /// its closest fit (`arcen_outputs::closest_fit`): the Deck's primary
+    /// and as many other monitors as the outputs can show, each at its
+    /// output's own mode, one stream each (the Deck names any monitor left
+    /// out).
     Shown {
         plan: WindowsTopologyPlan,
         carrier: MultiMonitorCarrierMsg,
@@ -344,8 +346,10 @@ impl ServedTopology {
 /// Decides how the signed-in session serves the request on attached physical
 /// outputs (`inventory`: this session's own read). A layout this host cannot
 /// apply exactly is shown on the outputs it has, at least the Deck's
-/// primary; only a session with no output to show it on (its inventory
-/// unreadable) is refused, with the reason.
+/// primary: that closest fit is the one alternative tried after the exact
+/// plan (ADR 0009, amendment 2026-12-06, 3). Only a session with no output
+/// that can show the primary (its inventory unreadable, empty, or no
+/// output with a mode for it) is refused, with the reason.
 #[must_use]
 pub fn serve_on_attached_outputs(
     gate: &MultiMonitorGate,
@@ -423,8 +427,32 @@ fn admit(
     requested: Option<&AuthMultiMonitorRequestMsg>,
     planner: WindowsPlanner,
 ) -> MultiMonitorOutcome {
-    let policy = WindowsRegionAdmission::new(gate, inventory, offer, planner);
-    admit_regions(policy.gates(), &policy, requested).into()
+    let policy = WindowsRegionAdmission::new(gate, inventory, planner);
+    admit_offered(policy.availability(), &policy, offer, requested).into()
+}
+
+/// Whether a request may go on to the outputs a provider creates for it
+/// (NVIDIA headless, `IddCx`): this host's gates and the shared negotiation
+/// against `offer`, the offer this connection sent, before any output is
+/// created. The outputs it creates are its inventory, so that gate is open
+/// here; [`admit_requested_topology`] checks it again once they exist.
+///
+/// # Errors
+///
+/// The reason [`admit_requested_topology`] would degrade the request with.
+pub fn negotiate_before_creating_outputs(
+    gate: &MultiMonitorGate,
+    offer: Option<&AuthMultiMonitorOfferMsg>,
+    requested: &AuthMultiMonitorRequestMsg,
+) -> Result<(), MultiMonitorDegradeReason> {
+    let policy = WindowsRegionAdmission::new(gate, None, WindowsPlanner::Requested);
+    let availability = Availability {
+        inventory_available: true,
+        ..policy.availability()
+    };
+    negotiate_offered(availability, &policy, offer, requested)
+        .map(drop)
+        .map_err(host_degrade_reason)
 }
 
 /// Which of this host's two topology planners an admission drives.
@@ -443,14 +471,9 @@ enum WindowsPlanner {
 }
 
 /// This host's implementation of the shared multi-region admission steps.
-///
-/// Borrows this connection's offer; the offer and carrier steps both take
-/// their evidence from it (`AdvertisedMultiMonitorOffer::from_offer`).
 struct WindowsRegionAdmission<'a> {
     /// `Some` exactly when a non-empty probed inventory was supplied.
     inventory: Option<&'a PhysicalOutputInventory>,
-    /// `Some` exactly when this host advertised an offer on this connection.
-    offer: Option<&'a AuthMultiMonitorOfferMsg>,
     operator_enabled: bool,
     planner: WindowsPlanner,
 }
@@ -459,81 +482,59 @@ impl<'a> WindowsRegionAdmission<'a> {
     fn new(
         gate: &MultiMonitorGate,
         inventory: Option<&'a PhysicalOutputInventory>,
-        offer: Option<&'a AuthMultiMonitorOfferMsg>,
         planner: WindowsPlanner,
     ) -> Self {
         Self {
             inventory: inventory.filter(|inventory| !inventory.is_empty()),
-            offer,
             operator_enabled: gate.advertise_enabled,
             planner,
         }
     }
 
-    fn gates(&self) -> AdmissionGates {
-        AdmissionGates {
+    fn availability(&self) -> Availability {
+        Availability {
             carrier_ready: MULTI_MONITOR_CARRIER_READY,
             operator_enabled: self.operator_enabled,
             inventory_available: self.inventory.is_some(),
-            offer_advertised: self.offer.is_some(),
         }
-    }
-
-    /// The offer's evidence. The shared `offer_advertised` gate already
-    /// refused a connection without an offer, so `None` here is a typed,
-    /// non-panicking fallback.
-    fn advertised(&self) -> Result<AdvertisedMultiMonitorOffer<'_>, MultiMonitorDegradeReason> {
-        let Some(offer) = self.offer else {
-            return Err(MultiMonitorDegradeReason::NotAdvertised);
-        };
-        AdvertisedMultiMonitorOffer::from_offer(offer)
-            .map_err(MultiMonitorDegradeReason::ExceedsAdvertisedOffer)
     }
 }
 
-impl RegionAdmissionPolicy for WindowsRegionAdmission<'_> {
+impl OfferedRegionPolicy for WindowsRegionAdmission<'_> {
+    type Offer = AuthMultiMonitorOfferMsg;
     type Request = AuthMultiMonitorRequestMsg;
-    type Carrier = MultiMonitorCarrierMsg;
+    type Negotiated = NegotiatedRegions<MultiMonitorCarrierMsg>;
+    type Failure = NegotiationFailure;
     type Plan = WindowsTopologyPlan;
     type Rejection = MultiMonitorDegradeReason;
 
-    fn validate_advertised_offer(
+    fn negotiate(
         &self,
+        offer: &AuthMultiMonitorOfferMsg,
         requested: &AuthMultiMonitorRequestMsg,
-    ) -> Result<(), MultiMonitorDegradeReason> {
-        self.advertised()?
-            .validate_request(requested)
-            .map_err(MultiMonitorDegradeReason::ExceedsAdvertisedOffer)
-    }
-
-    fn select_carrier(
-        &self,
-        requested: &AuthMultiMonitorRequestMsg,
-    ) -> Result<MultiMonitorCarrierMsg, MultiMonitorDegradeReason> {
+    ) -> Result<NegotiatedRegions<MultiMonitorCarrierMsg>, NegotiationFailure> {
         // This host has no carrier preference beyond the single carrier it
         // advertises, so `OFFERED_CARRIERS` doubles as the preferred order.
-        self.advertised()?
-            .select_carrier(requested, &OFFERED_CARRIERS)
-            .map_err(MultiMonitorDegradeReason::ExceedsAdvertisedOffer)
+        negotiate_regions(offer, requested, &OFFERED_CARRIERS)
     }
 
-    fn convert_request(
-        &self,
-        requested: &AuthMultiMonitorRequestMsg,
-    ) -> Result<RequestedMonitorTopology, MultiMonitorDegradeReason> {
-        RequestedMonitorTopology::try_from(requested.requested_topology())
-            .map_err(MultiMonitorDegradeReason::InvalidRequestedTopology)
+    fn negotiation_rejection(&self, failure: NegotiationFailure) -> MultiMonitorDegradeReason {
+        failure.into_reason(
+            MultiMonitorDegradeReason::ExceedsAdvertisedOffer,
+            MultiMonitorDegradeReason::InvalidRequestedTopology,
+        )
     }
 
     fn plan_topology(
         &self,
         _requested: &AuthMultiMonitorRequestMsg,
-        topology: &RequestedMonitorTopology,
+        negotiated: &NegotiatedRegions<MultiMonitorCarrierMsg>,
         generation: TopologyGeneration,
     ) -> Result<WindowsTopologyPlan, MultiMonitorDegradeReason> {
         let Some(inventory) = self.inventory else {
             return Err(MultiMonitorDegradeReason::NoInventoryAvailable);
         };
+        let topology = negotiated.topology();
         match self.planner {
             WindowsPlanner::Requested => {
                 windows_topology::plan_topology(topology, generation, inventory)
@@ -560,23 +561,26 @@ impl From<SharedAdmissionOutcome> for MultiMonitorOutcome {
     fn from(outcome: SharedAdmissionOutcome) -> Self {
         match outcome {
             AdmissionOutcome::NotRequested => Self::NotRequested,
-            AdmissionOutcome::Degraded(DegradeReason::Gate(gate)) => Self::Degraded(match gate {
-                GateClosed::CarrierNotReady => MultiMonitorDegradeReason::CarrierNotYetEnabled,
-                GateClosed::OperatorDisabled => MultiMonitorDegradeReason::GateDisabled,
-                GateClosed::NoInventoryAvailable => MultiMonitorDegradeReason::NoInventoryAvailable,
-                GateClosed::NotAdvertised => MultiMonitorDegradeReason::NotAdvertised,
-                // `GateClosed` is `#[non_exhaustive]`: a gate this host does
-                // not yet name still refuses, and refusing is exactly what
-                // `GateDisabled` already means to an operator. Fail closed
-                // rather than admit an unknown gate's request.
-                _ => MultiMonitorDegradeReason::GateDisabled,
-            }),
-            AdmissionOutcome::Degraded(DegradeReason::Rejected(rejection)) => {
-                Self::Degraded(rejection.source)
-            }
+            AdmissionOutcome::Degraded(reason) => Self::Degraded(host_degrade_reason(reason)),
             AdmissionOutcome::Admitted { plan, carrier } => Self::Planned { plan, carrier },
         }
     }
+}
+
+fn host_degrade_reason(
+    reason: DegradeReason<MultiMonitorDegradeReason>,
+) -> MultiMonitorDegradeReason {
+    reason.into_host_reason(|gate| match gate {
+        GateClosed::CarrierNotReady => MultiMonitorDegradeReason::CarrierNotYetEnabled,
+        GateClosed::OperatorDisabled => MultiMonitorDegradeReason::GateDisabled,
+        GateClosed::NoInventoryAvailable => MultiMonitorDegradeReason::NoInventoryAvailable,
+        GateClosed::NotAdvertised => MultiMonitorDegradeReason::NotAdvertised,
+        // `GateClosed` is `#[non_exhaustive]`: a gate this host does not
+        // yet name still refuses, and refusing is exactly what
+        // `GateDisabled` already means to an operator. Fail closed rather
+        // than admit an unknown gate's request.
+        _ => MultiMonitorDegradeReason::GateDisabled,
+    })
 }
 
 /// The shared outcome this host's [`MultiMonitorOutcome`] is built from.
@@ -623,6 +627,26 @@ impl From<MultiMonitorValidationError> for AppliedCapabilityError {
     }
 }
 
+/// Whose outputs a committed Match My Layout is shown on, by this host's
+/// provider: `IddCx` makes virtual displays for the request, NVIDIA headless
+/// gives the GPU's own connectors the requested displays' EDIDs, and any
+/// other provider shows it on the outputs the host already had (#739). The
+/// shared [`ShownOutputs`] says what that tells the Deck.
+#[must_use]
+pub fn shown_outputs(iddcx_enabled: bool, nvidia_headless: bool) -> ShownOutputs {
+    if iddcx_enabled {
+        ShownOutputs {
+            surface: crate::output_provider::IDDCX_OUTPUT_CAPABILITIES.surface,
+            made_for_request: true,
+        }
+    } else {
+        ShownOutputs {
+            surface: crate::output_provider::PHYSICAL_OUTPUT_CAPABILITIES.surface,
+            made_for_request: nvidia_headless,
+        }
+    }
+}
+
 /// Builds this session's applied `server_hello.multi_monitor_v1` capability
 /// from an admitted plan/carrier, every planned monitor's resolved media
 /// plan, and the negotiated [`RegionMediaRoster`] its encoder set was
@@ -638,8 +662,10 @@ impl From<MultiMonitorValidationError> for AppliedCapabilityError {
 ///
 /// See [`AppliedCapabilityError`].
 pub fn build_applied_capability(
+    offer: &AuthMultiMonitorOfferMsg,
     plan: &WindowsTopologyPlan,
     carrier: MultiMonitorCarrierMsg,
+    outputs: ShownOutputs,
     media: &[(SessionMonitorId, ResolvedMediaPlan)],
     negotiated: &RegionMediaRoster,
     degradation_reason: Option<&'static str>,
@@ -660,14 +686,15 @@ pub fn build_applied_capability(
         .map_err(|_| desktop_translation_overflow())?;
     let translation = OriginTranslation::to_origin(streams.x, streams.y);
     let descriptors = assemble_applied_regions(
-        &WindowsAppliedRegions {
-            degradation_reason,
-            region_reasons,
-        },
+        &WindowsAppliedRegions,
         &plan.monitors,
         media,
         negotiated,
         translation,
+        RegionReasons {
+            session_degradation: degradation_reason,
+            regions: region_reasons,
+        },
     )?;
     let topology = AppliedMonitorTopologyMsg::new(
         plan.generation.get(),
@@ -684,11 +711,16 @@ pub fn build_applied_capability(
         carrier,
         descriptors,
     )?;
+    // The capability this session was offered, not the protocol's: a Pier
+    // whose offer was capped (NVIDIA headless, an operator ceiling) says so.
+    // Only a layout shown on the host's own attached outputs is the host's
+    // layout kept; displays the Pier made for the request are not, so a
+    // display left out at a capped offer is the offer's limit (#739).
     Ok(ServerMultiMonitorMsg::new(
-        u8::try_from(MAX_MULTI_MONITOR_COUNT).unwrap_or(4),
-        RotationMsg::ALL.to_vec(),
-        true,
-        TopologyBackendKindMsg::PhysicalOutputs,
+        offer.max_monitors(),
+        offer.supported_rotations().to_vec(),
+        outputs.keeps_host_layout(),
+        outputs.topology_backend(),
         OFFERED_CARRIERS.to_vec(),
         Some(topology),
     )?)
@@ -711,24 +743,12 @@ fn monitor_translation_overflow() -> AppliedCapabilityError {
 /// Everything here is wire glue this crate owns: the protocol descriptor
 /// shape, the `client_display_id` re-validation, this host's real
 /// per-monitor `refresh_hz`, and its own coordinate-overflow evidence.
-struct WindowsAppliedRegions<'a> {
-    /// The session's degradation, published on every display.
-    degradation_reason: Option<&'static str>,
-    /// Each display's own reason where the session has none.
-    region_reasons: &'a [RegionReason],
-}
+struct WindowsAppliedRegions;
 
-/// One display's own reason on its applied media plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RegionReason {
-    pub session_monitor_id: SessionMonitorId,
-    pub reason: &'static str,
-    /// A degradation (moved to OpenH264 by encoder admission), or a choice
-    /// that is not one (a 4:2:0 request outside a 4:4:4 contract).
-    pub degraded: bool,
-}
+/// One display's own reason on its applied media plan (shared).
+pub use arcen_outputs::RegionReason;
 
-impl AppliedRegionAssembler for WindowsAppliedRegions<'_> {
+impl AppliedRegionAssembler for WindowsAppliedRegions {
     type Region = WindowsMonitorPlan;
     type Resolved = ResolvedMediaPlan;
     type Descriptor = AppliedMonitorDescriptorMsg;
@@ -748,10 +768,7 @@ impl AppliedRegionAssembler for WindowsAppliedRegions<'_> {
     ) -> Result<AppliedMonitorDescriptorMsg, AppliedCapabilityError> {
         let monitor = region.region;
         let resolved = region.resolved;
-        let own_reasons = self
-            .region_reasons
-            .iter()
-            .filter(|reason| reason.session_monitor_id == monitor.session_monitor_id);
+        let (degraded, reason) = region.published_reason();
         let client_display_id =
             ClientDisplayId::new(monitor.client_display_id.clone()).map_err(|error| {
                 AppliedCapabilityError::InvalidClientDisplayId(
@@ -759,51 +776,31 @@ impl AppliedRegionAssembler for WindowsAppliedRegions<'_> {
                     error,
                 )
             })?;
+        let (x, y) = region
+            .published_origin(monitor.x, monitor.y)
+            .map_err(|_| monitor_translation_overflow())?;
         Ok(AppliedMonitorDescriptorMsg {
             client_display_id,
             session_monitor_id: monitor.session_monitor_id.get(),
-            x: region
-                .translation
-                .apply_x(monitor.x)
-                .map_err(|_| monitor_translation_overflow())?,
-            y: region
-                .translation
-                .apply_y(monitor.y)
-                .map_err(|_| monitor_translation_overflow())?,
+            x,
+            y,
             width_px: monitor.stream_size().0,
             height_px: monitor.stream_size().1,
             refresh_hz: monitor.refresh_hz,
             rotation: monitor.rotation.into(),
             is_primary: monitor.primary,
-            media_plan: AppliedMonitorMediaPlanMsg {
-                stream_epoch: region.stream_epoch(),
-                encoder_backend: resolved.backend.ready_token().to_owned(),
-                encoder_class: resolved.backend.accelerator_class().token().to_owned(),
-                codec: resolved.codec_token().to_owned(),
-                chroma: resolved.chroma_token().to_owned(),
-                width_px: resolved.width,
-                height_px: resolved.height,
-                fps: resolved.fps,
-                // The host-authoritative per-region budget this session's
-                // encoder set was actually admitted with, read verbatim off
-                // the negotiated `RegionMediaPlan` rather than recomputed
-                // here, so plan and wire cannot diverge.
-                bitrate_kbps: region.bitrate_kbps(),
-                cursor_mode: resolved.cursor_mode,
-                degraded: self.degradation_reason.is_some()
-                    || own_reasons.clone().any(|reason| reason.degraded),
-                degradation_reason: self
-                    .degradation_reason
-                    .or_else(|| {
-                        own_reasons
-                            .clone()
-                            .find(|reason| reason.degraded)
-                            .or_else(|| own_reasons.clone().next())
-                            .map(|reason| reason.reason)
-                    })
-                    .unwrap_or_default()
-                    .to_owned(),
-            },
+            // The host-authoritative per-region budget this session's encoder
+            // set was actually admitted with, read verbatim off the
+            // negotiated `RegionMediaPlan` rather than recomputed here, so
+            // plan and wire cannot diverge. The session's degradation names
+            // every display; otherwise a display's own degradation, else its
+            // own non-degrading reason.
+            media_plan: resolved.applied_media_plan_msg(
+                region.stream_epoch(),
+                region.bitrate_kbps(),
+                degraded,
+                reason,
+            ),
         })
     }
 }
@@ -812,7 +809,9 @@ impl AppliedRegionAssembler for WindowsAppliedRegions<'_> {
 mod tests {
     use super::*;
     use crate::nvapi::AdapterLuid;
+    use arcen_media::{Rotation, MAX_MULTI_MONITOR_COUNT};
     use arcen_outputs::windows_topology::{AvailableOutput, OutputModeCapability};
+    use arcen_protocol::messages::{RequestedMonitorDescriptorMsg, RequestedMonitorTopologyMsg};
 
     const CROSS_HOST_OUTCOME_BASELINE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1083,10 +1082,321 @@ mod tests {
         );
     }
 
+    /// The facts a baseline case may state for this Pier.
+    const BASELINE_FACTS: [&str; 7] = [
+        "operator_enabled",
+        "operator_ceiling",
+        "encoder",
+        "outputs",
+        "preauth_outputs",
+        "odd_mode_only_output",
+        "nvidia_headless",
+    ];
+
+    /// The variant path of a typed reason's `Debug` form without its fields:
+    /// `PlanningFailed(InsufficientOutputs { .. })` is
+    /// `PlanningFailed(InsufficientOutputs)`.
+    fn variant_path(debug: &str) -> String {
+        let name: String = debug
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        match debug[name.len()..].strip_prefix('(') {
+            Some(inner) if inner.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                format!("{name}({})", variant_path(inner))
+            }
+            _ => name,
+        }
+    }
+
+    fn baseline_rotation(degrees: &serde_json::Value) -> RotationMsg {
+        match degrees.as_u64().expect("rotation in degrees") {
+            0 => RotationMsg::Degrees0,
+            90 => RotationMsg::Degrees90,
+            180 => RotationMsg::Degrees180,
+            270 => RotationMsg::Degrees270,
+            other => panic!("rotation {other}"),
+        }
+    }
+
+    fn baseline_request(
+        baseline: &serde_json::Value,
+        case: &serde_json::Value,
+    ) -> Option<AuthMultiMonitorRequestMsg> {
+        let roster = baseline["rosters"][case["request"].as_str()?]
+            .as_array()
+            .expect("roster");
+        let monitors = roster
+            .iter()
+            .enumerate()
+            .map(|(index, monitor)| {
+                let coordinate =
+                    |key: &str| i32::try_from(monitor[key].as_i64().expect(key)).expect(key);
+                let extent =
+                    |key: &str| u32::try_from(monitor[key].as_u64().expect(key)).expect(key);
+                descriptor(
+                    monitor["id"].as_str().expect("id"),
+                    u32::try_from(index + 1).expect("index"),
+                    (coordinate("x"), coordinate("y")),
+                    (extent("w"), extent("h")),
+                    monitor["primary"].as_bool().expect("primary"),
+                    baseline_rotation(&monitor["rot"]),
+                )
+            })
+            .collect();
+        let carriers = case.get("carriers").map_or_else(
+            || OFFERED_CARRIERS.to_vec(),
+            |carriers| serde_json::from_value(carriers.clone()).expect("carriers"),
+        );
+        Some(request(monitors, carriers))
+    }
+
+    /// The operator configuration and encoder a case's facts describe.
+    fn baseline_config(facts: &serde_json::Value) -> (WindowsMultiMonitorConfig, EncoderRequest) {
+        let config = WindowsMultiMonitorConfig {
+            advertise_enabled: facts["operator_enabled"].as_bool().unwrap_or(true),
+            max_monitors: facts["operator_ceiling"]
+                .as_u64()
+                .map(|ceiling| u8::try_from(ceiling).expect("ceiling")),
+            nvidia_headless_enabled: facts["nvidia_headless"]
+                .as_bool()
+                .and_then(|headless| headless.then_some(true)),
+            ..WindowsMultiMonitorConfig::default()
+        };
+        let fact = facts["encoder"].as_str().unwrap_or("auto");
+        let requested = match fact {
+            "auto" => EncoderRequest::Auto,
+            "native_nvenc" => EncoderRequest::NativeNvenc,
+            "software_h264" => EncoderRequest::SoftwareH264,
+            "software_av1" => EncoderRequest::SoftwareAv1,
+            "media_foundation_hardware" => EncoderRequest::MediaFoundationHardware,
+            other => panic!("encoder {other}"),
+        };
+        // Only an encoder the configuration accepts reaches the gate.
+        let encoder = crate::parse_encoder(requested.as_arg()).unwrap_or_else(|error| {
+            panic!("this Pier does not accept encoder {fact} ({error}); mark the column n/a")
+        });
+        (config, encoder)
+    }
+
+    /// One output read as `gpu_probe::read_physical_output_inventory`
+    /// reports it: `outputs` is a count or `"unreadable"`.
+    fn baseline_inventory(
+        facts: &serde_json::Value,
+        outputs: &serde_json::Value,
+    ) -> Result<PhysicalOutputInventory, OutputInventoryError> {
+        let outputs = match outputs {
+            serde_json::Value::Null => 4,
+            serde_json::Value::String(read) if read == "unreadable" => {
+                return Err(OutputInventoryError::Unreadable(
+                    "QueryDisplayConfig returned Win32 error 5".to_owned(),
+                ))
+            }
+            count => u32::try_from(count.as_u64().expect("outputs")).expect("outputs"),
+        };
+        if outputs == 0 {
+            return Err(OutputInventoryError::NoOutputs(
+                "no attached capture-capable outputs".to_owned(),
+            ));
+        }
+        // A fixed-mode output (a dummy plug) whose only mode is a line
+        // short of even.
+        let odd_mode_only = facts["odd_mode_only_output"].as_u64();
+        Ok(PhysicalOutputInventory::new(
+            (0..outputs)
+                .map(|target_id| {
+                    let output = output(target_id);
+                    if odd_mode_only == Some(u64::from(target_id)) {
+                        AvailableOutput {
+                            mode_capability: OutputModeCapability::FixedModes(vec![
+                                arcen_outputs::windows_topology::OutputMode {
+                                    width: 2_560,
+                                    height: 1_439,
+                                    refresh_hz: 60,
+                                },
+                            ]),
+                            current_width: 2_560,
+                            current_height: 1_439,
+                            ..output
+                        }
+                    } else {
+                        output
+                    }
+                })
+                .collect(),
+        )
+        .expect("inventory"))
+    }
+
+    fn baseline_ids(plan: &WindowsTopologyPlan) -> String {
+        plan.monitors
+            .iter()
+            .map(|monitor| {
+                format!(
+                    "{}={}",
+                    monitor.client_display_id,
+                    monitor.session_monitor_id.get()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// What this Pier does with one baseline case, as its token.
+    fn baseline_token(baseline: &serde_json::Value, case: &serde_json::Value) -> String {
+        let facts = &case["facts"];
+        if let Some(facts) = facts.as_object() {
+            for fact in facts.keys() {
+                assert!(
+                    BASELINE_FACTS.contains(&fact.as_str()),
+                    "{}: this Pier has no fact {fact}; mark its column n/a",
+                    case["name"]
+                );
+            }
+        }
+        // The broker (session 0, `session.rs`): the operator's gate, the
+        // pre-authentication output read, the offer it sends. A read that
+        // withholds the offer also turns the configuration's switch off for
+        // the session agent.
+        let (mut config, encoder) = baseline_config(facts);
+        let mut gate = MultiMonitorGate::from_config(&config, encoder);
+        if config.advertise_enabled {
+            let preauth_outputs = facts.get("preauth_outputs").unwrap_or(&facts["outputs"]);
+            let read = baseline_inventory(facts, preauth_outputs);
+            let (after, verdict) =
+                gate_after_preauth_read(gate, read.as_ref(), config.nvidia_headless_effective());
+            gate = after;
+            if verdict == PreauthOutputsVerdict::Withhold {
+                config.advertise_enabled = false;
+            }
+        }
+        let sent = build_offer(&gate);
+        if case["phase"] == "preauth" {
+            return sent.map_or_else(
+                || "withheld".to_owned(),
+                |offer| {
+                    let rotations = match offer.supported_rotations() {
+                        rotations if rotations == RotationMsg::ALL => "all",
+                        [RotationMsg::Degrees0] => "upright",
+                        other => panic!("rotations {other:?}"),
+                    };
+                    format!("offer max={} rotations={rotations}", offer.max_monitors())
+                },
+            );
+        }
+        // The signed-in session agent builds its gate again from the
+        // configuration the broker hands it, admits against the offer the
+        // broker sent (carried in its start packet) and reads its own
+        // outputs.
+        let gate = MultiMonitorGate::from_config(&config, encoder);
+        let offer = sent;
+        let inventory = baseline_inventory(facts, &facts["outputs"]).ok();
+        let requested = baseline_request(baseline, case);
+        let reason = |reason: &MultiMonitorDegradeReason| variant_path(&format!("{reason:?}"));
+        if case["phase"] == "served" {
+            return match serve_on_attached_outputs(
+                &gate,
+                inventory.as_ref(),
+                offer.as_ref(),
+                requested.as_ref(),
+            ) {
+                ServedTopology::NotRequested => "not_requested".to_owned(),
+                ServedTopology::Exact { plan, carrier } => {
+                    assert_eq!(carrier, MultiMonitorCarrierMsg::MuxedReliableStream);
+                    format!("exact ids={}", baseline_ids(&plan))
+                }
+                ServedTopology::Shown {
+                    plan,
+                    carrier,
+                    exact_refusal,
+                } => {
+                    assert_eq!(carrier, MultiMonitorCarrierMsg::MuxedReliableStream);
+                    format!(
+                        "shown ids={} exact_refusal={}",
+                        baseline_ids(&plan),
+                        variant_path(&format!("{exact_refusal:?}"))
+                    )
+                }
+                ServedTopology::Refused(refusal) => format!("refused:{}", reason(&refusal)),
+            };
+        }
+        match admit_requested_topology(
+            &gate,
+            inventory.as_ref(),
+            offer.as_ref(),
+            requested.as_ref(),
+        ) {
+            MultiMonitorOutcome::NotRequested => "not_requested".to_owned(),
+            MultiMonitorOutcome::Degraded(degraded) => format!("degraded:{}", reason(&degraded)),
+            MultiMonitorOutcome::Planned { plan, carrier } => {
+                assert_eq!(carrier, MultiMonitorCarrierMsg::MuxedReliableStream);
+                format!("planned ids={}", baseline_ids(&plan))
+            }
+        }
+    }
+
+    /// #626 step 1: what this Pier offers, admits and serves for every case
+    /// of the cross-Pier baseline, which the Linux and macOS Piers run with
+    /// their own facts.
+    #[test]
+    fn match_my_layout_decisions_match_the_cross_pier_baseline() {
+        let baseline: serde_json::Value =
+            serde_json::from_str(CROSS_HOST_OUTCOME_BASELINE).expect("baseline");
+        let mut differences = Vec::new();
+        for case in baseline["cases"].as_array().expect("cases") {
+            let name = case["name"].as_str().expect("name");
+            let expected = case["expect"]["windows"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} has no windows column"));
+            if expected.starts_with("n/a: ") {
+                continue;
+            }
+            let observed = baseline_token(&baseline, case);
+            if observed != expected {
+                differences.push(format!(
+                    "{name}: expected {expected:?}, observed {observed:?}"
+                ));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
     #[test]
     fn enabled_gate_advertises_the_muxed_carrier() {
         let offer = build_offer(&enabled_gate()).expect("offer");
         assert_eq!(offer.carriers(), OFFERED_CARRIERS);
+    }
+
+    /// #626: a provider that creates its outputs (NVIDIA headless) checks the
+    /// Deck's request against the offer it sent before it creates any. The
+    /// headless offer is capped at two, so three monitors are refused here,
+    /// with the reason admission gives, before an output exists.
+    #[test]
+    fn a_request_the_offer_never_allowed_is_refused_before_outputs_are_created() {
+        let config = WindowsMultiMonitorConfig {
+            nvidia_headless_enabled: Some(true),
+            ..WindowsMultiMonitorConfig::default()
+        };
+        let gate = MultiMonitorGate::from_config(&config, EncoderRequest::Auto);
+        let offer = build_offer(&gate).expect("headless offer");
+        assert_eq!(offer.max_monitors(), MAX_NVIDIA_HEADLESS_MONITORS);
+        let three = row_request(3);
+        let refused = negotiate_before_creating_outputs(&gate, Some(&offer), &three)
+            .expect_err("over the offer");
+        assert!(matches!(
+            refused,
+            MultiMonitorDegradeReason::ExceedsAdvertisedOffer(
+                MultiMonitorValidationError::RequestedMonitorCountExceedsMax { count: 3, .. }
+            )
+        ));
+        assert_eq!(
+            negotiate_before_creating_outputs(&gate, None, &row_request(2)),
+            Err(MultiMonitorDegradeReason::NotAdvertised)
+        );
+        assert_eq!(
+            negotiate_before_creating_outputs(&gate, Some(&offer), &row_request(2)),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1735,8 +2045,17 @@ mod tests {
         }
         let negotiated = negotiated_roster(&plan, budget);
 
-        let capability = build_applied_capability(&plan, carrier, &media, &negotiated, None, &[])
-            .expect("applied capability must build");
+        let capability = build_applied_capability(
+            &full_offer(),
+            &plan,
+            carrier,
+            shown_outputs(false, false),
+            &media,
+            &negotiated,
+            None,
+            &[],
+        )
+        .expect("applied capability must build");
         let applied = capability
             .applied_topology()
             .expect("applied topology must be present");
@@ -1786,8 +2105,10 @@ mod tests {
             degraded: false,
         };
         let capability = build_applied_capability(
+            &full_offer(),
             &plan,
             carrier,
+            shown_outputs(false, false),
             &media,
             &negotiated,
             arcen_media::session_degradation(Some(hdr), Some(&stepdown)),
@@ -1820,8 +2141,10 @@ mod tests {
         let first = plan.monitors[0].session_monitor_id;
         let second = plan.monitors[1].session_monitor_id;
         let capability = build_applied_capability(
+            &full_offer(),
             &plan,
             carrier,
+            shown_outputs(false, false),
             &media,
             &negotiated,
             None,
@@ -1878,8 +2201,17 @@ mod tests {
         let negotiated =
             negotiated_roster(&plan, arcen_media::BitrateBudgetKbps::NOMINAL_FLOOR_KBPS);
 
-        let capability = build_applied_capability(&plan, carrier, &media, &negotiated, None, &[])
-            .expect("applied capability must build");
+        let capability = build_applied_capability(
+            &full_offer(),
+            &plan,
+            carrier,
+            shown_outputs(false, false),
+            &media,
+            &negotiated,
+            None,
+            &[],
+        )
+        .expect("applied capability must build");
         let applied = capability
             .applied_topology()
             .expect("applied topology must be present");
@@ -1888,6 +2220,82 @@ mod tests {
         assert_eq!(applied.desktop_x(), 0);
         assert_eq!(applied.monitors()[0].x, 1_920);
         assert_eq!(applied.monitors()[1].x, 0);
+    }
+
+    /// #626: the applied hello states the capability this session was
+    /// offered. An NVIDIA headless Pier offered two monitors says two, where
+    /// it used to say the protocol's four.
+    #[test]
+    fn the_applied_hello_states_the_offer_this_session_was_sent() {
+        let (plan, carrier) = planned_two_monitor_topology();
+        let media: Vec<(SessionMonitorId, ResolvedMediaPlan)> = plan
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.session_monitor_id,
+                    resolved_plan(monitor.width, monitor.height),
+                )
+            })
+            .collect();
+        let negotiated =
+            negotiated_roster(&plan, arcen_media::BitrateBudgetKbps::NOMINAL_FLOOR_KBPS);
+        let headless = build_offer(&MultiMonitorGate::from_config(
+            &WindowsMultiMonitorConfig {
+                nvidia_headless_enabled: Some(true),
+                ..WindowsMultiMonitorConfig::default()
+            },
+            EncoderRequest::Auto,
+        ))
+        .expect("headless offer");
+        let capability = build_applied_capability(
+            &headless,
+            &plan,
+            carrier,
+            shown_outputs(false, true),
+            &media,
+            &negotiated,
+            None,
+            &[],
+        )
+        .expect("applied capability must build");
+        assert_eq!(capability.max_monitors(), MAX_NVIDIA_HEADLESS_MONITORS);
+        // The headless displays were made for the request: a display left
+        // out is the offer's limit, not the host keeping its layout (#739).
+        assert!(!capability.fixed_topology());
+        assert_eq!(
+            capability.topology_backend(),
+            TopologyBackendKindMsg::PhysicalOutputs
+        );
+        assert_eq!(
+            capability.supported_rotations(),
+            headless.supported_rotations()
+        );
+    }
+
+    #[test]
+    fn only_the_hosts_own_outputs_keep_its_layout() {
+        let attached = shown_outputs(false, false);
+        assert!(attached.keeps_host_layout());
+        assert_eq!(
+            attached.topology_backend(),
+            TopologyBackendKindMsg::PhysicalOutputs
+        );
+        let headless = shown_outputs(false, true);
+        assert!(!headless.keeps_host_layout());
+        assert_eq!(
+            headless.topology_backend(),
+            TopologyBackendKindMsg::PhysicalOutputs
+        );
+        // IddCx is the provider whenever it is enabled.
+        for nvidia_headless in [false, true] {
+            let iddcx = shown_outputs(true, nvidia_headless);
+            assert!(!iddcx.keeps_host_layout());
+            assert_eq!(
+                iddcx.topology_backend(),
+                TopologyBackendKindMsg::VirtualOutputs
+            );
+        }
     }
 
     #[test]
@@ -1900,8 +2308,17 @@ mod tests {
         let negotiated =
             negotiated_roster(&plan, arcen_media::BitrateBudgetKbps::NOMINAL_FLOOR_KBPS);
 
-        let error = build_applied_capability(&plan, carrier, &media, &negotiated, None, &[])
-            .expect_err("must fail when a monitor's media plan is missing");
+        let error = build_applied_capability(
+            &full_offer(),
+            &plan,
+            carrier,
+            shown_outputs(false, false),
+            &media,
+            &negotiated,
+            None,
+            &[],
+        )
+        .expect_err("must fail when a monitor's media plan is missing");
         assert!(matches!(error, AppliedCapabilityError::MissingMediaPlan(_)));
     }
 

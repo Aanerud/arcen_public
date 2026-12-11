@@ -67,21 +67,25 @@ impl VirtualDisplayChild {
     ///
     /// # Errors
     ///
-    /// Returns a string naming spawn, protocol, creation, or arrangement
-    /// failure.
+    /// Returns a [`VirtualDisplayChildFailure`]: the request whose display
+    /// could not be created, or a failure of the set (spawn, protocol,
+    /// arrangement).
     pub fn start(
         requests: &[VirtualDisplayChildRequest],
-    ) -> Result<(Self, Vec<VirtualDisplayChildSnapshot>), String> {
+    ) -> Result<(Self, Vec<VirtualDisplayChildSnapshot>), VirtualDisplayChildFailure> {
         let restore_check = crate::display_truth::RestoreCheck::capture();
-        let exe =
-            std::env::current_exe().map_err(|error| format!("current executable: {error}"))?;
+        let exe = std::env::current_exe().map_err(|error| {
+            VirtualDisplayChildFailure::of_set(format!("current executable: {error}"))
+        })?;
         let child = std::process::Command::new(exe)
             .arg("virtual-display-child")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .spawn()
-            .map_err(|error| format!("spawn virtual display child: {error}"))?;
+            .map_err(|error| {
+                VirtualDisplayChildFailure::of_set(format!("spawn virtual display child: {error}"))
+            })?;
         // Owned from the moment it exists: every early return below drops
         // `owner`, whose `Drop` closes the pipe and reaps the child, so a
         // failed start never leaves a process behind.
@@ -90,44 +94,86 @@ impl VirtualDisplayChild {
             stdin: None,
             restore_check,
         };
-        let mut stdin = owner
-            .child
-            .stdin
-            .take()
-            .ok_or_else(|| "virtual display child stdin unavailable".to_owned())?;
-        let stdout = owner
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| "virtual display child stdout unavailable".to_owned())?;
-        serde_json::to_writer(&mut stdin, requests)
-            .map_err(|error| format!("serialize virtual display request: {error}"))?;
-        stdin
-            .write_all(b"\n")
-            .map_err(|error| format!("send virtual display request: {error}"))?;
-        stdin
-            .flush()
-            .map_err(|error| format!("flush virtual display request: {error}"))?;
+        let mut stdin = owner.child.stdin.take().ok_or_else(|| {
+            VirtualDisplayChildFailure::of_set("virtual display child stdin unavailable")
+        })?;
+        let stdout = owner.child.stdout.take().ok_or_else(|| {
+            VirtualDisplayChildFailure::of_set("virtual display child stdout unavailable")
+        })?;
+        serde_json::to_writer(&mut stdin, requests).map_err(|error| {
+            VirtualDisplayChildFailure::of_set(format!(
+                "serialize virtual display request: {error}"
+            ))
+        })?;
+        stdin.write_all(b"\n").map_err(|error| {
+            VirtualDisplayChildFailure::of_set(format!("send virtual display request: {error}"))
+        })?;
+        stdin.flush().map_err(|error| {
+            VirtualDisplayChildFailure::of_set(format!("flush virtual display request: {error}"))
+        })?;
 
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|error| format!("read virtual display child response: {error}"))?;
+        let line = owner.read_response(stdout, CHILD_RESPONSE_DEADLINE)?;
         if line.trim().is_empty() {
-            let status = owner
-                .child
-                .try_wait()
-                .map_err(|error| format!("query virtual display child: {error}"))?;
-            return Err(format!(
+            let status = owner.child.try_wait().map_err(|error| {
+                VirtualDisplayChildFailure::of_set(format!("query virtual display child: {error}"))
+            })?;
+            return Err(VirtualDisplayChildFailure::of_set(format!(
                 "virtual display child exited before response: {status:?}"
-            ));
+            )));
         }
-        let response: Result<VirtualDisplayChildResponse, String> = serde_json::from_str(&line)
-            .map_err(|error| format!("decode child response: {error}"))?;
+        let response: Result<VirtualDisplayChildResponse, VirtualDisplayChildFailure> =
+            serde_json::from_str(&line).map_err(|error| {
+                VirtualDisplayChildFailure::of_set(format!("decode child response: {error}"))
+            })?;
         let response = response?;
         owner.stdin = Some(stdin);
         Ok((owner, response.displays))
+    }
+}
+
+impl VirtualDisplayChild {
+    /// Reads the child's one-line response, for at most `deadline`.
+    ///
+    /// The read runs on its own thread: a child stuck in the window server
+    /// never writes, and a read without a deadline held the display set-up
+    /// slot for as long as it hung, refusing every later session's
+    /// displays. Past the deadline the child is killed, which closes the
+    /// pipe and ends the read; the caller's error then drops `self`, which
+    /// reaps it and proves the displays are back.
+    fn read_response(
+        &mut self,
+        stdout: std::process::ChildStdout,
+        deadline: std::time::Duration,
+    ) -> Result<String, VirtualDisplayChildFailure> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("virtual-display-child-response".to_owned())
+            .spawn(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).map(|_| line);
+                let _ = sender.send(read);
+            })
+            .map_err(|error| {
+                VirtualDisplayChildFailure::of_set(format!(
+                    "start reading the virtual display child: {error}"
+                ))
+            })?;
+        match receiver.recv_timeout(deadline) {
+            Ok(Ok(line)) => Ok(line),
+            Ok(Err(error)) => Err(VirtualDisplayChildFailure::of_set(format!(
+                "read virtual display child response: {error}"
+            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = self.child.kill();
+                Err(VirtualDisplayChildFailure::of_set(format!(
+                    "the virtual display child did not answer within {deadline:?} and was stopped"
+                )))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(
+                VirtualDisplayChildFailure::of_set("the virtual display child response was lost"),
+            ),
+        }
     }
 }
 
@@ -183,7 +229,7 @@ pub fn run_child_stdio() -> Result<(), String> {
     stdout
         .flush()
         .map_err(|error| format!("flush virtual display response: {error}"))?;
-    let (_displays, _snapshots) = result?;
+    let (_displays, _snapshots) = result.map_err(|failure| failure.to_string())?;
     let mut hold = String::new();
     let _ = stdin.lock().read_line(&mut hold);
     Ok(())
@@ -191,10 +237,10 @@ pub fn run_child_stdio() -> Result<(), String> {
 
 fn child_create_and_hold(
     requests: &[VirtualDisplayChildRequest],
-) -> Result<(Vec<VirtualDisplay>, VirtualDisplayChildResponse), String> {
+) -> Result<(Vec<VirtualDisplay>, VirtualDisplayChildResponse), VirtualDisplayChildFailure> {
     let mut displays = Vec::with_capacity(requests.len());
     let mut snapshots = Vec::with_capacity(requests.len());
-    for request in requests {
+    for (index, request) in requests.iter().enumerate() {
         let identity = PanelIdentity {
             size_mm: request.size_mm,
             name: request.name.clone(),
@@ -213,7 +259,11 @@ fn child_create_and_hold(
             panel,
             Some(&identity),
         )
-        .map_err(|error| format!("{error}"))?;
+        .map_err(|error| VirtualDisplayChildFailure {
+            request: Some(index),
+            detail: error.to_string(),
+            mirrored: None,
+        })?;
         let display_id = display.display_id();
         snapshots.push(VirtualDisplayChildSnapshot {
             display_id,
@@ -228,7 +278,21 @@ fn child_create_and_hold(
         .iter()
         .map(|display| (display.display_id, display.x, display.y))
         .collect::<Vec<_>>();
-    arrange_origins(&origins).map_err(|error| error.to_string())?;
+    // Out of any saved mirror set before they are placed and captured
+    // (#842): a mirror has no place or picture of its own.
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        crate::display_mirror::keep_extended(snapshot.display_id).map_err(|mirrored| {
+            VirtualDisplayChildFailure {
+                request: Some(index),
+                detail: mirrored.message(),
+                mirrored: Some(ChildMirroredDisplay {
+                    display_id: mirrored.display_id,
+                    master: mirrored.master,
+                }),
+            }
+        })?;
+    }
+    arrange_origins(&origins).map_err(|error| arrangement_failure(&error, &snapshots))?;
     Ok((
         displays,
         VirtualDisplayChildResponse {
@@ -297,6 +361,11 @@ pub struct VirtualDisplayChildRequest {
     pub y: i32,
 }
 
+/// How long the owner child may take to create, arrange and report a
+/// session's displays: each display's creation, and the arrangement's own
+/// bounded waits for the displays to come online (3 s, twice at most).
+const CHILD_RESPONSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// A running child process holding session virtual displays.
 #[derive(Debug)]
 pub struct VirtualDisplayChild {
@@ -321,6 +390,79 @@ pub struct VirtualDisplayChildSnapshot {
 struct VirtualDisplayChildResponse {
     displays: Vec<VirtualDisplayChildSnapshot>,
 }
+
+/// Why the virtual display child could not hold the session's displays.
+/// `request` is the index of the request whose display could not be
+/// created, when one was; `None` for a failure of the set (spawning the
+/// child, its protocol, or arranging the displays). `mirrored` is set when
+/// the display stayed another display's mirror (#842): that is a refusal,
+/// never a creation failure a smaller layout could leave out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VirtualDisplayChildFailure {
+    pub request: Option<usize>,
+    pub detail: String,
+    #[serde(default)]
+    pub mirrored: Option<ChildMirroredDisplay>,
+}
+
+/// A display the child made that stayed another display's mirror, as it
+/// crosses the child's pipe ([`arcen_outputs::display_mirror::MirroredDisplay`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChildMirroredDisplay {
+    pub display_id: u32,
+    pub master: u32,
+}
+
+impl From<ChildMirroredDisplay> for arcen_outputs::display_mirror::MirroredDisplay {
+    fn from(mirrored: ChildMirroredDisplay) -> Self {
+        Self {
+            display_id: mirrored.display_id,
+            master: mirrored.master,
+        }
+    }
+}
+
+impl VirtualDisplayChildFailure {
+    fn of_set(detail: impl Into<String>) -> Self {
+        Self {
+            request: None,
+            detail: detail.into(),
+            mirrored: None,
+        }
+    }
+}
+
+/// An arrangement failure as the child reports it: a display that never
+/// came online names the request it was created for (the snapshots are in
+/// request order); beginning, configuring or completing the configuration
+/// is a failure of the set.
+pub(crate) fn arrangement_failure(
+    error: &DisplayArrangementError,
+    snapshots: &[VirtualDisplayChildSnapshot],
+) -> VirtualDisplayChildFailure {
+    let request = match error {
+        DisplayArrangementError::DisplayNotOnline { display_id } => snapshots
+            .iter()
+            .position(|snapshot| snapshot.display_id == *display_id),
+        _ => None,
+    };
+    VirtualDisplayChildFailure {
+        request,
+        detail: error.to_string(),
+        mirrored: None,
+    }
+}
+
+impl std::fmt::Display for VirtualDisplayChildFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.request {
+            Some(index) => write!(formatter, "display request {index}: {}", self.detail),
+            None => formatter.write_str(&self.detail),
+        }
+    }
+}
+
+impl std::error::Error for VirtualDisplayChildFailure {}
 
 impl VirtualDisplayRequest {
     fn new(width: u32, height: u32, refresh_hz: f64, serial: u32) -> Self {

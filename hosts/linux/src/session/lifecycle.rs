@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use crate::display::nvctrl::MetaModeGuard;
 use crate::display::topology::LinuxTopologyPlan;
 
+use arcen_media::video::{retired_display_write, RetiredCapture, RetiredDisplayWrite};
 use arcen_protocol::messages::MultiMonitorCarrierMsg;
 #[cfg(test)]
 use arcen_session::restore_lease::RestorePhase;
@@ -438,7 +439,7 @@ impl SessionRegistry {
         }))
     }
 
-    pub(crate) fn resume(&self) -> &ResumeRegistry {
+    pub(crate) fn resume(&self) -> &Arc<ResumeRegistry> {
         &self.resume
     }
 
@@ -1481,17 +1482,211 @@ impl SessionRegistry {
     }
 }
 
+/// A capture leaving the held display, stopped and reaped on a task of its
+/// own, as that task reports it: [`RetiredCapture::Stopping`] until its
+/// bound elapses ([`RetiredCapture::Overdue`]) or it is seen to exit
+/// ([`RetiredCapture::Exited`]). A report that stops without an exit is
+/// [`RetiredCapture::Unobserved`] ([`retiring_state`]).
+pub type RetiringCapture = watch::Receiver<RetiredCapture>;
+
+/// Where a retiring capture stands now.
+pub fn retiring_state(retiring: &RetiringCapture) -> RetiredCapture {
+    retiring_state_of(|| retiring.has_changed().is_err(), || *retiring.borrow())
+}
+
+/// [`retiring_state`] over its two reads. Whether the report closed is read
+/// first: once it is closed its value is final, so an exit reported just
+/// before it closed is read as the exit, not as a report that stopped
+/// without one.
+fn retiring_state_of(
+    closed: impl FnOnce() -> bool,
+    state: impl FnOnce() -> RetiredCapture,
+) -> RetiredCapture {
+    let closed = closed();
+    let state = state();
+    if closed && state != RetiredCapture::Exited {
+        RetiredCapture::Unobserved
+    } else {
+        state
+    }
+}
+
+/// How long a restore held back by a capture that outlived its bound waits
+/// for that capture's exit before it is given up.
+const DEFERRED_RESTORE_BOUND: Duration = Duration::from_secs(60);
+
 pub struct HeldDisplayResources {
+    guard: Option<MetaModeGuard>,
+    permit: Option<OwnedSemaphorePermit>,
+    /// Captures still leaving the display: every write to it (restore,
+    /// settle, reassign), its `Drop` restore and every hand-off waits for
+    /// them to be seen to exit.
+    retiring: Vec<RetiringCapture>,
+}
+
+impl Drop for HeldDisplayResources {
+    /// Resources dropped without [`Self::restore`] (a rejected ownership
+    /// transfer, a dropped attachment) restore the display only once every
+    /// capture leaving it was seen to exit, on a task of their own; the
+    /// guard's own `Drop` restores at once only when none is leaving.
+    fn drop(&mut self) {
+        if self.guard.is_none()
+            || retired_display_write(self.retiring.iter().map(retiring_state))
+                == RetiredDisplayWrite::Write
+        {
+            return;
+        }
+        let (guard, permit, retiring) = (
+            self.guard.take(),
+            self.permit.take(),
+            std::mem::take(&mut self.retiring),
+        );
+        let Some(guard) = guard else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(restore_once_exited(guard, permit, retiring));
+            }
+            Err(_) => abandon_restore(guard, permit),
+        }
+    }
+}
+
+/// Restores a display whose capture outlived its bound once that capture is
+/// seen to exit; gives the restore up when its exit will not be seen, or
+/// is not within [`DEFERRED_RESTORE_BOUND`]. The session's slot is held
+/// until then: a new session would otherwise take the display's current
+/// size as its own to restore.
+fn restore_once_exited(
+    guard: MetaModeGuard,
+    permit: Option<OwnedSemaphorePermit>,
+    retiring: Vec<RetiringCapture>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    // Wrapped before the task exists: a task cancelled with its runtime,
+    // even before it first runs, gives the restore up rather than letting
+    // the guard's `Drop` restore under the capture.
+    let deferred = DeferredRestore {
+        guard: Some(guard),
+        permit,
+    };
+    restore_after_exit(deferred, retiring)
+}
+
+async fn restore_after_exit(mut deferred: DeferredRestore, mut retiring: Vec<RetiringCapture>) {
+    let exited = tokio::time::timeout(DEFERRED_RESTORE_BOUND, async {
+        for capture in &mut retiring {
+            let _ = capture
+                .wait_for(|state| *state == RetiredCapture::Exited)
+                .await;
+        }
+    })
+    .await;
+    let write = retired_display_write(retiring.iter().map(retiring_state));
+    if exited.is_err() || write != RetiredDisplayWrite::Write {
+        return;
+    }
+    let Some(mut guard) = deferred.guard.take() else {
+        return;
+    };
+    tracing::info!(
+        target: crate::logging::target::DISPLAY,
+        "the capture that outlived its bound has exited; restoring the held NV-CONTROL MetaMode"
+    );
+    if let Err(error) = guard.restore().await {
+        tracing::warn!(
+            target: crate::logging::target::DISPLAY,
+            %error,
+            "failed to restore held NV-CONTROL MetaMode"
+        );
+    }
+}
+
+/// A restore waiting for a capture's exit; dropped before it, the display
+/// is left as it is.
+struct DeferredRestore {
     guard: Option<MetaModeGuard>,
     permit: Option<OwnedSemaphorePermit>,
 }
 
+impl Drop for DeferredRestore {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            abandon_restore(guard, self.permit.take());
+        }
+    }
+}
+
+/// Leaves the display as it is: a capture that was never seen to exit may
+/// still hold it, and a restore under it is not safe.
+fn abandon_restore(mut guard: MetaModeGuard, permit: Option<OwnedSemaphorePermit>) {
+    tracing::error!(
+        target: crate::logging::target::DISPLAY,
+        "the previous capture was not seen to exit; the held NV-CONTROL MetaMode is not restored under it"
+    );
+    guard.abandon();
+    drop(permit);
+}
+
 impl HeldDisplayResources {
     pub fn new(guard: Option<MetaModeGuard>, permit: Option<OwnedSemaphorePermit>) -> Self {
-        Self { guard, permit }
+        Self {
+            guard,
+            permit,
+            retiring: Vec::new(),
+        }
     }
 
+    /// Orders every later write to the display after `retiring` was seen
+    /// to exit: a capture cancelled with a resize may still be reaped while
+    /// the attachment ends at once.
+    pub fn write_after(&mut self, retiring: RetiringCapture) {
+        self.retiring
+            .retain(|earlier| retiring_state(earlier) != RetiredCapture::Exited);
+        self.retiring.push(retiring);
+    }
+
+    /// Waits until no capture leaving the display is still within its
+    /// bound, and says whether the display may be written. Nothing is
+    /// removed while waiting, so a cancelled wait leaves the rest ordered.
+    async fn retired(&mut self) -> RetiredDisplayWrite {
+        for retiring in &mut self.retiring {
+            let _ = retiring
+                .wait_for(|state| *state != RetiredCapture::Stopping)
+                .await;
+        }
+        self.retiring
+            .retain(|retiring| retiring_state(retiring) != RetiredCapture::Exited);
+        retired_display_write(self.retiring.iter().map(retiring_state))
+    }
+
+    /// Restores the display once every capture leaving it was seen to
+    /// exit. A capture that outlived its bound defers the restore (and the
+    /// session's slot) to a task that waits for its exit; one whose exit
+    /// will not be seen leaves the display as it is.
     pub async fn restore(&mut self) {
+        match self.retired().await {
+            RetiredDisplayWrite::Write => {}
+            RetiredDisplayWrite::Wait | RetiredDisplayWrite::Defer => {
+                if let Some(guard) = self.guard.take() {
+                    tokio::spawn(restore_once_exited(
+                        guard,
+                        self.permit.take(),
+                        std::mem::take(&mut self.retiring),
+                    ));
+                }
+                self.permit.take();
+                return;
+            }
+            RetiredDisplayWrite::Never => {
+                self.retiring.clear();
+                if let Some(guard) = self.guard.take() {
+                    abandon_restore(guard, self.permit.take());
+                }
+                self.permit.take();
+                return;
+            }
+        }
         if let Some(guard) = self.guard.as_mut() {
             if let Err(error) = guard.restore().await {
                 tracing::warn!(
@@ -1521,12 +1716,68 @@ impl HeldDisplayResources {
         self.guard.as_ref().map(MetaModeGuard::resolution)
     }
 
+    /// Puts the held display back at the guard's resolution when an earlier
+    /// attachment's live resize did not finish its retarget, once any
+    /// capture it left behind was seen to exit. When it cannot be put back,
+    /// the guard reports the size the screen reads back at instead
+    /// (`arcen_media::video::resumed_capture_size`).
+    ///
+    /// # Errors
+    ///
+    /// The Deck-facing reason when a capture left behind was not seen to
+    /// exit (`arcen_media::video::RETIRING_CAPTURE_REASON`), or when the
+    /// screen was not put back and its size could not be read: the
+    /// attachment is refused rather than captured at a size the screen may
+    /// not show.
+    pub async fn settle(&mut self) -> Result<(), &'static str> {
+        use arcen_media::video::{resumed_capture_size, HeldSizeSettle};
+        if self.retired().await != RetiredDisplayWrite::Write {
+            return Err(arcen_media::video::RETIRING_CAPTURE_REASON);
+        }
+        let Some(guard) = self.guard.as_mut() else {
+            return Ok(());
+        };
+        let held = guard.resolution();
+        let settle = match guard.settle().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(
+                    target: crate::logging::target::DISPLAY,
+                    %error,
+                    "failed to settle the held NV-CONTROL MetaMode; reading back what the screen shows"
+                );
+                let shown = match guard.read_back().await {
+                    Ok(shown) => Some((shown.width, shown.height)),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: crate::logging::target::DISPLAY,
+                            %error,
+                            "the held NV-CONTROL MetaMode could not be read back"
+                        );
+                        None
+                    }
+                };
+                HeldSizeSettle::Unsettled { shown }
+            }
+        };
+        let (width, height) = resumed_capture_size((held.width, held.height), settle)?;
+        let shown = crate::display::nvctrl::Resolution::new(width, height)
+            .map_err(|_| arcen_media::video::UNSETTLED_SOURCE_REASON)?;
+        guard.adopt(shown);
+        Ok(())
+    }
+
     /// Re-target the held display to a new resolution mid-session. The
     /// original pre-session restore target is preserved by the guard.
     pub async fn reassign(
         &mut self,
         resolution: crate::display::nvctrl::Resolution,
     ) -> Result<(), crate::display::nvctrl::DisplayError> {
+        if self.retired().await != RetiredDisplayWrite::Write {
+            return Err(crate::display::nvctrl::DisplayError::Command(
+                arcen_media::video::RETIRING_CAPTURE_REASON.to_owned(),
+            ));
+        }
         match self.guard.as_mut() {
             Some(guard) => guard.reassign(resolution).await,
             None => Err(crate::display::nvctrl::DisplayError::Command(
@@ -1711,8 +1962,22 @@ impl SessionLease {
         }
     }
 
+    /// A lease no registry hands out, for a test of what runs under one.
+    #[cfg(test)]
+    pub(crate) fn unregistered(metadata: SessionMetadata, execution: UserExecution) -> Self {
+        Self::new(Weak::new(), metadata, execution)
+    }
+
     pub fn disconnect(mut self) {
         self.release();
+    }
+
+    /// Tells this joined console's launcher `command`; a no-op for a
+    /// created desktop, or once the registry is gone.
+    pub(crate) fn console_command(&self, command: ConsoleCommand) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.console_command(&self.metadata, command);
+        }
     }
 
     /// Every change of this joined console's desk privacy, for the stream
@@ -1781,8 +2046,168 @@ impl Drop for SessionLease {
 }
 
 #[cfg(test)]
+impl SessionRegistry {
+    /// A registry holding a joined console session (generation 1, of
+    /// `artist`), its lease, and every line the Pier sends its launcher.
+    pub(crate) fn joined_console_for_test() -> (
+        Arc<Self>,
+        SessionLease,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let registry = Self::new(None).expect("a registry");
+        let (lines, sent) = tokio::sync::mpsc::unbounded_channel();
+        let identity = super::identity::UserIdentity {
+            username: "artist".into(),
+            uid: 1001,
+            gid: 1001,
+            supplementary_groups: Vec::new(),
+            home: "/home/artist".into(),
+            shell: "/bin/sh".into(),
+        };
+        let session = DesktopSession {
+            launcher: SessionLauncher::joined_console_for_test(identity, lines),
+            connected: true,
+            disconnected_since: None,
+            generation: 1,
+            created_at: SystemTime::now(),
+            timezone: None,
+            timezone_lease: None,
+            held_display: None,
+            multi_monitor_plan: None,
+            multi_monitor_carrier: None,
+            requested_multi_monitor_plan: None,
+            multi_monitor_ever_usable: MultiMonitorEverUsable::new(),
+            requested_outputs: None,
+            console_display: None,
+            logind_session_removed: false,
+            _removal_watch: None,
+        };
+        let lease = SessionLease::new(
+            Arc::downgrade(&registry),
+            session.metadata(false),
+            session.execution(),
+        );
+        registry.inner.lock().unwrap().session = Some(session);
+        (registry, lease, sent)
+    }
+
+    /// Lets a test's desktop go without its teardown: nothing of it is real.
+    pub(crate) fn forget_session_for_test(&self) {
+        drop(self.inner.lock().unwrap().session.take());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R4-02: a deferred restore whose task is dropped before it first runs
+    /// (its runtime shut down) gives the restore up: the display is not
+    /// written under a capture that was not seen to exit, and the
+    /// session's slot is released.
+    #[test]
+    fn a_deferred_restore_dropped_before_it_first_runs_leaves_the_display() {
+        use crate::display::nvctrl::{test_support::scripted_guard, Resolution};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (assigned, report) = runtime.block_on(async {
+            let (guard, assigned) = scripted_guard(
+                "DPY-0: 3840x2160 { ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0 }",
+                Resolution::new(1920, 1080).unwrap(),
+            )
+            .await;
+            let mut held = HeldDisplayResources::new(
+                Some(guard),
+                Some(Arc::clone(&slots).try_acquire_owned().unwrap()),
+            );
+            let (report, retiring) = watch::channel(RetiredCapture::Overdue);
+            held.write_after(retiring);
+            // Hands the restore to a task that this runtime never runs.
+            drop(held);
+            (assigned, report)
+        });
+        drop(runtime);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the display was restored under a capture not seen to exit"
+        );
+        assert!(Arc::clone(&slots).try_acquire_owned().is_ok());
+        drop(report);
+    }
+
+    /// R4-04: an exit reported as the report closes is read as the exit,
+    /// not as a report that stopped without one.
+    #[test]
+    fn an_exit_reported_as_the_report_closes_is_an_exit() {
+        let (report, retiring) = watch::channel(RetiredCapture::Stopping);
+        let state = retiring_state_of(
+            // The reporter publishes the exit and closes between the reads.
+            || {
+                report.send_replace(RetiredCapture::Exited);
+                drop(report);
+                retiring.has_changed().is_err()
+            },
+            || *retiring.borrow(),
+        );
+        assert_eq!(state, RetiredCapture::Exited);
+
+        let (report, retiring) = watch::channel(RetiredCapture::Overdue);
+        drop(report);
+        assert_eq!(retiring_state(&retiring), RetiredCapture::Unobserved);
+        let (report, retiring) = watch::channel(RetiredCapture::Stopping);
+        report.send_replace(RetiredCapture::Exited);
+        drop(report);
+        assert_eq!(retiring_state(&retiring), RetiredCapture::Exited);
+    }
+
+    /// R2-06: a settle that fails never leaves the capture configured from
+    /// the held size: it takes the size the screen reads back at, and is
+    /// refused when that cannot be read.
+    #[tokio::test]
+    async fn a_failed_settle_reads_back_the_screen_or_refuses() {
+        use crate::display::nvctrl::{test_support::unsettled_guard, Resolution};
+        let held = Resolution::new(1920, 1080).unwrap();
+        let mut shown = HeldDisplayResources::new(
+            Some(unsettled_guard(
+                "DPY-0: 3840x2160 { ViewPortIn=1280x720, ViewPortOut=3840x2160+0+0 }",
+                held,
+            )),
+            None,
+        );
+        assert_eq!(shown.settle().await, Ok(()));
+        assert_eq!(
+            shown.resolution(),
+            Some(Resolution::new(1280, 720).unwrap())
+        );
+
+        let mut unreadable = HeldDisplayResources::new(
+            Some(unsettled_guard("DPY-0: nvidia-auto-select +0+0", held)),
+            None,
+        );
+        assert_eq!(
+            unreadable.settle().await,
+            Err(arcen_media::video::UNSETTLED_SOURCE_REASON)
+        );
+
+        // R3-03: one `ViewPortIn` beside a second active head does not say
+        // what the screen (and a capture of it) shows.
+        let mut two_heads = HeldDisplayResources::new(
+            Some(unsettled_guard(
+                "DPY-0: 3840x2160 @1280x720 +0+0 { ViewPortIn=1280x720, ViewPortOut=3840x2160+0+0 }, \
+                 DPY-1: 1920x1080 @1920x1080 +1280+0",
+                held,
+            )),
+            None,
+        );
+        assert_eq!(
+            two_heads.settle().await,
+            Err(arcen_media::video::UNSETTLED_SOURCE_REASON)
+        );
+    }
 
     #[test]
     fn any_change_of_another_products_clients_makes_an_earlier_offer_stale() {

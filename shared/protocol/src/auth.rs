@@ -39,6 +39,44 @@ pub fn generate_challenge() -> String {
     out
 }
 
+/// The sign-in method every Pier offers: the account's password, checked
+/// by the operating system. Its wire name is `"pam"` on every Pier, for
+/// compatibility with every Deck.
+pub const PASSWORD_SIGN_IN: &str = "pam";
+
+/// The `auth_request.auth_methods` a Pier offers, before the optional
+/// direct-transport resume method (`AuthRequest::with_resume_support`).
+/// A Pier offers only what it serves: no Pier verifies tokens.
+#[must_use]
+pub fn offered_sign_in_methods() -> Vec<String> {
+    vec![PASSWORD_SIGN_IN.to_owned()]
+}
+
+/// How a Pier serves an `auth_response`'s `method`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInMethod {
+    /// The account's password ([`PASSWORD_SIGN_IN`]).
+    Password,
+    /// A held session's resume grant (`AUTH_METHOD_RESUME`), only when
+    /// the Pier offered it.
+    Resume,
+    /// Anything else: refused as a malformed request before any password
+    /// is checked or any failed sign-in is counted.
+    Unsupported,
+}
+
+impl SignInMethod {
+    /// The method `method` names.
+    #[must_use]
+    pub fn of(method: &str) -> Self {
+        match method {
+            PASSWORD_SIGN_IN => Self::Password,
+            crate::messages::AUTH_METHOD_RESUME => Self::Resume,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,5 +103,17 @@ mod tests {
     #[test]
     fn generate_challenge_is_not_constant() {
         assert_ne!(generate_challenge(), generate_challenge());
+    }
+
+    /// #711 R4-09: a Pier offers and serves the password method and, when
+    /// it offers it, resume; nothing else is a sign-in it can check.
+    #[test]
+    fn a_pier_serves_only_the_methods_it_offers() {
+        assert_eq!(offered_sign_in_methods(), ["pam"]);
+        assert_eq!(SignInMethod::of("pam"), SignInMethod::Password);
+        assert_eq!(SignInMethod::of("resume"), SignInMethod::Resume);
+        for unsupported in ["token", "password", "none", "", "PAM"] {
+            assert_eq!(SignInMethod::of(unsupported), SignInMethod::Unsupported);
+        }
     }
 }

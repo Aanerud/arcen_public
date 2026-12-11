@@ -679,10 +679,58 @@ mod tests {
             &br#"{"usb":{"hid_devices":{"allow":["vendor"]}}}"#[..],
             br#"{"usb":{}}"#,
             br#"{"usb":{"hid_devices":null}}"#,
-            br#"not json"#,
+            b"not json",
         ] {
             assert_eq!(hid_devices_config_refused(fine), None);
         }
+    }
+
+    #[test]
+    fn a_piers_attach_request_is_recorded_checked_and_a_repeat_refusal_named() {
+        use super::super::pier_attach_request;
+        use arcen_protocol::messages::{HELLO_USB_DEVICE, UsbHardDeviceMsg};
+        use arcen_usb_bridge::device_lifecycle::PierDevices;
+        let device = UsbHardDeviceMsg {
+            vendor_id: 0x056A,
+            product_id: 0x0374,
+            bcd_device: 1,
+            device_class: 0,
+            speed: arcen_usb_bridge::UsbSpeed::Full,
+            hid_report_descriptors: Vec::new(),
+            serial_number: None,
+        };
+        // One other device holds the session: the hello's handle is taken.
+        let mut devices = PierDevices::<()>::new(1);
+        let mut results = Vec::new();
+        let lines = lines_at(tracing::Level::INFO, || {
+            results.push(pier_attach_request(&devices, 4, &device, "deck asked"));
+            results.push(pier_attach_request(
+                &devices,
+                HELLO_USB_DEVICE,
+                &device,
+                "offered in the hello",
+            ));
+            devices.remember_refusal(0x056A, 0x0374);
+            results.push(pier_attach_request(&devices, 5, &device, "deck asked"));
+        });
+        assert_eq!(results[0], Ok(()));
+        assert_eq!(
+            results[1],
+            Err(format!(
+                "device {HELLO_USB_DEVICE} is attached already on this connection"
+            ))
+        );
+        let earlier = results[2].clone().expect_err("refused earlier");
+        assert!(earlier.contains("056a:0374 was refused on this connection already"));
+        let text = lines.join("\n");
+        assert_eq!(
+            text.matches("usb.forward.request side=pier action=attach")
+                .count(),
+            3
+        );
+        // Only the repeat of an earlier refusal is a refusal record here; a
+        // handle in use is the caller's to answer.
+        assert_eq!(text.matches("usb.forward.refused side=pier").count(), 1);
     }
 
     #[test]

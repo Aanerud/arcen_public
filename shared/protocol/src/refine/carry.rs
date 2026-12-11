@@ -16,15 +16,24 @@
 //!
 //! - a barrier supersedes everything before it (the Deck starts over on
 //!   it), so only the newest barrier and the fences after it survive;
-//! - the fences after it collapse into one, carrying the **union** of their
-//!   invalidations and the fence number of the access unit being sent.
+//! - the fences after it collapse into one per identity (scope and grid),
+//!   carrying the **union** of their invalidations and the newest fence
+//!   number.
 //!
 //! Clearing a block early is the safe side (the Deck shows the lossy video
 //! of the same content for a frame); clearing late never happens.
+//!
+//! The carry is bounded by count ([`MAX_CARRIED_RECORDS`]) and by bytes
+//! ([`MAX_CARRIED_BYTES`]), and keeps only records that decode as a barrier
+//! or a fence. When a record does not decode, or merging cannot meet a
+//! bound, an invalidation would be lost. The carry then passes no fence
+//! until the next barrier and owes the producer a refinement reset
+//! ([`RefineVideoCarry::take_reset_request`]), so the Deck starts a new
+//! generation instead of trusting one with a hole in it.
 
-use super::{BlockRuns, RefineBarrier, RefineFence};
+use super::{BlockRuns, RefineBarrier, RefineFence, RefineScope};
 use crate::wire::FrameType;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// Records held at most. Beyond it the oldest half is merged into one
 /// set filed under the **newest** of those access units, with the newest
@@ -32,13 +41,48 @@ use std::collections::VecDeque;
 /// frame without a fence never shows refined tiles on the Deck, while every
 /// invalidation keeps a fence number at least as new as its change (a lower
 /// one would let a tile captured before the change pass the Deck's check).
+/// If that is not enough, everything held is merged, and if the records
+/// still cannot fit (more identities than records allowed), the carry gives
+/// up and asks for a reset.
 pub const MAX_CARRIED_RECORDS: usize = 512;
+
+/// Bytes held at most. One valid fence may name every block of the largest
+/// grid as its own run (about 8 MiB); merged, touching runs join, so a
+/// fence for one grid is at most about 4 MiB. Beyond this bound, after
+/// merging, each fence invalidates its whole grid instead, which is the
+/// safe side.
+pub const MAX_CARRIED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Video-lane refinement records waiting for their access unit.
 #[derive(Debug, Default)]
 pub struct RefineVideoCarry {
     entries: VecDeque<(u64, Vec<u8>)>,
+    bytes: usize,
     merges: u64,
+    rejected: u64,
+    resets: u64,
+    /// An invalidation was lost: no fence passes until a barrier.
+    awaiting_barrier: bool,
+    reset_owed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordKind {
+    Barrier,
+    Fence,
+}
+
+/// What `record` is, if it decodes as a video-lane refinement record.
+fn classify(record: &[u8]) -> Option<RecordKind> {
+    match record.first().copied() {
+        Some(kind) if kind == FrameType::RefineBarrier as u8 => RefineBarrier::decode(record)
+            .is_ok()
+            .then_some(RecordKind::Barrier),
+        Some(kind) if kind == FrameType::RefineFence as u8 => RefineFence::decode(record)
+            .is_ok()
+            .then_some(RecordKind::Fence),
+        _ => None,
+    }
 }
 
 impl RefineVideoCarry {
@@ -49,19 +93,82 @@ impl RefineVideoCarry {
     }
 
     /// Records that precede access unit `seq`, in capenc's order. Sequence
-    /// numbers never decrease.
+    /// numbers never decrease. A record that does not decode as a barrier or
+    /// a fence is refused and costs the generation (see the module notes).
     pub fn push(&mut self, seq: u64, records: impl IntoIterator<Item = Vec<u8>>) {
-        self.entries
-            .extend(records.into_iter().map(|record| (seq, record)));
-        if self.entries.len() > MAX_CARRIED_RECORDS {
-            let half = self.entries.len() / 2;
-            let oldest: Vec<(u64, Vec<u8>)> = self.entries.drain(..half).collect();
-            let last = oldest.last().map_or(0, |(seq, _)| *seq);
-            let merged = merge(oldest.into_iter().map(|(_, record)| record).collect());
-            for record in merged.into_iter().rev() {
-                self.entries.push_front((last, record));
+        for record in records {
+            match classify(&record) {
+                Some(RecordKind::Barrier) => {
+                    // A new generation: a reset not yet delivered is moot.
+                    self.awaiting_barrier = false;
+                    self.reset_owed = false;
+                    self.keep(seq, record);
+                }
+                Some(RecordKind::Fence) if !self.awaiting_barrier => self.keep(seq, record),
+                Some(RecordKind::Fence) => {}
+                None => {
+                    self.rejected += 1;
+                    self.give_up_generation();
+                }
             }
-            self.merges += 1;
+        }
+        if self.over_bound() {
+            self.compact();
+        }
+    }
+
+    fn keep(&mut self, seq: u64, record: Vec<u8>) {
+        self.bytes += record.len();
+        self.entries.push_back((seq, record));
+    }
+
+    fn over_bound(&self) -> bool {
+        self.entries.len() > MAX_CARRIED_RECORDS || self.bytes > MAX_CARRIED_BYTES
+    }
+
+    fn compact(&mut self) {
+        self.merge_oldest(self.entries.len() / 2);
+        if self.over_bound() {
+            self.merge_oldest(self.entries.len());
+        }
+        if self.bytes > MAX_CARRIED_BYTES {
+            for (_, record) in &mut self.entries {
+                if let Some(whole) = whole_grid(record) {
+                    *record = whole;
+                }
+            }
+            self.bytes = self.entries.iter().map(|(_, record)| record.len()).sum();
+        }
+        if self.over_bound() {
+            self.entries.clear();
+            self.bytes = 0;
+            self.give_up_generation();
+        }
+    }
+
+    /// Merges the oldest `count` records in place, filed under the newest
+    /// of their access units.
+    fn merge_oldest(&mut self, count: usize) {
+        if count < 2 {
+            return;
+        }
+        let oldest: Vec<(u64, Vec<u8>)> = self.entries.drain(..count).collect();
+        let last = oldest.last().map_or(0, |(seq, _)| *seq);
+        let merged = merge(oldest.into_iter().map(|(_, record)| record).collect());
+        for record in merged.into_iter().rev() {
+            self.entries.push_front((last, record));
+        }
+        self.bytes = self.entries.iter().map(|(_, record)| record.len()).sum();
+        self.merges += 1;
+    }
+
+    /// An invalidation is lost: the Deck must not trust the current
+    /// generation, so nothing passes until the producer's next barrier.
+    fn give_up_generation(&mut self) {
+        if !self.awaiting_barrier {
+            self.awaiting_barrier = true;
+            self.reset_owed = true;
+            self.resets += 1;
         }
     }
 
@@ -77,6 +184,7 @@ impl RefineVideoCarry {
             .drain(..count)
             .map(|(_, record)| record)
             .collect();
+        self.bytes -= records.iter().map(Vec::len).sum::<usize>();
         if records.len() == 1 {
             return records;
         }
@@ -84,14 +192,37 @@ impl RefineVideoCarry {
     }
 
     /// Forgets everything (the queue was cleared for a new capture epoch).
+    /// A reset already owed stays owed.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.bytes = 0;
+    }
+
+    /// Whether the producer must be asked for a refinement reset (a
+    /// `refine_reset`): true once each time the carry gives a generation
+    /// up, until the producer's next barrier.
+    #[must_use]
+    pub fn take_reset_request(&mut self) -> bool {
+        std::mem::take(&mut self.reset_owed)
+    }
+
+    /// The reset taken with [`Self::take_reset_request`] could not be
+    /// delivered (a full control mailbox): it is owed again, until a
+    /// barrier makes it moot.
+    pub fn reset_not_delivered(&mut self) {
+        self.reset_owed = self.awaiting_barrier;
     }
 
     /// Records held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Bytes held.
+    #[must_use]
+    pub const fn carried_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Whether nothing is held.
@@ -105,10 +236,23 @@ impl RefineVideoCarry {
     pub const fn overflow_merges(&self) -> u64 {
         self.merges
     }
+
+    /// Records refused because they do not decode.
+    #[must_use]
+    pub const fn rejected_records(&self) -> u64 {
+        self.rejected
+    }
+
+    /// Times the carry gave a generation up and owed a reset.
+    #[must_use]
+    pub const fn generations_given_up(&self) -> u64 {
+        self.resets
+    }
 }
 
 struct MergedFence {
-    first: RefineFence,
+    scope: RefineScope,
+    block_count: u32,
     /// The fences' runs, unexpanded: memory follows the records' own size,
     /// never the grid a (possibly hostile) record claims.
     runs: Vec<(u32, u32)>,
@@ -118,13 +262,29 @@ struct MergedFence {
 impl MergedFence {
     fn finish(self) -> Vec<u8> {
         RefineFence {
-            scope: self.first.scope,
+            scope: self.scope,
             fence: self.fence,
-            block_count: self.first.block_count,
+            block_count: self.block_count,
             invalidated: union_runs(self.runs),
         }
         .encode()
     }
+}
+
+/// The fence in `record` invalidating its whole grid, if it names more
+/// than one run.
+fn whole_grid(record: &[u8]) -> Option<Vec<u8>> {
+    let fence = RefineFence::decode(record).ok()?;
+    if fence.invalidated.runs().len() <= 1 {
+        return None;
+    }
+    Some(
+        RefineFence {
+            invalidated: BlockRuns::from_runs_unchecked(vec![(0, fence.block_count)]),
+            ..fence
+        }
+        .encode(),
+    )
 }
 
 /// The union of block runs: sorted, overlapping and touching runs joined.
@@ -147,8 +307,10 @@ fn union_runs(mut runs: Vec<(u32, u32)>) -> BlockRuns {
 }
 
 /// Merges records in lane order: only the newest barrier and the fences
-/// after it survive, collapsed into one fence with the union of their
-/// invalidations and the newest fence number.
+/// after it survive, the fences collapsed into one per identity (scope and
+/// grid) with the union of their invalidations and the newest fence
+/// number. Fences of different identities are independent on the Deck, so
+/// the merge does not need them adjacent.
 fn merge(records: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     // A barrier on the ordered lane makes everything before it moot.
     let start = records
@@ -159,41 +321,32 @@ fn merge(records: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         })
         .unwrap_or(0);
     let mut out = Vec::new();
-    let mut current: Option<MergedFence> = None;
+    let mut fences: Vec<MergedFence> = Vec::new();
+    let mut by_identity: HashMap<(RefineScope, u32), usize> = HashMap::new();
     for record in records.into_iter().skip(start) {
         let fence = (record.first() == Some(&(FrameType::RefineFence as u8)))
             .then(|| RefineFence::decode(&record).ok())
             .flatten();
-        if let Some(fence) = fence {
-            match current.as_mut() {
-                Some(merged)
-                    if merged.first.scope == fence.scope
-                        && merged.first.block_count == fence.block_count =>
-                {
-                    merged.runs.extend_from_slice(fence.invalidated.runs());
-                    merged.fence = merged.fence.max(fence.fence);
-                }
-                _ => {
-                    if let Some(previous) = current.take() {
-                        out.push(previous.finish());
-                    }
-                    current = Some(MergedFence {
-                        runs: fence.invalidated.runs().to_vec(),
-                        fence: fence.fence,
-                        first: fence,
-                    });
-                }
-            }
-        } else {
-            if let Some(previous) = current.take() {
-                out.push(previous.finish());
-            }
+        let Some(fence) = fence else {
             out.push(record);
-        }
+            continue;
+        };
+        let slot = *by_identity
+            .entry((fence.scope, fence.block_count))
+            .or_insert_with(|| {
+                fences.push(MergedFence {
+                    scope: fence.scope,
+                    block_count: fence.block_count,
+                    runs: Vec::new(),
+                    fence: fence.fence,
+                });
+                fences.len() - 1
+            });
+        let merged = &mut fences[slot];
+        merged.runs.extend_from_slice(fence.invalidated.runs());
+        merged.fence = merged.fence.max(fence.fence);
     }
-    if let Some(previous) = current.take() {
-        out.push(previous.finish());
-    }
+    out.extend(fences.into_iter().map(MergedFence::finish));
     out
 }
 
@@ -338,5 +491,135 @@ mod tests {
         let merged = RefineFence::decode(&records[0]).unwrap();
         assert_eq!(merged.fence, merged_at);
         assert!(merged.invalidated.count() > 1);
+    }
+
+    fn scoped_fence(
+        monitor_id: u16,
+        number: u64,
+        block_count: u32,
+        runs: Vec<(u32, u32)>,
+    ) -> Vec<u8> {
+        RefineFence {
+            scope: RefineScope {
+                monitor_id,
+                ..scope(2)
+            },
+            fence: number,
+            block_count,
+            invalidated: BlockRuns::new(runs, block_count).unwrap(),
+        }
+        .encode()
+    }
+
+    #[test]
+    fn fences_of_interleaved_monitors_merge_back_under_the_bound() {
+        let mut carry = RefineVideoCarry::new();
+        let total = MAX_CARRIED_RECORDS as u64 + 88;
+        for seq in 1..=total {
+            let monitor = if seq % 2 == 0 { 1 } else { 2 };
+            let block = u32::try_from((seq / 2) % 100).unwrap();
+            carry.push(seq, [scoped_fence(monitor, seq, 100, vec![(block, 1)])]);
+            assert!(carry.len() <= MAX_CARRIED_RECORDS, "{} held", carry.len());
+        }
+        assert!(!carry.take_reset_request());
+        let records = carry.take_through(total);
+        assert_eq!(records.len(), 2, "one fence per monitor");
+        for record in records {
+            let merged = RefineFence::decode(&record).unwrap();
+            assert_eq!(
+                merged.invalidated.count(),
+                100,
+                "every block named survives"
+            );
+            assert!(total - merged.fence < 2, "the newest fence of its monitor");
+        }
+    }
+
+    #[test]
+    fn identities_beyond_the_bound_give_the_generation_up_until_a_barrier() {
+        let mut carry = RefineVideoCarry::new();
+        let total = u16::try_from(MAX_CARRIED_RECORDS).unwrap() + 1;
+        for monitor in 1..=total {
+            carry.push(
+                u64::from(monitor),
+                [scoped_fence(monitor, 1, 100, vec![(0, 1)])],
+            );
+        }
+        assert_eq!(carry.len(), 0, "{} held", carry.len());
+        assert_eq!(carry.carried_bytes(), 0);
+        assert_eq!(carry.generations_given_up(), 1);
+        assert!(
+            carry.take_reset_request(),
+            "the producer is asked to start over"
+        );
+        assert!(!carry.take_reset_request(), "once");
+        // No fence of the abandoned generation passes, until a barrier.
+        carry.push(600, [fence(2, 9, &[1])]);
+        assert!(carry.is_empty());
+        carry.push(601, [barrier(3), fence(3, 1, &[2])]);
+        assert_eq!(carry.take_through(601).len(), 2);
+        assert!(!carry.take_reset_request());
+    }
+
+    #[test]
+    fn a_record_that_does_not_decode_is_refused_and_costs_the_generation() {
+        let mut carry = RefineVideoCarry::new();
+        carry.push(1, [fence(2, 1, &[3])]);
+        let mut truncated = fence(2, 2, &[4, 9]);
+        truncated.truncate(truncated.len() - 3);
+        carry.push(2, [truncated, fence(2, 3, &[5])]);
+        carry.push(3, [vec![0xEE, 1, 2, 3]]);
+        assert_eq!(carry.rejected_records(), 2);
+        assert_eq!(carry.generations_given_up(), 1);
+        assert!(carry.take_reset_request());
+        // What was held before stays (clearing early is safe); nothing
+        // after the hole passes.
+        assert_eq!(carry.take_through(3), vec![fence(2, 1, &[3])]);
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn a_fence_too_large_to_hold_invalidates_its_whole_grid() {
+        // Every other block of the largest grid: the largest a merged
+        // fence can be, about 4 MiB. Five monitors cannot merge into fewer.
+        let blocks = crate::refine::MAX_GRID_BLOCKS;
+        let sparse: Vec<(u32, u32)> = (0..blocks / 2).map(|run| (run * 2, 1)).collect();
+        let mut carry = RefineVideoCarry::new();
+        for monitor in 1..=5_u16 {
+            carry.push(
+                u64::from(monitor),
+                [scoped_fence(monitor, 1, blocks, sparse.clone())],
+            );
+            assert!(carry.carried_bytes() <= MAX_CARRIED_BYTES);
+        }
+        assert!(!carry.take_reset_request());
+        let records = carry.take_through(5);
+        assert_eq!(records.len(), 5);
+        let mut whole = 0;
+        for record in records {
+            let fence = RefineFence::decode(&record).unwrap();
+            // Each still names every block it named, or more.
+            if fence.invalidated.runs() == [(0, blocks)] {
+                whole += 1;
+            } else {
+                assert_eq!(fence.invalidated.runs(), sparse.as_slice());
+            }
+        }
+        assert!(whole >= 4, "{whole} coarsened");
+        assert_eq!(carry.carried_bytes(), 0);
+    }
+
+    #[test]
+    fn a_reset_that_was_not_delivered_stays_owed_until_a_barrier() {
+        let mut carry = RefineVideoCarry::new();
+        carry.push(1, [vec![0xEE]]);
+        assert!(carry.take_reset_request());
+        carry.reset_not_delivered();
+        assert!(carry.take_reset_request(), "owed again");
+        carry.reset_not_delivered();
+        carry.push(2, [barrier(3)]);
+        assert!(!carry.take_reset_request(), "a barrier made it moot");
+        carry.reset_not_delivered();
+        assert!(!carry.take_reset_request(), "nothing to owe after it");
     }
 }

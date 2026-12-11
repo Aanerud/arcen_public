@@ -249,6 +249,11 @@ pub trait SecureFileSystem {
 
     /// Opens `path` without following links the platform refuses.
     ///
+    /// The open must not wait on a file that is not regular (a FIFO with no
+    /// writer, a device): open it non-blocking, or refuse it before the open,
+    /// so [`admit`](Self::admit) can refuse it as
+    /// [`HostTlsError::NotRegular`] rather than stalling a load or a reload.
+    ///
     /// # Errors
     ///
     /// Returns the reason the path may not be opened.
@@ -553,6 +558,25 @@ pub struct ReloadOutcome {
     pub events: Vec<CertificateEvent>,
 }
 
+impl ReloadOutcome {
+    /// Hands every event to `emit`, in order, then gives the reload's
+    /// result: what every Pier does with a reload (#633 F3). The events are
+    /// emitted whether the reload succeeded or not.
+    ///
+    /// # Errors
+    ///
+    /// The reload's [`HostTlsError`]; the last good material keeps serving.
+    pub fn emit_then_result(
+        self,
+        mut emit: impl FnMut(CertificateEvent),
+    ) -> Result<(), HostTlsError> {
+        for event in self.events {
+            emit(event);
+        }
+        self.result
+    }
+}
+
 /// The material a Pier serves: validated, reloadable, and refused for new
 /// handshakes once it expires.
 pub struct HostTlsMaterial {
@@ -603,6 +627,26 @@ impl HostTlsMaterial {
         // first connection.
         material.server_config()?;
         Ok(material)
+    }
+
+    /// [`Self::load`] on the operating system's wall clock
+    /// ([`SystemUnixClock`](crate::tls::SystemUnixClock)), the clock every
+    /// Pier serves on; only tests choose another.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`].
+    pub fn load_on_system_clock<F: SecureFileSystem>(
+        file_system: &F,
+        source: HostTlsSource,
+        component: &'static str,
+    ) -> Result<Self, HostTlsError> {
+        Self::load(
+            file_system,
+            source,
+            Arc::new(crate::tls::SystemUnixClock),
+            component,
+        )
     }
 
     /// The resolver every handshake asks for the current certificate.

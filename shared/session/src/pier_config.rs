@@ -95,10 +95,11 @@ impl PrivacyConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct UsbConfig {
     /// `enabled`: the Pier offers Native tablet — a Deck's physical pen
-    /// tablet attached to the desktop as a virtual USB device — where the
-    /// platform supports it (ADR 0020, ADR 0021). `disabled`, or absent:
-    /// never offered. An administrator opt-in because it attaches a
-    /// Deck-supplied USB device to the host kernel.
+    /// tablet brought into the desktop — where the platform supports it
+    /// (ADR 0020, ADR 0021, ADR 0022, ADR 0023). `disabled`: never offered,
+    /// on every Pier. Absent: the Pier's own [`NativeTabletDefault`] (off on
+    /// Linux, which attaches a Deck-supplied USB device to the host kernel;
+    /// on where capable on Windows and macOS, which read the pen themselves).
     pub native_tablet: Option<NativeTabletSetting>,
     /// Device forwarding: which of a Deck's HID devices (colour panels, game
     /// controllers, 3D mice, button boxes) the bridge carries beside a pen
@@ -139,29 +140,51 @@ pub enum NativeTabletSetting {
 pub enum NativeTabletSource {
     /// `usb.native_tablet` in the Pier configuration.
     Config,
-    /// Not configured: off.
+    /// Not configured: the Pier's [`NativeTabletDefault`].
     Default,
+}
+
+/// What a Pier does about Native tablet when `usb.native_tablet` is absent.
+/// The default is the only per-Pier difference (recorded in the
+/// earned-differences ledger); an explicit setting means the same on every
+/// Pier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeTabletDefault {
+    /// Off until the administrator enables it: the Linux Pier, whose host
+    /// driver route attaches a Deck-supplied USB device to the host kernel
+    /// (ADR 0020).
+    Off,
+    /// On wherever the Pier can provide it: the Windows and macOS Piers,
+    /// which read the bridged pen themselves and attach no USB device to the
+    /// kernel (ADR 0022, ADR 0023).
+    OnWhenCapable,
 }
 
 /// The effective Native tablet decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeTabletPolicy {
+    /// The administrator permits Native tablet; whether this host can
+    /// provide it is a separate fact ([`Self::offer`]).
     pub enabled: bool,
     pub source: NativeTabletSource,
 }
 
 impl NativeTabletPolicy {
-    /// Resolves `usb.native_tablet`: the configuration is the only switch
-    /// (the 0.18 `ARCEN_USB_HARD_LAB=1` environment is gone since 0.19.0).
+    /// Resolves `usb.native_tablet` against the Pier's `default`: the
+    /// configuration is the only switch (the 0.18 `ARCEN_USB_HARD_LAB=1`
+    /// environment is gone since 0.19.0).
     #[must_use]
-    pub const fn resolve(setting: Option<NativeTabletSetting>) -> Self {
+    pub const fn resolve(
+        setting: Option<NativeTabletSetting>,
+        default: NativeTabletDefault,
+    ) -> Self {
         match setting {
             Some(setting) => Self {
                 enabled: matches!(setting, NativeTabletSetting::Enabled),
                 source: NativeTabletSource::Config,
             },
             None => Self {
-                enabled: false,
+                enabled: matches!(default, NativeTabletDefault::OnWhenCapable),
                 source: NativeTabletSource::Default,
             },
         }
@@ -181,6 +204,37 @@ impl NativeTabletPolicy {
                 "Native tablet is not enabled on this host; an administrator enables it with \
                  usb.native_tablet = \"enabled\" in the Pier configuration",
             ),
+        }
+    }
+
+    /// What a Pier offers: the administrator's refusal when Native tablet
+    /// is off, otherwise whether this host can provide it (`capability`,
+    /// with its own reason). Every Pier advertises and negotiates exactly
+    /// this, so an administrator's `disabled` wins over any capability.
+    ///
+    /// # Errors
+    ///
+    /// The reason Native tablet is not offered, in words a Deck shows its
+    /// user.
+    pub fn offer(self, capability: Result<(), String>) -> Result<(), String> {
+        match self.disabled_reason() {
+            Some(reason) => Err(reason.to_owned()),
+            None => capability,
+        }
+    }
+
+    /// The warning a Pier logs when the administrator explicitly enabled
+    /// Native tablet and this host cannot provide it (`capability` holds
+    /// the reason); `None` otherwise, so an explicit setting is never
+    /// silently without effect.
+    #[must_use]
+    pub fn unprovidable_warning(self, capability: &Result<(), String>) -> Option<String> {
+        match (self.enabled, self.source, capability) {
+            (true, NativeTabletSource::Config, Err(reason)) => Some(format!(
+                "usb.native_tablet is \"enabled\" but this Pier cannot provide Native tablet: \
+                 {reason}"
+            )),
+            _ => None,
         }
     }
 }
@@ -1006,20 +1060,20 @@ mod tests {
             );
         }
 
-        let resolve = NativeTabletPolicy::resolve;
+        let off = |setting| NativeTabletPolicy::resolve(setting, NativeTabletDefault::Off);
         assert_eq!(
-            resolve(None),
+            off(None),
             NativeTabletPolicy {
                 enabled: false,
                 source: NativeTabletSource::Default
             }
         );
         assert!(
-            resolve(None)
+            off(None)
                 .disabled_reason()
                 .is_some_and(|reason| reason.contains("usb.native_tablet"))
         );
-        let disabled = resolve(Some(NativeTabletSetting::Disabled));
+        let disabled = off(Some(NativeTabletSetting::Disabled));
         assert!(!disabled.enabled);
         assert_eq!(disabled.source, NativeTabletSource::Config);
         assert!(
@@ -1027,9 +1081,63 @@ mod tests {
                 .disabled_reason()
                 .is_some_and(|reason| reason.contains("\"disabled\""))
         );
-        let on = resolve(Some(NativeTabletSetting::Enabled));
+        let on = off(Some(NativeTabletSetting::Enabled));
         assert!(on.enabled);
         assert_eq!(on.disabled_reason(), None);
+    }
+
+    #[test]
+    fn native_tablet_defaults_differ_per_pier_but_disabled_means_off_everywhere() {
+        let capable = || Ok::<(), String>(());
+        let incapable = || Err::<(), String>("no pen device".to_owned());
+        for default in [NativeTabletDefault::Off, NativeTabletDefault::OnWhenCapable] {
+            let resolve = |setting| NativeTabletPolicy::resolve(setting, default);
+            let disabled = resolve(Some(NativeTabletSetting::Disabled));
+            assert_eq!(
+                disabled,
+                NativeTabletPolicy {
+                    enabled: false,
+                    source: NativeTabletSource::Config
+                },
+                "{default:?}"
+            );
+            let administrator = disabled.disabled_reason().expect("disabled has a reason");
+            assert_eq!(disabled.offer(capable()), Err(administrator.to_owned()));
+            assert_eq!(disabled.offer(incapable()), Err(administrator.to_owned()));
+            assert_eq!(disabled.unprovidable_warning(&incapable()), None);
+
+            let enabled = resolve(Some(NativeTabletSetting::Enabled));
+            assert!(enabled.enabled, "{default:?}");
+            assert_eq!(enabled.source, NativeTabletSource::Config);
+            assert_eq!(enabled.offer(capable()), Ok(()));
+            assert_eq!(enabled.offer(incapable()), incapable());
+            assert_eq!(enabled.unprovidable_warning(&capable()), None);
+            assert!(
+                enabled
+                    .unprovidable_warning(&incapable())
+                    .is_some_and(|warning| warning.contains("no pen device")
+                        && warning.contains("usb.native_tablet"))
+            );
+        }
+
+        let linux = NativeTabletPolicy::resolve(None, NativeTabletDefault::Off);
+        assert!(!linux.enabled);
+        assert_eq!(linux.source, NativeTabletSource::Default);
+        assert!(
+            linux
+                .offer(capable())
+                .is_err_and(|reason| reason.contains("\"enabled\""))
+        );
+        assert_eq!(linux.unprovidable_warning(&incapable()), None);
+
+        let windows_or_macos =
+            NativeTabletPolicy::resolve(None, NativeTabletDefault::OnWhenCapable);
+        assert!(windows_or_macos.enabled);
+        assert_eq!(windows_or_macos.source, NativeTabletSource::Default);
+        assert_eq!(windows_or_macos.offer(capable()), Ok(()));
+        assert_eq!(windows_or_macos.offer(incapable()), incapable());
+        // Not configured: an incapable host is not the administrator's doing.
+        assert_eq!(windows_or_macos.unprovidable_warning(&incapable()), None);
     }
 
     #[test]

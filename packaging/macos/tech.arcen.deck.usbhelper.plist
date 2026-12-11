@@ -40,6 +40,14 @@
 
     <!-- Started on demand and kept alive: the helper holds no device until a
          client connects, and releases it again on disconnect. -->
+    <!-- The helper's identity-proof service (#712 R5-09): a Deck proves it
+         is the signed Arcen Deck by sending the helper's nonce here; the
+         kernel's audit trailer names the sender. See ADR 0011. -->
+    <key>MachServices</key>
+    <dict>
+        <key>tech.arcen.deck.usbhelper</key>
+        <true/>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

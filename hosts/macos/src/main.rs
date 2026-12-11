@@ -16,9 +16,9 @@ fn main() -> ExitCode {
         println!("Source: {}", arcen_pier_macos::SOURCE_URL);
         return ExitCode::SUCCESS;
     }
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if wants_general_help(&args) {
         println!(
-            "Usage: arcen-pier-macos [--config PATH] [daemon|agent|serve|install-service|uninstall-service|validate-config|inventory|diagnose displays [--json]|permissions|diagnostics|probe-media|probe-input|probe-keyboard|probe-keymap|probe-clipboard|probe-cursor|probe-desk-privacy|probe-modes|probe-scroll|probe-audio|register-audio-consent|core-audio-ready|request-permissions|new-host-cert|support-bundle]"
+            "Usage: arcen-pier-macos [--config PATH] [daemon|agent|serve|install-service|uninstall-service|validate-config|inventory|diagnose displays [--json]|permissions|diagnostics|probe-media|probe-input|probe-keyboard|probe-keymap|probe-clipboard|probe-cursor|probe-desk-privacy|probe-modes|probe-scroll|probe-audio|probe-microphone|register-audio-consent|core-audio-ready|request-permissions|new-host-cert|support-bundle]"
         );
         return ExitCode::SUCCESS;
     }
@@ -270,6 +270,32 @@ fn main() -> ExitCode {
                      has no capturable output device, or the request was refused outright."
                 );
                 ExitCode::FAILURE
+            }
+        };
+    }
+    if command == "probe-microphone" {
+        if support_args
+            .iter()
+            .any(|arg| arg == "-h" || arg == "--help")
+        {
+            eprintln!(
+                "USAGE:\n  arcen-pier-macos {}\n\n\
+                 Records the Arcen Microphone device as a recording application does \
+                 and checks it for the headless Deck smoke's tone \
+                 (media-smoke --microphone-tone). Run it from the served account's \
+                 Aqua session; without the Microphone permission macOS records silence. \
+                 Exit 0 heard, 3 silent, 4 other sound, 2 no recording.",
+                arcen_media::audio::tone_check::PROBE_USAGE
+            );
+            return ExitCode::SUCCESS;
+        }
+        return match arcen_media::audio::tone_check::ProbeRequest::parse(&support_args) {
+            Ok(request) => ExitCode::from(
+                u8::try_from(arcen_pier_macos::microphone_probe::run(request)).unwrap_or(2),
+            ),
+            Err(error) => {
+                eprintln!("probe-microphone: {error}");
+                ExitCode::from(2)
             }
         };
     }
@@ -1582,6 +1608,16 @@ fn run_daemon(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
         && arcen_session::pier_config::LosslessRefinementSetting::resolve(
             host_setup.file_config.video.lossless_refinement,
         );
+    // Off until the lab proves `_arcen` can verify another account's
+    // password through PAM/OpenDirectory (#708 L26, #712 R5-03).
+    let checks_sign_in = host_setup.file_config.platform.service_checks_sign_in;
+    if checks_sign_in {
+        tracing::info!(
+            target: arcen_telemetry::names::target::AUTH,
+            "platform.service_checks_sign_in: the service checks Deck passwords for signed-in \
+             accounts and gives their agents a grant instead"
+        );
+    }
     runtime.block_on(daemon_loop(
         config,
         tls,
@@ -1590,6 +1626,7 @@ fn run_daemon(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
         host_setup.telemetry,
         reconnect_window_secs,
         refine_allowed,
+        checks_sign_in,
     ))
 }
 
@@ -1601,6 +1638,7 @@ async fn daemon_loop(
     telemetry: arcen_pier_macos::observability::HostTelemetry,
     reconnect_window_secs: u32,
     refine_allowed: bool,
+    checks_sign_in: bool,
 ) -> ExitCode {
     let address = match resolve_bind_addr(&host, port).await {
         Ok(address) => address,
@@ -1625,28 +1663,54 @@ async fn daemon_loop(
         }
     };
     let own_uid = arcen_pier_macos::service::current_uid();
-    // Pinned to the installed helper when this is the installed service; a
-    // service run by hand from a build tree has no bundle to pin to.
+    // Pinned to the installed helper when this is the installed service. A
+    // service whose agent cannot be pinned (run by hand from a build tree,
+    // or its own path unreadable) starts only when that is asked for
+    // explicitly: a failed lookup never turns the check off (#712 R5-06).
     let expected_agent = std::env::current_exe()
         .ok()
         .and_then(|path| arcen_pier_macos::relay::expected_agent_program(&path));
-    if expected_agent.is_none() {
-        eprintln!("daemon: not running from a bundle; any local agent may register");
-    }
+    let expected_agent = match agent_pin(
+        expected_agent,
+        std::env::var_os(UNPINNED_AGENTS_ENV).is_some(),
+    ) {
+        Ok(Some(program)) => Some(program),
+        Ok(None) => {
+            eprintln!("daemon: {UNPINNED_AGENTS_ENV} is set; any local agent may register");
+            None
+        }
+        Err(UnpinnedAgents) => {
+            eprintln!(
+                "daemon: cannot tell which agent may register (not running from the \
+                     installed bundle); refusing to start. A service run by hand from a build \
+                     tree sets {UNPINNED_AGENTS_ENV}=1"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let _ = reconnect_window_secs;
+    let Some(release_signed) = agent_signing_policy(expected_agent.is_some()) else {
+        return ExitCode::FAILURE;
+    };
     let registry = arcen_pier_macos::relay::AgentRegistry::new(
         (own_uid != 0).then_some(own_uid),
         expected_agent,
     );
-    registry.set_telemetry(telemetry.clone());
-    tokio::spawn(std::sync::Arc::clone(&registry).run(agent_listener));
-    match arcen_pier_macos::microphone_input::MicrophoneHub::start() {
-        Ok(hub) => {
-            let _hub = Box::leak(Box::new(hub));
-            eprintln!("daemon: microphone Mach service ready");
-        }
-        Err(error) => eprintln!("daemon: microphone Mach service unavailable: {error:?}"),
+    // A release-signed service accepts only the release-signed Agent Helper:
+    // each registering socket's agent proves itself over the Mach service
+    // below, whose kernel audit trailer names the sender (#712 R5-06).
+    if release_signed {
+        registry.require_release_signed_agents();
+    } else {
+        eprintln!(
+            "daemon: this service is not release-signed; agents are pinned by the path of the \
+             socket's last user only, which a forked holder of the socket can pass"
+        );
     }
+    registry.set_telemetry(telemetry.clone());
+    // The Mach service first: it receives the agents' identity proofs.
+    start_mach_service(release_signed);
+    tokio::spawn(std::sync::Arc::clone(&registry).run(agent_listener));
 
     if let Some(fields) = arcen_telemetry::lifecycle_fields::service_start(
         "arcen-pier-macos",
@@ -1681,7 +1745,7 @@ async fn daemon_loop(
         }
     }
 
-    serve_decks(&listener, &registry, refine_allowed).await
+    serve_decks(&listener, &registry, refine_allowed, checks_sign_in).await
 }
 
 /// Reports the served certificate and starts its lifecycle: `SIGHUP`
@@ -1706,6 +1770,7 @@ async fn serve_decks(
     listener: &arcen_pier_macos::net::Listener,
     registry: &std::sync::Arc<arcen_pier_macos::relay::AgentRegistry>,
     refine_allowed: bool,
+    checks_sign_in: bool,
 ) -> ExitCode {
     // Handshakes run side by side, each holding one of the shared
     // pre-sign-in places from its first packet until its control lane is
@@ -1765,7 +1830,7 @@ async fn serve_decks(
             // than the whole host.
             match relays.try_enter(peer.ip()) {
                 Ok(held) => {
-                    relay_one(deck, peer, registry, refine_allowed).await;
+                    relay_one(deck, peer, registry, refine_allowed, checks_sign_in).await;
                     drop(held);
                 }
                 Err(refusal) => {
@@ -1797,6 +1862,7 @@ async fn relay_one(
     peer: std::net::SocketAddr,
     registry: std::sync::Arc<arcen_pier_macos::relay::AgentRegistry>,
     refine_allowed: bool,
+    checks_sign_in: bool,
 ) {
     let mut connection = None;
     let mut replay = None;
@@ -1809,10 +1875,11 @@ async fn relay_one(
             AGENT_WAIT
         };
         let attached = registry
-            .attach(
+            .attach_checking(
                 arcen_pier_macos::console::console_holder,
                 &peer.to_string(),
                 wait,
+                checks_sign_in,
             )
             .await;
         let attached = match attached {
@@ -1831,6 +1898,7 @@ async fn relay_one(
             agent: parked,
             session,
             audio_channel,
+            checks_sign_in: agent_checks,
         } = attached;
         tracing::info!(
             target: "arcen::relay",
@@ -1844,12 +1912,26 @@ async fn relay_one(
             .then_some(parked.uid);
         // The Deck's first sign-in passes the service's throttle; the
         // credentials it gave again at the login window were counted then.
-        let gate = replay.is_none().then(|| {
+        // A person's agent is given only that person's credentials (#712
+        // R5-03). The gate stays on every pass: on a replayed sign-in the
+        // Deck has answered once, so an `auth_response` it sends now ends
+        // the relay unforwarded, and an agent told the service checks the
+        // sign-in counts as signed in only with the service's grant.
+        let gate = Some(
             arcen_pier_macos::relay::SignInGate::new(
                 &arcen_pier_macos::relay::SERVICE_AUTH_THROTTLE,
                 Some(peer.ip()),
             )
-        });
+            .serving(agent_uid.map(arcen_pier_macos::relay::ServedBy::resolve))
+            // The agent was told the service checks this sign-in: the gate
+            // must, and a proved other account goes to the hand-over here.
+            .checking(agent_checks, true)
+            .replayed(replay.is_some()),
+        );
+        let sign_in = gate
+            .as_ref()
+            .map(arcen_pier_macos::relay::SignInGate::progress);
+        let quic = deck.lanes().connection().clone();
         // One lane per role; the lane setup already keeps the send
         // window interactive, so the agent's writes feel the path.
         let relayed = arcen_pier_macos::relay::relay_lanes_handover(
@@ -1870,6 +1952,9 @@ async fn relay_one(
         )
         .await;
         registry.end_session(session);
+        if let Some(sign_in) = &sign_in {
+            registry.record_before_sign_in(sign_in, &quic, &peer.to_string());
+        }
         // A Deck that may have signed an account in at the login window:
         // the service follows the sign-in to that account's agent (#595).
         registry.login_window_detached(session);
@@ -2016,10 +2101,19 @@ fn run_agent(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
         .serving_uid
         .filter(|_| !session_policy.login_window)
     {
-        let _ = arcen_pier_macos::lock_guard::recover_at_start(
-            uid,
-            session_policy.desk_privacy.enabled(),
+        // `privacy.desk = "required"` holds the desk dark until the
+        // session locks, as the agent that died would have. A record that
+        // says its desk was required is held so whatever this reads now
+        // (R4-02); this configured desk decides only for a record without
+        // that line.
+        let policy = session_policy.desk_privacy;
+        let desk = arcen_session::console_session::lock_wait::WaitingDesk::new(
+            policy.enabled(),
+            policy
+                .required()
+                .then_some(arcen_session::console_session::desk_privacy::DeskPrivacyPlan::Required),
         );
+        let _ = arcen_pier_macos::lock_guard::recover_at_start(uid, desk);
     }
     if arcen_pier_macos::timezone::supported_in_this_process(session_policy.login_window) {
         restore_stale_agent_timezone("startup");
@@ -2103,14 +2197,89 @@ struct AudioChannelRequest {
     kind: arcen_session::agent_relay::DesktopSessionKind,
     service_uid: Option<u32>,
     session: u64,
+    /// The service checks this Deck's password and grants the sign-in
+    /// (`ServiceMessage::Attach::checks_sign_in`).
+    checks_sign_in: bool,
 }
 
-/// How many Decks an agent will hold in sign-in at once.
-///
-/// More than one, so a peer that connects and says nothing cannot keep
-/// everyone else out for the length of the sign-in timeout. Only one of them
-/// can go on to hold the session: the slot is taken after the password.
-const AGENT_SIGN_IN_SLOTS: usize = 3;
+/// Starts the service's Mach receiver: the microphone hub, and the agents'
+/// identity proofs, which a release-signed service requires.
+fn start_mach_service(release_signed: bool) {
+    match arcen_pier_macos::microphone_input::MicrophoneHub::start() {
+        Ok(hub) => {
+            let _hub = Box::leak(Box::new(hub));
+            eprintln!("daemon: microphone and agent identity Mach service ready");
+        }
+        Err(error) => {
+            eprintln!("daemon: microphone and agent identity Mach service unavailable: {error:?}");
+            if release_signed {
+                eprintln!("daemon: no agent can prove its identity, so none will register");
+            }
+        }
+    }
+}
+
+/// Set by a developer to run the service from a build tree, where there is
+/// no installed Agent Helper to pin agents to.
+const UNPINNED_AGENTS_ENV: &str = "ARCEN_DAEMON_ALLOW_UNPINNED_AGENTS";
+
+/// A service that cannot pin its agents and was not asked to run unpinned.
+#[derive(Debug, PartialEq, Eq)]
+struct UnpinnedAgents;
+
+/// The program agents are pinned to: the installed Agent Helper
+/// (`expected`), or none only when a developer asked for it
+/// (`unpinned_asked`). An unknown helper is never read as "any agent".
+fn agent_pin(
+    expected: Option<std::path::PathBuf>,
+    unpinned_asked: bool,
+) -> Result<Option<std::path::PathBuf>, UnpinnedAgents> {
+    match (expected, unpinned_asked) {
+        (Some(program), _) => Ok(Some(program)),
+        (None, true) => Ok(None),
+        (None, false) => Err(UnpinnedAgents),
+    }
+}
+
+/// A service whose own signing check failed: neither release nor a
+/// development build (`hid_grant::SelfSignature::Unverified`).
+#[derive(Debug, PartialEq, Eq)]
+struct UnverifiedService;
+
+/// Whether agents must prove they are the release-signed Agent Helper: when
+/// this service is release-signed and pinned to the installed helper. A
+/// development service (its signature read, and not a Developer ID
+/// signature of Arcen's release team) pins agents by path only; a service whose signing check failed does not
+/// start, rather than be read as a development build.
+fn agents_must_be_release_signed(
+    pinned: bool,
+    signature: arcen_pier_macos::hid_grant::SelfSignature,
+) -> Result<bool, UnverifiedService> {
+    use arcen_pier_macos::hid_grant::SelfSignature;
+    match signature {
+        SelfSignature::Release => Ok(pinned),
+        SelfSignature::Development => Ok(false),
+        SelfSignature::Unverified => Err(UnverifiedService),
+    }
+}
+
+/// [`agents_must_be_release_signed`] for this service's own signature;
+/// `None`, said in the log, when the service must not start.
+fn agent_signing_policy(pinned: bool) -> Option<bool> {
+    let signature = arcen_pier_macos::microphone_input::self_signature();
+    agents_must_be_release_signed(pinned, signature)
+        .inspect_err(|UnverifiedService| {
+            eprintln!(
+                "daemon: this service could not verify its own code signature, so it cannot \
+                 tell which agents to accept; refusing to start"
+            );
+        })
+        .ok()
+}
+
+/// How many Decks an agent will hold in sign-in at once
+/// ([`arcen_pier_macos::relay::AGENT_SIGN_IN_SLOTS`]).
+const AGENT_SIGN_IN_SLOTS: usize = arcen_pier_macos::relay::AGENT_SIGN_IN_SLOTS;
 
 fn restore_stale_agent_timezone(reason: &str) {
     match arcen_pier_macos::timezone::restore_stale_session_timezone() {
@@ -2203,12 +2372,11 @@ async fn agent_loop(
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
+    // Without the watchdog a stuck hand-back step would wait forever instead
+    // of being replaced (R4-07), so launchd starts a fresh agent before any
+    // Deck is admitted.
     if let Err(error) = arcen_pier_macos::warmup::spawn_watchdog() {
-        tracing::error!(
-            target: arcen_telemetry::names::target::SESSION,
-            %error,
-            "the agent watchdog could not be started; a wedged agent will not replace itself"
-        );
+        arcen_pier_macos::warmup::replace_without_watchdog(&error);
     }
     for _ in 0..AGENT_SIGN_IN_SLOTS {
         slots.spawn_local(agent_slot(
@@ -2271,10 +2439,17 @@ impl Drop for StreamingSession {
 /// served: this process's Core Audio connection is stale, and only a new
 /// process gets a working one. A session in another slot runs to its end.
 async fn restart_when_idle() -> ! {
-    eprintln!(
+    exit_when_idle(
         "agent: this process's Core Audio connection is stale; exiting so launchd starts a fresh \
-         agent once no session is being served"
-    );
+         agent once no session is being served",
+    )
+    .await
+}
+
+/// Exits once no session is being served, so launchd starts a fresh agent
+/// from the installed program; `why` is logged first.
+async fn exit_when_idle(why: &str) -> ! {
+    eprintln!("{why}");
     while ACTIVE_SESSIONS.load(std::sync::atomic::Ordering::Acquire) > 0 {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
@@ -2304,6 +2479,7 @@ async fn agent_slot(
                     stream,
                     peer,
                     session,
+                    checks_sign_in,
                 } = attached;
                 waiting_reported.set(false);
                 backoff = std::time::Duration::from_secs(1);
@@ -2318,21 +2494,27 @@ async fn agent_slot(
                 // no select that drops it): a dropped `serve_one` would end
                 // a lock-screen hand-over's take-over without its abandon,
                 // leaving only the blocking lock of `HandoverTakeover::drop`.
-                let _ = Box::pin(serve_one(
-                    &mut socket,
-                    peer,
-                    None,
-                    local_playback,
-                    AGENT_CONSOLE_GRACE,
-                    &session_policy,
-                    &telemetry,
-                    timezone_redirection,
-                    Some(&admission),
-                    Some(AudioChannelRequest {
-                        kind,
-                        service_uid,
-                        session,
-                    }),
+                // Inside this attachment, so the device owners it starts
+                // are given grants for it (#777).
+                let _ = Box::pin(arcen_pier_macos::hid_grant::serving(
+                    session,
+                    serve_one(
+                        &mut socket,
+                        peer,
+                        None,
+                        local_playback,
+                        AGENT_CONSOLE_GRACE,
+                        &session_policy,
+                        &telemetry,
+                        timezone_redirection,
+                        Some(&admission),
+                        Some(AudioChannelRequest {
+                            kind,
+                            service_uid,
+                            session,
+                            checks_sign_in,
+                        }),
+                    ),
                 ))
                 .await;
             }
@@ -2351,6 +2533,18 @@ async fn agent_slot(
                         "the service was not told about the streamed sign-in's hand-over"
                     );
                 }
+            }
+            // The service is another install's (an upgrade in progress):
+            // retrying this program can never register, so the agent exits
+            // and launchd starts the installed one.
+            Err(arcen_pier_macos::relay::RelayError::Refused(reason))
+                if arcen_session::agent_relay::refused_for_version(&reason) =>
+            {
+                exit_when_idle(&format!(
+                    "agent: the Pier service refused this agent ({reason}); exiting so launchd \
+                     starts the installed agent once no session is being served"
+                ))
+                .await;
             }
             Err(error) => {
                 // Said once per outage, not once per retry or per slot: the
@@ -3290,24 +3484,46 @@ fn report_handshake_failure(
         telemetry,
         arcen_telemetry::LifecycleEventKind::SessionAuthFail,
         &scope_with_user(session_id, None, peer),
-        arcen_telemetry::lifecycle_fields::session_auth_fail("pam", stage, reason_class),
+        arcen_telemetry::lifecycle_fields::session_auth_fail(
+            arcen_telemetry::session_failure::AuthMethod::Pam.token(),
+            stage,
+            reason_class,
+        ),
         arcen_telemetry::names::target::AUTH,
         "session auth fail",
     );
 }
 
 /// The `stage` and `reason_class` of a failed handshake's `SESSION_AUTH_FAIL`.
+///
+/// Exhaustive, so a new error is classified on purpose. A fact every Pier
+/// observes takes the shared name (`arcen_telemetry::session_failure`); a
+/// failure only this Pier observes keeps a reviewed static class, never a
+/// user name, an OS error or what the client sent.
 fn handshake_failure_class(
     error: &arcen_pier_macos::session::HandshakeError,
 ) -> (&'static str, &'static str) {
     use arcen_pier_macos::session::HandshakeError;
+    use arcen_telemetry::session_failure::{CommonFailure, classify};
+    let common = |failure: CommonFailure| {
+        let record = classify(failure);
+        (record.stage(), record.reason_class())
+    };
     match error {
-        HandshakeError::SetupRefused(refusal) => (refusal.log_stage(), refusal.log_reason_class()),
-        HandshakeError::Rejected(_) => ("authenticate", "rejected"),
-        HandshakeError::ApplicationHandshakeTimeout => {
-            ("application_handshake_timeout", "rejected")
-        }
-        _ => ("handshake", "rejected"),
+        HandshakeError::SetupRefused(refusal) => common(refusal.common_failure()),
+        HandshakeError::Rejected(failure) => failure.failure_class(),
+        HandshakeError::AuthTimeout => common(CommonFailure::AuthResponseTimeout),
+        HandshakeError::ApplicationHandshakeTimeout => common(CommonFailure::ApplicationDeadline),
+        HandshakeError::WrongAuthFrame => common(CommonFailure::WrongAuthFrame),
+        HandshakeError::MalformedAuthResponse => common(CommonFailure::MalformedAuthResponse),
+        HandshakeError::VideoRequest(_) => ("validate_video_request", "invalid_request"),
+        HandshakeError::NoDisplays(_) => ("offer", "no_displays"),
+        HandshakeError::EncoderUnavailable(_) => ("offer", "encoder_unavailable"),
+        HandshakeError::DisplayMirrored(_) => ("arrange_display", "display_mirrored"),
+        HandshakeError::PeerClosed => ("handshake", "peer_closed"),
+        HandshakeError::Transport(_) => ("handshake", "transport_error"),
+        HandshakeError::UnexpectedMessage(_) => ("await_client_hello", "protocol_error"),
+        HandshakeError::LeftBeforeHello { .. } => ("await_client_hello", "left_before_hello"),
     }
 }
 
@@ -3526,11 +3742,17 @@ async fn serve_one(
         }
     };
     session_policy.microphone_backend_available =
-        arcen_pier_macos::microphone_input::backend_available();
+        arcen_pier_macos::microphone_input::backend_available_if_enabled(
+            session_policy.microphone_enabled,
+        )
+        .await
+        .unwrap_or(false);
     session_policy.relay_carrier = audio_channel_request
         .as_ref()
         .map(|request| request.session);
-    wake_displays().await;
+    session_policy.service_checks_sign_in = audio_channel_request
+        .as_ref()
+        .is_some_and(|request| request.checks_sign_in);
     // One correlation id per accepted connection, so the auth result, the
     // stream start and the session end can be gathered from a log that
     // holds many sessions at once.
@@ -3588,12 +3810,32 @@ async fn serve_one(
             // A Deck of this account came back after a lock-screen
             // hand-over: it takes the hand-over, whose guard and desk stay
             // armed until this attachment is set up (`commit` below); every
-            // return before that locks the session (`abandon`).
+            // return before that locks the session (`abandon`, or the
+            // hand-back when the Deck is gone, `end_unstreamed_attachment`).
             let takeover = take_over_handover().await;
             // Before anything of the session is shown: if this agent dies
             // while the Deck is attached, the session is still locked
             // (GAP-048). Armed while a taken hand-over's guard still is.
-            let lock_guard = arm_lock_guard(&session_policy, handshake.desk_privacy).await;
+            // Nothing may be served that nothing would lock (#712 R5-10).
+            let lock_guard = match arm_lock_guard(&session_policy, handshake.desk_privacy).await {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    use arcen_session::console_session::owner_death;
+                    tracing::error!(
+                        target: arcen_telemetry::names::target::SESSION,
+                        %refusal,
+                        reason_class = owner_death::UNCOVERED_REASON_CLASS,
+                        "refusing the session: nothing would lock it if this agent died"
+                    );
+                    let _ = arcen_pier_macos::net::refuse_with_reason(
+                        socket,
+                        owner_death::DECK_REASON_UNCOVERED,
+                    )
+                    .await;
+                    takeover.abandon().await;
+                    return SessionOutcome::Refused;
+                }
+            };
             // The desk goes private before anything of the session is shown
             // (ADR 0025 §5), as far as this Mac can make it; only a required
             // desk that cannot be made private refuses the session.
@@ -3662,8 +3904,28 @@ async fn serve_one(
                 )
             };
             if let Err(error) = send_audio_result(socket, delivered).await {
-                eprintln!("ending session because the audio result was not delivered: {error}");
-                takeover.abandon().await;
+                end_unstreamed_attachment(
+                    takeover,
+                    MacAttachmentEnd {
+                        socket,
+                        serving_uid: session_policy.serving_uid,
+                        desk_privacy: &mut desk_privacy,
+                        handshake: &mut handshake,
+                        audio: session_audio.lease.take(),
+                        lock_guard,
+                        mirror_watch: None,
+                        audio_failed: false,
+                        handover: false,
+                    },
+                )
+                .await;
+                // After the hand-back, never before it: the lock comes first
+                // (ADR 0025), and a diagnostic must not hold it up (R3-01).
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    %error,
+                    "ended the session because the audio result was not delivered"
+                );
                 return SessionOutcome::Failed;
             }
             // Audio never shares the session socket with video on the way
@@ -3691,29 +3953,34 @@ async fn serve_one(
                 }
                 _ => None,
             };
+            // The shared receiver is started before the device is opened, so
+            // a stream it refuses never admits a session to the hub.
             let mut session_microphone = if handshake.microphone.is_enabled() {
                 match arcen_pier_macos::microphone_input::MicrophoneSessionBinding::new(
                     handshake.microphone.generation,
                 )
+                .map_err(arcen_pier_macos::microphone_input::MicrophoneIngressError::Device)
                 .and_then(|binding| {
-                    arcen_pier_macos::microphone_input::NativeMicrophoneDevice::open(&binding)
-                        .map(|device| (binding, device))
+                    arcen_pier_macos::microphone_input::PreparedMicrophone::new(
+                        binding,
+                        handshake.microphone,
+                    )
                 }) {
-                    Ok((binding, device)) => {
-                        match arcen_pier_macos::microphone_input::MicrophoneIngress::new(
-                            binding,
-                            handshake.microphone,
-                            device,
+                    Ok(prepared) => {
+                        match arcen_pier_macos::microphone_input::NativeMicrophoneDevice::open(
+                            prepared.binding(),
                         ) {
-                            Ok(ingress) => Some(ingress.with_session_log_id(session_id.clone())),
+                            Ok(device) => Some(prepared.attach(device, session_id.clone())),
                             Err(error) => {
-                                eprintln!("microphone disabled after negotiation: {error:?}");
+                                eprintln!(
+                                    "microphone device unavailable after negotiation: {error:?}"
+                                );
                                 None
                             }
                         }
                     }
                     Err(error) => {
-                        eprintln!("microphone device unavailable after negotiation: {error:?}");
+                        eprintln!("microphone disabled after negotiation: {error:?}");
                         None
                     }
                 }
@@ -3730,12 +3997,106 @@ async fn serve_one(
                     handshake.microphone
                 };
             if let Err(error) = send_microphone_result(socket, delivered_microphone).await {
-                eprintln!(
-                    "ending session because the microphone result was not delivered: {error}"
+                end_unstreamed_attachment(
+                    takeover,
+                    MacAttachmentEnd {
+                        socket,
+                        serving_uid: session_policy.serving_uid,
+                        desk_privacy: &mut desk_privacy,
+                        handshake: &mut handshake,
+                        audio: session_audio.lease.take(),
+                        lock_guard,
+                        mirror_watch: None,
+                        audio_failed: false,
+                        handover: false,
+                    },
+                )
+                .await;
+                // After the hand-back, never before it: the lock comes first
+                // (ADR 0025), and a diagnostic must not hold it up (R3-01).
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    %error,
+                    "ended the session because the microphone result was not delivered"
                 );
-                takeover.abandon().await;
                 return SessionOutcome::Failed;
             }
+
+            // A shown desk is arranged only now, after the last return
+            // before the stream: every ending from here is the hand-back,
+            // which gives the desk back before the guard and its record go
+            // (A3-05). The record exists, so the recovery after an agent that
+            // dies gives a person's own mirror sets back from beside it
+            // (shared `ATTACH_STEPS`, A1-03). A shown desk has no desk
+            // privacy to come before (F-01 is a private desk's).
+            if let (Some(cover), Some(mut desk)) = (
+                lock_guard
+                    .as_ref()
+                    .map(arcen_pier_macos::lock_guard::LockGuard::cover),
+                handshake.desk_arrangement.take().or_else(|| {
+                    handshake
+                        .multi_monitor_displays
+                        .as_mut()
+                        .and_then(|m| m.desk.take())
+                }),
+            ) {
+                // A copy, so a thread that cannot start loses none of it.
+                let mut plan = handshake.multi_monitor.clone();
+                let arranged = off_executor("desk-arrange", move || {
+                    desk.arrange(cover)
+                        .and_then(|()| {
+                            // Match My Layout's input takes every display's
+                            // new place or none: dropped here, the desk is
+                            // given back to the places the handshake proved.
+                            plan.as_mut()
+                                .is_none_or(|plan| {
+                                    plan.take_arranged_origins(
+                                        arcen_pier_macos::displays::point_bounds,
+                                    )
+                                })
+                                .then_some((desk, plan))
+                                .ok_or_else(|| "a display's new place did not read back".to_owned())
+                        })
+                        .inspect_err(|reason| {
+                            tracing::warn!(
+                                target: arcen_telemetry::names::target::MEDIA,
+                                %reason,
+                                "the desk is left as it was"
+                            );
+                        })
+                });
+                if let Some(Ok((desk, plan))) = arranged.await {
+                    handshake.desk_arrangement = Some(desk);
+                    handshake.multi_monitor = plan;
+                }
+            }
+
+            // A Mirror chosen, or reapplied by macOS, while the Deck is
+            // attached is undone; it never ends the session (#842). Started
+            // after the last return before the stream, so every attachment
+            // that has one ends through the hand-back below, which stops it
+            // and joins it on its teardown worker before the desk is
+            // restored and the displays go.
+            let mirror_watch = arcen_pier_macos::display_mirror::MirrorWatch::start(
+                handshake
+                    .arranged_display
+                    .as_ref()
+                    .map(arcen_pier_macos::virtual_display::VirtualDisplay::display_id)
+                    .into_iter()
+                    .chain(
+                        handshake
+                            .multi_monitor_displays
+                            .as_ref()
+                            .and(handshake.multi_monitor.as_ref())
+                            .into_iter()
+                            .flat_map(|plan| {
+                                plan.monitors
+                                    .iter()
+                                    .map(|monitor| monitor.display.display_id)
+                            }),
+                    )
+                    .collect(),
+            );
 
             emit_session_event(
                 telemetry,
@@ -3911,6 +4272,10 @@ async fn serve_one(
                 "session end",
             );
             let handover = stream_end == Some(StreamEnd::SignedIn);
+            // No repair races the hand-back's lock or teardown (#842).
+            if let Some(watch) = &mirror_watch {
+                watch.signal_stop();
+            }
             let (audio_failed, lock_guard) = {
                 let mut hand_back = MacAttachmentEnd {
                     socket,
@@ -3919,6 +4284,7 @@ async fn serve_one(
                     handshake: &mut handshake,
                     audio: session_audio.lease.take(),
                     lock_guard,
+                    mirror_watch,
                     audio_failed: false,
                     handover,
                 };
@@ -3942,12 +4308,44 @@ async fn serve_one(
             admission,
             passed_over,
         }) => {
-            println!(
-                "the Deck left before its hello ({passed_over} relay record(s) passed over); \
-                 its departure locks the session"
-            );
-            end_before_hello(session_policy.serving_uid, admission, &session_id).await;
+            // The lock comes first: a blocked stdout must not hold it up
+            // (D-01).
+            let locked = end_before_hello(session_policy.serving_uid, admission, &session_id).await;
+            // The lock is claimed only when the hand-back confirmed it
+            // (R5-08): a refused lock past its grace, a console that left
+            // the account and an abandoned hand-over are not.
+            if locked {
+                println!(
+                    "the Deck left before its hello ({passed_over} relay record(s) passed \
+                     over); its departure locked the session"
+                );
+            } else {
+                println!(
+                    "the Deck left before its hello ({passed_over} relay record(s) passed \
+                     over); its departure ended the attachment, the session lock was not \
+                     confirmed (see the log)"
+                );
+            }
             SessionOutcome::Left
+        }
+        // The Deck left before answering its sign-in: not a failed sign-in.
+        // The service owns the connection and records how it ended
+        // (`SESSION_PREAUTH_END`, `AgentRegistry::record_before_sign_in`).
+        Err(arcen_pier_macos::session::HandshakeError::PeerClosed) => {
+            println!("the Deck left before signing in");
+            SessionOutcome::Refused
+        }
+        // The display made for the Deck stayed a mirror (#842): the Deck is
+        // told what to change, never the generic capture failure. Nothing
+        // of the session was armed or shown.
+        Err(error @ arcen_pier_macos::session::HandshakeError::DisplayMirrored(_)) => {
+            let _ = arcen_pier_macos::net::refuse_with_reason(
+                socket,
+                arcen_session::session_setup::DECK_REASON_DISPLAY_MIRRORED,
+            )
+            .await;
+            report_handshake_failure(telemetry, &error, &session_id, peer);
+            SessionOutcome::Refused
         }
         Err(error) => {
             report_handshake_failure(telemetry, &error, &session_id, peer);
@@ -3965,12 +4363,12 @@ async fn serve_one(
 /// Deck of the account back after a lock-screen hand-over took it; it ended
 /// before it streamed, so the hand-over is abandoned, which locks first.
 /// Nothing of the session was armed or shown yet. The agent then parks for
-/// the next Deck.
+/// the next Deck. Returns whether the session was confirmed locked.
 async fn end_before_hello(
     serving_uid: Option<u32>,
     admission: Option<arcen_pier_macos::session::AdmissionGuard>,
     session_id: &arcen_telemetry::CorrelationId,
-) {
+) -> bool {
     tracing::info!(
         target: arcen_telemetry::names::target::SESSION,
         sid = %session_id,
@@ -3982,15 +4380,19 @@ async fn end_before_hello(
     if let Some(admission) = admission.as_ref() {
         admission.departed();
     }
+    let mut host = PreHelloEnd {
+        serving_uid,
+        admission,
+        locked: false,
+    };
     finish_before_hello(
         take_over_handover().await,
-        &mut PreHelloEnd {
-            serving_uid,
-            admission,
-        },
+        &mut host,
         HandoverTakeover::abandon,
     )
     .await;
+    // An abandoned hand-over never asks `host` to lock, so stays `false`.
+    host.locked
 }
 
 /// [`end_before_hello`]'s hand-back: a taken hand-over is `abandon`ed (it
@@ -4012,6 +4414,25 @@ where
     end_attachment(host, Some(StreamEnd::TransportLost)).await
 }
 
+/// An attachment set up, but not streaming yet, whose Deck could not be
+/// sent its sound or microphone result: the transport is gone, so it ends
+/// as a lost transport through the one hand-back (ADR 0025 §4), which
+/// locks and waits for the lock before its desk privacy and lock guard are
+/// given up. A taken hand-over is abandoned instead, which locks first too,
+/// and this attachment's own desk and guard follow it
+/// ([`finish_before_hello`]).
+async fn end_unstreamed_attachment(
+    takeover: HandoverTakeover,
+    mut hand_back: MacAttachmentEnd<'_>,
+) {
+    // A newcomer waits for this hand-back instead of being told the Mac is
+    // busy.
+    if let Some(admission) = hand_back.handshake.admission.as_ref() {
+        admission.departed();
+    }
+    finish_before_hello(takeover, &mut hand_back, HandoverTakeover::abandon).await;
+}
+
 /// The hand-back of an attachment whose Deck left before its hello
 /// ([`end_before_hello`]): only the lock, and its wait, have anything to do.
 /// The Deck is gone, and no desk privacy, sound, display or lock guard was
@@ -4019,13 +4440,18 @@ where
 struct PreHelloEnd {
     serving_uid: Option<u32>,
     admission: Option<arcen_pier_macos::session::AdmissionGuard>,
+    /// Whether the session was confirmed locked: by the first lock, or by
+    /// the wait for the lock screen that followed a refusal.
+    locked: bool,
 }
 
 impl AttachmentEnd for PreHelloEnd {
     async fn tell_deck(&mut self, _reason: &str) {}
 
     async fn lock(&mut self, departure: arcen_session::console_session::Departure) -> LockOutcome {
-        lock_on_departure(self.serving_uid, departure, false).await
+        let outcome = lock_on_departure(self.serving_uid, departure, false).await;
+        self.locked = outcome == LockOutcome::Locked;
+        outcome
     }
 
     async fn await_lock_screen(
@@ -4033,7 +4459,7 @@ impl AttachmentEnd for PreHelloEnd {
         locked: LockOutcome,
         departure: arcen_session::console_session::Departure,
     ) {
-        await_departure_lock(
+        if let Some(end) = await_departure_lock(
             locked,
             departure,
             self.serving_uid,
@@ -4041,35 +4467,19 @@ impl AttachmentEnd for PreHelloEnd {
             None,
             self.admission.as_ref(),
         )
-        .await;
+        .await
+        {
+            self.locked = end == arcen_session::console_session::lock_wait::LockWaitEnd::Locked;
+        }
     }
 
-    fn restore_outputs(&mut self) {}
+    async fn restore_outputs(&mut self) {}
 
     fn restore_audio(&mut self) {}
 
-    fn release_input(&mut self) {}
+    async fn release_input(&mut self) {}
 
     fn release_guard(&mut self) {}
-}
-
-/// Wakes sleeping displays before the handshake reads the inventory: a
-/// sleeping display is not an active one, and a Mac whose screen had gone
-/// dark refused every Deck with "inventory is empty".
-///
-/// Only when no display is awake. This runs before any password is checked,
-/// and declaring activity over an awake display would let any peer that
-/// connects postpone its idle sleep, and with it a "require password after
-/// the display turns off" lock, indefinitely.
-async fn wake_displays() {
-    let asleep = || arcen_pier_macos::displays::probe().is_ok_and(|displays| displays.is_empty());
-    if !asleep() || !arcen_pier_macos::power::declare_user_activity() {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while asleep() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
 }
 
 static LOCK_GUARD_SLOT: arcen_pier_macos::blocking::BlockingSlot =
@@ -4077,33 +4487,109 @@ static LOCK_GUARD_SLOT: arcen_pier_macos::blocking::BlockingSlot =
 
 /// Records a signed-in user's attachment and starts its lock guard
 /// (`lock_guard`): never at the login window (nobody is signed in) nor in
-/// `serve`.
+/// `serve`, which are `Ok(None)`.
+///
+/// # Errors
+///
+/// [`UncoveredAttachment`](arcen_session::console_session::owner_death::UncoveredAttachment)
+/// when neither the guard nor the record could be armed: nothing would lock
+/// the session if this agent died, so it must not be served (#712 R5-10).
 async fn arm_lock_guard(
     policy: &arcen_pier_macos::session::SessionPolicy,
     plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
-) -> Option<arcen_pier_macos::lock_guard::LockGuard> {
-    let uid = policy.serving_uid.filter(|_| !policy.login_window)?;
-    // The desk the agent keeps private is kept dark by the guard too.
+) -> Result<
+    Option<arcen_pier_macos::lock_guard::LockGuard>,
+    arcen_session::console_session::owner_death::UncoveredAttachment,
+> {
+    let Some(uid) = policy.serving_uid.filter(|_| !policy.login_window) else {
+        return Ok(None);
+    };
+    // The desk the agent keeps private is kept dark by the guard too, and a
+    // required one is never given back unlocked by it.
     let private =
         plan.is_some_and(arcen_session::console_session::desk_privacy::DeskPrivacyPlan::protects);
-    match arcen_pier_macos::blocking::run_exclusive(
+    let desk = arcen_session::console_session::lock_wait::WaitingDesk::new(private, plan);
+    // Another attachment of this agent may be arming at the same moment (a
+    // streamed sign-in's hold beside a reconnecting Deck, #595): its arming
+    // is waited for, not taken for a failure of this one.
+    let armed = run_when_free(
         "arcen-macos-lock-guard",
         &LOCK_GUARD_SLOT,
-        |failure| format!("{failure:?}"),
-        move || arcen_pier_macos::lock_guard::LockGuard::arm(uid, private),
+        LOCK_GUARD_SLOT_WAIT,
+        move || arcen_pier_macos::lock_guard::LockGuard::arm(uid, desk),
     )
-    .await
-    {
-        Ok(guard) => Some(guard),
-        Err(error) => {
-            tracing::error!(
-                target: arcen_telemetry::names::target::SESSION,
-                %error,
-                "the lock guard could not be armed"
-            );
-            None
+    .await;
+    covered_lock_guard(armed).map(Some)
+}
+
+/// How long an arming waits for another arming of this agent to finish:
+/// that one waits at most two seconds for its guard to report itself
+/// armed, then writes its record.
+const LOCK_GUARD_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a job waiting for its slot looks again.
+const SLOT_POLL: Duration = Duration::from_millis(25);
+
+/// Runs `job` on `slot` once the slot is free, waiting up to `wait` for a
+/// job already running there. Only the job's own failure, or a slot still
+/// busy after the wait, is an error.
+async fn run_when_free<T, F>(
+    name: &str,
+    slot: &'static arcen_pier_macos::blocking::BlockingSlot,
+    wait: Duration,
+    job: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: Fn() -> T + Clone + Send + 'static,
+{
+    use arcen_pier_macos::blocking::ExclusiveFailure;
+    enum Attempt {
+        Busy,
+        Failed(String),
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match arcen_pier_macos::blocking::run_exclusive(
+            name,
+            slot,
+            |failure| match failure {
+                ExclusiveFailure::Busy => Attempt::Busy,
+                other => Attempt::Failed(format!("{other:?}")),
+            },
+            job.clone(),
+        )
+        .await
+        {
+            Ok(done) => return Ok(done),
+            Err(Attempt::Failed(error)) => return Err(error),
+            Err(Attempt::Busy) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SLOT_POLL).await;
+            }
+            Err(Attempt::Busy) => {
+                return Err(format!("{name} was still busy after {}s", wait.as_secs()));
+            }
         }
     }
+}
+
+/// The armed guard, when it covers the attachment (shared
+/// `OwnerDeathCover`): a guard, a record or both.
+fn covered_lock_guard(
+    armed: Result<arcen_pier_macos::lock_guard::LockGuard, String>,
+) -> Result<
+    arcen_pier_macos::lock_guard::LockGuard,
+    arcen_session::console_session::owner_death::UncoveredAttachment,
+> {
+    let guard = armed.map_err(|error| {
+        tracing::error!(
+            target: arcen_telemetry::names::target::SESSION,
+            %error,
+            "the lock guard could not be armed"
+        );
+        arcen_session::console_session::owner_death::UncoveredAttachment
+    })?;
+    guard.admit()
 }
 
 static DESK_PRIVACY_SLOT: arcen_pier_macos::blocking::BlockingSlot =
@@ -4387,7 +4873,12 @@ async fn hold_streamed_sign_in(
     policy: &arcen_pier_macos::session::SessionPolicy,
     time_left: Duration,
 ) -> bool {
-    hold_streamed_sign_in_with(policy, time_left, || arm_lock_guard(policy, None)).await
+    // The hand-over is held either way: without a guard, its own deadline
+    // still locks the session while this agent lives.
+    hold_streamed_sign_in_with(policy, time_left, || async {
+        arm_lock_guard(policy, None).await.ok().flatten()
+    })
+    .await
 }
 
 /// [`hold_streamed_sign_in`], arming the lock guard with `arm`.
@@ -4904,11 +5395,11 @@ trait AttachmentEnd {
         departure: arcen_session::console_session::Departure,
     );
     /// Gives the desk its displays back and drops the session's own.
-    fn restore_outputs(&mut self);
+    async fn restore_outputs(&mut self);
     /// Releases the session's sound.
     fn restore_audio(&mut self);
     /// Gives the desk its input back.
-    fn release_input(&mut self);
+    async fn release_input(&mut self);
     /// The agent handed the session back itself: the lock guard stands down.
     fn release_guard(&mut self);
 }
@@ -4933,9 +5424,9 @@ async fn end_attachment(
             LeaveStep::Detach(DetachStep::AwaitLockScreen) => {
                 host.await_lock_screen(locked, departure).await;
             }
-            LeaveStep::Detach(DetachStep::RestoreOutputs) => host.restore_outputs(),
+            LeaveStep::Detach(DetachStep::RestoreOutputs) => host.restore_outputs().await,
             LeaveStep::Detach(DetachStep::RestoreAudio) => host.restore_audio(),
-            LeaveStep::Detach(DetachStep::ReleaseInput) => host.release_input(),
+            LeaveStep::Detach(DetachStep::ReleaseInput) => host.release_input().await,
             LeaveStep::ReleaseGuard => host.release_guard(),
         }
     }
@@ -4943,6 +5434,84 @@ async fn end_attachment(
 }
 
 use arcen_session::console_session::stream_end::StreamEnd;
+
+/// How long a hand-back step on its own thread ([`off_executor`]) may run
+/// before the agent is replaced: joining the privacy watch or the desk's
+/// input filter takes milliseconds, and the display tear-down that waits on
+/// the window server settles in seconds.
+const HAND_BACK_STEP_WAIT: Duration = Duration::from_secs(30);
+
+#[cfg(not(test))]
+use arcen_pier_macos::warmup::replace_for_stuck_hand_back;
+#[cfg(test)]
+use tests::replace_for_stuck_hand_back;
+
+/// Runs a hand-back step that joins native threads or waits on the window
+/// server on its own thread, and waits for it without holding the executor
+/// the sign-in slots share (`agent_loop`'s `LocalSet`). It is never abandoned
+/// while it runs: the hand-back's order holds, and what the step owns (the
+/// desk's input filter) and the session's admission are never given up
+/// before it. A step still running after [`HAND_BACK_STEP_WAIT`] replaces
+/// the agent (R3-02), with its lock guard still armed: the guard locks the
+/// session and gives the desk back once the agent is gone (ADR 0025). A
+/// process nothing restarts (`serve`, which arms no guard) keeps waiting.
+/// `None` when the thread could not start (the job, and what it owned,
+/// dropped here) or the step panicked.
+async fn off_executor<T, F>(name: &str, job: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let worker = match std::thread::Builder::new().name(name.to_owned()).spawn(job) {
+        Ok(worker) => worker,
+        Err(error) => {
+            tracing::error!(
+                target: arcen_telemetry::names::target::SESSION,
+                %error,
+                step = name,
+                "a hand-back step could not start its own thread; what it held was given back on the agent's executor"
+            );
+            return None;
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let mut overdue_reported = false;
+    while !worker.is_finished() {
+        let waited = started.elapsed();
+        if waited >= HAND_BACK_STEP_WAIT && !overdue_reported {
+            overdue_reported = true;
+            // Replaces the agent and does not return, unless nothing would
+            // restart it.
+            if !replace_for_stuck_hand_back(name, waited) {
+                tracing::error!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    step = name,
+                    waited_s = waited.as_secs(),
+                    "a hand-back step is stuck and nothing replaces this process; still waiting for it"
+                );
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    worker.join().ok()
+}
+
+/// Removes the session's displays on their own thread ([`off_executor`]),
+/// and gives back the session's admission only once they are gone, so no
+/// next Deck's displays are arranged before this one's are given back
+/// (F-02). A removal that never ends replaces the agent with its lock guard
+/// armed; a thread that cannot start drops the job, admission included.
+async fn tear_down_displays<A: Send + 'static>(
+    tear_down: impl FnOnce() + Send + 'static,
+    admission: Option<A>,
+) -> Option<A> {
+    off_executor("display-tear-down", move || {
+        tear_down();
+        admission
+    })
+    .await
+    .flatten()
+}
 
 /// This Mac's hand-back of one attachment.
 struct MacAttachmentEnd<'a> {
@@ -4952,6 +5521,9 @@ struct MacAttachmentEnd<'a> {
     handshake: &'a mut arcen_pier_macos::session::Handshake,
     audio: Option<SessionAudioLease>,
     lock_guard: Option<arcen_pier_macos::lock_guard::LockGuard>,
+    /// The session's mirror watch (#842), stopped already; joined on the
+    /// teardown worker before the desk and displays are touched.
+    mirror_watch: Option<arcen_pier_macos::display_mirror::MirrorWatch>,
     /// The sound could not be given back.
     audio_failed: bool,
     /// The session was unlocked at its lock screen
@@ -4990,16 +5562,66 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
         .await;
     }
 
-    fn restore_outputs(&mut self) {
+    async fn restore_outputs(&mut self) {
+        // Joining the privacy watch and restoring the displays block in the
+        // window server: off the executor the sign-in slots share, and
+        // awaited, so the hand-back's order holds and the desk's input stays
+        // filtered until its own step.
         if !self.handover
-            && let Some(privacy) = self.desk_privacy.as_mut()
+            && let Some(mut privacy) = self.desk_privacy.take()
         {
-            privacy.restore_outputs();
+            *self.desk_privacy = off_executor("desk-privacy-restore", move || {
+                privacy.restore_outputs();
+                privacy
+            })
+            .await;
         }
-        drop((
+        // The mirror watch is joined first (#842), then the desk gets its
+        // own mirror sets back (#843), then the displays go: a tuple drops
+        // in field order.
+        let mirror_watch = self.mirror_watch.take();
+        let mut displays = (
+            self.handshake.desk_arrangement.take(),
             self.handshake.arranged_display.take(),
             self.handshake.multi_monitor_displays.take(),
-        ));
+        );
+        if displays.0.is_none() && displays.1.is_none() && displays.2.is_none() {
+            return;
+        }
+        // Removing a display and proving the desk is back settles for
+        // seconds: on its own thread, so the sign-in slots sharing this
+        // executor keep running, and awaited so the hand-back's order holds.
+        // Joining the watch waits out a display transaction it is in, so it
+        // is that thread's too.
+        let admission = self.handshake.admission.take();
+        let owed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owing = std::sync::Arc::clone(&owed);
+        self.handshake.admission = tear_down_displays(
+            move || {
+                if let Some(watch) = mirror_watch {
+                    watch.stop_and_join();
+                }
+                let given_back = displays
+                    .0
+                    .as_mut()
+                    .map(arcen_pier_macos::attached_desk::DeskArrangement::give_back);
+                owing.store(
+                    matches!(given_back, Some(Err(_))),
+                    std::sync::atomic::Ordering::Release,
+                );
+                drop(displays);
+            },
+            admission,
+        )
+        .await;
+        // Not given back: the guard gives it back before the admission goes
+        // (A3-07); a hand-over keeps its guard, and the mirror sets with it.
+        if owed.load(std::sync::atomic::Ordering::Acquire)
+            && !self.handover
+            && let Some(guard) = self.lock_guard.take()
+        {
+            off_executor("desk-recovery", move || guard.hand_to_recovery()).await;
+        }
     }
 
     fn restore_audio(&mut self) {
@@ -5008,12 +5630,16 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
         }
     }
 
-    fn release_input(&mut self) {
+    async fn release_input(&mut self) {
         if self.handover {
             return;
         }
-        if let Some(privacy) = self.desk_privacy.take() {
-            let counts = privacy.release_input();
+        // Stopping the filter joins its run-loop thread: off the executor,
+        // as `restore_outputs`.
+        if let Some(privacy) = self.desk_privacy.take()
+            && let Some(counts) =
+                off_executor("desk-privacy-release", move || privacy.release_input()).await
+        {
             tracing::info!(
                 target: arcen_telemetry::names::target::SESSION,
                 displays = counts.displays,
@@ -5038,7 +5664,8 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
 /// shared wait says to (`lock_wait`): a desk that was made `private` holds
 /// the session slot until it locks; one that was not shows the session
 /// anyway, so it offers the slot to an authenticated Deck rather than holding
-/// it for the grace.
+/// it for the grace. Returns how the wait ended, `None` when there was none
+/// (the first lock stands) or no account to wait for (`serve`).
 async fn await_departure_lock(
     locked: LockOutcome,
     departure: arcen_session::console_session::Departure,
@@ -5046,14 +5673,14 @@ async fn await_departure_lock(
     private: bool,
     plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
     admission: Option<&arcen_pier_macos::session::AdmissionGuard>,
-) {
+) -> Option<arcen_session::console_session::lock_wait::LockWaitEnd> {
     use arcen_session::console_session::lock_wait::{WaitingDesk, waits_for_lock};
     if !waits_for_lock(private, locked) {
-        return;
+        return None;
     }
     let desk = WaitingDesk::new(private, plan);
     let offered = !private && admission.is_some_and(|admission| admission.offer_yield(true));
-    let _ = await_lock_screen(
+    let end = await_lock_screen(
         locked,
         serving_uid,
         departure,
@@ -5073,6 +5700,7 @@ async fn await_departure_lock(
     if offered && let Some(admission) = admission {
         let _ = admission.offer_yield(false);
     }
+    end
 }
 
 /// What [`lock_on_departure`] did (shared `lock_wait::LockAttempt`):
@@ -5644,6 +6272,13 @@ fn diagnose(args: &[String]) -> ExitCode {
     )
 }
 
+/// Whether `--help` asks for the general usage. A command with its own help
+/// (`probe-microphone`) answers it itself, with its options.
+fn wants_general_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--help" || arg == "-h")
+        && !args.iter().any(|arg| arg == "probe-microphone")
+}
+
 fn parse_args(args: &[String]) -> Result<(&str, PathBuf, Vec<String>), String> {
     let mut command = "run";
     let mut config = PathBuf::from(arcen_pier_macos::DEFAULT_CONFIG_PATH);
@@ -5665,6 +6300,7 @@ fn parse_args(args: &[String]) -> Result<(&str, PathBuf, Vec<String>), String> {
                 | "register-audio-consent"
                 | "hid-injector"
         ) || command == "probe-desk-privacy"
+            || command == "probe-microphone"
             || command == "diagnose"
             || command == "probe-cursor"
             || command == "lock-guard"
@@ -5683,6 +6319,7 @@ fn parse_args(args: &[String]) -> Result<(&str, PathBuf, Vec<String>), String> {
             "probe-media" => command = "probe-media",
             "probe-input" => command = "probe-input",
             "probe-audio" => command = "probe-audio",
+            "probe-microphone" => command = "probe-microphone",
             "register-audio-consent" => command = "register-audio-consent",
             "core-audio-ready" => command = "core-audio-ready",
             "request-permissions" => command = "request-permissions",
@@ -5740,12 +6377,200 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio_tungstenite::tungstenite::Message;
 
+    /// Two armings of one agent overlap (a streamed sign-in's hold beside a
+    /// reconnecting Deck): the second waits for the slot instead of being
+    /// refused, and only a slot still busy past the wait fails (#712 R5-10).
+    #[tokio::test]
+    async fn an_arming_waits_for_another_instead_of_failing() {
+        static SLOT: arcen_pier_macos::blocking::BlockingSlot =
+            arcen_pier_macos::blocking::BlockingSlot::new();
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(300));
+            1
+        };
+        let first = tokio::spawn(super::run_when_free(
+            "test-first",
+            &SLOT,
+            Duration::ZERO,
+            slow,
+        ));
+        while !SLOT.is_running() {
+            tokio::task::yield_now().await;
+        }
+        let second = super::run_when_free("test-second", &SLOT, Duration::from_secs(5), || 2).await;
+        assert_eq!(second, Ok(2));
+        assert_eq!(first.await.expect("first"), Ok(1));
+
+        let holder = tokio::spawn(super::run_when_free(
+            "test-holder",
+            &SLOT,
+            Duration::ZERO,
+            slow,
+        ));
+        while !SLOT.is_running() {
+            tokio::task::yield_now().await;
+        }
+        let impatient =
+            super::run_when_free("test-impatient", &SLOT, Duration::from_millis(50), || 3).await;
+        assert!(impatient.is_err());
+        assert_eq!(holder.await.expect("holder"), Ok(1));
+    }
+
+    /// A service that cannot tell its Agent Helper refuses to start unless a
+    /// developer asked to run it unpinned; a known helper is always pinned
+    /// (#712 R5-06).
+    #[test]
+    fn a_service_that_cannot_pin_its_agents_starts_only_when_asked() {
+        let helper = std::path::PathBuf::from(arcen_pier_macos::service::AGENT_PROGRAM);
+        assert_eq!(
+            super::agent_pin(Some(helper.clone()), false),
+            Ok(Some(helper.clone()))
+        );
+        assert_eq!(
+            super::agent_pin(Some(helper.clone()), true),
+            Ok(Some(helper))
+        );
+        assert_eq!(super::agent_pin(None, true), Ok(None));
+        assert_eq!(super::agent_pin(None, false), Err(super::UnpinnedAgents));
+    }
+
+    /// A service whose own signing check failed refuses to start, pinned or
+    /// not; it is never read as a development build that pins agents by
+    /// path only (night review N-01).
+    #[test]
+    fn a_service_whose_signing_check_failed_does_not_start() {
+        use super::{UnverifiedService, agents_must_be_release_signed};
+        use arcen_pier_macos::hid_grant::SelfSignature;
+        assert_eq!(
+            agents_must_be_release_signed(true, SelfSignature::Release),
+            Ok(true)
+        );
+        assert_eq!(
+            agents_must_be_release_signed(false, SelfSignature::Release),
+            Ok(false)
+        );
+        assert_eq!(
+            agents_must_be_release_signed(true, SelfSignature::Development),
+            Ok(false)
+        );
+        assert_eq!(
+            agents_must_be_release_signed(false, SelfSignature::Development),
+            Ok(false)
+        );
+        for pinned in [true, false] {
+            assert_eq!(
+                agents_must_be_release_signed(pinned, SelfSignature::Unverified),
+                Err(UnverifiedService)
+            );
+        }
+    }
+
+    /// The same fact reads the same as on the Linux and Windows Piers
+    /// (`arcen_telemetry::session_failure`); this Pier's own failures keep
+    /// static classes, and every pair is a valid `SESSION_AUTH_FAIL`.
+    #[test]
+    fn a_failed_handshake_is_named_by_the_shared_vocabulary() {
+        use arcen_pier_macos::auth::AuthFailure;
+        use arcen_pier_macos::session::HandshakeError;
+        use arcen_session::session_setup::SetupRefusal;
+        let cases: Vec<(HandshakeError, (&str, &str))> = vec![
+            (
+                HandshakeError::Rejected(AuthFailure::InvalidCredentials),
+                ("credential_verification", "invalid_credentials"),
+            ),
+            (
+                HandshakeError::Rejected(AuthFailure::SignInServiceUnavailable),
+                ("credential_verification", "sign_in_service_unavailable"),
+            ),
+            (
+                HandshakeError::Rejected(AuthFailure::PolicyUnavailable),
+                ("credential_verification", "sign_in_service_unavailable"),
+            ),
+            (
+                HandshakeError::Rejected(AuthFailure::TooManyAttempts),
+                ("throttle", "too_many_attempts"),
+            ),
+            (
+                HandshakeError::Rejected(AuthFailure::NotConsoleOwner),
+                ("authenticate", "not_console_owner"),
+            ),
+            (
+                HandshakeError::Rejected(AuthFailure::HostBusy),
+                ("session_admission", "host_busy"),
+            ),
+            (
+                HandshakeError::AuthTimeout,
+                ("await_auth_response", "timeout"),
+            ),
+            (
+                HandshakeError::ApplicationHandshakeTimeout,
+                ("application_handshake_timeout", "timeout"),
+            ),
+            (
+                HandshakeError::WrongAuthFrame,
+                ("await_auth_response", "protocol_error"),
+            ),
+            (
+                HandshakeError::MalformedAuthResponse,
+                ("parse_auth_response", "protocol_error"),
+            ),
+            (
+                HandshakeError::SetupRefused(SetupRefusal::video_request("no 10-bit")),
+                ("validate_video_request", "setup_refused"),
+            ),
+            (
+                HandshakeError::SetupRefused(SetupRefusal::multi_monitor("no displays")),
+                ("validate_multi_monitor_request", "setup_refused"),
+            ),
+            (HandshakeError::PeerClosed, ("handshake", "peer_closed")),
+            (
+                HandshakeError::Transport("password=hunter2".to_owned()),
+                ("handshake", "transport_error"),
+            ),
+        ];
+        for (error, expected) in cases {
+            let (stage, reason_class) = super::handshake_failure_class(&error);
+            assert_eq!((stage, reason_class), expected, "{error}");
+            let fields =
+                arcen_telemetry::lifecycle_fields::session_auth_fail("pam", stage, reason_class)
+                    .expect("a valid SESSION_AUTH_FAIL");
+            let text = format!("{fields:?}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+
     /// The body of `name` in `source`, up to its closing brace `end`.
     fn body_of<'a>(source: &'a str, name: &str, end: &str) -> &'a str {
         let body = &source[source
             .find(name)
             .unwrap_or_else(|| panic!("{name} in source"))..];
         &body[..body.find(end).unwrap_or_else(|| panic!("end of {name}"))]
+    }
+
+    /// R4-07, D-01: an agent whose watchdog did not start is replaced before
+    /// any Deck is admitted, and a Deck that left before its hello is locked
+    /// out before anything is printed.
+    #[test]
+    fn the_first_lock_has_nothing_to_wait_for() {
+        let source = include_str!("main.rs");
+        let agent_loop = body_of(source, "async fn agent_loop(", "\n}\n");
+        let at = |needle: &str| {
+            agent_loop
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in agent_loop"))
+        };
+        assert!(at("warmup::spawn_watchdog()") < at("warmup::replace_without_watchdog("));
+        assert!(at("warmup::replace_without_watchdog(") < at("agent_slot("));
+
+        let serve_one = body_of(source, "async fn serve_one(", "\n}\n");
+        let left = &serve_one[serve_one
+            .find("HandshakeError::LeftBeforeHello {")
+            .expect("LeftBeforeHello in serve_one")..];
+        let locked = left.find("end_before_hello(").expect("end_before_hello");
+        let printed = left
+            .find("println!(")
+            .expect("the departure is still reported");
+        assert!(locked < printed, "the lock comes before stdout");
     }
 
     /// #597: nothing on the agent's executor reaches `VideoToolbox` or Core
@@ -5784,9 +6609,51 @@ mod tests {
         let gate = at("warmup::ready_for_deck().await");
         // The first Core Audio read of a connection, and the handshake that
         // advertises the encoder, wait for the warm-up.
-        assert!(gate < at("microphone_input::backend_available()"));
+        assert!(gate < at("microphone_input::backend_available_if_enabled("));
+        // And never synchronously on this thread (#714 R5-12).
+        assert!(!serve_one.contains("microphone_input::backend_available()"));
         assert!(gate < at("perform_for_peer("));
         assert!(serve_one[gate..at("perform_for_peer(")].contains("stalled.deck_reason()"));
+    }
+
+    #[test]
+    fn probe_microphone_answers_its_own_help() {
+        let args = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| (*value).to_string()).collect()
+        };
+        assert!(super::wants_general_help(&args(&[
+            "arcen-pier-macos",
+            "--help"
+        ])));
+        assert!(super::wants_general_help(&args(&[
+            "arcen-pier-macos",
+            "probe-audio",
+            "-h"
+        ])));
+        assert!(!super::wants_general_help(&args(&[
+            "arcen-pier-macos",
+            "probe-microphone",
+            "--help"
+        ])));
+        let probe = args(&["probe-microphone", "--help"]);
+        let (command, _, rest) = super::parse_args(&probe).unwrap();
+        assert_eq!(command, "probe-microphone");
+        assert_eq!(rest, ["--help"]);
+    }
+
+    /// #630: a stream the shared receiver refuses never opens the device, so
+    /// it never admits a session to the microphone hub.
+    #[test]
+    fn the_microphone_receiver_starts_before_the_device_is_opened() {
+        let source = include_str!("main.rs");
+        let serve_one = body_of(source, "async fn serve_one(", "\n}\n");
+        let at = |needle: &str| {
+            serve_one
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in serve_one"))
+        };
+        assert!(at("PreparedMicrophone::new(") < at("NativeMicrophoneDevice::open("));
+        assert!(!serve_one.contains("MicrophoneIngress::new("));
     }
 
     /// Records the hand-back in order; never touches this Mac.
@@ -5814,13 +6681,13 @@ mod tests {
             self.steps
                 .push(format!("await:{locked:?}:{}", departure.token()));
         }
-        fn restore_outputs(&mut self) {
+        async fn restore_outputs(&mut self) {
             self.steps.push("outputs".to_owned());
         }
         fn restore_audio(&mut self) {
             self.steps.push("audio".to_owned());
         }
-        fn release_input(&mut self) {
+        async fn release_input(&mut self) {
             self.steps.push("input".to_owned());
         }
         fn release_guard(&mut self) {
@@ -6307,15 +7174,56 @@ mod tests {
         assert!(at("send_microphone_result(") < committed);
         assert!(committed < at("serve_watched("));
         let span = &body[taken..committed];
+        // A refusal abandons the hand-over; a Deck that could not be sent
+        // its sound or microphone result is gone, and ends as a lost
+        // transport through the hand-back, which locks first (R2-01).
         assert_eq!(
             span.matches("return SessionOutcome::").count(),
-            span.matches("takeover.abandon().await;").count(),
+            span.matches("takeover.abandon().await;").count()
+                + span.matches("end_unstreamed_attachment(").count(),
             "every return before the stream locks the session"
         );
+        assert_eq!(span.matches("end_unstreamed_attachment(").count(), 2);
+        // The mirror watch starts after the last return before the stream,
+        // so no early return detaches it while its displays go (R2-04).
+        let watched = at("MirrorWatch::start(");
+        assert!(at("send_microphone_result(") < watched && watched < committed);
+        assert!(!body[watched..committed].contains("return "));
         assert!(
             !span.contains(")?") && !span.contains("await?"),
             "no early exit by `?`"
         );
+    }
+
+    /// A3-05: every step that may still refuse the session comes before the
+    /// shown desk is arranged, so a refusal never lets the guard and its
+    /// record go while the desk is arranged; from the arrangement on, every
+    /// ending is the hand-back, which gives the desk back first.
+    #[test]
+    fn a_shown_desk_is_arranged_after_the_last_refusal_before_the_stream() {
+        let source = include_str!("main.rs");
+        let serve_one = body_of(source, "async fn serve_one(", "\n}\n");
+        let at = |needle: &str| {
+            serve_one
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in serve_one"))
+        };
+        let arranged = at("desk.arrange(cover)");
+        for refusal in [
+            "arm_lock_guard(",
+            "arm_desk_privacy(",
+            "start_session_audio(",
+            "send_audio_result(",
+            "send_microphone_result(",
+        ] {
+            assert!(at(refusal) < arranged, "{refusal} after the arrangement");
+        }
+        let last_return = serve_one[..at("serve_watched(")]
+            .rfind("return SessionOutcome::")
+            .expect("refusals before the stream");
+        assert!(last_return < arranged, "a return after the arrangement");
+        assert!(arranged < at("MirrorWatch::start(") && arranged < at("takeover.commit("));
+        assert_eq!(serve_one.matches(".arrange(").count(), 1);
     }
 
     #[tokio::test]
@@ -7065,5 +7973,65 @@ mod tests {
             support_args,
             vec!["--out".to_owned(), "/tmp/support".to_owned()]
         );
+    }
+
+    thread_local! {
+        /// The hand-back steps this thread was asked to replace the agent for.
+        static REPLACED: std::cell::RefCell<Vec<(String, Duration)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The agent's replacement, recorded: it returns as `serve`'s would.
+    pub(super) fn replace_for_stuck_hand_back(step: &str, waited: Duration) -> bool {
+        REPLACED.with(|replaced| replaced.borrow_mut().push((step.to_owned(), waited)));
+        false
+    }
+
+    /// A display tear-down that never ends (a mirror watch stuck in a
+    /// display transaction) keeps the session's admission and replaces the
+    /// agent after the hand-back step's wait, its lock guard still armed;
+    /// one that finishes late gives the admission back (A1-01, F-02).
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_display_tear_down_keeps_the_admission_and_replaces_the_agent() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Admission(Arc<AtomicBool>);
+        impl Drop for Admission {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let released = Arc::new(AtomicBool::new(false));
+        let (never_signalled, stuck) = std::sync::mpsc::channel::<()>();
+        let tear_down = super::tear_down_displays(
+            move || {
+                let _ = stuck.recv();
+            },
+            Some(Admission(Arc::clone(&released))),
+        );
+        tokio::pin!(tear_down);
+        let replaced = || REPLACED.with(|replaced| replaced.borrow().clone());
+
+        let early = super::HAND_BACK_STEP_WAIT.saturating_sub(Duration::from_secs(1));
+        assert!(tokio::time::timeout(early, &mut tear_down).await.is_err());
+        assert!(replaced().is_empty());
+        assert!(!released.load(Ordering::SeqCst));
+
+        // Past the wait the agent is replaced; a process nothing restarts
+        // keeps waiting, the admission still held.
+        let late = Duration::from_secs(60);
+        assert!(tokio::time::timeout(late, &mut tear_down).await.is_err());
+        let replaced = replaced();
+        assert_eq!(replaced.len(), 1, "{replaced:?}");
+        assert_eq!(replaced[0].0, "display-tear-down");
+        assert!(replaced[0].1 >= super::HAND_BACK_STEP_WAIT);
+        assert!(!released.load(Ordering::SeqCst));
+
+        // The worker finishing late hands the admission back, unreleased.
+        drop(never_signalled);
+        let admission = tear_down.await.expect("the admission comes back");
+        assert!(!released.load(Ordering::SeqCst));
+        drop(admission);
+        assert!(released.load(Ordering::SeqCst));
     }
 }

@@ -21,11 +21,13 @@ mod capture;
 mod frame;
 #[cfg(feature = "iousbhost")]
 mod iousbhost;
+mod proof;
 mod registry;
 
 use arcen_secure_dir::{DirPolicy, TrustedDir};
 use arcen_usb_bridge::component_ipc::{
-    read_opening, CaptureRequest, ComponentInfo, ComponentOpening, SELECT_WAIT, TAG_INFO,
+    read_opening, CaptureRequest, ComponentInfo, ComponentOpening, SilentDeck, SELECT_WAIT,
+    TAG_INFO,
 };
 use arcen_usb_bridge::component_session::{
     serve_session, SessionEnd, SessionRevocation, SessionStop, UrbCodec,
@@ -127,6 +129,7 @@ fn main() {
         socket_path,
         allowed_uid,
         backend,
+        silent,
         action,
     } = options;
     match action {
@@ -145,9 +148,12 @@ fn main() {
         }
         Action::Help => {
             println!(
-                "usage: arcen-usb-helper [--socket PATH] [--allow-uid UID] [--backend NAME] [--probe]\n\n\
+                "usage: arcen-usb-helper [--socket PATH] [--allow-uid UID] [--backend NAME] \
+                 [--allow-unnamed-capture] [--probe]\n\n\
                  Runs the privileged Arcen USB capture helper. Must run as root.\n\
                  --probe captures and immediately releases the device, then exits.\n\
+                 --allow-unnamed-capture gives a Deck that names no device (one from before\n\
+                 device requests) the first attached tablet; without it, such a Deck is refused.\n\
                  --backend selects the capture backend (this build: {}; default {}).",
                 Backend::available().join(", "),
                 Backend::COMPILED_DEFAULT.name()
@@ -178,7 +184,13 @@ fn main() {
         backend.name(),
         env!("CARGO_PKG_VERSION")
     );
-    if let Err(error) = serve(Path::new(&socket_path), policy, backend) {
+    if silent == SilentDeck::FirstTablet {
+        eprintln!(
+            "arcen-usb-helper: --allow-unnamed-capture: a Deck that names no device gets the first tablet"
+        );
+    }
+    let gate = proof::ProofGate::start();
+    if let Err(error) = serve(Path::new(&socket_path), policy, backend, silent, &gate) {
         fail(&error);
     }
 }
@@ -198,6 +210,8 @@ struct Options {
     socket_path: String,
     allowed_uid: Option<u32>,
     backend: Backend,
+    /// What a Deck that names no device gets (`--allow-unnamed-capture`).
+    silent: SilentDeck,
     action: Action,
 }
 
@@ -213,6 +227,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         socket_path: DEFAULT_SOCKET.to_owned(),
         allowed_uid: None,
         backend: Backend::COMPILED_DEFAULT,
+        silent: SilentDeck::Refused,
         action: Action::Serve,
     };
     let mut values = args.iter();
@@ -233,6 +248,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 options.backend =
                     Backend::parse(values.next().ok_or("--backend requires a name")?)?;
             }
+            "--allow-unnamed-capture" => options.silent = SilentDeck::FirstTablet,
             "--probe" => options.action = Action::Probe,
             #[cfg(feature = "iousbhost")]
             "--probe-iousbhost" => options.action = Action::ProbeIoUsbHost,
@@ -306,7 +322,13 @@ fn socket_location(socket_path: &Path) -> Result<(PathBuf, String), String> {
     Ok((directory.to_path_buf(), name.to_owned()))
 }
 
-fn serve(socket_path: &Path, policy: ClientPolicy, backend: Backend) -> Result<(), String> {
+fn serve(
+    socket_path: &Path,
+    policy: ClientPolicy,
+    backend: Backend,
+    silent: SilentDeck,
+    gate: &proof::ProofGate,
+) -> Result<(), String> {
     // The directory is verified from `/` down and pinned, and the socket is
     // bound, given its mode and handed to the client uid relative to it: no
     // `chmod` or `chown` follows a path anyone but root could change, and a
@@ -400,8 +422,12 @@ fn serve(socket_path: &Path, policy: ClientPolicy, backend: Backend) -> Result<(
                 continue;
             };
             let permitted = move || policy.permits(uid, console_owner_uid);
+            let socket = NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let caller = Caller { gate, socket, uid };
             scope.spawn(move || {
-                if let Err(error) = handle_client(&stream, backend, permitted, slot) {
+                if let Err(error) =
+                    handle_client(&stream, backend, silent, permitted, slot, &caller)
+                {
                     eprintln!("arcen-usb-helper: session ended: {error}");
                     let _ = write_frame(&mut &stream, TAG_ERROR, &encode_error(&error));
                 }
@@ -411,6 +437,17 @@ fn serve(socket_path: &Path, policy: ClientPolicy, backend: Backend) -> Result<(
         }
     });
     Ok(())
+}
+
+/// Numbers each accepted connection, so an identity proof is bound to the
+/// one it was asked on.
+static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Who a connection is, for its identity proof (#712 R5-09).
+struct Caller<'a> {
+    gate: &'a proof::ProofGate,
+    socket: u64,
+    uid: u32,
 }
 
 /// One running session: its marker slot, and the registry ID of the device
@@ -623,14 +660,31 @@ fn answer_version_only(stream: &UnixStream, backend: &str) -> Result<bool, Strin
     }
 }
 
+/// The device a Deck's connection captures: the one it named, or, for a Deck
+/// that named none, what `silent` allows (#712 R5-09).
+fn asked_for(
+    request: Option<&CaptureRequest>,
+    silent: SilentDeck,
+) -> Result<CaptureRequest, String> {
+    match request {
+        Some(request) => Ok(request.clone()),
+        None => silent.request().map_err(|refusal| {
+            eprintln!("arcen-usb-helper: refusing a Deck that named no device");
+            refusal.to_owned()
+        }),
+    }
+}
+
 /// Serves one Deck connection through the shared component session
 /// (`arcen_usb_bridge::component_session`): the device it asked for is
 /// captured, served, and released on every exit path.
 fn handle_client(
     stream: &UnixStream,
     backend: Backend,
+    silent: SilentDeck,
     permitted: impl Fn() -> bool + Clone + Send + 'static,
     slot: usize,
+    caller: &Caller<'_>,
 ) -> Result<(), String> {
     let revocation = Arc::new(SessionRevocation::new());
     // Before the device is captured, so a session is never without it.
@@ -645,13 +699,13 @@ fn handle_client(
         Some(ComponentOpening::Select(request)) => Some(request),
         None => None,
     };
-    let asked = request
-        .clone()
-        .unwrap_or_else(|| CaptureRequest::tablet(None, None));
+    let asked = asked_for(request.as_ref(), silent)?;
+    // Before anything is captured: only for the signed Deck of this user.
+    caller.gate.prove(stream, caller.socket, caller.uid)?;
     eprintln!(
         "arcen-usb-helper: client connected (slot {slot}); {} with {}",
         request.as_ref().map_or_else(
-            || "an older Deck: capturing the first tablet".to_owned(),
+            || "an older Deck, --allow-unnamed-capture: capturing the first tablet".to_owned(),
             |request| format!("capturing {}", request.describe())
         ),
         backend.name()
@@ -840,6 +894,7 @@ mod tests {
                 socket_path: "/x/y.sock".to_owned(),
                 allowed_uid: Some(501),
                 backend: Backend::COMPILED_DEFAULT,
+                silent: SilentDeck::Refused,
                 action: Action::Serve,
             })
         );
@@ -862,6 +917,25 @@ mod tests {
         assert_eq!(
             parse_args(&args(&[])).map(|options| options.allowed_uid),
             Ok(None)
+        );
+    }
+
+    /// A Deck that names no device captures nothing unless the helper was
+    /// started for older Decks (#712 R5-09).
+    #[test]
+    fn a_deck_that_names_no_device_captures_nothing_by_default() {
+        let options = parse_args(&args(&[])).expect("valid");
+        assert_eq!(options.silent, SilentDeck::Refused);
+        assert_eq!(
+            asked_for(None, options.silent),
+            Err(arcen_usb_bridge::component_ipc::SILENT_DECK_REFUSED.to_owned())
+        );
+        let named = CaptureRequest::tablet(Some((0x056a, 0x0027)), None);
+        assert_eq!(asked_for(Some(&named), options.silent), Ok(named.clone()));
+        let options = parse_args(&args(&["--allow-unnamed-capture"])).expect("valid");
+        assert_eq!(
+            asked_for(None, options.silent),
+            Ok(CaptureRequest::tablet(None, None))
         );
     }
 

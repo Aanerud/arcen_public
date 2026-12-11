@@ -562,7 +562,12 @@ driver's personality may defer its matching (`IOMatchDefer`), so "nothing
 bound yet" reads like "nothing bound". The shared `DriverGate` keeps a
 device only after inert reads, with the host's matching quiet, spanning
 `DRIVER_SETTLE` (1 s); any other driver refuses at once, and no verdict by
-`DRIVER_DEADLINE` (5 s) refuses too. Until it keeps the device it holds
+`DRIVER_DEADLINE` (5 s) refuses too. A read that could not list every
+driver (`DriverRead::complete` false: the registry enumeration failed, was
+still invalidated after three fresh walks, ran past its bound, or the device
+was not found) never reads
+as "no driver": it restarts the settle, and refuses a kept device at once.
+Until it keeps the device it holds
 every input report (at most `MAX_HELD_REPORTS`, the same rule as the
 Linux `InputGate`), and the adapter keeps reading while the device exists.
 

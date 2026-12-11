@@ -6,11 +6,13 @@ use arcen_protocol::AudioCodec;
 
 pub mod capture_normalizer;
 mod microphone;
+pub mod microphone_ingress;
 #[cfg(feature = "audio-opus")]
 mod opus;
 pub mod playback_queue;
 pub mod playout;
 pub mod resample;
+pub mod tone_check;
 use arcen_protocol::messages::{
     AUDIO_PROTOCOL_VERSION, AudioBitrateTierMsg, AudioOutputCapabilitiesMsg, AudioStreamConfigMsg,
     AudioStreamReason, AudioStreamResultMsg,

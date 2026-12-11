@@ -723,6 +723,28 @@ mod tests {
         );
     }
 
+    /// The boundary between two correct verifiers (#629): the Deck checks
+    /// that each display is served at its size, on its side of the primary,
+    /// so a display Windows or X moved 200 pixels further along that side is
+    /// still `exact` here. The Pier's own read-back
+    /// (`arcen_outputs::applied_topology`,
+    /// `a_display_moved_200_pixels_is_a_difference_even_on_the_same_side`)
+    /// is what refuses it. Neither check stands in for the other.
+    #[test]
+    fn a_display_moved_further_along_its_side_is_still_served_as_asked() {
+        let both = [
+            ("a", 0, 0, 1920, 1080, UP, true),
+            ("b", 1920, 0, 1920, 1080, UP, false),
+        ];
+        let mut moved = both;
+        moved[1].1 = 2120;
+        let report = served_layout(
+            &LayoutRequest::Monitors(requested(&both)),
+            &applied(&moved, false),
+        );
+        assert!(report.matches(), "{}", report.summary());
+    }
+
     #[test]
     fn every_monitor_is_checked_not_only_the_primary() {
         let mut served = TWO;
@@ -1025,6 +1047,39 @@ mod tests {
         assert_ne!(two, resume_request_digest(&response).unwrap());
         response.multi_monitor_v1 = None;
         assert_eq!(single, resume_request_digest(&response).unwrap());
+    }
+
+    /// Frozen digests (#625): a grant issued before the resume registry
+    /// moves to shared code still covers the same request after it. The
+    /// request without Match My Layout hashes as it did before that field
+    /// existed.
+    #[test]
+    fn the_resume_request_digest_is_frozen() {
+        let hex = |digest: [u8; 32]| -> String {
+            use std::fmt::Write as _;
+            digest.iter().fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+        };
+        let mut response = AuthResponse::password("artist", "secret");
+        response.screen_width = 2560;
+        response.screen_height = 1440;
+        assert_eq!(
+            hex(resume_request_digest(&response).unwrap()),
+            "48d8b395b9b2937003a7e92bcd4813fb864d660432dc2a0c5dbd5095880cc29f"
+        );
+        response.multi_monitor_v1 = Some(
+            AuthMultiMonitorRequestMsg::new(
+                requested(&TWO),
+                vec![MultiMonitorCarrierMsg::MuxedReliableStream],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            hex(resume_request_digest(&response).unwrap()),
+            "1802dda07b28a5be5b6933890b23940b7bd23b7b103af9bb9ade58c49d90df96"
+        );
     }
 
     #[test]

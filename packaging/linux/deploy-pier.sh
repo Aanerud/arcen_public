@@ -12,17 +12,24 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: HOST=user@ip packaging/linux/deploy-pier.sh [--uninstall]
+Usage: HOST=user@ip packaging/linux/deploy-pier.sh [--replace-config | --uninstall]
 
-      --uninstall            Stop the service and remove what this script
-                             installed (binaries, unit, logrotate and tmpfiles
-                             rules, notices, SELinux module). /etc/arcen,
-                             /var/lib/arcen and /var/log/arcen are kept.
+      --replace-config       Replace an existing /etc/arcen/pier.json and
+                             /etc/arcen/xorg.conf with the packaged defaults,
+                             after a copy of each that keeps owner and mode.
+                             Without it, existing files are kept.
+      --uninstall            Stop the service, prove it stopped, and remove
+                             what this script installed (binaries, unit,
+                             logrotate and tmpfiles rules, notices, SELinux
+                             module). /etc/arcen, /var/lib/arcen and
+                             /var/log/arcen are kept. A service that does not
+                             stop refuses the uninstall with nothing removed.
   -h, --help                 Show this help.
 EOF
 }
 
 UNINSTALL=0
+REPLACE_CONFIG=0
 while (($#)); do
   case "$1" in
     -h | --help)
@@ -31,6 +38,9 @@ while (($#)); do
       ;;
     --uninstall)
       UNINSTALL=1
+      ;;
+    --replace-config)
+      REPLACE_CONFIG=1
       ;;
     *)
       echo "deploy-pier.sh: unknown argument: $1" >&2
@@ -41,6 +51,12 @@ while (($#)); do
   shift
 done
 
+if ((UNINSTALL && REPLACE_CONFIG)); then
+  echo "deploy-pier.sh: --replace-config does not apply to --uninstall" >&2
+  usage >&2
+  exit 2
+fi
+
 HOST="${HOST:?set HOST=user@ip}"
 KEY="${KEY:-$HOME/.ssh/id_ecdsa}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -49,7 +65,40 @@ SSH="ssh -i $KEY -o BatchMode=yes"
 if ((UNINSTALL)); then
   echo "==> uninstall Arcen Pier from $HOST (configuration, state and logs kept)"
   $SSH "$HOST" 'set -e
-    systemctl disable --now arcen-pier.service 2>/dev/null || true
+    # Nothing is removed until the service is proven stopped: a running
+    # Pier would keep serving from files and a unit that are gone.
+    pier_state() {
+      systemctl show arcen-pier.service -p LoadState -p ActiveState -p MainPID
+    }
+    state_value() {
+      printf "%s\n" "$state" | sed -n "s/^$1=//p"
+    }
+    if ! state="$(pier_state)"; then
+      echo "Cannot read arcen-pier.service from systemd; nothing was removed." >&2
+      exit 1
+    fi
+    if [ "$(state_value LoadState)" != not-found ] ||
+       [ "$(state_value ActiveState)" != inactive ] ||
+       [ "$(state_value MainPID)" != 0 ]; then
+      systemctl stop arcen-pier.service ||
+        echo "warning: systemctl stop arcen-pier.service failed" >&2
+      if ! state="$(pier_state)"; then
+        echo "Cannot read arcen-pier.service from systemd; nothing was removed." >&2
+        exit 1
+      fi
+      case "$(state_value ActiveState)" in
+        inactive | failed) stopped=1 ;;
+        *) stopped=0 ;;
+      esac
+      if [ "$stopped" != 1 ] || [ "$(state_value MainPID)" != 0 ]; then
+        echo "arcen-pier.service is still $(state_value ActiveState) (main process $(state_value MainPID)); nothing was removed." >&2
+        echo "Stop it (systemctl stop arcen-pier.service; journalctl -u arcen-pier.service says why it did not) and run the uninstall again." >&2
+        exit 1
+      fi
+      if [ -e /etc/systemd/system/arcen-pier.service ]; then
+        systemctl disable arcen-pier.service
+      fi
+    fi
     rm -f /etc/systemd/system/arcen-pier.service
     rm -f /etc/logrotate.d/arcen-pier
     rm -f /etc/tmpfiles.d/arcen-pier.conf
@@ -91,7 +140,7 @@ $SSH "$HOST" 'export PATH=$HOME/.cargo/bin:$PATH; cd /root/arcen &&
   target/release/arcen-pier validate-config --config packaging/linux/arcen-pier.json'
 
 echo "==> install binaries + TLS helper + logging policy + unit"
-$SSH "$HOST" 'set -e; cd /root/arcen
+$SSH "$HOST" 'set -e; cd /root/arcen; REPLACE_CONFIG='"$REPLACE_CONFIG"'
   mkdir -p /opt/arcen/bin /usr/share/doc/arcen /etc/arcen
   command -v openssl >/dev/null
   command -v flock >/dev/null
@@ -104,6 +153,27 @@ $SSH "$HOST" 'set -e; cd /root/arcen
     echo "  packaging/linux/new-host-cert.sh --renew --adopt-legacy --directory /etc/arcen" >&2
     exit 1
   fi
+  # A kept site configuration must suit this build before anything changes.
+  if [ "$REPLACE_CONFIG" != 1 ] && [ -e /etc/arcen/pier.json ] &&
+     ! target/release/arcen-pier validate-config --config /etc/arcen/pier.json; then
+    echo "The kept /etc/arcen/pier.json does not validate with this build; nothing was installed." >&2
+    echo "Fix it, migrate it with the Linux installer, or pass --replace-config." >&2
+    exit 1
+  fi
+  # Site configuration: defaults only on a first install or on request,
+  # after a copy that keeps its owner and mode.
+  install_site_file() {
+    if [ -e "$2" ] && [ "$REPLACE_CONFIG" != 1 ]; then
+      echo "kept existing $2"
+      return
+    fi
+    if [ -e "$2" ]; then
+      backup="$2.before-deploy-$(date +%Y%m%d%H%M%S)"
+      cp -p "$2" "$backup"
+      echo "replaced $2; previous copy: $backup"
+    fi
+    install -m "$3" "$1" "$2"
+  }
   install -m 0755 target/release/arcen-pier /opt/arcen/bin/arcen-pier
   install -m 0755 packaging/linux/new-host-cert.sh /opt/arcen/bin/arcen-new-host-cert
   /opt/arcen/bin/arcen-new-host-cert --directory /etc/arcen
@@ -111,8 +181,8 @@ $SSH "$HOST" 'set -e; cd /root/arcen
   mkdir -p /var/log/arcen
   install -d -m 0700 /var/lib/arcen/support
   chmod 0750 /var/log/arcen
-  install -m 0644 packaging/linux/arcen-xorg.conf /etc/arcen/xorg.conf
-  install -m 0640 packaging/linux/arcen-pier.json /etc/arcen/pier.json
+  install_site_file packaging/linux/arcen-xorg.conf /etc/arcen/xorg.conf 0644
+  install_site_file packaging/linux/arcen-pier.json /etc/arcen/pier.json 0640
   rm -f /etc/arcen/logging.json
   /opt/arcen/bin/arcen-pier validate-config --config /etc/arcen/pier.json
   install -m 0644 packaging/linux/arcen-pier.logrotate /etc/logrotate.d/arcen-pier

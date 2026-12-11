@@ -1190,6 +1190,57 @@ mod tests {
         assert_eq!(bytes, claims.canonical_signing_bytes().expect("stable"));
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        Sha256::digest(bytes)
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+
+    /// Frozen v1 vectors (#625): the registry moves to shared code without
+    /// changing the bytes a Linux or Windows Pier signs, or a grant's wire
+    /// form. A change here invalidates grants across a Pier upgrade.
+    #[test]
+    fn canonical_claims_and_grant_wire_form_are_frozen() {
+        let (claims, ..) = fixtures();
+        assert_eq!(
+            sha256_hex(&claims.canonical_signing_bytes().expect("linux canonical")),
+            "11c59960bba419ec3581928d654842cacb3a05d2e311b975c3b8753928f07d3e"
+        );
+        let windows = DirectResumeGrantClaims::new(
+            HostIdentity::new("host-stable-1").expect("host"),
+            ActiveHostSessionId::new("windows-wts:7").expect("session"),
+            NativePrincipal::Windows {
+                sid: WindowsSid::new("S-1-5-21-1-2-3-1001").expect("sid"),
+                wts_session_id: 7,
+            },
+            DeckHolderNonce::new([3; 32]),
+            4,
+            DirectResumeNonce::new([5; 32]),
+            digest(6),
+            DisclaimerVersion::new("policy-7").expect("version"),
+            100,
+            200,
+        )
+        .expect("windows claims");
+        assert_eq!(
+            sha256_hex(
+                &windows
+                    .canonical_signing_bytes()
+                    .expect("windows canonical")
+            ),
+            "8167f9800a5274285c82bb4d094f395b1028b153d2e25650d35daf16951328ca"
+        );
+        let (token, ..) = token();
+        assert_eq!(
+            sha256_hex(token.expose_for_transport().as_bytes()),
+            "f93ef56e3e9cb5e27055b038de190f7e2a99033c6b8764a1443a5e5d678876fb"
+        );
+    }
+
     #[test]
     fn signed_token_round_trips_and_redacts_all_opaque_material() {
         let (token, host, session, principal, version) = token();

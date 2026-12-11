@@ -2,6 +2,13 @@
 
 **Owner role:** Windows Client
 
+> **Earned differences.** The public release (`scripts/ci/public-baseline.toml`)
+> is the baseline; review every change against it. A bug fix here is a Fix: at
+> most 30 product-code lines in 3 files, no contract change (signature, return
+> meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
+> platform build run. Anything larger stops until the maintainers agree. Rules:
+> root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+
 Own the Windows Deck (ADR 0024): its Win32 window, D3D11 video decode and
 presentation, input capture, audio, clipboard, display facts, and the
 optional Arcen USB component (`usb/`). Windows 11 x64 and Windows 10 x64

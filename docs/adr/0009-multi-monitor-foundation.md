@@ -7,6 +7,8 @@ documentation; no product rollout or behaviour change yet. Amended
 for encoder-capacity/admission gating, by the measured encoder-admission
 contract in `shared/media/src/encoder_admission.rs`; see "Amendment
 (2026-08-10)" below. No public Rust API changed as part of the amendment.
+Amended 2026-12-06: a disclosed closest fit replaces "never
+silently serve a subset"; see "Amendment (2026-12-06)" below.
 
 ## Context
 
@@ -28,7 +30,8 @@ any current product can yet stream more than one monitor.
   monitors. There is no subset picker or manual reorder in the first release.
 - Admission is **atomic**. Arcen either proves and serves the full requested
   topology or fails Match My Layout with a reconnect path. It must never
-  silently serve a subset.
+  silently serve a subset. *(Amended 2026-12-06: a closest fit the Deck is
+  told about may be served; see "Amendment (2026-12-06)".)*
 - The topology is **fixed for the attachment**. Local display add/remove,
   rearrangement, rotation, or scale changes require reconnect.
 - Deck multi-monitor presentation remains **native fullscreen per display** and
@@ -298,6 +301,65 @@ Recorded with Wayland multi-monitor (Linux headless Wayland sessions).
    instead of replacing the desktop; a refused transaction keeps the live
    outputs and the topology is refused whole, never served as a subset.
    Hosts whose outputs are fixed keep replacing the desktop.
+
+## Amendment (2026-12-06): a disclosed closest fit
+
+*Accepted 2026-12-06 (#626, #638).*
+
+Recorded for Match My Layout being negotiated once in shared code (#626).
+It replaces "It must never silently serve a subset" with a rule that keeps
+the point of that sentence, nothing served silently, and allows a served
+layout that differs from the request when the Deck is told.
+
+1. **Exact first, on every attachment.** A Pier tries the Deck's whole
+   current layout (1..=4 monitors) on every new attachment, whatever an
+   earlier attachment was served.
+2. **A closest fit only when the Deck is told.** When the exact layout
+   cannot be served, a Pier may serve the closest layout it can prove: the
+   Deck's primary and as many of its other monitors as are safe, each at
+   the nearest mode its output offers. A fit may leave Deck monitors out.
+   Among layouts that serve equally well, the Deck's roster order decides
+   which monitors are kept. Before the first region frame the applied
+   `multi_monitor_v1` sidecar names every served monitor with its real
+   size, place and rotation, and the Deck's existing per-display note
+   (`served_layout`) tells the user which monitors were left out or
+   changed. That note is enough: the user is not asked to accept the fit.
+   A fit the Deck is not told about is not allowed.
+3. **The chosen layout is atomic.** Admission stays two-phase. The fit is
+   chosen before anything is committed and is then proved whole: every
+   chosen monitor gets its capture, encoder, region input and applied
+   descriptor, or none does. Workers that survived a failed exact attempt
+   are never published as a fit. After a failed exact attempt a Pier tries
+   exactly one alternative candidate, and only after it has verified a
+   clean rollback, within the attachment's deadline.
+4. **The primary is required; refuse only when nothing safe can be
+   served.** A layout without the Deck's primary is never served. A
+   valid, authorised request is refused only when no layout that contains
+   the Deck's primary can be served. The refusal keeps its precise reason
+   (nothing attached, outputs unreadable, no valid geometry, a safety
+   constraint) and the Deck's Primary Display Only action. A Deck that
+   sent no request is "not requested", never refused.
+5. **What a fit never covers.** A request the offer does not allow, an
+   unknown carrier, a broken identity, a privacy or HDR proof that failed,
+   or a request that was not authorised is refused, not fitted.
+6. **A streamed sign-in surface gets one display.** Wherever a Pier
+   streams its sign-in surface (today the macOS login window and a locked
+   macOS session), the Deck's primary is served on the existing display
+   and the other monitors are omitted and named. That is not the
+   desktop's layout: the desktop that follows the sign-in is a new
+   attachment and gets a fresh decision under 1–4.
+7. **A resume keeps exactly its layout.** A transport resume is bound to
+   exactly the layout its grant was bound to (ADR 0025 §13). A Deck whose
+   layout changed, including a change only to monitors a fit left out,
+   signs in afresh and gets a fresh decision.
+8. **Strict smoke stays exact.** The Deck's smoke contract keeps failing a
+   fitted layout by default; only an explicit `--accept-host-layout` run
+   accepts it.
+
+The decision is shared (`arcen_outputs::admission`); each Pier supplies the
+facts its operating system gives it and executes the chosen layout. Hold,
+restore and safe-primary recovery stay as in
+[Display lifecycle](../architecture/display-lifecycle.md).
 
 ## Out of scope for this tranche
 

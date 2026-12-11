@@ -107,6 +107,22 @@ impl FrameQueue {
         if !refine.is_empty() {
             ledger.carry.push(seq, refine);
         }
+        // The carry refused a record or could not keep its bound: an
+        // invalidation is lost, so the generation starts over. A full
+        // control mailbox leaves the reset owed, offered again with the
+        // next access unit until capenc takes it (or a barrier makes it
+        // moot).
+        if ledger.carry.take_reset_request()
+            && !self
+                .idr
+                .request_refine(arcen_media::capenc_control::CapencControlCommand::RefineReset)
+        {
+            ledger.carry.reset_not_delivered();
+            tracing::debug!(
+                target: target::MEDIA,
+                "refinement reset not delivered yet; offered again with the next frame"
+            );
+        }
         (SeqFrame { seq, bytes: data }, ledger)
     }
 
@@ -492,6 +508,66 @@ mod tests {
             (1..=frames as u32).chain(std::iter::once(999)).collect();
         assert_eq!(seen, expected);
         assert!(q.frames_dropped() > 0, "the test must have dropped frames");
+    }
+
+    /// R1-08: a record the carry cannot use costs the generation, and the
+    /// queue asks capenc for a new one instead of passing later fences.
+    #[tokio::test]
+    async fn a_refinement_record_that_does_not_decode_asks_capenc_to_start_over() {
+        use arcen_protocol::refine::{BlockRuns, RefineFence, RefineScope};
+        let (idr, mut control, _slot) =
+            crate::media::capenc::test_support::fake_canvas_idr_with_control(8);
+        let q = FrameQueue::new(idr);
+        let mut fence = RefineFence {
+            scope: RefineScope {
+                monitor_id: 1,
+                topology_generation: 1,
+                stream_epoch: 1,
+                generation: std::num::NonZeroU32::new(5).unwrap(),
+            },
+            fence: 1,
+            block_count: 1000,
+            invalidated: BlockRuns::from_sorted_indices([3, 9]),
+        }
+        .encode();
+        fence.truncate(fence.len() - 2);
+        q.enqueue_classified(vec![1], false, false, vec![fence]);
+        let dequeued = q.dequeue_refined().await.expect("frame");
+        assert!(dequeued.refine.is_empty());
+        assert!(matches!(
+            control.try_recv(),
+            Ok(crate::media::capenc::StdinCmd::Refine(
+                arcen_media::capenc_control::CapencControlCommand::RefineReset
+            ))
+        ));
+    }
+
+    /// R1-08 review: capenc's control mailbox is shared and bounded. A reset
+    /// it could not take stays owed and is offered with the next frame,
+    /// and is delivered exactly once.
+    #[tokio::test]
+    async fn a_refinement_reset_the_mailbox_could_not_take_is_delivered_later_once() {
+        use crate::media::capenc::StdinCmd;
+        use arcen_media::capenc_control::CapencControlCommand;
+        let (idr, mut control, _slot) =
+            crate::media::capenc::test_support::fake_canvas_idr_with_control(1);
+        let q = FrameQueue::new(idr.clone());
+        // Another command fills the mailbox.
+        assert!(idr.request_refine(CapencControlCommand::RefinePause));
+        q.enqueue_classified(vec![1], false, false, vec![vec![0xEE, 1, 2]]);
+        assert!(matches!(
+            control.try_recv(),
+            Ok(StdinCmd::Refine(CapencControlCommand::RefinePause))
+        ));
+        assert!(control.try_recv().is_err(), "the reset did not fit");
+        // The next frame, with no refinement record of its own, offers it.
+        q.enqueue_classified(vec![2], false, false, Vec::new());
+        assert!(matches!(
+            control.try_recv(),
+            Ok(StdinCmd::Refine(CapencControlCommand::RefineReset))
+        ));
+        q.enqueue_classified(vec![3], false, false, Vec::new());
+        assert!(control.try_recv().is_err(), "delivered exactly once");
     }
 
     #[tokio::test]

@@ -497,16 +497,134 @@ pub struct StartedMonitorPipeline {
     pub qp_map: arcen_media::video::QpMapPolicy,
 }
 
+/// Spawns one resolved monitor pipeline and waits up to 10 s for its
+/// startup IDR: the set's own start and a single monitor's replacement
+/// (#685) start a worker the same way.
+async fn spawn_monitor_pipeline(
+    pipeline: ResolvedMonitorPipeline,
+) -> Result<MonitorPipeline<CapencPipelineHandle>, CapencStartError> {
+    let session_monitor_id = pipeline.session_monitor_id;
+    let selector = pipeline.selector;
+    let qp_map = pipeline.config.qp_map;
+    let (capenc, frames, plan) = Capenc::spawn(pipeline.config).await?;
+    let initial_frame =
+        tokio::time::timeout(std::time::Duration::from_secs(10), frames.pop_startup())
+            .await
+            .map_err(|_| {
+                CapencStartError::Fatal(
+                    "capenc produced no startup IDR within 10 seconds".to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                CapencStartError::Fatal(
+                    "capenc frame queue closed before the startup IDR".to_string(),
+                )
+            })?;
+    if !initial_frame.keyframe {
+        let mut capenc = capenc;
+        capenc.shutdown().await;
+        return Err(CapencStartError::Fatal(
+            "capenc startup frame was not an IDR".to_string(),
+        ));
+    }
+    Ok(MonitorPipeline {
+        session_monitor_id,
+        selector,
+        handle: CapencPipelineHandle {
+            capenc,
+            frames,
+            initial_frame,
+            plan,
+            qp_map,
+        },
+    })
+}
+
+/// What one monitor pipeline is bound to, for the shared restart rule
+/// (`arcen_media::video::MonitorRestarts`, #685): the DXGI output and the
+/// `\\.\DISPLAYn` name its stable binding resolved to, its adapter LUID
+/// packed, and what its plan encodes. A replacement resolved from the same
+/// spec must come up equal, or it is refused.
+#[must_use]
+pub fn monitor_binding(
+    selector: &CaptureSelector,
+    plan: &ResolvedMediaPlan,
+) -> arcen_media::video::MonitorBinding {
+    arcen_media::video::MonitorBinding {
+        output_ordinal: selector.global_index,
+        connector: Some(selector.device_name.clone()),
+        adapter: Some(packed_adapter_luid(selector.adapter_luid)),
+        backend: plan.backend,
+        codec: plan.video.codec,
+        width: plan.width,
+        height: plan.height,
+    }
+}
+
+/// An adapter LUID as one number: the high part above the low part.
+#[must_use]
+pub fn packed_adapter_luid(luid: AdapterLuid) -> u64 {
+    (u64::from(luid.high_part as u32) << 32) | u64::from(luid.low_part)
+}
+
+/// Starts a replacement for one monitor's pipeline from the spec it was
+/// started with (#685): its stable binding re-resolved against
+/// `fresh_inventory`, the worker started as the set's own start does. The
+/// caller checks the replacement's [`monitor_binding`] with the shared
+/// `MonitorRestarts` before serving any of its frames, and shuts it down
+/// when refused.
+///
+/// # Errors
+///
+/// [`MultiCapencStartError::ResolveFailed`] when the binding no longer
+/// resolves to exactly one output, and
+/// [`MultiCapencStartError::PipelineStartFailed`] when the worker does not
+/// start or gives no startup IDR.
+pub async fn start_replacement(
+    spec: &MonitorPipelineSpec,
+    fresh_inventory: &PhysicalOutputInventory,
+    template: &MonitorPipelineTemplate,
+) -> Result<StartedMonitorPipeline, MultiCapencStartError> {
+    let resolved = resolve_pipeline_specs(std::slice::from_ref(spec), fresh_inventory, template)?
+        .pop()
+        .ok_or(MultiCapencStartError::InvalidConfig(
+            MultiCapencConfigError::EmptyPlan,
+        ))?;
+    let selector = resolved.selector.clone();
+    let pipeline = spawn_monitor_pipeline(resolved).await.map_err(|source| {
+        MultiCapencStartError::PipelineStartFailed {
+            session_monitor_id: spec.session_monitor_id,
+            adapter_luid: selector.adapter_luid,
+            target_id: selector.target_id,
+            global_index: selector.global_index,
+            failure_index: 0,
+            source,
+            rollback_failures: Vec::new(),
+        }
+    })?;
+    Ok(StartedMonitorPipeline {
+        session_monitor_id: pipeline.session_monitor_id,
+        selector: pipeline.selector,
+        capenc: pipeline.handle.capenc,
+        frames: pipeline.handle.frames,
+        initial_frame: pipeline.handle.initial_frame,
+        plan: pipeline.handle.plan,
+        qp_map: pipeline.handle.qp_map,
+    })
+}
+
 /// Supervises one `capenc` worker per applied monitor for one session.
 ///
 /// Construction is atomic and concurrent (see
 /// [`arcen_outputs::start_all_concurrently_or_rollback`]); once built, every
-/// pipeline in [`Self::routes`] is independently running and READY. A single
-/// monitor's transient failure must restart on the *same* output/backend
-/// binding it already started with — see [`decide_restart`] — never a hidden
-/// backend switch or subset restart; a full session-wide failure must
-/// instead call [`Self::shutdown`] and restart every pipeline from a fresh
-/// [`MultiCapencSupervisor::start`].
+/// pipeline in [`Self::routes`] is independently running and READY. When one
+/// monitor's engine exits, the session restarts that monitor alone on the
+/// spec it started with ([`start_replacement`]), as the shared
+/// `arcen_media::video::MonitorRestarts` decides (#685): the same output,
+/// adapter and encoding ([`monitor_binding`]), its lane resumed from the
+/// replacement's IDR. When the shared budget is spent every monitor ends
+/// together. Never a hidden backend switch or a subset of monitors kept
+/// running.
 pub struct MultiCapencSupervisor {
     generation: TopologyGeneration,
     pipelines: Vec<MonitorPipeline<CapencPipelineHandle>>,
@@ -547,51 +665,14 @@ impl MultiCapencSupervisor {
         let pipelines = start_all_concurrently_or_rollback(
             resolved,
             |pipeline| {
-                let session_monitor_id = pipeline.session_monitor_id;
-                let selector = pipeline.selector;
                 let error_context = (
-                    session_monitor_id,
-                    selector.adapter_luid,
-                    selector.target_id,
-                    selector.global_index,
+                    pipeline.session_monitor_id,
+                    pipeline.selector.adapter_luid,
+                    pipeline.selector.target_id,
+                    pipeline.selector.global_index,
                 );
                 async move {
-                    let result = async {
-                        let qp_map = pipeline.config.qp_map;
-                        let (capenc, frames, plan) = Capenc::spawn(pipeline.config).await?;
-                        let initial_frame = tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            frames.pop_startup(),
-                        )
-                        .await
-                        .map_err(|_| {
-                            CapencStartError::Fatal(
-                                "capenc produced no startup IDR within 10 seconds".to_string(),
-                            )
-                        })?
-                        .ok_or_else(|| {
-                            CapencStartError::Fatal(
-                                "capenc frame queue closed before the startup IDR".to_string(),
-                            )
-                        })?;
-                        if !initial_frame.keyframe {
-                            return Err(CapencStartError::Fatal(
-                                "capenc startup frame was not an IDR".to_string(),
-                            ));
-                        }
-                        Ok(MonitorPipeline {
-                            session_monitor_id,
-                            selector,
-                            handle: CapencPipelineHandle {
-                                capenc,
-                                frames,
-                                initial_frame,
-                                plan,
-                                qp_map,
-                            },
-                        })
-                    }
-                    .await;
+                    let result = spawn_monitor_pipeline(pipeline).await;
                     result.map_err(|source| {
                         (
                             error_context.0,
@@ -724,52 +805,6 @@ impl MultiCapencSupervisor {
         for pipeline in &mut self.pipelines {
             pipeline.handle.capenc.shutdown().await;
         }
-    }
-}
-
-/// Bounded decision for whether a single monitor pipeline that just failed
-/// should retry on the same output/backend binding it already started with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestartDecision {
-    /// Retry on the same backend/output binding. `attempt` is the 1-based
-    /// attempt number about to be made.
-    RetrySameBackend { attempt: u32 },
-    /// The bounded retry budget for this pipeline is exhausted; the caller
-    /// must fail the pipeline (and, per this tranche's atomic-session
-    /// contract, tear down the whole session rather than attempt a partial
-    /// subset restart).
-    ExhaustedGiveUp,
-    /// `pipeline_generation` no longer matches the session's current
-    /// [`TopologyGeneration`] (a newer topology has since committed); this
-    /// failure belongs to a superseded pipeline and must be ignored rather
-    /// than acted on.
-    StaleGeneration,
-}
-
-/// Maximum same-backend restart attempts a single monitor pipeline may make
-/// before this decision gives up on it.
-pub const MAX_SAME_BACKEND_RESTART_ATTEMPTS: u32 = 3;
-
-/// Decides whether a monitor pipeline that just failed should retry on the
-/// same backend, give up (bounded attempts exhausted), or be ignored as
-/// stale (its generation no longer matches the session's current one).
-///
-/// Pure and total: never panics, always returns a decision.
-#[must_use]
-pub fn decide_restart(
-    current_generation: TopologyGeneration,
-    pipeline_generation: TopologyGeneration,
-    previous_attempts: u32,
-) -> RestartDecision {
-    if pipeline_generation != current_generation {
-        return RestartDecision::StaleGeneration;
-    }
-    if previous_attempts < MAX_SAME_BACKEND_RESTART_ATTEMPTS {
-        RestartDecision::RetrySameBackend {
-            attempt: previous_attempts + 1,
-        }
-    } else {
-        RestartDecision::ExhaustedGiveUp
     }
 }
 
@@ -1136,6 +1171,82 @@ mod tests {
         assert_eq!(resolved[0].config.bit_depth, BitDepth::Eight);
         assert_eq!(resolved[0].config.color_range, ColorRange::Full);
         assert_eq!(resolved[0].config.color_matrix, ColorMatrix::Bt709);
+    }
+
+    #[test]
+    fn a_replacement_on_a_re_enumerated_output_is_refused_by_the_shared_restart_rule() {
+        use arcen_media::video::{
+            BindingMismatch, EncoderBackend, MonitorPipelineEnded, MonitorRestartDecision,
+            MonitorRestarts, ReplacementRefused,
+        };
+        let media = |width, height| ResolvedMediaPlan {
+            backend: EncoderBackend::NativeNvenc,
+            video: arcen_media::VideoConfiguration {
+                codec: arcen_media::VideoCodec::H264,
+                chroma: arcen_media::ChromaSubsampling::Yuv420,
+                bit_depth: BitDepth::Eight,
+                range: ColorRange::Limited,
+                matrix: ColorMatrix::Bt709,
+                primaries: arcen_media::ColorPrimaries::Bt709,
+                transfer: arcen_media::TransferCharacteristics::Bt709,
+            },
+            width,
+            height,
+            fps: 60,
+            cursor_mode: CursorMode::Local,
+            cursor_in_video: false,
+            codecs: arcen_media::CodecSet::from_slice(&[arcen_media::VideoCodec::H264]),
+            chroma: arcen_media::ChromaSet::from_slice(&[arcen_media::ChromaSubsampling::Yuv420]),
+            bit_depths: EncoderBackend::NativeNvenc.contract().bit_depths,
+            ranges: EncoderBackend::NativeNvenc.contract().ranges,
+        };
+        let plan = plan(2);
+        let specs = build_pipeline_specs(&plan).expect("specs");
+        let started =
+            resolve_pipeline_specs(&specs, &fresh_inventory(&plan), &template()).expect("resolved");
+        let binding = |pipeline: &ResolvedMonitorPipeline| {
+            monitor_binding(
+                &pipeline.selector,
+                &media(pipeline.config.width, pipeline.config.height),
+            )
+        };
+        let mut restarts = MonitorRestarts::new(
+            generation(1),
+            started
+                .iter()
+                .map(|pipeline| (pipeline.session_monitor_id, binding(pipeline))),
+        );
+        let monitor = started[1].session_monitor_id;
+        let MonitorRestartDecision::Restart { run, .. } = restarts.on_pipeline_ended(
+            MonitorPipelineEnded {
+                monitor,
+                generation: generation(1),
+                run: 0,
+            },
+            std::time::Duration::ZERO,
+        ) else {
+            panic!("the first end restarts the monitor");
+        };
+        let moved = resolve_pipeline_specs(
+            &specs[1..],
+            &fresh_inventory_with_global_indices(&plan, |target_id| target_id + 4),
+            &template(),
+        )
+        .expect("resolved");
+        assert_eq!(
+            restarts.check_replacement(monitor, run, &binding(&moved[0])),
+            Err(ReplacementRefused::Rebound(BindingMismatch::OutputOrdinal))
+        );
+        let same = resolve_pipeline_specs(&specs[1..], &fresh_inventory(&plan), &template())
+            .expect("resolved");
+        assert_eq!(
+            restarts.check_replacement(monitor, run, &binding(&same[0])),
+            Ok(())
+        );
+        assert_eq!(
+            binding(&same[0]).adapter,
+            Some(packed_adapter_luid(specs[1].adapter_luid))
+        );
     }
 
     #[test]
@@ -1507,35 +1618,6 @@ mod tests {
             *shutdowns.lock().expect("lock"),
             vec![2, 1, 0],
             "rollback continues after stop failures"
-        );
-    }
-
-    #[test]
-    fn decide_restart_retries_up_to_the_bound_then_gives_up() {
-        let current = generation(1);
-        assert_eq!(
-            decide_restart(current, current, 0),
-            RestartDecision::RetrySameBackend { attempt: 1 }
-        );
-        assert_eq!(
-            decide_restart(current, current, MAX_SAME_BACKEND_RESTART_ATTEMPTS - 1),
-            RestartDecision::RetrySameBackend {
-                attempt: MAX_SAME_BACKEND_RESTART_ATTEMPTS
-            }
-        );
-        assert_eq!(
-            decide_restart(current, current, MAX_SAME_BACKEND_RESTART_ATTEMPTS),
-            RestartDecision::ExhaustedGiveUp
-        );
-    }
-
-    #[test]
-    fn decide_restart_ignores_a_stale_generation_regardless_of_attempt_count() {
-        let current = generation(2);
-        let stale = generation(1);
-        assert_eq!(
-            decide_restart(current, stale, 0),
-            RestartDecision::StaleGeneration
         );
     }
 

@@ -165,7 +165,13 @@ mod native {
             // the result follows the create rule and is released on drop.
             let string =
                 unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8) };
-            (!string.is_null()).then_some(Self(string))
+            // Not `then_some`: an eager `Self(null)` would be dropped, and
+            // CFRelease(NULL) aborts the process.
+            if string.is_null() {
+                None
+            } else {
+                Some(Self(string))
+            }
         }
     }
 
@@ -261,6 +267,19 @@ mod native {
         let lock: extern "C" fn() -> i32 = unsafe { std::mem::transmute(address) };
         let _ = lock();
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::CfString;
+
+        /// Bytes that are not UTF-8 make no string, and nothing is released
+        /// (night review N-10).
+        #[test]
+        fn a_string_that_cannot_be_made_is_never_released() {
+            assert!(CfString::new(c"\xff\xfe").is_none());
+            assert!(CfString::new(c"CGSSessionScreenIsLocked").is_some());
+        }
     }
 }
 

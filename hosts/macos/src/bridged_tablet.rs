@@ -327,6 +327,23 @@ pub const CONSOLE_POLL: Duration = Duration::from_millis(100);
 /// Traffic re-reads it too, at most this often: no report reaches a device
 /// more than this long after the console changed hands.
 pub const CONSOLE_RECHECK: Duration = Duration::from_millis(20);
+/// How long a HID child's console watch waits to tell its session before
+/// it exits.
+pub(crate) const REVOKE_NOTICE: Duration = Duration::from_millis(250);
+
+/// Runs `notify` on a thread of its own and waits at most `grace` for it.
+/// Returns whether it finished. A notice that blocks is left behind, so
+/// the caller goes on whatever the reader does.
+pub(crate) fn notify_within(grace: Duration, notify: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("arcen-hid-revoke-notice".to_owned())
+        .spawn(move || {
+            notify();
+            let _ = done.send(());
+        });
+    spawned.is_ok() && finished.recv_timeout(grace).is_ok()
+}
 
 /// The account whose desktop must be on the console for its bridged devices
 /// to exist (ADR 0022 §6). `IOHIDUserDevice`s are system-wide: after a Fast
@@ -335,13 +352,19 @@ pub const CONSOLE_RECHECK: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsoleWatch {
     uid: u32,
+    /// The login window's devices: admitted only while it holds the
+    /// console.
+    login_window: bool,
 }
 
 impl ConsoleWatch {
     /// The account `uid`.
     #[must_use]
     pub const fn for_uid(uid: u32) -> Self {
-        Self { uid }
+        Self {
+            uid,
+            login_window: false,
+        }
     }
 
     /// The account this process runs as: an agent serves its own account.
@@ -350,7 +373,30 @@ impl ConsoleWatch {
         // SAFETY: `getuid` has no preconditions and cannot fail.
         #[allow(unsafe_code)]
         let uid = unsafe { libc::getuid() };
-        Self { uid }
+        Self::for_uid(uid)
+    }
+
+    /// The login window's keyboard and pointer: admitted only while the
+    /// login window holds the console.
+    #[must_use]
+    pub const fn for_login_window() -> Self {
+        Self {
+            uid: 0,
+            login_window: true,
+        }
+    }
+
+    /// The virtual keyboard and pointer child's (#777): its account's
+    /// desktop, or, run as root by the login window's agent, the login
+    /// window.
+    #[must_use]
+    pub fn for_keyboard_of_this_process() -> Self {
+        let watch = Self::for_this_process();
+        if watch.uid == 0 {
+            Self::for_login_window()
+        } else {
+            watch
+        }
     }
 
     /// Whether the devices may exist while `holder` holds the console.
@@ -364,8 +410,9 @@ impl ConsoleWatch {
     ) -> Result<(), &'static str> {
         use arcen_session::agent_relay::ConsoleHolder;
         match holder {
-            ConsoleHolder::User(uid) if uid == self.uid => Ok(()),
+            ConsoleHolder::User(uid) if uid == self.uid && !self.login_window => Ok(()),
             ConsoleHolder::User(_) => Err(CONSOLE_TO_OTHER_USER),
+            ConsoleHolder::LoginWindow if self.login_window => Ok(()),
             ConsoleHolder::LoginWindow => Err(CONSOLE_TO_LOGIN_WINDOW),
         }
     }
@@ -508,6 +555,8 @@ impl SessionTablet {
                 program.map(Path::to_path_buf),
                 tablet.is_some(),
                 fresh_generation,
+                watch,
+                holder,
             ),
             ending: None,
             ending_generation: None,
@@ -653,7 +702,7 @@ impl SessionTablet {
                         ..SessionOutput::default()
                     }
                 }
-                Err(reason) => self.end(&reason, true),
+                Err(reason) => self.ended_unasked(&reason),
             }
         }
         #[cfg(not(feature = "native-tablet"))]
@@ -770,10 +819,18 @@ impl SessionTablet {
                     Ok(()) => SessionOutput::default(),
                     Err(reason) => self.revoke(reason),
                 },
-                Woke::Forwarded(usb) => SessionOutput {
-                    usb,
-                    ..SessionOutput::default()
-                },
+                // A forwarded child that saw the console leave first ended
+                // its devices as the console's loss; the tablet goes too.
+                Woke::Forwarded(usb) => {
+                    let mut output = match self.console.check(false) {
+                        Err(reason) if self.attachment.is_some() => self.revoke(reason),
+                        _ => SessionOutput::default(),
+                    };
+                    let mut usb = usb;
+                    usb.append(&mut output.usb);
+                    output.usb = usb;
+                    output
+                }
                 Woke::Ending => {
                     self.ending = None;
                     SessionOutput::default()
@@ -791,7 +848,9 @@ impl SessionTablet {
                         ..SessionOutput::default()
                     }
                 }
-                Woke::Step(Ok(TabletStep::Ended(reason)) | Err(reason)) => self.end(&reason, true),
+                Woke::Step(Ok(TabletStep::Ended(reason)) | Err(reason)) => {
+                    self.ended_unasked(&reason)
+                }
             }
         }
         #[cfg(not(feature = "native-tablet"))]
@@ -819,6 +878,20 @@ impl SessionTablet {
         usb.append(&mut output.usb);
         output.usb = usb;
         output
+    }
+
+    /// Ends an attachment that stopped on its own (its device owner refused
+    /// or went away, or a step failed). The console is read first: the
+    /// device owner watches it too and may see it leave this account before
+    /// this session does (#712 R5-08). That is [`Self::revoke`], with no pen
+    /// release on a desktop that is no longer this session's; anything else
+    /// is the attachment's failure.
+    #[cfg(feature = "native-tablet")]
+    fn ended_unasked(&mut self, reason: &str) -> SessionOutput {
+        match self.console.check(true) {
+            Err(console) => self.revoke(console),
+            Ok(()) => self.end(reason, true),
+        }
     }
 
     /// Ends the attachment. `release` lifts a pen this host read itself and
@@ -1326,6 +1399,20 @@ mod tests {
         TabletModeMsg, TabletModeResultMsg, UsbHardDeviceMsg, UsbHidReportDescriptorMsg,
     };
 
+    /// A notice that blocks — a session that stopped reading — does not
+    /// hold a HID child's console watch back from exiting.
+    #[test]
+    fn a_blocked_revoke_notice_does_not_hold_the_exit() {
+        assert!(notify_within(Duration::from_secs(5), || {}));
+
+        let (_writer, stalled) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        assert!(!notify_within(Duration::from_millis(50), move || {
+            let _ = stalled.recv();
+        }));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     fn intuos5() -> UsbHardDeviceMsg {
         UsbHardDeviceMsg {
             vendor_id: 0x056a,
@@ -1507,6 +1594,13 @@ mod tests {
             watch.check(ConsoleHolder::LoginWindow),
             Err(CONSOLE_TO_LOGIN_WINDOW)
         );
+        // The login window's keyboard and pointer, the root agent's: only
+        // while the login window holds the console (#777).
+        let login = ConsoleWatch::for_login_window();
+        assert_eq!(login.check(ConsoleHolder::LoginWindow), Ok(()));
+        for holder in [ConsoleHolder::User(0), ConsoleHolder::User(501)] {
+            assert_eq!(login.check(holder), Err(CONSOLE_TO_OTHER_USER));
+        }
         for reason in [CONSOLE_TO_OTHER_USER, CONSOLE_TO_LOGIN_WINDOW] {
             assert!(
                 reason.len() + "Native tablet (USB bridged) ended: ".len()
@@ -1713,6 +1807,141 @@ mod tests {
         assert!(!session.is_active());
         assert!(refused.frames.is_empty());
         assert!(String::from(notice(&refused).reason).contains(CONSOLE_TO_LOGIN_WINDOW));
+    }
+
+    /// A session reading a generic pen itself, with the pen in proximity
+    /// (the last pen event), for the account `holder` reads as 501's.
+    #[cfg(feature = "native-tablet")]
+    fn generic_pen_in_range(
+        holder: fn() -> arcen_session::agent_relay::ConsoleHolder,
+    ) -> SessionTablet {
+        use arcen_usb_bridge::descriptor_fixtures::XP_PEN_STYLE_COMPOSITE;
+        use arcen_usb_bridge::{
+            GENERIC_PEN_IN, GenericPenTablet, SyntheticDevice, UrbSubmission, UsbExporter,
+        };
+        let (device, handle) =
+            SyntheticDevice::emulate(GenericPenTablet::with_descriptor(XP_PEN_STYLE_COMPOSITE))
+                .unwrap();
+        let exporter = UsbExporter::new(Box::new(device))
+            .map_err(|(r, _)| r)
+            .unwrap();
+        let facts = exporter.facts();
+        let claim = UsbHardDeviceMsg {
+            vendor_id: facts.snapshot.id.vendor_id,
+            product_id: facts.snapshot.id.product_id,
+            bcd_device: facts.snapshot.id.bcd_device,
+            device_class: facts.snapshot.device_class,
+            speed: facts.speed,
+            hid_report_descriptors: facts
+                .report_descriptors
+                .iter()
+                .map(|r| UsbHidReportDescriptorMsg::new(r.interface, &r.descriptor))
+                .collect(),
+            serial_number: None,
+        };
+        let (mut session, first) = SessionTablet::start_with(
+            Some(authorize(Some(&claim)).unwrap()),
+            &requested_native(true),
+            &crate::forwarded_devices::ForwardingTerms::default(),
+            Some(Path::new("/nonexistent/arcen-pier-macos")),
+            ConsoleWatch::for_uid(501),
+            holder,
+        );
+        // In range, not touching.
+        let mut in_range = vec![7, 0b1_0000];
+        in_range.extend_from_slice(&10_000_u16.to_le_bytes());
+        in_range.extend_from_slice(&12_500_u16.to_le_bytes());
+        in_range.extend_from_slice(&[0, 0, 0, 0]);
+        let mut frames = first.frames;
+        let mut pushed = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            for frame in std::mem::take(&mut frames) {
+                if frame.first() == Some(&(arcen_protocol::FrameType::UsbBridgeUrbSubmit as u8)) {
+                    let (header, payload) = arcen_protocol::decode_usb_urb_submit(&frame).unwrap();
+                    exporter
+                        .submit(
+                            UrbSubmission {
+                                generation: header.generation,
+                                urb_id: header.urb_id,
+                                endpoint: header.endpoint,
+                                transfer_kind: header.transfer_kind,
+                                timeout_ms: header.timeout_ms,
+                                declared_length: header.declared_length,
+                                setup: header.setup,
+                            },
+                            payload,
+                        )
+                        .unwrap();
+                }
+            }
+            if !pushed && handle.held_on(GENERIC_PEN_IN) > 0 {
+                handle.push_report_to(GENERIC_PEN_IN, in_range.clone());
+                pushed = true;
+            }
+            if let Ok(Some(done)) = exporter.next_completion_within(Duration::from_millis(20)) {
+                let frame = arcen_protocol::encode_usb_urb_complete(
+                    arcen_protocol::UsbUrbCompletionHeader {
+                        generation: done.generation,
+                        urb_id: done.urb_id,
+                        status: done.status,
+                        actual_length: u32::try_from(done.data.len()).unwrap(),
+                    },
+                    &done.data,
+                )
+                .unwrap();
+                let output = session.on_deck_frame(&frame);
+                frames.extend(output.frames);
+                if output.pens.iter().any(|pen| pen.in_proximity) {
+                    return session;
+                }
+            }
+        }
+        panic!("the pen never came into range");
+    }
+
+    /// The device owner watches the console too and may stop before this
+    /// session saw the switch. Its stop is then the console's loss: the
+    /// Deck is told the console left, and the pen in range is not released
+    /// on a desktop that is no longer this session's (#712 R5-08). With the
+    /// console still here, it is the attachment's own failure, and the pen
+    /// is released.
+    #[cfg(feature = "native-tablet")]
+    #[tokio::test]
+    async fn a_device_owner_that_saw_the_console_leave_ends_the_tablet_as_the_console_did() {
+        use arcen_session::agent_relay::ConsoleHolder;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static HOLDER: AtomicU32 = AtomicU32::new(501);
+        fn holder() -> ConsoleHolder {
+            ConsoleHolder::User(HOLDER.load(Ordering::SeqCst))
+        }
+        let reason = |output: &SessionOutput| -> String {
+            let result: TabletModeResultMsg =
+                serde_json::from_str(output.notice.as_deref().expect("a tablet_mode_result"))
+                    .unwrap();
+            String::from(result.reason)
+        };
+
+        HOLDER.store(501, Ordering::SeqCst);
+        let mut session = generic_pen_in_range(holder);
+        HOLDER.store(502, Ordering::SeqCst);
+        let ended = session.ended_unasked("the device owner exited");
+        assert!(!session.is_active());
+        assert!(reason(&ended).contains(CONSOLE_TO_OTHER_USER));
+        assert!(
+            ended.pens.is_empty(),
+            "no pen release after the console left"
+        );
+
+        HOLDER.store(501, Ordering::SeqCst);
+        let mut session = generic_pen_in_range(holder);
+        let ended = session.ended_unasked("the device owner exited");
+        assert!(reason(&ended).contains("the device owner exited"));
+        assert!(
+            ended.pens.iter().any(|pen| !pen.in_proximity),
+            "the attachment's own failure releases the pen: {:?}",
+            ended.pens
+        );
     }
 
     fn generic(vendor_id: u16, descriptor: &[u8]) -> UsbHardDeviceMsg {

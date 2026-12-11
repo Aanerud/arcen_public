@@ -2500,6 +2500,16 @@ mod dynamic {
                     "NVAPI EDID payload exceeds {NV_EDID_DATA_SIZE} bytes"
                 ));
             }
+            // The session agent runs unelevated and NvAPI_GPU_SetEDID needs
+            // an administrator: the broker writes for it (#765).
+            if let Some(result) = crate::nvapi_broker::write_edid_through_broker(
+                mapping.display_id,
+                mapping.output_id,
+                mapping.adapter_luid,
+                bytes,
+            ) {
+                return result;
+            }
             let mut edid = NvEdid::default();
             edid.size = bytes.len() as u32;
             edid.data[..bytes.len()].copy_from_slice(bytes);

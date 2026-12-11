@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use arcen_protocol::lanes::{lane_for_session_text, LaneRole, SessionRecord};
 use arcen_protocol::messages::{
-    AudioStreamReason, ClipboardTransferFailedMsg, ClipboardTransferFailure,
+    AudioStreamReason, ClipboardTransferFailedMsg, ClipboardTransferFailure, PierMicrophoneStop,
     CLIPBOARD_TRANSFER_FAILED,
 };
 use arcen_telemetry::CorrelationId;
@@ -31,12 +31,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, trace, warn};
 
 use super::{
-    lock_recover, media, request_full_frame_idr, resume_refresh_interval, send_microphone_failure,
+    lock_recover, media, request_full_frame_idr, resume_refresh_interval, send_microphone_stop,
     send_successor_auth_result_or_drain, send_ws_with_timeout, AudioControl, AudioQueue,
     ClipboardWriterQueue, ControlSender, IdrRequester, MicrophoneFrameDecision,
-    MicrophoneIngestOutcome, MicrophoneIngressRejection, MicrophoneIngressValidator,
-    MicrophoneStatsTracker, PierInput, ResumeRefreshContext, SessionEndReason, VideoSource,
-    WriterControl, AUDIO, INPUT, NET, SESSION,
+    MicrophoneIngestOutcome, MicrophonePreflight, MicrophoneStatsTracker, PierInput,
+    PreflightRejection, ResumeRefreshContext, SessionEndReason, VideoSource, WriterControl, AUDIO,
+    INPUT, NET, SESSION,
 };
 use crate::session::resume::{message_bytes, record_to_message};
 
@@ -191,10 +191,10 @@ where
             } => {
                 let Some(refresh) = refresh.as_ref() else { continue };
                 let registry = refresh.session_registry.resume();
-                let grant = match registry.refresh_grant(&refresh.active_session_id) {
+                let grant = match registry.refresh_grant(&refresh.registration) {
                     Ok(grant) => grant,
                     Err(_) => {
-                        if let Err(error) = registry.begin_drain(&refresh.active_session_id) {
+                        if let Err(error) = registry.begin_drain(&refresh.registration) {
                             tracing::error!(
                                 target: SESSION,
                                 ?error,
@@ -212,7 +212,7 @@ where
                     false,
                     write_timeout,
                     registry,
-                    &refresh.active_session_id,
+                    &refresh.registration,
                 ).await {
                     return SessionEndReason::ResumeAuthorityFailure;
                 }
@@ -1039,7 +1039,7 @@ fn flush_cursor_image(slot: &LaneSenderSlot, outbox: &mut arcen_input::cursor::C
 /// synchronous updates, never across an await.
 pub(super) struct MicrophoneIngressState {
     pub(super) frames: Option<crate::microphone_input::MicrophoneFrameSender>,
-    pub(super) ingress: Option<MicrophoneIngressValidator>,
+    pub(super) ingress: Option<MicrophonePreflight>,
     /// The negotiated stream ended; later helper events are ignored.
     pub(super) terminated: bool,
     order_warning: crate::microphone_input::RateLimitedMicrophoneWarning,
@@ -1051,7 +1051,7 @@ pub(super) struct MicrophoneIngressState {
 impl MicrophoneIngressState {
     pub(super) fn new(
         frames: Option<crate::microphone_input::MicrophoneFrameSender>,
-        ingress: Option<MicrophoneIngressValidator>,
+        ingress: Option<MicrophonePreflight>,
     ) -> Self {
         Self {
             frames,
@@ -1073,15 +1073,15 @@ impl MicrophoneIngressState {
     }
 }
 
-/// Validates one microphone frame and hands it to the helper. Returns
-/// whether the Deck must be told the stream failed.
+/// Validates one microphone frame and hands it to the helper. Returns why
+/// the microphone stopped, when the Deck must be told.
 fn ingest_microphone_frame(
     state: &mut MicrophoneIngressState,
     bytes: Vec<u8>,
     stats: &Mutex<MicrophoneStatsTracker>,
     sid: &CorrelationId,
     generation: u32,
-) -> bool {
+) -> Option<PierMicrophoneStop> {
     lock_recover(stats).record_received(bytes.len());
     let wire_bytes = bytes.len();
     let (Some(frames), Some(ingress)) = (state.frames.as_ref(), state.ingress.as_mut()) else {
@@ -1096,17 +1096,17 @@ fn ingest_microphone_frame(
                 "unauthorized microphone frame dropped"
             );
         }
-        return false;
+        return None;
     };
-    match ingress.validate(&bytes) {
+    match ingress.check(&bytes) {
         Ok(()) => match frames.try_send(bytes) {
             Ok(()) => {
                 lock_recover(stats).record_ingest(MicrophoneIngestOutcome::Accepted, wire_bytes);
-                false
+                None
             }
             Err(crate::microphone_input::MicrophoneSendError::Full) => {
                 lock_recover(stats).record_transport_backpressure_drop();
-                false
+                None
             }
             Err(crate::microphone_input::MicrophoneSendError::Closed) => {
                 lock_recover(stats).record_backend_underrun();
@@ -1120,7 +1120,7 @@ fn ingest_microphone_frame(
                     reason = "ipc_closed",
                     "microphone helper IPC closed"
                 );
-                true
+                Some(PierMicrophoneStop::Helper)
             }
         },
         Err(rejection) => {
@@ -1128,21 +1128,21 @@ fn ingest_microphone_frame(
             {
                 let mut stats = lock_recover(stats);
                 match rejection {
-                    MicrophoneIngressRejection::Sequence(MicrophoneFrameDecision::Duplicate) => {
+                    PreflightRejection::Sequence(MicrophoneFrameDecision::Duplicate) => {
                         stats.record_ingest(MicrophoneIngestOutcome::DroppedDuplicate, 0);
                     }
-                    MicrophoneIngressRejection::Sequence(MicrophoneFrameDecision::Late) => {
+                    PreflightRejection::Sequence(MicrophoneFrameDecision::Late) => {
                         stats.record_ingest(MicrophoneIngestOutcome::DroppedLate, 0);
                     }
-                    MicrophoneIngressRejection::Sequence(
-                        MicrophoneFrameDecision::WrongGeneration,
-                    ) => stats.record_ingest(MicrophoneIngestOutcome::DroppedWrongGeneration, 0),
-                    MicrophoneIngressRejection::Sequence(
-                        MicrophoneFrameDecision::Discontinuity,
-                    ) => stats.record_ingest(MicrophoneIngestOutcome::RejectedDiscontinuity, 0),
-                    MicrophoneIngressRejection::Malformed
-                    | MicrophoneIngressRejection::Codec
-                    | MicrophoneIngressRejection::Sequence(
+                    PreflightRejection::Sequence(MicrophoneFrameDecision::WrongGeneration) => {
+                        stats.record_ingest(MicrophoneIngestOutcome::DroppedWrongGeneration, 0)
+                    }
+                    PreflightRejection::Sequence(MicrophoneFrameDecision::Discontinuity) => {
+                        stats.record_ingest(MicrophoneIngestOutcome::RejectedDiscontinuity, 0)
+                    }
+                    PreflightRejection::Malformed
+                    | PreflightRejection::Codec
+                    | PreflightRejection::Sequence(
                         MicrophoneFrameDecision::First
                         | MicrophoneFrameDecision::OnTime
                         | MicrophoneFrameDecision::Gap { .. },
@@ -1150,9 +1150,9 @@ fn ingest_microphone_frame(
                 }
             }
             let warning = match rejection {
-                MicrophoneIngressRejection::Malformed => &mut state.protocol_warning,
-                MicrophoneIngressRejection::Codec => &mut state.codec_warning,
-                MicrophoneIngressRejection::Sequence(_) => &mut state.order_warning,
+                PreflightRejection::Malformed => &mut state.protocol_warning,
+                PreflightRejection::Codec => &mut state.codec_warning,
+                PreflightRejection::Sequence(_) => &mut state.order_warning,
             };
             if let Some(suppressed) = warning.observe() {
                 warn!(
@@ -1173,7 +1173,7 @@ fn ingest_microphone_frame(
                     "microphone ordering discontinuity terminated the negotiated stream"
                 );
             }
-            terminate_stream
+            terminate_stream.then_some(PierMicrophoneStop::Discontinuity)
         }
     }
 }
@@ -1199,15 +1199,17 @@ pub(super) async fn microphone_lane_worker(
             }
             Ok(PeerLaneEvent::Lost { .. }) => {}
             Ok(PeerLaneEvent::Frame(frame)) => {
-                let report = ingest_microphone_frame(
+                let stopped = ingest_microphone_frame(
                     &mut lock_recover(&state),
                     frame.to_vec(),
                     &stats,
                     &sid,
                     generation,
                 );
-                if report && !send_microphone_failure(&control, generation).await {
-                    return SessionEndReason::WriterEnded;
+                if let Some(stop) = stopped {
+                    if !send_microphone_stop(&control, stop).await {
+                        return SessionEndReason::WriterEnded;
+                    }
                 }
             }
             Err(LaneTerminal::Disabled(_)) => {
@@ -1223,7 +1225,8 @@ pub(super) async fn microphone_lane_worker(
                     active
                 };
                 if report {
-                    let _ = send_microphone_failure(&control, generation).await;
+                    let _ =
+                        send_microphone_stop(&control, PierMicrophoneStop::LaneUnavailable).await;
                 }
                 return std::future::pending().await;
             }
@@ -1339,9 +1342,25 @@ mod tests {
     async fn a_clipboard_transfer_the_bulk_lane_cannot_take_is_abandoned_visibly() {
         let clipboard = ClipboardWriterQueue::new();
         assert!(clipboard.enqueue(
-            crate::clipboard::ClipboardItem::new(
+            crate::clipboard::ClipboardItem::checked(
+                arcen_media::clipboard::ClipboardNegotiation::resolve(
+                    arcen_media::clipboard::ClipboardPolicy::new(
+                        arcen_media::clipboard::ClipboardDirection::Both,
+                        arcen_media::clipboard::ClipboardContent::All,
+                        arcen_media::clipboard::HARD_MAX_CLIPBOARD_BYTES,
+                    )
+                    .unwrap(),
+                    true,
+                    arcen_media::clipboard::ClipboardRequest {
+                        protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
+                        text: arcen_media::clipboard::ClipboardDirections::both(),
+                        image: arcen_media::clipboard::ClipboardDirections::both(),
+                    },
+                )
+                .unwrap(),
+                arcen_media::clipboard::ClipboardFlow::HostToClient,
                 3,
-                arcen_protocol::messages::ClipboardContentKind::TextUtf8,
+                arcen_media::clipboard::ClipboardKind::TextUtf8,
                 vec![b'x'; 3 * arcen_protocol::CHUNK_BYTES],
                 false,
             )

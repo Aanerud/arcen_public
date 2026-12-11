@@ -2,7 +2,9 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! The pen ("Tablet support"): `WM_POINTER` messages of `PT_PEN` pointers,
 //! every coalesced sample from `GetPointerPenInfoHistory`, oldest first,
-//! through the shared Windows Ink mapper to the typed pen wire.
+//! read into the shared `WindowsInkSample` and turned into the wire by the
+//! pen path every Deck shares (`arcen_input::deck_pen::DeckPen`, then
+//! `arcen_deck_core::input::pen_path` in the session's input, ED-0001).
 //!
 //! A pen message is answered here, so the default procedure never turns it
 //! into mouse messages: while the pen is in range it owns the pointer, as on
@@ -14,10 +16,10 @@
 //! switch set to Middle Click) arrives as a mouse message and is routed by
 //! `arcen_input::deck_pen::route_mouse_while_pen` ([`Pen::mouse_message`]).
 
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arcen_input::deck_pen::{
-    ImageRect, PenMouseRoute, WindowsInkMapper, WindowsInkSample, route_mouse_while_pen,
+    DeckPen, ImageRect, PenClock, PenMouseRoute, WindowsInkSample, route_mouse_while_pen,
 };
 use arcen_input::pen_buttons::PenButtonMap;
 use arcen_input::{LowLatencyMetadata, PenEvent};
@@ -41,9 +43,8 @@ const MAX_HISTORY: u32 = 64;
 /// The session window's pen.
 #[derive(Debug, Default)]
 pub(super) struct Pen {
-    mapper: WindowsInkMapper,
-    sequence: u64,
-    last: (f64, f64),
+    mapper: DeckPen,
+    clock: PenClock,
     /// Level 3 button edges of what was sent, from the first event on.
     button_edges: Option<arcen_observability::usb_forward::PenButtonLog>,
 }
@@ -55,7 +56,6 @@ impl Pen {
         msg: u32,
         wparam: WPARAM,
         image: ImageRect,
-        epoch: Instant,
         mut emit: impl FnMut(PenEvent),
     ) -> Option<LRESULT> {
         if !matches!(
@@ -79,7 +79,7 @@ impl Pen {
         // A pen used this run is present (Tablet Monitor, diagnostics).
         crate::platform::pen::note_pen_observed();
         if matches!(msg, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED) {
-            if let Some(event) = self.leave(epoch) {
+            if let Some(event) = self.leave() {
                 emit(event);
             }
             return Some(LRESULT(0));
@@ -99,9 +99,8 @@ impl Pen {
                 tilt_x: info.tiltX,
                 tilt_y: info.tiltY,
             };
-            let metadata = self.metadata(epoch);
-            if let Some(event) = self.mapper.on_sample(sample, image, metadata) {
-                self.last = (event.x, event.y);
+            let metadata = self.metadata();
+            if let Some(event) = self.mapper.on_sample(sample.deck_sample(), image, metadata) {
                 self.note_buttons(&event);
                 emit(event);
             }
@@ -123,7 +122,6 @@ impl Pen {
     pub(super) fn mouse_message(
         &mut self,
         msg: u32,
-        epoch: Instant,
         mut emit: impl FnMut(PenEvent),
     ) -> Option<LRESULT> {
         if !self.mapper.in_proximity() {
@@ -133,7 +131,7 @@ impl Pen {
             PenMouseRoute::Mouse => None,
             PenMouseRoute::Drop => Some(LRESULT(0)),
             PenMouseRoute::PenClick(click, pressed) => {
-                let metadata = self.metadata(epoch);
+                let metadata = self.metadata();
                 if let Some(event) = self.mapper.on_driver_click(click, pressed, metadata) {
                     tracing::debug!(
                         target: arcen_deck_core::log_target::INPUT,
@@ -153,15 +151,14 @@ impl Pen {
     /// Whether the pen holds a click its tablet driver performed: its
     /// release must reach the pen wherever the pointer is.
     pub(super) const fn holds_driver_click(&self) -> bool {
-        use arcen_input::pen_buttons::DriverClick;
-        self.mapper.driver_held(DriverClick::Right) || self.mapper.driver_held(DriverClick::Middle)
+        self.mapper.holds_driver_click()
     }
 
     /// The pen left (or the window lost it): a clean leave, if one was in
     /// range.
-    pub(super) fn leave(&mut self, epoch: Instant) -> Option<PenEvent> {
-        let metadata = self.metadata(epoch);
-        let event = self.mapper.leave_at(self.last.0, self.last.1, metadata)?;
+    pub(super) fn leave(&mut self) -> Option<PenEvent> {
+        let metadata = self.metadata();
+        let event = self.mapper.leave(metadata)?;
         self.note_buttons(&event);
         Some(event)
     }
@@ -181,11 +178,17 @@ impl Pen {
             );
     }
 
-    fn metadata(&mut self, epoch: Instant) -> LowLatencyMetadata {
-        self.sequence = self.sequence.wrapping_add(1);
+    /// The sample's time on the shared clock; the session's input sets its
+    /// sequence and `coalescable` as it sends it.
+    fn metadata(&mut self) -> LowLatencyMetadata {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+            .unwrap_or_default();
         LowLatencyMetadata {
-            sequence: self.sequence,
-            timestamp_ns: u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            sequence: 0,
+            timestamp_ns: self.clock.stamp(now, 0),
             coalescable: false,
         }
     }

@@ -91,8 +91,6 @@ mod linux_policy;
 // NvFBC has no ten-bit buffer format (see `linux::nvfbc`'s own constants) --
 // so the ten-bit NVENC path needs this module too, not just the software
 // encoder it was originally written for.
-#[cfg(all(feature = "nvenc", target_os = "linux"))]
-mod conversion_pool;
 #[cfg(all(any(feature = "software-h264", feature = "nvenc"), target_os = "linux"))]
 mod linux_x11;
 #[cfg(all(feature = "nvenc", target_os = "linux"))]

@@ -254,6 +254,50 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual([f for f in report.failures if "clones" in f], [])
         self.assertTrue(any("down from 12 to 0" in note for note in report.notes))
 
+    def test_a_failing_clone_names_its_largest_file_pairs(self):
+        self.tree.write("hosts/linux/src/a.rs", f"fn a() {{\n{BLOCK}}}\n")
+        self.tree.write("hosts/windows/src/a.rs", f"fn b() {{\n{BLOCK}}}\n")
+        self.assertFailure(
+            "Largest file pairs: hosts/linux/src/a.rs ~ hosts/windows/src/a.rs (12)",
+            self.tree.check().failures,
+        )
+
+    def test_a_clone_baseline_edit_may_only_lower_ceilings_without_a_reason(self):
+        pair = "hosts/linux | hosts/windows"
+        base = {"window": 12, "pairs": {pair: 40, "hosts/linux | packaging": 18}}
+
+        def edit(head):
+            report = Report()
+            ledger.check_clone_baseline_edit(base, head, report)
+            return report.failures
+
+        self.assertEqual(edit({"window": 12, "pairs": {pair: 30, "hosts/linux | packaging": 18}}), [])
+        self.assertFailure(f"raises {pair} from 40 to 52", edit({"window": 12, "pairs": {pair: 52}}))
+        self.assertFailure("raises hosts/windows | hosts/macos from 0 to 12",
+                           edit({"window": 12, "pairs": {pair: 40, "hosts/windows | hosts/macos": 12}}))
+        self.assertFailure("widens the window from 12 to 14", edit({"window": 14, "pairs": base["pairs"]}))
+        # A reviewed raise names the exact new value and a reason; a stale
+        # reason for another value does not cover a later raise.
+        reviewed = {"window": 12, "pairs": {pair: 52}, "raised": {pair: {"to": 52, "reason": "imports"}}}
+        self.assertEqual(edit(reviewed), [])
+        stale = {"window": 12, "pairs": {pair: 60}, "raised": {pair: {"to": 52, "reason": "imports"}}}
+        self.assertFailure(f"raises {pair} from 40 to 60", edit(stale))
+        unexplained = {"window": 12, "pairs": {pair: 52}, "raised": {pair: {"to": 52, "reason": " "}}}
+        self.assertFailure(f"raises {pair} from 40 to 52", edit(unexplained))
+
+    def test_the_writer_keeps_only_a_reviewed_raise_that_still_matches(self):
+        self.tree.write("hosts/linux/src/a.rs", f"fn a() {{\n{BLOCK}}}\n")
+        self.tree.write("hosts/windows/src/a.rs", f"fn b() {{\n{BLOCK}}}\n")
+        self.tree.write(
+            ledger.CLONE_BASELINE_PATH,
+            'window = 12\n[pairs]\n[raised]\n"hosts/linux | hosts/windows" = { to = 12, reason = "kept" }\n'
+            '"hosts/linux | hosts/macos" = { to = 5, reason = "gone" }\n',
+        )
+        self.tree.check(write_clones=True)
+        written = ledger.read_clone_baseline(self.tree.root)
+        self.assertEqual(written["pairs"], {"hosts/linux | hosts/windows": 12})
+        self.assertEqual(written["raised"], {"hosts/linux | hosts/windows": {"to": 12, "reason": "kept"}})
+
     def test_a_stale_document_fails(self):
         self.tree.write(ledger.LEDGER_PATH, LEDGER.replace("Only Linux sends", "Linux alone sends"))
         self.assertFailure("platform-differences.md is stale", self.tree.check().failures)

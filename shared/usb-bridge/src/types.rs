@@ -126,6 +126,11 @@ pub enum UrbStatus {
     Disconnected,
     Protocol,
     Io,
+    /// The Pier's lane relay could not hand the submit to the Deck, so the
+    /// device never saw it (#718 R1-06). A Pier settles its own URB with
+    /// it; it says nothing about the device, so an owner retries it without
+    /// counting it as a device error. A Deck has no reason to send it.
+    Undelivered,
 }
 
 /// Standard eight-byte USB setup packet.

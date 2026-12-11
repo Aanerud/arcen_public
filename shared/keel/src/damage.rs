@@ -379,8 +379,27 @@ impl<'a> DamageMap<'a> {
         }
     }
 
-    fn row_is_dirty(self, block_row: usize) -> bool {
+    pub(crate) fn row_is_dirty(self, block_row: usize) -> bool {
         row_is_dirty(self.grid, self.bits, block_row)
+    }
+
+    /// The number of dirty blocks, a word at a time; bits past the last
+    /// block are not counted.
+    pub(crate) fn dirty_block_count(self) -> usize {
+        let count = self.grid.block_count();
+        let full_words = count / WORD_BITS;
+        let dirty = self
+            .bits
+            .iter()
+            .take(full_words)
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>();
+        let tail = count % WORD_BITS;
+        let tail_dirty = match self.bits.get(full_words) {
+            Some(&word) if tail != 0 => (word & ((1u64 << tail) - 1)).count_ones() as usize,
+            _ => 0,
+        };
+        dirty + tail_dirty
     }
 }
 
@@ -394,12 +413,22 @@ impl Iterator for DirtyBlocks<'_> {
     type Item = usize;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.next_index < self.map.grid.block_count() {
-            let index = self.next_index;
-            self.next_index += 1;
-            if self.map.is_dirty(index) {
-                return Some(index);
+        let count = self.map.grid.block_count();
+        while self.next_index < count {
+            let word_index = self.next_index / WORD_BITS;
+            let word = *self.map.bits.get(word_index)?;
+            let remaining = word & (u64::MAX << (self.next_index % WORD_BITS));
+            if remaining == 0 {
+                self.next_index = (word_index + 1) * WORD_BITS;
+                continue;
             }
+            let index = word_index * WORD_BITS + remaining.trailing_zeros() as usize;
+            if index >= count {
+                self.next_index = count;
+                return None;
+            }
+            self.next_index = index + 1;
+            return Some(index);
         }
         None
     }

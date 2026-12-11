@@ -53,6 +53,21 @@ pub fn read() -> Result<DisplayTruth, String> {
     }
 }
 
+/// The pixel size of `display_id`'s current mode, `None` when it has none
+/// (offline, or not read on this OS).
+#[must_use]
+pub fn mode_pixels(display_id: u32) -> Option<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        native::mode(display_id).0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display_id;
+        None
+    }
+}
+
 /// The identity of a display from its vendor, model and serial numbers;
 /// `occurrence` tells apart identical displays that report no serial.
 #[must_use]
@@ -353,7 +368,7 @@ mod native {
         }
     }
 
-    fn mode(display_id: u32) -> (Option<(u32, u32)>, f64) {
+    pub(super) fn mode(display_id: u32) -> (Option<(u32, u32)>, f64) {
         // SAFETY: returns a retained mode or null; released below.
         let mode = unsafe { CGDisplayCopyDisplayMode(display_id) };
         if mode.is_null() {

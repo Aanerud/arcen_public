@@ -21,7 +21,7 @@ use zeroize::Zeroize;
 pub const CLIPBOARD_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Completed, validated-by-framing clipboard bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CompletedClipboardData {
     pub sequence: u64,
     pub kind: ClipboardContentKind,
@@ -37,13 +37,24 @@ impl CompletedClipboardData {
     }
 }
 
+impl core::fmt::Debug for CompletedClipboardData {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("CompletedClipboardData")
+            .field("sequence", &self.sequence)
+            .field("kind", &self.kind)
+            .field("bytes", &self.bytes.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 impl Drop for CompletedClipboardData {
     fn drop(&mut self) {
         self.bytes.zeroize();
     }
 }
 
-#[derive(Debug)]
 struct InFlight {
     sequence: u64,
     kind: ClipboardContentKind,
@@ -51,6 +62,19 @@ struct InFlight {
     truncated: bool,
     bytes: Vec<u8>,
     last_progress: Instant,
+}
+
+impl core::fmt::Debug for InFlight {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("InFlight")
+            .field("sequence", &self.sequence)
+            .field("kind", &self.kind)
+            .field("total_size", &self.total_size)
+            .field("received", &self.bytes.len())
+            .field("truncated", &self.truncated)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InFlight {
@@ -312,6 +336,49 @@ impl Error for ClipboardReassemblyError {}
 mod tests {
     use super::*;
 
+    #[test]
+    fn no_clipboard_type_prints_its_payload() {
+        // A clipboard routinely holds a password; `{:?}` in a log line must
+        // show metadata only.
+        let secret = b"correct horse battery staple".to_vec();
+        let transfer =
+            ClipboardTransfer::new(5, ClipboardContentKind::TextUtf8, secret.clone()).unwrap();
+        let mut cursor = transfer.clone().into_cursor();
+        let offer = cursor.next_message().unwrap().unwrap();
+        let chunk = cursor.next_message().unwrap().unwrap();
+        let mut reassembler = ClipboardReassembler::new(1024).unwrap();
+        let ClipboardWireMessage::Offer(offer_msg) = &offer else {
+            panic!("offer first");
+        };
+        reassembler.begin(offer_msg.clone()).unwrap();
+        let ClipboardWireMessage::Chunk(frame) = &chunk else {
+            panic!("then a chunk");
+        };
+        let (header, payload) = crate::wire::decode_clipboard_chunk(frame).unwrap();
+        // Part of the chunk, so the reassembler holds bytes in flight.
+        let mut partial = header;
+        partial.total_size = u32::try_from(secret.len() + 1).unwrap();
+        let mut in_flight = ClipboardReassembler::new(1024).unwrap();
+        in_flight
+            .begin(ClipboardDataMsg::new(
+                6,
+                ClipboardContentKind::TextUtf8,
+                partial.total_size,
+                false,
+            ))
+            .unwrap();
+        partial.sequence = 6;
+        assert!(in_flight.push(partial, payload).unwrap().is_none());
+        let completed = reassembler.push(header, payload).unwrap().unwrap();
+        let printed = format!(
+            "{transfer:?} {cursor:?} {offer:?} {chunk:?} {completed:?} {in_flight:?} {transfer:#?}"
+        );
+        assert!(!printed.contains("horse"), "{printed}");
+        // Nor the bytes as numbers: 'c', 'o', 'r', 'r'.
+        assert!(!printed.contains("99, 111, 114"), "{printed}");
+        assert!(printed.contains("bytes: 28"), "{printed}");
+    }
+
     fn offer(sequence: u64, size: u32) -> ClipboardDataMsg {
         ClipboardDataMsg::new(sequence, ClipboardContentKind::TextUtf8, size, false)
     }
@@ -470,12 +537,26 @@ mod tests {
 /// point: the offer's `total_size` and the chunk offsets have to agree, and a
 /// host that builds them separately from the code that checks them is how they
 /// stop agreeing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClipboardTransfer {
     sequence: u64,
     kind: ClipboardContentKind,
     bytes: Vec<u8>,
     truncated: bool,
+}
+
+/// Metadata only: a clipboard routinely holds a password, and a `{:?}` in a
+/// log line must not print it.
+impl core::fmt::Debug for ClipboardTransfer {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ClipboardTransfer")
+            .field("sequence", &self.sequence)
+            .field("kind", &self.kind)
+            .field("bytes", &self.bytes.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 impl Drop for ClipboardTransfer {
@@ -495,7 +576,7 @@ impl Drop for ClipboardTransfer {
 /// here would drag a websocket dependency into the protocol crate. Each caller
 /// maps these two cases onto its own send path, which is the only part of this
 /// that is genuinely theirs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ClipboardWireMessage {
     /// The offer that announces the transfer. Must be sent first.
     Offer(ClipboardDataMsg),
@@ -511,11 +592,34 @@ pub enum ClipboardWireMessage {
 /// any transfer whose offsets are not contiguous and increasing, so those
 /// copies were four chances to disagree with the one reassembler that has to
 /// accept all of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClipboardCursor {
     transfer: ClipboardTransfer,
     offer_sent: bool,
     offset: usize,
+}
+
+impl core::fmt::Debug for ClipboardWireMessage {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Offer(offer) => formatter.debug_tuple("Offer").field(offer).finish(),
+            Self::Chunk(frame) => formatter
+                .debug_struct("Chunk")
+                .field("bytes", &frame.len())
+                .finish(),
+        }
+    }
+}
+
+impl core::fmt::Debug for ClipboardCursor {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ClipboardCursor")
+            .field("transfer", &self.transfer)
+            .field("offer_sent", &self.offer_sent)
+            .field("offset", &self.offset)
+            .finish()
+    }
 }
 
 impl ClipboardCursor {

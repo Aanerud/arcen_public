@@ -7,7 +7,7 @@
 //! example `unconfined_u:unconfined_r:unconfined_t:s0`, because PAM expects
 //! the next `execve` to be the user's session. The launcher is not that: once
 //! the PAM session is open it still runs its own root helpers (`loginctl`,
-//! `busctl`, Xorg, `xauth`) before the session user's first process. Left in
+//! `busctl`, Xorg) before the session user's first process. Left in
 //! place, the exec context makes every one of those `execve`s a domain
 //! transition into the user's context, which a launcher running as a systemd
 //! service (`unconfined_service_t`) is not allowed to make.

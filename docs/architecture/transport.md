@@ -290,9 +290,10 @@ reaches a lane Pier, both end with the shared mismatch message.
   an input flood cannot hold microphone or audio behind strictly prioritised
   bytes; and `lane_transport_config` (Pier grants 4 bidi / 2 uni, Deck 0 / 3)
   keeps the 1 MiB stream window small enough that every stalled lane together
-  uses at most half of the 16 MiB connection window. The Pier still runs
-  `keep_send_window_interactive`; lanes share congestion control, so a real
-  network outage still interrupts every lane.
+  uses at most half of the 16 MiB connection window. Both endpoints still
+  run `keep_send_window_interactive`, bound to the lane runtime's lifetime
+  (`LaneConnection::keep_send_window_interactive`); lanes share congestion
+  control, so a real network outage still interrupts every lane.
 - The queue sizes (`LaneQueueBounds::for_role`), starvation bounds and the
   64 KiB / 100 ms interactive burst threshold are provisional until qualified
   on real networks.
@@ -332,8 +333,13 @@ Each product is a thin adapter over one shared layer:
   exactly one lane; a message received on another lane is dropped (control,
   bulk) or fails that lane (input).
 - Setup: `connect_session_lanes` (Deck) and `accept_session_lanes` (Pier)
-  start the runtime, run `keep_send_window_interactive` on **both** endpoints
-  and open or accept the control lane. The Pier sends `lane_attachment`
+  start the runtime, open or accept the control lane and then run
+  `keep_send_window_interactive` on **both** endpoints for as long as the
+  lanes live, so it never holds a connection open on its own. A Pier setup
+  that ends without a control lane (the admission deadline passed, the
+  setup was cancelled, or the attachment ended) closes the connection with
+  code 0 and `ADMISSION_DEADLINE_CLOSE_REASON`; a mismatch refusal closes it
+  with the version-mismatch code after telling the Deck why. The Pier sends `lane_attachment`
   (`grant_attachment`, process-monotonic attachment generation, fresh random
   binding) before `server_hello`; the Deck authorizes with
   `accept_attachment`. Each resume is a new connection and a new attachment.
@@ -383,7 +389,12 @@ Each product is a thin adapter over one shared layer:
   (`LaneSender::delivered`, `SendStream::stopped`), wait until the peer
   finished its own control lane or closed, then end the attachment and close
   with `SESSION_CLOSED_CLOSE_CODE` (`0x41524C03`, "session closed"). Both
-  sides may do this at once without waiting on each other. A reader whose
+  sides may do this at once without waiting on each other. The wait is
+  bounded in number and in bytes too: at most `SESSION_LINGER_CAPACITY` (64)
+  such closes run at once per process, and a dropped socket past that
+  closes in order at once; the peer's remaining control records are
+  discarded undecoded, and after `SESSION_LINGER_DISCARD_BYTES` (1 MiB) the
+  close stops waiting. A reader whose
   connection closed still hands out what QUIC received before the close,
   and the socket's stream ends cleanly (`None`) after an orderly peer close
   (`closed_in_order`), so a refusal (`auth_result`, a close reason) reaches
@@ -1037,7 +1048,9 @@ The following must not be inferred from the direct carrier or advanced-adapter
 tests:
 
 - **No datagram product optimization.** Sessions run on the reliable lane
-  streams above; no product sends QUIC datagrams. The advanced adapter's
+  streams above; no product sends QUIC datagrams, and the lane carrier
+  (`lane_transport_config`) neither advertises nor buffers DATAGRAM frames,
+  so a peer cannot fill a receive queue nothing reads. The advanced adapter's
   independent streams and datagrams are not product traffic, and the
   direct-monitor stream foundation above is an unselected, unwired building
   block, not a shipped Carrier B.

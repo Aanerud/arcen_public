@@ -51,12 +51,13 @@ use crate::session::launcher::{
     unlock_logind_session_id, AuthenticatedLauncher, LauncherConfig, LauncherError,
 };
 use crate::session::lifecycle::{
-    HeldDisplayResources, LifecycleError, SessionLease, SessionRegistry,
+    HeldDisplayResources, LifecycleError, RetiringCapture, SessionLease, SessionRegistry,
 };
 use crate::session::monitor_mux::{MonitorMux, VideoSource};
 use crate::session::multi_monitor;
 use crate::session::resume::{
-    self, DirectSessionSocket, OwnerCommand, ResumeBindings, TopologyBinding,
+    self, DirectSessionSocket, LinuxResumeRegistry, OwnerCommand, OwnerMailbox, Registration,
+    ResumeBindings, TopologyBinding,
 };
 use crate::session::timezone::validate_zoneinfo_timezone;
 use crate::session_admission::{
@@ -67,50 +68,52 @@ use arcen_identity::{
     ActiveHostSessionId, DisclaimerAcceptance, HostIdentity, LogindSessionId, NativePrincipal,
     PreparedDisclaimer,
 };
-use arcen_input::{
-    mutual_capability, negotiate_tablet_mode, CapabilityAvailability as InputCapabilityTruth,
-    InputSequenceTracker, TabletMode as InputTabletMode,
-};
+use arcen_input::InputSequenceTracker;
+use arcen_media::audio::microphone_ingress::{MicrophonePreflight, PreflightRejection};
 use arcen_media::audio::{
-    AudioPolicy, ConfiguredAudioPolicy, MicrophoneFrameDecision, MicrophoneFrameOrder,
-    MicrophoneIngestOutcome, MicrophonePolicy, MicrophoneStats, MicrophoneStatsTracker,
-    ResolvedAudioStream, MICROPHONE_STATS_INTERVAL,
+    AudioPolicy, ConfiguredAudioPolicy, MicrophoneFrameDecision, MicrophoneIngestOutcome,
+    MicrophonePolicy, MicrophoneStats, MicrophoneStatsTracker, ResolvedAudioStream,
+    MICROPHONE_STATS_INTERVAL,
 };
+use arcen_media::clipboard::check::{Admitted, Checked, ClipboardChecker};
+use arcen_media::clipboard::relay::{admit_size, ItemError};
 use arcen_media::clipboard::{ClipboardFlow, ClipboardKind};
 use arcen_media::video::{
-    color_contract_is_servable, resolve_client_color_request_with_matrix_caps, ClientColorRequest,
-    ColorCeiling, ColorMatrixCapabilities, EncoderBackend, EncoderRequest,
+    color_contract_is_servable, resolve_quality_colour, ColorCeiling, EncoderBackend,
+    EncoderRequest, QualityColourPreference,
 };
 use arcen_media::SessionMonitorId;
+#[cfg(test)]
+use arcen_media::{BitDepth, ColorMatrix, ColorRange};
 use arcen_media::{
-    BitDepth, ChromaSubsampling, ColorMatrix, ColorPrimaries, ColorRange, EncodeIntent,
-    TransferCharacteristics, VideoCodec, VideoConfiguration,
+    ChromaSubsampling, ColorPrimaries, EncodeIntent, TransferCharacteristics, VideoCodec,
+    VideoConfiguration,
 };
 use arcen_protocol::messages::{
-    msg_type, supports_region_input_v1, supports_text_commit_v1, AuthRequest, AuthResponse,
-    AuthResult, ClientHelloMsg, ClipboardDataMsg, CursorMode, CursorModeReason,
-    CursorModeResultMsg, DisplayUpdateMsg, DisplayUpdateResultMsg, GestureMagnifyMsg,
-    HealthPingMsg, HealthPongMsg, InputCapabilityAvailability, KeyEventMsg, KeyResetModifiersMsg,
-    MicrophoneStreamStopMsg, MouseButtonMsg, MouseMoveMsg, MouseMoveRelativeMsg, MouseScrollMsg,
-    PenEventMsg, QualitySettings, RegionInputValidationError, RegionPenEventMsg,
-    RegionPointerButtonMsg, RegionPointerEnterMsg, RegionPointerLeaveMsg, RegionPointerMotionMsg,
-    RegionPointerScrollMsg, RequestFullFrameMsg, ResumeErrorCode, SequencedInput,
-    ServerMultiMonitorMsg, TabletModeCapabilitiesMsg, TabletModeMsg, TabletModeReason,
-    TabletModeResultMsg, TextCommitMsg, AUTH_METHOD_RESUME, AUTH_REQUEST, AUTH_RESULT,
-    CLIENT_HELLO, CLIPBOARD_DATA, DISPLAY_UPDATE, GESTURE_MAGNIFY, GESTURE_ROTATE,
+    msg_type, supports_region_input_v1, supports_text_commit_v1, AuthMultiMonitorOfferMsg,
+    AuthRequest, AuthResponse, AuthResult, ClientHelloMsg, ClipboardDataMsg, CursorMode,
+    CursorModeReason, CursorModeResultMsg, DisplayUpdateMsg, DisplayUpdateResultMsg,
+    GestureMagnifyMsg, HealthPingMsg, HealthPongMsg, InputCapabilityAvailability, KeyEventMsg,
+    KeyResetModifiersMsg, MicrophoneStreamStopMsg, MouseButtonMsg, MouseMoveMsg,
+    MouseMoveRelativeMsg, MouseScrollMsg, PenEventMsg, QualitySettings, RegionInputValidationError,
+    RegionPenEventMsg, RegionPointerButtonMsg, RegionPointerEnterMsg, RegionPointerLeaveMsg,
+    RegionPointerMotionMsg, RegionPointerScrollMsg, RequestFullFrameMsg, ResumeErrorCode,
+    SequencedInput, ServerMultiMonitorMsg, TabletModeCapabilitiesMsg, TabletModeMsg,
+    TabletModeReason, TabletModeResultMsg, TextCommitMsg, AUTH_METHOD_RESUME, AUTH_REQUEST,
+    AUTH_RESULT, CLIENT_HELLO, CLIPBOARD_DATA, DISPLAY_UPDATE, GESTURE_MAGNIFY, GESTURE_ROTATE,
     GESTURE_SMART_ZOOM, GESTURE_SWIPE, HEALTH_PING, HEALTH_PONG, KEY_RESET_MODIFIERS,
     MICROPHONE_STREAM_STOP, MOUSE_MOVE_RELATIVE, MOUSE_SCROLL, PEN_EVENT,
     REGION_INPUT_PROTOCOL_VERSION, REGION_PEN_EVENT, REGION_POINTER_BUTTON, REGION_POINTER_ENTER,
     REGION_POINTER_LEAVE, REGION_POINTER_MOTION, REGION_POINTER_SCROLL, REQUEST_FULL_FRAME,
     TEXT_COMMIT,
 };
-use arcen_protocol::{decode_clipboard_chunk, decode_microphone_frame, AudioCodec, FrameType};
+use arcen_protocol::{decode_clipboard_chunk, AudioCodec, FrameType};
 use arcen_session::auth_throttle::{AttemptOutcome, HostAuthThrottle, THROTTLED_MESSAGE};
 use arcen_session::credential_check::{CheckFailure, SIGN_IN_SERVICE_UNAVAILABLE};
 use arcen_session::direct_reconnect::{
-    created_desktop_after, CreatedDesktopAfterEnd, CreatedDesktopDeparture, DirectReconnect,
-    MonotonicMillis, ReconnectEvent, ReconnectPolicy, ReconnectState, ResumeHoldEnd,
-    TerminalAttachmentEnd,
+    created_desktop_after, handshake_disclaimer, CreatedDesktopAfterEnd, CreatedDesktopDeparture,
+    DirectReconnect, MonotonicMillis, ReconnectEvent, ReconnectPolicy, ReconnectState,
+    ResumeHoldEnd, TerminalAttachmentEnd, FRESH_SIGN_IN_WITHOUT_DISCLAIMER_REFUSAL,
 };
 use arcen_session::restore_lease::IanaTimeZone;
 use arcen_session::session_admission::{
@@ -155,59 +158,6 @@ fn next_microphone_generation() -> Result<u32, String> {
         }
     }
     Err("OS randomness repeatedly produced a zero microphone generation".to_string())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MicrophoneIngressRejection {
-    Malformed,
-    Codec,
-    Sequence(MicrophoneFrameDecision),
-}
-
-impl MicrophoneIngressRejection {
-    const fn terminates_stream(self) -> bool {
-        matches!(self, Self::Sequence(MicrophoneFrameDecision::Discontinuity))
-    }
-}
-
-struct MicrophoneIngressValidator {
-    codec: AudioCodec,
-    order: MicrophoneFrameOrder,
-}
-
-impl MicrophoneIngressValidator {
-    fn new(codec: AudioCodec, generation: u32) -> Self {
-        Self {
-            codec,
-            order: MicrophoneFrameOrder::new(generation),
-        }
-    }
-
-    fn validate(&mut self, frame: &[u8]) -> Result<(), MicrophoneIngressRejection> {
-        if frame.len()
-            > arcen_protocol::MICROPHONE_HEADER_SIZE + arcen_protocol::MICROPHONE_PCM_BYTES
-        {
-            return Err(MicrophoneIngressRejection::Malformed);
-        }
-        let (header, _payload) =
-            decode_microphone_frame(frame).map_err(|_| MicrophoneIngressRejection::Malformed)?;
-        if header.codec != self.codec {
-            return Err(MicrophoneIngressRejection::Codec);
-        }
-        let mut provisional_order = self.order;
-        let decision = provisional_order.observe(header);
-        if matches!(
-            decision,
-            MicrophoneFrameDecision::First
-                | MicrophoneFrameDecision::OnTime
-                | MicrophoneFrameDecision::Gap { .. }
-        ) {
-            self.order = provisional_order;
-            Ok(())
-        } else {
-            Err(MicrophoneIngressRejection::Sequence(decision))
-        }
-    }
 }
 
 fn log_linux_transport_stats(
@@ -846,10 +796,11 @@ fn follow_wayland_outputs(
 /// own hand-off in a copy of the session user's execution context, and the
 /// import route the qualification record proves. No Speed evidence: the
 /// record's rates are single-output ones, several outputs at once are
-/// unguarded at runtime, and the multi-output runs prove Auto rates only, so
-/// each output's capture serves a Speed request visibly as Auto
-/// (`copy_path_not_rate_qualified`) until a concurrent Speed proof exists
-/// ([`multi_output_speed_evidence`]). Empty for a dedicated-Xorg topology.
+/// unguarded at runtime, and the multi-output runs prove Auto rates only. A
+/// Speed sign-in is already resolved as Auto (`speed_multi_output_unqualified`,
+/// [`wayland_multi_output_config`]); without evidence no output's capture
+/// could admit Speed either ([`multi_output_speed_evidence`]). Empty for a
+/// dedicated-Xorg topology.
 ///
 /// # Errors
 ///
@@ -901,8 +852,9 @@ fn wayland_capture_bindings(
 /// The Speed evidence an output of a concurrent multi-output capture is
 /// given: none yet. Single-output rates (measured or inferred) do not hold
 /// for several outputs encoding at once, the per-session runtime guard
-/// watches one capture only, and `facts.multi_output` measures Auto rates;
-/// a Speed request is therefore served as Auto, visibly, and logged here.
+/// watches one capture only, and `facts.multi_output` measures Auto rates.
+/// A Speed sign-in is served as Auto before this, with the reason the Deck
+/// receives; a Speed request that still arrives here is logged.
 fn multi_output_speed_evidence(
     cfg: &Config,
 ) -> Vec<(String, u32, arcen_media::video::CaptureRateEvidence)> {
@@ -994,7 +946,7 @@ const TAKEOVER_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 async fn hand_over_detached_session(
     session_registry: &SessionRegistry,
     lease: SessionLease,
-    active_session_id: &ActiveHostSessionId,
+    registration: &Registration,
 ) {
     let held = session_registry
         .take_held_display(lease.metadata.generation, &lease.metadata.username)
@@ -1002,7 +954,7 @@ async fn hand_over_detached_session(
             warn!(target: SESSION, ?error, "detached session holds no display to release");
         })
         .ok();
-    hand_over_displaced_session(session_registry.resume(), active_session_id, held).await;
+    hand_over_displaced_session(session_registry.resume(), registration, held).await;
     log_lifecycle(
         &lease.metadata.session_id,
         "ended",
@@ -1017,16 +969,16 @@ async fn hand_over_detached_session(
 /// newcomer (the caller disconnects the lease rather than terminating it).
 async fn hand_over_displaced_session(
     resume: &crate::session::resume::ResumeRegistry,
-    active_session_id: &ActiveHostSessionId,
+    registration: &Registration,
     display: Option<HeldDisplayResources>,
 ) {
-    if let Err(error) = resume.retire_for_successor(active_session_id) {
+    if let Err(error) = resume.retire_for_successor(registration) {
         tracing::error!(target: SESSION, ?error, "displaced resume slot drain failed");
     }
     if let Some(mut display) = display {
         display.restore().await;
     }
-    if let Err(error) = resume.complete_drain(active_session_id) {
+    if let Err(error) = resume.complete_drain(registration) {
         tracing::error!(target: SESSION, ?error, "displaced resume slot drain completion failed");
     }
 }
@@ -1036,8 +988,10 @@ async fn hand_over_displaced_session(
 /// session slot is given back, so a newcomer's authenticated unlock always
 /// comes after this lock (a displacing newcomer's too: it may still be
 /// refused before that unlock). A joined console is left to its launcher, which
-/// hands it back locked. A lock that is not confirmed is recorded at error
-/// level; the desktop is never ended for it.
+/// hands it back locked: as the Deck leaves, before the capture is reaped
+/// ([`AttachmentEnd::reaped_after_hand_back`]), or on a resume hold. A lock
+/// that is not confirmed is recorded at error level; the desktop is never
+/// ended for it.
 async fn lock_created_desktop(
     lease: &SessionLease,
     detach: arcen_session::desktop_session::lock::CreatedDetach,
@@ -1252,7 +1206,8 @@ fn capenc_start_close_reason(error: &capenc::CapencStartError) -> &'static str {
         | capenc::CapencStartError::BackendUnavailable(_)
         | capenc::CapencStartError::ReadyProtocol(_)
         | capenc::CapencStartError::ExitedBeforeReady(_)
-        | capenc::CapencStartError::ReadyTimeout => CAPTURE_ENCODER_INIT_FAILED,
+        | capenc::CapencStartError::ReadyTimeout
+        | capenc::CapencStartError::StartAbandoned(_) => CAPTURE_ENCODER_INIT_FAILED,
     }
 }
 
@@ -1409,12 +1364,11 @@ async fn refuse_session_setup<S>(
     S::Error: std::fmt::Display,
 {
     send_session_setup_refusal(sink, refusal).await;
-    emit_session_auth_fail(
+    emit_common_auth_fail(
         emitter,
         session_log_id,
         Some(remote_host),
-        refusal.log_stage(),
-        refusal.log_reason_class(),
+        refusal.common_failure(),
     );
 }
 
@@ -1491,7 +1445,7 @@ async fn send_successor_auth_result_or_drain<S>(
     resumed: bool,
     timeout: Duration,
     registry: &resume::ResumeRegistry,
-    active_session_id: &ActiveHostSessionId,
+    registration: &Registration,
 ) -> bool
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -1511,7 +1465,7 @@ where
     {
         return true;
     }
-    if let Err(error) = registry.begin_drain(active_session_id) {
+    if let Err(error) = registry.begin_drain(registration) {
         tracing::error!(
             target: SESSION,
             ?error,
@@ -1561,17 +1515,19 @@ fn build_auth_request(
     detached_resume: bool,
     multi_monitor_v1: Option<arcen_protocol::messages::AuthMultiMonitorOfferMsg>,
 ) -> AuthRequest {
+    let offer = handshake_disclaimer(disclaimer.is_some(), detached_resume);
     AuthRequest {
         msg_type: AUTH_REQUEST.to_string(),
-        auth_methods: vec!["pam".to_string()],
+        auth_methods: arcen_protocol::auth::offered_sign_in_methods(),
         challenge: String::new(),
         salt: String::new(),
         auth_mode: Some("pam".to_string()),
-        disclaimer: if detached_resume {
-            None
-        } else {
-            disclaimer.map(|value| value.text().to_string())
-        },
+        disclaimer: disclaimer
+            .filter(|_| offer.carries_disclaimer())
+            .map(|value| value.text().to_string()),
+        sign_in_disclaimer: disclaimer
+            .filter(|_| offer.carries_sign_in_disclaimer())
+            .map(|value| value.text().to_string()),
         multi_monitor_v1,
     }
     .with_resume_support(resume_supported)
@@ -1718,28 +1674,170 @@ async fn with_live_console_heads(cfg: Arc<Config>) -> Arc<Config> {
     }
 }
 
-/// The console's live outputs, read at most once per
-/// [`LIVE_CONSOLE_REUSE`]: the read happens before a peer authenticates, so
-/// any number of connections costs one read per period.
-async fn cached_live_console() -> Result<crate::session::console_layout::LiveConsole, String> {
-    type Cached = (
-        Instant,
-        Result<crate::session::console_layout::LiveConsole, String>,
-    );
-    static LAST: tokio::sync::Mutex<Option<Cached>> = tokio::sync::Mutex::const_new(None);
-    let mut last = LAST.lock().await;
-    if let Some((at, result)) = last.as_ref() {
-        if at.elapsed() < LIVE_CONSOLE_REUSE {
-            return result.clone();
-        }
-    }
-    let result = crate::session::console_layout::live_console().await;
-    *last = Some((Instant::now(), result.clone()));
-    result
+/// A console reading: its live outputs.
+type LiveConsole = crate::session::console_layout::LiveConsole;
+
+/// The console's live outputs, read for each sign-in (ADR 0025 §6) but
+/// shared by the sign-ins that arrive while one read runs: one read at a
+/// time, reused for [`LIVE_CONSOLE_REUSE`], and no sign-in waits on it past
+/// [`LIVE_CONSOLE_WAIT`] or on a lock (#714 R3-09). Past that wait a sign-in
+/// is offered the last good reading no older than [`LIVE_CONSOLE_STALE_LIMIT`],
+/// else the start-time heads. Before, the cache's lock was held through the
+/// whole read, so a slow directory lookup or a busy multi-session host held
+/// every sign-in.
+async fn cached_live_console() -> Result<LiveConsole, String> {
+    static LIVE_CONSOLE: arcen_session::preauth_snapshot::PreauthSnapshot<LiveConsole, String> =
+        arcen_session::preauth_snapshot::PreauthSnapshot::new(
+            LIVE_CONSOLE_REUSE,
+            LIVE_CONSOLE_STALE_LIMIT,
+        );
+    static READ_DONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    preauth_snapshot_or_wait(
+        &LIVE_CONSOLE,
+        &READ_DONE,
+        PreauthDeadlines {
+            wait: LIVE_CONSOLE_WAIT,
+            read: LIVE_CONSOLE_READ_DEADLINE,
+        },
+        crate::session::console_layout::live_console,
+    )
+    .await
 }
 
 /// How long one reading of the console's live outputs is reused.
 const LIVE_CONSOLE_REUSE: Duration = Duration::from_secs(5);
+
+/// How long a sign-in waits for a new reading of the console's outputs.
+const LIVE_CONSOLE_WAIT: Duration = Duration::from_secs(3);
+
+/// How old a successful reading may be to stand in for one that did not
+/// arrive within [`LIVE_CONSOLE_WAIT`].
+const LIVE_CONSOLE_STALE_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long one read of the console may run before its slot is given back
+/// (a hung directory lookup): the next sign-in starts a new one.
+const LIVE_CONSOLE_READ_DEADLINE: Duration = Duration::from_secs(15);
+
+/// The two bounds of a pre-auth read: how long a sign-in waits for it, and
+/// how long the read itself may run.
+#[derive(Clone, Copy)]
+struct PreauthDeadlines {
+    wait: Duration,
+    read: Duration,
+}
+
+/// The reading in `cache` for a sign-in: a fresh one as it is; otherwise the
+/// one being read (started here when this caller claims it,
+/// [`arcen_session::preauth_snapshot`]), waited for within
+/// `deadlines.wait`; past that, the last good reading within the cache's
+/// stale limit (logged), else a reason.
+async fn preauth_snapshot_or_wait<T, F, Fut>(
+    cache: &'static arcen_session::preauth_snapshot::PreauthSnapshot<T, String>,
+    done: &'static tokio::sync::Notify,
+    deadlines: PreauthDeadlines,
+    read: F,
+) -> Result<T, String>
+where
+    T: Clone + Send + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    use arcen_session::preauth_snapshot::SnapshotRead;
+    // Registered before the cache is read, so a read finishing in between
+    // still wakes this caller.
+    let notified = done.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    match cache.read(Instant::now()) {
+        SnapshotRead::Fresh(reading) => return reading,
+        SnapshotRead::Refresh { start } => {
+            if start {
+                spawn_preauth_refresh(cache, done, deadlines.read, read());
+            }
+        }
+    }
+    let _ = tokio::time::timeout(deadlines.wait, notified).await;
+    let now = Instant::now();
+    if let Some(reading) = cache.fresh(now) {
+        return reading;
+    }
+    match cache.stale(now) {
+        Some(snapshot) => {
+            info!(
+                target: SESSION,
+                wait_ms = deadlines.wait.as_millis(),
+                "the host was not read in time; this sign-in is offered the last reading"
+            );
+            Ok(snapshot)
+        }
+        None => Err(format!(
+            "the host was not read within {} ms",
+            deadlines.wait.as_millis()
+        )),
+    }
+}
+
+/// Runs the claimed read of `cache` on its own task, for at most `deadline`.
+/// A read that overruns it (a hung directory lookup) or fails to finish (a
+/// panic) gives its slot back and wakes the waiters, so the next sign-in
+/// reads again; what it left running stays abandoned.
+fn spawn_preauth_refresh<T, Fut>(
+    cache: &'static arcen_session::preauth_snapshot::PreauthSnapshot<T, String>,
+    done: &'static tokio::sync::Notify,
+    deadline: Duration,
+    read: Fut,
+) where
+    T: Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    struct Claim<T: Clone + 'static> {
+        cache: &'static arcen_session::preauth_snapshot::PreauthSnapshot<T, String>,
+        done: &'static tokio::sync::Notify,
+        completed: bool,
+    }
+    impl<T: Clone + 'static> Drop for Claim<T> {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.cache.abandon();
+                self.done.notify_waiters();
+            }
+        }
+    }
+    tokio::spawn(async move {
+        let mut claim = Claim {
+            cache,
+            done,
+            completed: false,
+        };
+        match tokio::time::timeout(deadline, read).await {
+            Ok(reading) => {
+                claim.cache.complete(Instant::now(), reading);
+                claim.completed = true;
+                claim.done.notify_waiters();
+            }
+            Err(_) => warn!(
+                target: SESSION,
+                deadline_ms = deadline.as_millis(),
+                "a pre-auth host read overran its deadline; it is abandoned and the next sign-in reads again"
+            ),
+        }
+    });
+}
+
+/// Admits the Deck's Match My Layout request against `sent`, the offer this
+/// connection's `auth_request` carried (`None`: it carried none), never an
+/// offer built again after sign-in. The gate is the signed-in session's.
+fn admit_sent_layout(
+    session_config: &Config,
+    sent: Option<&AuthMultiMonitorOfferMsg>,
+    response: &AuthResponse,
+) -> multi_monitor::MultiMonitorOutcome {
+    multi_monitor::admit_requested_topology(
+        &multi_monitor_gate(session_config),
+        sent,
+        response.multi_monitor_v1.as_ref(),
+    )
+}
 
 struct AuthenticatedConnection {
     response: AuthResponse,
@@ -1811,7 +1909,12 @@ async fn console_refresh_caps(cfg: Arc<Config>, lease: &SessionLease) -> Arc<Con
         }
     };
     let refresh_hz = |output: &arcen_outputs::console_layout::ShownOutput| {
-        (output.refresh_mhz > 0).then(|| output.refresh_mhz.saturating_add(500) / 1000)
+        (output.refresh_mhz > 0).then(|| {
+            arcen_outputs::display_truth::rounded_hz(
+                output.refresh_mhz,
+                arcen_outputs::display_truth::MILLIHERTZ,
+            )
+        })
     };
     let caps: Vec<CaptureRefreshCap> = match lease
         .metadata
@@ -2072,10 +2175,23 @@ fn config_on_attached_wayland_desktop(
     config_with_initial_video_request_as(&attached, response, multi_monitor)
 }
 
+/// Whether a sign-in that asked for `pipeline` is resolved again for a
+/// Wayland multi-monitor topology: the record proves Speed rates and the
+/// wide composition (Grading, HDR) for one output only, so each is served
+/// visibly as Auto with a shared reason the Deck receives.
+fn unqualified_across_outputs(pipeline: Option<arcen_media::video::PipelineId>) -> bool {
+    use arcen_media::video::PipelineId;
+    matches!(
+        pipeline,
+        Some(PipelineId::Speed | PipelineId::Grading | PipelineId::Hdr)
+    )
+}
+
 /// The session configuration a sign-in whose Wayland multi-monitor
-/// topology was planned resolves to when it asked for a wide contract
-/// (Grading or HDR): resolved again with [`Config::wayland_multi_output`],
-/// which serves it as Auto. `None` when nothing changes.
+/// topology was planned resolves to when it asked for a contract no
+/// multi-output proof covers ([`unqualified_across_outputs`]): resolved
+/// again with [`Config::wayland_multi_output`], which serves it as Auto.
+/// `None` when nothing changes.
 fn wayland_multi_output_config(
     config: &Config,
     response: &AuthResponse,
@@ -2086,14 +2202,10 @@ fn wayland_multi_output_config(
         multi_monitor::MultiMonitorOutcome::Planned { plan, .. }
             if plan.backend == crate::display::topology::LinuxTopologyBackend::VirtualOutputs
     );
-    let wide = multi_output
-        && config_with_initial_video_request(config, response).is_ok_and(|resolved| {
-            matches!(
-                resolved.requested_pipeline,
-                Some(arcen_media::video::PipelineId::Grading | arcen_media::video::PipelineId::Hdr)
-            )
-        });
-    wide.then(|| {
+    let unqualified = multi_output
+        && config_with_initial_video_request(config, response)
+            .is_ok_and(|resolved| unqualified_across_outputs(resolved.requested_pipeline));
+    unqualified.then(|| {
         let mut multi = config.clone();
         multi.wayland_multi_output = true;
         config_with_initial_video_request(&multi, response)
@@ -2231,6 +2343,26 @@ fn emit_session_auth_fail(
     super::setup_watch::settled();
 }
 
+/// Emits `SESSION_AUTH_FAIL` (1101) for a failure every Pier observes, named
+/// by the shared vocabulary (`arcen_telemetry::session_failure`), so the
+/// same fact reads the same on every Pier. Same scope as
+/// [`emit_session_auth_fail`]: never the user, `peer_addr` kept.
+fn emit_common_auth_fail(
+    emitter: &LifecycleEmitter,
+    session_log_id: CorrelationId,
+    peer_addr: Option<&str>,
+    failure: arcen_telemetry::session_failure::CommonFailure,
+) {
+    let record = arcen_telemetry::session_failure::classify(failure);
+    emit_session_auth_fail(
+        emitter,
+        session_log_id,
+        peer_addr,
+        record.stage(),
+        record.reason_class(),
+    );
+}
+
 /// Emits `SESSION_AUTH_OK` (1100) once PAM, uid/gid bind, and logind
 /// graphical-session readiness are all confirmed. Carries the now-
 /// authenticated top-level `user` and the connection's `peer_addr`; the
@@ -2333,6 +2465,55 @@ fn warn_unweighed_domain_logons(pam_service: &str) {
 /// same words for a wrong password and for an account the host's policy
 /// does not let sign in here, so the answer never confirms a password.
 const AUTH_FAILED_REASON: &str = "Authentication failed: wrong user name or password, or this account may not sign in at this workstation.";
+
+/// The record a launcher failure at the password check gets: the shared
+/// name when it is a fact every Pier observes (PAM could not check the
+/// password, or its check did not answer before the launcher's own limit,
+/// as `launcher_check_failure` already counts it), else this Pier's
+/// reviewed class.
+fn launcher_failure_record(
+    error: &LauncherError,
+) -> Result<arcen_telemetry::session_failure::CommonFailure, &'static str> {
+    match error {
+        LauncherError::AuthUnavailable | LauncherError::Timeout => {
+            Ok(arcen_telemetry::session_failure::CommonFailure::CheckUnavailable)
+        }
+        other => Err(launcher_error_reason_class(other)),
+    }
+}
+
+/// What a sign-in answer the shared reader refused was: another message
+/// (any record whose `type` is not `auth_response`, whatever fields it has;
+/// #713 R3-11) or an answer that cannot be read.
+fn refused_auth_response(
+    refusal: arcen_protocol::messages::AuthResponseRefusal,
+) -> arcen_telemetry::session_failure::CommonFailure {
+    use arcen_protocol::messages::AuthResponseRefusal;
+    use arcen_telemetry::session_failure::CommonFailure;
+    match refusal {
+        AuthResponseRefusal::AnotherMessage => CommonFailure::WrongAuthFrame,
+        AuthResponseRefusal::Malformed(_) => CommonFailure::MalformedAuthResponse,
+    }
+}
+
+/// Logs a refused sign-in answer by the failure's class and position only
+/// (the shared `RejectedRecord`): serde's own message quotes the rejected
+/// value, which an unauthenticated Deck chooses and which may be the
+/// password. Another message is named as such, never quoted.
+fn log_invalid_auth_response(refusal: &arcen_protocol::messages::AuthResponseRefusal) {
+    use arcen_protocol::messages::AuthResponseRefusal;
+    match refusal {
+        AuthResponseRefusal::AnotherMessage => {
+            warn!(target: AUTH, "expected auth_response, received another message");
+        }
+        AuthResponseRefusal::Malformed(Some(rejected)) => {
+            warn!(target: AUTH, error = %rejected, "invalid auth_response");
+        }
+        AuthResponseRefusal::Malformed(None) => {
+            warn!(target: AUTH, "invalid auth_response: not a typed message");
+        }
+    }
+}
 
 fn launcher_error_reason_class(error: &LauncherError) -> &'static str {
     match error {
@@ -2520,7 +2701,14 @@ async fn receive_auth_response<S>(
     emitter: &LifecycleEmitter,
     remote_host: &str,
     connection: Option<&quinn::Connection>,
-) -> Result<(AuthResponse, CorrelationId), ()>
+) -> Result<
+    (
+        AuthResponse,
+        CorrelationId,
+        Option<AuthMultiMonitorOfferMsg>,
+    ),
+    (),
+>
 where
     S: futures_util::Sink<Message>
         + futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
@@ -2528,6 +2716,8 @@ where
     S::Error: std::fmt::Display,
 {
     let multi_monitor_offer = multi_monitor::build_offer(&multi_monitor_gate(cfg));
+    // Kept exactly as sent: the Deck's layout is admitted against it.
+    let sent_multi_monitor_offer = multi_monitor_offer.clone();
     let request = build_auth_request(
         cfg.disclaimer.as_deref(),
         resume_supported,
@@ -2551,12 +2741,11 @@ where
         .await
         .map_err(|_| {
             warn!(target: AUTH, "timed out waiting for auth_response");
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 eventlog::random_correlation_id(),
                 Some(remote_host),
-                "await_auth_response",
-                "timeout",
+                arcen_telemetry::session_failure::CommonFailure::AuthResponseTimeout,
             );
         })?;
     // The auth response carries the password: wipe the frame once parsed.
@@ -2571,12 +2760,11 @@ where
         Some(Ok(_)) => {
             warn!(target: AUTH, "expected text auth_response");
             send_auth_result(socket, false, "Authentication failed").await;
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 eventlog::random_correlation_id(),
                 Some(remote_host),
-                "await_auth_response",
-                "protocol_error",
+                arcen_telemetry::session_failure::CommonFailure::WrongAuthFrame,
             );
             return Err(());
         }
@@ -2584,8 +2772,8 @@ where
         // while the connection stayed up (a partial, oversized or malformed
         // frame, a reset) is still a failed sign-in.
         Some(Err(error)) => {
-            use crate::session::resume::{control_lane_end, ControlLaneEnd};
-            let reason_class = match control_lane_end(&error) {
+            use arcen_transport::quic::ControlLaneEnd;
+            let reason_class = match arcen_transport::quic::message_error_lane_end(&error) {
                 Some(ControlLaneEnd::ConnectionLost) => {
                     debug!(
                         target: AUTH,
@@ -2626,17 +2814,18 @@ where
         }
     };
 
-    let mut response = match serde_json::from_str::<AuthResponse>(&text) {
+    // The shared reader takes only an `auth_response`: a record of another
+    // type never reaches PAM or the resume registry (#713 R3-11).
+    let mut response = match arcen_protocol::messages::read_auth_response(&text) {
         Ok(response) => response,
-        Err(error) => {
-            warn!(target: AUTH, %error, "invalid auth_response");
+        Err(refusal) => {
+            log_invalid_auth_response(&refusal);
             send_auth_result(socket, false, "Authentication failed").await;
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 eventlog::random_correlation_id(),
                 Some(remote_host),
-                "parse_auth_response",
-                "protocol_error",
+                refused_auth_response(refusal),
             );
             return Err(());
         }
@@ -2665,7 +2854,7 @@ where
         );
     }
     drop(text);
-    Ok((response, session_log_id))
+    Ok((response, session_log_id, sent_multi_monitor_offer))
 }
 
 /// Moves the sign-in password out of `response` into a buffer wiped on drop,
@@ -2674,6 +2863,7 @@ fn take_pam_credential(response: &mut AuthResponse) -> Zeroizing<String> {
     Zeroizing::new(std::mem::take(&mut response.credential))
 }
 
+#[allow(clippy::too_many_arguments)] // Per-connection context threaded from `run_ws`.
 async fn authenticate_pam_response<S>(
     sink: &mut S,
     cfg: &Config,
@@ -2681,6 +2871,7 @@ async fn authenticate_pam_response<S>(
     remote_host: &str,
     emitter: &LifecycleEmitter,
     mut response: AuthResponse,
+    sent_multi_monitor_offer: Option<&AuthMultiMonitorOfferMsg>,
     session_log_id: CorrelationId,
 ) -> Result<AuthenticatedConnection, ()>
 where
@@ -2747,12 +2938,11 @@ where
                 "sign-in refused without checking the password: too many recent failures"
             );
             send_auth_result(sink, false, THROTTLED_MESSAGE).await;
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 session_log_id,
                 Some(remote_host),
-                "throttle",
-                "too_many_attempts",
+                arcen_telemetry::session_failure::CommonFailure::Throttled,
             );
             return Err(());
         }
@@ -2858,14 +3048,13 @@ where
     throttle_attempt.finish(throttle_outcome(&launcher_result));
     match launcher_result {
         Err(_) => {
-            warn!(target: AUTH, %username, service = %cfg.pam_service, "PAM authentication timed out");
+            warn!(target: AUTH, service = %cfg.pam_service, "PAM authentication timed out");
             send_auth_result(sink, false, launcher_failure_reason(None)).await;
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 session_log_id,
                 Some(remote_host),
-                "pam_authenticate",
-                "timeout",
+                arcen_telemetry::session_failure::CommonFailure::CheckUnavailable,
             );
             Err(())
         }
@@ -2923,16 +3112,12 @@ where
                     return Err(());
                 }
             }
-            let multi_monitor_gate = multi_monitor_gate(&session_config);
-            let multi_monitor_offer = multi_monitor::build_offer(&multi_monitor_gate);
-            let multi_monitor_outcome = multi_monitor::admit_requested_topology(
-                &multi_monitor_gate,
-                multi_monitor_offer.as_ref(),
-                response.multi_monitor_v1.as_ref(),
-            );
-            // A Grading or HDR request on a multi-monitor Wayland desktop: the
-            // record's wide proof is a single-output one, so the session is
-            // resolved again and served visibly as Auto.
+            let multi_monitor_outcome =
+                admit_sent_layout(&session_config, sent_multi_monitor_offer, &response);
+            // A Speed, Grading or HDR request on a multi-monitor Wayland
+            // desktop: the record's Speed rates and wide proof are
+            // single-output ones, so the session is resolved again and served
+            // visibly as Auto.
             let session_config = match wayland_multi_output_config(
                 cfg,
                 &response,
@@ -2974,9 +3159,20 @@ where
             {
                 if let Err(error) = multi_capenc::validate_monitor_resource_policy(
                     plan,
+                    session_config.resolved_multi_monitor_encoder(),
                     session_config.multi_monitor.nvenc_session_limit,
                     session_config.multi_monitor.allow_software_fallback
                         && session_config.exact_pins_allow_software_h264(),
+                    multi_capenc::candidate_zero_nvenc_codec(
+                        plan,
+                        session_config.resolved_multi_monitor_encoder(),
+                        &session_config.codec,
+                        session_config.video_selection,
+                        session_config
+                            .auth_video_request
+                            .as_ref()
+                            .map(|request| request.capabilities),
+                    ),
                 ) {
                     let error = format!("multi-monitor resource admission failed: {error}");
                     warn!(target: AUTH, %error, "rejected multi-monitor resource request");
@@ -3048,27 +3244,33 @@ where
             Err(())
         }
         Ok(Err(LauncherError::Rejected)) => {
-            warn!(target: AUTH, %username, service = %cfg.pam_service, "PAM authentication rejected");
+            warn!(target: AUTH, service = %cfg.pam_service, "PAM authentication rejected");
             send_auth_result(sink, false, AUTH_FAILED_REASON).await;
-            emit_session_auth_fail(
+            emit_common_auth_fail(
                 emitter,
                 session_log_id,
                 Some(remote_host),
-                "pam_authenticate",
-                "rejected",
+                arcen_telemetry::session_failure::CommonFailure::InvalidCredentials,
             );
             Err(())
         }
         Ok(Err(error)) => {
-            warn!(target: AUTH, %username, service = %cfg.pam_service, %error, "PAM authentication error");
+            // Whether the password was proved depends on the error; the
+            // claimed name stays out of this line either way.
+            warn!(target: AUTH, service = %cfg.pam_service, %error, "PAM authentication error");
             send_auth_result(sink, false, launcher_failure_reason(Some(&error))).await;
-            emit_session_auth_fail(
-                emitter,
-                session_log_id,
-                Some(remote_host),
-                "pam_authenticate",
-                launcher_error_reason_class(&error),
-            );
+            match launcher_failure_record(&error) {
+                Ok(failure) => {
+                    emit_common_auth_fail(emitter, session_log_id, Some(remote_host), failure);
+                }
+                Err(reason_class) => emit_session_auth_fail(
+                    emitter,
+                    session_log_id,
+                    Some(remote_host),
+                    "pam_authenticate",
+                    reason_class,
+                ),
+            }
             Err(())
         }
     }
@@ -3132,7 +3334,7 @@ enum SessionEndReason {
     DeskPrivacyLost,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 struct AttachmentEnd {
     reason: SessionEndReason,
     transport_loss_observed_at: Option<MonotonicMillis>,
@@ -3151,6 +3353,13 @@ struct AttachmentEnd {
     /// even be brought up" — the latter must never be treated as safe to
     /// `disconnect`-and-retry with the exact same broken plan.
     reached_usable: bool,
+    /// The report of the attachment's retirement fence, which every child
+    /// of its multi-monitor set (each replacement and each rolled-back
+    /// sibling too) keeps until it is seen to exit, however its stop ended:
+    /// the caller waits for it ([`Self::capture_reaped`]) after locking the
+    /// desktop and before the display or the session slot is given back,
+    /// so the next attachment never starts encoders beside one.
+    retiring: Option<RetiringCapture>,
 }
 
 impl AttachmentEnd {
@@ -3159,7 +3368,46 @@ impl AttachmentEnd {
             reason,
             transport_loss_observed_at: None,
             reached_usable: false,
+            retiring: None,
         }
+    }
+
+    /// Waits, without a bound, until every child of the attachment's set is
+    /// gone, as the public release waited before it returned: while one is
+    /// still stopping (within or past its bound) this stays pending; time
+    /// is never taken for an exit. Returns whether every one was seen to
+    /// exit; one whose exit will not be seen (its kill was not reaped) is
+    /// reported, and given back with that unproven, as the public release
+    /// did with a failed wait.
+    async fn capture_reaped(&mut self) -> bool {
+        let Some(mut retiring) = self.retiring.take() else {
+            return true;
+        };
+        let exited = retiring
+            .wait_for(|state| *state == arcen_media::video::RetiredCapture::Exited)
+            .await
+            .is_ok();
+        if !exited {
+            error!(
+                target: CAPENC,
+                "a monitor set's capture was not seen to exit; its outputs are given back unproven"
+            );
+        }
+        exited
+    }
+
+    /// [`Self::capture_reaped`] for an attachment its Deck left without a
+    /// resume hold: a joined console whose capture is still to be reaped
+    /// is handed back first (its launcher locks it and gives the desk back,
+    /// ADR 0025 §4), so the lock follows the departure, not the reap. The
+    /// lease, and with it the console, stays this attachment's until the
+    /// wait ends, so no new attachment reaches it before. A resume hold
+    /// has handed it back already (and waited).
+    async fn reaped_after_hand_back(&mut self, lease: &SessionLease) -> bool {
+        if lease.metadata.console && self.retiring.is_some() {
+            lease.console_command(crate::session::launcher::ConsoleCommand::Detach);
+        }
+        self.capture_reaped().await
     }
 }
 
@@ -3243,23 +3491,49 @@ fn served_stream_pipeline_for_backend(
     )
 }
 
-/// What the Deck is told, right after the hello, when this sign-in's plan
-/// served less than it asked for before any capture started: the served
-/// pipeline with the stable reason and, when someone can act on it, the
-/// remedy (`eight_bit_source` on a desktop started at eight bits,
-/// `sdr_source` for HDR on an SDR Xorg desktop, a Wayland record's gap).
+/// What the Deck is told, right after the hello, when this session serves
+/// less than it asked for: the served pipeline with the stable reason, by
+/// the shared precedence ([`arcen_media::video::served_downgrade_reason`]):
+/// - the plan's own downgrade, made before any capture started, with the
+///   remedy when someone can act on it (`eight_bit_source` on a desktop
+///   started at eight bits, `sdr_source` for HDR on an SDR Xorg desktop, a
+///   Wayland record's gap);
+/// - else the capture's own admission downgrade, `admission`, whichever it
+///   is: Speed on a Wayland output whose size the record has no rate for
+///   (`copy_path_not_rate_qualified`, #769), HDR on an output whose HDR
+///   state is not proven (`hdr_output_not_proven`, served as Grading).
+///   Speed below its floor mid-session is told by the runtime guard's own
+///   notice, not here.
+///
+/// A session served as Software because it encodes in software names
+/// `software_encoder_only` (shared
+/// [`arcen_media::video::AdmissionReason::software_encoder_only`]) ahead of
+/// both, whether the encoder was configured or NVENC fell back to OpenH264
+/// at start: that reason names what is finally served.
 fn served_downgrade_message(
     cfg: &Config,
     served: &arcen_protocol::messages::ServedStreamPipeline,
     backend: Option<arcen_media::video::AcceleratorClass>,
+    admission: Option<arcen_media::video::AdmissionReason>,
 ) -> Option<arcen_protocol::messages::ServedPipelineMsg> {
-    let downgrade = cfg.served_downgrade.as_ref()?;
+    let software_only = (*served == arcen_protocol::messages::ServedStreamPipeline::Software)
+        .then(|| arcen_media::video::AdmissionReason::software_encoder_only(cfg.requested_pipeline))
+        .flatten()
+        .map(arcen_media::video::AdmissionReason::token);
+    let plan_time = cfg.served_downgrade.as_ref();
+    let plan_reason = plan_time.map(|downgrade| downgrade.reason.as_str());
+    let reason = software_only
+        .or_else(|| arcen_media::video::served_downgrade_reason(plan_reason, admission))?;
     let message = arcen_protocol::messages::ServedPipelineMsg::new(
         served.clone(),
         backend.map_or("unknown", arcen_media::video::AcceleratorClass::token),
-        Some(downgrade.reason.clone()),
+        Some(reason.to_owned()),
     );
-    Some(match downgrade.detail {
+    // A remedy belongs to the plan-time reason it was written for.
+    let detail = plan_time
+        .filter(|downgrade| downgrade.reason == reason)
+        .and_then(|downgrade| downgrade.detail);
+    Some(match detail {
         Some(detail) => message.with_detail(detail),
         None => message,
     })
@@ -3493,24 +3767,15 @@ fn emit_encoder_admission_fps_reduced(
     user: Option<&str>,
     peer_addr: Option<&str>,
 ) {
-    let mut fields = StructuredFields::default();
-    let _ = fields.insert(
-        "requested_fps",
-        FieldValue::Integer(i64::from(stepdown.requested_fps)),
-    );
-    let _ = fields.insert(
-        "admitted_fps",
-        FieldValue::Integer(i64::from(stepdown.admitted_fps)),
-    );
-    let _ = fields.insert("reason", FieldValue::String(stepdown.reason.to_owned()));
-    let _ = fields.insert(
-        "candidate",
-        FieldValue::Integer(i64::try_from(selected_candidate_index).unwrap_or(i64::MAX)),
-    );
-    let _ = fields.insert(
-        "monitor_count",
-        FieldValue::Integer(i64::try_from(monitor_count).unwrap_or(i64::MAX)),
-    );
+    let Some(fields) = arcen_telemetry::lifecycle_fields::encoder_admission_fps_reduced(
+        stepdown.requested_fps,
+        stepdown.admitted_fps,
+        stepdown.reason,
+        selected_candidate_index,
+        monitor_count,
+    ) else {
+        return;
+    };
     let context = emitter.session_context(
         session_log_id,
         user.map(str::to_string),
@@ -4031,10 +4296,10 @@ pub async fn serve(
             "direct QUIC requires TLS certificate and key material",
         )
     })?;
-    let tls_lifecycle = match tls::TlsLifecycle::load(source).map(Arc::new) {
-        Ok(lifecycle) => {
-            lifecycle.emit_startup(&emitter);
-            lifecycle
+    let tls_material = match tls::load(source).map(Arc::new) {
+        Ok(material) => {
+            tls::emit(&emitter, material.startup_event());
+            material
         }
         Err(error) => {
             let error = std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string());
@@ -4045,8 +4310,8 @@ pub async fn serve(
     let quic_addr = arcen_transport::quic::resolve_pier_bind_address(&cfg.host, quic_port)
         .await
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, error))?;
-    let quic_config = tls_lifecycle
-        .rustls_server_config_for_quic()
+    let quic_config = tls_material
+        .server_config()
         .map_err(|error| format!("build QUIC rustls config: {error}"))
         .and_then(arcen_transport::quic::pier_server_config)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -4107,7 +4372,7 @@ pub async fn serve(
     ));
     let state = ServerState {
         cfg,
-        tls_lifecycle: Arc::clone(&tls_lifecycle),
+        tls_material: Arc::clone(&tls_material),
         preauth_slots,
         pam_slots,
         session_slot,
@@ -4128,7 +4393,7 @@ pub async fn serve(
         tokio::spawn(sighup_reload_loop(
             signal,
             Arc::clone(&log_controller),
-            Some(Arc::clone(&tls_lifecycle)),
+            Some(Arc::clone(&tls_material)),
             emitter.clone(),
             Arc::clone(&qos_targets),
         ))
@@ -4145,13 +4410,22 @@ pub async fn serve(
         tokio::select! {
             incoming = quic_endpoint.accept() => {
                 if let Some(incoming) = incoming {
-                    let state = state.clone();
-                    connections.spawn(async move {
-                        let peer = incoming.remote_address();
-                        if let Err(error) = handle_quic_connection(incoming, state).await {
-                            debug!(target: NET, %peer, %error, "QUIC connection ended with error");
-                        }
-                    });
+                    spawn_admitted_connection(
+                        &mut connections,
+                        incoming,
+                        &state.preauth_slots,
+                        |incoming, preauth_permit| {
+                            let state = state.clone();
+                            async move {
+                                let peer = incoming.remote_address();
+                                if let Err(error) =
+                                    handle_quic_connection(incoming, preauth_permit, state).await
+                                {
+                                    debug!(target: NET, %peer, %error, "QUIC connection ended with error");
+                                }
+                            }
+                        },
+                    );
                 } else {
                     warn!(target: NET, "QUIC endpoint closed; stopping accept loop");
                     break;
@@ -4163,7 +4437,7 @@ pub async fn serve(
                 }
             }
             _ = tls_health_interval.tick() => {
-                tls_lifecycle.check_and_emit_status(&emitter);
+                tls::emit(&emitter, tls_material.status_events());
                 emit_service_health_snapshot(&emitter, &service_health);
                 emit_service_loss_notices(&emitter);
             }
@@ -4283,14 +4557,14 @@ fn publish_qos_targets_if_logging_reloaded(
 async fn sighup_reload_loop(
     mut hangup: tokio::signal::unix::Signal,
     log_controller: Arc<LogController>,
-    tls_lifecycle: Option<Arc<tls::TlsLifecycle>>,
+    tls_material: Option<Arc<arcen_transport::host_material::HostTlsMaterial>>,
     emitter: LifecycleEmitter,
     qos_targets: Arc<RwLock<QosTargets>>,
 ) {
     let mut last_error = None;
     while hangup.recv().await.is_some() {
         let worker_log_controller = Arc::clone(&log_controller);
-        let worker_tls_lifecycle = tls_lifecycle.clone();
+        let worker_tls_material = tls_material.clone();
         let worker_emitter = emitter.clone();
         // `handle_sighup` is called exactly once and its structured
         // `SighupOutcome` reused for both the combined report below and the
@@ -4304,9 +4578,8 @@ async fn sighup_reload_loop(
             let combined = tls::coordinate_sighup(
                 move || logging_result_for_report,
                 || {
-                    worker_tls_lifecycle.as_ref().map_or(Ok(()), |lifecycle| {
-                        lifecycle
-                            .reload(&worker_emitter)
+                    worker_tls_material.as_ref().map_or(Ok(()), |material| {
+                        tls::reload(material, &worker_emitter)
                             .map_err(|error| error.reason_class().to_string())
                     })
                 },
@@ -4415,7 +4688,7 @@ fn ws_config() -> WebSocketConfig {
 #[derive(Clone)]
 struct ServerState {
     cfg: Arc<Config>,
-    tls_lifecycle: Arc<tls::TlsLifecycle>,
+    tls_material: Arc<arcen_transport::host_material::HostTlsMaterial>,
     preauth_slots: Arc<PreauthAdmission>,
     pam_slots: Arc<Semaphore>,
     session_slot: Arc<Semaphore>,
@@ -4457,39 +4730,53 @@ fn peer_scope_id(peer: SocketAddr) -> Option<u32> {
     }
 }
 
-async fn handle_quic_connection(
+/// Takes a pre-sign-in place for `incoming` in the accept loop itself, and
+/// only then spawns its connection task with the place: an attempt answered
+/// with a stateless Retry or refused costs no task and no copy of the
+/// server's state (#799 R1-09), as on the Windows and macOS Piers.
+fn spawn_admitted_connection<Serve, Connection>(
+    connections: &mut JoinSet<()>,
     incoming: quinn::Incoming,
-    state: ServerState,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    preauth_slots: &Arc<PreauthAdmission>,
+    serve: Serve,
+) where
+    Serve: FnOnce(quinn::Incoming, PreauthPlace) -> Connection,
+    Connection: std::future::Future<Output = ()> + Send + 'static,
+{
     let peer = incoming.remote_address();
-    let preauth_permit = match state
-        .preauth_slots
-        .try_enter_unproved(peer.ip(), incoming.remote_address_validated())
-    {
-        Ok(place) => place,
+    match preauth_slots.try_enter_unproved(peer.ip(), incoming.remote_address_validated()) {
+        Ok(place) => {
+            connections.spawn(serve(incoming, place));
+        }
         Err(PreauthRefusal::AddressUnproved) => {
             // A stateless Retry: a forged source cannot answer it, so it
             // cannot hold another machine's pre-sign-in places.
             if let Err(error) = incoming.retry() {
                 error.into_incoming().refuse();
             }
-            return Ok(());
         }
         Err(refusal) => {
             info!(target: NET, %peer, reason = refusal.as_str(), "QUIC connection refused before TLS: {refusal}");
             incoming.refuse();
-            return Ok(());
         }
-    };
+    }
+}
+
+async fn handle_quic_connection(
+    incoming: quinn::Incoming,
+    preauth_permit: PreauthPlace,
+    state: ServerState,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let peer = incoming.remote_address();
     let selected_host_identity = state
-        .tls_lifecycle
+        .tls_material
         .host_identity()
         .map_err(|_| "TLS host identity unavailable")?;
     let connection = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, incoming)
         .await
         .map_err(|_| "QUIC TLS handshake timed out")??;
     let current_host_identity = state
-        .tls_lifecycle
+        .tls_material
         .host_identity()
         .map_err(|_| "TLS host identity unavailable")?;
     if selected_host_identity != current_host_identity {
@@ -4563,7 +4850,7 @@ async fn handle_quic_connection(
     let span = tracing::info_span!("linux_connection", sid = tracing::field::Empty);
     let remote_scope_id = peer_scope_id(peer);
     super::setup_watch::scope(run_ws(
-        DirectSessionSocket::quic(ws),
+        crate::session::resume::direct_session_socket(ws),
         state.cfg.clone(),
         preauth_permit,
         state.pam_slots.clone(),
@@ -4656,8 +4943,8 @@ async fn run_ws(
                 );
                 false
             });
-        let connection = ws.path_signal_connection();
-        let (mut response, session_log_id) = match receive_auth_response(
+        let connection = Some(ws.path_signal_connection());
+        let (mut response, session_log_id, sent_multi_monitor_offer) = match receive_auth_response(
             &mut ws,
             &cfg,
             resume_supported,
@@ -4739,7 +5026,9 @@ async fn run_ws(
                                 target: SESSION,
                                 "a change of account began meanwhile; the resume is refused"
                             );
-                            drop(permit);
+                            // Kept for the account's password sign-in: the
+                            // successor grant never left this Pier.
+                            permit.abandon();
                             send_resume_rejection(
                                 &mut ws,
                                 "the console is changing account",
@@ -4757,15 +5046,27 @@ async fn run_ws(
                             );
                         }
                     }
-                    if let Err((socket, rejection)) = session_registry.resume().handoff(
+                    if let Err(mut undelivered) = session_registry.resume().hand_off(
                         permit,
                         ws,
                         session_log_id,
                         deck_desk_privacy,
                     ) {
-                        let mut socket = *socket;
+                        if let Some(drain_error) = undelivered.drain_error {
+                            tracing::error!(
+                                target: SESSION,
+                                ?drain_error,
+                                "resume handoff owner vanished and registry drain failed"
+                            );
+                        }
+                        let rejection = undelivered.rejection;
                         rejection.notify_terminal_owner();
-                        send_resume_rejection(&mut socket, rejection.message, rejection.code).await;
+                        send_resume_rejection(
+                            &mut undelivered.payload,
+                            rejection.message,
+                            rejection.code,
+                        )
+                        .await;
                     }
                 }
                 Err(rejection) => {
@@ -4777,13 +5078,16 @@ async fn run_ws(
         }
         // A detached session may be taken over by a fresh sign-in of its own
         // user (after full authentication, below). With a sign-in disclaimer
-        // configured the detached request carried none to acknowledge, so
-        // only a resume may continue such a session.
-        if detached_resume && cfg.disclaimer.is_some() {
+        // configured the detached request carried it for a sign-in only:
+        // a sign-in that acknowledged none (an older Deck) is refused, and
+        // an acknowledgement is checked against the current disclaimer.
+        if !handshake_disclaimer(cfg.disclaimer.is_some(), detached_resume)
+            .admits_fresh_sign_in(response.disclaimer_acceptance_sha256.is_some())
+        {
             clear_resume_secrets(&mut response);
             send_resume_rejection(
                 &mut ws,
-                "active session requires resume authentication",
+                FRESH_SIGN_IN_WITHOUT_DISCLAIMER_REFUSAL,
                 ResumeErrorCode::Unsupported,
             )
             .await;
@@ -4796,6 +5100,7 @@ async fn run_ws(
             &remote_host,
             &emitter,
             response,
+            sent_multi_monitor_offer.as_ref(),
             session_log_id.clone(),
         )
         .await
@@ -4871,10 +5176,9 @@ async fn run_ws(
             return;
         }
     };
-    let incumbent_registration = match (claimant.as_deref(), ws.path_signal_connection()) {
-        (Some(owner), Some(connection)) => Some(incumbent.register(owner, connection)),
-        _ => None,
-    };
+    let incumbent_registration = claimant
+        .as_deref()
+        .map(|owner| incumbent.register(owner, ws.path_signal_connection()));
     // Capacity-one local session admission: a new authenticated session must
     // hold a non-cloneable admission lease for the physical desktop it owns.
     // Denial only means another session already owns the host display/input
@@ -5716,11 +6020,14 @@ async fn run_ws(
             let policy =
                 ReconnectPolicy::new(cfg.reconnect_window_secs).map_err(|_| "policy".to_owned())?;
             let (owner, commands) = mpsc::unbounded_channel();
-            let grant = session_registry
+            let issued = session_registry
                 .resume()
-                .issue_initial(bindings, policy, owner, &session_log_id)
+                .issue_initial(bindings, policy, OwnerMailbox::new(owner), &session_log_id)
                 .map_err(|error| format!("grant: {error:?}"))?;
-            Ok::<_, String>((grant, commands))
+            // This connection's task owns the registration from here: if it
+            // ends without completing its drain, the guard frees the desktop.
+            let owner_guard = session_registry.resume().owner_guard(&issued.registration);
+            Ok::<_, String>((issued.grant, commands, issued.registration, owner_guard))
         }
         .await;
         match setup {
@@ -5753,7 +6060,7 @@ async fn run_ws(
 
     if let Some(response) = auth_response.as_mut() {
         clear_resume_secrets(response);
-        let grant = resume_setup.as_ref().map(|(grant, _)| grant);
+        let grant = resume_setup.as_ref().map(|(grant, _, _, _)| grant);
         if !send_auth_result_with_resume(
             &mut ws,
             true,
@@ -5766,16 +6073,13 @@ async fn run_ws(
         .await
         {
             if let Some(lease) = session_lease.take() {
-                if resume_setup.is_some() {
-                    let active = active_session_id(&lease.metadata).ok();
-                    if let Some(active) = &active {
-                        if let Err(error) = session_registry.resume().begin_drain(active) {
-                            tracing::error!(
-                                target: SESSION,
-                                ?error,
-                                "initial resume slot drain failed"
-                            );
-                        }
+                if let Some((_, _, registration, _)) = &resume_setup {
+                    if let Err(error) = session_registry.resume().begin_drain(registration) {
+                        tracing::error!(
+                            target: SESSION,
+                            ?error,
+                            "initial resume slot drain failed"
+                        );
                     }
                     let pier_stopping = *shutdown.borrow();
                     leave_created_desktop_before_attachment(
@@ -5784,14 +6088,12 @@ async fn run_ws(
                         pier_stopping,
                     )
                     .await;
-                    if let Some(active) = &active {
-                        if let Err(error) = session_registry.resume().complete_drain(active) {
-                            tracing::error!(
-                                target: SESSION,
-                                ?error,
-                                "initial resume slot drain completion failed"
-                            );
-                        }
+                    if let Err(error) = session_registry.resume().complete_drain(registration) {
+                        tracing::error!(
+                            target: SESSION,
+                            ?error,
+                            "initial resume slot drain completion failed"
+                        );
                     }
                 } else {
                     if let Some(resources) = display_resources.as_mut() {
@@ -5804,7 +6106,7 @@ async fn run_ws(
         }
     }
 
-    if let Some((_, mut commands)) = resume_setup {
+    if let Some((_, mut commands, registration, _owner_guard)) = resume_setup {
         let Some(lease) = session_lease.take() else {
             error!(
                 target: SESSION,
@@ -5830,6 +6132,7 @@ async fn run_ws(
             Arc::clone(&service_health),
             Arc::clone(&qos_targets),
             incumbent_registration.as_ref(),
+            registration,
         )
         .await;
     } else {
@@ -5839,7 +6142,8 @@ async fn run_ws(
         // legacy/non-resumable clients to lose the committed multi-monitor
         // topology and start the single-primary capenc path.
         let key = lifecycle_key(session_lease.as_ref(), &session_log_id);
-        let end = run_attachment(
+        let (retirement, retiring) = capenc::ChildFence::new();
+        let mut end = run_attachment(
             ws,
             Arc::clone(&cfg),
             session_lease.as_ref(),
@@ -5856,8 +6160,10 @@ async fn run_ws(
             remote_scope_id,
             Arc::clone(&service_health),
             Arc::clone(&qos_targets),
+            retirement,
         )
         .await;
+        end.retiring = Some(retiring);
         log_lifecycle(&key, "ended", LIFECYCLES.ended(&key));
         if let Some(lease) = session_lease.as_ref() {
             // Locked while the session slot is still this attachment's.
@@ -5872,7 +6178,9 @@ async fn run_ws(
                 ),
             );
             lock_created_desktop(lease, detach).await;
+            end.reaped_after_hand_back(lease).await;
         }
+        end.capture_reaped().await;
         if let Some(resources) = display_resources.as_mut() {
             resources.restore().await;
         }
@@ -6041,7 +6349,7 @@ struct CreatedDesktopFate {
 impl CreatedDesktopFate {
     /// After an attachment ended (terminal, or a loss held or not).
     fn after_attachment(
-        end: AttachmentEnd,
+        end: &AttachmentEnd,
         ever_usable: bool,
         committed_multi_monitor_plan: Option<&LinuxTopologyPlan>,
         pier_stopping: bool,
@@ -6284,7 +6592,7 @@ fn retain_display_for_final_cleanup(
 #[derive(Clone)]
 struct ResumeRefreshContext {
     session_registry: Arc<SessionRegistry>,
-    active_session_id: ActiveHostSessionId,
+    registration: Registration,
     window_secs: u32,
 }
 
@@ -6320,11 +6628,8 @@ async fn run_resumable_session(
     service_health: Arc<arcen_observability::ServiceHealth>,
     qos_targets: Arc<RwLock<QosTargets>>,
     incumbent: Option<&arcen_transport::quic::IncumbentRegistration>,
+    registration: Registration,
 ) {
-    let active_session_id = match active_session_id(&lease.metadata) {
-        Ok(value) => value,
-        Err(()) => return,
-    };
     let policy = ReconnectPolicy::new(cfg.reconnect_window_secs)
         .expect("CLI reconnect policy was validated");
     let mut reconnect = DirectReconnect::new(policy);
@@ -6338,8 +6643,12 @@ async fn run_resumable_session(
     // What the desktop's fate rests on once the session lets go of it
     // (shared `created_desktop_after`).
     let mut fate;
+    // The ended attachment's capture stop, waited for once the desktop is
+    // locked, before anything is given back or a resume attaches again.
+    let mut ended: Option<AttachmentEnd> = None;
     'session: loop {
-        let end = run_attachment(
+        let (retirement, retiring) = capenc::ChildFence::new();
+        let mut end = run_attachment(
             ws,
             Arc::clone(&cfg),
             Some(&lease),
@@ -6350,7 +6659,7 @@ async fn run_resumable_session(
                 owner_commands: commands,
                 refresh: ResumeRefreshContext {
                     session_registry: Arc::clone(&session_registry),
-                    active_session_id: active_session_id.clone(),
+                    registration: registration.clone(),
                     window_secs: cfg.reconnect_window_secs,
                 },
             }),
@@ -6363,8 +6672,11 @@ async fn run_resumable_session(
             remote_scope_id,
             Arc::clone(&service_health),
             Arc::clone(&qos_targets),
+            retirement,
         )
         .await;
+        end.retiring = Some(retiring);
+        let end = ended.insert(end);
         if incumbent.is_some_and(arcen_transport::quic::IncumbentRegistration::displaced) {
             // A same-user newcomer proved this Deck silent and closed its
             // connection: no resume will come. Hand the desktop over instead
@@ -6382,9 +6694,10 @@ async fn run_resumable_session(
                 arcen_session::desktop_session::lock::CreatedDetach::HandedOver,
             )
             .await;
+            end.reaped_after_hand_back(&lease).await;
             hand_over_displaced_session(
                 session_registry.resume(),
-                &active_session_id,
+                &registration,
                 display_resources.take(),
             )
             .await;
@@ -6469,7 +6782,7 @@ async fn run_resumable_session(
         } else {
             None
         };
-        if let Err(error) = session_registry.resume().mark_detached(&active_session_id) {
+        if let Err(error) = session_registry.resume().mark_detached(&registration) {
             if *shutdown.borrow() {
                 // The stop closed the resume registry: nothing to hold for.
                 tracing::info!(
@@ -6493,6 +6806,7 @@ async fn run_resumable_session(
             arcen_session::desktop_session::lock::CreatedDetach::HeldForResume,
         )
         .await;
+        end.capture_reaped().await;
         held_since = Some(std::time::Instant::now());
         hold_end = ResumeHoldEnd::OwnerFailed;
         tracing::info!(
@@ -6553,7 +6867,7 @@ async fn run_resumable_session(
                             remote_host,
                         );
                     }
-                    hand_over_detached_session(&session_registry, lease, &active_session_id).await;
+                    hand_over_detached_session(&session_registry, lease, &registration).await;
                     return;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
@@ -6632,7 +6946,7 @@ async fn run_resumable_session(
                             true,
                             CRITICAL_CONTROL_TIMEOUT,
                             session_registry.resume(),
-                            &active_session_id,
+                            &registration,
                         ).await {
                             retain_display_for_final_cleanup(&mut display_resources, resources);
                             let _ = reconnect.apply(
@@ -6654,10 +6968,8 @@ async fn run_resumable_session(
                             LIFECYCLES.authenticated(&lease.metadata.session_id),
                         );
                         ws = handoff.socket;
-                        if let (Some(incumbent), Some(connection)) =
-                            (incumbent, ws.path_signal_connection())
-                        {
-                            incumbent.replace_connection(connection);
+                        if let Some(incumbent) = incumbent {
+                            incumbent.replace_connection(ws.path_signal_connection());
                         }
                         // A joined console is made private again (as the
                         // returning Deck chose) and unlocked before anything
@@ -6713,7 +7025,7 @@ async fn run_resumable_session(
                             }
                         }
                         if let Err(error) =
-                            session_registry.resume().mark_attached(&active_session_id)
+                            session_registry.resume().mark_attached(&registration)
                         {
                             tracing::error!(
                                 target: SESSION,
@@ -6755,7 +7067,7 @@ async fn run_resumable_session(
                                         remote_host,
                                     );
                                 }
-                                hand_over_detached_session(&session_registry, lease, &active_session_id)
+                                hand_over_detached_session(&session_registry, lease, &registration)
                                     .await;
                                 let _ = reply.send(resume::TakeoverOutcome::HandedOver);
                                 return;
@@ -6836,7 +7148,7 @@ async fn run_resumable_session(
         "ended",
         LIFECYCLES.ended(&lease.metadata.session_id),
     );
-    if let Err(error) = session_registry.resume().begin_drain(&active_session_id) {
+    if let Err(error) = session_registry.resume().begin_drain(&registration) {
         tracing::error!(
             target: SESSION,
             ?error,
@@ -6849,6 +7161,9 @@ async fn run_resumable_session(
             arcen_session::desktop_session::lock::CreatedDetach::KeptForSignIn,
         )
         .await;
+    }
+    if let Some(end) = ended.as_mut() {
+        end.reaped_after_hand_back(&lease).await;
     }
     let unheld = if display_is_held {
         None
@@ -6874,7 +7189,7 @@ async fn run_resumable_session(
         let termination = lease.start_terminate();
         termination.wait().await;
     }
-    if let Err(error) = session_registry.resume().complete_drain(&active_session_id) {
+    if let Err(error) = session_registry.resume().complete_drain(&registration) {
         tracing::error!(
             target: SESSION,
             ?error,
@@ -6966,15 +7281,23 @@ async fn next_microphone_agent_event(
     Some(*events.borrow_and_update())
 }
 
-async fn send_microphone_failure(control: &ControlSender, generation: u32) -> bool {
-    let stop = MicrophoneStreamStopMsg::new(
-        generation,
-        arcen_protocol::messages::MicrophoneStreamReason::CaptureFailure,
-    );
-    let message = serde_json::to_string(&stop).expect("microphone stop must serialize");
+/// Tells the Deck the Pier stopped its microphone while the session goes on,
+/// with the disabled result every Deck honours. (`microphone_stream_stop`
+/// is the Deck's message; a Deck did not act on one from the Pier.)
+async fn send_microphone_stop(
+    control: &ControlSender,
+    stop: arcen_protocol::messages::PierMicrophoneStop,
+) -> bool {
     control
-        .send_required(Message::Text(message), MICROPHONE_STREAM_STOP)
+        .send_required(
+            Message::Text(microphone_stop_text(stop)),
+            arcen_protocol::messages::MICROPHONE_STREAM_RESULT,
+        )
         .await
+}
+
+fn microphone_stop_text(stop: arcen_protocol::messages::PierMicrophoneStop) -> String {
+    serde_json::to_string(&stop.deck_message()).expect("microphone result must serialize")
 }
 
 async fn shutdown_microphone_agent(agent: crate::microphone_input::MicrophoneAgent) -> bool {
@@ -6998,6 +7321,96 @@ async fn shutdown_microphone_agent(agent: crate::microphone_input::MicrophoneAge
     }
 }
 
+/// Starts an attachment's single capture fenced on its held display: from
+/// before READY until it is reaped, served or not, every write to the
+/// display (the restore after teardown, after an attachment aborted while
+/// it serves or stops, a resize's retarget) waits for its reap, within the
+/// fence's bound. A session that holds no display guard (Wayland, an X11
+/// session that was not resized) writes nothing after the capture, so its
+/// capture is not fenced and never holds a resume back.
+async fn spawn_first_capture(
+    config: capenc::CapencConfig,
+    display: Option<&mut HeldDisplayResources>,
+) -> Result<(capenc::CapencSession, ResolvedMediaPlan), capenc::CapencStartError> {
+    spawn_capture(config, capture_fence(display).as_ref()).await
+}
+
+/// Registers a capture about to start on the held display, which orders
+/// every later write to it after the capture's reap (see
+/// [`spawn_first_capture`]). Every capture that can serve on a guarded
+/// display is started under one: the first, and each replacement of it.
+fn capture_fence(display: Option<&mut HeldDisplayResources>) -> Option<capenc::ChildFence> {
+    let display = display.filter(|display| display.can_reassign())?;
+    let (fence, started) = capenc::ChildFence::new();
+    display.write_after(started);
+    Some(fence)
+}
+
+async fn spawn_capture(
+    config: capenc::CapencConfig,
+    fence: Option<&capenc::ChildFence>,
+) -> Result<(capenc::CapencSession, ResolvedMediaPlan), capenc::CapencStartError> {
+    match fence {
+        Some(fence) => capenc::spawn_fenced(config, fence).await,
+        None => capenc::spawn(config).await,
+    }
+}
+
+/// The transfer, primaries and matrix a `quality_settings` request is served
+/// with: the desktop rule the authentication-time plan went through
+/// (`resolve_desktop_plan`, then `serving_sdr_desktop`), so a request the
+/// served plan already honours (HDR withheld on an SDR desktop, `bt709`
+/// served as `srgb`) is no change. A served PQ plan proves a PQ source
+/// (a declared desktop, the Wayland fidelity route). A request the desktop
+/// refuses keeps its own axes; that refusal is reported where the respawn
+/// is decided.
+fn quality_override_colour(
+    request: VideoConfiguration,
+    served_transfer: TransferCharacteristics,
+    desktop: arcen_media::video::DesktopSignalEncoding,
+    client_accepts_srgb: bool,
+    administrator_pinned: bool,
+) -> VideoConfiguration {
+    let desktop = quality_override_source(served_transfer, desktop);
+    arcen_media::video::resolve_desktop_plan(request, desktop).map_or(request, |plan| {
+        plan.serving_sdr_desktop(client_accepts_srgb, administrator_pinned)
+            .video
+    })
+}
+
+/// What a quality override's source signal is: a served PQ plan proves a
+/// PQ source, whatever the configured desktop encoding says.
+fn quality_override_source(
+    served_transfer: TransferCharacteristics,
+    desktop: arcen_media::video::DesktopSignalEncoding,
+) -> arcen_media::video::DesktopSignalEncoding {
+    if served_transfer == TransferCharacteristics::Pq {
+        arcen_media::video::DesktopSignalEncoding::Rec2100Pq
+    } else {
+        desktop
+    }
+}
+
+/// Whether capenc can encode `video` from this source, by the shared rule
+/// it applies to a wide frame (`conversion_for_output`): BT.709 with
+/// Display-P3 primaries on an SDR desktop, for one, has no conversion and
+/// capenc would refuse it after the working capture was retired. An
+/// eight-bit contract takes no conversion there.
+fn capture_converts(
+    video: VideoConfiguration,
+    served_transfer: TransferCharacteristics,
+    desktop: arcen_media::video::DesktopSignalEncoding,
+) -> bool {
+    video.bit_depth == arcen_media::BitDepth::Eight
+        || arcen_media::video::conversion_for_output(
+            quality_override_source(served_transfer, desktop),
+            video.transfer,
+            video.primaries,
+            video.matrix,
+        )
+        .is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_attachment(
     ws: DirectSessionSocket,
@@ -7010,13 +7423,17 @@ async fn run_attachment(
     cursor_preference: CursorMode,
     display_mode: auth::SessionDisplayMode,
     monitors_requested: Option<u32>,
-    mut display: Option<&mut HeldDisplayResources>,
+    display: Option<&mut HeldDisplayResources>,
     shutdown: &mut watch::Receiver<bool>,
     remote_host: &str,
     remote_scope_id: Option<u32>,
     service_health: Arc<arcen_observability::ServiceHealth>,
     qos_targets: Arc<RwLock<QosTargets>>,
+    retirement: capenc::ChildFence,
 ) -> AttachmentEnd {
+    // Rebound so a live X11 resize can lend the display to its replacement
+    // epoch (beside the loop) and take it back.
+    let mut display = display;
     // Authenticated top-level identity for every session-scoped lifecycle
     // event emitted from this attachment (auth already confirmed this
     // username via PAM before a `SessionLease` could exist; `--no-auth`
@@ -7112,20 +7529,9 @@ async fn run_attachment(
         .is_some_and(|resources| resources.can_reassign())
         || wayland_resizable)
         && display_mode.allows_live_resize();
-    let path_signal_connection = ws.path_signal_connection();
+    let path_signal_connection = Some(ws.path_signal_connection());
     // Every role but control runs on its own lane and worker (ADR 0014).
-    // A transport without lanes cannot carry a session of this protocol.
-    let Some(lanes) = ws.lanes() else {
-        warn!(target: NET, "session transport has no lanes — closing connection");
-        let (mut sink, _stream) = ws.split();
-        send_critical_control(
-            &mut sink,
-            close_with_reason("this Pier requires the QUIC lane transport"),
-            "lanes_missing_close",
-        )
-        .await;
-        return AttachmentEnd::terminal(SessionEndReason::ProtocolError);
-    };
+    let lanes = ws.lanes().clone();
     let (mut sink, mut stream) = ws.split();
     if let Err(reason) = wayland_outputs_read {
         send_critical_control(
@@ -7191,6 +7597,21 @@ async fn run_attachment(
         execution
     });
     let authoritative_timezone = session_lease.and_then(SessionLease::timezone).cloned();
+    // A live resize an earlier attachment ended mid-way left the screen at
+    // either size: once the capture it retired is gone, put it back at the
+    // size the guard holds before it is captured, or capture the size it
+    // reads back at; refused when neither is known.
+    if let Some(resources) = display.as_mut() {
+        if let Err(reason) = resources.settle().await {
+            send_critical_control(
+                &mut sink,
+                close_with_reason(reason),
+                "display_unsettled_close",
+            )
+            .await;
+            return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
+        }
+    }
     let mut initial_capenc = match display
         .as_ref()
         .and_then(|resources| resources.resolution())
@@ -7264,6 +7685,8 @@ async fn run_attachment(
     let mut primary_frames_rx: Option<mpsc::Receiver<crate::media::annexb::AccessUnit>> = None;
     let mut multi_monitor_secondary_sources: Vec<multi_capenc::MonitorFrameSource> = Vec::new();
     let mut applied_multi_monitor_capability: Option<ServerMultiMonitorMsg> = None;
+    // Which monitor pipeline of the set may be restarted on its own (#685).
+    let mut monitor_restarts: Option<arcen_media::video::MonitorRestarts> = None;
     let (capenc, media_plan): (CapencHandle, ResolvedMediaPlan) = match multi_monitor_committed {
         Some((plan, carrier)) => {
             let capture_bindings = match wayland_capture_bindings(
@@ -7402,7 +7825,7 @@ async fn run_attachment(
                     return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                 }
             };
-            encoder_admission::emit_admission_telemetry(&decision);
+            arcen_observability::encoder_admission::log_admission(&decision.admission_records());
             let fps_stepdown = decision.fps_stepdown();
             // The accepted candidate's specs *and* the negotiated media roster
             // it was admitted with: the roster names each region's committed
@@ -7459,7 +7882,7 @@ async fn run_attachment(
                     Some(remote_host),
                 );
             }
-            let mut supervisor = match MultiCapencSupervisor::start(specs).await {
+            let mut supervisor = match MultiCapencSupervisor::start(specs, retirement).await {
                 Ok(supervisor) => supervisor,
                 Err(error) => {
                     // An error, not a warning: at the default log level this
@@ -7499,7 +7922,7 @@ async fn run_attachment(
                     %error,
                     "multi-monitor pipelines resolved a non-exact or non-uniform geometry/backend — closing connection"
                 );
-                supervisor.shutdown().await;
+                stop_within(supervisor.shutdown(), capenc::FENCED_REAP_BOUND).await;
                 send_critical_control(
                     &mut sink,
                     close_with_reason(CAPTURE_ENCODER_INIT_FAILED),
@@ -7512,6 +7935,33 @@ async fn run_attachment(
                 .iter()
                 .map(|source| (source.session_monitor_id, source.plan))
                 .collect();
+            // Each display's own reason on its applied media plan, as the
+            // Windows Pier publishes it: a display moved to another encoder
+            // by admission, and a 4:2:0 request refused inside a 4:4:4
+            // contract.
+            let mut region_reasons = Vec::new();
+            for (monitor, reason) in decision.region_encoder_degradations() {
+                warn!(
+                    target: CAPENC,
+                    session_monitor_id = monitor.get(),
+                    reason,
+                    "display served on another encoder than the others"
+                );
+                region_reasons.push(arcen_outputs::RegionReason {
+                    session_monitor_id: monitor,
+                    reason,
+                    degraded: true,
+                });
+            }
+            for reason in encoder_plan.selected_chroma_reasons(&decision) {
+                info!(
+                    target: CAPENC,
+                    session_monitor_id = reason.session_monitor_id.get(),
+                    reason = reason.reason,
+                    "display's 4:2:0 request refused: the session's contract is 4:4:4"
+                );
+                region_reasons.push(*reason);
+            }
             let gate = multi_monitor_gate(&cfg);
             let capability = match multi_monitor::build_applied_capability(
                 &gate,
@@ -7523,6 +7973,7 @@ async fn run_attachment(
                     cfg.served_downgrade.as_ref(),
                     fps_stepdown.as_ref(),
                 ),
+                &region_reasons,
             ) {
                 Ok(capability) => capability,
                 Err(error) => {
@@ -7531,7 +7982,7 @@ async fn run_attachment(
                         %error,
                         "applied multi_monitor_v1 capability could not be assembled — closing connection"
                     );
-                    supervisor.shutdown().await;
+                    stop_within(supervisor.shutdown(), capenc::FENCED_REAP_BOUND).await;
                     send_critical_control(
                         &mut sink,
                         close_with_reason(CAPTURE_ENCODER_INIT_FAILED),
@@ -7550,7 +8001,7 @@ async fn run_attachment(
                     target: CAPENC,
                     "plan's primary monitor has no matching started pipeline — closing connection"
                 );
-                supervisor.shutdown().await;
+                stop_within(supervisor.shutdown(), capenc::FENCED_REAP_BOUND).await;
                 send_critical_control(
                     &mut sink,
                     close_with_reason(CAPTURE_ENCODER_INIT_FAILED),
@@ -7566,9 +8017,10 @@ async fn run_attachment(
             primary_frames_rx = Some(primary_source.frames);
             multi_monitor_secondary_sources = sources;
             applied_multi_monitor_capability = Some(capability);
+            monitor_restarts = Some(supervisor.restart_state(plan.generation));
             (CapencHandle::Multi(supervisor), media_plan)
         }
-        None => match capenc::spawn(initial_capenc.clone()).await {
+        None => match spawn_first_capture(initial_capenc.clone(), display.as_deref_mut()).await {
             Ok((session, plan)) => (CapencHandle::Single(session), plan),
             Err(error) => {
                 // An error, not a warning: at the default log level this
@@ -7619,7 +8071,7 @@ async fn run_attachment(
                     "input_setup_close",
                 )
                 .await;
-                capenc.shutdown().await;
+                stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                 return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
             }
             InputBackendChoice::Wayland(target) => {
@@ -7638,7 +8090,7 @@ async fn run_attachment(
                                         "region_input_setup_close",
                                     )
                                     .await;
-                                    capenc.shutdown().await;
+                                    stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                                     return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                                 }
                             }
@@ -7687,7 +8139,7 @@ async fn run_attachment(
                             "input_setup_close",
                         )
                         .await;
-                        capenc.shutdown().await;
+                        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                     }
                 }
@@ -7728,7 +8180,7 @@ async fn run_attachment(
                             "region_input_setup_close",
                         )
                         .await;
-                        capenc.shutdown().await;
+                        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                     }
                 };
@@ -7755,7 +8207,7 @@ async fn run_attachment(
                             "input_setup_close",
                         )
                         .await;
-                        capenc.shutdown().await;
+                        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                     }
                 };
@@ -7766,10 +8218,12 @@ async fn run_attachment(
                         // Committed text is typed on this session's own X
                         // server; without it the session types key
                         // positions only, as before.
-                        match controller.attach_x11_text(
+                        let x_target = crate::session::console::session_display(
                             input_display,
                             cfg.xauthority.as_deref().map(std::path::Path::new),
-                        ) {
+                            session_lease.map(|lease| lease.execution.identity.uid),
+                        );
+                        match x_target.and_then(|target| controller.attach_x11_text(target)) {
                             Ok(()) => info!(target: INPUT, "committed text available on Xorg"),
                             Err(error) => {
                                 warn!(target: INPUT, %error, "committed text unavailable on Xorg");
@@ -7803,7 +8257,7 @@ async fn run_attachment(
                             "input_setup_close",
                         )
                         .await;
-                        capenc.shutdown().await;
+                        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                     }
                 }
@@ -7827,7 +8281,7 @@ async fn run_attachment(
                         "joined_input_refused_close",
                     )
                     .await;
-                    capenc.shutdown().await;
+                    stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                     return AttachmentEnd::terminal(SessionEndReason::InputLost);
                 }
             }
@@ -7941,7 +8395,7 @@ async fn run_attachment(
                     %error,
                     "applied multi_monitor_v1 capability rejected by hello encoder — closing connection"
                 );
-                capenc.shutdown().await;
+                stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                 return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
             }
         };
@@ -8007,24 +8461,24 @@ async fn run_attachment(
         Ok(json) => json,
         Err(error) => {
             warn!(target: SESSION, %error, "lane attachment grant failed — closing connection");
-            capenc.shutdown().await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
             return AttachmentEnd::terminal(SessionEndReason::ProtocolError);
         }
     };
     if !send_critical_control(&mut sink, Message::Text(lane_grant), "lane_attachment").await {
-        capenc.shutdown().await;
+        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
     }
     match serde_json::to_string(&hello) {
         Ok(json) => {
             if !send_critical_control(&mut sink, Message::Text(json), "server_hello").await {
-                capenc.shutdown().await;
+                stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                 return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
             }
         }
         Err(e) => {
             warn!(target: SESSION, error = %e, "failed to serialize server_hello");
-            capenc.shutdown().await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
             return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
         }
     }
@@ -8046,7 +8500,7 @@ async fn run_attachment(
                 "client_hello_close",
             )
             .await;
-            capenc.shutdown().await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
             return handshake_receive_attachment_end(&error, refresh.as_ref());
         }
     };
@@ -8073,7 +8527,7 @@ async fn run_attachment(
                 "client_video_capability_mismatch_close",
             )
             .await;
-            capenc.shutdown().await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
             return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
         }
     }
@@ -8094,7 +8548,7 @@ async fn run_attachment(
             "region_input_negotiation_close",
         )
         .await;
-        capenc.shutdown().await;
+        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
     }
     let _negotiated_transport =
@@ -8119,7 +8573,7 @@ async fn run_attachment(
                     "transport_negotiation_close",
                 )
                 .await;
-                capenc.shutdown().await;
+                stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                 return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
             }
         };
@@ -8134,7 +8588,7 @@ async fn run_attachment(
                     "quality_settings_close",
                 )
                 .await;
-                capenc.shutdown().await;
+                stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                 return handshake_receive_attachment_end(&error, refresh.as_ref());
             }
         };
@@ -8150,7 +8604,7 @@ async fn run_attachment(
                 "quality_video_request_mismatch_close",
             )
             .await;
-            capenc.shutdown().await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
             return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
         }
     }
@@ -8190,28 +8644,16 @@ async fn run_attachment(
                     && initial_quality.codec != media_plan.codec_token();
                 let chroma_mismatch = !initial_quality.chroma.is_empty()
                     && initial_quality.chroma != media_plan.chroma_token();
-                let (bit_depth, color_range, color_matrix) =
-                    resolve_client_color_request_with_matrix_caps(
-                        cfg.color_policy,
-                        ColorCeiling {
-                            bit_depth: cfg.bit_depth,
-                            color_range: cfg.color_range,
-                            color_matrix: cfg.color_matrix,
-                        },
-                        ClientColorRequest {
-                            bit_depth: BitDepth::from_token(&initial_quality.bit_depth),
-                            color_range: ColorRange::from_token(&initial_quality.color_range),
-                            color_matrix: ColorMatrix::from_token(&initial_quality.color_matrix),
-                            supports_main10: client_hello.supports_main10,
-                            supports_main12: client_hello.supports_main12,
-                            supports_full_range: client_hello.supports_full_range,
-                            supports_identity_matrix: client_hello.supports_identity_matrix,
-                        },
-                        ColorMatrixCapabilities {
-                            bt601: client_hello.supports_bt601_matrix,
-                            bt2020_ncl: client_hello.supports_bt2020_ncl_matrix,
-                        },
-                    );
+                let (bit_depth, color_range, color_matrix) = resolve_quality_colour(
+                    cfg.color_policy,
+                    ColorCeiling {
+                        bit_depth: cfg.bit_depth,
+                        color_range: cfg.color_range,
+                        color_matrix: cfg.color_matrix,
+                    },
+                    QualityColourPreference::from_quality(&initial_quality),
+                    &client_hello,
+                );
                 let color_mismatch = bit_depth != media_plan.video.bit_depth
                     || color_range != media_plan.video.range
                     || color_matrix != media_plan.video.matrix;
@@ -8239,7 +8681,11 @@ async fn run_attachment(
                         "legacy_multi_monitor_quality_close",
                     )
                     .await;
-                    CapencHandle::Multi(supervisor).shutdown().await;
+                    stop_within(
+                        CapencHandle::Multi(supervisor).shutdown(),
+                        capenc::FENCED_REAP_BOUND,
+                    )
+                    .await;
                     return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                 }
             }
@@ -8267,7 +8713,10 @@ async fn run_attachment(
             // silently-defaulted colour field would produce a stream that
             // lies about its own colour, which is the exact failure this
             // workstream exists to remove.
-            let requested_bit_depth = BitDepth::from_token(&initial_quality.bit_depth);
+            // The three colour axes, parsed once for the resolver and the
+            // warnings below.
+            let preference = QualityColourPreference::from_quality(&initial_quality);
+            let requested_bit_depth = preference.bit_depth;
             if requested_bit_depth.is_none() {
                 warn!(
                     target: SESSION,
@@ -8275,7 +8724,7 @@ async fn run_attachment(
                     "quality_settings bit_depth token not recognised — treating as no client preference"
                 );
             }
-            let requested_color_range = ColorRange::from_token(&initial_quality.color_range);
+            let requested_color_range = preference.color_range;
             if requested_color_range.is_none() {
                 warn!(
                     target: SESSION,
@@ -8283,7 +8732,7 @@ async fn run_attachment(
                     "quality_settings color_range token not recognised — treating as no client preference"
                 );
             }
-            let requested_color_matrix = ColorMatrix::from_token(&initial_quality.color_matrix);
+            let requested_color_matrix = preference.color_matrix;
             if requested_color_matrix.is_none() {
                 warn!(
                     target: SESSION,
@@ -8335,30 +8784,43 @@ async fn run_attachment(
             // client can decode, regardless of what policy would otherwise
             // serve.
             let (resolved_bit_depth, resolved_color_range, resolved_color_matrix) =
-                resolve_client_color_request_with_matrix_caps(
+                resolve_quality_colour(
                     cfg.color_policy,
                     ColorCeiling {
                         bit_depth: cfg.bit_depth,
                         color_range: cfg.color_range,
                         color_matrix: cfg.color_matrix,
                     },
-                    ClientColorRequest {
-                        bit_depth: requested_bit_depth,
-                        color_range: requested_color_range,
-                        color_matrix: requested_color_matrix,
-                        supports_main10: client_hello.supports_main10,
-                        supports_main12: client_hello.supports_main12,
-                        supports_full_range: client_hello.supports_full_range,
-                        supports_identity_matrix: client_hello.supports_identity_matrix,
-                    },
-                    ColorMatrixCapabilities {
-                        bt601: client_hello.supports_bt601_matrix,
-                        bt2020_ncl: client_hello.supports_bt2020_ncl_matrix,
-                    },
+                    preference,
+                    &client_hello,
                 );
+            // Read from the client rather than hard-coded to BT.709. These
+            // two axes are how a Deck asks for HDR, so they take part in the
+            // respawn decision and reach capenc; an unknown or absent token
+            // keeps the host's current contract rather than a guess.
+            let requested_transfer = TransferCharacteristics::from_token(&initial_quality.transfer)
+                .unwrap_or(media_plan.video.transfer);
+            let requested_primaries = ColorPrimaries::from_token(&initial_quality.color_primaries)
+                .unwrap_or(media_plan.video.primaries);
+            let served_colour = quality_override_colour(
+                VideoConfiguration {
+                    bit_depth: resolved_bit_depth,
+                    range: resolved_color_range,
+                    matrix: resolved_color_matrix,
+                    primaries: requested_primaries,
+                    transfer: requested_transfer,
+                    ..media_plan.video
+                },
+                media_plan.video.transfer,
+                initial_capenc.desktop_encoding,
+                client_hello.supports_srgb_transfer,
+                initial_capenc.variant_pinned,
+            );
             let color_mismatch = resolved_bit_depth != media_plan.video.bit_depth
                 || resolved_color_range != media_plan.video.range
-                || resolved_color_matrix != media_plan.video.matrix;
+                || served_colour.matrix != media_plan.video.matrix
+                || served_colour.transfer != media_plan.video.transfer
+                || served_colour.primaries != media_plan.video.primaries;
             // Intent is fixed at spawn exactly as codec and chroma are, so
             // honouring a change costs the same respawn. Without this term a
             // client that already agrees with the host on every format axis —
@@ -8394,22 +8856,10 @@ async fn run_attachment(
                     };
                     let want_codec_enum =
                         VideoCodec::from_token(stated_codec).unwrap_or(media_plan.video.codec);
-                    // Read from the client rather than hard-coded to BT.709.
-                    // These two axes are how a Deck asks for HDR, and pinning
-                    // them here meant a PQ/BT.2020 request was served as
-                    // BT.709 while depth, chroma and matrix were honoured --
-                    // a stream whose signalling contradicted the ask.
-                    //
-                    // An unknown or absent token falls back to the host's
-                    // current contract, not to a guess: a newer client naming
-                    // a transfer this build does not know must not be served
-                    // something arbitrary.
-                    let requested_transfer =
-                        TransferCharacteristics::from_token(&initial_quality.transfer)
-                            .unwrap_or(media_plan.video.transfer);
-                    let requested_primaries =
-                        ColorPrimaries::from_token(&initial_quality.color_primaries)
-                            .unwrap_or(media_plan.video.primaries);
+                    // Transfer, primaries and matrix as this desktop serves
+                    // the request (`served_colour`, decided above with the
+                    // respawn): a PQ/BT.2020 ask is not served as BT.709
+                    // while depth, chroma and matrix are honoured.
                     let candidate_video = VideoConfiguration {
                         codec: want_codec_enum,
                         chroma: if final_yuv444 {
@@ -8419,9 +8869,9 @@ async fn run_attachment(
                         },
                         bit_depth: resolved_bit_depth,
                         range: resolved_color_range,
-                        matrix: resolved_color_matrix,
-                        primaries: requested_primaries,
-                        transfer: requested_transfer,
+                        matrix: served_colour.matrix,
+                        primaries: served_colour.primaries,
+                        transfer: served_colour.transfer,
                     };
                     // Validate coherence and backend capability before ever
                     // forwarding this to capenc: an incoherent request (e.g.
@@ -8498,7 +8948,13 @@ async fn run_attachment(
                             "client quality_settings ask for a contract this desktop cannot serve truthfully — keeping host plan"
                         );
                         (CapencHandle::Single(session), media_plan)
-                    } else if !color_contract_is_servable(candidate_video, &media_plan) {
+                    } else if !color_contract_is_servable(candidate_video, &media_plan)
+                        || !capture_converts(
+                            candidate_video,
+                            media_plan.video.transfer,
+                            initial_capenc.desktop_encoding,
+                        )
+                    {
                         warn!(
                             target: SESSION,
                             want_codec,
@@ -8532,14 +8988,36 @@ async fn run_attachment(
                         override_config.yuv444 = final_yuv444;
                         override_config.bit_depth = resolved_bit_depth;
                         override_config.color_range = resolved_color_range;
-                        override_config.color_matrix = resolved_color_matrix;
+                        override_config.color_matrix = candidate_video.matrix;
+                        override_config.transfer = candidate_video.transfer;
+                        override_config.color_primaries = candidate_video.primaries;
                         override_config.intent = resolved_intent;
                         override_config.motion_priority = resolved_priority;
                         override_config.encoder = concrete_encoder;
                         active_encode_intent = override_config.intent;
                         active_motion_priority = override_config.motion_priority;
-                        session.shutdown().await;
-                        match capenc::spawn(override_config.clone()).await {
+                        // The old child is stopped on a task of its own and
+                        // waited for only within its bound: a replacement
+                        // starts only once it was seen to exit, never beside
+                        // it. Otherwise the attachment ends and that task
+                        // (holding the display's fence) goes on reaping it.
+                        let retired = capture_retirement(Some(CapencHandle::Single(session)));
+                        if !retired.gone().await {
+                            warn!(
+                                target: CAPENC,
+                                "the capture before the quality change was not seen to exit — closing connection"
+                            );
+                            send_critical_control(
+                                &mut sink,
+                                close_with_reason(arcen_media::video::RETIRING_CAPTURE_REASON),
+                                "codec_respawn_close",
+                            )
+                            .await;
+                            return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
+                        }
+                        match spawn_first_capture(override_config.clone(), display.as_deref_mut())
+                            .await
+                        {
                             Ok((session, plan)) => {
                                 info!(
                                     target: SESSION,
@@ -8599,6 +9077,7 @@ async fn run_attachment(
     // states the contract it serves; that, not the request, sets priority,
     // intent and the served-pipeline label.
     let admitted_epoch = capenc.admitted_epoch();
+    let admission_downgrade = capenc.admission_downgrade();
     if let Some(epoch) = admitted_epoch {
         active_encode_intent = epoch.intent;
         active_motion_priority = epoch.priority;
@@ -8642,7 +9121,7 @@ async fn run_attachment(
             crate::clipboard::ClipboardBridgeKind::X11Child => {
                 let Some(binary) = session_agent_binary.clone() else {
                     warn!(target: SESSION, "clipboard agent binary unavailable");
-                    capenc.shutdown().await;
+                    stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                     return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                 };
                 match spawn_clipboard_agent(&binary, &lease.execution, negotiation, &session_log_id)
@@ -8674,7 +9153,7 @@ async fn run_attachment(
                     ),
                     Err(error) => {
                         warn!(target: SESSION, %error, "clipboard agent startup failed");
-                        capenc.shutdown().await;
+                        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                     }
                 }
@@ -8824,7 +9303,7 @@ async fn run_attachment(
         if let Some(agent) = microphone_agent.take() {
             shutdown_microphone_agent(agent).await;
         }
-        capenc.shutdown().await;
+        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
         return AttachmentEnd::terminal(SessionEndReason::WriterEnded);
     }
     // A headless Wayland desktop chose how its streams report the cursor
@@ -8901,7 +9380,7 @@ async fn run_attachment(
         if let Some(agent) = microphone_agent.take() {
             shutdown_microphone_agent(agent).await;
         }
-        capenc.shutdown().await;
+        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
         return AttachmentEnd::terminal(SessionEndReason::WriterEnded);
     }
     let client_tablet_capabilities = client_hello.effective_tablet_mode_capabilities();
@@ -9221,7 +9700,7 @@ async fn run_attachment(
         if let Some(agent) = microphone_agent.take() {
             shutdown_microphone_agent(agent).await;
         }
-        capenc.shutdown().await;
+        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
         return AttachmentEnd::terminal(SessionEndReason::WriterEnded);
     }
 
@@ -9256,16 +9735,20 @@ async fn run_attachment(
                 (cfg.display.as_str(), cfg.xauthority.as_deref()),
             );
             let samples = desktop_pointer.as_ref().map(|pointer| pointer.subscribe());
-            crate::cursor_watcher::spawn(display, xauthority, desktop_pointer.clone()).map(
-                |watcher| lane_workers::CursorFeed::Images {
-                    facts: watcher.facts,
-                    deck_draws_images: deck_cursor_images,
-                    pointer: samples.map(|samples| lane_workers::PointerFeed {
-                        samples,
-                        outputs: multi_monitor_committed.map(|(plan, _)| x11_pointer_layout(plan)),
-                    }),
-                },
+            crate::cursor_watcher::spawn(
+                display,
+                xauthority,
+                session_lease.map(|lease| lease.metadata.uid),
+                desktop_pointer.clone(),
             )
+            .map(|watcher| lane_workers::CursorFeed::Images {
+                facts: watcher.facts,
+                deck_draws_images: deck_cursor_images,
+                pointer: samples.map(|samples| lane_workers::PointerFeed {
+                    samples,
+                    outputs: multi_monitor_committed.map(|(plan, _)| x11_pointer_layout(plan)),
+                }),
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -9416,7 +9899,7 @@ async fn run_attachment(
             if let Some(agent) = microphone_agent.take() {
                 shutdown_microphone_agent(agent).await;
             }
-            capenc.shutdown().await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
             return AttachmentEnd::terminal(SessionEndReason::WriterEnded);
         }
     }
@@ -9614,7 +10097,7 @@ async fn run_attachment(
             emitter,
             LifecycleEventKind::NetworkPathActive,
             context,
-            crate::netinfo::lifecycle_fields(network),
+            arcen_telemetry::NetworkPathChange::Active(network).fields(),
         );
     }
 
@@ -9634,9 +10117,12 @@ async fn run_attachment(
         clipboard_queue.close();
     }
     let (ctrl_tx, ctrl_rx) = ControlSender::channel(CONTROL_CHANNEL_CAPACITY);
-    if let Some(message) =
-        served_downgrade_message(&cfg, &active_served_pipeline, active_aggregate_backend)
-    {
+    if let Some(message) = served_downgrade_message(
+        &cfg,
+        &active_served_pipeline,
+        active_aggregate_backend,
+        admission_downgrade,
+    ) {
         match serde_json::to_string(&message) {
             Ok(text) => {
                 if !ctrl_tx
@@ -9672,28 +10158,19 @@ async fn run_attachment(
     // Carrier A (multi-monitor): every other applied monitor gets its own
     // queue here, muxed together with the primary's queue — the mux is
     // fully built, with every monitor's queue in it, before *any* pump
-    // (primary's or any secondary's) is spawned. Every pump, once spawned,
-    // gets the resulting `Arc<MonitorMux>` passed in directly as its own
-    // `on_ended` hook (see `spawn_frame_pump`): the instant that pump's
-    // frame channel ends (pipeline crash or normal end), it calls
-    // `MonitorMux::close_and_clear_all` from inside its own task body,
-    // before its `JoinHandle` can resolve for any consumer — atomically
-    // closing *and clearing any buffered frames from* every monitor's
-    // queue, not only the one that ended, no matter which monitor's pump
-    // is the one that ends first. That is what actually guarantees no
-    // stale, already-buffered frame from a still-nominally-open sibling
-    // queue can leak out of `MonitorMux::dequeue` afterward; see that
-    // method's doc comment for the ordering hazard a plain single-queue
-    // `FrameQueue::close` cannot close on its own. There is deliberately no
-    // detached "watcher" task for any monitor any more — every pump's own
-    // task body is the sole place that ever calls `close_and_clear_all` for
-    // it, so the guarantee is identical and inline for all of them. Note
-    // this is strictly a superset of the single-monitor legacy guarantee:
-    // that path's only pump also gets `on_ended: None` unchanged (no mux
-    // exists to tear down). `mux_handle` below keeps the same mux reachable
-    // from the post-`select!`-loop teardown code too, so a
-    // sender/dispatcher/owner-command/shutdown-triggered end (i.e. nothing
-    // to do with any one pump) still tears every monitor down the same way.
+    // (primary's or any secondary's) is spawned. A monitor's pump that ends
+    // does not tear the mux down (#685): the secondary pumps report their
+    // end through `report_monitor_end`, the primary's is the `pump` the loop
+    // below awaits, and the loop restarts that monitor alone, its queue
+    // paused until the replacement's keyframe, while the other monitors keep
+    // streaming. When the set cannot be kept whole (the shared restart
+    // budget is spent, the desktop ended), the loop ends and the teardown
+    // after it calls `MonitorMux::close_and_clear_all` through `mux_handle`,
+    // atomically closing and clearing every monitor's queue, so no frame of
+    // any monitor is written afterwards; see that method's doc comment for
+    // the ordering hazard a plain single-queue `FrameQueue::close` cannot
+    // close on its own. A sender/dispatcher/owner-command/shutdown end tears
+    // every monitor down the same way.
     let mut mux_handle: Option<Arc<MonitorMux>> = None;
     // Only used for a committed multi-monitor plan: every secondary's
     // pump-spawn inputs, held here until the mux exists so no secondary
@@ -9702,6 +10179,7 @@ async fn run_attachment(
         plan: ResolvedMediaPlan,
         frames: mpsc::Receiver<crate::media::annexb::AccessUnit>,
         queue: Arc<FrameQueue>,
+        monitor: SessionMonitorId,
         monitor_id: u16,
         topology_generation: u64,
         stream_epoch: u64,
@@ -9711,16 +10189,37 @@ async fn run_attachment(
     let mut rate_queues: Vec<Arc<FrameQueue>> = vec![queue.clone()];
     // Each monitor's queue by its id, for its own line in health_stats.
     let mut monitor_queues: Vec<(SessionMonitorId, Arc<FrameQueue>)> = Vec::new();
+    // A multi-monitor set restarts one ended monitor pipeline on its own
+    // (#685): each monitor's pump reports its end, stamped with the
+    // topology generation and the run it served, and the restart decision
+    // (`arcen_media::video::MonitorRestarts`) ends every monitor together
+    // only when the shared budget is spent. Each lane's queue and keyframe
+    // handle are kept here for its replacement.
+    let (monitor_ended_tx, mut monitor_ended_rx) =
+        mpsc::unbounded_channel::<arcen_media::video::MonitorPipelineEnded>();
+    let mut monitor_lanes: Vec<MonitorLane> = Vec::new();
     let video_source = match multi_monitor_committed {
         None => VideoSource::Single(queue.clone()),
         Some((plan, _carrier)) => {
+            monitor_lanes.push(MonitorLane {
+                monitor: plan.primary().session_monitor_id,
+                queue: queue.clone(),
+                idr: idr.clone(),
+                generation: plan.generation,
+            });
             let mut mux_queues: Vec<(SessionMonitorId, Arc<FrameQueue>)> =
                 vec![(plan.primary().session_monitor_id, queue.clone())];
             let mut pending_secondaries: Vec<PendingSecondaryPump> = Vec::new();
             for source in multi_monitor_secondary_sources {
                 all_monitor_idrs.push(source.idr.clone());
                 all_monitor_bitrates.push(source.bitrate.clone());
-                let secondary_queue = Arc::new(FrameQueue::new(source.idr));
+                let secondary_queue = Arc::new(FrameQueue::new(source.idr.clone()));
+                monitor_lanes.push(MonitorLane {
+                    monitor: source.session_monitor_id,
+                    queue: Arc::clone(&secondary_queue),
+                    idr: source.idr,
+                    generation: plan.generation,
+                });
                 secondary_queue.apply_backlog_budget(source.plan.fps);
                 rate_queues.push(secondary_queue.clone());
                 mux_queues.push((source.session_monitor_id, secondary_queue.clone()));
@@ -9728,6 +10227,7 @@ async fn run_attachment(
                     plan: source.plan,
                     frames: source.frames,
                     queue: secondary_queue,
+                    monitor: source.session_monitor_id,
                     monitor_id: source.session_monitor_id.get(),
                     topology_generation: plan.generation.get(),
                     stream_epoch: plan.generation.get(),
@@ -9738,14 +10238,13 @@ async fn run_attachment(
                 Ok(mux) => {
                     let mux = Arc::new(mux);
                     for pending in pending_secondaries {
-                        // Fire-and-forget: this pump's own task body (via
-                        // `on_ended`) is now the only thing responsible for
-                        // tearing the mux down when it ends, so nothing
-                        // outside needs to hold or await its `JoinHandle` —
-                        // dropping it here does not cancel or detach the
-                        // spawned task; it keeps running to completion
-                        // exactly as it always did.
-                        spawn_frame_pump(
+                        // A monitor's pump that ends no longer tears the
+                        // mux down: it reports the end, and the loop below
+                        // restarts that monitor alone or ends every monitor
+                        // together (`MonitorMux::close_and_clear_all` after
+                        // the loop).
+                        let monitor = pending.monitor;
+                        let pump = spawn_frame_pump(
                             pending.plan,
                             pending.frames,
                             pending.queue,
@@ -9753,7 +10252,15 @@ async fn run_attachment(
                             pending.monitor_id,
                             pending.topology_generation,
                             pending.stream_epoch,
-                            Some(Arc::clone(&mux)),
+                        );
+                        report_monitor_end(
+                            pump,
+                            monitor_ended_tx.clone(),
+                            arcen_media::video::MonitorPipelineEnded {
+                                monitor,
+                                generation: plan.generation,
+                                run: 0,
+                            },
                         );
                     }
                     mux_handle = Some(Arc::clone(&mux));
@@ -9765,7 +10272,7 @@ async fn run_attachment(
                         %error,
                         "multi-monitor mux construction failed — closing connection"
                     );
-                    capenc.shutdown().await;
+                    stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
                     return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
                 }
             }
@@ -9776,18 +10283,9 @@ async fn run_attachment(
     // with capenc on a mid-session stream resize (single-monitor only;
     // structurally inert for multi-monitor — see `resize_supported` above).
     //
-    // Spawned only now, after `mux_handle` above is known: a committed
-    // multi-monitor plan's primary pump gets `mux_handle.clone()` as its
-    // `on_ended` hook, so it gets *exactly the same* immediate,
-    // inline-in-its-own-task-body atomic-teardown guarantee every secondary
-    // pump above now gets too — the instant *this* (root) monitor's
-    // pipeline ends, not only once the outer `select!` loop below happens
-    // to notice `pump` completed and falls through to the shared post-loop
-    // teardown code. That hook runs from inside this pump's own completing
-    // task body (see `spawn_frame_pump`): the `JoinHandle` this function
-    // returns cannot resolve `Ready` for any consumer (the video lane writer
-    // included) until that call has already finished running, since it is
-    // sequenced before this same task's return.
+    // A committed multi-monitor plan's primary pump does not tear the mux
+    // down when it ends: the loop below restarts the primary monitor alone,
+    // or ends every monitor together (see 3b above).
     let mut pump = spawn_frame_pump(
         media_plan,
         frames_rx,
@@ -9796,8 +10294,9 @@ async fn run_attachment(
         primary_monitor_id,
         region_topology_generation,
         region_topology_generation,
-        mux_handle.clone(),
     );
+    // The run of the primary monitor's pipeline that `pump` serves.
+    let mut primary_run: u32 = 0;
     let sender_audio = audio_queue.clone();
     let sender_clipboard = Arc::clone(&clipboard_queue);
     let sender_audio_control = audio_control.clone();
@@ -9847,7 +10346,7 @@ async fn run_attachment(
             .map(crate::microphone_input::MicrophoneAgent::frame_sender),
         microphone_stream
             .codec
-            .map(|codec| MicrophoneIngressValidator::new(codec, microphone_generation)),
+            .map(|codec| MicrophonePreflight::new(codec, microphone_generation)),
     )));
     let mut microphone_events = microphone_agent
         .as_ref()
@@ -10022,6 +10521,20 @@ async fn run_attachment(
                 });
             // One desktop copy can reach the Pier twice, from either bridge.
             let mut host_copy_repeats = arcen_media::clipboard::RepeatedCopyFilter::new();
+            // Each direction's whole check (a PNG decode of up to 64 MiB)
+            // runs on a checker thread of its own, never on this loop
+            // (#716). Without one the clipboard is off for the attachment.
+            let clipboard_checker = || {
+                clipboard_negotiation.and_then(|_| {
+                    ClipboardChecker::start()
+                        .map_err(|error| {
+                            warn!(target: SESSION, %error, "clipboard checker not started; clipboard off");
+                        })
+                        .ok()
+                })
+            };
+            let deck_item_checker = clipboard_checker();
+            let host_copy_checker = clipboard_checker();
             let mut clipboard_expiry = tokio::time::interval(Duration::from_secs(1));
             let mut microphone_stats_tick = tokio::time::interval(MICROPHONE_STATS_INTERVAL);
             clipboard_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -10123,6 +10636,25 @@ async fn run_attachment(
                             "running",
                         );
                     }
+                    checked = next_checked(deck_item_checker.as_ref()) => match checked {
+                        // Handed to the bridge's own writer: this loop never
+                        // waits on the helper. With the bridge gone it is
+                        // dropped (and scrubbed).
+                        Ok(item) => {
+                            crate::clipboard::offer_deck_item(
+                                &mut host_copy_repeats,
+                                clipboard_agent.as_ref(),
+                                item,
+                            );
+                        }
+                        Err(refused) => deck_item_refused(refused.sequence, refused.kind, refused.error),
+                    },
+                    checked = next_checked(host_copy_checker.as_ref()) => {
+                        // Closed with the bridge: the item is dropped.
+                        if let Ok(item) = checked {
+                            let _ = disp_clipboard_queue.enqueue(item);
+                        }
+                    }
                     bridge_event = next_clipboard_bridge_event(&mut clipboard_agent) => {
                         let agent_message = match bridge_event {
                             crate::clipboard::ClipboardBridgeEvent::Message(message) => message,
@@ -10175,7 +10707,7 @@ async fn run_attachment(
                                     message,
                                     clipboard_negotiation,
                                     agent_reassembler.as_mut(),
-                                    &disp_clipboard_queue,
+                                    host_copy_checker.as_ref(),
                                     &mut host_copy_repeats,
                                 );
                                 None
@@ -10236,7 +10768,12 @@ async fn run_attachment(
                                     continue;
                                 }
                                 warn!(target: AUDIO, "microphone helper exited unexpectedly");
-                                if !send_microphone_failure(&disp_ctrl, microphone_generation).await {
+                                if !send_microphone_stop(
+                                    &disp_ctrl,
+                                    arcen_protocol::messages::PierMicrophoneStop::Helper,
+                                )
+                                .await
+                                {
                                     break SessionEndReason::WriterEnded;
                                 }
                             }
@@ -10428,9 +10965,7 @@ async fn run_attachment(
                             let stop =
                                 serde_json::from_value::<MicrophoneStreamStopMsg>(value);
                             match stop {
-                                Ok(stop)
-                                    if stop.is_valid()
-                                        && stop.generation == microphone_generation =>
+                                Ok(stop) if stop.is_valid_for(Some(microphone_generation)) =>
                                 {
                                     lock_recover(&disp_microphone_state).stop();
                                     info!(
@@ -10534,18 +11069,17 @@ async fn run_attachment(
                     Ok(Message::Binary(bytes)) => {
                         match bytes.first().copied().and_then(|b| FrameType::try_from(b).ok()) {
                             Some(FrameType::Clipboard) => {
-                                if let Some(item) = handle_deck_clipboard_binary(
-                                    &bytes,
-                                    clipboard_negotiation,
-                                    deck_reassembler.as_mut(),
+                                if let (Some(item), Some(checker)) = (
+                                    handle_deck_clipboard_binary(
+                                        &bytes,
+                                        clipboard_negotiation,
+                                        deck_reassembler.as_mut(),
+                                    ),
+                                    deck_item_checker.as_ref(),
                                 ) {
-                                    // Handed to the bridge's own writer:
-                                    // this loop never waits on the helper.
-                                    crate::clipboard::offer_deck_item(
-                                        &mut host_copy_repeats,
-                                        clipboard_agent.as_ref(),
-                                        item,
-                                    );
+                                    // Checked whole on the session's checker,
+                                    // then handed to the bridge's writer.
+                                    let _ = checker.submit(item);
                                 }
                             }
                             #[cfg(all(target_os = "linux", feature = "experimental-raw-hid"))]
@@ -10773,6 +11307,8 @@ async fn run_attachment(
                 start_bps,
                 plan.fps.max(1),
             );
+            let mut launches: Vec<u64> =
+                bitrate_senders.iter().map(BitrateRequester::launch).collect();
             let mut path_state = arcen_telemetry::PathSignalState::default();
             let path_started = tokio::time::Instant::now();
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -10907,6 +11443,7 @@ async fn run_attachment(
                         .or_else(|| governor.as_ref().map(|_| host_fps));
                     asked_fps = want_fps.unwrap_or(plan.fps);
                     let loss = controller.last_loss_evidence();
+                    follow_relaunches(&mut launches, &bitrate_senders, &mut pipeline_sync);
                     // Every tick, not only on a change: a pipeline whose
                     // mailbox was full catches up with the latest target.
                     let outcome = pipeline_sync.sync(
@@ -11285,7 +11822,7 @@ async fn run_attachment(
                                 &health_emitter,
                                 LifecycleEventKind::NetworkPathChanged,
                                 network_context,
-                                crate::netinfo::changed_fields(old, new),
+                                arcen_telemetry::NetworkPathChange::Changed { old, new }.fields(),
                             );
                         }
                         (Some(old), None) => {
@@ -11293,7 +11830,7 @@ async fn run_attachment(
                                 &health_emitter,
                                 LifecycleEventKind::NetworkPathLost,
                                 network_context,
-                                crate::netinfo::lost_fields(old),
+                                arcen_telemetry::NetworkPathChange::Lost(old).fields(),
                             );
                             network_lost_at_ms = Some(monotonic_now_ms);
                         }
@@ -11304,7 +11841,11 @@ async fn run_attachment(
                                 &health_emitter,
                                 LifecycleEventKind::NetworkPathRestored,
                                 network_context,
-                                crate::netinfo::restored_fields(new, gap_ms),
+                                arcen_telemetry::NetworkPathChange::Restored {
+                                    snapshot: new,
+                                    gap_ms,
+                                }
+                                .fields(),
                             );
                             network_lost_at_ms = None;
                         }
@@ -11363,6 +11904,11 @@ async fn run_attachment(
     };
     let mut guest_check = tokio::time::interval(Duration::from_secs(2));
     guest_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The one monitor replacement being tried, beside the loop (#685).
+    let mut monitor_recovery: Option<MonitorRecovery<'_>> = None;
+    // The single capture's replacement epoch being started (a restart, the
+    // Auto epoch after a Speed shortfall, or a resize), beside the loop.
+    let mut epoch_replacement: Option<EpochReplacement<'_>> = None;
     let end_reason = loop {
         tokio::select! {
             changed = async {
@@ -11487,6 +12033,12 @@ async fn run_attachment(
                             }
                         }
                     }
+                    super::joined_input::JoinedInputEvent::PenRestored => {
+                        let result = arcen_input::joined_input::pen_restored_result(&tablet_mode_settled);
+                        if let Some(json) = result.and_then(|result| serde_json::to_string(&result).ok()) {
+                            ctrl_tx.send_best_effort(Message::Text(json), arcen_protocol::messages::TABLET_MODE_RESULT);
+                        }
+                    }
                     super::joined_input::JoinedInputEvent::End(reason) => {
                         // Fail safe: nothing reached another session; the
                         // desktop is handed back as on any detach.
@@ -11519,12 +12071,232 @@ async fn run_attachment(
                 }
                 break SessionEndReason::InputLost;
             }
-            r = &mut pump => {
+            Some(end) = monitor_ended_rx.recv(), if monitor_recovery.is_none() => {
+                // A secondary monitor's pipeline ended: it is restarted
+                // alone while the other monitors keep streaming (#685), one
+                // monitor at a time, beside this loop.
+                let (Some(CapencHandle::Multi(supervisor)), Some(restarts), Some((plan, _carrier))) =
+                    (capenc.as_mut(), monitor_restarts.as_mut(), multi_monitor_committed)
+                else {
+                    continue;
+                };
+                let Some(lane) = monitor_lanes.iter().find(|lane| lane.monitor == end.monitor) else {
+                    debug!(
+                        target: MEDIA,
+                        monitor = end.monitor.get(),
+                        "a pipeline end for a monitor this attachment does not serve is ignored"
+                    );
+                    continue;
+                };
+                let rebinding = MonitorRebinding {
+                    cfg: Arc::clone(&cfg),
+                    plan,
+                    wayland_now: wayland_now.clone(),
+                    session_lease,
+                };
+                let decision = restarts.on_pipeline_ended(end, attachment_clock.elapsed());
+                match next_monitor_try(supervisor, restarts, decision, end.run, 0, None, attachment_clock, lane, rebinding, None) {
+                    MonitorRecoveryStep::Try(recovery) => monitor_recovery = Some(recovery),
+                    MonitorRecoveryStep::Ignored => {}
+                    MonitorRecoveryStep::EndAll(close) => {
+                        if ctrl_tx
+                            .send_required(close_with_reason(close), "monitor_capture_replacement_close")
+                            .await
+                        {
+                            let _ = ctrl_tx.barrier().await;
+                        }
+                        break SessionEndReason::MediaEnded;
+                    }
+                }
+            }
+            outcome = next_monitor_try_outcome(monitor_recovery.as_mut()) => {
+                // A monitor's replacement try finished; it is adopted only
+                // while it is still the monitor's current run of the set
+                // being served.
+                let Some(recovery) = monitor_recovery.take() else {
+                    discard_monitor_try(outcome);
+                    continue;
+                };
+                let MonitorRecovery { monitor, run, attempt, tries, primary, .. } = recovery;
+                let (Some(CapencHandle::Multi(supervisor)), Some(restarts), Some((plan, _carrier))) =
+                    (capenc.as_mut(), monitor_restarts.as_mut(), multi_monitor_committed)
+                else {
+                    discard_monitor_try(outcome);
+                    match primary {
+                        Some(reason) => break reason,
+                        None => continue,
+                    }
+                };
+                let Some(lane) = monitor_lanes.iter().find(|lane| lane.monitor == monitor) else {
+                    discard_monitor_try(outcome);
+                    match primary {
+                        Some(reason) => break reason,
+                        None => continue,
+                    }
+                };
+                let mut refused_retirement = None;
+                let decision = match outcome {
+                    MonitorTry::DesktopGone(close) => {
+                        if ctrl_tx
+                            .send_required(close_with_reason(close), "monitor_capture_replacement_close")
+                            .await
+                        {
+                            let _ = ctrl_tx.barrier().await;
+                        }
+                        break SessionEndReason::MediaEnded;
+                    }
+                    MonitorTry::Failed => restarts.on_replacement_failed(monitor, attachment_clock.elapsed()),
+                    MonitorTry::Ready { replacement, pump: replacement_pump, wayland } => {
+                        match restarts.check_replacement(monitor, run, replacement.binding()) {
+                            Ok(()) => {
+                                supervisor.adopt(*replacement);
+                                if !lane.queue.activate_generation() {
+                                    error!(
+                                        target: MEDIA,
+                                        monitor = monitor.get(),
+                                        "a monitor's replacement lost its pinned recovery AU; every monitor ends together"
+                                    );
+                                    replacement_pump.abort();
+                                    if ctrl_tx
+                                        .send_required(close_with_reason(MONITOR_KEEPS_FAILING), "monitor_capture_replacement_close")
+                                        .await
+                                    {
+                                        let _ = ctrl_tx.barrier().await;
+                                    }
+                                    break SessionEndReason::MediaEnded;
+                                }
+                                let _ = restarts.on_recovered(monitor, run);
+                                info!(
+                                    target: MEDIA,
+                                    monitor = monitor.get(),
+                                    run,
+                                    attempt,
+                                    "a monitor's video capture was replaced; its lane resumed with a keyframe"
+                                );
+                                // Input follows a compositor that replaced
+                                // the session's streams, as on a single
+                                // capture's restart.
+                                if let Some(current) = wayland {
+                                    if let (Some(previous), Some(lease), Some(retarget)) =
+                                        (wayland_now.as_ref(), session_lease, wayland_retarget.as_ref())
+                                    {
+                                        if let Err(error) = follow_wayland_generation(previous, &current, lease, retarget) {
+                                            warn!(target: INPUT, %error, monitor = monitor.get(), "Wayland input could not follow the replaced stream");
+                                        }
+                                    }
+                                    wayland_now = Some(*current);
+                                }
+                                if primary.is_some() {
+                                    pump.abort();
+                                    pump = replacement_pump;
+                                    primary_run = run;
+                                } else {
+                                    report_monitor_end(
+                                        replacement_pump,
+                                        monitor_ended_tx.clone(),
+                                        arcen_media::video::MonitorPipelineEnded {
+                                            monitor,
+                                            generation: lane.generation,
+                                            run,
+                                        },
+                                    );
+                                }
+                                follow_content_stats(&content_stats, capenc.as_ref());
+                                continue;
+                            }
+                            Err(refused) => {
+                                let reason = match refused {
+                                    arcen_media::video::ReplacementRefused::Rebound(mismatch) => mismatch.token(),
+                                    arcen_media::video::ReplacementRefused::NotRestarting => "not_restarting",
+                                };
+                                warn!(
+                                    target: CAPENC,
+                                    monitor = monitor.get(),
+                                    run,
+                                    reason,
+                                    "a monitor's replacement capture is no longer current or came up on another binding; it is not served"
+                                );
+                                // The next try starts only once it was seen to exit.
+                                replacement_pump.abort();
+                                drop(wayland);
+                                refused_retirement = Some(retire_within(Some(replacement.shutdown()), CAPTURE_RETIRE_BOUND));
+                                restarts.on_replacement_failed(monitor, attachment_clock.elapsed())
+                            }
+                        }
+                    }
+                };
+                let rebinding = MonitorRebinding {
+                    cfg: Arc::clone(&cfg),
+                    plan,
+                    wayland_now: wayland_now.clone(),
+                    session_lease,
+                };
+                match next_monitor_try(supervisor, restarts, decision, run, tries, primary, attachment_clock, lane, rebinding, refused_retirement) {
+                    MonitorRecoveryStep::Try(recovery) => monitor_recovery = Some(recovery),
+                    MonitorRecoveryStep::Ignored => {
+                        if let Some(reason) = primary {
+                            break reason;
+                        }
+                    }
+                    MonitorRecoveryStep::EndAll(close) => {
+                        if ctrl_tx
+                            .send_required(close_with_reason(close), "monitor_capture_replacement_close")
+                            .await
+                        {
+                            let _ = ctrl_tx.barrier().await;
+                        }
+                        break SessionEndReason::MediaEnded;
+                    }
+                }
+            }
+            r = &mut pump, if monitor_recovery.is_none() && epoch_replacement.is_none() => {
                 let reason = r.unwrap_or(SessionEndReason::MediaEnded);
+                // The primary monitor of a multi-monitor set is restarted
+                // alone like any other monitor (#685), beside this loop.
+                if let (Some(CapencHandle::Multi(supervisor)), Some(restarts), Some((plan, _carrier))) =
+                    (capenc.as_mut(), monitor_restarts.as_mut(), multi_monitor_committed)
+                {
+                    let Some(lane) = monitor_lanes.first() else {
+                        break reason;
+                    };
+                    let end = arcen_media::video::MonitorPipelineEnded {
+                        monitor: lane.monitor,
+                        generation: lane.generation,
+                        run: primary_run,
+                    };
+                    let rebinding = MonitorRebinding {
+                        cfg: Arc::clone(&cfg),
+                        plan,
+                        wayland_now: wayland_now.clone(),
+                        session_lease,
+                    };
+                    let decision = restarts.on_pipeline_ended(end, attachment_clock.elapsed());
+                    match next_monitor_try(supervisor, restarts, decision, primary_run, 0, Some(reason), attachment_clock, lane, rebinding, None) {
+                        MonitorRecoveryStep::Try(recovery) => {
+                            // The ended pump is never polled again.
+                            pump = primary_pump_placeholder();
+                            monitor_recovery = Some(recovery);
+                            continue;
+                        }
+                        // The pump that ended serves the primary's current
+                        // run, so its end is never stale; nothing to restart.
+                        MonitorRecoveryStep::Ignored => break reason,
+                        MonitorRecoveryStep::EndAll(close) => {
+                            if ctrl_tx
+                                .send_required(close_with_reason(close), "monitor_capture_replacement_close")
+                                .await
+                            {
+                                let _ = ctrl_tx.barrier().await;
+                            }
+                            break SessionEndReason::MediaEnded;
+                        }
+                    }
+                }
                 // A single capture epoch that ended on its own (capture
                 // process died, its source was replaced) is restarted inside
-                // this attachment, keyframe first; audio, microphone and input
-                // keep running. A capture that keeps failing ends it.
+                // this attachment, keyframe first, beside this loop; audio,
+                // microphone and input keep running. A capture that keeps
+                // failing ends it.
                 if reason != SessionEndReason::MediaEnded
                     || !matches!(capenc, Some(CapencHandle::Single(_)))
                 {
@@ -11532,103 +12304,45 @@ async fn run_attachment(
                     break reason;
                 }
                 queue.begin_generation();
-                if let Some(session) = capenc.take() {
-                    session.shutdown().await;
+                // The ended pump is never polled again.
+                pump = primary_pump_placeholder();
+                speed_guard = None;
+                let ended = capenc.take();
+                epoch_replacement = Some(capture_restart_try(
+                    &mut capture_restarts,
+                    attachment_clock,
+                    0,
+                    ended,
+                    display.as_deref_mut(),
+                    EpochBase {
+                        queue: Arc::clone(&queue),
+                        idr: idr.clone(),
+                        config: active_capenc_config.clone(),
+                        plan: current_plan,
+                        wayland_now: wayland_now.clone(),
+                        session_lease,
+                    },
+                ));
+            }
+            outcome = next_epoch_outcome(epoch_replacement.as_mut()) => {
+                let mut outcome = outcome;
+                if let Some(lent) = outcome.take_display() {
+                    display = Some(lent);
                 }
-                // Each try consumes one restart of the shared budget: a
-                // replacement that fails to start or to deliver a keyframe
-                // (a Wayland agent that has not yet replaced a closed stream,
-                // or one still tearing down) is retried, not fatal, until
-                // the budget is spent.
-                let mut tries = 0_u32;
-                let replaced = loop {
-                    let attempt = match capture_restarts.on_epoch_ended(attachment_clock.elapsed()) {
-                        arcen_media::video::CaptureRestartDecision::Restart { attempt } => attempt,
-                        arcen_media::video::CaptureRestartDecision::Exhausted => {
-                            // A desktop that ended meanwhile is reported as
-                            // such, not as a failing capture.
-                            let reason = match (wayland_now.as_ref(), session_lease) {
-                                (Some(ready), Some(lease)) => wayland_capture_source(ready, lease)
-                                    .await
-                                    .err()
-                                    .unwrap_or("video capture keeps failing on the host"),
-                                (None, Some(lease)) if x11_desktop_ended(lease) => {
-                                    DESKTOP_ENDED_REASON
-                                }
-                                _ => "video capture keeps failing on the host",
-                            };
-                            warn!(target: MEDIA, reason, "video capture could not be replaced; ending the attachment");
-                            break Err(reason);
-                        }
-                    };
-                    if tries > 0 {
-                        tokio::time::sleep(CAPTURE_RETRY_DELAY).await;
-                    }
-                    tries += 1;
-                    if let (None, Some(lease)) = (wayland_now.as_ref(), session_lease) {
-                        if x11_desktop_ended(lease) {
-                            warn!(target: MEDIA, "X11 desktop gone; ending the attachment");
-                            break Err(DESKTOP_ENDED_REASON);
-                        }
-                    }
-                    warn!(target: MEDIA, attempt, "video capture epoch ended; starting a replacement");
-                    // A Wayland session's stream may have been replaced (new
-                    // node, next generation); a desktop whose agent is gone
-                    // has ended.
-                    let epoch_ready = match (wayland_now.as_ref(), session_lease) {
-                        (Some(ready), Some(lease)) => match wayland_capture_source(ready, lease).await {
-                            Ok(current) => Some(current),
-                            Err(reason) => {
-                                warn!(target: MEDIA, reason, "Wayland desktop gone; ending the attachment");
-                                break Err(reason);
-                            }
-                        },
-                        _ => None,
-                    };
-                    let mut epoch_config = active_capenc_config.clone();
-                    if let Some(ready) = epoch_ready.as_ref() {
-                        let wide = match session_lease {
-                            Some(lease) => {
-                                wayland_wide_streams(
-                                    epoch_config.bit_depth == arcen_media::BitDepth::Ten,
-                                    ready,
-                                    lease,
-                                )
-                                .await
-                            }
-                            None => None,
-                        };
-                        if let Some(execution) = epoch_config.execution.as_mut() {
-                            follow_wayland_outputs(execution, ready, wide.as_deref());
-                        }
-                    }
-                    let (mut session, plan) = match capenc::spawn(epoch_config.clone()).await {
-                        Ok(spawned) => spawned,
-                        Err(error) => {
-                            warn!(target: CAPENC, %error, attempt, "replacement capture epoch failed to start");
-                            continue;
-                        }
-                    };
-                    if plan.width != current_plan.width
-                        || plan.height != current_plan.height
-                        || !resize_contract_matches(current_plan, plan)
-                    {
-                        session.shutdown().await;
-                        warn!(target: CAPENC, attempt, "replacement capture epoch changed geometry or media contract");
-                        continue;
-                    }
-                    match pump_replacement_epoch(&mut session, plan, &queue, mux_handle.clone(), &idr).await {
-                        Ok(replacement_pump) => {
-                            break Ok((session, replacement_pump, epoch_ready, epoch_config, attempt));
-                        }
-                        Err(()) => {
-                            session.shutdown().await;
-                        }
-                    }
+                // The single capture's replacement epoch finished; it is
+                // adopted only while no other capture serves.
+                let Some(replacement) = epoch_replacement.take() else {
+                    discard_epoch_try(outcome);
+                    continue;
                 };
-                let (session, replacement_pump, epoch_ready, epoch_config, attempt) = match replaced {
-                    Ok(replaced) => replaced,
-                    Err(reason) => {
+                if capenc.is_some() {
+                    warn!(target: MEDIA, "a replacement capture epoch is no longer current; it is not served");
+                    discard_epoch_try(outcome);
+                    continue;
+                }
+                match outcome {
+                    EpochTry::WriterEnded => break SessionEndReason::WriterEnded,
+                    EpochTry::Restart(RestartTry::Ends(reason)) => {
                         if ctrl_tx
                             .send_required(close_with_reason(reason), "capture_replacement_close")
                             .await
@@ -11637,49 +12351,298 @@ async fn run_attachment(
                         }
                         break SessionEndReason::MediaEnded;
                     }
-                };
-                pump = replacement_pump;
-                capenc = Some(CapencHandle::Single(session));
-                follow_content_stats(&content_stats, capenc.as_ref());
-                follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
-                speed_guard = speed_guard_for(capenc.as_ref(), &epoch_config);
-                if let (Some(ready), Some(previous), Some(lease), Some(retarget)) = (
-                    epoch_ready.as_ref(),
-                    wayland_now.as_ref(),
-                    session_lease,
-                    wayland_retarget.as_ref(),
-                ) {
-                    if ready.generation != previous.generation {
-                        let followed = crate::input::wayland::WaylandInputTarget::from_session(
-                            ready,
-                            lease.metadata.uid,
-                            &lease.metadata.session_id,
-                            lease.metadata.agent_pid,
-                        )
-                        .map_err(|error| error.to_string())
-                        .and_then(|target| retarget.retarget(target).map_err(|error| error.to_string()));
-                        if let Err(error) = followed {
-                            warn!(target: INPUT, %error, "Wayland input could not follow the replaced stream");
+                    EpochTry::Restart(RestartTry::Failed) => {
+                        epoch_replacement = Some(capture_restart_try(
+                            &mut capture_restarts,
+                            attachment_clock,
+                            replacement.tries,
+                            None,
+                            display.as_deref_mut(),
+                            EpochBase {
+                                queue: Arc::clone(&queue),
+                                idr: idr.clone(),
+                                config: active_capenc_config.clone(),
+                                plan: current_plan,
+                                wayland_now: wayland_now.clone(),
+                                session_lease,
+                            },
+                        ));
+                    }
+                    EpochTry::Restart(RestartTry::Ready { epoch, epoch_ready, attempt }) => {
+                        let ReplacedEpoch { session, pump: replacement_pump, config: epoch_config, .. } = *epoch;
+                        // The placeholder that stood in for the pump.
+                        pump.abort();
+                        pump = replacement_pump;
+                        capenc = Some(CapencHandle::Single(session));
+                        follow_content_stats(&content_stats, capenc.as_ref());
+                        follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
+                        speed_guard = speed_guard_for(capenc.as_ref(), &epoch_config);
+                        if let (Some(ready), Some(previous), Some(lease), Some(retarget)) = (
+                            epoch_ready.as_deref(),
+                            wayland_now.as_ref(),
+                            session_lease,
+                            wayland_retarget.as_ref(),
+                        ) {
+                            if let Err(error) = follow_wayland_generation(previous, ready, lease, retarget) {
+                                warn!(target: INPUT, %error, "Wayland input could not follow the replaced stream");
+                            }
                         }
+                        if let Some(ready) = epoch_ready {
+                            wayland_now = Some(*ready);
+                        }
+                        active_capenc_config = epoch_config;
+                        if !queue.activate_generation() {
+                            tracing::error!(target: MEDIA, "replacement generation lost its pinned recovery AU");
+                            break SessionEndReason::MediaEnded;
+                        }
+                        info!(
+                            target: MEDIA,
+                            attempt,
+                            generation = wayland_now.as_ref().map(|ready| ready.generation),
+                            "video capture epoch replaced; streaming resumed with a keyframe"
+                        );
+                    }
+                    EpochTry::SpeedFallback(replaced) => {
+                        let epoch = match replaced {
+                            Ok(epoch) => epoch,
+                            Err(reason) => {
+                                warn!(target: MEDIA, reason, "Speed could not be replaced by Auto; ending the attachment");
+                                if ctrl_tx
+                                    .send_required(close_with_reason("video capture could not continue after Speed fell below its floor"), "speed_guard_close")
+                                    .await
+                                {
+                                    let _ = ctrl_tx.barrier().await;
+                                }
+                                break SessionEndReason::MediaEnded;
+                            }
+                        };
+                        let ReplacedEpoch { session, plan, pump: replacement_pump, config: epoch_config } = *epoch;
+                        // The placeholder that stood in for the pump.
+                        pump.abort();
+                        pump = replacement_pump;
+                        let served = served_pipeline_from_admission(session.capture_admission().and_then(|notice| notice.served()?.epoch()), || {
+                            arcen_protocol::messages::ServedStreamPipeline::Auto
+                        });
+                        capenc = Some(CapencHandle::Single(session));
+                        follow_content_stats(&content_stats, capenc.as_ref());
+                        follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
+                        current_plan = plan;
+                        active_capenc_config = epoch_config;
+                        if !queue.activate_generation() {
+                            tracing::error!(target: MEDIA, "the Auto generation lost its pinned recovery AU");
+                            break SessionEndReason::MediaEnded;
+                        }
+                        let message = arcen_protocol::messages::ServedPipelineMsg::new(
+                            served.clone(),
+                            "hardware",
+                            Some(arcen_media::video::AdmissionReason::SpeedRuntimeBelowFloor.token().to_owned()),
+                        );
+                        match serde_json::to_string(&message) {
+                            Ok(text) => {
+                                if !ctrl_tx.send_required(Message::Text(text.into()), "served_pipeline").await {
+                                    warn!(target: MEDIA, "the Deck could not be told Speed is now served as Auto");
+                                }
+                            }
+                            Err(error) => warn!(target: MEDIA, %error, "served_pipeline could not be encoded"),
+                        }
+                        info!(
+                            target: MEDIA,
+                            served = served.token(),
+                            fps = current_plan.fps,
+                            reason = arcen_media::video::AdmissionReason::SpeedRuntimeBelowFloor.token(),
+                            "Speed is served as Auto for the rest of this attachment; streaming resumed with a keyframe"
+                        );
+                    }
+                    EpochTry::WaylandResize(resize) => {
+                        let WaylandResizeTry {
+                            sequence,
+                            previous: ready,
+                            refresh_hz,
+                            served_before,
+                            requested_size,
+                            requested_size_failed,
+                            restored_after,
+                            outcome,
+                        } = *resize;
+                        if requested_size_failed {
+                            refused_resize_sizes.remember(requested_size.0, requested_size.1);
+                        }
+                        let WaylandResizedEpoch {
+                            epoch,
+                            served_after,
+                            downgrade_reason,
+                            epoch_ready,
+                            refusal,
+                        } = match outcome {
+                            Ok(resized) => resized,
+                            Err(reason) => {
+                                if ctrl_tx
+                                    .send_required(close_with_reason(reason), "wayland_resize_close")
+                                    .await
+                                {
+                                    let _ = ctrl_tx.barrier().await;
+                                }
+                                break SessionEndReason::MediaEnded;
+                            }
+                        };
+                        let ReplacedEpoch { session, plan, pump: replacement_pump, config: resize_config } = epoch;
+                        // The placeholder that stood in for the pump.
+                        pump.abort();
+                        pump = replacement_pump;
+                        capenc = Some(CapencHandle::Single(session));
+                        follow_content_stats(&content_stats, capenc.as_ref());
+                        follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
+                        speed_guard = speed_guard_for(capenc.as_ref(), &resize_config);
+                        if served_before != served_after {
+                            // Speed at a size this host has no evidence for:
+                            // served as Auto from here, and the Deck is told.
+                            let reason = downgrade_reason.unwrap_or(
+                                arcen_media::video::AdmissionReason::CopyPathNotRateQualified.token(),
+                            );
+                            warn!(
+                                target: MEDIA,
+                                width = plan.width,
+                                height = plan.height,
+                                reason,
+                                "Speed has no evidence at the resized output; serving this attachment as Auto"
+                            );
+                            crate::session::wayland::note_unqualified_speed_display(
+                                &cfg.wayland_qualification_target,
+                                plan.width,
+                                plan.height,
+                                refresh_hz,
+                                arcen_session::wayland_qualification::QUALIFY_CODECS[0],
+                            );
+                            let message = arcen_protocol::messages::ServedPipelineMsg::new(
+                                arcen_protocol::messages::ServedStreamPipeline::Auto,
+                                "hardware",
+                                Some(reason.to_owned()),
+                            );
+                            if let Ok(text) = serde_json::to_string(&message) {
+                                if !ctrl_tx
+                                    .send_required(Message::Text(text.into()), "served_pipeline")
+                                    .await
+                                {
+                                    break SessionEndReason::WriterEnded;
+                                }
+                            }
+                        }
+                        // Input follows the new generation before the Deck
+                        // learns the new size from the result below.
+                        if let (Some(lease), Some(retarget)) = (session_lease, wayland_retarget.as_ref()) {
+                            if let Err(error) = follow_wayland_generation(&ready, &epoch_ready, lease, retarget) {
+                                warn!(target: INPUT, %error, "Wayland input could not follow the resized output");
+                            }
+                        }
+                        let refusal = restored_after
+                            .map(|failure| failure.deck_reason().to_owned())
+                            .or(refusal);
+                        let written = match refusal.as_deref() {
+                            None => {
+                                send_authoritative_display_update_result(
+                                    &ctrl_tx,
+                                    sequence,
+                                    plan.width,
+                                    plan.height,
+                                )
+                                .await
+                            }
+                            Some(reason) => {
+                                send_display_update_result(
+                                    &ctrl_tx,
+                                    sequence,
+                                    false,
+                                    plan.width,
+                                    plan.height,
+                                    reason,
+                                );
+                                true
+                            }
+                        };
+                        if !written {
+                            break SessionEndReason::WriterEnded;
+                        }
+                        current_plan = plan;
+                        active_capenc_config = resize_config;
+                        wayland_now = Some(epoch_ready);
+                        if !queue.activate_generation() {
+                            tracing::error!(
+                                target: MEDIA,
+                                "replacement generation lost its pinned recovery AU"
+                            );
+                            break SessionEndReason::MediaEnded;
+                        }
+                        last_resize_apply = Some(Instant::now());
+                        info!(
+                            target: DISPLAY,
+                            width = current_plan.width,
+                            height = current_plan.height,
+                            generation = wayland_now.as_ref().map_or(0, |ready| ready.generation),
+                            accepted = refusal.is_none(),
+                            "mid-session Wayland output resize generation activated"
+                        );
+                    }
+                    EpochTry::X11Resize { sequence, epoch, refusal, writer_ended, .. } => {
+                        if writer_ended {
+                            break SessionEndReason::WriterEnded;
+                        }
+                        let Some(epoch) = epoch else {
+                            // Terminal: the old media generation is retired.
+                            if let Some(reason) = refusal {
+                                send_display_update_result(
+                                    &ctrl_tx,
+                                    sequence,
+                                    false,
+                                    current_plan.width,
+                                    current_plan.height,
+                                    &reason,
+                                );
+                            }
+                            break SessionEndReason::MediaEnded;
+                        };
+                        let ReplacedEpoch { session, plan, pump: replacement_pump, config: resize_config } = *epoch;
+                        // The placeholder that stood in for the pump.
+                        pump.abort();
+                        pump = replacement_pump;
+                        capenc = Some(CapencHandle::Single(session));
+                        follow_content_stats(&content_stats, capenc.as_ref());
+                        follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
+                        speed_guard = speed_guard_for(capenc.as_ref(), &resize_config);
+
+                        // Keep the replacement IDR paused until the accepted
+                        // result is physically written. Deck updates
+                        // display/input geometry from this control before it
+                        // can observe a new-size AU.
+                        if !send_authoritative_display_update_result(
+                            &ctrl_tx,
+                            sequence,
+                            plan.width,
+                            plan.height,
+                        )
+                        .await
+                        {
+                            break SessionEndReason::WriterEnded;
+                        }
+                        current_plan = plan;
+                        active_capenc_config = resize_config;
+                        if !queue.activate_generation() {
+                            tracing::error!(
+                                target: MEDIA,
+                                "replacement generation lost its pinned recovery AU"
+                            );
+                            break SessionEndReason::MediaEnded;
+                        }
+                        last_resize_apply = Some(Instant::now());
+                        info!(
+                            target: DISPLAY,
+                            width = current_plan.width,
+                            height = current_plan.height,
+                            "mid-session stream resize generation activated"
+                        );
                     }
                 }
-                if epoch_ready.is_some() {
-                    wayland_now = epoch_ready;
-                }
-                active_capenc_config = epoch_config;
-                if !queue.activate_generation() {
-                    tracing::error!(target: MEDIA, "replacement generation lost its pinned recovery AU");
-                    break SessionEndReason::MediaEnded;
-                }
-                info!(
-                    target: MEDIA,
-                    attempt,
-                    generation = wayland_now.as_ref().map(|ready| ready.generation),
-                    "video capture epoch replaced; streaming resumed with a keyframe"
-                );
-                continue;
             }
-            verdict = next_speed_guard_verdict(&mut speed_guard), if speed_guard.is_some() => {
+            verdict = next_speed_guard_verdict(&mut speed_guard), if speed_guard.is_some() && epoch_replacement.is_none() => {
                 speed_guard = None;
                 let arcen_media::video::SpeedGuardVerdict::BelowFloor { encoded_fps, source_fps } = verdict else {
                     info!(
@@ -11702,81 +12665,24 @@ async fn run_attachment(
                 queue.begin_generation();
                 pump.abort();
                 let _ = (&mut pump).await;
+                pump = primary_pump_placeholder();
                 if !ctrl_tx.barrier().await {
                     break SessionEndReason::WriterEnded;
                 }
-                if let Some(session) = capenc.take() {
-                    session.shutdown().await;
-                }
-                let mut epoch_config = active_capenc_config.clone();
-                epoch_config.speed_runtime_shortfall = true;
-                let replaced = match capenc::spawn(epoch_config.clone()).await {
-                    Ok((mut session, plan)) => {
-                        if plan.width != current_plan.width || plan.height != current_plan.height {
-                            session.shutdown().await;
-                            Err("the Auto capture changed geometry")
-                        } else {
-                            match pump_replacement_epoch(&mut session, plan, &queue, mux_handle.clone(), &idr).await {
-                                Ok(replacement_pump) => Ok((session, plan, replacement_pump)),
-                                Err(()) => {
-                                    session.shutdown().await;
-                                    Err("the Auto capture delivered no keyframe")
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        warn!(target: CAPENC, %error, "the Auto capture after a Speed shortfall failed to start");
-                        Err("the Auto capture failed to start")
-                    }
-                };
-                let (session, plan, replacement_pump) = match replaced {
-                    Ok(replaced) => replaced,
-                    Err(reason) => {
-                        warn!(target: MEDIA, reason, "Speed could not be replaced by Auto; ending the attachment");
-                        if ctrl_tx
-                            .send_required(close_with_reason("video capture could not continue after Speed fell below its floor"), "speed_guard_close")
-                            .await
-                        {
-                            let _ = ctrl_tx.barrier().await;
-                        }
-                        break SessionEndReason::MediaEnded;
-                    }
-                };
-                pump = replacement_pump;
-                let served = served_pipeline_from_admission(session.capture_admission().and_then(|notice| notice.served()?.epoch()), || {
-                    arcen_protocol::messages::ServedStreamPipeline::Auto
-                });
-                capenc = Some(CapencHandle::Single(session));
-                follow_content_stats(&content_stats, capenc.as_ref());
-                follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
-                current_plan = plan;
-                active_capenc_config = epoch_config;
-                if !queue.activate_generation() {
-                    tracing::error!(target: MEDIA, "the Auto generation lost its pinned recovery AU");
-                    break SessionEndReason::MediaEnded;
-                }
-                let message = arcen_protocol::messages::ServedPipelineMsg::new(
-                    served.clone(),
-                    "hardware",
-                    Some(arcen_media::video::AdmissionReason::SpeedRuntimeBelowFloor.token().to_owned()),
-                );
-                match serde_json::to_string(&message) {
-                    Ok(text) => {
-                        if !ctrl_tx.send_required(Message::Text(text.into()), "served_pipeline").await {
-                            warn!(target: MEDIA, "the Deck could not be told Speed is now served as Auto");
-                        }
-                    }
-                    Err(error) => warn!(target: MEDIA, %error, "served_pipeline could not be encoded"),
-                }
-                info!(
-                    target: MEDIA,
-                    served = served.token(),
-                    fps = current_plan.fps,
-                    reason = arcen_media::video::AdmissionReason::SpeedRuntimeBelowFloor.token(),
-                    "Speed is served as Auto for the rest of this attachment; streaming resumed with a keyframe"
-                );
-                continue;
+                // The Auto epoch starts beside this loop.
+                let ended = capenc.take();
+                epoch_replacement = Some(speed_fallback_epoch(
+                    ended,
+                    display.as_deref_mut(),
+                    EpochBase {
+                        queue: Arc::clone(&queue),
+                        idr: idr.clone(),
+                        config: active_capenc_config.clone(),
+                        plan: current_plan,
+                        wayland_now: wayland_now.clone(),
+                        session_lease,
+                    },
+                ));
             }
             r = &mut sender => {
                 debug!(target: NET, "sender completed → teardown");
@@ -11800,7 +12706,7 @@ async fn run_attachment(
                     break SessionEndReason::HostShutdown;
                 }
             }
-            changed = resize_rx.changed(), if resize_open => {
+            changed = resize_rx.changed(), if resize_open && epoch_replacement.is_none() => {
                 if changed.is_err() {
                     // Dispatcher ended; its completion branch reports why.
                     resize_open = false;
@@ -11932,309 +12838,46 @@ async fn run_attachment(
                         "mid-session Wayland output resize begin"
                     );
                     // The stream is renegotiated only while no capture epoch
-                    // consumes it: retire the old generation first.
+                    // consumes it: retire the old generation first. The
+                    // output is resized and its epoch started beside this
+                    // loop.
                     queue.begin_generation();
                     pump.abort();
                     let _ = (&mut pump).await;
-                    if !ctrl_tx.barrier().await {
-                        break SessionEndReason::WriterEnded;
-                    }
-                    if let Some(session) = capenc.take() {
-                        session.shutdown().await;
-                    }
-                    // A resized epoch that cannot take over puts the output
-                    // back at the size this attachment streamed at and
-                    // streams on there (shared `resize_recovery`); a resize
-                    // never ends the user's session.
-                    let previous_size = (current_plan.width, current_plan.height);
-                    let mut target = (resolution.width, resolution.height);
-                    let mut live = ready.clone();
-                    let mut restored_after: Option<arcen_media::video::ResizeFailure> = None;
-                    let outcome = loop {
-                        let configured = crate::session::wayland::output_client::configure(
-                            &live,
-                            lease.metadata.uid,
-                            lease.metadata.agent_pid,
-                            live.generation.saturating_add(1),
-                            vec![crate::session::wayland::OutputPlacement {
-                                width: target.0,
-                                height: target.1,
-                                refresh_hz,
-                                x: 0,
-                                y: 0,
-                                // The display a window is resized on keeps its
-                                // density (and so the output its UI scale).
-                                width_mm: resize_density.width_mm,
-                                height_mm: resize_density.height_mm,
-                                logical_width: 0,
-                            }],
-                        )
-                        .await;
-                        // A refused transaction left the previous output in
-                        // place; the replacement epoch then captures that one.
-                        // The epoch that follows captures what the agent says is
-                        // live: the resized output, or what a refused transaction
-                        // kept (its reply, or a fresh `hello` when the exchange
-                        // itself failed). Never assume the previous facts.
-                        let (epoch_ready, refusal) = match configured {
-                            Ok(reply) => (live.with_outputs(&reply), None),
-                            Err(crate::session::wayland::output_client::OutputClientError::Refused {
-                                reason,
-                                live: kept,
-                            }) => {
-                                warn!(target: DISPLAY, %reason, generation = kept.generation, "Wayland output resize refused; the live output is kept");
-                                (live.with_outputs(&kept), Some(format!("output resize failed: {reason}")))
-                            }
-                            Err(error) => {
-                                warn!(target: DISPLAY, %error, "Wayland output resize exchange failed; reading the live output");
-                                match crate::session::wayland::output_client::current(
-                                    &live,
-                                    lease.metadata.uid,
-                                    lease.metadata.agent_pid,
-                                )
-                                .await
-                                {
-                                    Ok(kept) => (
-                                        live.with_outputs(&kept),
-                                        Some(format!("output resize failed: {error}")),
-                                    ),
-                                    Err(error) => {
-                                        warn!(target: DISPLAY, %error, "Wayland session outputs unreadable after a resize; ending session media");
-                                        break Err("the desktop's displays could not be read on the host");
-                                    }
-                                }
-                            }
-                        };
-                        let epoch: Result<_, arcen_media::video::ResizeFailure> = 'epoch: {
-                            use arcen_media::video::ResizeFailure;
-                            let Some(stream) = epoch_ready.streams.first().cloned() else {
-                                break 'epoch Err(ResizeFailure::NoStream);
-                            };
-                            let mut resize_config = active_capenc_config.clone();
-                            let wide = wayland_wide_streams(
-                                resize_config.bit_depth == arcen_media::BitDepth::Ten,
-                                &epoch_ready,
-                                lease,
-                            )
-                            .await;
-                            if let Some(execution) = resize_config.execution.as_mut() {
-                                follow_wayland_outputs(execution, &epoch_ready, wide.as_deref());
-                            }
-                            resize_config.width = stream.width;
-                            resize_config.height = stream.height;
-                            resize_config.encoder = concrete_encoder;
-                            let rates = cfg.wayland_speed_capture_rates(
-                                resize_config.execution.as_ref(),
-                                resize_config.width,
-                                resize_config.height,
-                            );
-                            resize_config.apply_resized_epoch_evidence(
-                                served_before,
-                                current_plan.fps,
-                                rates,
-                            );
-                            let (mut session, plan) = match capenc::spawn(resize_config.clone()).await {
-                                Ok(spawned) => spawned,
-                                Err(error) => {
-                                    warn!(
-                                        target: CAPENC,
-                                        %error,
-                                        "capenc after a Wayland output resize failed"
-                                    );
-                                    break 'epoch Err(ResizeFailure::CaptureFailedToStart);
-                                }
-                            };
-                            let served_after = session
-                                .capture_admission()
-                                .and_then(|notice| notice.served()?.epoch())
-                                .map(|epoch| epoch.pipeline);
-                            let downgrade_reason = session.capture_admission().and_then(|notice| {
-                                match notice.admission {
-                                    arcen_media::video::PresetAdmission::Downgrade { reason, .. } => {
-                                        Some(reason.token())
-                                    }
-                                    _ => None,
-                                }
-                            });
-                            if plan.width != stream.width
-                                || plan.height != stream.height
-                                || !resize_keeps_contract(current_plan, plan, served_before, served_after)
-                            {
-                                session.shutdown().await;
-                                warn!(
-                                    target: CAPENC,
-                                    current_fps = current_plan.fps,
-                                    replacement_fps = plan.fps,
-                                    downgrade_reason,
-                                    "replacement READY changed geometry or active media contract"
-                                );
-                                break 'epoch Err(ResizeFailure::ContractChanged);
-                            }
-                            match pump_replacement_epoch(&mut session, plan, &queue, mux_handle.clone(), &idr).await {
-                                Ok(replacement_pump) => Ok((
-                                    session,
-                                    plan,
-                                    replacement_pump,
-                                    resize_config,
-                                    served_after,
-                                    downgrade_reason,
-                                )),
-                                Err(()) => {
-                                    session.shutdown().await;
-                                    Err(ResizeFailure::NoKeyframe)
-                                }
-                            }
-                        };
-                        match epoch {
-                            Ok(epoch) => break Ok((epoch, epoch_ready, refusal)),
-                            Err(failure) => {
-                                queue.begin_generation();
-                                refused_resize_sizes.remember(resolution.width, resolution.height);
-                                match arcen_media::video::resize_recovery(restored_after.is_some()) {
-                                    arcen_media::video::ResizeRecovery::RestorePrevious => {
-                                        warn!(
-                                            target: DISPLAY,
-                                            reason = failure.token(),
-                                            width = previous_size.0,
-                                            height = previous_size.1,
-                                            "the resized output could not be served; restoring the size this attachment streamed at"
-                                        );
-                                        restored_after = Some(failure);
-                                        target = previous_size;
-                                        live = epoch_ready;
-                                    }
-                                    arcen_media::video::ResizeRecovery::EndAttachment => {
-                                        warn!(
-                                            target: DISPLAY,
-                                            reason = failure.token(),
-                                            "the restored output could not be served either; ending the attachment (the desktop is kept)"
-                                        );
-                                        break Err(failure.deck_reason());
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    let (
-                        (session, plan, replacement_pump, resize_config, served_after, downgrade_reason),
-                        epoch_ready,
-                        refusal,
-                    ) = match outcome {
-                        Ok(served) => served,
-                        Err(reason) => {
-                            if ctrl_tx
-                                .send_required(close_with_reason(reason), "wayland_resize_close")
-                                .await
-                            {
-                                let _ = ctrl_tx.barrier().await;
-                            }
-                            break SessionEndReason::MediaEnded;
-                        }
-                    };
-                    pump = replacement_pump;
-                    capenc = Some(CapencHandle::Single(session));
-                    follow_content_stats(&content_stats, capenc.as_ref());
-                    follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
-                    speed_guard = speed_guard_for(capenc.as_ref(), &resize_config);
-                    if served_before != served_after {
-                        // Speed at a size this host has no evidence for:
-                        // served as Auto from here, and the Deck is told.
-                        let reason = downgrade_reason.unwrap_or("speed_not_qualified_at_size");
-                        warn!(
-                            target: MEDIA,
-                            width = plan.width,
-                            height = plan.height,
-                            reason,
-                            "Speed has no evidence at the resized output; serving this attachment as Auto"
-                        );
-                        crate::session::wayland::note_unqualified_speed_display(
-                            &cfg.wayland_qualification_target,
-                            plan.width,
-                            plan.height,
+                    pump = primary_pump_placeholder();
+                    speed_guard = None;
+                    // The writer is drained of old-size AUs inside the
+                    // replacement, so a disconnect, shutdown or privacy
+                    // loss stays polled while it drains.
+                    let ended = capenc.take();
+                    epoch_replacement = Some(wayland_resize_epoch(
+                        WaylandResizeRequest {
+                            sequence: request.sequence,
+                            resolution,
+                            ready,
+                            lease,
                             refresh_hz,
-                            arcen_session::wayland_qualification::QUALIFY_CODECS[0],
-                        );
-                        let message = arcen_protocol::messages::ServedPipelineMsg::new(
-                            arcen_protocol::messages::ServedStreamPipeline::Auto,
-                            "hardware",
-                            Some(reason.to_owned()),
-                        );
-                        if let Ok(text) = serde_json::to_string(&message) {
-                            if !ctrl_tx
-                                .send_required(Message::Text(text.into()), "served_pipeline")
-                                .await
-                            {
-                                break SessionEndReason::WriterEnded;
-                            }
-                        }
-                    }
-                    // Input follows the new generation before the Deck learns
-                    // the new size from the result below.
-                    if epoch_ready.generation != ready.generation {
-                        if let Some(retarget) = wayland_retarget.as_ref() {
-                            let successor = crate::input::wayland::WaylandInputTarget::from_session(
-                                &epoch_ready,
-                                lease.metadata.uid,
-                                &lease.metadata.session_id,
-                                lease.metadata.agent_pid,
-                            );
-                            if let Err(error) = successor.map_err(|error| error.to_string()).and_then(
-                                |successor| retarget.retarget(successor).map_err(|error| error.to_string()),
-                            ) {
-                                warn!(target: INPUT, %error, "Wayland input could not follow the resized output");
-                            }
-                        }
-                    }
-                    let refusal = restored_after
-                        .map(|failure| failure.deck_reason().to_owned())
-                        .or(refusal);
-                    let written = match refusal.as_deref() {
-                        None => {
-                            send_authoritative_display_update_result(
-                                &ctrl_tx,
-                                request.sequence,
-                                plan.width,
-                                plan.height,
-                            )
-                            .await
-                        }
-                        Some(reason) => {
-                            send_display_update_result(
-                                &ctrl_tx,
-                                request.sequence,
-                                false,
-                                plan.width,
-                                plan.height,
-                                reason,
-                            );
-                            true
-                        }
-                    };
-                    if !written {
-                        break SessionEndReason::WriterEnded;
-                    }
-                    current_plan = plan;
-                    active_capenc_config = resize_config;
-                    wayland_now = Some(epoch_ready);
-                    if !queue.activate_generation() {
-                        tracing::error!(
-                            target: MEDIA,
-                            "replacement generation lost its pinned recovery AU"
-                        );
-                        break SessionEndReason::MediaEnded;
-                    }
-                    last_resize_apply = Some(Instant::now());
-                    info!(
-                        target: DISPLAY,
-                        width = current_plan.width,
-                        height = current_plan.height,
-                        generation = wayland_now.as_ref().map_or(0, |ready| ready.generation),
-                        accepted = refusal.is_none(),
-                        "mid-session Wayland output resize generation activated"
-                    );
+                            density: resize_density,
+                            served_before,
+                            concrete_encoder,
+                            writer: ctrl_tx.clone(),
+                        },
+                        Arc::clone(&cfg),
+                        ended,
+                        EpochBase {
+                            queue: Arc::clone(&queue),
+                            idr: idr.clone(),
+                            config: active_capenc_config.clone(),
+                            plan: current_plan,
+                            wayland_now: wayland_now.clone(),
+                            session_lease,
+                        },
+                    ));
                     continue;
                 }
-                let Some(display_resources) = display.as_mut() else {
+                // Lent to the replacement below and handed back with its
+                // outcome; the guard itself stays with the session.
+                let Some(display_resources) = display.take() else {
                     send_display_update_result(
                         &ctrl_tx,
                         request.sequence,
@@ -12246,6 +12889,7 @@ async fn run_attachment(
                     continue;
                 };
                 let Some(concrete_encoder) = concrete_encoder_for(current_plan) else {
+                    display = Some(display_resources);
                     send_display_update_result(
                         &ctrl_tx,
                         request.sequence,
@@ -12270,36 +12914,8 @@ async fn run_attachment(
                 queue.begin_generation();
                 pump.abort();
                 let _ = (&mut pump).await;
-                if !ctrl_tx.barrier().await {
-                    break SessionEndReason::WriterEnded;
-                }
-                if let Some(session) = capenc.take() {
-                    session.shutdown().await;
-                }
-
-                // Borrowed capture/mapping state is gone before the X screen is
-                // retargeted. Failure is terminal because the old media
-                // generation has already been retired.
-                match display_resources.reassign(resolution).await {
-                    Ok(()) => {}
-                    Err(error) => {
-                        warn!(
-                            target: DISPLAY,
-                            %error,
-                            "mid-session display retarget failed"
-                        );
-                        send_display_update_result(
-                            &ctrl_tx,
-                            request.sequence,
-                            false,
-                            current_plan.width,
-                            current_plan.height,
-                            &format!("display retarget failed: {error}"),
-                        );
-                        break SessionEndReason::MediaEnded;
-                    }
-                }
-
+                pump = primary_pump_placeholder();
+                speed_guard = None;
                 // Pin the concrete backend resolved for this attachment. Auto
                 // fallback is legal only before hello, never during resize.
                 let mut resize_config = active_capenc_config.clone();
@@ -12311,109 +12927,32 @@ async fn run_attachment(
                     resize_config.width,
                     resize_config.height,
                 );
-                let (mut session, plan) = match capenc::spawn(resize_config.clone()).await {
-                    Ok(spawned) => spawned,
-                    Err(error) => {
-                        warn!(
-                            target: CAPENC,
-                            %error,
-                            "capenc respawn after resize failed; retrying pinned media contract"
-                        );
-                        tokio::time::sleep(Duration::from_millis(600)).await;
-                        match capenc::spawn(resize_config.clone()).await {
-                            Ok(spawned) => {
-                                info!(
-                                    target: CAPENC,
-                                    "capenc retry after resize failure succeeded"
-                                );
-                                spawned
-                            }
-                            Err(retry_error) => {
-                                warn!(
-                                    target: CAPENC,
-                                    error = %retry_error,
-                                    "capenc retry after resize failed — ending session media"
-                                );
-                                break SessionEndReason::MediaEnded;
-                            }
-                        }
-                    }
-                };
-                if plan.width != resolution.width
-                    || plan.height != resolution.height
-                    || !resize_contract_matches(current_plan, plan)
-                {
-                    session.shutdown().await;
-                    warn!(
-                        target: CAPENC,
-                        "replacement READY changed geometry or active media contract"
-                    );
-                    break SessionEndReason::MediaEnded;
-                }
-
-                // Every IdrRequester clone (FrameQueue backpressure,
-                // dispatcher full-frame requests) follows the new child.
-                idr.retarget(&session);
-                let frames = session
-                    .take_frames()
-                    .expect("fresh capenc frames receiver available");
-                let (keyframe_ready, keyframe_wait) = oneshot::channel();
-                pump = spawn_frame_pump(
-                    plan,
-                    frames,
-                    queue.clone(),
-                    Some(keyframe_ready),
-                    0,
-                    0,
-                    0,
-                    mux_handle.clone(),
-                );
-                idr.request();
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(10), keyframe_wait).await,
-                    Ok(Ok(()))
-                ) {
-                    session.shutdown().await;
-                    warn!(target: MEDIA, "replacement media generation did not produce an IDR");
-                    break SessionEndReason::MediaEnded;
-                }
-                capenc = Some(CapencHandle::Single(session));
-                follow_content_stats(&content_stats, capenc.as_ref());
-                follow_pipeline_stats(&pipeline_stats, capenc.as_ref());
-                speed_guard = speed_guard_for(capenc.as_ref(), &resize_config);
-
-                // Keep the replacement IDR paused until the accepted result is
-                // physically written. Deck updates display/input geometry from
-                // this control before it can observe a new-size AU.
-                if !send_authoritative_display_update_result(
-                    &ctrl_tx,
-                    request.sequence,
-                    plan.width,
-                    plan.height,
-                )
-                .await
-                {
-                    break SessionEndReason::WriterEnded;
-                }
-                current_plan = plan;
-                active_capenc_config = resize_config;
-                if !queue.activate_generation() {
-                    tracing::error!(
-                        target: MEDIA,
-                        "replacement generation lost its pinned recovery AU"
-                    );
-                    break SessionEndReason::MediaEnded;
-                }
-                last_resize_apply = Some(Instant::now());
-                info!(
-                    target: DISPLAY,
-                    width = current_plan.width,
-                    height = current_plan.height,
-                    "mid-session stream resize generation activated"
-                );
+                // The writer is drained of old-size AUs, the old capture
+                // retired, the X screen retargeted, and capenc started and
+                // proven at its keyframe beside this loop: a disconnect,
+                // shutdown or privacy loss cancels them, a cancelled
+                // retarget is still restored by the guard, and the display
+                // is written again only once the old capture is gone.
+                epoch_replacement = Some(x11_resize_epoch(
+                    X11ResizeRequest {
+                        sequence: request.sequence,
+                        resolution,
+                        config: resize_config,
+                        current_plan,
+                        display: display_resources,
+                        retired: capture_retirement(capenc.take()),
+                        writer: ctrl_tx.clone(),
+                    },
+                    Arc::clone(&queue),
+                    idr.clone(),
+                ));
             }
         }
     };
+    // A replacement still being tried is cancelled: its children are killed
+    // and nothing of it is served.
+    drop(monitor_recovery);
+    drop(epoch_replacement);
     let end_reason = during_service_stop(end_reason, *shutdown.borrow());
     let transport_loss_observed_at = if resumable_transport_loss(end_reason) {
         loss_clock
@@ -12442,7 +12981,10 @@ async fn run_attachment(
         shutdown_microphone_agent(agent).await;
     }
     if let Some(session) = capenc.take() {
-        session.shutdown().await; // stop child → frames_rx closes → pump exits
+        // stop child → frames_rx closes → pump exits. A single capture's
+        // held display defers to its fence; a set's children keep the
+        // attachment's retirement fence, which the caller waits for.
+        stop_within(session.shutdown(), capenc::FENCED_REAP_BOUND).await;
     }
     if let Some(audio) = audio_runtime.lock().await.take() {
         audio.shutdown().await;
@@ -12551,6 +13093,7 @@ async fn run_attachment(
         reason: end_reason,
         transport_loss_observed_at,
         reached_usable: true,
+        retiring: None,
     }
 }
 
@@ -12700,52 +13243,25 @@ fn usb_hard_device_reason(
         })
 }
 
+/// What this Linux Pier says when its side of a tablet mode is missing.
+const LINUX_TABLET_REFUSALS: arcen_input::TabletRefusalNotices<'static> =
+    arcen_input::TabletRefusalNotices {
+        local_termination: "local termination unavailable: host pen backend did not initialize",
+        usb_tablet_bridge: "Native tablet (USB bridged) is unavailable on this Linux host: it needs the USB virtualization backend and a host driver for the tablet. Use Tablet support instead: it needs no host driver and works over any network.",
+    };
+
+/// The shared `tablet_mode_result` in this Pier's words.
 fn resolve_linux_tablet_mode_result(
     requested: TabletModeMsg,
     client_capabilities: TabletModeCapabilitiesMsg,
     host_capabilities: TabletModeCapabilitiesMsg,
 ) -> TabletModeResultMsg {
-    let negotiation = negotiate_tablet_mode(
-        tablet_mode_to_input(requested),
-        mutual_capability(
-            capability_to_input(client_capabilities.local_termination),
-            capability_to_input(host_capabilities.local_termination),
-        ),
-        mutual_capability(
-            capability_to_input(client_capabilities.usb_tablet_bridge),
-            capability_to_input(host_capabilities.usb_tablet_bridge),
-        ),
-    );
-    let reason = if negotiation.accepted {
-        TabletModeReason::default()
-    } else {
-        let message = match requested {
-            TabletModeMsg::LocalTermination
-                if client_capabilities.local_termination
-                    != InputCapabilityAvailability::Available =>
-            {
-                "local termination unavailable: client did not advertise detected tablet/input-v3 pen support"
-            }
-            TabletModeMsg::LocalTermination => {
-                "local termination unavailable: host pen backend did not initialize"
-            }
-            TabletModeMsg::UsbTabletBridge => {
-                "Native tablet (USB bridged) is unavailable on this Linux host: it needs the USB virtualization backend and a host driver for the tablet. Use Tablet support instead: it needs no host driver and works over any network."
-            }
-            TabletModeMsg::DisabledMouseCompat => {
-                "mouse compatibility mode negotiation failed unexpectedly"
-            }
-        };
-        TabletModeReason::try_from(message.to_string()).unwrap_or_default()
-    };
-    TabletModeResultMsg {
+    arcen_input::tablet_mode_result(
         requested,
-        active: tablet_mode_from_input(negotiation.active),
-        accepted: negotiation.accepted,
-        reason,
-        reconnect_required: requested == TabletModeMsg::UsbTabletBridge && !negotiation.accepted,
-        ..TabletModeResultMsg::default()
-    }
+        client_capabilities,
+        host_capabilities,
+        &LINUX_TABLET_REFUSALS,
+    )
 }
 
 /// Posts what a joined console's Native tablet step read through the
@@ -12809,30 +13325,6 @@ fn usb_bridge_ended(result: &TabletModeResultMsg, reason: &str) -> TabletModeRes
                 .unwrap_or_default()
         });
     ended
-}
-
-const fn tablet_mode_to_input(mode: TabletModeMsg) -> InputTabletMode {
-    match mode {
-        TabletModeMsg::LocalTermination => InputTabletMode::LocalTermination,
-        TabletModeMsg::UsbTabletBridge => InputTabletMode::UsbTabletBridge,
-        TabletModeMsg::DisabledMouseCompat => InputTabletMode::DisabledMouseCompat,
-    }
-}
-
-const fn tablet_mode_from_input(mode: InputTabletMode) -> TabletModeMsg {
-    match mode {
-        InputTabletMode::LocalTermination => TabletModeMsg::LocalTermination,
-        InputTabletMode::UsbTabletBridge => TabletModeMsg::UsbTabletBridge,
-        InputTabletMode::DisabledMouseCompat => TabletModeMsg::DisabledMouseCompat,
-    }
-}
-
-const fn capability_to_input(availability: InputCapabilityAvailability) -> InputCapabilityTruth {
-    match availability {
-        InputCapabilityAvailability::Available => InputCapabilityTruth::Available,
-        InputCapabilityAvailability::Unavailable => InputCapabilityTruth::Unavailable,
-        InputCapabilityAvailability::Unknown => InputCapabilityTruth::Unknown,
-    }
 }
 
 fn concrete_encoder_for(plan: ResolvedMediaPlan) -> Option<EncoderRequest> {
@@ -12907,17 +13399,1412 @@ fn resize_contract_matches(current: ResolvedMediaPlan, candidate: ResolvedMediaP
         && current.chroma == candidate.chroma
 }
 
+/// A pipeline whose requester now reaches a replaced encoder (a restarted
+/// monitor, a resized or replaced epoch) runs at its launch rates, not the
+/// ones its predecessor accepted: the next sync sends it the current
+/// targets.
+fn follow_relaunches(
+    seen: &mut [u64],
+    senders: &[BitrateRequester],
+    sync: &mut arcen_media::rate_control::PipelineRateSync,
+) {
+    for (index, (seen, sender)) in seen.iter_mut().zip(senders).enumerate() {
+        let launch = sender.launch();
+        if *seen != launch {
+            *seen = launch;
+            sync.relaunched(index);
+        }
+    }
+}
+
+/// One monitor's lane of a multi-monitor set: its queue in the mux and the
+/// keyframe handle its replacement retargets.
+struct MonitorLane {
+    monitor: SessionMonitorId,
+    queue: Arc<FrameQueue>,
+    idr: IdrRequester,
+    generation: arcen_media::TopologyGeneration,
+}
+
+/// What a monitor's replacement is checked against on the host: whether
+/// the desktop still runs, and a virtual output's current stream. Owned
+/// (but for the session's lease and committed plan) so a replacement runs
+/// beside the attachment loop.
+struct MonitorRebinding<'a> {
+    cfg: Arc<Config>,
+    plan: &'a LinuxTopologyPlan,
+    wayland_now: Option<crate::session::wayland::WaylandAgentReady>,
+    session_lease: Option<&'a SessionLease>,
+}
+
+impl MonitorRebinding<'_> {
+    /// The live failure classifier for one monitor's ended capture: `Err`
+    /// with the Deck-facing reason when the desktop itself ended (its X11
+    /// agent is gone, its Wayland session has no streams), so it is not
+    /// retried; otherwise the monitor's current hand-off on a virtual-output
+    /// topology (`None` for `NvFBC` outputs, restarted on their spec), and
+    /// the Wayland session as it is now, which input follows when the
+    /// compositor replaced its streams.
+    async fn resolve(&self, monitor: SessionMonitorId) -> Result<ReboundMonitor, &'static str> {
+        match (self.wayland_now.as_ref(), self.session_lease) {
+            (Some(ready), Some(lease)) => {
+                let current = wayland_capture_source(ready, lease).await?;
+                let bindings = wayland_capture_bindings(
+                    &self.cfg,
+                    self.plan,
+                    Some(&current),
+                    Some(&lease.execution),
+                )?;
+                let binding = if bindings.is_empty() {
+                    None
+                } else {
+                    Some(
+                        bindings
+                            .into_iter()
+                            .find(|binding| binding.session_monitor_id == monitor)
+                            .ok_or("the desktop's displays do not match this layout on the host")?,
+                    )
+                };
+                Ok(ReboundMonitor {
+                    binding,
+                    wayland: Some(Box::new(current)),
+                })
+            }
+            (None, Some(lease)) if x11_desktop_ended(lease) => Err(DESKTOP_ENDED_REASON),
+            _ => Ok(ReboundMonitor {
+                binding: None,
+                wayland: None,
+            }),
+        }
+    }
+}
+
+/// What an ended monitor's replacement is started on: its current hand-off
+/// on a virtual-output topology, and the Wayland session it was read from.
+struct ReboundMonitor {
+    binding: Option<multi_capenc::MonitorCaptureBinding>,
+    wayland: Option<Box<crate::session::wayland::WaylandAgentReady>>,
+}
+
+const MONITOR_KEEPS_FAILING: &str = "video capture keeps failing on the host";
+
+/// What one try at replacing a monitor's pipeline came to.
+enum MonitorTry {
+    /// The desktop behind the monitor is gone, or a replacement that failed
+    /// its start was not seen to exit: every monitor ends together, with
+    /// this Deck-facing reason.
+    DesktopGone(&'static str),
+    /// The try failed (it did not start, came up bound or serving
+    /// differently, or gave no keyframe); it spends the shared budget.
+    Failed,
+    /// The replacement streams into its paused lane from a pinned keyframe,
+    /// on `pump`; adopted only if it is still the monitor's current run.
+    /// `wayland` is the Wayland session it was started on, which input
+    /// follows once it is adopted.
+    Ready {
+        replacement: Box<multi_capenc::StartedReplacement>,
+        pump: tokio::task::JoinHandle<SessionEndReason>,
+        wayland: Option<Box<crate::session::wayland::WaylandAgentReady>>,
+    },
+}
+
+/// One ended monitor's replacement, tried beside the attachment loop so a
+/// privacy loss, a disconnect or a shutdown is handled while it starts, and
+/// ends it. Dropping it cancels the try: its children are killed with it
+/// and its pump is aborted.
+struct MonitorRecovery<'a> {
+    monitor: SessionMonitorId,
+    run: u32,
+    attempt: usize,
+    tries: u32,
+    /// For the set's primary (whose pump is the attachment's own), why its
+    /// pump ended.
+    primary: Option<SessionEndReason>,
+    attempt_future: std::pin::Pin<Box<dyn std::future::Future<Output = MonitorTry> + Send + 'a>>,
+}
+
+/// What became of one monitor pipeline's end, or of a failed try, in a
+/// multi-monitor set.
+enum MonitorRecoveryStep<'a> {
+    /// A stale or duplicate report: nothing to do.
+    Ignored,
+    /// A replacement is being tried beside the loop.
+    Try(MonitorRecovery<'a>),
+    /// Every monitor ends together, with this Deck-facing reason.
+    EndAll(&'static str),
+}
+
+/// Starts the next try at replacing one ended monitor pipeline of a
+/// multi-monitor set on its own binding (#685), as the shared
+/// [`arcen_media::video::MonitorRestarts`] `decision` says: a stale or
+/// duplicate end is ignored and a spent budget ends every monitor together;
+/// otherwise the monitor's queue is paused (on the first try), its ended
+/// child is taken out of the set, and the try runs as a future the
+/// attachment loop polls beside everything else. The try checks the
+/// desktop, starts a replacement on the same output with the same encoder
+/// request, refuses it when it comes up bound or serving differently, and
+/// pumps it from its keyframe; the loop adopts it only if it is still
+/// current. The other monitors' lanes are not touched. A try after a
+/// replacement the loop refused starts only once `refused` was seen to
+/// exit; one that was not ends every monitor together.
+#[allow(clippy::too_many_arguments)]
+fn next_monitor_try<'a>(
+    supervisor: &mut MultiCapencSupervisor,
+    restarts: &mut arcen_media::video::MonitorRestarts,
+    mut decision: arcen_media::video::MonitorRestartDecision,
+    ended_run: u32,
+    mut tries: u32,
+    primary: Option<SessionEndReason>,
+    clock: Instant,
+    lane: &MonitorLane,
+    rebinding: MonitorRebinding<'a>,
+    mut refused: Option<CaptureRetirement>,
+) -> MonitorRecoveryStep<'a> {
+    use arcen_media::video::MonitorRestartDecision;
+    let monitor = lane.monitor;
+    loop {
+        let (run, attempt) = match decision {
+            MonitorRestartDecision::Restart { run, attempt, .. } => (run, attempt),
+            MonitorRestartDecision::Stale(stale) => {
+                debug!(
+                    target: MEDIA,
+                    monitor = monitor.get(),
+                    run = ended_run,
+                    reason = stale.token(),
+                    "a monitor pipeline end from a pipeline no longer served is ignored"
+                );
+                return MonitorRecoveryStep::Ignored;
+            }
+            MonitorRestartDecision::Duplicate => {
+                debug!(
+                    target: MEDIA,
+                    monitor = monitor.get(),
+                    run = ended_run,
+                    "a monitor pipeline end already handled is ignored"
+                );
+                return MonitorRecoveryStep::Ignored;
+            }
+            MonitorRestartDecision::EndAll(reason) => {
+                warn!(
+                    target: MEDIA,
+                    monitor = monitor.get(),
+                    reason = reason.token(),
+                    "a monitor's video capture could not be replaced; every monitor ends together"
+                );
+                return MonitorRecoveryStep::EndAll(MONITOR_KEEPS_FAILING);
+            }
+        };
+        if tries == 0 {
+            // Nothing of the ended run is served after its end.
+            lane.queue.begin_generation();
+        }
+        let restart = match supervisor.begin_restart(monitor) {
+            Ok(restart) => restart,
+            Err(error) => {
+                warn!(
+                    target: CAPENC,
+                    %error,
+                    monitor = monitor.get(),
+                    run,
+                    "a monitor's replacement capture failed to start"
+                );
+                tries += 1;
+                decision = restarts.on_replacement_failed(monitor, clock.elapsed());
+                continue;
+            }
+        };
+        let expected = restarts.binding(monitor).cloned();
+        let queue = Arc::clone(&lane.queue);
+        let idr = lane.idr.clone();
+        let topology_generation = lane.generation.get();
+        let retry = tries > 0;
+        let refused = refused.take();
+        let attempt_future = Box::pin(async move {
+            if let Some(refused) = refused {
+                if !refused.gone().await {
+                    warn!(
+                        target: CAPENC,
+                        monitor = monitor.get(),
+                        run,
+                        "a monitor's refused replacement capture was not seen to exit; every monitor ends together"
+                    );
+                    return MonitorTry::DesktopGone(arcen_media::video::RETIRING_CAPTURE_REASON);
+                }
+            }
+            if retry {
+                tokio::time::sleep(CAPTURE_RETRY_DELAY).await;
+            }
+            let rebound = match rebinding.resolve(monitor).await {
+                Ok(rebound) => rebound,
+                Err(reason) => {
+                    warn!(
+                        target: MEDIA,
+                        monitor = monitor.get(),
+                        reason,
+                        "the desktop behind a monitor's ended capture is gone; every monitor ends together"
+                    );
+                    return MonitorTry::DesktopGone(reason);
+                }
+            };
+            warn!(
+                target: MEDIA,
+                monitor = monitor.get(),
+                run,
+                attempt,
+                "a monitor's video capture ended; starting a replacement on the same output while the other monitors keep streaming"
+            );
+            let mut replacement = match restart.start(rebound.binding.as_ref(), &idr).await {
+                Ok(replacement) => replacement,
+                Err(
+                    error @ multi_capenc::MonitorReplaceError::Start(
+                        capenc::CapencStartError::StartAbandoned(_),
+                    ),
+                ) => {
+                    warn!(
+                        target: CAPENC,
+                        %error,
+                        monitor = monitor.get(),
+                        run,
+                        "a monitor's replacement capture failed and was not seen to exit; every monitor ends together"
+                    );
+                    return MonitorTry::DesktopGone(arcen_media::video::RETIRING_CAPTURE_REASON);
+                }
+                Err(error) => {
+                    warn!(
+                        target: CAPENC,
+                        %error,
+                        monitor = monitor.get(),
+                        run,
+                        "a monitor's replacement capture failed to start"
+                    );
+                    return MonitorTry::Failed;
+                }
+            };
+            if let Some(mismatch) = expected
+                .as_ref()
+                .and_then(|expected| expected.mismatch(replacement.binding()))
+            {
+                warn!(
+                    target: CAPENC,
+                    monitor = monitor.get(),
+                    run,
+                    reason = mismatch.token(),
+                    "a monitor's replacement capture came up on another binding; it is not served"
+                );
+                return refuse_monitor_replacement(replacement, monitor.get(), run).await;
+            }
+            let Some(frames) = replacement.take_frames() else {
+                return refuse_monitor_replacement(replacement, monitor.get(), run).await;
+            };
+            match pump_monitor_replacement(
+                frames,
+                replacement.plan(),
+                &queue,
+                &idr,
+                monitor.get(),
+                topology_generation,
+            )
+            .await
+            {
+                Ok(pump) => MonitorTry::Ready {
+                    replacement: Box::new(replacement),
+                    pump,
+                    wayland: rebound.wayland,
+                },
+                Err(()) => refuse_monitor_replacement(replacement, monitor.get(), run).await,
+            }
+        });
+        return MonitorRecoveryStep::Try(MonitorRecovery {
+            monitor,
+            run,
+            attempt,
+            tries: tries + 1,
+            primary,
+            attempt_future,
+        });
+    }
+}
+
+/// Stops a replacement that is not served: a failed try, or, when its child
+/// was not seen to exit within [`CAPTURE_RETIRE_BOUND`], terminal as an
+/// abandoned start is, so no try starts beside it (F-04) and a stop that
+/// never ends cannot hold the attachment's other ends back (A3-03). Past
+/// the bound the stop goes on, on its own task, and the child keeps the
+/// attachment's retirement fence until it is seen to exit.
+async fn refuse_monitor_replacement(
+    replacement: multi_capenc::StartedReplacement,
+    monitor: u16,
+    run: u32,
+) -> MonitorTry {
+    if retire_within(Some(replacement.shutdown()), CAPTURE_RETIRE_BOUND)
+        .gone()
+        .await
+    {
+        return MonitorTry::Failed;
+    }
+    warn!(
+        target: CAPENC,
+        monitor,
+        run,
+        "a monitor's refused replacement capture was not seen to exit; every monitor ends together"
+    );
+    MonitorTry::DesktopGone(arcen_media::video::RETIRING_CAPTURE_REASON)
+}
+
+/// Reports `end` once `pump` (a secondary monitor's) has ended, for the
+/// attachment loop's restart decision.
+fn report_monitor_end(
+    pump: tokio::task::JoinHandle<SessionEndReason>,
+    ended: mpsc::UnboundedSender<arcen_media::video::MonitorPipelineEnded>,
+    end: arcen_media::video::MonitorPipelineEnded,
+) {
+    tokio::spawn(async move {
+        let _ = pump.await;
+        let _ = ended.send(end);
+    });
+}
+
+/// Polls the monitor replacement being tried, if any; pending otherwise.
+async fn next_monitor_try_outcome(recovery: Option<&mut MonitorRecovery<'_>>) -> MonitorTry {
+    match recovery {
+        Some(recovery) => recovery.attempt_future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Stops a replacement the loop does not adopt (the set it was tried for
+/// ended or moved on) without waiting for it.
+fn discard_monitor_try(outcome: MonitorTry) {
+    if let MonitorTry::Ready {
+        replacement, pump, ..
+    } = outcome
+    {
+        pump.abort();
+        tokio::spawn(replacement.shutdown());
+    }
+}
+
+/// Stands in for the attachment's pump (the primary monitor's, or the single
+/// capture's) while its replacement is tried beside the loop: never ends on
+/// its own, and is aborted when a replacement is adopted or at teardown.
+fn primary_pump_placeholder() -> tokio::task::JoinHandle<SessionEndReason> {
+    tokio::spawn(std::future::pending())
+}
+
+/// The single capture's replacement epoch being started, beside the
+/// attachment loop as a monitor's replacement is (#685): a privacy loss, a
+/// disconnect or a shutdown is handled while capenc starts and proves its
+/// keyframe, and ends it. Dropping it cancels the try: the children it
+/// holds are killed with it (`CapencSession` kills on drop) and its pump is
+/// aborted. The loop adopts its result only while no other capture serves.
+struct EpochReplacement<'a> {
+    /// Tries of the shared capture restart budget spent by this restart
+    /// (only a restart spends it).
+    tries: u32,
+    attempt_future: std::pin::Pin<Box<dyn std::future::Future<Output = EpochTry<'a>> + Send + 'a>>,
+}
+
+/// A replacement epoch that streams into the paused queue from its pinned
+/// keyframe, on `pump`; served once the loop adopts it.
+struct ReplacedEpoch {
+    session: capenc::CapencSession,
+    plan: ResolvedMediaPlan,
+    pump: tokio::task::JoinHandle<SessionEndReason>,
+    config: capenc::CapencConfig,
+}
+
+impl ReplacedEpoch {
+    /// Stops an epoch the loop does not adopt without waiting for it.
+    fn discard(self) {
+        self.pump.abort();
+        tokio::spawn(self.session.shutdown());
+    }
+}
+
+/// What one single-capture replacement came to.
+enum EpochTry<'a> {
+    /// A try at replacing a capture that ended on its own.
+    Restart(RestartTry),
+    /// The Auto epoch after Speed fell below its floor, or why there is none.
+    SpeedFallback(Result<Box<ReplacedEpoch>, &'static str>),
+    /// A resized (or restored) Wayland output's epoch.
+    WaylandResize(Box<WaylandResizeTry>),
+    /// The writer did not drain the old size's AUs before a Wayland output
+    /// resize: the attachment ends.
+    WriterEnded,
+    /// A resized X11 screen's epoch, `None` when it did not come up.
+    X11Resize {
+        sequence: u64,
+        /// The display lent to the resize, until the loop takes it back.
+        display: Option<&'a mut HeldDisplayResources>,
+        epoch: Option<Box<ReplacedEpoch>>,
+        /// Why the screen was not retargeted, told to the Deck.
+        refusal: Option<String>,
+        /// The writer did not drain the old size's AUs: the attachment
+        /// ends.
+        writer_ended: bool,
+    },
+}
+
+impl<'a> EpochTry<'a> {
+    /// The display a replacement borrowed, handed back to the loop.
+    fn take_display(&mut self) -> Option<&'a mut HeldDisplayResources> {
+        match self {
+            Self::X11Resize { display, .. } => display.take(),
+            _ => None,
+        }
+    }
+}
+
+/// One try at replacing a single capture that ended on its own.
+enum RestartTry {
+    /// The attachment ends with this Deck-facing reason: the desktop is
+    /// gone, or the shared restart budget is spent.
+    Ends(&'static str),
+    /// The try failed; another one spends the budget.
+    Failed,
+    /// The replacement streams from its keyframe; `epoch_ready` is the
+    /// Wayland session it captures.
+    Ready {
+        epoch: Box<ReplacedEpoch>,
+        epoch_ready: Option<Box<crate::session::wayland::WaylandAgentReady>>,
+        attempt: usize,
+    },
+}
+
+/// A Wayland output resize, carried beside the loop with what its result
+/// is checked and reported against.
+struct WaylandResizeTry {
+    sequence: u64,
+    /// The session as it was before the resize.
+    previous: crate::session::wayland::WaylandAgentReady,
+    refresh_hz: u32,
+    served_before: Option<arcen_media::video::PipelineId>,
+    /// The size the Deck asked for.
+    requested_size: (u32, u32),
+    /// An epoch at the requested size failed: the size is refused from now
+    /// on.
+    requested_size_failed: bool,
+    restored_after: Option<arcen_media::video::ResizeFailure>,
+    outcome: Result<WaylandResizedEpoch, &'static str>,
+}
+
+/// The epoch a Wayland output resize serves from, and what its output came
+/// to.
+struct WaylandResizedEpoch {
+    epoch: ReplacedEpoch,
+    served_after: Option<arcen_media::video::PipelineId>,
+    downgrade_reason: Option<&'static str>,
+    epoch_ready: crate::session::wayland::WaylandAgentReady,
+    refusal: Option<String>,
+}
+
+/// What a single capture's replacement epoch starts from, owned (but for
+/// the session's lease) so it runs beside the attachment loop.
+struct EpochBase<'a> {
+    queue: Arc<FrameQueue>,
+    idr: IdrRequester,
+    /// The active capture configuration the replacement follows.
+    config: capenc::CapencConfig,
+    /// The plan the attachment serves.
+    plan: ResolvedMediaPlan,
+    wayland_now: Option<crate::session::wayland::WaylandAgentReady>,
+    session_lease: Option<&'a SessionLease>,
+}
+
+/// Polls the single capture's replacement epoch, if any; pending otherwise.
+async fn next_epoch_outcome<'a>(replacement: Option<&mut EpochReplacement<'a>>) -> EpochTry<'a> {
+    match replacement {
+        Some(replacement) => replacement.attempt_future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Stops a replacement epoch the loop does not adopt without waiting for it.
+fn discard_epoch_try(outcome: EpochTry<'_>) {
+    match outcome {
+        EpochTry::Restart(RestartTry::Ready { epoch, .. }) => epoch.discard(),
+        EpochTry::SpeedFallback(Ok(epoch))
+        | EpochTry::X11Resize {
+            epoch: Some(epoch), ..
+        } => {
+            epoch.discard();
+        }
+        EpochTry::WaylandResize(resize) => {
+            if let Ok(resized) = resize.outcome {
+                resized.epoch.discard();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Starts the next try at replacing a single capture that ended on its own,
+/// as the shared [`arcen_media::video::CaptureRestartBudget`] decides: each
+/// try spends one restart, a replacement that fails to start or to deliver
+/// a keyframe (a Wayland agent that has not yet replaced a closed stream,
+/// or one still tearing down) is retried, and a spent budget ends the
+/// attachment. `ended` (the capture that ended, on the first try) is
+/// retired first ([`capture_retirement`]); a capture, ended or unserved,
+/// that was not seen to exit ends the attachment rather than being
+/// replaced beside it. The try runs beside the attachment loop.
+fn capture_restart_try<'a>(
+    restarts: &mut arcen_media::video::CaptureRestartBudget,
+    clock: Instant,
+    tries: u32,
+    ended: Option<CapencHandle>,
+    display: Option<&mut HeldDisplayResources>,
+    base: EpochBase<'a>,
+) -> EpochReplacement<'a> {
+    let fence = capture_fence(display);
+    let EpochBase {
+        queue,
+        idr,
+        config,
+        plan: current_plan,
+        wayland_now,
+        session_lease,
+    } = base;
+    let decision = restarts.on_epoch_ended(clock.elapsed());
+    // Stopped and reaped on a task of its own, as the quality override's: a
+    // replacement starts only once it was seen to exit, never beside it.
+    let retired = capture_retirement(ended);
+    let attempt_future: std::pin::Pin<Box<dyn std::future::Future<Output = EpochTry> + Send + 'a>> =
+        Box::pin(async move {
+            if !retired.gone().await {
+                warn!(target: CAPENC, "the capture that ended was not seen to exit; ending the attachment");
+                return EpochTry::Restart(RestartTry::Ends(
+                    arcen_media::video::RETIRING_CAPTURE_REASON,
+                ));
+            }
+            let attempt = match decision {
+                arcen_media::video::CaptureRestartDecision::Restart { attempt } => attempt,
+                arcen_media::video::CaptureRestartDecision::Exhausted => {
+                    // A desktop that ended meanwhile is reported as such,
+                    // not as a failing capture.
+                    let reason = match (wayland_now.as_ref(), session_lease) {
+                        (Some(ready), Some(lease)) => wayland_capture_source(ready, lease)
+                            .await
+                            .err()
+                            .unwrap_or("video capture keeps failing on the host"),
+                        (None, Some(lease)) if x11_desktop_ended(lease) => DESKTOP_ENDED_REASON,
+                        _ => "video capture keeps failing on the host",
+                    };
+                    warn!(target: MEDIA, reason, "video capture could not be replaced; ending the attachment");
+                    return EpochTry::Restart(RestartTry::Ends(reason));
+                }
+            };
+            if tries > 0 {
+                tokio::time::sleep(CAPTURE_RETRY_DELAY).await;
+            }
+            if let (None, Some(lease)) = (wayland_now.as_ref(), session_lease) {
+                if x11_desktop_ended(lease) {
+                    warn!(target: MEDIA, "X11 desktop gone; ending the attachment");
+                    return EpochTry::Restart(RestartTry::Ends(DESKTOP_ENDED_REASON));
+                }
+            }
+            warn!(target: MEDIA, attempt, "video capture epoch ended; starting a replacement");
+            // A Wayland session's stream may have been replaced (new node,
+            // next generation); a desktop whose agent is gone has ended.
+            let epoch_ready = match (wayland_now.as_ref(), session_lease) {
+                (Some(ready), Some(lease)) => match wayland_capture_source(ready, lease).await {
+                    Ok(current) => Some(current),
+                    Err(reason) => {
+                        warn!(target: MEDIA, reason, "Wayland desktop gone; ending the attachment");
+                        return EpochTry::Restart(RestartTry::Ends(reason));
+                    }
+                },
+                _ => None,
+            };
+            let mut epoch_config = config;
+            if let Some(ready) = epoch_ready.as_ref() {
+                let wide = match session_lease {
+                    Some(lease) => {
+                        wayland_wide_streams(
+                            epoch_config.bit_depth == arcen_media::BitDepth::Ten,
+                            ready,
+                            lease,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                if let Some(execution) = epoch_config.execution.as_mut() {
+                    follow_wayland_outputs(execution, ready, wide.as_deref());
+                }
+            }
+            let (mut session, plan) = match spawn_capture(epoch_config.clone(), fence.as_ref())
+                .await
+            {
+                Ok(spawned) => spawned,
+                Err(error @ capenc::CapencStartError::StartAbandoned(_)) => {
+                    warn!(target: CAPENC, %error, attempt, "replacement capture epoch failed and was not seen to exit");
+                    return EpochTry::Restart(RestartTry::Ends(
+                        arcen_media::video::RETIRING_CAPTURE_REASON,
+                    ));
+                }
+                Err(error) => {
+                    warn!(target: CAPENC, %error, attempt, "replacement capture epoch failed to start");
+                    return EpochTry::Restart(RestartTry::Failed);
+                }
+            };
+            if plan.width != current_plan.width
+                || plan.height != current_plan.height
+                || !resize_contract_matches(current_plan, plan)
+            {
+                warn!(target: CAPENC, attempt, "replacement capture epoch changed geometry or media contract");
+                return EpochTry::Restart(unserved_replacement(retire_unserved(session).await));
+            }
+            match pump_replacement_epoch(&mut session, plan, &queue, &idr).await {
+                Ok(pump) => EpochTry::Restart(RestartTry::Ready {
+                    epoch: Box::new(ReplacedEpoch {
+                        session,
+                        plan,
+                        pump,
+                        config: epoch_config,
+                    }),
+                    epoch_ready: epoch_ready.map(Box::new),
+                    attempt,
+                }),
+                Err(()) => EpochTry::Restart(unserved_replacement(retire_unserved(session).await)),
+            }
+        });
+    EpochReplacement {
+        tries: tries + 1,
+        attempt_future,
+    }
+}
+
+/// Retires a replacement that came up but is not served, as the capture it
+/// was to replace ([`capture_retirement`]): stopped and reaped on a task of
+/// its own that keeps its fence, and waited for only within
+/// [`CAPTURE_RETIRE_BOUND`]. `true` once it was seen to exit.
+async fn retire_unserved(session: capenc::CapencSession) -> bool {
+    capture_retirement(Some(CapencHandle::Single(session)))
+        .gone()
+        .await
+}
+
+/// A replacement that came up but is not served: another try follows only
+/// once it was seen to exit.
+fn unserved_replacement(reaped: bool) -> RestartTry {
+    if reaped {
+        RestartTry::Failed
+    } else {
+        RestartTry::Ends(arcen_media::video::RETIRING_CAPTURE_REASON)
+    }
+}
+
+/// Starts the Auto epoch that replaces a Speed epoch which fell below its
+/// floor, beside the attachment loop; `ended` (the Speed capture) is
+/// retired first ([`capture_retirement`]), and the attachment ends when it
+/// was not seen to exit.
+fn speed_fallback_epoch<'a>(
+    ended: Option<CapencHandle>,
+    display: Option<&mut HeldDisplayResources>,
+    base: EpochBase<'a>,
+) -> EpochReplacement<'a> {
+    let fence = capture_fence(display);
+    let EpochBase {
+        queue,
+        idr,
+        mut config,
+        plan: current_plan,
+        ..
+    } = base;
+    config.speed_runtime_shortfall = true;
+    let retired = capture_retirement(ended);
+    EpochReplacement {
+        tries: 0,
+        attempt_future: Box::pin(async move {
+            if !retired.gone().await {
+                warn!(target: CAPENC, "the Speed capture was not seen to exit; ending the attachment");
+                return EpochTry::SpeedFallback(Err(arcen_media::video::RETIRING_CAPTURE_REASON));
+            }
+            let replaced = match spawn_capture(config.clone(), fence.as_ref()).await {
+                Ok((mut session, plan)) => {
+                    if plan.width != current_plan.width || plan.height != current_plan.height {
+                        Err(unserved_auto(session, "the Auto capture changed geometry").await)
+                    } else {
+                        match pump_replacement_epoch(&mut session, plan, &queue, &idr).await {
+                            Ok(pump) => Ok(Box::new(ReplacedEpoch {
+                                session,
+                                plan,
+                                pump,
+                                config,
+                            })),
+                            Err(()) => Err(unserved_auto(
+                                session,
+                                "the Auto capture delivered no keyframe",
+                            )
+                            .await),
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(target: CAPENC, %error, "the Auto capture after a Speed shortfall failed to start");
+                    Err("the Auto capture failed to start")
+                }
+            };
+            EpochTry::SpeedFallback(replaced)
+        }),
+    }
+}
+
+/// Why a Speed fallback's Auto capture that is not served ends the
+/// attachment: `reason`, once it was seen to exit ([`retire_unserved`]);
+/// otherwise that it is still retiring.
+async fn unserved_auto(session: capenc::CapencSession, reason: &'static str) -> &'static str {
+    if retire_unserved(session).await {
+        reason
+    } else {
+        warn!(target: CAPENC, reason, "the unserved Auto capture was not seen to exit");
+        arcen_media::video::RETIRING_CAPTURE_REASON
+    }
+}
+
+/// How long a live resize waits for the capture it replaces to be gone:
+/// capenc's graceful stop (2 s) and the kill that follows it.
+const CAPTURE_RETIRE_BOUND: Duration = Duration::from_secs(5);
+
+/// Teardown's stop of its capture, waited for only within `bound` (the
+/// fence's own, [`capenc::FENCED_REAP_BOUND`]): past it the stop goes on
+/// on a task of its own, which keeps the capture's fence (reported overdue
+/// by then) until the child is reaped, and the attachment ends. The held
+/// display's restore then defers to its exit within its own bound, and is
+/// given up if that exit is not seen. A multi-monitor set's children keep
+/// the attachment's retirement fence, waited for before anything is given
+/// back ([`AttachmentEnd::capture_reaped`]).
+async fn stop_within<F>(stop: F, bound: Duration)
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+{
+    let mut stopping = tokio::spawn(stop);
+    if tokio::time::timeout(bound, &mut stopping).await.is_err() {
+        warn!(
+            target: CAPENC,
+            bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+            "the capture did not stop within its bound; the attachment ends and its stop goes on"
+        );
+    }
+}
+
+/// The capture a replacement follows, being stopped and reaped on a task
+/// of its own.
+struct CaptureRetirement(RetiringCapture);
+
+impl CaptureRetirement {
+    /// What orders a write to the display after this retirement.
+    fn fence(&self) -> RetiringCapture {
+        self.0.clone()
+    }
+
+    /// `true` once the capture was seen to exit; `false` when its bound
+    /// elapsed first, or its exit will not be seen.
+    async fn gone(mut self) -> bool {
+        let _ = self
+            .0
+            .wait_for(|state| *state != arcen_media::video::RetiredCapture::Stopping)
+            .await;
+        crate::session::lifecycle::retiring_state(&self.0)
+            == arcen_media::video::RetiredCapture::Exited
+    }
+}
+
+/// Retires the capture a replacement follows: stopped and reaped on a task
+/// of its own, started now, so the child is gone even when the replacement
+/// waiting on it is cancelled, and bounded by [`CAPTURE_RETIRE_BOUND`].
+fn capture_retirement(ended: Option<CapencHandle>) -> CaptureRetirement {
+    retire_within(ended.map(CapencHandle::shutdown), CAPTURE_RETIRE_BOUND)
+}
+
+/// [`capture_retirement`] for any shutdown, which says whether its child
+/// was seen to exit. A shutdown that outlasts `bound` is reported overdue
+/// (its child has been killed) and still awaited: only an end that reaped
+/// the child is reported as an exit, so the display is written again only
+/// once the child is reaped, whoever waits for it (the replacement, or
+/// after a cancelled replacement the display's next write). An end that did
+/// not see the exit closes the report without one, and the display is not
+/// written under the child.
+fn retire_within<F>(shutdown: Option<F>, bound: Duration) -> CaptureRetirement
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+{
+    use arcen_media::video::RetiredCapture;
+    let Some(shutdown) = shutdown else {
+        return CaptureRetirement(watch::channel(RetiredCapture::Exited).1);
+    };
+    let (outcome, retiring) = watch::channel(RetiredCapture::Stopping);
+    tokio::spawn(async move {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let reaped = match tokio::time::timeout(bound, shutdown.as_mut()).await {
+            Ok(reaped) => reaped,
+            Err(_) => {
+                warn!(
+                    target: CAPENC,
+                    bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                    "the replaced capture did not stop within its bound; the display waits for its exit"
+                );
+                outcome.send_replace(RetiredCapture::Overdue);
+                shutdown.await
+            }
+        };
+        if reaped {
+            outcome.send_replace(RetiredCapture::Exited);
+        } else {
+            warn!(
+                target: CAPENC,
+                "the replaced capture was not seen to exit; the display is not written under it"
+            );
+        }
+    });
+    CaptureRetirement(retiring)
+}
+
+/// A live X11 resize's request, read off the loop.
+struct X11ResizeRequest<'a> {
+    sequence: u64,
+    resolution: nvctrl::Resolution,
+    /// The capture configuration at the new size, pinned to the
+    /// attachment's concrete backend.
+    config: capenc::CapencConfig,
+    current_plan: ResolvedMediaPlan,
+    /// The session's display, lent until the outcome hands it back.
+    display: &'a mut HeldDisplayResources,
+    /// The capture of the old size, being retired.
+    retired: CaptureRetirement,
+    /// The attachment's control writer, drained of the old size's AUs
+    /// before the screen is retargeted.
+    writer: ControlSender,
+}
+
+/// Retargets the X11 screen and starts its epoch, beside the attachment
+/// loop: the writer is drained of the old size's AUs and the capture of the
+/// old size is gone first (no borrowed capture or mapping state survives
+/// the retarget, and every later display write, a restore after a
+/// cancelled resize included, waits for it), then the screen is reassigned,
+/// then capenc starts pinned to the attachment's concrete backend: one
+/// retry when it fails to start, refused when it comes up at another size
+/// or contract, served only from its keyframe. Dropping it cancels the
+/// resize; the display's guard stays with the session and restores it.
+fn x11_resize_epoch<'a>(
+    request: X11ResizeRequest<'a>,
+    queue: Arc<FrameQueue>,
+    idr: IdrRequester,
+) -> EpochReplacement<'a> {
+    let X11ResizeRequest {
+        sequence,
+        resolution,
+        config: resize_config,
+        current_plan,
+        display,
+        retired,
+        writer,
+    } = request;
+    display.write_after(retired.fence());
+    EpochReplacement {
+        tries: 0,
+        attempt_future: Box::pin(async move {
+            let not_retargeted = |display, reason: String| EpochTry::X11Resize {
+                sequence,
+                display: Some(display),
+                epoch: None,
+                refusal: Some(reason),
+                writer_ended: false,
+            };
+            // Once it completes, no old-size AU is queued or in flight.
+            if !writer.barrier().await {
+                return EpochTry::X11Resize {
+                    sequence,
+                    display: Some(display),
+                    epoch: None,
+                    refusal: None,
+                    writer_ended: true,
+                };
+            }
+            if !retired.gone().await {
+                warn!(target: DISPLAY, "the previous capture was not seen to exit; the display is not retargeted");
+                return not_retargeted(
+                    display,
+                    arcen_media::video::RETIRING_CAPTURE_REASON.to_owned(),
+                );
+            }
+            // Failure is terminal because the old media generation has
+            // already been retired.
+            if let Err(error) = display.reassign(resolution).await {
+                warn!(
+                    target: DISPLAY,
+                    %error,
+                    "mid-session display retarget failed"
+                );
+                return not_retargeted(display, format!("display retarget failed: {error}"));
+            }
+            // The replacement is fenced before it is started: a resize
+            // cancelled while it waits for READY (or for its shutdown), and
+            // an attachment that ends or is aborted while it serves, leave
+            // every later display write ordered after its reap.
+            let (candidate, started) = capenc::ChildFence::new();
+            display.write_after(started);
+            let spawned = match capenc::spawn_fenced(resize_config.clone(), &candidate).await {
+                Ok(spawned) => Some(spawned),
+                Err(error @ capenc::CapencStartError::StartAbandoned(_)) => {
+                    warn!(
+                        target: CAPENC,
+                        %error,
+                        "capenc respawn after resize failed and was not seen to exit — ending session media"
+                    );
+                    None
+                }
+                Err(error) => {
+                    warn!(
+                        target: CAPENC,
+                        %error,
+                        "capenc respawn after resize failed; retrying pinned media contract"
+                    );
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    match capenc::spawn_fenced(resize_config.clone(), &candidate).await {
+                        Ok(spawned) => {
+                            info!(target: CAPENC, "capenc retry after resize failure succeeded");
+                            Some(spawned)
+                        }
+                        Err(retry_error) => {
+                            warn!(
+                                target: CAPENC,
+                                error = %retry_error,
+                                "capenc retry after resize failed — ending session media"
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            let Some((mut session, plan)) = spawned else {
+                return EpochTry::X11Resize {
+                    sequence,
+                    display: Some(display),
+                    epoch: None,
+                    refusal: None,
+                    writer_ended: false,
+                };
+            };
+            if plan.width != resolution.width
+                || plan.height != resolution.height
+                || !resize_contract_matches(current_plan, plan)
+            {
+                session.shutdown().await;
+                warn!(target: CAPENC, "replacement READY changed geometry or active media contract");
+                return EpochTry::X11Resize {
+                    sequence,
+                    display: Some(display),
+                    epoch: None,
+                    refusal: None,
+                    writer_ended: false,
+                };
+            }
+            // Every IdrRequester clone (FrameQueue backpressure, dispatcher
+            // full-frame requests) follows the new child.
+            match pump_replacement_epoch(&mut session, plan, &queue, &idr).await {
+                Ok(pump) => {
+                    // Served from here on, it keeps its fence: every later
+                    // display write (a restore after teardown, after an
+                    // aborted attachment, or the next resize's retarget)
+                    // waits for its reap, and its stop or drop reports it
+                    // overdue within the same bound.
+                    EpochTry::X11Resize {
+                        sequence,
+                        display: Some(display),
+                        refusal: None,
+                        writer_ended: false,
+                        epoch: Some(Box::new(ReplacedEpoch {
+                            session,
+                            plan,
+                            pump,
+                            config: resize_config,
+                        })),
+                    }
+                }
+                Err(()) => {
+                    session.shutdown().await;
+                    EpochTry::X11Resize {
+                        sequence,
+                        display: Some(display),
+                        epoch: None,
+                        refusal: None,
+                        writer_ended: false,
+                    }
+                }
+            }
+        }),
+    }
+}
+
+/// A Wayland output resize's request, read off the loop.
+struct WaylandResizeRequest<'a> {
+    sequence: u64,
+    resolution: nvctrl::Resolution,
+    ready: crate::session::wayland::WaylandAgentReady,
+    lease: &'a SessionLease,
+    refresh_hz: u32,
+    density: arcen_session::wayland_outputs::OutputDensity,
+    served_before: Option<arcen_media::video::PipelineId>,
+    concrete_encoder: EncoderRequest,
+    /// The attachment's control writer, drained of the old size's AUs
+    /// before the output is resized.
+    writer: ControlSender,
+}
+
+/// Resizes a Wayland session's output and starts the epoch that captures
+/// it, beside the attachment loop; the writer is drained of the old size's
+/// AUs (a writer that ends ends the attachment) and `ended` (the capture of
+/// the old size) is shut down first, so the stream is renegotiated while no
+/// epoch consumes it. A resized epoch that cannot take over puts the output back at the
+/// size this attachment streamed at and streams on there (shared
+/// `resize_recovery`), unless its capture failed to start and was not seen
+/// to exit: then nothing is started beside it and the attachment ends
+/// ([`arcen_media::video::RETIRING_CAPTURE_REASON`]); a resize never ends
+/// the user's session.
+fn wayland_resize_epoch<'a>(
+    request: WaylandResizeRequest<'a>,
+    cfg: Arc<Config>,
+    ended: Option<CapencHandle>,
+    base: EpochBase<'a>,
+) -> EpochReplacement<'a> {
+    let WaylandResizeRequest {
+        sequence,
+        resolution,
+        ready,
+        lease,
+        refresh_hz,
+        density: resize_density,
+        served_before,
+        concrete_encoder,
+        writer,
+    } = request;
+    let EpochBase {
+        queue,
+        idr,
+        config: active_capenc_config,
+        plan: current_plan,
+        ..
+    } = base;
+    EpochReplacement {
+        tries: 0,
+        attempt_future: Box::pin(async move {
+            // Once it completes, no old-size AU is queued or in flight.
+            if !writer.barrier().await {
+                // The old capture is still stopped and reaped.
+                drop(capture_retirement(ended));
+                return EpochTry::WriterEnded;
+            }
+            // Terminal when the old capture was not seen to exit, as a
+            // replacement that was not is: nothing starts beside it.
+            let ended_unseen = match ended {
+                Some(ended) => !ended.shutdown().await,
+                None => false,
+            };
+            let previous_size = (current_plan.width, current_plan.height);
+            let mut target = (resolution.width, resolution.height);
+            let mut live = ready.clone();
+            let mut restored_after: Option<arcen_media::video::ResizeFailure> = None;
+            let mut requested_size_failed = false;
+            let outcome = 'resize: loop {
+                if ended_unseen {
+                    warn!(target: CAPENC, "the capture before a Wayland output resize was not seen to exit; ending the attachment (the desktop is kept)");
+                    break Err(arcen_media::video::RETIRING_CAPTURE_REASON);
+                }
+                let configured = crate::session::wayland::output_client::configure(
+                    &live,
+                    lease.metadata.uid,
+                    lease.metadata.agent_pid,
+                    live.generation.saturating_add(1),
+                    vec![crate::session::wayland::OutputPlacement {
+                        width: target.0,
+                        height: target.1,
+                        refresh_hz,
+                        x: 0,
+                        y: 0,
+                        // The display a window is resized on keeps its
+                        // density (and so the output its UI scale).
+                        width_mm: resize_density.width_mm,
+                        height_mm: resize_density.height_mm,
+                        logical_width: 0,
+                    }],
+                )
+                .await;
+                // A refused transaction left the previous output in place;
+                // the replacement epoch then captures that one. The epoch
+                // that follows captures what the agent says is live: the
+                // resized output, or what a refused transaction kept (its
+                // reply, or a fresh `hello` when the exchange itself
+                // failed). Never assume the previous facts.
+                let (epoch_ready, refusal) = match configured {
+                    Ok(reply) => (live.with_outputs(&reply), None),
+                    Err(crate::session::wayland::output_client::OutputClientError::Refused {
+                        reason,
+                        live: kept,
+                    }) => {
+                        warn!(target: DISPLAY, %reason, generation = kept.generation, "Wayland output resize refused; the live output is kept");
+                        (
+                            live.with_outputs(&kept),
+                            Some(format!("output resize failed: {reason}")),
+                        )
+                    }
+                    Err(error) => {
+                        warn!(target: DISPLAY, %error, "Wayland output resize exchange failed; reading the live output");
+                        match crate::session::wayland::output_client::current(
+                            &live,
+                            lease.metadata.uid,
+                            lease.metadata.agent_pid,
+                        )
+                        .await
+                        {
+                            Ok(kept) => (
+                                live.with_outputs(&kept),
+                                Some(format!("output resize failed: {error}")),
+                            ),
+                            Err(error) => {
+                                warn!(target: DISPLAY, %error, "Wayland session outputs unreadable after a resize; ending session media");
+                                break Err("the desktop's displays could not be read on the host");
+                            }
+                        }
+                    }
+                };
+                let epoch: Result<_, arcen_media::video::ResizeFailure> = 'epoch: {
+                    use arcen_media::video::ResizeFailure;
+                    let Some(stream) = epoch_ready.streams.first().cloned() else {
+                        break 'epoch Err(ResizeFailure::NoStream);
+                    };
+                    let mut resize_config = active_capenc_config.clone();
+                    let wide = wayland_wide_streams(
+                        resize_config.bit_depth == arcen_media::BitDepth::Ten,
+                        &epoch_ready,
+                        lease,
+                    )
+                    .await;
+                    if let Some(execution) = resize_config.execution.as_mut() {
+                        follow_wayland_outputs(execution, &epoch_ready, wide.as_deref());
+                    }
+                    resize_config.width = stream.width;
+                    resize_config.height = stream.height;
+                    resize_config.encoder = concrete_encoder;
+                    let rates = cfg.wayland_speed_capture_rates(
+                        resize_config.execution.as_ref(),
+                        resize_config.width,
+                        resize_config.height,
+                    );
+                    resize_config.apply_resized_epoch_evidence(
+                        served_before,
+                        current_plan.fps,
+                        rates,
+                    );
+                    let (mut session, plan) = match capenc::spawn(resize_config.clone()).await {
+                        Ok(spawned) => spawned,
+                        // Terminal: no restore of the previous size (and its
+                        // capture) is started beside a child not seen to exit.
+                        Err(error @ capenc::CapencStartError::StartAbandoned(_)) => {
+                            warn!(
+                                target: CAPENC,
+                                %error,
+                                "capenc after a Wayland output resize failed and was not seen to exit; ending the attachment (the desktop is kept)"
+                            );
+                            break 'resize Err(arcen_media::video::RETIRING_CAPTURE_REASON);
+                        }
+                        Err(error) => {
+                            warn!(
+                                target: CAPENC,
+                                %error,
+                                "capenc after a Wayland output resize failed"
+                            );
+                            break 'epoch Err(ResizeFailure::CaptureFailedToStart);
+                        }
+                    };
+                    let served_after = session
+                        .capture_admission()
+                        .and_then(|notice| notice.served()?.epoch())
+                        .map(|epoch| epoch.pipeline);
+                    let downgrade_reason =
+                        session
+                            .capture_admission()
+                            .and_then(|notice| match notice.admission {
+                                arcen_media::video::PresetAdmission::Downgrade {
+                                    reason, ..
+                                } => Some(reason.token()),
+                                _ => None,
+                            });
+                    if plan.width != stream.width
+                        || plan.height != stream.height
+                        || !resize_keeps_contract(current_plan, plan, served_before, served_after)
+                    {
+                        if !session.shutdown().await {
+                            break 'resize Err(arcen_media::video::RETIRING_CAPTURE_REASON);
+                        }
+                        warn!(
+                            target: CAPENC,
+                            current_fps = current_plan.fps,
+                            replacement_fps = plan.fps,
+                            downgrade_reason,
+                            "replacement READY changed geometry or active media contract"
+                        );
+                        break 'epoch Err(ResizeFailure::ContractChanged);
+                    }
+                    match pump_replacement_epoch(&mut session, plan, &queue, &idr).await {
+                        Ok(pump) => Ok((
+                            ReplacedEpoch {
+                                session,
+                                plan,
+                                pump,
+                                config: resize_config,
+                            },
+                            served_after,
+                            downgrade_reason,
+                        )),
+                        Err(()) => {
+                            if !session.shutdown().await {
+                                break 'resize Err(arcen_media::video::RETIRING_CAPTURE_REASON);
+                            }
+                            Err(ResizeFailure::NoKeyframe)
+                        }
+                    }
+                };
+                match epoch {
+                    Ok((epoch, served_after, downgrade_reason)) => {
+                        break Ok(WaylandResizedEpoch {
+                            epoch,
+                            served_after,
+                            downgrade_reason,
+                            epoch_ready,
+                            refusal,
+                        })
+                    }
+                    Err(failure) => {
+                        queue.begin_generation();
+                        requested_size_failed = true;
+                        match arcen_media::video::resize_recovery(restored_after.is_some()) {
+                            arcen_media::video::ResizeRecovery::RestorePrevious => {
+                                warn!(
+                                    target: DISPLAY,
+                                    reason = failure.token(),
+                                    width = previous_size.0,
+                                    height = previous_size.1,
+                                    "the resized output could not be served; restoring the size this attachment streamed at"
+                                );
+                                restored_after = Some(failure);
+                                target = previous_size;
+                                live = epoch_ready;
+                            }
+                            arcen_media::video::ResizeRecovery::EndAttachment => {
+                                warn!(
+                                    target: DISPLAY,
+                                    reason = failure.token(),
+                                    "the restored output could not be served either; ending the attachment (the desktop is kept)"
+                                );
+                                break Err(failure.deck_reason());
+                            }
+                        }
+                    }
+                }
+            };
+            EpochTry::WaylandResize(Box::new(WaylandResizeTry {
+                sequence,
+                previous: ready,
+                refresh_hz,
+                served_before,
+                requested_size: (resolution.width, resolution.height),
+                requested_size_failed,
+                restored_after,
+                outcome,
+            }))
+        }),
+    }
+}
+
+/// Points Wayland input at `current` when the compositor replaced the
+/// session's streams (another output generation) since `previous`, as the
+/// capture that follows them does.
+fn follow_wayland_generation(
+    previous: &crate::session::wayland::WaylandAgentReady,
+    current: &crate::session::wayland::WaylandAgentReady,
+    lease: &SessionLease,
+    retarget: &crate::input::wayland::InputRetarget,
+) -> Result<(), String> {
+    if current.generation == previous.generation {
+        return Ok(());
+    }
+    let target = crate::input::wayland::WaylandInputTarget::from_session(
+        current,
+        lease.metadata.uid,
+        &lease.metadata.session_id,
+        lease.metadata.agent_pid,
+    )
+    .map_err(|error| error.to_string())?;
+    retarget.retarget(target).map_err(|error| error.to_string())
+}
+
+/// Aborts a replacement's pump when the wait for its keyframe is cancelled
+/// (the attachment ended while the replacement was being proven) or gives
+/// no keyframe.
+struct AbortPumpUnlessKept(Option<tokio::task::JoinHandle<SessionEndReason>>);
+
+impl Drop for AbortPumpUnlessKept {
+    fn drop(&mut self) {
+        if let Some(pump) = self.0.take() {
+            pump.abort();
+        }
+    }
+}
+
+/// Pumps a replacement monitor pipeline's frames into its lane's paused
+/// `queue`, asks it for a keyframe and waits up to 10 s for that keyframe to
+/// be pinned. The pump stamps the monitor's frames as before; it does not
+/// tear the mux down when it ends.
+///
+/// # Errors
+///
+/// When the replacement delivers no keyframe; its pump is stopped.
+async fn pump_monitor_replacement(
+    frames: mpsc::Receiver<crate::media::annexb::AccessUnit>,
+    plan: ResolvedMediaPlan,
+    queue: &Arc<FrameQueue>,
+    idr: &IdrRequester,
+    monitor_id: u16,
+    topology_generation: u64,
+) -> Result<tokio::task::JoinHandle<SessionEndReason>, ()> {
+    let (keyframe_ready, keyframe_wait) = oneshot::channel();
+    let mut pump = AbortPumpUnlessKept(Some(spawn_frame_pump(
+        plan,
+        frames,
+        Arc::clone(queue),
+        Some(keyframe_ready),
+        monitor_id,
+        topology_generation,
+        topology_generation,
+    )));
+    idr.request();
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(10), keyframe_wait).await,
+        Ok(Ok(()))
+    ) {
+        pump.0.take().ok_or(())
+    } else {
+        warn!(
+            target: MEDIA,
+            monitor_id, "a monitor's replacement capture did not produce an IDR"
+        );
+        Err(())
+    }
+}
+
 /// Pumps a replacement single-capture epoch's frames into `queue`, asks it
 /// for a keyframe and waits up to 10 s for that keyframe to be queued.
 ///
 /// # Errors
 ///
-/// When the epoch delivers no keyframe; the session is shut down.
+/// When the epoch delivers no keyframe; its pump is stopped (also when the
+/// wait is cancelled), and the caller shuts the session down.
 async fn pump_replacement_epoch(
     session: &mut capenc::CapencSession,
     plan: ResolvedMediaPlan,
     queue: &Arc<FrameQueue>,
-    mux: Option<Arc<MonitorMux>>,
     idr: &IdrRequester,
 ) -> Result<tokio::task::JoinHandle<SessionEndReason>, ()> {
     idr.retarget(session);
@@ -12925,7 +14812,7 @@ async fn pump_replacement_epoch(
         .take_frames()
         .expect("fresh capenc frames receiver available");
     let (keyframe_ready, keyframe_wait) = oneshot::channel();
-    let pump = spawn_frame_pump(
+    let mut pump = AbortPumpUnlessKept(Some(spawn_frame_pump(
         plan,
         frames,
         Arc::clone(queue),
@@ -12933,16 +14820,14 @@ async fn pump_replacement_epoch(
         0,
         0,
         0,
-        mux,
-    );
+    )));
     idr.request();
     if matches!(
         tokio::time::timeout(Duration::from_secs(10), keyframe_wait).await,
         Ok(Ok(()))
     ) {
-        Ok(pump)
+        pump.0.take().ok_or(())
     } else {
-        pump.abort();
         warn!(target: MEDIA, "replacement media generation did not produce an IDR");
         Err(())
     }
@@ -12958,19 +14843,10 @@ async fn pump_replacement_epoch(
 /// pump per applied monitor, each with that monitor's own
 /// `SessionMonitorId`.
 ///
-/// `on_ended`, when `Some`, atomically tears down every monitor's queue
-/// (`MonitorMux::close_and_clear_all`) from *inside this pump's own task
-/// body*, right before it returns — guaranteeing that call has already run
-/// to completion before this function's `JoinHandle` can resolve for any
-/// consumer. Used only for the *primary* monitor's pump in a committed
-/// multi-monitor session, so its completion gets the exact same
-/// atomic-teardown guarantee a secondary pump's own detached watcher task
-/// gives for its monitor — actually a strictly stronger one, since nothing
-/// else can run in between "this pump ended" and "every queue is torn
-/// down". `None` for the legacy single-monitor path and for every
-/// secondary pump (which are torn down by their own watcher tasks instead;
-/// see the call site in `run_attachment`).
-#[allow(clippy::too_many_arguments)]
+/// A pump that ends never tears the other monitors' queues down: a
+/// multi-monitor monitor whose pipeline ended is restarted alone (#685),
+/// and the attachment loop closes every queue
+/// (`MonitorMux::close_and_clear_all`) only when the set ends.
 fn spawn_frame_pump(
     plan: ResolvedMediaPlan,
     mut frames_rx: mpsc::Receiver<crate::media::annexb::AccessUnit>,
@@ -12979,7 +14855,6 @@ fn spawn_frame_pump(
     monitor_id: u16,
     topology_generation: u64,
     stream_epoch: u64,
-    on_ended: Option<Arc<MonitorMux>>,
 ) -> tokio::task::JoinHandle<SessionEndReason> {
     let span = tracing::Span::current();
     tokio::spawn(
@@ -12998,22 +14873,20 @@ fn spawn_frame_pump(
                         au.is_keyframe
                     } else {
                         arcen_media::annexb::video_unit_is_recovery_point(
-                            &au.data,
+                            au.payload(),
                             plan.video.codec,
                         )
                     };
+                let timestamp_ms = wall_ms_u32_at(au.read_at);
                 let frame = if au.canvas {
                     let mut record = std::mem::take(&mut au.data);
-                    arcen_media::canvas::serve::stamp_canvas_frame(
-                        &mut record,
-                        wall_ms_u32_at(au.read_at),
-                    );
+                    arcen_media::canvas::serve::stamp_canvas_frame(&mut record, timestamp_ms);
                     record
                 } else {
                     media::build_video_frame(
                         &plan,
-                        &au,
-                        wall_ms_u32_at(au.read_at),
+                        &mut au,
+                        timestamp_ms,
                         monitor_id,
                         topology_generation,
                         stream_epoch,
@@ -13041,9 +14914,6 @@ fn spawn_frame_pump(
                 }
             }
             debug!(target: MEDIA, "frame pump ended (capenc frames closed)");
-            if let Some(mux) = on_ended {
-                mux.close_and_clear_all();
-            }
             SessionEndReason::MediaEnded
         }
         .instrument(span),
@@ -13135,6 +15005,7 @@ fn handshake_receive_attachment_end(
         reason,
         transport_loss_observed_at,
         reached_usable: false,
+        retiring: None,
     }
 }
 
@@ -13331,22 +15202,18 @@ fn handle_deck_clipboard_offer(
         warn!(target: SESSION, reason = "invalid_metadata", "clipboard offer rejected");
         return;
     };
-    if !negotiation.allows(ClipboardFlow::ClientToHost, offer.kind.into())
-        || negotiation
-            .policy()
-            .check_size(
-                ClipboardFlow::ClientToHost,
-                clipboard_kind(offer.kind),
-                usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
-            )
-            .is_err()
-    {
+    if let Err(error) = admit_size(
+        negotiation,
+        ClipboardFlow::ClientToHost,
+        clipboard_kind(offer.kind),
+        usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
+    ) {
         warn!(
             target: SESSION,
             sequence = offer.sequence,
             kind = ?offer.kind,
             size = offer.size_bytes,
-            reason = "policy",
+            reason = error.token(),
             "clipboard offer rejected"
         );
         return;
@@ -13363,22 +15230,23 @@ fn handle_deck_clipboard_offer(
     }
 }
 
+/// A Deck's clipboard chunk on the attachment's dispatcher: reassembled and
+/// admitted by the cheap checks only. The whole check (a PNG decode) runs on
+/// the session's clipboard checker (#716), never here.
 fn handle_deck_clipboard_binary(
     bytes: &[u8],
     negotiation: Option<ClipboardNegotiation>,
     reassembler: Option<&mut arcen_protocol::clipboard::ClipboardReassembler>,
-) -> Option<ClipboardItem> {
+) -> Option<Admitted<ClipboardItem>> {
     let (negotiation, reassembler) = (negotiation?, reassembler?);
     let (header, payload) = decode_clipboard_chunk(bytes).ok()?;
-    if !negotiation.allows(ClipboardFlow::ClientToHost, header.kind.into())
-        || negotiation
-            .policy()
-            .check_size(
-                ClipboardFlow::ClientToHost,
-                clipboard_kind(header.kind),
-                usize::try_from(header.total_size).unwrap_or(usize::MAX),
-            )
-            .is_err()
+    if admit_size(
+        negotiation,
+        ClipboardFlow::ClientToHost,
+        clipboard_kind(header.kind),
+        usize::try_from(header.total_size).unwrap_or(usize::MAX),
+    )
+    .is_err()
     {
         reassembler.abort();
         return None;
@@ -13391,30 +15259,46 @@ fn handle_deck_clipboard_binary(
             return None;
         }
     };
-    if !validate_clipboard_completed(
-        negotiation.policy(),
+    Admitted::admit(
+        negotiation,
         ClipboardFlow::ClientToHost,
-        completed.kind,
-        &completed.bytes,
-    ) {
-        return None;
-    }
-    ClipboardItem::new(
         completed.sequence,
-        completed.kind,
+        clipboard_kind(completed.kind),
         completed.take_bytes(),
         completed.truncated,
     )
+    .map_err(|error| deck_item_refused(completed.sequence, clipboard_kind(completed.kind), error))
+    .ok()
+}
+
+fn deck_item_refused(sequence: u64, kind: ClipboardKind, error: ItemError) {
+    warn!(
+        target: SESSION,
+        sequence,
+        ?kind,
+        reason = error.token(),
+        "clipboard item from the Deck refused"
+    );
+}
+
+/// The next result of the session's clipboard checker; never ready without
+/// one.
+async fn next_checked(checker: Option<&ClipboardChecker<ClipboardItem>>) -> Checked<ClipboardItem> {
+    match checker {
+        Some(checker) => checker.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn handle_agent_clipboard_message(
     message: Message,
     negotiation: Option<ClipboardNegotiation>,
     reassembler: Option<&mut arcen_protocol::clipboard::ClipboardReassembler>,
-    outbound: &ClipboardWriterQueue,
+    checker: Option<&ClipboardChecker<ClipboardItem>>,
     repeats: &mut arcen_media::clipboard::RepeatedCopyFilter,
 ) {
-    let (Some(negotiation), Some(reassembler)) = (negotiation, reassembler) else {
+    let (Some(negotiation), Some(reassembler), Some(checker)) = (negotiation, reassembler, checker)
+    else {
         return;
     };
     match message {
@@ -13425,15 +15309,13 @@ fn handle_agent_clipboard_message(
             let Ok(offer) = serde_json::from_str::<ClipboardDataMsg>(&text) else {
                 return;
             };
-            if negotiation.allows(ClipboardFlow::HostToClient, offer.kind.into())
-                && negotiation
-                    .policy()
-                    .check_size(
-                        ClipboardFlow::HostToClient,
-                        clipboard_kind(offer.kind),
-                        usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
-                    )
-                    .is_ok()
+            if admit_size(
+                negotiation,
+                ClipboardFlow::HostToClient,
+                clipboard_kind(offer.kind),
+                usize::try_from(offer.size_bytes).unwrap_or(usize::MAX),
+            )
+            .is_ok()
             {
                 let _ = reassembler.begin(offer);
             }
@@ -13443,7 +15325,14 @@ fn handle_agent_clipboard_message(
                 reassembler.abort();
                 return;
             };
-            if !negotiation.allows(ClipboardFlow::HostToClient, header.kind.into()) {
+            if admit_size(
+                negotiation,
+                ClipboardFlow::HostToClient,
+                clipboard_kind(header.kind),
+                usize::try_from(header.total_size).unwrap_or(usize::MAX),
+            )
+            .is_err()
+            {
                 reassembler.abort();
                 return;
             }
@@ -13455,34 +15344,21 @@ fn handle_agent_clipboard_message(
                     return;
                 }
             };
-            if validate_clipboard_completed(
-                negotiation.policy(),
+            // Admitted here, checked whole on the session's checker; a
+            // repeat of the copy just sent is never decoded again.
+            if let Ok(copy) = Admitted::admit(
+                negotiation,
                 ClipboardFlow::HostToClient,
-                completed.kind,
-                &completed.bytes,
+                completed.sequence,
+                clipboard_kind(completed.kind),
+                completed.take_bytes(),
+                completed.truncated,
             ) {
-                if let Some(item) = ClipboardItem::new(
-                    completed.sequence,
-                    completed.kind,
-                    completed.take_bytes(),
-                    completed.truncated,
-                ) {
-                    let _ =
-                        crate::clipboard::send_host_copy(repeats, outbound, item, Instant::now());
-                }
+                let _ = crate::clipboard::send_host_copy(repeats, checker, copy, Instant::now());
             }
         }
         _ => {}
     }
-}
-
-fn validate_clipboard_completed(
-    policy: arcen_media::clipboard::ClipboardPolicy,
-    flow: ClipboardFlow,
-    kind: arcen_protocol::messages::ClipboardContentKind,
-    bytes: &[u8],
-) -> bool {
-    arcen_media::clipboard::formats::validate_payload(policy, flow, kind.into(), bytes).is_ok()
 }
 
 fn clipboard_kind(kind: arcen_protocol::messages::ClipboardContentKind) -> ClipboardKind {
@@ -14027,6 +15903,38 @@ fn x11_pointer_layout(
     )
 }
 
+/// What a `key_reset_modifiers` releases on this host.
+trait HeldInputReset {
+    fn reset_held(&mut self) -> Result<(), InputError>;
+    fn reset_keyboard_held(&mut self) -> Result<(), InputError>;
+}
+
+impl HeldInputReset for PierInput {
+    fn reset_held(&mut self) -> Result<(), InputError> {
+        PierInput::reset_held(self)
+    }
+
+    fn reset_keyboard_held(&mut self) -> Result<(), InputError> {
+        PierInput::reset_keyboard_held(self)
+    }
+}
+
+/// A `key_reset_modifiers` releases held keys; with the release-all reason
+/// (a lost input lane, or a Deck that discarded an input backlog) it
+/// releases every key, button, pen and region focus state, as the Windows
+/// and macOS Piers do, so a discarded button-up or pen lift never leaves a
+/// button or tip held.
+fn apply_input_reset(
+    input: &mut impl HeldInputReset,
+    message: &KeyResetModifiersMsg,
+) -> Result<(), InputError> {
+    if message.releases_all_held_input() {
+        input.reset_held()
+    } else {
+        input.reset_keyboard_held()
+    }
+}
+
 /// Applies one input message. `applied_at` receives the normalised
 /// position of a pointer or pen event the backend applied (absolute
 /// moves, buttons with their position, pen samples): where the canvas's
@@ -14094,8 +16002,8 @@ fn handle_input_json(
             match serde_json::from_str::<KeyResetModifiersMsg>(text) {
                 Ok(message) => {
                     debug!(target: INPUT, reason = %message.reason, "releasing held input state");
-                    if let Err(error) = input.reset_keyboard_held() {
-                        report_injection_error(&error, "keyboard reset failed");
+                    if let Err(error) = apply_input_reset(input, &message) {
+                        report_injection_error(&error, "held input reset failed");
                     }
                 }
                 Err(error) => debug!(target: INPUT, %error, "invalid key_reset_modifiers"),
@@ -14563,6 +16471,65 @@ mod tests {
         }
     }
 
+    /// #716: a Deck's image is only admitted on the attachment's
+    /// dispatcher; its PNG decode runs on the session's clipboard checker.
+    /// On main the dispatcher decoded it itself and refused a malformed one
+    /// there.
+    #[tokio::test]
+    async fn a_deck_image_is_decoded_on_the_checker_not_the_dispatcher() {
+        use arcen_media::clipboard::{
+            ClipboardContent, ClipboardDirection, ClipboardDirections, ClipboardPolicy,
+            ClipboardRequest,
+        };
+        use arcen_protocol::clipboard::{ClipboardTransfer, ClipboardWireMessage};
+        let negotiation = ClipboardNegotiation::resolve(
+            ClipboardPolicy::new(ClipboardDirection::Both, ClipboardContent::All, 1024 * 1024)
+                .unwrap(),
+            true,
+            ClipboardRequest {
+                protocol_version: arcen_protocol::messages::CLIPBOARD_PROTOCOL_VERSION,
+                text: ClipboardDirections::both(),
+                image: ClipboardDirections::both(),
+            },
+        )
+        .unwrap();
+        let mut reassembler =
+            arcen_protocol::clipboard::ClipboardReassembler::new(1024 * 1024).unwrap();
+        let mut cursor = ClipboardTransfer::new(
+            9,
+            arcen_protocol::messages::ClipboardContentKind::ImagePng,
+            b"not a png at all".to_vec(),
+        )
+        .unwrap()
+        .into_cursor();
+        let mut admitted = None;
+        while let Some(message) = cursor.next_message() {
+            match message.unwrap() {
+                ClipboardWireMessage::Offer(offer) => reassembler.begin(offer).unwrap(),
+                ClipboardWireMessage::Chunk(bytes) => {
+                    admitted = handle_deck_clipboard_binary(
+                        &bytes,
+                        Some(negotiation),
+                        Some(&mut reassembler),
+                    );
+                }
+            }
+        }
+        let admitted = admitted.expect("admitted on the dispatcher, not decoded there");
+        assert_eq!(
+            (admitted.sequence(), admitted.kind()),
+            (9, ClipboardKind::ImagePng)
+        );
+        let checker = ClipboardChecker::start().unwrap();
+        assert!(checker.submit(admitted));
+        let refused = tokio::time::timeout(Duration::from_secs(10), next_checked(Some(&checker)))
+            .await
+            .expect("checked")
+            .map(|item| item.sequence())
+            .expect_err("a malformed PNG is refused by the checker");
+        assert_eq!((refused.sequence, refused.error.token()), (9, "malformed"));
+    }
+
     #[tokio::test]
     async fn a_joined_consoles_xorg_child_that_closes_turns_only_the_clipboard_off() {
         use crate::clipboard::{ClipboardAgentIo, ClipboardBridgeEvent, ClipboardBridgeKind};
@@ -14654,15 +16621,44 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plan_downgrade_tells_the_deck_why_after_the_hello() {
+    fn a_plan_or_capture_downgrade_tells_the_deck_why_after_the_hello() {
+        use arcen_media::video::AdmissionReason;
         use arcen_protocol::messages::{ServedStreamPipeline, SDR_DESKTOP_DETAIL};
         let hardware = Some(arcen_media::video::AcceleratorClass::Hardware);
         assert!(served_downgrade_message(
             &Config::default(),
             &ServedStreamPipeline::Grading,
-            hardware
+            hardware,
+            None
         )
         .is_none());
+        // #769: Speed on a Wayland output whose size the record has no rate
+        // for; the capture served Auto and said why, the plan did not.
+        let message = served_downgrade_message(
+            &Config::default(),
+            &ServedStreamPipeline::Auto,
+            hardware,
+            Some(AdmissionReason::CopyPathNotRateQualified),
+        )
+        .expect("the Deck is told");
+        assert_eq!(message.served, ServedStreamPipeline::Auto);
+        assert_eq!(
+            message.reason.as_deref(),
+            Some("copy_path_not_rate_qualified")
+        );
+        assert_eq!(message.detail, None);
+        // Every capture-time downgrade reaches the Deck, naming what is
+        // served: HDR on an unproven output as Grading.
+        let message = served_downgrade_message(
+            &Config::default(),
+            &ServedStreamPipeline::Grading,
+            hardware,
+            Some(AdmissionReason::HdrOutputNotProven),
+        )
+        .expect("the Deck is told");
+        assert_eq!(message.served, ServedStreamPipeline::Grading);
+        assert_eq!(message.reason.as_deref(), Some("hdr_output_not_proven"));
+        assert_eq!(message.detail, None);
         let sdr_desktop = Config {
             served_downgrade: Some(crate::cli::ServedDowngrade {
                 reason: "sdr_source".to_owned(),
@@ -14670,9 +16666,14 @@ mod tests {
             }),
             ..Config::default()
         };
-        let message =
-            served_downgrade_message(&sdr_desktop, &ServedStreamPipeline::Grading, hardware)
-                .expect("the Deck is told");
+        // A plan-time reason (and its remedy) comes first.
+        let message = served_downgrade_message(
+            &sdr_desktop,
+            &ServedStreamPipeline::Grading,
+            hardware,
+            Some(AdmissionReason::CopyPathNotRateQualified),
+        )
+        .expect("the Deck is told");
         assert_eq!(message.served, ServedStreamPipeline::Grading);
         assert_eq!(message.backend, "hardware");
         assert_eq!(message.reason.as_deref(), Some("sdr_source"));
@@ -14685,14 +16686,67 @@ mod tests {
             }),
             ..Config::default()
         };
-        let message = served_downgrade_message(&wayland_gap, &ServedStreamPipeline::Auto, None)
-            .expect("the Deck is told");
+        let message =
+            served_downgrade_message(&wayland_gap, &ServedStreamPipeline::Auto, None, None)
+                .expect("the Deck is told");
         assert_eq!(message.backend, "unknown");
         assert_eq!(
             message.reason.as_deref(),
             Some("compositor_lacks_hdr_screencast")
         );
         assert_eq!(message.detail, None);
+    }
+
+    /// #767 on Linux: a session served as Software because NVENC fell back
+    /// to OpenH264 at start tells the Deck why, as the configured software
+    /// encoder does, ahead of any other reason and without that reason's
+    /// remedy; a Software request names nothing.
+    #[test]
+    fn a_runtime_software_fallback_names_software_encoder_only() {
+        use arcen_media::video::{AcceleratorClass, AdmissionReason, PipelineId};
+        use arcen_protocol::messages::{ServedStreamPipeline, EIGHT_BIT_DESKTOP_DETAIL};
+        let software = Some(AcceleratorClass::Software);
+        let auto = Config {
+            requested_pipeline: Some(PipelineId::Auto),
+            ..Config::default()
+        };
+        let message =
+            served_downgrade_message(&auto, &ServedStreamPipeline::Software, software, None)
+                .expect("the Deck is told");
+        assert_eq!(message.served, ServedStreamPipeline::Software);
+        assert_eq!(message.backend, "software");
+        assert_eq!(message.reason.as_deref(), Some("software_encoder_only"));
+        assert_eq!(message.detail, None);
+
+        let speed_on_eight_bit_desktop = Config {
+            requested_pipeline: Some(PipelineId::Speed),
+            served_downgrade: Some(crate::cli::ServedDowngrade {
+                reason: AdmissionReason::EightBitSource.token().to_owned(),
+                detail: Some(EIGHT_BIT_DESKTOP_DETAIL),
+            }),
+            ..Config::default()
+        };
+        let message = served_downgrade_message(
+            &speed_on_eight_bit_desktop,
+            &ServedStreamPipeline::Software,
+            software,
+            Some(AdmissionReason::CopyPathNotRateQualified),
+        )
+        .expect("the Deck is told");
+        assert_eq!(message.reason.as_deref(), Some("software_encoder_only"));
+        assert_eq!(message.detail, None);
+
+        let software_request = Config {
+            requested_pipeline: Some(PipelineId::Software),
+            ..Config::default()
+        };
+        assert!(served_downgrade_message(
+            &software_request,
+            &ServedStreamPipeline::Software,
+            software,
+            None
+        )
+        .is_none());
     }
 
     #[test]
@@ -14950,9 +17004,12 @@ mod tests {
 
     #[test]
     fn a_host_without_native_tablet_enabled_tells_the_deck_how_to_enable_it() {
-        let not_enabled = arcen_session::pier_config::NativeTabletPolicy::resolve(None)
-            .disabled_reason()
-            .expect("off by default");
+        let not_enabled = arcen_session::pier_config::NativeTabletPolicy::resolve(
+            None,
+            arcen_session::pier_config::NativeTabletDefault::Off,
+        )
+        .disabled_reason()
+        .expect("off by default");
         let reason = usb_hard_host_reason(
             TabletModeMsg::UsbTabletBridge,
             false,
@@ -15510,48 +17567,45 @@ mod tests {
     }
 
     #[test]
-    fn microphone_ingress_rejects_large_malformed_and_wrong_codec_frames() {
-        let mut ingress = MicrophoneIngressValidator::new(AudioCodec::Pcm, 41);
-        assert_eq!(
-            ingress.validate(&vec![0; MAX_INBOUND_WS_MESSAGE]),
-            Err(MicrophoneIngressRejection::Malformed)
-        );
-        assert_eq!(
-            ingress.validate(&[FrameType::AudioUpstream as u8]),
-            Err(MicrophoneIngressRejection::Malformed)
-        );
-        assert_eq!(
-            ingress.validate(&microphone_frame(AudioCodec::Opus, 1, 20, 41)),
-            Err(MicrophoneIngressRejection::Codec)
-        );
-        assert!(ingress
-            .validate(&microphone_frame(AudioCodec::Pcm, 1, 20, 41))
-            .is_ok());
-    }
-
-    #[test]
     fn microphone_generation_is_restart_unique_and_rejects_stale_replay() {
         let before_restart = microphone_generation_from_entropy([1, 2, 3, 4]).unwrap();
         let after_restart = microphone_generation_from_entropy([4, 3, 2, 1]).unwrap();
         assert_ne!(before_restart, after_restart);
         assert!(microphone_generation_from_entropy([0; 4]).is_none());
 
-        let mut ingress = MicrophoneIngressValidator::new(AudioCodec::Pcm, after_restart);
+        let mut ingress = MicrophonePreflight::new(AudioCodec::Pcm, after_restart);
         assert_eq!(
-            ingress.validate(&microphone_frame(AudioCodec::Pcm, 1, 20, before_restart)),
-            Err(MicrophoneIngressRejection::Sequence(
+            ingress.check(&microphone_frame(AudioCodec::Pcm, 1, 20, before_restart)),
+            Err(PreflightRejection::Sequence(
                 MicrophoneFrameDecision::WrongGeneration
             ))
         );
         assert!(ingress
-            .validate(&microphone_frame(AudioCodec::Pcm, 1, 20, after_restart))
+            .check(&microphone_frame(AudioCodec::Pcm, 1, 20, after_restart))
             .is_ok());
         assert_eq!(
-            ingress.validate(&microphone_frame(AudioCodec::Pcm, 1, 20, after_restart)),
-            Err(MicrophoneIngressRejection::Sequence(
+            ingress.check(&microphone_frame(AudioCodec::Pcm, 1, 20, after_restart)),
+            Err(PreflightRejection::Sequence(
                 MicrophoneFrameDecision::Duplicate
             ))
         );
+    }
+
+    #[test]
+    fn a_stopped_microphone_is_told_to_the_deck_as_a_disabled_result() {
+        // Every Deck retires its capture on this; none acted on the
+        // `microphone_stream_stop` this Pier used to send.
+        for stop in [
+            arcen_protocol::messages::PierMicrophoneStop::Helper,
+            arcen_protocol::messages::PierMicrophoneStop::Discontinuity,
+            arcen_protocol::messages::PierMicrophoneStop::LaneUnavailable,
+        ] {
+            let value: serde_json::Value =
+                serde_json::from_str(&microphone_stop_text(stop)).unwrap();
+            assert_eq!(value["type"], "microphone_stream_result");
+            assert_eq!(value["enabled"], false);
+            assert_eq!(value["reason"], "capture_failure");
+        }
     }
 
     #[test]
@@ -15576,34 +17630,6 @@ mod tests {
         let final_snapshot = receiver.recv().unwrap();
         assert_eq!(final_snapshot.stats.telemetry_drops, 1);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn rejected_discontinuity_does_not_move_microphone_ordering_anchor() {
-        let mut ingress = MicrophoneIngressValidator::new(AudioCodec::Pcm, 41);
-        assert!(ingress
-            .validate(&microphone_frame(AudioCodec::Pcm, 1, 20, 41))
-            .is_ok());
-        assert_eq!(
-            ingress.validate(&microphone_frame(AudioCodec::Pcm, 100, 2_000, 41)),
-            Err(MicrophoneIngressRejection::Sequence(
-                MicrophoneFrameDecision::Discontinuity
-            ))
-        );
-        assert!(
-            MicrophoneIngressRejection::Sequence(MicrophoneFrameDecision::Discontinuity)
-                .terminates_stream()
-        );
-        assert_eq!(
-            ingress.validate(&microphone_frame(AudioCodec::Pcm, 101, 2_020, 41)),
-            Err(MicrophoneIngressRejection::Sequence(
-                MicrophoneFrameDecision::Discontinuity
-            ))
-        );
-        assert!(
-            !MicrophoneIngressRejection::Sequence(MicrophoneFrameDecision::WrongGeneration)
-                .terminates_stream()
-        );
     }
 
     #[test]
@@ -15904,6 +17930,7 @@ mod tests {
             reason: SessionEndReason::TransportError,
             transport_loss_observed_at: Some(loss_observed_at),
             reached_usable: true,
+            retiring: None,
         };
         let mut reconnect = DirectReconnect::new(ReconnectPolicy::new(1).unwrap());
         let _ = reconnect.apply(
@@ -15972,6 +17999,26 @@ mod tests {
         let detached = build_auth_request(None, true, true, None);
         assert!(detached.supports_resume());
         assert!(detached.disclaimer.is_none());
+        assert!(detached.sign_in_disclaimer.is_none());
+    }
+
+    /// While a Deck may resume the held session, the disclaimer goes out for
+    /// a sign-in only (`sign_in_disclaimer`, #625); otherwise in
+    /// `disclaimer`, and never in both.
+    #[test]
+    fn a_held_session_sends_the_disclaimer_for_a_sign_in_only() {
+        let disclaimer = prepared_disclaimer();
+        let shown = build_auth_request(Some(&disclaimer), true, false, None);
+        assert_eq!(shown.disclaimer.as_deref(), Some("Authorized use only."));
+        assert!(shown.sign_in_disclaimer.is_none());
+
+        let held = build_auth_request(Some(&disclaimer), true, true, None);
+        assert!(held.supports_resume());
+        assert!(held.disclaimer.is_none());
+        assert_eq!(
+            held.sign_in_disclaimer.as_deref(),
+            Some("Authorized use only.")
+        );
     }
 
     #[test]
@@ -15992,6 +18039,90 @@ mod tests {
             .as_object()
             .unwrap()
             .contains_key("multi_monitor_v1"));
+    }
+
+    /// #626: the Deck's layout is admitted against the offer this connection
+    /// sent, never one built again after sign-in. A smaller sent offer bounds
+    /// it, and a connection that sent none admits nothing, however much the
+    /// gate would offer now.
+    #[test]
+    fn a_layout_is_admitted_against_the_offer_this_connection_sent() {
+        use arcen_protocol::messages::{
+            AuthMultiMonitorRequestMsg, ClientDisplayId, MonitorQualityIntentMsg,
+            MultiMonitorCarrierMsg, RequestedMonitorDescriptorMsg, RequestedMonitorTopologyMsg,
+            RotationMsg, SafeAreaPolicyMsg,
+        };
+        let config = Config {
+            desktop_mode: arcen_session::console_session::DesktopMode::Dedicated,
+            multi_monitor: crate::config::LinuxMultiMonitorConfig {
+                advertise_enabled: true,
+                heads: vec!["DFP-0".to_owned(), "DFP-1".to_owned()],
+                ..crate::config::LinuxMultiMonitorConfig::default()
+            },
+            encoder: EncoderRequest::NativeNvenc,
+            ..Config::default()
+        };
+        let monitor = |id: &str, x: i32, primary: bool| RequestedMonitorDescriptorMsg {
+            client_display_id: ClientDisplayId::new(id.to_owned()).expect("id"),
+            client_monitor_id: if primary { 1 } else { 2 },
+            x,
+            y: 0,
+            width_px: 1_920,
+            height_px: 1_080,
+            logical_width: 1_920,
+            logical_height: 1_080,
+            scale: 1.0,
+            refresh_hz: 60,
+            rotation: RotationMsg::Degrees0,
+            is_primary: primary,
+            name: id.to_owned(),
+            width_mm: 0.0,
+            height_mm: 0.0,
+            vendor: 0,
+            model: 0,
+            serial: 0,
+            edid: String::new(),
+            color: None,
+            safe_area_policy: SafeAreaPolicyMsg::StandardFullscreen,
+            quality_intent: MonitorQualityIntentMsg::HostDefault,
+        };
+        let mut response = AuthResponse::none();
+        response.multi_monitor_v1 = Some(
+            AuthMultiMonitorRequestMsg::new(
+                RequestedMonitorTopologyMsg::new(vec![
+                    monitor("main", 0, true),
+                    monitor("side", 1_920, false),
+                ])
+                .expect("topology"),
+                vec![MultiMonitorCarrierMsg::MuxedReliableStream],
+            )
+            .expect("request"),
+        );
+        let offered_now =
+            multi_monitor::build_offer(&multi_monitor_gate(&config)).expect("two heads");
+        assert_eq!(offered_now.max_monitors(), 2);
+        assert!(matches!(
+            admit_sent_layout(&config, Some(&offered_now), &response),
+            multi_monitor::MultiMonitorOutcome::Planned { .. }
+        ));
+        let sent_one = AuthMultiMonitorOfferMsg::new(
+            1,
+            RotationMsg::ALL.to_vec(),
+            vec![MultiMonitorCarrierMsg::MuxedReliableStream],
+        )
+        .expect("offer");
+        assert!(matches!(
+            admit_sent_layout(&config, Some(&sent_one), &response),
+            multi_monitor::MultiMonitorOutcome::Degraded(
+                multi_monitor::MultiMonitorDegradeReason::ExceedsAdvertisedOffer(_)
+            )
+        ));
+        assert_eq!(
+            admit_sent_layout(&config, None, &response),
+            multi_monitor::MultiMonitorOutcome::Degraded(
+                multi_monitor::MultiMonitorDegradeReason::NotAdvertised
+            )
+        );
     }
 
     #[test]
@@ -16112,6 +18243,133 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_output_speed_sign_in_is_resolved_again_like_grading_and_hdr() {
+        use arcen_media::video::PipelineId;
+        for pipeline in [PipelineId::Speed, PipelineId::Grading, PipelineId::Hdr] {
+            assert!(unqualified_across_outputs(Some(pipeline)), "{pipeline:?}");
+        }
+        assert!(!unqualified_across_outputs(Some(PipelineId::Auto)));
+        assert!(!unqualified_across_outputs(None));
+    }
+
+    type TestSnapshot = arcen_session::preauth_snapshot::PreauthSnapshot<u32, String>;
+
+    fn leaked_snapshot(
+        reuse: Duration,
+        stale_limit: Duration,
+    ) -> (&'static TestSnapshot, &'static tokio::sync::Notify) {
+        (
+            Box::leak(Box::new(TestSnapshot::new(reuse, stale_limit))),
+            Box::leak(Box::new(tokio::sync::Notify::new())),
+        )
+    }
+
+    const REUSE_100MS: Duration = Duration::from_millis(100);
+
+    const WAIT_5S: PreauthDeadlines = PreauthDeadlines {
+        wait: Duration::from_secs(5),
+        read: Duration::from_secs(30),
+    };
+
+    /// #714 R3-09: every sign-in that arrives while the host is read shares
+    /// that one read and is offered what it read, not an earlier reading.
+    #[tokio::test]
+    async fn sign_ins_share_one_read_and_get_its_result() {
+        let (cache, done) = leaked_snapshot(REUSE_100MS, Duration::from_secs(60));
+        let first = preauth_snapshot_or_wait(cache, done, WAIT_5S, || async { Ok(1) }).await;
+        assert_eq!(first, Ok(1));
+        // Past the reuse period: the earlier reading is not offered again.
+        tokio::time::sleep(REUSE_100MS + Duration::from_millis(50)).await;
+        let reads = Arc::new(AtomicU32::new(0));
+        let mut sign_ins = JoinSet::new();
+        for _ in 0..20 {
+            let reads = Arc::clone(&reads);
+            sign_ins.spawn(async move {
+                preauth_snapshot_or_wait(cache, done, WAIT_5S, move || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(9)
+                    }
+                })
+                .await
+            });
+        }
+        while let Some(result) = sign_ins.join_next().await {
+            assert_eq!(result.expect("sign-in task"), Ok(9), "the new reading");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "one read, not one each");
+    }
+
+    /// A read that never finishes holds no sign-in past its wait: each is
+    /// offered the last good reading within the stale limit, else a reason.
+    #[tokio::test]
+    async fn a_hung_read_holds_no_sign_in_past_its_wait() {
+        let deadlines = PreauthDeadlines {
+            wait: Duration::from_millis(200),
+            read: Duration::from_secs(30),
+        };
+        let (cache, done) = leaked_snapshot(REUSE_100MS, Duration::from_secs(60));
+        let _ = preauth_snapshot_or_wait(cache, done, deadlines, || async { Ok(1) }).await;
+        tokio::time::sleep(REUSE_100MS + Duration::from_millis(50)).await;
+        let started = Instant::now();
+        let stale = preauth_snapshot_or_wait(cache, done, deadlines, std::future::pending).await;
+        assert_eq!(stale, Ok(1), "the last good reading, within its limit");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Past the stale limit, or with no good reading, a reason instead.
+        let (cache, done) = leaked_snapshot(REUSE_100MS, REUSE_100MS);
+        let _ = preauth_snapshot_or_wait(cache, done, deadlines, || async { Ok(1) }).await;
+        tokio::time::sleep(REUSE_100MS + Duration::from_millis(50)).await;
+        let too_old = preauth_snapshot_or_wait(cache, done, deadlines, std::future::pending).await;
+        assert!(too_old.is_err(), "{too_old:?}");
+        let (cache, done) = leaked_snapshot(REUSE_100MS, Duration::from_secs(60));
+        let _ = preauth_snapshot_or_wait(cache, done, deadlines, || async {
+            Err::<u32, _>("no console".to_owned())
+        })
+        .await;
+        tokio::time::sleep(REUSE_100MS + Duration::from_millis(50)).await;
+        let never_good =
+            preauth_snapshot_or_wait(cache, done, deadlines, std::future::pending).await;
+        assert!(
+            never_good.is_err(),
+            "a failed reading is never served stale"
+        );
+    }
+
+    /// A read that overruns its own deadline gives its slot back, so a hung
+    /// directory lookup does not pin the reading: the next sign-in reads
+    /// again once the service recovers.
+    #[tokio::test]
+    async fn a_read_past_its_deadline_gives_its_slot_back() {
+        let deadlines = PreauthDeadlines {
+            wait: Duration::from_millis(100),
+            read: Duration::from_millis(300),
+        };
+        let (cache, done) = leaked_snapshot(Duration::from_secs(5), Duration::from_secs(60));
+        let hung = preauth_snapshot_or_wait(cache, done, deadlines, std::future::pending).await;
+        assert!(hung.is_err());
+        assert!(cache.refreshing(), "the hung read still holds its slot");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!cache.refreshing(), "given back at the read deadline");
+        let recovered = preauth_snapshot_or_wait(cache, done, deadlines, || async { Ok(2) }).await;
+        assert_eq!(recovered, Ok(2));
+    }
+
+    /// A read that fails to finish (a panic) gives its slot back too.
+    #[tokio::test]
+    async fn a_failed_preauth_read_gives_its_slot_back() {
+        let (cache, done) = leaked_snapshot(Duration::from_secs(5), Duration::from_secs(60));
+        let failed =
+            preauth_snapshot_or_wait(cache, done, WAIT_5S, || async { panic!("the read failed") })
+                .await;
+        assert!(failed.is_err());
+        assert!(!cache.refreshing());
+        let read = preauth_snapshot_or_wait(cache, done, WAIT_5S, || async { Ok(2) }).await;
+        assert_eq!(read, Ok(2));
+    }
+
+    #[test]
     fn concurrent_outputs_get_no_speed_evidence() {
         // Even with Speed requested: no output of a multi-monitor capture
         // may admit Speed on single-output (or inferred) rates.
@@ -16150,6 +18408,1722 @@ mod tests {
     #[test]
     fn resolve_input_raster_falls_back_to_the_media_plan_size_legacy_behavior_unaffected() {
         assert_eq!(resolve_input_raster(None, None, (1920, 1080)), (1920, 1080));
+    }
+
+    /// A capenc stub in its own artifact directory: started with capenc's
+    /// arguments it records its pid in the returned file and never says
+    /// READY; started bare (the ETXTBSY probe here) it exits at once.
+    fn hung_capenc_stub(
+        name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/arcen-test-artifacts")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("artifact directory");
+        let pid_file = directory.join("pid");
+        let binary = directory.join("arcen-capenc");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\n[ \"$#\" -gt 0 ] || exit 0\necho $$ > '{}'\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod stub");
+        const ETXTBSY: i32 = 26;
+        for _ in 0..50 {
+            match std::process::Command::new(&binary).status() {
+                Err(error) if error.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        (directory, binary, pid_file)
+    }
+
+    /// The pid a [`hung_capenc_stub`] recorded once it was started.
+    async fn hung_capenc_pid(pid_file: &std::path::Path) -> u32 {
+        for _ in 0..100 {
+            if let Some(read) = std::fs::read_to_string(pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the replacement capture was started");
+    }
+
+    /// Whether `pid` runs (is neither a zombie nor gone).
+    fn process_alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next())
+            })
+            .is_some_and(|state| state != 'Z' && state != 'X')
+    }
+
+    /// Whether `pid` ends within two seconds.
+    async fn process_ends(pid: u32) -> bool {
+        for _ in 0..100 {
+            if !process_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// A monitor replacement whose capture never becomes ready is tried
+    /// beside the attachment loop: an end (a shutdown, a privacy loss, a
+    /// disconnect) is handled while it hangs, and teardown kills it.
+    #[tokio::test]
+    async fn a_hung_monitor_replacement_never_holds_the_attachment_loop() {
+        let (directory, binary, pid_file) = hung_capenc_stub("monitor-try");
+
+        let monitor = SessionMonitorId::new(2).expect("nonzero");
+        let (mut supervisor, served) =
+            multi_capenc::test_support::supervisor_with_ended_monitor(2, binary);
+        let generation = arcen_media::TopologyGeneration::new(1).expect("nonzero");
+        let mut restarts = arcen_media::video::MonitorRestarts::new(
+            generation,
+            [(
+                monitor,
+                arcen_media::video::MonitorBinding {
+                    output_ordinal: 1,
+                    connector: None,
+                    adapter: None,
+                    backend: served.backend,
+                    codec: served.video.codec,
+                    width: served.width,
+                    height: served.height,
+                },
+            )],
+        );
+        let (idr, _idr_rx) = fake_idr();
+        let lane = MonitorLane {
+            monitor,
+            queue: Arc::new(FrameQueue::new(idr.clone())),
+            idr,
+            generation,
+        };
+        let plan = three_head_topology_plan();
+        let rebinding = MonitorRebinding {
+            cfg: Arc::new(Config::default()),
+            plan: &plan,
+            wayland_now: None,
+            session_lease: None,
+        };
+        let clock = Instant::now();
+        let decision = restarts.on_pipeline_ended(
+            arcen_media::video::MonitorPipelineEnded {
+                monitor,
+                generation,
+                run: 0,
+            },
+            clock.elapsed(),
+        );
+        let MonitorRecoveryStep::Try(mut recovery) = next_monitor_try(
+            &mut supervisor,
+            &mut restarts,
+            decision,
+            0,
+            0,
+            None,
+            clock,
+            &lane,
+            rebinding,
+            None,
+        ) else {
+            panic!("the ended monitor is restarted");
+        };
+
+        let (end_tx, mut end_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = end_tx.send(true);
+        });
+        let waited = Instant::now();
+        tokio::select! {
+            _ = next_monitor_try_outcome(Some(&mut recovery)) => {
+                panic!("a replacement that never becomes ready cannot finish")
+            }
+            _ = end_rx.changed() => {}
+        }
+        assert!(
+            waited.elapsed() < Duration::from_secs(3),
+            "the attachment's end was held behind the replacement"
+        );
+
+        let pid = hung_capenc_pid(&pid_file).await;
+        assert!(process_alive(pid), "the replacement runs until teardown");
+        // Teardown drops the try: its child is killed, nothing is adopted.
+        drop(recovery);
+        assert!(
+            process_ends(pid).await,
+            "a cancelled replacement's capture is killed"
+        );
+        assert!(
+            restarts
+                .check_replacement(
+                    monitor,
+                    1,
+                    &restarts.binding(monitor).cloned().expect("binding")
+                )
+                .is_ok(),
+            "the monitor is still restarting: nothing was adopted"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// F-04: after a replacement the loop refused at adoption, the
+    /// monitor's next try starts only once that replacement was seen to
+    /// exit; one that was not ends every monitor together, and nothing is
+    /// started beside it.
+    #[tokio::test]
+    async fn a_try_after_a_refused_replacement_waits_for_its_exit() {
+        let (directory, binary, pid_file) = hung_capenc_stub("monitor-refused");
+        let monitor = SessionMonitorId::new(2).expect("nonzero");
+        let (mut supervisor, served) =
+            multi_capenc::test_support::supervisor_with_ended_monitor(2, binary);
+        let generation = arcen_media::TopologyGeneration::new(1).expect("nonzero");
+        let mut restarts = arcen_media::video::MonitorRestarts::new(
+            generation,
+            [(
+                monitor,
+                arcen_media::video::MonitorBinding {
+                    output_ordinal: 1,
+                    connector: None,
+                    adapter: None,
+                    backend: served.backend,
+                    codec: served.video.codec,
+                    width: served.width,
+                    height: served.height,
+                },
+            )],
+        );
+        let (idr, _idr_rx) = fake_idr();
+        let lane = MonitorLane {
+            monitor,
+            queue: Arc::new(FrameQueue::new(idr.clone())),
+            idr,
+            generation,
+        };
+        let plan = three_head_topology_plan();
+        let rebinding = MonitorRebinding {
+            cfg: Arc::new(Config::default()),
+            plan: &plan,
+            wayland_now: None,
+            session_lease: None,
+        };
+        let clock = Instant::now();
+        let decision = restarts.on_pipeline_ended(
+            arcen_media::video::MonitorPipelineEnded {
+                monitor,
+                generation,
+                run: 0,
+            },
+            clock.elapsed(),
+        );
+        // The refused replacement's stop never finishes within its bound.
+        let refused = retire_within(
+            Some(std::future::pending::<bool>()),
+            Duration::from_millis(300),
+        );
+        let MonitorRecoveryStep::Try(mut recovery) = next_monitor_try(
+            &mut supervisor,
+            &mut restarts,
+            decision,
+            0,
+            0,
+            None,
+            clock,
+            &lane,
+            rebinding,
+            Some(refused),
+        ) else {
+            panic!("the ended monitor is restarted");
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            next_monitor_try_outcome(Some(&mut recovery)),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Ok(MonitorTry::DesktopGone(
+                    arcen_media::video::RETIRING_CAPTURE_REASON
+                ))
+            ),
+            "a refused replacement not seen to exit ends every monitor"
+        );
+        assert!(!pid_file.exists(), "nothing was started beside it");
+        drop(recovery);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A single capture's replacement epoch (a restart, the Auto epoch after
+    /// a Speed shortfall, a resized screen's) whose capture never becomes
+    /// ready runs beside the attachment loop: an end is handled while it
+    /// hangs, and teardown kills it without serving anything.
+    #[tokio::test]
+    async fn a_hung_single_capture_epoch_never_holds_the_attachment_loop() {
+        let (directory, binary, pid_file) = hung_capenc_stub("epoch-try");
+        let plan = resolved_media_plan();
+        let config = crate::media::capenc::test_support::x11_config(binary);
+        let (idr, _idr_rx) = fake_idr();
+        let queue = Arc::new(FrameQueue::new(idr.clone()));
+        let base = |config: capenc::CapencConfig| EpochBase {
+            queue: Arc::clone(&queue),
+            idr: idr.clone(),
+            config,
+            plan,
+            wayland_now: None,
+            session_lease: None,
+        };
+        let resolution = nvctrl::Resolution::new(plan.width, plan.height).expect("resolution");
+        let (guard, _assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, resolution).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let mut budget = arcen_media::video::CaptureRestartBudget::new();
+        let tries: [EpochReplacement<'_>; 3] = [
+            capture_restart_try(
+                &mut budget,
+                Instant::now(),
+                0,
+                None,
+                None,
+                base(config.clone()),
+            ),
+            speed_fallback_epoch(None, None, base(config.clone())),
+            x11_resize_epoch(
+                X11ResizeRequest {
+                    sequence: 7,
+                    resolution,
+                    config,
+                    current_plan: plan,
+                    display: &mut held,
+                    retired: capture_retirement(None),
+                    writer: drained_writer(),
+                },
+                Arc::clone(&queue),
+                idr.clone(),
+            ),
+        ];
+        for mut replacement in tries {
+            let _ = std::fs::remove_file(&pid_file);
+            let (end_tx, mut end_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = end_tx.send(true);
+            });
+            let waited = Instant::now();
+            tokio::select! {
+                _ = next_epoch_outcome(Some(&mut replacement)) => {
+                    panic!("an epoch whose capture never becomes ready cannot finish")
+                }
+                _ = end_rx.changed() => {}
+            }
+            assert!(
+                waited.elapsed() < Duration::from_secs(3),
+                "the attachment's end was held behind the replacement epoch"
+            );
+            let pid = hung_capenc_pid(&pid_file).await;
+            assert!(process_alive(pid), "the replacement runs until teardown");
+            drop(replacement);
+            assert!(
+                process_ends(pid).await,
+                "a cancelled epoch's capture is killed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// An X11 screen the scripted NV-CONTROL shows.
+    const X11_SCREEN: &str = "DPY-0: 3840x2160 { ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0 }";
+
+    /// A control writer that drains at once: every barrier completes.
+    fn drained_writer() -> ControlSender {
+        let (writer, mut controls) = ControlSender::channel(4);
+        tokio::spawn(async move {
+            while let Some(control) = controls.recv().await {
+                if let WriterControl::Barrier(complete) = control {
+                    let _ = complete.send(());
+                }
+            }
+        });
+        writer
+    }
+
+    /// A live X11 resize of the scripted screen, from 1920x1080 to 1280x720,
+    /// whose old capture retires as `retired` and whose writer is `writer`.
+    fn x11_resize_of<'a>(
+        display: &'a mut HeldDisplayResources,
+        retired: CaptureRetirement,
+        writer: ControlSender,
+    ) -> EpochReplacement<'a> {
+        let (idr, _idr_rx) = fake_idr();
+        x11_resize_epoch(
+            X11ResizeRequest {
+                sequence: 11,
+                resolution: nvctrl::Resolution::new(1280, 720).expect("resolution"),
+                config: crate::media::capenc::test_support::x11_config(std::path::PathBuf::from(
+                    "/nonexistent/arcen-capenc",
+                )),
+                current_plan: resolved_media_plan(),
+                display,
+                retired,
+                writer,
+            },
+            Arc::new(FrameQueue::new(idr.clone())),
+            idr,
+        )
+    }
+
+    /// R2-05: a resize cancelled while its old capture is still being
+    /// reaped (the attachment ended at once) leaves the display ordered
+    /// after that capture: the restore at teardown and the settle of the
+    /// next attachment that is handed the display wait until it is gone,
+    /// and no longer than its bound.
+    #[tokio::test]
+    async fn a_display_is_written_only_after_a_cancelled_resizes_capture_is_gone() {
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let stopping = |stopped: &Arc<AtomicBool>| {
+            let stopped = Arc::clone(stopped);
+            async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                stopped.store(true, Ordering::SeqCst);
+                true
+            }
+        };
+
+        // Teardown: the restore waits for the capture to be gone.
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let stopped = Arc::new(AtomicBool::new(false));
+        drop(x11_resize_of(
+            &mut held,
+            retire_within(Some(stopping(&stopped)), Duration::from_secs(5)),
+            drained_writer(),
+        ));
+        held.restore().await;
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "the display was restored while the retired capture still ran"
+        );
+        assert_eq!(assigned.lock().unwrap().len(), 1, "and it was restored");
+
+        // Hand-off: the next attachment settles (and captures) only after
+        // the capture is gone.
+        let (guard, _assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let stopped = Arc::new(AtomicBool::new(false));
+        drop(x11_resize_of(
+            &mut held,
+            retire_within(Some(stopping(&stopped)), Duration::from_secs(5)),
+            drained_writer(),
+        ));
+        assert_eq!(held.settle().await, Ok(()));
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "the next attachment was handed the display while the retired capture still ran"
+        );
+
+        // R3-02: a capture that outlives its bound holds the teardown no
+        // longer than its bound, but a timeout is not an exit: nothing is
+        // written (and the session's slot stays taken) until it is seen to
+        // exit.
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let slots = Arc::new(Semaphore::new(1));
+        let mut held = HeldDisplayResources::new(
+            Some(guard),
+            Some(Arc::clone(&slots).try_acquire_owned().unwrap()),
+        );
+        let bound = Duration::from_millis(300);
+        let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+        drop(x11_resize_of(
+            &mut held,
+            retire_within(
+                Some(async move {
+                    let _ = exited.await;
+                    true
+                }),
+                bound,
+            ),
+            drained_writer(),
+        ));
+        let restoring = Instant::now();
+        held.restore().await;
+        let waited = restoring.elapsed();
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        assert!(waited < Duration::from_secs(3), "{waited:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the display was restored on a timeout, under a capture not seen to exit"
+        );
+        assert!(Arc::clone(&slots).try_acquire_owned().is_err());
+        let _ = exit.send(());
+        assert!(
+            eventually(|| assigned.lock().unwrap().len() == 1).await,
+            "the display is restored once the capture is seen to exit"
+        );
+        assert!(eventually(|| Arc::clone(&slots).try_acquire_owned().is_ok()).await);
+    }
+
+    async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        done()
+    }
+
+    /// R3-02: a retirement whose report stops without an exit (its task
+    /// was dropped) never lets the display be written: the restore is given
+    /// up, the settle refused, and the session's slot released.
+    #[tokio::test]
+    async fn a_display_is_never_written_on_a_retirement_that_ended_without_an_exit() {
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let slots = Arc::new(Semaphore::new(1));
+        let mut held = HeldDisplayResources::new(
+            Some(guard),
+            Some(Arc::clone(&slots).try_acquire_owned().unwrap()),
+        );
+        let (report, retiring) = watch::channel(arcen_media::video::RetiredCapture::Stopping);
+        held.write_after(retiring.clone());
+        drop(report);
+        assert_eq!(
+            held.settle().await,
+            Err(arcen_media::video::RETIRING_CAPTURE_REASON)
+        );
+        held.restore().await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(assigned.lock().unwrap().is_empty());
+        assert!(Arc::clone(&slots).try_acquire_owned().is_ok());
+
+        // The same through the resources' own `Drop`.
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let (report, retiring) = watch::channel(arcen_media::video::RetiredCapture::Overdue);
+        held.write_after(retiring);
+        drop(held);
+        drop(report);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(assigned.lock().unwrap().is_empty());
+    }
+
+    /// R3-02: resources dropped after a rejected ownership transfer carry
+    /// the retirement fence into their `Drop` restore: the display is
+    /// restored only once the capture a cancelled resize left behind is
+    /// seen to exit.
+    #[tokio::test]
+    async fn a_rejected_display_transfer_restores_only_after_the_retired_capture_exits() {
+        struct Rejecting;
+        impl TerminalDisplayHolder for Rejecting {
+            fn hold_display(
+                &self,
+                _generation: u64,
+                _username: &str,
+                _resources: HeldDisplayResources,
+            ) -> Result<(), LifecycleError> {
+                Err(LifecycleError::DisplayOwnership)
+            }
+            fn take_held_display(
+                &self,
+                _generation: u64,
+                _username: &str,
+            ) -> Result<HeldDisplayResources, LifecycleError> {
+                Err(LifecycleError::DisplayOwnership)
+            }
+        }
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+        drop(x11_resize_of(
+            &mut held,
+            retire_within(
+                Some(async move {
+                    let _ = exited.await;
+                    true
+                }),
+                Duration::from_secs(5),
+            ),
+            drained_writer(),
+        ));
+        settle_terminal_display(&Rejecting, 1, "artist", Some(held), false).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the dropped display was restored while the retired capture still ran"
+        );
+        let _ = exit.send(());
+        assert!(
+            eventually(|| assigned.lock().unwrap().len() == 1).await,
+            "and restored once it exited"
+        );
+    }
+
+    /// R2-07: the writer barrier of a live X11 resize is waited for beside
+    /// the attachment loop, inside the cancellable replacement: nothing is
+    /// retargeted before the writer drained, and a writer that ends ends
+    /// the attachment with the display handed back.
+    #[tokio::test]
+    async fn an_x11_resize_waits_for_the_writer_beside_the_loop() {
+        let (guard, assigned) = crate::display::nvctrl::test_support::scripted_guard(
+            X11_SCREEN,
+            nvctrl::Resolution::new(1920, 1080).expect("resolution"),
+        )
+        .await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let (writer, mut controls) = ControlSender::channel(1);
+        let mut replacement = x11_resize_of(&mut held, capture_retirement(None), writer);
+
+        tokio::select! {
+            _ = next_epoch_outcome(Some(&mut replacement)) => {
+                panic!("the resize cannot finish before the writer drained")
+            }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the screen is not retargeted before the writer drained"
+        );
+        let Some(WriterControl::Barrier(complete)) = controls.recv().await else {
+            panic!("the resize asks the writer for its barrier");
+        };
+        // The writer ends without draining.
+        drop(complete);
+        let mut outcome = next_epoch_outcome(Some(&mut replacement)).await;
+        assert!(
+            outcome.take_display().is_some(),
+            "the display is handed back"
+        );
+        assert!(matches!(
+            outcome,
+            EpochTry::X11Resize {
+                writer_ended: true,
+                epoch: None,
+                ..
+            }
+        ));
+        assert!(assigned.lock().unwrap().is_empty());
+    }
+
+    /// A Wayland session with one 1920x1080 output, and its lease.
+    fn wayland_resize_session() -> (
+        crate::session::wayland::WaylandAgentReady,
+        crate::session::lifecycle::SessionLease,
+    ) {
+        use crate::session::wayland::{ReadyOutput, ReadyStream, WaylandAgentReady};
+        let identity = crate::session::identity::UserIdentity {
+            username: "artist".into(),
+            uid: 1001,
+            gid: 100,
+            supplementary_groups: vec![100],
+            home: "/home/artist".into(),
+            shell: "/bin/bash".into(),
+        };
+        let execution = crate::session::identity::UserExecution::new(
+            identity.clone(),
+            crate::session::identity::SessionEnvironment::build_wayland(
+                &identity,
+                "gnome",
+                None,
+                Vec::<(String, String)>::new(),
+            ),
+        );
+        let runtime_dir = std::path::PathBuf::from("/nonexistent/arcen-wayland-c9");
+        let ready = WaylandAgentReady {
+            compositor: "gnome-shell".into(),
+            input_socket: runtime_dir.join("arcen-input.sock"),
+            runtime_dir: runtime_dir.clone(),
+            wayland_display: "wayland-0".into(),
+            outputs: vec![ReadyOutput {
+                connector: "Meta-0".into(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            }],
+            streams: vec![ReadyStream {
+                connector: "Meta-0".into(),
+                node_id: 41,
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+            }],
+            input_device_types: 7,
+            generation: 1,
+            compositor_render_node: None,
+            compositor_gpu_pci: None,
+            compositor_gpu_vendor: None,
+            output_mode: arcen_session::wayland_outputs::VirtualOutputMode::RemoteMonitors,
+            output_socket: Some(runtime_dir.join("arcen-output.sock")),
+            x11: None,
+            cursor_mode: crate::session::wayland::StreamCursorMode::Embedded,
+            clipboard: None,
+            composition: None,
+        };
+        let lease = crate::session::lifecycle::SessionLease::unregistered(
+            crate::session::lifecycle::SessionMetadata {
+                username: "artist".into(),
+                uid: 1001,
+                session_id: "c9".into(),
+                session_type: "wayland".into(),
+                desktop: "gnome".into(),
+                display: String::new(),
+                agent_pid: 4242,
+                generation: 1,
+                reconnected: false,
+                timezone: None,
+                multi_monitor_plan: None,
+                multi_monitor_carrier: None,
+                audio: None,
+                requested_outputs: None,
+                x11_desktop_depth: None,
+                native_seat: None,
+                console: false,
+                console_guest: false,
+                console_shown_outputs: None,
+                console_desk_privacy: None,
+                wayland: Some(ready.clone()),
+            },
+            execution,
+        );
+        (ready, lease)
+    }
+
+    /// F-04: a Wayland resize whose old capture was not seen to exit ends
+    /// the attachment, as its own abandoned start does: the output is not
+    /// resized and nothing is started beside it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_wayland_resize_after_an_unseen_exit_retires_the_attachment() {
+        let (ready, lease) = wayland_resize_session();
+        let (idr, _idr_rx) = fake_idr();
+        let mut replacement = wayland_resize_epoch(
+            WaylandResizeRequest {
+                sequence: 13,
+                resolution: nvctrl::Resolution::new(1280, 720).expect("resolution"),
+                ready: ready.clone(),
+                lease: &lease,
+                refresh_hz: 60,
+                density: arcen_session::wayland_outputs::OutputDensity::default(),
+                served_before: None,
+                concrete_encoder: EncoderRequest::NativeNvenc,
+                writer: drained_writer(),
+            },
+            Arc::new(Config::default()),
+            Some(CapencHandle::Single(
+                crate::media::capenc::test_support::unreaped_session(),
+            )),
+            EpochBase {
+                queue: Arc::new(FrameQueue::new(idr.clone())),
+                idr,
+                config: crate::media::capenc::test_support::x11_config(std::path::PathBuf::from(
+                    "/nonexistent/arcen-capenc",
+                )),
+                plan: resolved_media_plan(),
+                wayland_now: Some(ready),
+                session_lease: Some(&lease),
+            },
+        );
+        let EpochTry::WaylandResize(resize) = next_epoch_outcome(Some(&mut replacement)).await
+        else {
+            panic!("a Wayland resize ends as one");
+        };
+        assert_eq!(
+            resize.outcome.err(),
+            Some(arcen_media::video::RETIRING_CAPTURE_REASON)
+        );
+    }
+
+    /// R3-04: the writer barrier of a live Wayland output resize is waited
+    /// for beside the attachment loop, inside the cancellable replacement:
+    /// the output is not resized before the writer drained, and a writer
+    /// that ends ends the attachment.
+    #[tokio::test]
+    async fn a_wayland_resize_waits_for_the_writer_beside_the_loop() {
+        let (ready, lease) = wayland_resize_session();
+        let (idr, _idr_rx) = fake_idr();
+        let (writer, mut controls) = ControlSender::channel(1);
+        let mut replacement = wayland_resize_epoch(
+            WaylandResizeRequest {
+                sequence: 12,
+                resolution: nvctrl::Resolution::new(1280, 720).expect("resolution"),
+                ready: ready.clone(),
+                lease: &lease,
+                refresh_hz: 60,
+                density: arcen_session::wayland_outputs::OutputDensity::default(),
+                served_before: None,
+                concrete_encoder: EncoderRequest::NativeNvenc,
+                writer,
+            },
+            Arc::new(Config::default()),
+            None,
+            EpochBase {
+                queue: Arc::new(FrameQueue::new(idr.clone())),
+                idr,
+                config: crate::media::capenc::test_support::x11_config(std::path::PathBuf::from(
+                    "/nonexistent/arcen-capenc",
+                )),
+                plan: resolved_media_plan(),
+                wayland_now: Some(ready),
+                session_lease: Some(&lease),
+            },
+        );
+
+        tokio::select! {
+            _ = next_epoch_outcome(Some(&mut replacement)) => {
+                panic!("the output cannot be resized before the writer drained")
+            }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        let Ok(Some(WriterControl::Barrier(complete))) =
+            tokio::time::timeout(Duration::from_secs(5), controls.recv()).await
+        else {
+            panic!("the resize asks the writer for its barrier");
+        };
+        // The writer ends without draining.
+        drop(complete);
+        assert!(matches!(
+            next_epoch_outcome(Some(&mut replacement)).await,
+            EpochTry::WriterEnded
+        ));
+    }
+
+    /// B-08: a live X11 resize retires the old capture and retargets the
+    /// screen beside the attachment loop, never inside it. While the old
+    /// capture will not stop, an end is handled at once; the screen is not
+    /// retargeted under a capture that may still hold it; the bounded wait
+    /// gives up with a reason for the Deck; and the display is handed back.
+    #[tokio::test]
+    async fn an_x11_resize_retires_the_old_capture_and_retargets_beside_the_loop() {
+        let plan = resolved_media_plan();
+        let config = crate::media::capenc::test_support::x11_config(std::path::PathBuf::from(
+            "/nonexistent/arcen-capenc",
+        ));
+        let (idr, _idr_rx) = fake_idr();
+        let queue = Arc::new(FrameQueue::new(idr.clone()));
+        let resolution = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, resolution).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let bound = Duration::from_millis(400);
+        let mut replacement = x11_resize_epoch(
+            X11ResizeRequest {
+                sequence: 9,
+                resolution: nvctrl::Resolution::new(1280, 720).expect("resolution"),
+                config: config.clone(),
+                current_plan: plan,
+                display: &mut held,
+                // The old capture never stops of its own accord.
+                retired: retire_within(Some(std::future::pending::<bool>()), bound),
+                writer: drained_writer(),
+            },
+            Arc::clone(&queue),
+            idr.clone(),
+        );
+
+        let waited = Instant::now();
+        tokio::select! {
+            _ = next_epoch_outcome(Some(&mut replacement)) => {
+                panic!("the resize cannot finish before its capture is retired")
+            }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert!(
+            waited.elapsed() < bound,
+            "the attachment's end was held behind the retirement"
+        );
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the screen is not retargeted while the old capture may hold it"
+        );
+
+        let mut outcome = next_epoch_outcome(Some(&mut replacement)).await;
+        assert!(
+            outcome.take_display().is_some(),
+            "the display is handed back"
+        );
+        let EpochTry::X11Resize {
+            sequence,
+            epoch: None,
+            refusal: Some(refusal),
+            ..
+        } = outcome
+        else {
+            panic!("a capture that does not stop refuses the resize");
+        };
+        assert_eq!(sequence, 9);
+        assert_eq!(refusal, "the previous capture did not stop");
+        assert!(assigned.lock().unwrap().is_empty());
+        drop(replacement);
+
+        // A display without a guard cannot be retargeted: refused with the
+        // reason, and handed back.
+        let mut unguarded = HeldDisplayResources::new(None, None);
+        let mut replacement = x11_resize_epoch(
+            X11ResizeRequest {
+                sequence: 10,
+                resolution: nvctrl::Resolution::new(1280, 720).expect("resolution"),
+                config,
+                current_plan: plan,
+                display: &mut unguarded,
+                retired: capture_retirement(None),
+                writer: drained_writer(),
+            },
+            Arc::clone(&queue),
+            idr,
+        );
+        let mut outcome = next_epoch_outcome(Some(&mut replacement)).await;
+        assert!(
+            outcome.take_display().is_some(),
+            "the display is handed back"
+        );
+        let EpochTry::X11Resize {
+            epoch: None,
+            refusal: Some(refusal),
+            ..
+        } = outcome
+        else {
+            panic!("a failed retarget refuses the resize");
+        };
+        assert!(
+            refusal.starts_with("display retarget failed: "),
+            "{refusal}"
+        );
+    }
+
+    /// The old capture is stopped and reaped on a task of its own: a resize
+    /// cancelled while it waits does not cancel the reaping.
+    #[tokio::test]
+    async fn a_cancelled_resize_still_reaps_the_old_capture() {
+        let reaped = Arc::new(AtomicBool::new(false));
+        let shutdown = {
+            let reaped = Arc::clone(&reaped);
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                reaped.store(true, Ordering::SeqCst);
+                true
+            }
+        };
+        drop(retire_within(Some(shutdown), Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(reaped.load(Ordering::SeqCst), "the reaping went on");
+    }
+
+    /// R4-03: a shutdown that killed the old capture but did not see it
+    /// exit is not reported as an exit: the display is never written
+    /// under it.
+    #[tokio::test]
+    async fn a_shutdown_that_did_not_see_the_exit_is_not_an_exit() {
+        let retirement = retire_within(Some(async { false }), Duration::from_secs(5));
+        let fence = retirement.fence();
+        assert!(!retirement.gone().await);
+        assert_eq!(
+            crate::session::lifecycle::retiring_state(&fence),
+            arcen_media::video::RetiredCapture::Unobserved
+        );
+
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        drop(x11_resize_of(
+            &mut held,
+            retire_within(Some(async { false }), Duration::from_secs(5)),
+            drained_writer(),
+        ));
+        held.restore().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the display was restored under a capture not seen to exit"
+        );
+    }
+
+    /// R4-03: the replacement a live X11 resize starts is fenced before it
+    /// is waited for: a resize cancelled while that capture waits for READY
+    /// leaves the display restored only once the capture is reaped.
+    #[tokio::test]
+    async fn a_resize_cancelled_before_its_replacement_is_ready_restores_after_its_reap() {
+        let (directory, binary, pid_file) = hung_capenc_stub("fenced-candidate");
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let (idr, _idr_rx) = fake_idr();
+        let mut replacement = x11_resize_epoch(
+            X11ResizeRequest {
+                sequence: 13,
+                resolution: nvctrl::Resolution::new(1280, 720).expect("resolution"),
+                config: crate::media::capenc::test_support::x11_config(binary),
+                current_plan: resolved_media_plan(),
+                display: &mut held,
+                retired: capture_retirement(None),
+                writer: drained_writer(),
+            },
+            Arc::new(FrameQueue::new(idr.clone())),
+            idr,
+        );
+        let pid = tokio::select! {
+            _ = next_epoch_outcome(Some(&mut replacement)) => {
+                panic!("a replacement that never says READY cannot finish")
+            }
+            pid = hung_capenc_pid(&pid_file) => pid,
+        };
+        assert!(process_alive(pid), "the replacement waits for READY");
+        assigned.lock().unwrap().clear();
+        drop(replacement);
+        held.restore().await;
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the display was restored before the replacement was reaped"
+        );
+        assert_eq!(assigned.lock().unwrap().len(), 1, "and it was restored");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A capenc stub that says READY at 1280x720 (as `x11_config` asks,
+    /// resized), writes one H.265 keyframe and then neither exits nor
+    /// reads its stdin: a capture that serves and ignores a graceful stop.
+    fn serving_capenc_stub(
+        name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/arcen-test-artifacts")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("artifact directory");
+        let pid_file = directory.join("pid");
+        let binary = directory.join("arcen-capenc");
+        let ready = "[capenc] READY version=2 backend=native-nvenc codec=h265 chroma=yuv444 \
+            bit_depth=8 range=limited matrix=bt709 primaries=bt709 transfer=bt709 width=1280 \
+            height=720 fps=60 supports_h264=true supports_h265=true supports_yuv444=true \
+            supports_main10=true supports_full_range=true cursor=host \
+            sid=00000000-0000-4000-8000-000000000000";
+        // Framed-v1: a 28-byte access unit of VPS, SPS, PPS and an IDR slice.
+        let keyframe = "\\000\\000\\000\\034\\000\\000\\000\\001\\100\\001\\200\\000\\000\\000\\001\\102\\001\\200\\000\\000\\000\\001\\104\\001\\200\\000\\000\\000\\001\\046\\001\\200";
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\n[ \"$#\" -gt 0 ] || exit 0\necho $$ > '{}'\necho '{ready}' >&2\nprintf '{keyframe}'\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod stub");
+        const ETXTBSY: i32 = 26;
+        for _ in 0..50 {
+            match std::process::Command::new(&binary).status() {
+                Err(error) if error.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        (directory, binary, pid_file)
+    }
+
+    /// A live X11 resize of the scripted screen whose replacement (the
+    /// stub) said READY and served its keyframe: the held display, what it
+    /// wrote since, the served epoch and its capture's pid.
+    async fn served_x11_resize(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        HeldDisplayResources,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        ReplacedEpoch,
+        u32,
+    ) {
+        let (directory, binary, pid_file) = serving_capenc_stub(name);
+        let mut config = crate::media::capenc::test_support::x11_config(binary);
+        config.width = 1280;
+        config.height = 720;
+        // The plan this stub serves stands for the plan being resized.
+        let (probe, current_plan) = capenc::spawn(config.clone()).await.expect("probe READY");
+        drop(probe);
+        let _ = std::fs::remove_file(&pid_file);
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let (idr, _idr_rx) = fake_idr();
+        let queue = Arc::new(FrameQueue::new(idr.clone()));
+        queue.begin_generation();
+        let mut replacement = x11_resize_epoch(
+            X11ResizeRequest {
+                sequence: 14,
+                resolution: nvctrl::Resolution::new(1280, 720).expect("resolution"),
+                config,
+                current_plan,
+                display: &mut held,
+                retired: capture_retirement(None),
+                writer: drained_writer(),
+            },
+            queue,
+            idr,
+        );
+        let mut outcome = next_epoch_outcome(Some(&mut replacement)).await;
+        assert!(
+            outcome.take_display().is_some(),
+            "the display is handed back"
+        );
+        let EpochTry::X11Resize {
+            epoch: Some(epoch),
+            refusal: None,
+            ..
+        } = outcome
+        else {
+            panic!("the replacement serves");
+        };
+        drop(replacement);
+        let pid = hung_capenc_pid(&pid_file).await;
+        assert!(process_alive(pid), "the replacement serves");
+        assigned.lock().unwrap().clear();
+        (directory, held, assigned, *epoch, pid)
+    }
+
+    /// R5-02: a served resize replacement keeps its fence. Dropped with
+    /// its attachment (an attachment aborted while it serves), the display
+    /// is restored only once that capture is reaped.
+    #[tokio::test]
+    async fn a_served_resize_replacement_dropped_with_its_attachment_restores_after_its_reap() {
+        let (directory, mut held, assigned, epoch, pid) = served_x11_resize("served-dropped").await;
+        epoch.pump.abort();
+        drop(epoch);
+        held.restore().await;
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the display was restored before the served replacement was reaped"
+        );
+        assert_eq!(assigned.lock().unwrap().len(), 1, "and it was restored");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// R5-02: teardown's stop of a served replacement, aborted while the
+    /// capture ignores its graceful stop (shutdown draining aborting the
+    /// connection task), still orders the restore after its reap.
+    #[tokio::test]
+    async fn a_served_resize_replacement_whose_stop_is_aborted_restores_after_its_reap() {
+        let (directory, mut held, assigned, epoch, pid) = served_x11_resize("served-aborted").await;
+        epoch.pump.abort();
+        let stopping = tokio::spawn(epoch.session.shutdown());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(process_alive(pid), "the stop waits for the graceful exit");
+        stopping.abort();
+        let _ = stopping.await;
+        held.restore().await;
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the display was restored before the aborted stop's capture was reaped"
+        );
+        assert_eq!(assigned.lock().unwrap().len(), 1, "and it was restored");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// R5-02: teardown's stop of a served replacement whose exit it did not
+    /// see (reaped elsewhere, its status lost) leaves the display as it is.
+    #[tokio::test]
+    async fn a_served_resize_replacement_not_seen_to_exit_is_not_restored_under() {
+        let (directory, mut held, assigned, epoch, pid) =
+            served_x11_resize("served-unreaped").await;
+        epoch.pump.abort();
+        let raw = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid"));
+        nix::sys::signal::kill(raw, nix::sys::signal::Signal::SIGKILL).expect("kill stub");
+        nix::sys::wait::waitpid(raw, None).expect("reap stub elsewhere");
+        assert!(!epoch.session.shutdown().await, "its exit was not seen");
+        held.restore().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the display was restored under a capture not seen to exit"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// An attachment's first capture (the stub) started on the scripted
+    /// held display and serving its keyframe: the display, what it wrote
+    /// since, the session and its pid.
+    async fn served_first_capture(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        HeldDisplayResources,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        capenc::CapencSession,
+        u32,
+    ) {
+        let (directory, binary, pid_file) = serving_capenc_stub(name);
+        let mut config = crate::media::capenc::test_support::x11_config(binary);
+        config.width = 1280;
+        config.height = 720;
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let (mut session, _plan) = spawn_first_capture(config, Some(&mut held))
+            .await
+            .expect("the first capture says READY");
+        let mut frames = session.take_frames().expect("frames");
+        let keyframe = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+            .await
+            .expect("the first capture serves")
+            .expect("a keyframe");
+        assert!(keyframe.is_keyframe, "it serves its keyframe");
+        let pid = hung_capenc_pid(&pid_file).await;
+        assert!(process_alive(pid), "the first capture serves");
+        assigned.lock().unwrap().clear();
+        (directory, held, assigned, session, pid)
+    }
+
+    /// R5-02b: an attachment's first capture is fenced on its held display.
+    /// Dropped while it serves (the attachment aborted), the display is
+    /// restored only once that capture is reaped.
+    #[tokio::test]
+    async fn a_first_capture_dropped_with_its_attachment_restores_after_its_reap() {
+        let (directory, mut held, assigned, session, pid) =
+            served_first_capture("first-dropped").await;
+        drop(session);
+        held.restore().await;
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the display was restored before the first capture was reaped"
+        );
+        assert_eq!(assigned.lock().unwrap().len(), 1, "and it was restored");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// R5-02b: teardown's stop of the first capture, aborted while the
+    /// capture ignores its graceful stop (shutdown draining aborting the
+    /// connection task), still orders the restore after its reap.
+    #[tokio::test]
+    async fn a_first_capture_whose_stop_is_aborted_restores_after_its_reap() {
+        let (directory, mut held, assigned, session, pid) =
+            served_first_capture("first-aborted").await;
+        let stopping = tokio::spawn(session.shutdown());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(process_alive(pid), "the stop waits for the graceful exit");
+        stopping.abort();
+        let _ = stopping.await;
+        held.restore().await;
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the display was restored before the aborted stop's capture was reaped"
+        );
+        assert_eq!(assigned.lock().unwrap().len(), 1, "and it was restored");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// R5-02b: teardown's stop of the first capture whose exit it did not
+    /// see (reaped elsewhere, its status lost) leaves the display as it is.
+    #[tokio::test]
+    async fn a_first_capture_not_seen_to_exit_is_not_restored_under() {
+        let (directory, mut held, assigned, session, pid) =
+            served_first_capture("first-unreaped").await;
+        let raw = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid"));
+        nix::sys::signal::kill(raw, nix::sys::signal::Signal::SIGKILL).expect("kill stub");
+        nix::sys::wait::waitpid(raw, None).expect("reap stub elsewhere");
+        assert!(!session.shutdown().await, "its exit was not seen");
+        held.restore().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the display was restored under a capture not seen to exit"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// An ended attachment whose set's children keep `retiring`.
+    fn ended_set(retiring: RetiringCapture) -> AttachmentEnd {
+        AttachmentEnd {
+            reason: SessionEndReason::ClientClosed,
+            transport_loss_observed_at: None,
+            reached_usable: false,
+            retiring: Some(retiring),
+        }
+    }
+
+    /// Holds the capacity-one session slot as an ended attachment's caller
+    /// does, giving it back once `end`'s capture is reaped
+    /// ([`AttachmentEnd::capture_reaped`]), and tries a second reservation
+    /// against it once every child but `held` is gone: refused while the
+    /// `held` child's latch-held stop is pending, also ten minutes on (time
+    /// is paused: the stop never completes on its own), and taken once the
+    /// latch is released and that child was reaped.
+    async fn the_slot_follows_the_reap(
+        mut end: AttachmentEnd,
+        release: watch::Sender<bool>,
+        held: u32,
+        others: &[u32],
+    ) {
+        for _ in 0..250 {
+            if !others.iter().any(|pid| process_alive(*pid)) {
+                break;
+            }
+            // Real time: a thread's sleep, which the paused clock does not
+            // advance.
+            let (paused, resumed) = oneshot::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = paused.send(());
+            });
+            let _ = resumed.await;
+        }
+        assert!(
+            !others.iter().any(|pid| process_alive(*pid)),
+            "every child whose stop is not held was reaped"
+        );
+        let slot = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&slot)
+            .try_acquire_owned()
+            .expect("the attachment's slot");
+        let ending = tokio::spawn(async move {
+            let exited = end.capture_reaped().await;
+            drop(permit);
+            exited
+        });
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(
+            Arc::clone(&slot).try_acquire_owned().is_err(),
+            "a second reservation is refused while a child's stop is pending"
+        );
+        assert!(process_alive(held), "the held child still runs");
+        release.send_replace(true);
+        assert!(
+            ending.await.expect("the attachment end"),
+            "every child was seen to exit"
+        );
+        assert!(
+            Arc::clone(&slot).try_acquire_owned().is_ok(),
+            "a second reservation is taken once every child was reaped"
+        );
+        assert!(
+            !process_alive(held),
+            "given back only once the held child was reaped"
+        );
+    }
+
+    /// A1-02, A3-01: a started two-monitor set stopped as every exit of the
+    /// attachment stops it (a failed hello's, a setup refusal's, the
+    /// ordinary end's: `stop_within` over the set's shutdown), one child's
+    /// stop held past the bound: the attachment returns at the bound, and
+    /// its end gives the session slot back only once that child was reaped.
+    #[tokio::test]
+    async fn an_attachment_end_gives_nothing_back_until_its_overdue_set_is_reaped() {
+        let (held_dir, held_binary) = capenc::test_support::ready_stub("a3-01-set-held", "local");
+        let (other_dir, other_binary) =
+            capenc::test_support::ready_stub("a3-01-set-other", "local");
+        let release = capenc::test_support::hold_stops(&held_dir);
+        let (retirement, retiring) = capenc::ChildFence::new();
+        let supervisor = MultiCapencSupervisor::start(
+            vec![
+                multi_capenc::test_support::spec_launching(1, 0, other_binary),
+                multi_capenc::test_support::spec_launching(2, 1, held_binary),
+            ],
+            retirement,
+        )
+        .await
+        .expect("both monitors say READY");
+        let held = capenc::test_support::ready_stub_pid(&held_dir);
+        let other = capenc::test_support::ready_stub_pid(&other_dir);
+        tokio::time::pause();
+        let stopping = tokio::time::Instant::now();
+        stop_within(
+            CapencHandle::Multi(supervisor).shutdown(),
+            capenc::FENCED_REAP_BOUND,
+        )
+        .await;
+        assert!(
+            stopping.elapsed() < capenc::FENCED_REAP_BOUND * 2,
+            "the attachment ends at the bound"
+        );
+        the_slot_follows_the_reap(ended_set(retiring), release, held, &[other]).await;
+        let _ = std::fs::remove_dir_all(&held_dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    /// A3-01: a set whose second monitor fails to start rolls the first
+    /// back, its stop held past the bound: the start fails at the bound
+    /// (the attachment ends before it was usable), and its end gives the
+    /// session slot back only once the rolled-back child was reaped.
+    #[tokio::test]
+    async fn a_failed_set_start_gives_nothing_back_until_its_rolled_back_monitor_is_reaped() {
+        let (held_dir, held_binary) = capenc::test_support::ready_stub("a3-01-rollback", "local");
+        let release = capenc::test_support::hold_stops(&held_dir);
+        let (retirement, retiring) = capenc::ChildFence::new();
+        let started = MultiCapencSupervisor::start(
+            vec![
+                multi_capenc::test_support::spec_launching(1, 0, held_binary),
+                multi_capenc::test_support::spec_launching(
+                    2,
+                    1,
+                    std::path::PathBuf::from("/nonexistent/arcen-capenc"),
+                ),
+            ],
+            retirement,
+        )
+        .await;
+        assert!(matches!(
+            started,
+            Err(multi_capenc::MultiCapencStartError::PipelineStartFailed {
+                failure_index: 1,
+                ..
+            })
+        ));
+        let held = capenc::test_support::ready_stub_pid(&held_dir);
+        tokio::time::pause();
+        the_slot_follows_the_reap(ended_set(retiring), release, held, &[]).await;
+        let _ = std::fs::remove_dir_all(&held_dir);
+    }
+
+    /// A3-01: a set's child whose kill was not seen to exit (its wait
+    /// failed) is not taken for an exit, nor waited for as a pending one:
+    /// the end reports it unproven at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_set_child_whose_exit_is_not_seen_is_reported_unproven() {
+        let (retirement, retiring) = capenc::ChildFence::new();
+        let supervisor = multi_capenc::test_support::supervisor_around(
+            vec![capenc::test_support::unreaped_session_under(Some(
+                &retirement,
+            ))],
+            &retirement,
+        );
+        drop(retirement);
+        stop_within(
+            CapencHandle::Multi(supervisor).shutdown(),
+            capenc::FENCED_REAP_BOUND,
+        )
+        .await;
+        let mut end = ended_set(retiring);
+        let reaped = tokio::time::timeout(Duration::from_secs(600), end.capture_reaped()).await;
+        assert!(
+            matches!(reaped, Ok(false)),
+            "an exit not seen is reported unproven, neither as an exit nor as pending"
+        );
+    }
+
+    /// A3-02: a monitor taken out of a two-monitor set for its restart,
+    /// its ended child's stop held past the restart's bound (the restart
+    /// abandoned, which closes every monitor; or the try cancelled by a
+    /// disconnect before that bound), is still covered by the set's
+    /// retirement: the rest of the set is stopped and reaped, and the
+    /// attachment's end gives the session slot back only once that child
+    /// was reaped.
+    #[tokio::test]
+    async fn a_monitor_removed_for_its_restart_holds_the_slot_until_it_is_reaped() {
+        for cancelled in [false, true] {
+            let name = if cancelled {
+                "a3-02-cancelled"
+            } else {
+                "a3-02-abandoned"
+            };
+            let (held_dir, held_binary) =
+                capenc::test_support::ready_stub(&format!("{name}-held"), "local");
+            let (other_dir, other_binary) =
+                capenc::test_support::ready_stub(&format!("{name}-other"), "local");
+            let release = capenc::test_support::hold_stops(&held_dir);
+            let (retirement, retiring) = capenc::ChildFence::new();
+            let mut supervisor = MultiCapencSupervisor::start(
+                vec![
+                    multi_capenc::test_support::spec_launching(1, 0, other_binary),
+                    multi_capenc::test_support::spec_launching(2, 1, held_binary),
+                ],
+                retirement,
+            )
+            .await
+            .expect("both monitors say READY");
+            let held = capenc::test_support::ready_stub_pid(&held_dir);
+            let other = capenc::test_support::ready_stub_pid(&other_dir);
+            tokio::time::pause();
+            let restart = supervisor
+                .begin_restart(SessionMonitorId::new(2).expect("nonzero"))
+                .expect("a monitor of the set");
+            let (idr, _idr_rx) = fake_idr();
+            if cancelled {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), restart.start(None, &idr))
+                        .await
+                        .is_err(),
+                    "the restart is still reaping when the attachment ends"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        restart.start(None, &idr).await,
+                        Err(multi_capenc::MonitorReplaceError::Start(
+                            capenc::CapencStartError::StartAbandoned(_)
+                        ))
+                    ),
+                    "the restart is abandoned at its bound"
+                );
+            }
+            stop_within(
+                CapencHandle::Multi(supervisor).shutdown(),
+                capenc::FENCED_REAP_BOUND,
+            )
+            .await;
+            the_slot_follows_the_reap(ended_set(retiring), release, held, &[other]).await;
+            tokio::time::resume();
+            let _ = std::fs::remove_dir_all(&held_dir);
+            let _ = std::fs::remove_dir_all(&other_dir);
+        }
+    }
+
+    /// A3-04: a joined console its Deck left without a resume hold is
+    /// handed back (the `detach` line, on which its launcher locks it and
+    /// gives the desk back) before the attachment waits for its set's
+    /// capture, through the step every such end takes
+    /// (`AttachmentEnd::reaped_after_hand_back`): the line reaches the
+    /// launcher while that child's stop is still held and the session slot
+    /// still refused, nothing is given back before the child was reaped,
+    /// and once it was (as after a resume hold's wait) nothing more is sent.
+    #[tokio::test]
+    async fn a_joined_console_is_handed_back_before_its_capture_is_reaped() {
+        let (registry, lease, mut lines) = SessionRegistry::joined_console_for_test();
+        let (held_dir, held_binary) = capenc::test_support::ready_stub("a3-04-console", "local");
+        let release = capenc::test_support::hold_stops(&held_dir);
+        let (retirement, retiring) = capenc::ChildFence::new();
+        let supervisor = MultiCapencSupervisor::start(
+            vec![multi_capenc::test_support::spec_launching(
+                1,
+                0,
+                held_binary,
+            )],
+            retirement,
+        )
+        .await
+        .expect("the monitor says READY");
+        let held = capenc::test_support::ready_stub_pid(&held_dir);
+        tokio::time::pause();
+        stop_within(
+            CapencHandle::Multi(supervisor).shutdown(),
+            capenc::FENCED_REAP_BOUND,
+        )
+        .await;
+        let slot = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&slot)
+            .try_acquire_owned()
+            .expect("the attachment's slot");
+        let mut end = ended_set(retiring);
+        let ending = tokio::spawn(async move {
+            let exited = end.reaped_after_hand_back(&lease).await;
+            drop(permit);
+            (exited, end, lease)
+        });
+        let line = tokio::time::timeout(Duration::from_secs(600), lines.recv())
+            .await
+            .expect("the console is handed back before the capture is reaped")
+            .expect("the launcher's link");
+        assert_eq!(line, "{\"command\":\"detach\"}\n");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(
+            Arc::clone(&slot).try_acquire_owned().is_err(),
+            "a second reservation is refused while the set's stop is pending"
+        );
+        assert!(process_alive(held), "the held child still runs");
+        release.send_replace(true);
+        let (exited, mut end, lease) = ending.await.expect("the attachment end");
+        assert!(exited, "the set was seen to exit");
+        assert!(
+            Arc::clone(&slot).try_acquire_owned().is_ok(),
+            "a second reservation is taken once the set was reaped"
+        );
+        assert!(!process_alive(held), "given back only once it was reaped");
+        assert!(end.reaped_after_hand_back(&lease).await);
+        tokio::task::yield_now().await;
+        assert!(
+            lines.try_recv().is_err(),
+            "a console handed back with its reap is not handed back again"
+        );
+        registry.forget_session_for_test();
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&held_dir);
+    }
+
+    /// R6-01: teardown's stop of a fenced capture that outlives its bound
+    /// (the stub ignores its graceful stop, killed only after 2 s; the
+    /// bound shortened from 5 s to stand inside that) hands the reap to a
+    /// task of its own at the bound. Teardown returns with the capture
+    /// still alive, the restore defers rather than waits, and the deferred
+    /// restore writes only once the capture was reaped.
+    #[tokio::test]
+    async fn a_fenced_teardown_stop_past_its_bound_returns_and_defers_the_restore() {
+        let (directory, mut held, assigned, session, pid) =
+            served_first_capture("first-overdue").await;
+        let bound = Duration::from_millis(300);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            stop_within(session.shutdown_within(bound), bound),
+        )
+        .await
+        .expect("teardown's stop returns at its bound");
+        assert!(process_alive(pid), "the capture is still being stopped");
+        tokio::time::timeout(Duration::from_secs(1), held.restore())
+            .await
+            .expect("the restore defers rather than waits for the capture");
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the display was restored under a capture still being stopped"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if !assigned.lock().unwrap().is_empty() {
+                assert!(
+                    !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                    "the deferred restore wrote before the capture was reaped"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the deferred restore writes once the capture was reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(assigned.lock().unwrap().len(), 1, "and it was restored");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// R6-02: a session that holds no display guard (Wayland, an X11
+    /// session that was not resized) does not fence its first capture on
+    /// the display: a resume of it is not refused because a capture it
+    /// left was not seen to exit, as nothing is written to the display.
+    #[tokio::test]
+    async fn a_guardless_resume_is_not_held_back_by_its_first_capture() {
+        let (directory, binary, pid_file) = serving_capenc_stub("first-guardless");
+        let mut config = crate::media::capenc::test_support::x11_config(binary);
+        config.width = 1280;
+        config.height = 720;
+        let mut held = HeldDisplayResources::new(None, None);
+        let (session, _plan) = spawn_first_capture(config, Some(&mut held))
+            .await
+            .expect("the first capture says READY");
+        let pid = hung_capenc_pid(&pid_file).await;
+        let raw = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid"));
+        nix::sys::signal::kill(raw, nix::sys::signal::Signal::SIGKILL).expect("kill stub");
+        nix::sys::wait::waitpid(raw, None).expect("reap stub elsewhere");
+        assert!(!session.shutdown().await, "its exit was not seen");
+        let settled = tokio::time::timeout(Duration::from_secs(5), held.settle())
+            .await
+            .expect("the resume does not wait for the capture");
+        assert_eq!(settled, Ok(()), "the guardless resume is not refused");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A replacement of a guarded X11 display's capture (the stub), started
+    /// as the attachment starts it (an automatic restart, or the Auto epoch
+    /// after a Speed shortfall) and serving its keyframe, then a disconnect:
+    /// teardown's stop returns at its bound while the replacement, which
+    /// ignores its graceful stop, still runs. The restore must not write
+    /// until that replacement is reaped.
+    async fn replacement_disconnect_restores_after_its_reap(name: &str, speed_fallback: bool) {
+        let (directory, binary, pid_file) = serving_capenc_stub(name);
+        let mut config = crate::media::capenc::test_support::x11_config(binary);
+        config.width = 1280;
+        config.height = 720;
+        let (probe, plan) = capenc::spawn(config.clone()).await.expect("probe READY");
+        drop(probe);
+        let _ = std::fs::remove_file(&pid_file);
+        let held_size = nvctrl::Resolution::new(1920, 1080).expect("resolution");
+        let (guard, assigned) =
+            crate::display::nvctrl::test_support::scripted_guard(X11_SCREEN, held_size).await;
+        let mut held = HeldDisplayResources::new(Some(guard), None);
+        let (idr, _idr_rx) = fake_idr();
+        let queue = Arc::new(FrameQueue::new(idr.clone()));
+        queue.begin_generation();
+        let base = EpochBase {
+            queue,
+            idr,
+            config,
+            plan,
+            wayland_now: None,
+            session_lease: None,
+        };
+        let mut replacement = if speed_fallback {
+            speed_fallback_epoch(None, Some(&mut held), base)
+        } else {
+            let mut budget = arcen_media::video::CaptureRestartBudget::new();
+            capture_restart_try(&mut budget, Instant::now(), 0, None, Some(&mut held), base)
+        };
+        let epoch = match next_epoch_outcome(Some(&mut replacement)).await {
+            EpochTry::Restart(RestartTry::Ready { epoch, .. }) => *epoch,
+            EpochTry::SpeedFallback(Ok(epoch)) => *epoch,
+            _ => panic!("the replacement serves its keyframe"),
+        };
+        drop(replacement);
+        let pid = hung_capenc_pid(&pid_file).await;
+        assert!(process_alive(pid), "the replacement serves");
+        assigned.lock().unwrap().clear();
+
+        epoch.pump.abort();
+        let bound = Duration::from_millis(300);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            stop_within(epoch.session.shutdown_within(bound), bound),
+        )
+        .await
+        .expect("teardown's stop returns at its bound");
+        assert!(process_alive(pid), "the replacement is still being stopped");
+        tokio::time::timeout(Duration::from_secs(1), held.restore())
+            .await
+            .expect("the restore defers rather than waits for the replacement");
+        assert!(
+            assigned.lock().unwrap().is_empty(),
+            "the display was restored under a replacement still being stopped"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if !assigned.lock().unwrap().is_empty() {
+                assert!(
+                    !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                    "the deferred restore wrote before the replacement was reaped"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the deferred restore writes once the replacement was reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// REG-1: an automatic capture restart is fenced on a guarded display.
+    #[tokio::test]
+    async fn a_restarted_capture_is_reaped_before_the_display_is_restored() {
+        replacement_disconnect_restores_after_its_reap("restart-fenced", false).await;
+    }
+
+    /// REG-1: the Auto epoch after a Speed shortfall is fenced likewise.
+    #[tokio::test]
+    async fn a_speed_fallback_capture_is_reaped_before_the_display_is_restored() {
+        replacement_disconnect_restores_after_its_reap("fallback-fenced", true).await;
     }
 
     fn three_head_topology_plan() -> LinuxTopologyPlan {
@@ -16445,7 +20419,7 @@ mod tests {
         plan: Option<&LinuxTopologyPlan>,
         pier_stopping: bool,
     ) -> bool {
-        CreatedDesktopFate::after_attachment(end, ever_usable, plan, pier_stopping).keeps_desktop()
+        CreatedDesktopFate::after_attachment(&end, ever_usable, plan, pier_stopping).keeps_desktop()
     }
 
     fn kept_after_hold(
@@ -16454,7 +20428,7 @@ mod tests {
         plan: Option<&LinuxTopologyPlan>,
         hold_end: ResumeHoldEnd,
     ) -> bool {
-        let mut fate = CreatedDesktopFate::after_attachment(end, ever_usable, plan, false);
+        let mut fate = CreatedDesktopFate::after_attachment(&end, ever_usable, plan, false);
         fate.hold_ended(hold_end);
         fate.keeps_desktop()
     }
@@ -16464,6 +20438,7 @@ mod tests {
             reason: SessionEndReason::TransportError,
             transport_loss_observed_at: Some(MonotonicMillis::new(1_000)),
             reached_usable,
+            retiring: None,
         }
     }
 
@@ -16473,6 +20448,7 @@ mod tests {
             reason,
             transport_loss_observed_at: None,
             reached_usable: true,
+            retiring: None,
         };
         // A resize or capture replacement that could not continue ended the
         // GNOME session with it (e2e8-wayland-windowed-resize); it is kept.
@@ -16499,6 +20475,7 @@ mod tests {
             reason,
             transport_loss_observed_at: None,
             reached_usable: true,
+            retiring: None,
         };
         // #594: a Deck app (resume opted in) that quit ended the GNOME
         // (Wayland) desktop it had signed in to, its applications with it.
@@ -16914,237 +20891,6 @@ mod tests {
 
     mod color_negotiation {
         use super::*;
-        use crate::cli::ColorPolicy;
-        use arcen_media::video::{cap_bit_depth_to_client, resolve_client_color_request};
-
-        /// An elevated ceiling distinct on every axis from the conservative
-        /// baseline, so a test asserting "the ceiling was served" cannot be
-        /// confused with "the baseline was served".
-        fn elevated_ceiling() -> ColorCeiling {
-            ColorCeiling {
-                bit_depth: BitDepth::Ten,
-                color_range: ColorRange::Full,
-                color_matrix: ColorMatrix::Bt2020Ncl,
-            }
-        }
-
-        /// A client that claims every decode capability, so tests about
-        /// policy precedence are not incidentally also testing the
-        /// capability cross-check.
-        fn permissive_client() -> ClientColorRequest {
-            ClientColorRequest {
-                bit_depth: None,
-                color_range: None,
-                color_matrix: None,
-                supports_main10: true,
-                supports_main12: true,
-                supports_full_range: true,
-                supports_identity_matrix: true,
-            }
-        }
-
-        #[test]
-        fn always_on_forces_the_ceiling_regardless_of_a_lesser_client_request() {
-            let request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Eight),
-                color_range: Some(ColorRange::Limited),
-                color_matrix: Some(ColorMatrix::Bt709),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), request),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
-            );
-        }
-
-        #[test]
-        fn always_off_forces_the_conservative_baseline_regardless_of_a_greater_client_request() {
-            let request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Twelve),
-                color_range: Some(ColorRange::Full),
-                color_matrix: Some(ColorMatrix::Bt2020Ncl),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOff, elevated_ceiling(), request),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-        }
-
-        #[test]
-        fn default_on_defaults_to_the_ceiling_but_honours_an_explicit_lesser_request() {
-            let no_request = permissive_client();
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOn,
-                    elevated_ceiling(),
-                    no_request
-                ),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
-            );
-            let explicit_request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Eight),
-                color_range: Some(ColorRange::Limited),
-                color_matrix: Some(ColorMatrix::Bt601),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOn,
-                    elevated_ceiling(),
-                    explicit_request
-                ),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt601)
-            );
-        }
-
-        #[test]
-        fn default_off_defaults_conservative_but_lets_a_client_negotiate_up_to_the_ceiling() {
-            let no_request = permissive_client();
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOff,
-                    elevated_ceiling(),
-                    no_request
-                ),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-            let explicit_request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Ten),
-                color_range: Some(ColorRange::Full),
-                color_matrix: Some(ColorMatrix::Bt2020Ncl),
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOff,
-                    elevated_ceiling(),
-                    explicit_request
-                ),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl)
-            );
-        }
-
-        #[test]
-        fn client_capability_cross_check_overrides_every_policy_including_always_on() {
-            // `AlwaysOn` would otherwise force the ten-bit/full-range
-            // ceiling, but a client that never claimed either capability in
-            // `client_hello` must not receive them regardless of policy: the
-            // cross-check is an absolute ceiling, not one more policy input.
-            let request = ClientColorRequest {
-                bit_depth: None,
-                color_range: None,
-                color_matrix: None,
-                supports_main10: false,
-                supports_main12: false,
-                supports_full_range: false,
-                supports_identity_matrix: false,
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), request),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt2020Ncl)
-            );
-        }
-
-        #[test]
-        fn bit_depth_cap_steps_down_one_level_at_a_time_rather_than_collapsing_to_eight() {
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Twelve, true, false),
-                BitDepth::Ten,
-                "no twelve-bit support but ten-bit support must land on ten, not eight"
-            );
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Twelve, false, false),
-                BitDepth::Eight
-            );
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Twelve, true, true),
-                BitDepth::Twelve
-            );
-            assert_eq!(
-                cap_bit_depth_to_client(BitDepth::Ten, false, true),
-                BitDepth::Eight,
-                "supports_main12 alone cannot license ten-bit"
-            );
-        }
-
-        #[test]
-        fn client_capability_cross_check_caps_full_range_and_identity_matrix() {
-            let ceiling = ColorCeiling {
-                bit_depth: BitDepth::Eight,
-                color_range: ColorRange::Full,
-                color_matrix: ColorMatrix::Identity,
-            };
-            let request = ClientColorRequest {
-                bit_depth: None,
-                color_range: None,
-                color_matrix: None,
-                supports_main10: true,
-                supports_main12: true,
-                supports_full_range: false,
-                supports_identity_matrix: false,
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, ceiling, request),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-        }
-
-        #[test]
-        fn unrecognised_token_is_modelled_as_no_preference_and_still_obeys_policy() {
-            // The caller maps an unparsable `quality_settings` token to
-            // `None` (after logging it distinctly) rather than a silent
-            // hardcoded default -- `None` must still flow through the same
-            // policy precedence as a genuinely absent field, not bypass it.
-            let unparsed = ClientColorRequest {
-                bit_depth: None, // stands in for `BitDepth::from_token("garbled")`
-                color_range: None,
-                color_matrix: None,
-                ..permissive_client()
-            };
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::AlwaysOn, elevated_ceiling(), unparsed),
-                (BitDepth::Ten, ColorRange::Full, ColorMatrix::Bt2020Ncl),
-                "always-on must still force its ceiling for an unrecognised token"
-            );
-            assert_eq!(
-                resolve_client_color_request(ColorPolicy::DefaultOff, elevated_ceiling(), unparsed),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709),
-                "default-off must still fall back to the conservative baseline"
-            );
-        }
-
-        #[test]
-        fn client_with_only_wire_default_colour_fields_reproduces_todays_behaviour() {
-            // A client sending exactly the wire defaults (`"8"`/`"limited"`/
-            // `"bt709"` -- what every client that predates this feature
-            // sends) against an untouched host configuration (`DefaultOff`,
-            // and a ceiling that is itself already the conservative
-            // baseline) must resolve to exactly the pre-existing behaviour.
-            let untouched_ceiling = ColorCeiling {
-                bit_depth: BitDepth::Eight,
-                color_range: ColorRange::Limited,
-                color_matrix: ColorMatrix::Bt709,
-            };
-            let wire_default_request = ClientColorRequest {
-                bit_depth: Some(BitDepth::Eight),
-                color_range: Some(ColorRange::Limited),
-                color_matrix: Some(ColorMatrix::Bt709),
-                supports_main10: false,
-                supports_main12: false,
-                supports_full_range: false,
-                supports_identity_matrix: false,
-            };
-            assert_eq!(
-                resolve_client_color_request(
-                    ColorPolicy::DefaultOff,
-                    untouched_ceiling,
-                    wire_default_request
-                ),
-                (BitDepth::Eight, ColorRange::Limited, ColorMatrix::Bt709)
-            );
-        }
-
         #[test]
         fn identity_matrix_below_444_is_rejected_as_incoherent() {
             let plan = resolved_media_plan();
@@ -17209,135 +20955,116 @@ mod tests {
             };
             assert!(color_contract_is_servable(video, &plan));
         }
-    }
 
-    #[tokio::test]
-    async fn root_pump_ending_tears_down_the_mux_before_a_sibling_frame_can_leak() {
-        // The exact scenario the primary/root pump's `on_ended` hook exists
-        // for: a sibling monitor has a frame already buffered and ready to
-        // go the whole time, right when the root monitor's own pipeline
-        // ends (capenc's frame channel closes, ending this pump normally).
-        let (root_idr, _root_idr_rx) = fake_idr();
-        let root_queue = Arc::new(FrameQueue::new(root_idr));
-        let (sibling_idr, _sibling_idr_rx) = fake_idr();
-        let sibling_queue = Arc::new(FrameQueue::new(sibling_idr));
-        sibling_queue.enqueue(vec![0xAB], true);
+        fn ten_bit_request(
+            transfer: arcen_media::TransferCharacteristics,
+            primaries: arcen_media::ColorPrimaries,
+        ) -> VideoConfiguration {
+            VideoConfiguration {
+                codec: VideoCodec::H265,
+                chroma: ChromaSubsampling::Yuv444,
+                bit_depth: BitDepth::Ten,
+                range: ColorRange::Full,
+                matrix: ColorMatrix::Bt709,
+                primaries,
+                transfer,
+            }
+        }
 
-        let mux = Arc::new(
-            MonitorMux::new(vec![
+        #[test]
+        fn a_quality_request_the_served_sdr_plan_honours_is_no_colour_change() {
+            use arcen_media::video::DesktopSignalEncoding;
+            use arcen_media::{ColorPrimaries, TransferCharacteristics};
+            // `bt709` on an SDR desktop is served as `srgb` to a Deck that
+            // presents it, as at authentication.
+            let grading = quality_override_colour(
+                ten_bit_request(TransferCharacteristics::Bt709, ColorPrimaries::Bt709),
+                TransferCharacteristics::Srgb,
+                DesktopSignalEncoding::Sdr,
+                true,
+                false,
+            );
+            assert_eq!(grading.transfer, TransferCharacteristics::Srgb);
+            // An SDR desktop withholds HDR: the BT.709 plan already answers.
+            let hdr = quality_override_colour(
+                ten_bit_request(TransferCharacteristics::Pq, ColorPrimaries::Bt2020),
+                TransferCharacteristics::Bt709,
+                DesktopSignalEncoding::Sdr,
+                false,
+                false,
+            );
+            assert_eq!(
+                (hdr.transfer, hdr.primaries, hdr.matrix),
                 (
-                    SessionMonitorId::new(1).expect("nonzero"),
-                    Arc::clone(&root_queue),
-                ),
-                (
-                    SessionMonitorId::new(2).expect("nonzero"),
-                    Arc::clone(&sibling_queue),
-                ),
-            ])
-            .expect("two distinct monitor ids"),
-        );
+                    TransferCharacteristics::Bt709,
+                    ColorPrimaries::Bt709,
+                    ColorMatrix::Bt709
+                )
+            );
+        }
 
-        let (frames_tx, frames_rx) = mpsc::channel::<crate::media::annexb::AccessUnit>(4);
-        let pump = spawn_frame_pump(
-            resolved_media_plan(),
-            frames_rx,
-            Arc::clone(&root_queue),
-            None,
-            1,
-            1,
-            1,
-            Some(Arc::clone(&mux)),
-        );
+        #[test]
+        fn a_pq_quality_request_on_a_pq_source_carries_pq_and_bt2020() {
+            use arcen_media::video::DesktopSignalEncoding;
+            use arcen_media::{ColorPrimaries, TransferCharacteristics};
+            let pq = (
+                TransferCharacteristics::Pq,
+                ColorPrimaries::Bt2020,
+                ColorMatrix::Bt2020Ncl,
+            );
+            // A declared PQ desktop serving Grading moves to HDR.
+            let declared = quality_override_colour(
+                ten_bit_request(TransferCharacteristics::Pq, ColorPrimaries::Bt2020),
+                TransferCharacteristics::Bt709,
+                DesktopSignalEncoding::Rec2100Pq,
+                true,
+                false,
+            );
+            assert_eq!((declared.transfer, declared.primaries, declared.matrix), pq);
+            // A served PQ plan proves its source, whatever the configured
+            // desktop encoding says.
+            let served = quality_override_colour(
+                ten_bit_request(TransferCharacteristics::Pq, ColorPrimaries::Bt2020),
+                TransferCharacteristics::Pq,
+                DesktopSignalEncoding::Sdr,
+                true,
+                false,
+            );
+            assert_eq!((served.transfer, served.primaries, served.matrix), pq);
+        }
 
-        // The root pipeline ends: capenc's stdout pipe closes, so
-        // `frames_rx.recv()` returns `None` and the pump's loop exits
-        // normally — exactly like a dying/crashed capenc child would.
-        drop(frames_tx);
-        assert_eq!(pump.await.unwrap(), SessionEndReason::MediaEnded);
-
-        // By the time this pump's `JoinHandle` resolves, its `on_ended`
-        // hook has already run (it is sequenced inside the same task,
-        // before the return) — so the sibling's already-buffered frame
-        // must already be gone, not merely "about to be gone" on some
-        // other, independently scheduled task.
-        assert_eq!(
-            mux.dequeue().await,
-            None,
-            "a sibling's already-buffered frame must never leak after the root pump ends"
-        );
-    }
-
-    #[tokio::test]
-    async fn secondary_pump_ending_tears_down_the_mux_before_a_sibling_frame_can_leak() {
-        // Mirrors `root_pump_ending_tears_down_the_mux_before_a_sibling_frame_
-        // can_leak`, but for a *secondary* monitor (id 2 of 3) ending
-        // instead of the primary/root (id 1): every applied monitor's own
-        // pump now gets the exact same inline `on_ended` hook — there is no
-        // longer a special "only the root gets the strong guarantee, every
-        // other monitor gets a looser detached watcher" split.
-        let (idr_1, _idr_1_rx) = fake_idr();
-        let queue_1 = Arc::new(FrameQueue::new(idr_1));
-        // Sibling 1 (the primary; never ends in this test) already has a
-        // frame buffered and ready to go the entire time.
-        queue_1.enqueue(vec![0xAB], true);
-
-        let (idr_2, _idr_2_rx) = fake_idr();
-        let queue_2 = Arc::new(FrameQueue::new(idr_2));
-
-        let (idr_3, _idr_3_rx) = fake_idr();
-        let queue_3 = Arc::new(FrameQueue::new(idr_3));
-        // Sibling 3 (another secondary; never ends either) also has a
-        // frame buffered and ready to go the entire time.
-        queue_3.enqueue(vec![0xCD], true);
-
-        let mux = Arc::new(
-            MonitorMux::new(vec![
-                (
-                    SessionMonitorId::new(1).expect("nonzero"),
-                    Arc::clone(&queue_1),
-                ),
-                (
-                    SessionMonitorId::new(2).expect("nonzero"),
-                    Arc::clone(&queue_2),
-                ),
-                (
-                    SessionMonitorId::new(3).expect("nonzero"),
-                    Arc::clone(&queue_3),
-                ),
-            ])
-            .expect("three distinct monitor ids"),
-        );
-
-        let (frames_tx, frames_rx) = mpsc::channel::<crate::media::annexb::AccessUnit>(4);
-        let secondary_pump = spawn_frame_pump(
-            resolved_media_plan(),
-            frames_rx,
-            Arc::clone(&queue_2),
-            None,
-            2,
-            1,
-            1,
-            Some(Arc::clone(&mux)),
-        );
-
-        // Monitor 2's pipeline ends (capenc's stdout pipe closes) while
-        // both of its siblings already have buffered, ready-to-send
-        // frames.
-        drop(frames_tx);
-        // Awaiting the `JoinHandle` this function returns directly (rather
-        // than via any wrapper/watcher task) proves the spawned pump task
-        // actually completes on its own — nothing is left running forever
-        // waiting on it, and there is no separate task to leak.
-        assert_eq!(secondary_pump.await.unwrap(), SessionEndReason::MediaEnded);
-
-        // By the time that `.await` resolves, `on_ended` has already run
-        // (sequenced inside the same task, before the return) — neither
-        // sibling's already-buffered frame may leak out afterward.
-        assert_eq!(
-            mux.dequeue().await,
-            None,
-            "a sibling's already-buffered frame must never leak after a secondary pump ends"
-        );
+        #[test]
+        fn a_wide_override_capenc_cannot_convert_is_refused_before_the_respawn() {
+            use arcen_media::video::DesktopSignalEncoding;
+            use arcen_media::{ColorPrimaries, TransferCharacteristics};
+            let sdr = DesktopSignalEncoding::Sdr;
+            let bt709 = TransferCharacteristics::Bt709;
+            // R2-05: BT.709 with Display-P3 primaries passes the desktop rule
+            // on a ten-bit SDR Xorg desktop, but capenc has no conversion.
+            let p3 = ten_bit_request(bt709, ColorPrimaries::DisplayP3);
+            assert!(!capture_converts(p3, bt709, sdr));
+            assert!(capture_converts(
+                ten_bit_request(bt709, ColorPrimaries::Bt709),
+                bt709,
+                sdr
+            ));
+            // The eight-bit path takes no conversion.
+            assert!(capture_converts(
+                VideoConfiguration {
+                    bit_depth: BitDepth::Eight,
+                    ..p3
+                },
+                bt709,
+                sdr
+            ));
+            // A served PQ plan proves a PQ source.
+            let hdr = VideoConfiguration {
+                matrix: ColorMatrix::Bt2020Ncl,
+                ..ten_bit_request(TransferCharacteristics::Pq, ColorPrimaries::Bt2020)
+            };
+            assert!(capture_converts(hdr, TransferCharacteristics::Pq, sdr));
+            assert!(!capture_converts(hdr, bt709, sdr));
+        }
     }
 
     impl futures_util::Sink<Message> for NonReadingSink {
@@ -17443,6 +21170,7 @@ mod tests {
             "203.0.113.7:40000",
             &emitter,
             response,
+            None,
             CorrelationId::from_uuid_v4_bytes([7; 16]),
         )
         .await;
@@ -17498,7 +21226,7 @@ mod tests {
         AudioControl::new(true, false, true, None, stream)
     }
 
-    fn registered_resume() -> (Arc<SessionRegistry>, ResumeBindings, ActiveHostSessionId) {
+    fn registered_resume() -> (Arc<SessionRegistry>, ResumeBindings, Registration) {
         let (session_registry, bindings, active_session_id, _commands) =
             registered_resume_with_owner();
         (session_registry, bindings, active_session_id)
@@ -17507,7 +21235,7 @@ mod tests {
     fn registered_resume_with_owner() -> (
         Arc<SessionRegistry>,
         ResumeBindings,
-        ActiveHostSessionId,
+        Registration,
         mpsc::UnboundedReceiver<OwnerCommand>,
     ) {
         let session_registry = SessionRegistry::new(None).unwrap();
@@ -17527,17 +21255,17 @@ mod tests {
             disclaimer_version,
             topology: TopologyBinding::from_response(&response).unwrap(),
         };
-        let active_session_id = bindings.active_session_id.clone();
         let (owner, commands) = mpsc::unbounded_channel();
-        session_registry
+        let active_session_id = session_registry
             .resume()
             .issue_initial(
                 bindings.clone(),
                 ReconnectPolicy::new(1).unwrap(),
-                owner,
+                OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([1; 16]),
             )
-            .unwrap();
+            .unwrap()
+            .registration;
         (session_registry, bindings, active_session_id, commands)
     }
 
@@ -17756,7 +21484,7 @@ mod tests {
                 control_rx,
                 Some(ResumeRefreshContext {
                     session_registry: Arc::clone(&session_registry),
-                    active_session_id: active_session_id.clone(),
+                    registration: active_session_id.clone(),
                     window_secs: 0,
                 }),
                 Duration::from_millis(5),
@@ -17786,7 +21514,7 @@ mod tests {
             .issue_initial(
                 bindings,
                 ReconnectPolicy::new(1).unwrap(),
-                owner,
+                OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([2; 16]),
             )
             .is_ok());
@@ -17834,7 +21562,7 @@ mod tests {
             .issue_initial(
                 bindings,
                 ReconnectPolicy::new(1).unwrap(),
-                owner,
+                OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([2; 16]),
             )
             .is_ok());
@@ -17871,7 +21599,7 @@ mod tests {
             .issue_initial(
                 bindings,
                 ReconnectPolicy::new(180).unwrap(),
-                owner,
+                OwnerMailbox::new(owner),
                 &CorrelationId::from_uuid_v4_bytes([3; 16]),
             )
             .is_ok());
@@ -17978,6 +21706,87 @@ mod tests {
         assert_eq!(reason, SessionEndReason::WriterEnded);
     }
 
+    /// A connection attempt the pre-sign-in admission answers with a Retry
+    /// or refuses is settled in the accept loop: it never becomes a task
+    /// (#799 R1-09). Only an admitted one is spawned, holding its place.
+    #[tokio::test]
+    async fn refused_connection_attempts_never_spawn_a_task() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
+        let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
+        );
+        let server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .expect("server tls");
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).expect("quic server"),
+            )),
+            "127.0.0.1:0".parse::<SocketAddr>().expect("addr"),
+        )
+        .expect("server");
+        let address = server.local_addr().expect("local addr");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("root");
+        let client_config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+            .expect("quic client"),
+        ));
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("client");
+        let dial = || {
+            let connecting = client
+                .connect_with(client_config.clone(), address, "localhost")
+                .expect("connect");
+            tokio::spawn(async move { drop(connecting.await) })
+        };
+        let next_incoming = || async {
+            tokio::time::timeout(Duration::from_secs(5), server.accept())
+                .await
+                .expect("an attempt arrives")
+                .expect("endpoint open")
+        };
+
+        let admission = Arc::new(PreauthAdmission::new(4, 1));
+        let held = admission
+            .try_enter("127.0.0.1".parse().expect("ip"))
+            .expect("place");
+        let mut connections = JoinSet::new();
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let serve = |incoming: quinn::Incoming, place: PreauthPlace| {
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { drop((incoming, place)) }
+        };
+
+        // An unproved source that already holds a place is sent a Retry,
+        // and its proved retry is refused for the source's share.
+        let _first = dial();
+        let unproved = next_incoming().await;
+        assert!(!unproved.remote_address_validated());
+        spawn_admitted_connection(&mut connections, unproved, &admission, serve);
+        let proved = next_incoming().await;
+        assert!(proved.remote_address_validated());
+        spawn_admitted_connection(&mut connections, proved, &admission, serve);
+        assert!(connections.is_empty(), "a refused attempt spawned a task");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(admission.held(), 1);
+
+        drop(held);
+        let _second = dial();
+        spawn_admitted_connection(&mut connections, next_incoming().await, &admission, serve);
+        assert_eq!(connections.len(), 1);
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        while connections.join_next().await.is_some() {}
+        assert_eq!(admission.held(), 0);
+    }
+
     #[tokio::test]
     async fn stalled_pre_auth_clients_do_not_consume_display_singleton() {
         let preauth = Arc::new(Semaphore::new(2));
@@ -17992,6 +21801,140 @@ mod tests {
             display.clone().try_acquire_owned().is_ok(),
             "pre-auth stalls must not consume the shared display permit"
         );
+    }
+
+    /// A3-03: a monitor replacement that says READY but gives no keyframe,
+    /// its stop held, is refused through the real try (`next_monitor_try`)
+    /// and ends every monitor together at the retirement bound, never a
+    /// retry and never a wait with no end that would freeze both streams;
+    /// the refused child keeps the attachment's retirement fence, and with
+    /// it the session slot, until it is seen to exit.
+    #[tokio::test]
+    async fn a_keyframeless_replacement_whose_stop_is_held_ends_every_monitor_at_the_bound() {
+        let (directory, binary) = capenc::test_support::ready_stub("a3-03-keyframe", "local");
+        let release = capenc::test_support::hold_stops(&directory);
+        let (retirement, retiring) = capenc::ChildFence::new();
+        let monitor = SessionMonitorId::new(2).expect("nonzero");
+        let (mut supervisor, served) =
+            multi_capenc::test_support::supervisor_with_ended_monitor_under(2, binary, &retirement);
+        drop(retirement);
+        let generation = arcen_media::TopologyGeneration::new(1).expect("nonzero");
+        let mut restarts = arcen_media::video::MonitorRestarts::new(
+            generation,
+            [(
+                monitor,
+                arcen_media::video::MonitorBinding {
+                    output_ordinal: 1,
+                    connector: None,
+                    adapter: None,
+                    backend: served.backend,
+                    codec: served.video.codec,
+                    width: served.width,
+                    height: served.height,
+                },
+            )],
+        );
+        let (idr, _idr_rx) = fake_idr();
+        let lane = MonitorLane {
+            monitor,
+            queue: Arc::new(FrameQueue::new(idr.clone())),
+            idr,
+            generation,
+        };
+        let plan = three_head_topology_plan();
+        let rebinding = MonitorRebinding {
+            cfg: Arc::new(Config::default()),
+            plan: &plan,
+            wayland_now: None,
+            session_lease: None,
+        };
+        let clock = Instant::now();
+        let decision = restarts.on_pipeline_ended(
+            arcen_media::video::MonitorPipelineEnded {
+                monitor,
+                generation,
+                run: 0,
+            },
+            clock.elapsed(),
+        );
+        let MonitorRecoveryStep::Try(mut recovery) = next_monitor_try(
+            &mut supervisor,
+            &mut restarts,
+            decision,
+            0,
+            0,
+            None,
+            clock,
+            &lane,
+            rebinding,
+            None,
+        ) else {
+            panic!("the ended monitor is restarted");
+        };
+        // Real time until the replacement said READY and waits for its
+        // keyframe; paused from there.
+        for _ in 0..50 {
+            tokio::select! {
+                _ = next_monitor_try_outcome(Some(&mut recovery)) => {
+                    panic!("a replacement without a keyframe cannot be ready")
+                }
+                _ = async {
+                    let (paused, resumed) = oneshot::channel();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        let _ = paused.send(());
+                    });
+                    let _ = resumed.await;
+                } => {}
+            }
+            if directory.join("pid").exists() {
+                break;
+            }
+        }
+        let held = capenc::test_support::ready_stub_pid(&directory);
+        tokio::time::pause();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(600),
+            next_monitor_try_outcome(Some(&mut recovery)),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Ok(MonitorTry::DesktopGone(
+                    arcen_media::video::RETIRING_CAPTURE_REASON
+                ))
+            ),
+            "a refused replacement whose stop is pending past the bound ends every monitor"
+        );
+        drop(recovery);
+        drop(supervisor);
+        the_slot_follows_the_reap(ended_set(retiring), release, held, &[]).await;
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// F-04: a refused monitor replacement whose child was not seen to exit
+    /// ends every monitor together instead of spending a retry beside it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_refused_replacement_not_seen_to_exit_ends_every_monitor() {
+        let unreaped =
+            multi_capenc::StartedReplacement::around(capenc::test_support::unreaped_session());
+        assert!(matches!(
+            refuse_monitor_replacement(unreaped, 1, 1).await,
+            MonitorTry::DesktopGone(arcen_media::video::RETIRING_CAPTURE_REASON)
+        ));
+        let exited = tokio::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        let exited =
+            multi_capenc::StartedReplacement::around(capenc::test_support::session_around(exited));
+        assert!(matches!(
+            refuse_monitor_replacement(exited, 1, 1).await,
+            MonitorTry::Failed
+        ));
     }
 
     #[tokio::test]
@@ -18107,7 +22050,7 @@ mod tests {
         let (session_registry, _bindings, active_session_id) = registered_resume();
         let refresh = ResumeRefreshContext {
             session_registry: Arc::clone(&session_registry),
-            active_session_id,
+            registration: active_session_id,
             window_secs: 30,
         };
 
@@ -18309,7 +22252,7 @@ mod tests {
         let (session_registry, _bindings, active_session_id) = registered_resume();
         let refresh = ResumeRefreshContext {
             session_registry: Arc::clone(&session_registry),
-            active_session_id,
+            registration: active_session_id,
             window_secs: 30,
         };
 
@@ -18723,6 +22666,43 @@ mod tests {
         hello.input_capabilities.region_input = InputCapabilityAvailability::Available;
         assert!(match_layout_region_input_negotiated(true, &hello));
         assert!(!match_layout_region_input_negotiated(false, &hello));
+    }
+
+    #[derive(Default)]
+    struct ResetLog {
+        full: u32,
+        keyboard: u32,
+    }
+
+    impl HeldInputReset for ResetLog {
+        fn reset_held(&mut self) -> Result<(), InputError> {
+            self.full += 1;
+            Ok(())
+        }
+
+        fn reset_keyboard_held(&mut self) -> Result<(), InputError> {
+            self.keyboard += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_release_all_reset_releases_buttons_and_pen_not_only_keys() {
+        let mut log = ResetLog::default();
+        let release_all = KeyResetModifiersMsg {
+            reason: arcen_protocol::messages::RELEASE_ALL_HELD_INPUT_REASON.to_owned(),
+            ..KeyResetModifiersMsg::default()
+        };
+        apply_input_reset(&mut log, &release_all).unwrap();
+        assert_eq!((log.full, log.keyboard), (1, 0));
+        // A Deck's own stuck-modifier guard still releases keys only.
+        let keys_only = KeyResetModifiersMsg {
+            reason: "focus_lost".to_owned(),
+            ..KeyResetModifiersMsg::default()
+        };
+        apply_input_reset(&mut log, &keys_only).unwrap();
+        apply_input_reset(&mut log, &KeyResetModifiersMsg::default()).unwrap();
+        assert_eq!((log.full, log.keyboard), (1, 2));
     }
 
     #[test]
@@ -19575,6 +23555,122 @@ mod tests {
             peer_deck_build(&hello),
             "arcen-deck-macos 0.17.0 build 20261019T2200Z-0.17.0-0a1b2c3d rev 0a1b2c3d (release, quic-default, developer-id)"
         );
+    }
+
+    /// A PAM check that did not answer before the launcher's own limit is
+    /// the same fact as one that failed (`sign_in_service_unavailable`),
+    /// as on every Pier; the launcher's other failures keep their classes.
+    #[test]
+    fn a_hung_or_failed_pam_check_is_the_shared_check_unavailable() {
+        use arcen_telemetry::session_failure::CommonFailure;
+        assert_eq!(
+            launcher_failure_record(&LauncherError::Timeout),
+            Ok(CommonFailure::CheckUnavailable)
+        );
+        assert_eq!(
+            launcher_failure_record(&LauncherError::AuthUnavailable),
+            Ok(CommonFailure::CheckUnavailable)
+        );
+        assert_eq!(
+            launcher_failure_record(&LauncherError::Protocol),
+            Err("protocol_error")
+        );
+        assert_eq!(
+            launcher_failure_record(&LauncherError::PamSession),
+            Err("pam_session_failed")
+        );
+    }
+
+    /// Another message where the sign-in answer was expected is a wrong
+    /// frame, as on the macOS Pier; anything else that does not parse is an
+    /// unreadable answer.
+    #[test]
+    fn an_answer_that_does_not_parse_is_a_wrong_frame_or_unreadable() {
+        use arcen_protocol::messages::read_auth_response;
+        use arcen_telemetry::session_failure::CommonFailure;
+        let refused = |text: &str| refused_auth_response(read_auth_response(text).unwrap_err());
+        assert_eq!(
+            refused(r#"{"type":"key_event","code":4}"#),
+            CommonFailure::WrongAuthFrame
+        );
+        for unreadable in [
+            "hunter2 is not json",
+            r#"{"username":"alice"}"#,
+            r#"{"type":"auth_response","username":7}"#,
+            r#"{"type":7}"#,
+        ] {
+            assert_eq!(
+                refused(unreadable),
+                CommonFailure::MalformedAuthResponse,
+                "{unreadable}"
+            );
+        }
+    }
+
+    /// #713 R3-11: a record with every field of a sign-in answer but
+    /// another `type` is the wrong frame, never a sign-in. Before, the typed
+    /// parse accepted it and the Pier chose PAM or resume by its `method`.
+    #[test]
+    fn an_answer_shaped_record_of_another_type_is_not_a_sign_in() {
+        use arcen_protocol::messages::read_auth_response;
+        use arcen_telemetry::session_failure::CommonFailure;
+        let answer = AuthResponse::password("artist", "hunter2");
+        let mut record = serde_json::to_value(&answer).unwrap();
+        record["type"] = serde_json::Value::from("auth_request");
+        let text = record.to_string();
+        assert!(
+            serde_json::from_str::<AuthResponse>(&text).is_ok(),
+            "it has every field of an answer"
+        );
+        assert_eq!(
+            refused_auth_response(read_auth_response(&text).unwrap_err()),
+            CommonFailure::WrongAuthFrame
+        );
+        let answer_text = serde_json::to_string(&answer).unwrap();
+        assert!(read_auth_response(&answer_text).is_ok());
+    }
+
+    /// The AUTH log line for an unreadable sign-in answer names the failure,
+    /// never the text the Deck sent.
+    #[test]
+    fn an_invalid_auth_response_is_logged_without_what_the_deck_sent() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        for hostile in [
+            r#"{"type":"auth_response","method":"pam","username":"artist","credential":"hunter2","screen_width":"hunter2-width","screen_height":1080}"#,
+            r#"{"type":"auth_response","method":"pam","username":"artist","credential":"pw","screen_width":1920,"screen_height":1080,"cursor_preference":"hunter2-cursor"}"#,
+        ] {
+            let error = serde_json::from_str::<AuthResponse>(hostile).unwrap_err();
+            assert!(error.to_string().contains("hunter2"), "{error}");
+            let refusal = arcen_protocol::messages::read_auth_response(hostile).unwrap_err();
+            tracing::dispatcher::with_default(&dispatch, || log_invalid_auth_response(&refusal));
+        }
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logged.matches("invalid auth_response").count(),
+            2,
+            "{logged}"
+        );
+        assert!(logged.contains("data error at line 1"), "{logged}");
+        assert!(!logged.contains("hunter2"), "{logged}");
     }
 
     #[test]

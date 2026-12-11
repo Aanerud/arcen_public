@@ -157,7 +157,10 @@ no ffmpeg in the app path.
   `auto_null.monitor`. Pier preserves the in-flight 3,840-byte read and reports
   the idle period without killing the helper; only EOF/read/liveness failure
   enters bounded reap-and-restart. A resumed stream records an honest
-  inter-chunk capture gap.
+  inter-chunk capture gap. Idleness starts only once the helper opened its
+  record stream (`arcen_audiocap::READY_MARKER` on stderr, or audio): a
+  helper still silent before that after `STARTUP_TIMEOUT` is hung connecting
+  to the audio service and is restarted with the same backoff.
 - PAM sessions validate the Deck's early `AuthResponse.session_log_id`; legacy
   no-auth remains server-first and uses a host fallback. The same diagnostic
   `sid` follows the Pier, persistent launcher/agent forwarding, capenc, and
@@ -881,7 +884,11 @@ terminal is in front, and a Deck's Ctrl+Alt+F-key (an X server's terminal
 switch) is not passed on. A lapse shuts the gate at once (nothing is
 written, not even releases; key state changes only once written); the
 shared `JoinedInputGuard` decides when held input is released and input
-resumes, or the attachment ends; a withdrawn pen's device is destroyed.
+resumes, or the attachment ends. The pen gets the same grace: unproved
+past it, its device is destroyed (the Deck is told the pen works as a
+mouse) and made anew at once behind the shut gate, at most three times an
+attachment; when the new device is proved the pen is admitted again and the
+Deck is told Tablet support resumed (#949).
 
 Who may read a device is the shared `classify_reader`; Linux reads only the
 facts (each reader's uid, its login from the root-owned `user-<uid>.slice`

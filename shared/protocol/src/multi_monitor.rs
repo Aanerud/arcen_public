@@ -2269,6 +2269,7 @@ mod tests {
             salt: "s".to_string(),
             auth_mode: Some("pam".to_string()),
             disclaimer: None,
+            sign_in_disclaimer: None,
             multi_monitor_v1: Some(offer),
         }
     }

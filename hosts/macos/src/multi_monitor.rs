@@ -11,10 +11,10 @@
 
 use arcen_outputs::admission::{AdmissionGates, OfferEncoder, OfferPolicy, offer_max_monitors};
 use arcen_protocol::messages::{
-    AdvertisedMultiMonitorOffer, AppliedMonitorDescriptorMsg, AppliedMonitorMediaPlanMsg,
-    AppliedMonitorTopologyMsg, AuthMultiMonitorOfferMsg, AuthMultiMonitorRequestMsg,
-    ClientDisplayId, MultiMonitorCarrierMsg, MultiMonitorValidationError,
-    RequestedMonitorDescriptorMsg, RotationMsg, ServerMultiMonitorMsg, TopologyBackendKindMsg,
+    AppliedMonitorDescriptorMsg, AppliedMonitorMediaPlanMsg, AppliedMonitorTopologyMsg,
+    AuthMultiMonitorOfferMsg, AuthMultiMonitorRequestMsg, ClientDisplayId, MultiMonitorCarrierMsg,
+    MultiMonitorValidationError, RequestedMonitorDescriptorMsg, RotationMsg, ServerMultiMonitorMsg,
+    TopologyBackendKindMsg,
 };
 
 use crate::displays::DisplaySnapshot;
@@ -56,8 +56,14 @@ pub struct MacOsMonitorPlan {
 }
 
 /// The live virtual displays created for one multi-monitor session.
+///
+/// Fields drop in order: the desk gets its own mirror sets back (#843)
+/// before the displays it mirrored go.
 #[derive(Debug)]
 pub struct MacOsVirtualDisplays {
+    /// The desk planned around these displays, taken to be arranged once
+    /// the attachment is recorded (shared `ATTACH_STEPS`, A1-03).
+    pub desk: Option<crate::attached_desk::DeskArrangement>,
     _child: crate::virtual_display::VirtualDisplayChild,
     len: usize,
 }
@@ -89,6 +95,43 @@ pub struct MacOsMultiMonitorPlan {
     pub applied_regions: arcen_media::AppliedRegionSet,
 }
 
+impl MacOsMultiMonitorPlan {
+    /// Takes the places the session's displays read (`read`,
+    /// `displays::point_bounds`) once the desk was arranged after the
+    /// handshake (#843, A1-03), which moved the primary to the desktop's
+    /// origin and the others with it; input posts at these places. All of
+    /// them or none, read again while one is unreadable: a partial set
+    /// posted one display's input at its place before the arrangement
+    /// (A3-09). Returns whether it took them.
+    pub fn take_arranged_origins(
+        &mut self,
+        read: impl Fn(u32) -> Option<(f64, f64, f64, f64)>,
+    ) -> bool {
+        let read_all = |_| {
+            self.monitors
+                .iter()
+                .map(|monitor| read(monitor.display.display_id))
+                .collect::<Option<Vec<_>>>()
+                .or_else(|| {
+                    std::thread::sleep(ARRANGED_READ_RETRY);
+                    None
+                })
+        };
+        let Some(bounds) = (0..ARRANGED_READS).find_map(read_all) else {
+            return false;
+        };
+        for (monitor, (x, y, _, _)) in self.monitors.iter_mut().zip(bounds) {
+            (monitor.display.origin_x, monitor.display.origin_y) = (x, y);
+        }
+        true
+    }
+}
+
+/// How many times the places are read after the desk is arranged, and how
+/// long apart.
+const ARRANGED_READS: u32 = 10;
+const ARRANGED_READ_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Why a requested topology could not be admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacOsMultiMonitorError {
@@ -112,6 +155,9 @@ pub enum MacOsMultiMonitorError {
         client_display_id: String,
         display_id: u32,
     },
+    /// A display made for the layout stayed another display's mirror
+    /// (#842); refused, never fitted.
+    DisplayMirrored(arcen_outputs::display_mirror::MirroredDisplay),
 }
 
 /// Why this host did not publish a pre-auth `multi_monitor_v1` offer.
@@ -182,6 +228,7 @@ impl std::fmt::Display for MacOsMultiMonitorError {
                 formatter,
                 "HDR requested for {client_display_id}, but virtual display {display_id} did not prove HDR headroom"
             ),
+            Self::DisplayMirrored(mirrored) => formatter.write_str(&mirrored.message()),
         }
     }
 }
@@ -197,6 +244,22 @@ impl From<arcen_media::MediaContractError> for MacOsMultiMonitorError {
 impl From<arcen_media::TopologyPlacementError> for MacOsMultiMonitorError {
     fn from(error: arcen_media::TopologyPlacementError) -> Self {
         Self::InvalidPlacement(error)
+    }
+}
+
+impl From<arcen_outputs::virtual_topology::VirtualTopologyError> for MacOsMultiMonitorError {
+    fn from(error: arcen_outputs::virtual_topology::VirtualTopologyError) -> Self {
+        match error {
+            arcen_outputs::virtual_topology::VirtualTopologyError::Placement(error) => {
+                Self::InvalidPlacement(error)
+            }
+            arcen_outputs::virtual_topology::VirtualTopologyError::Contract(error) => {
+                Self::InvalidMedia(error)
+            }
+            // Backend limits are the Wayland planner's; the placement alone
+            // never returns them.
+            other => Self::Arrangement(other.to_string()),
+        }
     }
 }
 
@@ -226,6 +289,20 @@ pub fn build_offer_with_reason(
     config: &MacOsMultiMonitorConfig,
     displays: &[DisplaySnapshot],
 ) -> Result<AuthMultiMonitorOfferMsg, MultiMonitorOfferWithheld> {
+    build_offer_for_count(config, displays.len())
+}
+
+/// [`build_offer_with_reason`] for `display_count` displays, before they are
+/// read: a Mac whose displays are asleep offers from the displays online,
+/// and reads them once the account is proved (#712 R5-24).
+///
+/// # Errors
+///
+/// Why the offer is withheld.
+pub fn build_offer_for_count(
+    config: &MacOsMultiMonitorConfig,
+    display_count: usize,
+) -> Result<AuthMultiMonitorOfferMsg, MultiMonitorOfferWithheld> {
     if !config.advertise_enabled {
         return Err(MultiMonitorOfferWithheld::OperatorDisabled);
     }
@@ -246,7 +323,7 @@ pub fn build_offer_with_reason(
             operator_enabled: config.advertise_enabled,
             inventory_available: may_advertise_multi_monitor(
                 config,
-                displays.len(),
+                display_count,
                 CAN_CAPTURE_MULTIPLE_DISPLAYS,
                 REGION_INPUT_ROUTING_AVAILABLE,
                 true,
@@ -284,6 +361,7 @@ pub fn admit_virtual_request(
     monitor_fps: &dyn Fn(&str) -> u32,
     pq_requested: bool,
     force_sdr_panel: bool,
+    desk: arcen_session::console_session::attached_desk::DeskDisplays,
 ) -> Result<Option<(MacOsMultiMonitorPlan, MacOsVirtualDisplays)>, MacOsMultiMonitorError> {
     let Some(request) = request else {
         return Ok(None);
@@ -293,9 +371,87 @@ pub fn admit_virtual_request(
     };
     let carrier = validate_request(offer, request)?;
     let specs = planned_virtual_specs(request, monitor_fps, pq_requested, force_sdr_panel)?;
-    let (lease, displays) = create_virtual_displays(&specs)?;
+    let before = crate::display_truth::RestoreCheck::capture();
+    let (specs, (lease, displays)) = match create_virtual_displays(&specs, desk) {
+        Ok(created) => (specs, created),
+        Err(exact) => {
+            let Some(alternative) = alternative_after_failed_exact(&exact, &specs) else {
+                return Err(exact);
+            };
+            // The failed set's owner has exited; only a desktop proved back
+            // as it was may be asked for a second set (ADR 0009, amendment
+            // 2026-12-06, 3).
+            match before.map(crate::display_truth::RestoreCheck::verify) {
+                Some(Ok(())) => {}
+                Some(Err(rollback)) => {
+                    tracing::warn!(
+                        target: arcen_telemetry::names::target::MEDIA,
+                        %exact,
+                        %rollback,
+                        "Match My Layout refused: the failed displays were not proved gone, so no smaller layout is tried"
+                    );
+                    return Err(exact);
+                }
+                None => return Err(exact),
+            }
+            tracing::warn!(
+                target: arcen_telemetry::names::target::MEDIA,
+                %exact,
+                requested = specs.len(),
+                shown = alternative.len(),
+                "Match My Layout could not be served whole; serving the closest fit, which the Deck names"
+            );
+            let created = create_virtual_displays(&alternative, desk).map_err(|again| {
+                MacOsMultiMonitorError::Arrangement(format!(
+                    "{exact}; the closest fit of {} display(s) failed too: {again}",
+                    alternative.len()
+                ))
+            })?;
+            (alternative, created)
+        }
+    };
     let plan = plan_from_virtual_displays(&specs, &displays, offer, carrier, video, codec)?;
     Ok(Some((plan, lease)))
+}
+
+/// The one smaller set of displays to try after the exact set could not be
+/// created (ADR 0009, amendment 2026-12-06): the shared closest fit
+/// ([`arcen_outputs::closest_fit::closest_fit`]) without the display
+/// `WindowServer` refused when the failure names one, else the Deck's
+/// primary alone, since an unattributed creation or arrangement failure
+/// says nothing about which display caused it. `None` when no smaller set
+/// may be tried: a failure that is not the displays' (a request, a
+/// placement), an HDR proof that failed (never fitted), a failure on the
+/// primary, or a layout of one display.
+fn alternative_after_failed_exact(
+    exact: &MacOsMultiMonitorError,
+    specs: &[PlannedVirtualMonitor],
+) -> Option<Vec<PlannedVirtualMonitor>> {
+    if specs.len() < 2 {
+        return None;
+    }
+    // `planned_virtual_specs` puts the primary first (`RosterOrder::PrimaryFirst`).
+    let refused = match exact {
+        MacOsMultiMonitorError::VirtualDisplay {
+            client_display_id, ..
+        } => Some(specs.iter().position(|spec| {
+            spec.requested_wire.client_display_id.as_str() == client_display_id
+        })?),
+        MacOsMultiMonitorError::Arrangement(_) => None,
+        _ => return None,
+    };
+    let pairs =
+        arcen_outputs::closest_fit::closest_fit(specs.len(), 0, specs.len(), |monitor, _| {
+            refused.map_or(monitor == 0, |refused| monitor != refused)
+        })?;
+    let mut shown: Vec<usize> = pairs.iter().map(|pair| pair.monitor).collect();
+    shown.sort_unstable();
+    Some(
+        shown
+            .into_iter()
+            .map(|index| specs[index].clone())
+            .collect(),
+    )
 }
 
 /// Serves a Match My Layout request on `main`, the session's own display,
@@ -326,7 +482,7 @@ pub fn admit_on_existing_display(
     };
     let carrier = validate_request(offer, request)?;
     let mut specs = planned_virtual_specs(request, monitor_fps, false, true)?;
-    // The primary comes first (`ordered_requested_monitors`).
+    // The primary comes first (`RosterOrder::PrimaryFirst`).
     specs.truncate(1);
     let width = u32::try_from(main.pixel_width)
         .map_err(|_| MacOsMultiMonitorError::CoordinateOverflow("display width"))?;
@@ -337,21 +493,36 @@ pub fn admit_on_existing_display(
         spec.requested_wire.height_px = height;
         spec.layout_rect = arcen_media::LayoutRect::new(0, 0, width, height)?;
     }
-    plan_from_virtual_displays(&specs, &[main], offer, carrier, video, codec).map(Some)
+    plan_from_displays(
+        &specs,
+        &[main],
+        offer,
+        carrier,
+        video,
+        codec,
+        TopologyBackendKindMsg::PhysicalOutputs,
+    )
+    .map(Some)
 }
 
+/// The shared negotiation against the offer this handshake sent
+/// ([`arcen_media::negotiate_regions`]), before any display is created or
+/// planned. The virtual displays keep this Pier's own primary-first order.
 fn validate_request(
     offer: &AuthMultiMonitorOfferMsg,
     request: &AuthMultiMonitorRequestMsg,
 ) -> Result<MultiMonitorCarrierMsg, MacOsMultiMonitorError> {
-    let advertised =
-        AdvertisedMultiMonitorOffer::from_offer(offer).map_err(MacOsMultiMonitorError::Offer)?;
-    advertised
-        .validate_request(request)
-        .map_err(MacOsMultiMonitorError::Offer)?;
-    advertised
-        .select_carrier(request, &OFFERED_CARRIERS)
-        .map_err(MacOsMultiMonitorError::Offer)
+    arcen_media::negotiate_regions(offer, request, &OFFERED_CARRIERS)
+        .map(|negotiated| *negotiated.carrier())
+        .map_err(|failure| match failure {
+            arcen_media::NegotiationFailure::Offer(error)
+            | arcen_media::NegotiationFailure::Carrier(error) => {
+                MacOsMultiMonitorError::Offer(error)
+            }
+            arcen_media::NegotiationFailure::Request(error) => {
+                MacOsMultiMonitorError::InvalidMedia(error)
+            }
+        })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -360,6 +531,9 @@ struct PlannedVirtualMonitor {
     requested_monitor: arcen_media::RequestedMonitor,
     session_monitor_id: arcen_media::SessionMonitorId,
     layout_rect: arcen_media::LayoutRect,
+    /// The Deck monitor's own logical rectangle, in its points: kept for
+    /// what it was asked, not where its display is placed.
+    #[cfg_attr(not(test), allow(dead_code))]
     raw_layout_rect: arcen_media::LayoutRect,
     panel: crate::virtual_display::VirtualPanel,
     identity: crate::virtual_display::PanelIdentity,
@@ -367,6 +541,7 @@ struct PlannedVirtualMonitor {
     fps: u32,
 }
 
+#[cfg(test)]
 impl PlannedVirtualMonitor {
     const fn raw_x(&self) -> i32 {
         self.raw_layout_rect.x
@@ -384,72 +559,53 @@ fn planned_virtual_specs(
     force_sdr_panel: bool,
 ) -> Result<Vec<PlannedVirtualMonitor>, MacOsMultiMonitorError> {
     let display_set = NEXT_VIRTUAL_DISPLAY_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let requested = ordered_requested_monitors(request);
-    let requested_monitors = requested
-        .iter()
-        .map(|monitor| {
-            arcen_media::RequestedMonitor::try_from(*monitor)
-                .map_err(MacOsMultiMonitorError::InvalidMedia)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let placed = arcen_media::place_monitors(
-        &requested_monitors,
-        0,
-        arcen_media::TransformConvention::AlreadyCompositorOriented,
-        arcen_media::OriginPolicy::PreserveSigned,
+    let wire = request.requested_topology().monitors();
+    let requested = arcen_media::RequestedMonitorTopology::try_from(request.requested_topology())
+        .map_err(MacOsMultiMonitorError::InvalidMedia)?;
+    // The Deck's primary first, numbered in that order; signed pixel places
+    // walked from it, and each monitor's own logical origin for the child.
+    let geometry = arcen_outputs::virtual_topology::place_virtual_roster(
+        &requested,
+        arcen_outputs::virtual_topology::RosterOrder::PrimaryFirst,
     )?;
-    let raw_placed = requested_monitors
-        .iter()
-        .map(|monitor| monitor.logical_arrangement_rect())
-        .collect::<Result<Vec<_>, _>>()?;
-    requested
-        .iter()
-        .zip(requested_monitors)
-        .zip(placed.rects())
-        .zip(&raw_placed)
-        .enumerate()
-        .map(
-            |(index, (((requested_wire, requested_monitor), rect), raw_rect))| {
-                if !SUPPORTED_ROTATIONS.contains(&requested_wire.rotation) {
-                    return Err(MacOsMultiMonitorError::UnsupportedRotation {
-                        client_display_id: requested_wire.client_display_id.as_str().to_owned(),
-                        rotation: requested_wire.rotation,
-                    });
-                }
-                let session_monitor_id = arcen_media::SessionMonitorId::new(
-                    u16::try_from(index + 1)
-                        .map_err(|_| MacOsMultiMonitorError::CoordinateOverflow("monitor id"))?,
-                )?;
-                let panel = virtual_panel_for(pq_requested, force_sdr_panel, requested_wire);
-                let fps = monitor_fps(requested_wire.client_display_id.as_str()).max(1);
-                Ok(PlannedVirtualMonitor {
-                    requested_wire: (*requested_wire).clone(),
-                    requested_monitor,
-                    session_monitor_id,
-                    layout_rect: *rect,
-                    raw_layout_rect: *raw_rect,
-                    panel,
-                    identity: panel_identity(requested_wire, display_set),
-                    refresh_hz: arranged_refresh_hz(fps, requested_wire.refresh_hz),
+    geometry
+        .rows
+        .into_iter()
+        .map(|row| {
+            let (Some(requested_wire), Some(requested_monitor)) = (
+                wire.get(row.roster_index),
+                requested.monitors().get(row.roster_index),
+            ) else {
+                return Err(MacOsMultiMonitorError::Arrangement(format!(
+                    "placed monitor {} is not in the request",
+                    row.roster_index
+                )));
+            };
+            if !SUPPORTED_ROTATIONS.contains(&requested_wire.rotation) {
+                return Err(MacOsMultiMonitorError::UnsupportedRotation {
+                    client_display_id: requested_wire.client_display_id.as_str().to_owned(),
+                    rotation: requested_wire.rotation,
+                });
+            }
+            let panel = virtual_panel_for(pq_requested, force_sdr_panel, requested_wire);
+            let fps = monitor_fps(requested_wire.client_display_id.as_str()).max(1);
+            Ok(PlannedVirtualMonitor {
+                requested_wire: requested_wire.clone(),
+                requested_monitor: requested_monitor.clone(),
+                session_monitor_id: row.session_monitor_id,
+                layout_rect: row.signed_rect,
+                raw_layout_rect: row.logical_rect,
+                panel,
+                identity: panel_identity(requested_wire, display_set),
+                refresh_hz: arcen_outputs::virtual_topology::arranged_hz(
                     fps,
-                })
-            },
-        )
+                    Some(requested_wire.refresh_hz),
+                    crate::session::ARRANGED_CADENCE,
+                ),
+                fps,
+            })
+        })
         .collect()
-}
-
-fn ordered_requested_monitors(
-    request: &AuthMultiMonitorRequestMsg,
-) -> Vec<&RequestedMonitorDescriptorMsg> {
-    let topology = request.requested_topology();
-    let mut ordered = Vec::with_capacity(topology.monitors().len());
-    ordered.push(topology.primary());
-    for monitor in topology.monitors() {
-        if monitor.client_display_id != topology.primary().client_display_id {
-            ordered.push(monitor);
-        }
-    }
-    ordered
 }
 
 fn virtual_panel_for(
@@ -482,45 +638,30 @@ fn panel_identity(
     monitor: &RequestedMonitorDescriptorMsg,
     display_set: u32,
 ) -> crate::virtual_display::PanelIdentity {
-    let size_mm = arcen_outputs::edid::physical_size_mm(arcen_outputs::edid::EdidRequest {
-        width: monitor.width_px,
-        height: monitor.height_px,
-        refresh_hz: monitor.refresh_hz,
-        width_mm: monitor.width_mm,
-        height_mm: monitor.height_mm,
-        scale: monitor.scale,
-        product_id: 0,
-        serial: 0,
-        color: monitor
-            .color
-            .as_ref()
-            .map(arcen_media::display_color::DisplayColor::from_msg),
-    });
-    crate::virtual_display::PanelIdentity {
-        size_mm,
-        name: if monitor.name.trim().is_empty() {
-            "Deck display".to_owned()
-        } else {
-            monitor.name.trim().to_owned()
+    let facts = arcen_outputs::virtual_topology::panel_facts(
+        arcen_outputs::virtual_topology::PanelInput {
+            name: &monitor.name,
+            width_mm: monitor.width_mm,
+            height_mm: monitor.height_mm,
+            scale: monitor.scale,
+            color: monitor
+                .color
+                .as_ref()
+                .map(arcen_media::display_color::DisplayColor::from_msg),
         },
-        color: monitor
-            .color
-            .as_ref()
-            .map(arcen_media::display_color::DisplayColor::from_msg),
+        (monitor.width_px, monitor.height_px),
+    );
+    crate::virtual_display::PanelIdentity {
+        size_mm: facts.size_mm,
+        name: facts.name,
+        color: facts.color,
         serial: virtual_serial(&monitor.client_display_id, display_set),
     }
 }
 
-fn arranged_refresh_hz(fps: u32, requested: u32) -> u32 {
-    const MIN_HZ: u32 = 60;
-    const MAX_HZ: u32 = 120;
-    requested
-        .max(fps.max(1).saturating_mul(2))
-        .clamp(MIN_HZ, MAX_HZ)
-}
-
 fn create_virtual_displays(
     specs: &[PlannedVirtualMonitor],
+    desk: arcen_session::console_session::attached_desk::DeskDisplays,
 ) -> Result<(MacOsVirtualDisplays, Vec<DisplaySnapshot>), MacOsMultiMonitorError> {
     let requests = specs
         .iter()
@@ -532,36 +673,85 @@ fn create_virtual_displays(
             size_mm: spec.identity.size_mm,
             name: spec.identity.name.clone(),
             serial: spec.identity.serial,
-            x: spec.raw_x(),
-            y: spec.raw_y(),
+            // The places the hello publishes: the displays are made at 1x
+            // (no HiDPI backing), so their points are their pixels and the
+            // walked pixel places are an arrangement WindowServer can keep
+            // as asked. A Deck monitor's own logical origin, in its own
+            // points, would overlap a scaled neighbour.
+            x: spec.layout_rect.x,
+            y: spec.layout_rect.y,
         })
         .collect::<Vec<_>>();
     let (child, child_displays) = crate::virtual_display::VirtualDisplayChild::start(&requests)
-        .map_err(|error| {
+        .map_err(|failure| {
             tracing::warn!(
                 target: arcen_telemetry::names::target::MEDIA,
-                %error,
+                %failure,
                 "virtual display child failed"
             );
-            MacOsMultiMonitorError::Arrangement(error)
+            child_failure_error(failure, specs)
         })?;
-    let mut displays = specs
-        .iter()
-        .zip(&child_displays)
-        .map(|(spec, display)| DisplaySnapshot {
-            display_id: display.display_id,
-            pixel_width: usize::try_from(spec.requested_wire.width_px).unwrap_or(0),
-            pixel_height: usize::try_from(spec.requested_wire.height_px).unwrap_or(0),
-            origin_x: f64::from(spec.raw_x()),
-            origin_y: f64::from(spec.raw_y()),
-        })
-        .collect::<Vec<_>>();
+    let mut displays = join_child_displays(specs, &child_displays)?;
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    for (spec, display) in specs.iter().zip(&mut displays) {
-        if let Some((x, y, _width, _height)) = crate::displays::point_bounds(display.display_id) {
-            display.origin_x = x;
-            display.origin_y = y;
+    // A saved mirror set WindowServer applied after the child's own check
+    // (#842): taken out again before the layout is proved, or refused by
+    // name instead of as a layout not read back as planned.
+    for display in &displays {
+        crate::display_mirror::keep_extended(display.display_id)
+            .map_err(MacOsMultiMonitorError::DisplayMirrored)?;
+    }
+    // The Deck's primary becomes the main display and the desk's displays
+    // mirror it (#843, shared `attached_desk`): only planned here, and
+    // arranged once the attachment is recorded (shared `ATTACH_STEPS`).
+    let desk_arrangement = specs
+        .iter()
+        .zip(&displays)
+        .find(|(spec, _)| spec.requested_wire.is_primary)
+        .and_then(|(_, primary)| {
+            let session = displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>();
+            crate::attached_desk::DeskArrangement::apply(desk, primary.display_id, &session)
+                .unwrap_or_else(|reason| {
+                    tracing::error!(
+                        target: arcen_telemetry::names::target::MEDIA,
+                        %reason,
+                        desk = desk.token(),
+                        "the Deck's primary display could not be made the main display; the desk \
+                         was put back as it was"
+                    );
+                    None
+                })
+        });
+    // The desk is not arranged before the hello, so the proof claims no
+    // main display; the arrangement's own read-back proves it (A1-03).
+    let claims_main = false;
+    let deadline = std::time::Instant::now() + LAYOUT_PROOF_DEADLINE;
+    loop {
+        let readings = displays
+            .iter()
+            .map(|display| OwnedReading::read(display.display_id))
+            .collect::<Vec<_>>();
+        match prove_owned_layout(specs, &mut displays, &readings, claims_main) {
+            Ok(()) => break,
+            Err(reason) if std::time::Instant::now() < deadline => {
+                let _ = reason;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::MEDIA,
+                    %reason,
+                    "Match My Layout refused: the displays were not read back as planned"
+                );
+                return Err(MacOsMultiMonitorError::Arrangement(format!(
+                    "the virtual displays were not read back as planned: {reason}"
+                )));
+            }
         }
+    }
+    for (spec, display) in specs.iter().zip(&displays) {
         if spec.panel == crate::virtual_display::VirtualPanel::Hdr
             && !crate::displays::potential_headroom(display.display_id)
                 .is_some_and(|headroom| headroom > 1.0)
@@ -574,11 +764,306 @@ fn create_virtual_displays(
     }
     Ok((
         MacOsVirtualDisplays {
+            desk: desk_arrangement,
             _child: child,
             len: displays.len(),
         },
         displays,
     ))
+}
+
+/// How long after the settle the displays may take to read back as planned.
+const LAYOUT_PROOF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What `CoreGraphics` reports for one display the session owns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OwnedReading {
+    display_id: u32,
+    /// Its place and extent in points, when it is active.
+    point_bounds: Option<(f64, f64, f64, f64)>,
+    /// Its current mode's pixel size.
+    mode_pixels: Option<(u32, u32)>,
+    /// Whether it is the main display.
+    main: bool,
+}
+
+impl OwnedReading {
+    fn read(display_id: u32) -> Self {
+        Self {
+            display_id,
+            point_bounds: crate::displays::point_bounds(display_id),
+            mode_pixels: crate::display_truth::mode_pixels(display_id),
+            main: crate::attached_desk::is_main(display_id),
+        }
+    }
+}
+
+/// A point coordinate that is a whole number, as a placement on 1x displays
+/// is; anything else cannot be compared with a pixel place.
+#[allow(clippy::cast_possible_truncation)] // bounded to ±1e12 before the cast
+fn whole_points(value: f64) -> Option<i64> {
+    let rounded = value.round();
+    ((value - rounded).abs() < 1e-6 && rounded.abs() < 1e12).then_some(rounded as i64)
+}
+
+/// Each owned display's current mode is its planned pixel size. Logged
+/// only, never refused (#920): macOS gives a process no mode for a display
+/// that came online after it started, so the long-running agent never
+/// reads one for the displays it makes. The 1x bounds prove the size.
+fn prove_modes(
+    specs: &[PlannedVirtualMonitor],
+    displays: &[DisplaySnapshot],
+    readings: &[OwnedReading],
+    named: &dyn Fn(u32) -> String,
+) -> Result<(), String> {
+    for (spec, display) in specs.iter().zip(displays.iter()) {
+        let wanted = (spec.requested_wire.width_px, spec.requested_wire.height_px);
+        let shown = readings
+            .iter()
+            .find(|reading| reading.display_id == display.display_id)
+            .and_then(|reading| reading.mode_pixels);
+        if shown != Some(wanted) {
+            return Err(match shown {
+                Some((width, height)) => format!(
+                    "{} shows a {width}x{height} mode instead of {}x{}",
+                    named(display.display_id),
+                    wanted.0,
+                    wanted.1
+                ),
+                None => format!("{} has no current mode", named(display.display_id)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A difference from the plan, worded for the refusal.
+fn difference_text(
+    difference: &arcen_outputs::applied_topology::TopologyDifference<u32>,
+    named: &dyn Fn(u32) -> String,
+) -> String {
+    use arcen_outputs::applied_topology::TopologyDifference;
+    match difference {
+        TopologyDifference::Duplicate(id) => format!("{} was read twice", named(*id)),
+        TopologyDifference::Unexpected(id) => {
+            format!("{} is not one of the session's", named(*id))
+        }
+        TopologyDifference::Missing(id) => format!("{} was not read back", named(*id)),
+        TopologyDifference::Placement {
+            key,
+            expected,
+            observed,
+        } => format!(
+            "{} is {}x{} at {},{} from the primary instead of {}x{} at {},{}",
+            named(*key),
+            observed.width,
+            observed.height,
+            observed.x,
+            observed.y,
+            expected.width,
+            expected.height,
+            expected.x,
+            expected.y
+        ),
+        TopologyDifference::Primary { key, expected, .. } => {
+            if *expected {
+                format!("{} is not the main display", named(*key))
+            } else {
+                format!(
+                    "{} is the main display instead of the Deck's primary",
+                    named(*key)
+                )
+            }
+        }
+        TopologyDifference::Unproven { key: Some(id), .. } => {
+            format!("{}'s place could not be read", named(*id))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// Whether the displays the session owns are where the hello will say they
+/// are, read back from `CoreGraphics` (#629): each owned display active, at
+/// its planned extent in points (the displays are 1x; its current mode is
+/// only logged, #920), and placed relative to the Deck's primary exactly as
+/// planned.
+/// The plan is the shared comparison's
+/// ([`arcen_outputs::applied_topology::compare_applied_topology`]), keyed by
+/// the display ids the child returned, in points with the primary's measured
+/// origin as the one common translation; the displays are 1x, so a planned
+/// pixel place is a point place. Displays the session does not own (the
+/// Mac's own) are outside this reading. With `claims_main` (the desk was
+/// arranged around the Deck, #843) the Deck's primary must be the main
+/// display and no other owned display may be. On proof the snapshots take
+/// the measured absolute origins, which input and capture use.
+fn prove_owned_layout(
+    specs: &[PlannedVirtualMonitor],
+    displays: &mut [DisplaySnapshot],
+    readings: &[OwnedReading],
+    claims_main: bool,
+) -> Result<(), String> {
+    use arcen_outputs::applied_topology::{
+        BoundsRule, DisplayPoints, Expect, Fact, ObservedRow, ObservedTopology, Placement,
+        PlannedRow, PlannedTopology, RosterOrder, compare_applied_topology,
+    };
+    let named = |display_id: u32| {
+        specs
+            .iter()
+            .zip(displays.iter())
+            .find(|(_, display)| display.display_id == display_id)
+            .map_or_else(
+                || format!("display {display_id}"),
+                |(spec, _)| {
+                    format!(
+                        "display {display_id} ({})",
+                        spec.requested_wire.client_display_id.as_str()
+                    )
+                },
+            )
+    };
+    if let Err(reason) = prove_modes(specs, displays, readings, &named) {
+        tracing::debug!(
+            target: arcen_telemetry::names::target::MEDIA,
+            %reason,
+            "virtual display mode not read back; not refused, the bounds decide"
+        );
+    }
+    let expected = PlannedTopology::<u32, DisplayPoints>::new(
+        specs
+            .iter()
+            .zip(displays.iter())
+            .map(|(spec, display)| PlannedRow {
+                key: display.display_id,
+                placement: Expect::Equal(Placement {
+                    x: spec.layout_rect.x,
+                    y: spec.layout_rect.y,
+                    width: spec.requested_wire.width_px,
+                    height: spec.requested_wire.height_px,
+                }),
+                rotation: Expect::NotClaimed,
+                primary: if claims_main {
+                    Expect::Equal(spec.requested_wire.is_primary)
+                } else {
+                    Expect::NotClaimed
+                },
+            })
+            .collect(),
+        RosterOrder::ByKey,
+        BoundsRule::NotClaimed,
+    )
+    .map_err(|error| error.to_string())?;
+    let primary_index = specs
+        .iter()
+        .position(|spec| spec.requested_wire.is_primary)
+        .ok_or_else(|| "no planned primary".to_owned())?;
+    let primary_origin = readings
+        .iter()
+        .find(|reading| reading.display_id == displays[primary_index].display_id)
+        .and_then(|reading| reading.point_bounds)
+        .and_then(|(x, y, _, _)| Some((whole_points(x)?, whole_points(y)?)));
+    let planned_primary = (
+        i64::from(specs[primary_index].layout_rect.x),
+        i64::from(specs[primary_index].layout_rect.y),
+    );
+    let placed = |reading: &OwnedReading| -> Option<Placement> {
+        let (origin_x, origin_y) = primary_origin?;
+        let (x, y, width, height) = reading.point_bounds?;
+        Some(Placement {
+            x: i32::try_from(whole_points(x)? - origin_x + planned_primary.0).ok()?,
+            y: i32::try_from(whole_points(y)? - origin_y + planned_primary.1).ok()?,
+            width: u32::try_from(whole_points(width)?).ok()?,
+            height: u32::try_from(whole_points(height)?).ok()?,
+        })
+    };
+    let observed = ObservedTopology::<u32, DisplayPoints>::new(
+        readings
+            .iter()
+            .map(|reading| ObservedRow {
+                key: reading.display_id,
+                placement: placed(reading).map_or(Fact::Unreadable, Fact::Known),
+                rotation: Fact::Unreadable,
+                primary: Fact::Known(reading.main),
+            })
+            .collect(),
+        Fact::Unreadable,
+    );
+    if let Err(diff) = compare_applied_topology(&expected, &observed) {
+        return Err(difference_text(diff.first(), &named));
+    }
+    for display in displays.iter_mut() {
+        if let Some((x, y, _, _)) = readings
+            .iter()
+            .find(|reading| reading.display_id == display.display_id)
+            .and_then(|reading| reading.point_bounds)
+        {
+            display.origin_x = x;
+            display.origin_y = y;
+        }
+    }
+    Ok(())
+}
+
+/// The child's displays joined to the requests they answer, in request
+/// order: exactly one display per request and no display twice, or the set
+/// is refused before any region or hello is built from it. A healthy child
+/// answers each request in order; this guards a faulty reply.
+fn join_child_displays(
+    specs: &[PlannedVirtualMonitor],
+    child_displays: &[crate::virtual_display::VirtualDisplayChildSnapshot],
+) -> Result<Vec<DisplaySnapshot>, MacOsMultiMonitorError> {
+    if child_displays.len() != specs.len() {
+        return Err(MacOsMultiMonitorError::Arrangement(format!(
+            "the virtual display child returned {} display(s) for {} request(s)",
+            child_displays.len(),
+            specs.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(child_displays.len());
+    if let Some(repeated) = child_displays
+        .iter()
+        .find(|display| !seen.insert(display.display_id))
+    {
+        return Err(MacOsMultiMonitorError::Arrangement(format!(
+            "the virtual display child returned display {} for two requests",
+            repeated.display_id
+        )));
+    }
+    specs
+        .iter()
+        .zip(child_displays)
+        .map(|(spec, display)| {
+            Ok(DisplaySnapshot {
+                display_id: display.display_id,
+                pixel_width: usize::try_from(spec.requested_wire.width_px)
+                    .map_err(|_| MacOsMultiMonitorError::CoordinateOverflow("display width"))?,
+                pixel_height: usize::try_from(spec.requested_wire.height_px)
+                    .map_err(|_| MacOsMultiMonitorError::CoordinateOverflow("display height"))?,
+                origin_x: f64::from(spec.layout_rect.x),
+                origin_y: f64::from(spec.layout_rect.y),
+            })
+        })
+        .collect()
+}
+
+/// The child's failure as this Pier's error: a display that stayed another
+/// display's mirror (#842), refused and never fitted; the display
+/// `WindowServer` refused, named by the Deck display its request was for
+/// (the child is sent one request per spec, in spec order); or a failure of
+/// the set.
+fn child_failure_error(
+    failure: crate::virtual_display::VirtualDisplayChildFailure,
+    specs: &[PlannedVirtualMonitor],
+) -> MacOsMultiMonitorError {
+    if let Some(mirrored) = failure.mirrored {
+        return MacOsMultiMonitorError::DisplayMirrored(mirrored.into());
+    }
+    match failure.request.and_then(|index| specs.get(index)) {
+        Some(spec) => MacOsMultiMonitorError::VirtualDisplay {
+            client_display_id: spec.requested_wire.client_display_id.as_str().to_owned(),
+            detail: failure.detail,
+        },
+        None => MacOsMultiMonitorError::Arrangement(failure.to_string()),
+    }
 }
 
 #[derive(Debug)]
@@ -620,25 +1105,55 @@ fn plan_from_virtual_displays(
     video: arcen_media::session_plan::ResolvedVideoPlan,
     codec: crate::encode::EncoderCodec,
 ) -> Result<MacOsMultiMonitorPlan, MacOsMultiMonitorError> {
-    let raw_rects = specs
-        .iter()
-        .map(|spec| spec.layout_rect)
-        .collect::<Vec<_>>();
-    let raw_bounds = arcen_media::LayoutBounds::from_rects(&raw_rects)?;
-    let translation = raw_bounds.translation_to_origin();
+    plan_from_displays(
+        specs,
+        displays,
+        offer,
+        carrier,
+        video,
+        codec,
+        TopologyBackendKindMsg::VirtualOutputs,
+    )
+}
+
+/// The plan for `specs` laid on `displays`. `backend` is what the displays
+/// are: this session's own virtual displays, or the session's existing
+/// display at a lock screen, which is a physical output.
+fn plan_from_displays(
+    specs: &[PlannedVirtualMonitor],
+    displays: &[DisplaySnapshot],
+    offer: &AuthMultiMonitorOfferMsg,
+    carrier: MultiMonitorCarrierMsg,
+    video: arcen_media::session_plan::ResolvedVideoPlan,
+    codec: crate::encode::EncoderCodec,
+    backend: TopologyBackendKindMsg,
+) -> Result<MacOsMultiMonitorPlan, MacOsMultiMonitorError> {
+    if displays.len() != specs.len() {
+        return Err(MacOsMultiMonitorError::Arrangement(format!(
+            "{} display(s) for {} planned monitor(s)",
+            displays.len(),
+            specs.len()
+        )));
+    }
+    // The shown set's signed places translated so its desktop starts at
+    // (0, 0): the shared origin rule, applied to the set actually shown (a
+    // closest fit or a lock screen shows fewer than were placed).
+    let applied = arcen_media::apply_origin_policy(
+        specs.iter().map(|spec| spec.layout_rect).collect(),
+        arcen_outputs::virtual_topology::VIRTUAL_ORIGIN_POLICY,
+    )?;
     let monitors = specs
         .iter()
         .zip(displays)
-        .map(|(spec, display)| {
-            let x = checked_add_axis(spec.layout_rect.x, translation.dx, "monitor x")?;
-            let y = checked_add_axis(spec.layout_rect.y, translation.dy, "monitor y")?;
+        .zip(applied.rects())
+        .map(|((spec, display), applied)| {
             Ok(MacOsMonitorPlan {
                 display: *display,
                 client_display_id: spec.requested_wire.client_display_id.clone(),
                 requested_monitor: spec.requested_monitor.clone(),
                 session_monitor_id: spec.session_monitor_id,
-                x,
-                y,
+                x: applied.x,
+                y: applied.y,
                 width_px: spec.requested_wire.width_px,
                 height_px: spec.requested_wire.height_px,
                 refresh_hz: spec.refresh_hz,
@@ -661,6 +1176,7 @@ fn plan_from_virtual_displays(
         &monitors,
         &media_roster,
         video,
+        backend,
     )?;
     let bounds = desktop_bounds(&monitors)?;
     Ok(MacOsMultiMonitorPlan {
@@ -781,6 +1297,7 @@ fn server_capability(
     monitors: &[MacOsMonitorPlan],
     media_roster: &arcen_media::RegionMediaRoster,
     video: arcen_media::session_plan::ResolvedVideoPlan,
+    backend: TopologyBackendKindMsg,
 ) -> Result<ServerMultiMonitorMsg, MacOsMultiMonitorError> {
     let bounds = desktop_bounds(monitors)?;
     let descriptors = applied_descriptors(monitors, media_roster, video)?;
@@ -799,7 +1316,7 @@ fn server_capability(
         offer.max_monitors(),
         offer.supported_rotations().to_vec(),
         true,
-        TopologyBackendKindMsg::VirtualOutputs,
+        backend,
         OFFERED_CARRIERS.to_vec(),
         Some(applied),
     )?)
@@ -895,17 +1412,6 @@ fn region_sets(
         arcen_media::TransformConvention::AlreadyCompositorOriented,
         &placements,
     )?)
-}
-
-fn checked_add_axis(
-    axis: i32,
-    shift: i64,
-    context: &'static str,
-) -> Result<i32, MacOsMultiMonitorError> {
-    let value = i64::from(axis)
-        .checked_add(shift)
-        .ok_or(MacOsMultiMonitorError::CoordinateOverflow(context))?;
-    i32::try_from(value).map_err(|_| MacOsMultiMonitorError::CoordinateOverflow(context))
 }
 
 #[cfg(test)]
@@ -1042,6 +1548,382 @@ pub(crate) mod tests {
         assert_eq!(plan.desktop_height_px, 1962);
         assert_eq!((plan.monitors[0].x, plan.monitors[0].y), (1800, 0));
         assert_eq!((plan.monitors[1].x, plan.monitors[1].y), (0, 832));
+    }
+
+    /// A 2x Retina primary listed second, a 1x landscape monitor to its left
+    /// listed first, and a 1x quarter-turned portrait monitor to its right:
+    /// the placement, numbering and applied origins this Pier publishes for
+    /// mixed scales and a rotation (#632 regression guard).
+    fn mixed_scale_rotated_request() -> AuthMultiMonitorRequestMsg {
+        let mut left = requested_at("left", 1, false, -1920, 0, 1920, 1080);
+        left.name = "Left".to_owned();
+        let mut retina = requested_at("retina", 2, true, 0, 0, 2880, 1800);
+        retina.logical_width = 1440;
+        retina.logical_height = 900;
+        retina.scale = 2.0;
+        retina.refresh_hz = 120;
+        let mut portrait = requested_at("portrait", 3, false, 1440, -300, 1080, 1920);
+        portrait.rotation = RotationMsg::Degrees90;
+        request(vec![left, retina, portrait])
+    }
+
+    #[test]
+    fn mixed_scales_and_a_rotation_keep_their_places_numbers_and_applied_origins() {
+        let specs = planned_virtual_specs(&mixed_scale_rotated_request(), &|_| 60, false, false)
+            .expect("specs");
+        let rows = specs
+            .iter()
+            .map(|spec| {
+                (
+                    spec.requested_wire.client_display_id.as_str().to_owned(),
+                    spec.session_monitor_id.get(),
+                    spec.layout_rect,
+                    spec.raw_layout_rect,
+                    spec.refresh_hz,
+                )
+            })
+            .collect::<Vec<_>>();
+        let displays = specs
+            .iter()
+            .map(|spec| DisplaySnapshot {
+                display_id: u32::from(spec.session_monitor_id.get()),
+                pixel_width: spec.requested_wire.width_px as usize,
+                pixel_height: spec.requested_wire.height_px as usize,
+                origin_x: f64::from(spec.raw_x()),
+                origin_y: f64::from(spec.raw_y()),
+            })
+            .collect::<Vec<_>>();
+        let plan = plan_from_virtual_displays(
+            &specs,
+            &displays,
+            &offer(4),
+            MultiMonitorCarrierMsg::MuxedReliableStream,
+            arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+            crate::encode::EncoderCodec::Hevc,
+        )
+        .expect("plan");
+        let applied = plan
+            .monitors
+            .iter()
+            .map(|monitor| (monitor.session_monitor_id.get(), monitor.x, monitor.y))
+            .collect::<Vec<_>>();
+        let rect =
+            |x, y, width, height| arcen_media::LayoutRect::new(x, y, width, height).expect("rect");
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "retina".to_owned(),
+                    1,
+                    rect(0, 0, 2880, 1800),
+                    rect(0, 0, 1440, 900),
+                    120
+                ),
+                (
+                    "left".to_owned(),
+                    2,
+                    rect(-1920, 0, 1920, 1080),
+                    rect(-1920, 0, 1920, 1080),
+                    120
+                ),
+                (
+                    "portrait".to_owned(),
+                    3,
+                    rect(2880, -600, 1080, 1920),
+                    rect(1440, -300, 1080, 1920),
+                    120
+                ),
+            ],
+            "primary first, numbered in that order; pixel places walked from the \
+             2x primary, the child's logical origins kept apart"
+        );
+        assert_eq!(applied, vec![(1, 1920, 600), (2, 0, 600), (3, 4800, 0)]);
+        assert_eq!(
+            (plan.desktop_width_px, plan.desktop_height_px),
+            (5880, 2400)
+        );
+    }
+
+    fn child_display(display_id: u32) -> crate::virtual_display::VirtualDisplayChildSnapshot {
+        crate::virtual_display::VirtualDisplayChildSnapshot {
+            display_id,
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+        }
+    }
+
+    #[test]
+    fn the_child_reply_is_joined_one_display_per_request_or_refused() {
+        let specs = planned_virtual_specs(&two_request(), &|_| 60, false, false).expect("specs");
+        let joined =
+            join_child_displays(&specs, &[child_display(7), child_display(8)]).expect("joined");
+        assert_eq!(
+            joined
+                .iter()
+                .map(|display| (display.display_id, display.origin_x))
+                .collect::<Vec<_>>(),
+            [(7, 0.0), (8, 1920.0)],
+            "in request order, at the requested origins"
+        );
+        for (reply, expected) in [
+            (vec![child_display(7)], "1 display(s) for 2 request(s)"),
+            (
+                vec![child_display(7), child_display(8), child_display(9)],
+                "3 display(s) for 2 request(s)",
+            ),
+            (
+                vec![child_display(7), child_display(7)],
+                "display 7 for two requests",
+            ),
+        ] {
+            match join_child_displays(&specs, &reply) {
+                Err(MacOsMultiMonitorError::Arrangement(detail)) => {
+                    assert!(detail.contains(expected), "{detail}");
+                }
+                other => panic!("a faulty child reply must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_needs_one_display_per_planned_monitor() {
+        let specs = planned_virtual_specs(&two_request(), &|_| 60, false, false).expect("specs");
+        let one = [DisplaySnapshot {
+            display_id: 1,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            origin_x: 0.0,
+            origin_y: 0.0,
+        }];
+        assert!(matches!(
+            plan_from_virtual_displays(
+                &specs,
+                &one,
+                &offer(2),
+                MultiMonitorCarrierMsg::MuxedReliableStream,
+                arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+                crate::encode::EncoderCodec::Hevc,
+            ),
+            Err(MacOsMultiMonitorError::Arrangement(_))
+        ));
+    }
+
+    /// The displays the child returned for `specs` (ids 11, 12, ...) and
+    /// what `CoreGraphics` would read for each when it kept the plan,
+    /// translated as a group by `shift`.
+    fn owned_as_planned(
+        specs: &[PlannedVirtualMonitor],
+        shift: (f64, f64),
+    ) -> (Vec<DisplaySnapshot>, Vec<OwnedReading>) {
+        let displays = specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| DisplaySnapshot {
+                display_id: 11 + u32::try_from(index).expect("index"),
+                pixel_width: spec.requested_wire.width_px as usize,
+                pixel_height: spec.requested_wire.height_px as usize,
+                origin_x: f64::from(spec.layout_rect.x),
+                origin_y: f64::from(spec.layout_rect.y),
+            })
+            .collect::<Vec<_>>();
+        let readings = specs
+            .iter()
+            .zip(&displays)
+            .map(|(spec, display)| OwnedReading {
+                display_id: display.display_id,
+                point_bounds: Some((
+                    f64::from(spec.layout_rect.x) + shift.0,
+                    f64::from(spec.layout_rect.y) + shift.1,
+                    f64::from(spec.requested_wire.width_px),
+                    f64::from(spec.requested_wire.height_px),
+                )),
+                mode_pixels: Some((spec.requested_wire.width_px, spec.requested_wire.height_px)),
+                main: spec.requested_wire.is_primary,
+            })
+            .collect();
+        (displays, readings)
+    }
+
+    #[test]
+    fn a_layout_read_back_as_planned_is_proved_and_takes_the_measured_origins() {
+        let specs = planned_virtual_specs(&mixed_scale_rotated_request(), &|_| 60, false, false)
+            .expect("specs");
+        let (mut displays, readings) = owned_as_planned(&specs, (-2_880.0, 400.0));
+        assert_eq!(
+            prove_owned_layout(&specs, &mut displays, &readings, true),
+            Ok(()),
+            "a group moved as a whole by WindowServer keeps its arrangement"
+        );
+        assert_eq!(
+            displays
+                .iter()
+                .map(|display| (display.origin_x, display.origin_y))
+                .collect::<Vec<_>>(),
+            [(-2_880.0, 400.0), (-4_800.0, 400.0), (0.0, -200.0)],
+            "input and capture take the absolute places read back"
+        );
+    }
+
+    // #843: with the desk arranged around the Deck, a desk display left main
+    // (the field case: the Mac's own display kept the menu bar and Dock) is
+    // not the layout the hello would publish.
+    #[test]
+    fn an_arranged_desk_is_proved_only_with_the_decks_primary_as_main() {
+        let specs = planned_virtual_specs(&mixed_scale_rotated_request(), &|_| 60, false, false)
+            .expect("specs");
+        let (mut displays, mut readings) = owned_as_planned(&specs, (0.0, 0.0));
+        for reading in &mut readings {
+            reading.main = false;
+        }
+        let refused = prove_owned_layout(&specs, &mut displays, &readings, true)
+            .expect_err("the desk's display is main");
+        assert!(
+            refused.contains("(retina) is not the main display"),
+            "{refused}"
+        );
+        // Not arranged (the arrangement failed, or the desk is left alone):
+        // the main display is not claimed.
+        assert_eq!(
+            prove_owned_layout(&specs, &mut displays, &readings, false),
+            Ok(())
+        );
+        readings[1].main = true;
+        readings[0].main = true;
+        let refused = prove_owned_layout(&specs, &mut displays, &readings, true)
+            .expect_err("two main displays");
+        assert!(
+            refused.contains("(left) is the main display instead of the Deck's primary"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_wrong_fact_from_coregraphics_is_never_proved() {
+        let specs = planned_virtual_specs(&mixed_scale_rotated_request(), &|_| 60, false, false)
+            .expect("specs");
+        let refused = |change: &dyn Fn(&mut Vec<OwnedReading>)| {
+            let (mut displays, mut readings) = owned_as_planned(&specs, (0.0, 0.0));
+            change(&mut readings);
+            prove_owned_layout(&specs, &mut displays, &readings, true).expect_err("not as planned")
+        };
+        assert!(
+            refused(&|readings| {
+                if let Some(bounds) = readings[2].point_bounds.as_mut() {
+                    bounds.1 += 200.0;
+                }
+            })
+            .contains("(portrait) is 1080x1920 at 2880,-400 from the primary instead of 1080x1920 at 2880,-600"),
+            "one member moved on its own"
+        );
+        assert!(
+            refused(&|readings| {
+                if let Some(bounds) = readings[0].point_bounds.as_mut() {
+                    bounds.2 = 1_440.0;
+                    bounds.3 = 900.0;
+                }
+            })
+            .contains("(retina) is 1440x900"),
+            "a HiDPI extent is not the planned 1x display"
+        );
+        assert!(
+            refused(&|readings| readings[1].point_bounds = None)
+                .contains("(left)'s place could not be read")
+        );
+        assert!(
+            refused(&|readings| {
+                if let Some(bounds) = readings[1].point_bounds.as_mut() {
+                    bounds.0 += 0.5;
+                }
+            })
+            .contains("(left)'s place could not be read"),
+        );
+        assert!(refused(&|readings| readings[0].point_bounds = None).contains("could not be read"));
+        assert!(
+            refused(&|readings| {
+                readings.pop();
+            })
+            .contains("(portrait) was not read back")
+        );
+        assert!(
+            refused(&|readings| {
+                let twin = readings[1];
+                readings.push(twin);
+            })
+            .contains("(left) was read twice")
+        );
+    }
+
+    // #920: macOS gives the long-running agent no mode for a display that
+    // came online after it started; bounds read back as planned prove it.
+    #[test]
+    fn match_my_layout_takes_every_arranged_origin_or_none() {
+        let specs = planned_virtual_specs(
+            &request(vec![
+                requested_at("primary", 1, true, 0, 0, 1920, 1080),
+                requested_at("right", 2, false, 1920, 0, 1920, 1080),
+            ]),
+            &|_| 60,
+            false,
+            false,
+        )
+        .expect("specs");
+        // Before the arrangement, beside a desk display at 0..1920.
+        let displays = [(31, 1920.0), (32, 3840.0)].map(|(id, x)| DisplaySnapshot {
+            display_id: id,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            origin_x: x,
+            origin_y: 0.0,
+        });
+        let handshake = plan_from_virtual_displays(
+            &specs,
+            &displays,
+            &offer(2),
+            MultiMonitorCarrierMsg::MuxedReliableStream,
+            arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+            crate::encode::EncoderCodec::Hevc,
+        )
+        .expect("plan");
+        let centres = |plan: &MacOsMultiMonitorPlan| {
+            plan.monitors
+                .iter()
+                .map(|m| m.display.origin_x + 960.0)
+                .collect::<Vec<_>>()
+        };
+        // Arranged at 0 and 1920; the second place reads only the third time.
+        let reads = std::cell::Cell::new(0);
+        let arranged = |id: u32| {
+            if id == 31 {
+                return Some((0.0, 0.0, 1920.0, 1080.0));
+            }
+            reads.set(reads.get() + 1);
+            (reads.get() >= 3).then_some((1920.0, 0.0, 1920.0, 1080.0))
+        };
+        let mut plan = handshake.clone();
+        assert!(plan.take_arranged_origins(arranged));
+        assert_eq!(centres(&plan), [960.0, 2880.0]);
+        // A place that never reads takes none of them: the desk is given
+        // back to the places the handshake proved.
+        let mut plan = handshake.clone();
+        let unread = |id: u32| (id == 31).then_some((0.0, 0.0, 1920.0, 1080.0));
+        assert!(!plan.take_arranged_origins(unread));
+        assert_eq!(centres(&plan), [2880.0, 4800.0]);
+    }
+
+    #[test]
+    fn a_display_without_a_readable_mode_is_proved_by_its_bounds() {
+        let specs = planned_virtual_specs(&mixed_scale_rotated_request(), &|_| 60, false, false)
+            .expect("specs");
+        let (mut displays, mut readings) = owned_as_planned(&specs, (0.0, 0.0));
+        for reading in &mut readings {
+            reading.mode_pixels = None;
+        }
+        assert_eq!(
+            prove_owned_layout(&specs, &mut displays, &readings, true),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1207,6 +2089,10 @@ pub(crate) mod tests {
         .expect("plan");
         assert_eq!(plan.monitors[0].session_monitor_id.get(), 1);
         assert_eq!(plan.monitors[1].session_monitor_id.get(), 2);
+        assert_eq!(
+            plan.server_capability.topology_backend(),
+            TopologyBackendKindMsg::VirtualOutputs
+        );
         let applied = plan.server_capability.applied_topology().expect("applied");
         assert_eq!(applied.primary().session_monitor_id, 1);
         assert_eq!(plan.applied_regions.regions().len(), 2);
@@ -1214,6 +2100,171 @@ pub(crate) mod tests {
             assert_ne!(monitor.session_monitor_id, 0);
             assert_eq!(monitor.media_plan.stream_epoch, plan.generation.get());
         }
+    }
+
+    fn ids(specs: &[PlannedVirtualMonitor]) -> Vec<&str> {
+        specs
+            .iter()
+            .map(|spec| spec.requested_wire.client_display_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_display_that_never_came_online_is_the_one_left_out() {
+        let three = request(vec![
+            requested_at("left", 2, false, -1920, 0, 1920, 1080),
+            requested_at("primary", 1, true, 0, 0, 1920, 1080),
+            requested_at("right", 3, false, 1920, 0, 1920, 1080),
+        ]);
+        let specs = planned_virtual_specs(&three, &|_| 60, false, false).expect("specs");
+        // A display that never came online after arranging names the
+        // request it was created for: two of three are shown.
+        let snapshots =
+            [7_u32, 8, 9].map(
+                |display_id| crate::virtual_display::VirtualDisplayChildSnapshot {
+                    display_id,
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                },
+            );
+        let not_online = child_failure_error(
+            crate::virtual_display::arrangement_failure(
+                &crate::virtual_display::DisplayArrangementError::DisplayNotOnline {
+                    display_id: 8,
+                },
+                &snapshots,
+            ),
+            &specs,
+        );
+        assert_eq!(
+            alternative_after_failed_exact(&not_online, &specs)
+                .as_deref()
+                .map(ids),
+            Some(vec!["primary", "right"])
+        );
+        assert!(matches!(
+            child_failure_error(
+                crate::virtual_display::arrangement_failure(
+                    &crate::virtual_display::DisplayArrangementError::Begin { code: 1000 },
+                    &snapshots,
+                ),
+                &specs,
+            ),
+            MacOsMultiMonitorError::Arrangement(_)
+        ));
+    }
+
+    #[test]
+    fn a_failed_display_set_is_followed_by_one_smaller_set_only_when_the_failure_allows() {
+        let three = request(vec![
+            requested_at("left", 2, false, -1920, 0, 1920, 1080),
+            requested_at("primary", 1, true, 0, 0, 1920, 1080),
+            requested_at("right", 3, false, 1920, 0, 1920, 1080),
+        ]);
+        let specs = planned_virtual_specs(&three, &|_| 60, false, false).expect("specs");
+        let refused = |id: &str| MacOsMultiMonitorError::VirtualDisplay {
+            client_display_id: id.to_owned(),
+            detail: "mode rejected".to_owned(),
+        };
+        // The child names the request WindowServer refused; it becomes the
+        // Deck display it was for, and the rest is tried: two of three.
+        let named = child_failure_error(
+            crate::virtual_display::VirtualDisplayChildFailure {
+                request: Some(2),
+                detail: "mode rejected".to_owned(),
+                mirrored: None,
+            },
+            &specs,
+        );
+        assert!(matches!(
+            &named,
+            MacOsMultiMonitorError::VirtualDisplay { client_display_id, .. }
+                if client_display_id == "right"
+        ));
+        assert_eq!(
+            alternative_after_failed_exact(&named, &specs)
+                .as_deref()
+                .map(ids),
+            Some(vec!["primary", "left"])
+        );
+        // A failure of the set (arranging, the child itself) names none.
+        assert!(matches!(
+            child_failure_error(
+                crate::virtual_display::VirtualDisplayChildFailure {
+                    request: None,
+                    detail: "arrangement failed".to_owned(),
+                    mirrored: None,
+                },
+                &specs,
+            ),
+            MacOsMultiMonitorError::Arrangement(_)
+        ));
+        // A display the child found still mirrored (#842) is a refusal,
+        // never a creation failure a smaller layout leaves out.
+        let mirrored = child_failure_error(
+            crate::virtual_display::VirtualDisplayChildFailure {
+                request: Some(2),
+                detail: "display mirrored".to_owned(),
+                mirrored: Some(crate::virtual_display::ChildMirroredDisplay {
+                    display_id: 9,
+                    master: 1,
+                }),
+            },
+            &specs,
+        );
+        assert!(matches!(
+            &mirrored,
+            MacOsMultiMonitorError::DisplayMirrored(display)
+                if display.display_id == 9 && display.master == 1
+        ));
+        assert_eq!(alternative_after_failed_exact(&mirrored, &specs), None);
+        // WindowServer named the display it refused: the rest is tried.
+        assert_eq!(
+            alternative_after_failed_exact(&refused("left"), &specs)
+                .as_deref()
+                .map(ids),
+            Some(vec!["primary", "right"])
+        );
+        // An arrangement failure names none: the primary alone.
+        assert_eq!(
+            alternative_after_failed_exact(
+                &MacOsMultiMonitorError::Arrangement("arrangement failed".to_owned()),
+                &specs
+            )
+            .as_deref()
+            .map(ids),
+            Some(vec!["primary"])
+        );
+        // The primary refused, a failed HDR proof, or a request fault: no
+        // smaller set.
+        assert_eq!(
+            alternative_after_failed_exact(&refused("primary"), &specs),
+            None
+        );
+        assert_eq!(
+            alternative_after_failed_exact(
+                &MacOsMultiMonitorError::HdrNotProven {
+                    client_display_id: "right".to_owned(),
+                    display_id: 7,
+                },
+                &specs
+            ),
+            None
+        );
+        assert_eq!(
+            alternative_after_failed_exact(&MacOsMultiMonitorError::NotAdvertised, &specs),
+            None
+        );
+        // One display has no smaller set.
+        assert_eq!(
+            alternative_after_failed_exact(
+                &MacOsMultiMonitorError::Arrangement("arrangement failed".to_owned()),
+                &specs[..1]
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1251,6 +2302,12 @@ pub(crate) mod tests {
         let applied = plan.server_capability.applied_topology().expect("applied");
         assert_eq!(applied.monitors().len(), 1);
         assert_eq!(applied.primary().session_monitor_id, 1);
+        // #626: the session's own display is a physical output, not one of
+        // the Pier's virtual displays.
+        assert_eq!(
+            plan.server_capability.topology_backend(),
+            TopologyBackendKindMsg::PhysicalOutputs
+        );
         assert_eq!(plan.applied_regions.regions().len(), 1);
         // No request, no plan; a request without an offer is refused.
         assert!(
@@ -1288,6 +2345,7 @@ pub(crate) mod tests {
             &|_| 60,
             false,
             false,
+            arcen_session::console_session::attached_desk::DeskDisplays::LeaveAlone,
         )
         .expect_err("no offer");
         assert_eq!(error, MacOsMultiMonitorError::NotAdvertised);
@@ -1305,5 +2363,217 @@ pub(crate) mod tests {
                 .contains("could not create an exact virtual display")
         );
         assert!(error.to_string().contains("unsupported mode"));
+    }
+
+    const CROSS_PIER_BASELINE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/runtime/multi_monitor_outcomes.json"
+    ));
+
+    /// The facts a baseline case may state for this Pier.
+    const BASELINE_FACTS: [&str; 4] = ["operator_enabled", "operator_ceiling", "outputs", "locked"];
+
+    /// The variant path of a typed reason's `Debug` form without its fields:
+    /// `Offer(RequestedMonitorCountExceedsMax { .. })` is
+    /// `Offer(RequestedMonitorCountExceedsMax)`.
+    fn variant_path(debug: &str) -> String {
+        let name: String = debug
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        match debug[name.len()..].strip_prefix('(') {
+            Some(inner) if inner.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                format!("{name}({})", variant_path(inner))
+            }
+            _ => name,
+        }
+    }
+
+    fn baseline_rotation(degrees: &serde_json::Value) -> RotationMsg {
+        match degrees.as_u64().expect("rotation in degrees") {
+            0 => RotationMsg::Degrees0,
+            90 => RotationMsg::Degrees90,
+            180 => RotationMsg::Degrees180,
+            270 => RotationMsg::Degrees270,
+            other => panic!("rotation {other}"),
+        }
+    }
+
+    fn baseline_request(
+        baseline: &serde_json::Value,
+        case: &serde_json::Value,
+    ) -> Option<AuthMultiMonitorRequestMsg> {
+        let roster = baseline["rosters"][case["request"].as_str()?]
+            .as_array()
+            .expect("roster");
+        let monitors = roster
+            .iter()
+            .enumerate()
+            .map(|(index, monitor)| {
+                let coordinate =
+                    |key: &str| i32::try_from(monitor[key].as_i64().expect(key)).expect(key);
+                let extent =
+                    |key: &str| u32::try_from(monitor[key].as_u64().expect(key)).expect(key);
+                let (width, height) = (extent("w"), extent("h"));
+                RequestedMonitorDescriptorMsg {
+                    rotation: baseline_rotation(&monitor["rot"]),
+                    ..requested_at(
+                        monitor["id"].as_str().expect("id"),
+                        u32::try_from(index + 1).expect("index"),
+                        monitor["primary"].as_bool().expect("primary"),
+                        coordinate("x"),
+                        coordinate("y"),
+                        width,
+                        height,
+                    )
+                }
+            })
+            .collect();
+        let carriers = case.get("carriers").map_or_else(
+            || OFFERED_CARRIERS.to_vec(),
+            |carriers| serde_json::from_value(carriers.clone()).expect("carriers"),
+        );
+        Some(
+            AuthMultiMonitorRequestMsg::new(
+                arcen_protocol::messages::RequestedMonitorTopologyMsg::new(monitors)
+                    .expect("roster"),
+                carriers,
+            )
+            .expect("request"),
+        )
+    }
+
+    fn baseline_display(display_id: u32) -> DisplaySnapshot {
+        DisplaySnapshot {
+            display_id,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            origin_x: 0.0,
+            origin_y: 0.0,
+        }
+    }
+
+    /// What this Pier does with one baseline case, as its token.
+    ///
+    /// Admission runs the prefix both routes share
+    /// ([`admit_on_existing_display`]: no request, no offer, the offer's
+    /// validation); an admitted unlocked request is then numbered as the
+    /// virtual displays it creates ([`planned_virtual_specs`]), which needs
+    /// no display.
+    fn baseline_token(baseline: &serde_json::Value, case: &serde_json::Value) -> String {
+        let facts = &case["facts"];
+        if let Some(facts) = facts.as_object() {
+            for fact in facts.keys() {
+                assert!(
+                    BASELINE_FACTS.contains(&fact.as_str()),
+                    "{}: this Pier has no fact {fact}; mark its column n/a",
+                    case["name"]
+                );
+            }
+        }
+        // `advertise_with_config` builds the offer once per handshake from
+        // the policy and the display list; admission and the lock-screen
+        // route both take that same offer (`capabilities.multi_monitor_v1`).
+        let config = MacOsMultiMonitorConfig {
+            advertise_enabled: facts["operator_enabled"].as_bool().unwrap_or(true),
+            max_monitors: facts["operator_ceiling"]
+                .as_u64()
+                .map(|ceiling| u8::try_from(ceiling).expect("ceiling")),
+        };
+        let outputs = u32::try_from(facts["outputs"].as_u64().unwrap_or(4)).expect("outputs");
+        assert!(
+            outputs > 0,
+            "{}: an empty display list refuses the handshake; mark the column n/a",
+            case["name"]
+        );
+        let displays = (1..=outputs).map(baseline_display).collect::<Vec<_>>();
+        let offer = build_offer_with_reason(&config, &displays);
+        if case["phase"] == "preauth" {
+            return match offer {
+                Ok(offer) => {
+                    let rotations = match offer.supported_rotations() {
+                        rotations if rotations == RotationMsg::ALL => "all",
+                        [RotationMsg::Degrees0] => "upright",
+                        other => panic!("rotations {other:?}"),
+                    };
+                    format!("offer max={} rotations={rotations}", offer.max_monitors())
+                }
+                Err(withheld) => format!("withheld ({withheld:?})"),
+            };
+        }
+        let requested = baseline_request(baseline, case);
+        let admitted = match admit_on_existing_display(
+            offer.ok().as_ref(),
+            requested.as_ref(),
+            arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+            crate::encode::EncoderCodec::Hevc,
+            &|_| 60,
+            baseline_display(1),
+        ) {
+            Ok(None) => return "not_requested".to_owned(),
+            Err(error) => return format!("refused:{}", variant_path(&format!("{error:?}"))),
+            Ok(Some(plan)) => plan,
+        };
+        let ids = |ids: Vec<String>| ids.join(",");
+        if facts["locked"].as_bool().unwrap_or(false) {
+            return format!(
+                "primary_only ids={}",
+                ids(admitted
+                    .monitors
+                    .iter()
+                    .map(|monitor| format!(
+                        "{}={}",
+                        monitor.client_display_id.as_str(),
+                        monitor.session_monitor_id.get()
+                    ))
+                    .collect())
+            );
+        }
+        let specs =
+            planned_virtual_specs(requested.as_ref().expect("request"), &|_| 60, false, false)
+                .expect("specs");
+        format!(
+            "admitted ids={}",
+            ids(specs
+                .iter()
+                .map(|spec| format!(
+                    "{}={}",
+                    spec.requested_wire.client_display_id.as_str(),
+                    spec.session_monitor_id.get()
+                ))
+                .collect())
+        )
+    }
+
+    /// #626 step 1: what this Pier offers and admits for every case of the
+    /// cross-Pier baseline, which the Linux and Windows Piers run with their
+    /// own facts.
+    #[test]
+    fn match_my_layout_decisions_match_the_cross_pier_baseline() {
+        let baseline: serde_json::Value =
+            serde_json::from_str(CROSS_PIER_BASELINE).expect("baseline");
+        // `build_offer_with_reason` asks this Mac whether it can create
+        // virtual displays; every macOS the Pier runs on (14.2 or later) can.
+        assert!(
+            crate::virtual_display::VirtualDisplay::is_supported(),
+            "this Mac cannot create virtual displays"
+        );
+        let mut differences = Vec::new();
+        for case in baseline["cases"].as_array().expect("cases") {
+            let name = case["name"].as_str().expect("name");
+            let expected = case["expect"]["macos"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} has no macos column"));
+            if expected.starts_with("n/a: ") {
+                continue;
+            }
+            let observed = baseline_token(&baseline, case);
+            if observed != expected {
+                differences.push(format!(
+                    "{name}: expected {expected:?}, observed {observed:?}"
+                ));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
     }
 }

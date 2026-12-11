@@ -375,6 +375,29 @@ impl MicrophoneStats {
     fn increment(value: &mut u64, amount: u64) {
         *value = value.saturating_add(amount);
     }
+
+    /// The counters a driver-backed Pier's teardown summary reports, under
+    /// that record's names.
+    #[must_use]
+    pub const fn feeder_counters(&self) -> arcen_telemetry::microphone::MicrophoneFeederCounters {
+        arcen_telemetry::microphone::MicrophoneFeederCounters {
+            received_frames: self.received_frames,
+            received_bytes: self.received_bytes,
+            accepted_frames: self.accepted_frames,
+            duplicate_frames: self.duplicate_frames,
+            late_frames: self.late_frames,
+            wrong_generation_frames: self.wrong_generation_frames,
+            discontinuities: self.discontinuities,
+            rejected_discontinuities: self.rejected_discontinuities,
+            silence_frames: self.silence_frames,
+            underflow_frames: self.underflow_frames,
+            decoder_resets: self.decoder_resets,
+            decoder_errors: self.decoder_errors,
+            feeder_mailbox_drops: self.transport_backpressure_drops,
+            feeder_timeouts: self.backend_timeouts,
+            device_failures: self.backend_failures,
+        }
+    }
 }
 
 /// Session totals plus a resettable interval snapshot for rate-limited logging.
@@ -910,6 +933,18 @@ impl MicrophoneDecoder {
         }
     }
 
+    /// How this decoder would order `header`, without changing anything.
+    #[must_use]
+    pub fn classify(&self, header: MicrophoneHeader) -> MicrophoneFrameDecision {
+        self.jitter.classify(header)
+    }
+
+    /// The codec this decoder was negotiated for.
+    #[must_use]
+    pub const fn codec(&self) -> Option<AudioCodec> {
+        self.stream.codec
+    }
+
     #[must_use]
     pub const fn queued_frames(&self) -> usize {
         self.jitter.queued_frames()
@@ -1301,6 +1336,173 @@ mod tests {
         );
         assert_eq!(receiver.jitter.queued_frames(), 2);
         assert!(receiver.jitter.frames.iter().any(|frame| frame[0] != 0));
+    }
+
+    /// The two decoding receivers, so one trace pins both (#630).
+    trait PcmReceiver {
+        fn ingest(
+            &mut self,
+            header: MicrophoneHeader,
+            payload: &[u8],
+        ) -> Result<MicrophoneIngestOutcome, MicrophoneDecodeError>;
+        fn pop(
+            &mut self,
+            output: &mut [i16],
+        ) -> Result<MicrophoneFrameOutput, MicrophoneDecodeError>;
+        fn depth(&self) -> usize;
+    }
+
+    impl PcmReceiver for MicrophoneFrameReceiver {
+        fn ingest(
+            &mut self,
+            header: MicrophoneHeader,
+            payload: &[u8],
+        ) -> Result<MicrophoneIngestOutcome, MicrophoneDecodeError> {
+            self.ingest_pcm(header, payload)
+        }
+        fn pop(
+            &mut self,
+            output: &mut [i16],
+        ) -> Result<MicrophoneFrameOutput, MicrophoneDecodeError> {
+            self.pop_into(output)
+        }
+        fn depth(&self) -> usize {
+            self.queued_frames()
+        }
+    }
+
+    #[cfg(feature = "audio-opus")]
+    impl PcmReceiver for MicrophoneDecoder {
+        fn ingest(
+            &mut self,
+            header: MicrophoneHeader,
+            payload: &[u8],
+        ) -> Result<MicrophoneIngestOutcome, MicrophoneDecodeError> {
+            MicrophoneDecoder::ingest(self, header, payload)
+        }
+        fn pop(
+            &mut self,
+            output: &mut [i16],
+        ) -> Result<MicrophoneFrameOutput, MicrophoneDecodeError> {
+            self.pop_into(output)
+        }
+        fn depth(&self) -> usize {
+            self.queued_frames()
+        }
+    }
+
+    fn pcm_payload(value: i16) -> Vec<u8> {
+        value.to_le_bytes().repeat(MICROPHONE_V1_FRAME_SAMPLES)
+    }
+
+    /// Pins today's accepted reset: an ordering jump beyond the gap limit is
+    /// decoded and kept, queued audio is dropped, the order rebases on it and
+    /// playout prebuffers again. It never yields `RejectedDiscontinuity`; only
+    /// the Linux helper maps a reset to that counter itself (#630).
+    fn assert_accepted_reset_rebases(receiver: &mut impl PcmReceiver) {
+        for sequence in 1..=3 {
+            assert_eq!(
+                receiver.ingest(
+                    header(sequence, (sequence - 1) * 20),
+                    &pcm_payload(i16::try_from(sequence).unwrap())
+                ),
+                Ok(MicrophoneIngestOutcome::Accepted)
+            );
+        }
+        assert_eq!(receiver.depth(), 3);
+
+        let jump = MAX_GAP_FILL_FRAMES + 30;
+        assert_eq!(
+            receiver.ingest(header(jump, (jump - 1) * 20), &pcm_payload(40)),
+            Ok(MicrophoneIngestOutcome::Reset)
+        );
+        assert_eq!(receiver.depth(), 1);
+        let mut output = [9; MICROPHONE_V1_FRAME_SAMPLES];
+        assert_eq!(
+            receiver.pop(&mut output),
+            Ok(MicrophoneFrameOutput::Silence)
+        );
+        assert_eq!(output, [0; MICROPHONE_V1_FRAME_SAMPLES]);
+
+        assert_eq!(
+            receiver.ingest(header(jump + 1, jump * 20), &pcm_payload(41)),
+            Ok(MicrophoneIngestOutcome::Accepted)
+        );
+        assert_eq!(
+            receiver.ingest(header(3, 40), &pcm_payload(3)),
+            Ok(MicrophoneIngestOutcome::DroppedLate)
+        );
+        assert_eq!(
+            receiver.ingest(header(jump + 2, (jump + 1) * 20), &pcm_payload(42)),
+            Ok(MicrophoneIngestOutcome::Accepted)
+        );
+        for expected in [40, 41, 42] {
+            assert_eq!(receiver.pop(&mut output), Ok(MicrophoneFrameOutput::Audio));
+            assert_eq!(output, [expected; MICROPHONE_V1_FRAME_SAMPLES]);
+        }
+    }
+
+    #[test]
+    fn pcm_receiver_accepts_a_discontinuity_as_a_rebasing_reset() {
+        let mut receiver = MicrophoneFrameReceiver::new(ResolvedMicrophoneStream {
+            codec: Some(AudioCodec::Pcm),
+            bitrate: AudioBitrateTier::Off,
+            generation: 7,
+            reason: MicrophoneStreamReason::Enabled,
+        });
+        assert_accepted_reset_rebases(&mut receiver);
+    }
+
+    #[cfg(feature = "audio-opus")]
+    #[test]
+    fn decoder_accepts_a_discontinuity_as_a_rebasing_reset() {
+        let mut decoder = MicrophoneDecoder::new(ResolvedMicrophoneStream {
+            codec: Some(AudioCodec::Pcm),
+            bitrate: AudioBitrateTier::Off,
+            generation: 7,
+            reason: MicrophoneStreamReason::Enabled,
+        })
+        .unwrap();
+        assert_accepted_reset_rebases(&mut decoder);
+    }
+
+    /// Pins the primitive a strict preflight (the Linux parent's) rests on:
+    /// `observe` commits a discontinuity, so a caller that must not rebase on
+    /// one observes a copy and keeps the original anchor (#630).
+    #[test]
+    fn strict_preflight_keeps_its_anchor_only_through_a_provisional_copy() {
+        let mut order = MicrophoneFrameOrder::new(7);
+        assert_eq!(order.observe(header(1, 0)), MicrophoneFrameDecision::First);
+        let jump = MAX_GAP_FILL_FRAMES + 30;
+        let discontinuous = header(jump, (jump - 1) * 20);
+        let after_jump = header(jump + 1, jump * 20);
+
+        assert_eq!(
+            order.classify(discontinuous),
+            MicrophoneFrameDecision::Discontinuity
+        );
+        assert_eq!(
+            order.classify(header(2, 20)),
+            MicrophoneFrameDecision::OnTime
+        );
+
+        let mut provisional = order;
+        assert_eq!(
+            provisional.observe(discontinuous),
+            MicrophoneFrameDecision::Discontinuity
+        );
+        assert_eq!(
+            provisional.classify(after_jump),
+            MicrophoneFrameDecision::OnTime
+        );
+        assert_eq!(
+            order.classify(after_jump),
+            MicrophoneFrameDecision::Discontinuity
+        );
+        assert_eq!(
+            order.classify(header(2, 20)),
+            MicrophoneFrameDecision::OnTime
+        );
     }
 
     #[cfg(feature = "audio-opus")]

@@ -23,13 +23,23 @@
 //! component waits up to [`SELECT_WAIT`] for it and captures only a device
 //! the request names ([`CaptureRequest::names`]); its info frame then says
 //! `select=1` ([`ComponentInfo`]). A Deck that sends nothing (an older one)
-//! gets the tablet the component picks itself, as before. An older component
+//! is served as a component's [`SilentDeck`] policy says: refused, or, where
+//! an operator chose compatibility, given the tablet the component picks
+//! itself, as before. The macOS helper and the Windows USB service follow
+//! that policy (#712 R5-09, #791). An older component
 //! never says `select=1`: a current Deck then lets that capture go, and for
 //! a tablet asks again the old way and keeps it only if it is the ticked
 //! one; it never asks an older component for another kind of device.
 //! A component that can keep a device captured across a lost connection
 //! says `hold=1`; the Deck then asks with [`TAG_HOLD`], and the component
 //! answers [`TAG_HELD`] once every transfer in flight has ended.
+//!
+//! **Written counts.** Before the [`TAG_COMPLETE`] of an OUT transfer
+//! with a data stage, a current component sends [`TAG_OUT_WRITTEN`]: the
+//! same completion carrying the count of bytes the device took. A current
+//! Deck forwards that form to a Pier that reads it, and the plain one to any
+//! other; an older Deck skips the tag, as it skips every tag it does not
+//! know after the handshake.
 //!
 //! **Which version (version 3).** A Deck may instead open with
 //! [`TAG_QUERY`]: a current component answers one [`TAG_INFO`] carrying its
@@ -73,6 +83,42 @@ pub const TAG_HELD: u8 = 0x09;
 /// Deck → component, version 3, as its first frame: report [`TAG_INFO`]
 /// with the component's version, capture nothing, and close.
 pub const TAG_QUERY: u8 = 0x0A;
+/// Component → Deck, just before the [`TAG_COMPLETE`] of an OUT transfer
+/// with a data stage: the same completion in the form that carries the
+/// bytes the device took (#718 R1-05). A Deck that predates it skips the
+/// unknown tag and forwards the plain completion, as before.
+pub const TAG_OUT_WRITTEN: u8 = 0x0B;
+/// Component → Deck, after the Deck's [`TAG_SELECT`] and before anything is
+/// captured: a [`PROOF_NONCE_BYTES`] nonce the Deck proves it holds by sending
+/// it itself, over a channel the kernel attributes to the sender (macOS: a
+/// Mach message to [`PROOF_MACH_SERVICE`] whose audit trailer names the
+/// signed Deck; #712 R5-09). A component sends it only when it can check
+/// that proof; a Deck that cannot give one ends the handshake.
+pub const TAG_PROVE: u8 = 0x0C;
+/// Bytes in a [`TAG_PROVE`] nonce.
+pub const PROOF_NONCE_BYTES: usize = 16;
+/// How long a component waits for the proof of a [`TAG_PROVE`] nonce.
+pub const PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The macOS Mach service a Deck proves a [`TAG_PROVE`] nonce to: the
+/// helper's launchd `MachServices` name.
+pub const PROOF_MACH_SERVICE: &str = "tech.arcen.deck.usbhelper";
+/// The Mach message id of a proof: the header, then the nonce.
+pub const PROOF_MACH_MESSAGE_ID: i32 = 0x4155_5001;
+/// Why a Deck that did not prove its identity was refused.
+pub const PROOF_REFUSED: &str = "this Deck did not prove it is the signed Arcen Deck of this \
+     user, and this computer's USB component captures only for it";
+
+/// The payload of a [`TAG_PROVE`].
+#[must_use]
+pub fn encode_prove(nonce: [u8; PROOF_NONCE_BYTES]) -> Vec<u8> {
+    nonce.to_vec()
+}
+
+/// Reads a [`TAG_PROVE`] payload: exactly [`PROOF_NONCE_BYTES`] bytes.
+#[must_use]
+pub fn decode_prove(payload: &[u8]) -> Option<[u8; PROOF_NONCE_BYTES]> {
+    payload.try_into().ok()
+}
 /// How long a Deck waits for the answer to a [`TAG_QUERY`].
 pub const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Longest version a [`ComponentInfo`] carries.
@@ -80,9 +126,42 @@ pub const MAX_VERSION_CHARS: usize = 32;
 /// Upper bound for a [`TAG_INFO`] payload.
 pub const MAX_INFO_BYTES: usize = 768;
 /// How long a component waits for a Deck's [`TAG_SELECT`] before it serves
-/// the Deck as an older one (the tablet it picks itself). A current Deck
-/// writes it the moment it connects.
+/// the Deck as an older one ([`SilentDeck`]). A current Deck writes it the
+/// moment it connects.
 pub const SELECT_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// What a component does for a Deck that names no device within
+/// [`SELECT_WAIT`]: a Deck from before device requests, which waits for the
+/// hello and takes whatever the component picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SilentDeck {
+    /// Refused ([`SILENT_DECK_REFUSED`]): the component captures only a
+    /// device a Deck named (#712 R5-09).
+    #[default]
+    Refused,
+    /// The first attached tablet, as components before device requests did:
+    /// an operator's explicit choice, for a Deck that cannot be updated.
+    FirstTablet,
+}
+
+/// Why a Deck that named no device was refused.
+pub const SILENT_DECK_REFUSED: &str = "this Deck named no USB device to capture, and this \
+     computer's USB component captures only a device a Deck names; update Arcen Deck";
+
+impl SilentDeck {
+    /// The capture a Deck that named no device gets.
+    ///
+    /// # Errors
+    ///
+    /// [`SILENT_DECK_REFUSED`], unless the operator chose
+    /// [`Self::FirstTablet`].
+    pub fn request(self) -> Result<CaptureRequest, &'static str> {
+        match self {
+            Self::Refused => Err(SILENT_DECK_REFUSED),
+            Self::FirstTablet => Ok(CaptureRequest::tablet(None, None)),
+        }
+    }
+}
 /// The start of a component's refusal that says another application on
 /// this computer holds the device.
 pub const IN_USE_PREFIX: &str = "in use:";
@@ -1031,6 +1110,42 @@ mod tests {
         assert_eq!(info_backend(b"backend=a b"), None);
         assert_eq!(info_backend(&[0xff, 0xfe]), None);
         assert!(encode_info(&"x".repeat(1000)).len() <= MAX_INFO_BYTES);
+    }
+
+    /// A Deck that names nothing is refused unless the operator chose the
+    /// old behaviour (#712 R5-09).
+    #[test]
+    fn a_deck_that_names_no_device_is_refused_unless_the_operator_chose_otherwise() {
+        assert_eq!(SilentDeck::default(), SilentDeck::Refused);
+        assert_eq!(SilentDeck::Refused.request(), Err(SILENT_DECK_REFUSED));
+        assert_eq!(
+            SilentDeck::FirstTablet.request(),
+            Ok(CaptureRequest::tablet(None, None))
+        );
+    }
+
+    /// A proof nonce is exactly its size, and its tag is new (#712 R5-09).
+    #[test]
+    fn a_proof_nonce_round_trips_and_has_its_own_tag() {
+        let nonce = [7_u8; PROOF_NONCE_BYTES];
+        assert_eq!(decode_prove(&encode_prove(nonce)), Some(nonce));
+        assert_eq!(decode_prove(&[7; PROOF_NONCE_BYTES - 1]), None);
+        assert_eq!(decode_prove(&[7; PROOF_NONCE_BYTES + 1]), None);
+        for tag in [
+            TAG_HELLO,
+            TAG_SUBMIT,
+            TAG_CANCEL,
+            TAG_COMPLETE,
+            TAG_ERROR,
+            TAG_INFO,
+            TAG_SELECT,
+            TAG_HOLD,
+            TAG_HELD,
+            TAG_QUERY,
+            TAG_OUT_WRITTEN,
+        ] {
+            assert_ne!(tag, TAG_PROVE);
+        }
     }
 
     #[test]

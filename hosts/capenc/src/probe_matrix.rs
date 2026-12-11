@@ -103,26 +103,7 @@ use arcen_media::{ChromaSubsampling, VideoCodec};
 /// `docs/testing/color-matrix-results.json`'s own `schema_version`.
 const SCHEMA_VERSION: u32 = 1;
 
-/// `docs/testing/color-matrix-results.json`'s `decode`/`encoder_init` value
-/// vocabulary, exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProbeOutcome {
-    Ok,
-    Failed,
-    Unsupported,
-    Untested,
-}
-
-impl ProbeOutcome {
-    const fn token(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Failed => "failed",
-            Self::Unsupported => "unsupported",
-            Self::Untested => "untested",
-        }
-    }
-}
+pub(crate) use arcen_media::video::probe_report::ProbeOutcome;
 
 /// One backend's (NVENC, Media Foundation, ...) attempt to initialise a
 /// single [`PROBE_MATRIX`] row. Built by the platform-specific caller
@@ -151,60 +132,30 @@ pub(crate) enum EncoderAttemptOutcome {
     NotCompiled { detail: String },
 }
 
-/// One row of the emitted `results` array. Field names and value vocabulary
-/// match `docs/testing/color-matrix-results.json` exactly; every field this
-/// module cannot observe from the encode side is left at its zero value
-/// (`Untested`/`None`/empty), never fabricated.
-#[derive(Debug, Clone)]
-pub(crate) struct RowFinding {
-    variant: String,
-    encoder_init: ProbeOutcome,
-    encoder_error: Option<String>,
-    /// Always `Untested`: this subcommand never decodes. See the module doc.
-    decode: ProbeOutcome,
-    sustained_fps: Option<f64>,
-    bitrate_mbps: Option<f64>,
-    notes: String,
-}
+/// One row of the emitted `results` array (shared `ProbeRowCore`): field
+/// names and value vocabulary match `docs/testing/color-matrix-results.json`
+/// exactly; every field this module cannot observe from the encode side is
+/// left at its zero value (`Untested`/`None`/empty), never fabricated.
+/// `decode` is always `Untested`: this subcommand never decodes. See the
+/// module doc.
+pub(crate) type RowFinding = arcen_media::video::probe_report::ProbeRowCore;
 
-impl RowFinding {
-    fn new(variant: String) -> Self {
-        Self {
-            variant,
-            encoder_init: ProbeOutcome::Untested,
-            encoder_error: None,
-            decode: ProbeOutcome::Untested,
-            sustained_fps: None,
-            bitrate_mbps: None,
-            notes: String::new(),
-        }
-    }
-
-    /// Appends `text` to `notes`, separating existing notes with `"; "` so
-    /// every explanation accumulated for a row survives, rather than the
-    /// last one overwriting the rest.
-    fn push_note(&mut self, text: &str) {
-        if !self.notes.is_empty() {
-            self.notes.push_str("; ");
-        }
-        self.notes.push_str(text);
-    }
-
-    fn to_json(&self) -> Json {
-        Json::Object(vec![
-            ("variant", Json::str(self.variant.clone())),
-            ("encoder_init", Json::str(self.encoder_init.token())),
-            ("encoder_error", Json::opt_str(self.encoder_error.clone())),
-            ("decode", Json::str(self.decode.token())),
-            ("hardware_decode", Json::Null),
-            ("delivered_pixel_format", Json::Null),
-            ("color_extensions_attached", Json::Null),
-            ("roundtrip_max_error", Json::Null),
-            ("sustained_fps", Json::opt_f64(self.sustained_fps)),
-            ("bitrate_mbps", Json::opt_f64(self.bitrate_mbps)),
-            ("notes", Json::str(self.notes.clone())),
-        ])
-    }
+/// The encode side's view of a row: the shared fields, and JSON `null` for
+/// every decode-side one.
+fn row_json(row: &RowFinding) -> Json {
+    Json::Object(vec![
+        ("variant", Json::str(row.variant.clone())),
+        ("encoder_init", Json::str(row.encoder_init.token())),
+        ("encoder_error", Json::opt_str(row.encoder_error.clone())),
+        ("decode", Json::str(row.decode.token())),
+        ("hardware_decode", Json::Null),
+        ("delivered_pixel_format", Json::Null),
+        ("color_extensions_attached", Json::Null),
+        ("roundtrip_max_error", Json::Null),
+        ("sustained_fps", Json::opt_f64(row.sustained_fps)),
+        ("bitrate_mbps", Json::opt_f64(row.bitrate_mbps)),
+        ("notes", Json::str(row.notes.clone())),
+    ])
 }
 
 /// Fold every backend's [`EncoderAttemptOutcome`] for one row into `finding`.
@@ -521,7 +472,11 @@ impl EnvironmentInfo {
         Self {
             environment_id,
             host,
-            recorded_at: format_utc_timestamp(SystemTime::now()),
+            recorded_at: arcen_media::video::probe_report::recorded_at(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs()),
+            ),
             arcen_commit: option_env!("ARCEN_SOURCE_REVISION")
                 .unwrap_or("unknown")
                 .to_string(),
@@ -581,7 +536,7 @@ impl ProbeReport {
             ),
             (
                 "results",
-                Json::Array(self.results.iter().map(RowFinding::to_json).collect()),
+                Json::Array(self.results.iter().map(row_json).collect()),
             ),
         ])
         .to_pretty_string()
@@ -772,43 +727,6 @@ pub(crate) fn write_roundtrip_outputs(
         roundtrip_meta_path(&request.output_dir),
         roundtrip_meta_json(request.pattern, width, height),
     )
-}
-
-/// Days since the Unix epoch to a proleptic-Gregorian `(year, month, day)`.
-/// Howard Hinnant's public-domain `civil_from_days` algorithm
-/// (<https://howardhinnant.github.io/date_algorithms.html>). Reproduced here
-/// (as `clients/macos/src/probe_matrix.rs` also does, independently, for its
-/// own report's `recorded_at`) rather than pulled in as a new dependency,
-/// since this is the only place in this crate that needs a calendar date.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m: u32 = if mp < 10 {
-        (mp + 3) as u32
-    } else {
-        (mp - 9) as u32
-    };
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// Formats a [`SystemTime`] as a UTC `YYYY-MM-DDTHH:MM:SSZ` timestamp for the
-/// report's `recorded_at` field.
-fn format_utc_timestamp(system_time: SystemTime) -> String {
-    let duration = system_time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let total_secs = duration.as_secs();
-    let days = (total_secs / 86_400) as i64;
-    let secs_of_day = total_secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Minimal JSON value + pretty printer.
@@ -1218,18 +1136,6 @@ mod tests {
     }
 
     // ---- timestamp ----
-
-    #[test]
-    fn civil_from_days_matches_known_reference_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(19_716), (2023, 12, 25));
-    }
-
-    #[test]
-    fn format_utc_timestamp_has_the_documented_shape() {
-        let stamp = format_utc_timestamp(UNIX_EPOCH);
-        assert_eq!(stamp, "1970-01-01T00:00:00Z");
-    }
 
     // ---- sanity: identity/GBR row is present, matching w2-gbr's target ----
 

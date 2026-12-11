@@ -23,6 +23,12 @@
 //!   ([`resize_recovery`]); a size that failed is refused at once for the
 //!   rest of the attachment ([`RefusedResizeSizes`]). A resize never ends the
 //!   user's session.
+//! - An attachment that ended mid-resize may leave the source at either
+//!   size: the next attachment captures what the source shows, never the
+//!   size it was meant to be put back at ([`resumed_capture_size`]).
+//! - The display a resized capture showed is written again (restored,
+//!   settled, retargeted) only once that capture was seen to exit; a bound
+//!   that elapsed is not an exit ([`retired_display_write`]).
 
 use super::PipelineId;
 
@@ -178,9 +184,174 @@ impl RefusedResizeSizes {
     }
 }
 
+/// What putting a resized source back at the size the session holds came
+/// to, when an earlier attachment's resize did not finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldSizeSettle {
+    /// The source shows the held size.
+    Settled,
+    /// The source could not be put back; `shown` is the size it reads back
+    /// at now, `None` when it could not be read.
+    Unsettled {
+        /// The size the source shows, read back after the failure.
+        shown: Option<(u32, u32)>,
+    },
+}
+
+/// What the Deck is told when a resumed attachment is refused because the
+/// source's size is unknown.
+pub const UNSETTLED_SOURCE_REASON: &str =
+    "the host could not tell the display's size after an unfinished resize";
+
+/// The size a resumed attachment captures at: the held size once the
+/// source is settled there, the size it reads back at when it could not be
+/// put back, and refused (with [`UNSETTLED_SOURCE_REASON`]) when neither is
+/// known. A capture is never configured from a held size the source may
+/// not show.
+///
+/// # Errors
+///
+/// [`UNSETTLED_SOURCE_REASON`] when the source was not put back and its
+/// size could not be read back.
+pub const fn resumed_capture_size(
+    held: (u32, u32),
+    settle: HeldSizeSettle,
+) -> Result<(u32, u32), &'static str> {
+    match settle {
+        HeldSizeSettle::Settled => Ok(held),
+        HeldSizeSettle::Unsettled {
+            shown: Some((width, height)),
+        } if width > 0 && height > 0 => Ok((width, height)),
+        HeldSizeSettle::Unsettled { .. } => Err(UNSETTLED_SOURCE_REASON),
+    }
+}
+
+/// Where a capture retired by a resize stands, for the display it showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredCapture {
+    /// Being stopped, within its bound.
+    Stopping,
+    /// Its bound elapsed and it has not been seen to exit: it was killed,
+    /// and its exit is still awaited.
+    Overdue,
+    /// Seen to exit.
+    Exited,
+    /// Nothing will report its exit any more, and it was not seen to exit.
+    Unobserved,
+}
+
+/// What a write to a display (a restore, a settle, a retarget) may do while
+/// captures that showed it are retired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredDisplayWrite {
+    /// Every capture was seen to exit: write now.
+    Write,
+    /// A capture is still being stopped within its bound: wait for it.
+    Wait,
+    /// A capture outlived its bound and may still hold the display: no
+    /// write until it is seen to exit. A restore waits for that apart from
+    /// the attachment; a settle or a retarget is refused
+    /// ([`RETIRING_CAPTURE_REASON`]).
+    Defer,
+    /// A capture's exit will never be seen: the display is not written for
+    /// as long as it may hold it, so a restore is given up.
+    Never,
+}
+
+/// What the Deck is told when the display is not written because the
+/// capture before it has not been seen to exit.
+pub const RETIRING_CAPTURE_REASON: &str = "the previous capture did not stop";
+
+/// Whether a display may be written after `captures` were retired from it.
+/// A timeout is not an exit: the display is written only once every
+/// capture was seen to exit, never on a bound that elapsed or on a report
+/// that stopped without one.
+#[must_use]
+pub fn retired_display_write(
+    captures: impl IntoIterator<Item = RetiredCapture>,
+) -> RetiredDisplayWrite {
+    let mut write = RetiredDisplayWrite::Write;
+    for capture in captures {
+        write = match (capture, write) {
+            (RetiredCapture::Unobserved, _) | (_, RetiredDisplayWrite::Never) => {
+                RetiredDisplayWrite::Never
+            }
+            (RetiredCapture::Stopping, _) | (_, RetiredDisplayWrite::Wait) => {
+                RetiredDisplayWrite::Wait
+            }
+            (RetiredCapture::Overdue, _) | (_, RetiredDisplayWrite::Defer) => {
+                RetiredDisplayWrite::Defer
+            }
+            (RetiredCapture::Exited, RetiredDisplayWrite::Write) => RetiredDisplayWrite::Write,
+        };
+    }
+    write
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R3-02: a display is written after a retired capture only once it was
+    /// seen to exit; a bound that elapsed or a report that stopped is not an
+    /// exit.
+    #[test]
+    fn a_display_is_written_only_after_its_retired_captures_were_seen_to_exit() {
+        use RetiredCapture::{Exited, Overdue, Stopping, Unobserved};
+        assert_eq!(retired_display_write([]), RetiredDisplayWrite::Write);
+        assert_eq!(
+            retired_display_write([Exited, Exited]),
+            RetiredDisplayWrite::Write
+        );
+        assert_eq!(
+            retired_display_write([Exited, Stopping]),
+            RetiredDisplayWrite::Wait
+        );
+        assert_eq!(
+            retired_display_write([Overdue, Exited]),
+            RetiredDisplayWrite::Defer
+        );
+        assert_eq!(
+            retired_display_write([Overdue, Stopping]),
+            RetiredDisplayWrite::Wait,
+            "a capture still within its bound is waited for first"
+        );
+        for captures in [
+            [Unobserved, Exited],
+            [Overdue, Unobserved],
+            [Stopping, Unobserved],
+        ] {
+            assert_eq!(
+                retired_display_write(captures),
+                RetiredDisplayWrite::Never,
+                "{captures:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resumed_capture_never_trusts_a_held_size_the_source_may_not_show() {
+        assert_eq!(
+            resumed_capture_size((1920, 1080), HeldSizeSettle::Settled),
+            Ok((1920, 1080))
+        );
+        assert_eq!(
+            resumed_capture_size(
+                (1920, 1080),
+                HeldSizeSettle::Unsettled {
+                    shown: Some((1280, 720))
+                }
+            ),
+            Ok((1280, 720)),
+            "the size the source reads back at"
+        );
+        for shown in [None, Some((0, 720)), Some((1280, 0))] {
+            assert_eq!(
+                resumed_capture_size((1920, 1080), HeldSizeSettle::Unsettled { shown }),
+                Err(UNSETTLED_SOURCE_REASON)
+            );
+        }
+    }
 
     #[test]
     fn an_auto_epoch_is_resized_as_auto_and_others_keep_their_request() {

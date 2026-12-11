@@ -79,6 +79,7 @@ fn completion(id: u32, status: UrbStatus, data: &[u8]) -> ExportedCompletion {
         urb_id: urb(id),
         status,
         data: data.to_vec(),
+        out_written: None,
     }
 }
 

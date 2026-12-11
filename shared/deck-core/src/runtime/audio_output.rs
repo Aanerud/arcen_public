@@ -29,6 +29,16 @@
 //! - **Closed stays closed.** After [`FollowedOutput::close`] (the session
 //!   ended) no stream is activated again, even one whose open was in
 //!   flight, and closing waits at most [`FollowPolicy::close_wait`].
+//! - **Starting is bounded too.** [`FollowedOutput::start_with`] waits at
+//!   most [`FollowPolicy::open_wait`] for the first stream; a device that
+//!   has not opened by then is closed the same way and audio reports itself
+//!   unavailable. A worker left behind by either wait is counted, and past
+//!   [`MAX_ABANDONED_OUTPUT_WORKERS`] no new output starts (R2-07).
+//! - **Callbacks never wait.** A device callback that finds the queue busy
+//!   (the feeder holds it at that instant) plays silence and is counted
+//!   ([`FollowedOutput::render_misses`]); a converting callback renders
+//!   through scratch sized when its stream opened, never allocating
+//!   (R2-14).
 //! - **The queue is the shared playout queue.** Adaptive playout, the
 //!   bounded backlog and underrun accounting are
 //!   [`arcen_media::audio::playback_queue`]'s; a gap while no device plays is
@@ -38,8 +48,9 @@
 //!   ([`DeviceFormatAdapter`]), never renegotiated.
 
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -62,6 +73,10 @@ pub struct FollowPolicy {
     /// The longest [`FollowedOutput::close`] waits for the worker (a device
     /// open can hang); after it the worker finishes on its own, silenced.
     pub close_wait: Duration,
+    /// The longest [`FollowedOutput::start_with`] waits for the first
+    /// stream; after it the output is closed, its worker finishes on its
+    /// own, silenced, and starting reports audio unavailable.
+    pub open_wait: Duration,
 }
 
 impl Default for FollowPolicy {
@@ -72,6 +87,7 @@ impl Default for FollowPolicy {
             retry_max: Duration::from_secs(4),
             stable_after: Duration::from_secs(5),
             close_wait: Duration::from_secs(2),
+            open_wait: Duration::from_secs(5),
         }
     }
 }
@@ -531,13 +547,95 @@ struct Shared {
     signals: Mutex<Signals>,
     wake: Condvar,
     status: Mutex<OutputStatus>,
+    /// Device callbacks that found the queue busy and played silence.
+    render_misses: AtomicU64,
+    /// [`WORKER_RUNNING`], [`WORKER_ABANDONED`] or [`WORKER_FINISHED`].
+    worker_state: AtomicU8,
 }
+
+/// The most output workers that outlived [`FollowPolicy::open_wait`] or
+/// [`FollowPolicy::close_wait`] (a device open or close that has not
+/// returned) and still run, before a new output refuses to start. Each
+/// reconnect would otherwise leave another stuck thread and device behind.
+pub const MAX_ABANDONED_OUTPUT_WORKERS: usize = 4;
+
+/// Output workers that outlived a wait and still run, in this process.
+static ABANDONED_OUTPUT_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+const WORKER_RUNNING: u8 = 0;
+const WORKER_ABANDONED: u8 = 1;
+const WORKER_FINISHED: u8 = 2;
+
+/// Converted samples a callback renders at a time; the scratch for them is
+/// allocated when the stream opens, never in a callback.
+const RENDER_SCRATCH_SAMPLES: usize = 4_096;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Marks the worker finished when its thread ends, however it ends.
+struct WorkerExit(Arc<Shared>);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        self.0.worker_finished();
+    }
+}
+
 impl Shared {
+    /// The queue for a callback of stream `generation`, without waiting:
+    /// `None` when another generation is active, or when the queue is held
+    /// at this instant (counted in `render_misses`).
+    fn render_gate(&self, generation: u64) -> Option<MutexGuard<'_, Gate>> {
+        let gate = match self.gate.try_lock() {
+            Ok(gate) => gate,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.render_misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        (gate.active == Some(generation)).then_some(gate)
+    }
+
+    /// Silences every stream, drops what is queued and stops the worker:
+    /// nothing activates again.
+    fn shut(&self) {
+        {
+            let mut gate = lock(&self.gate);
+            gate.closed = true;
+            gate.active = None;
+            gate.queue.reset();
+        }
+        lock(&self.signals).stop = true;
+        self.wake.notify_all();
+    }
+
+    /// Counts the worker as left behind by a wait, unless it has finished.
+    fn abandon_worker(&self) {
+        // Counted first, so the worker's own decrement can never precede it.
+        ABANDONED_OUTPUT_WORKERS.fetch_add(1, Ordering::AcqRel);
+        if self
+            .worker_state
+            .compare_exchange(
+                WORKER_RUNNING,
+                WORKER_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            ABANDONED_OUTPUT_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn worker_finished(&self) {
+        if self.worker_state.swap(WORKER_FINISHED, Ordering::AcqRel) == WORKER_ABANDONED {
+            ABANDONED_OUTPUT_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn activate(&self, generation: u64) -> bool {
         let mut gate = lock(&self.gate);
         if gate.closed {
@@ -614,12 +712,16 @@ impl StreamTicket {
         let adapter = DeviceFormatAdapter::new(rate_hz, channels)
             .ok_or_else(|| "The output device reports no channels".to_owned())?;
         let reset_epoch = lock(&self.shared.gate).reset_epoch;
+        // Whole device frames, so each chunk a callback converts ends on a
+        // frame boundary.
+        let channels = usize::from(channels);
+        let scratch_len = (RENDER_SCRATCH_SAMPLES / channels).max(1) * channels;
         Ok(StreamRenderer {
             shared: Arc::clone(&self.shared),
             generation: self.generation,
             adapter,
             reset_epoch,
-            scratch: Vec::new(),
+            scratch: vec![0.0; scratch_len],
         })
     }
 
@@ -666,8 +768,8 @@ impl StreamErrors {
 }
 
 /// One stream's device callback state. Only the active generation reads
-/// the queue; any other writes silence. Allocates only on the first
-/// callback of a non-float device.
+/// the queue; any other writes silence, as does a callback that finds the
+/// queue busy. Never waits and never allocates.
 pub struct StreamRenderer {
     shared: Arc<Shared>,
     generation: u64,
@@ -688,11 +790,10 @@ impl std::fmt::Debug for StreamRenderer {
 impl StreamRenderer {
     /// Fills normalised float samples.
     pub fn fill_f32(&mut self, out: &mut [f32]) {
-        let mut gate = lock(&self.shared.gate);
-        if gate.active != Some(self.generation) {
+        let Some(mut gate) = self.shared.render_gate(self.generation) else {
             out.fill(0.0);
             return;
-        }
+        };
         if gate.reset_epoch != self.reset_epoch {
             self.reset_epoch = gate.reset_epoch;
             self.adapter.reset();
@@ -703,15 +804,13 @@ impl StreamRenderer {
     /// Fills signed 16-bit samples.
     pub fn fill_i16(&mut self, out: &mut [i16]) {
         if self.adapter.is_passthrough() {
-            let mut gate = lock(&self.shared.gate);
-            if gate.active == Some(self.generation) {
-                gate.queue.fill_i16(out);
-            } else {
-                out.fill(0);
+            match self.shared.render_gate(self.generation) {
+                Some(mut gate) => gate.queue.fill_i16(out),
+                None => out.fill(0),
             }
             return;
         }
-        self.fill_converted(out, |value| {
+        self.fill_converted(out, 0, |value| {
             #[allow(clippy::cast_possible_truncation, reason = "clamped to i16")]
             let sample = (value.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
             sample
@@ -721,15 +820,13 @@ impl StreamRenderer {
     /// Fills offset-binary unsigned 16-bit samples.
     pub fn fill_u16(&mut self, out: &mut [u16]) {
         if self.adapter.is_passthrough() {
-            let mut gate = lock(&self.shared.gate);
-            if gate.active == Some(self.generation) {
-                gate.queue.fill_u16(out);
-            } else {
-                out.fill(32_768);
+            match self.shared.render_gate(self.generation) {
+                Some(mut gate) => gate.queue.fill_u16(out),
+                None => out.fill(32_768),
             }
             return;
         }
-        self.fill_converted(out, |value| {
+        self.fill_converted(out, 32_768, |value| {
             #[allow(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -740,14 +837,24 @@ impl StreamRenderer {
         });
     }
 
-    fn fill_converted<T>(&mut self, out: &mut [T], convert: impl Fn(f32) -> T) {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(out.len(), 0.0);
-        self.fill_f32(&mut scratch);
-        for (sample, value) in out.iter_mut().zip(&scratch) {
-            *sample = convert(*value);
+    /// Renders through the scratch sized when the stream opened, a chunk
+    /// of whole frames at a time, under one hold of the queue.
+    fn fill_converted<T: Copy>(&mut self, out: &mut [T], silence: T, convert: impl Fn(f32) -> T) {
+        let Some(mut gate) = self.shared.render_gate(self.generation) else {
+            out.fill(silence);
+            return;
+        };
+        if gate.reset_epoch != self.reset_epoch {
+            self.reset_epoch = gate.reset_epoch;
+            self.adapter.reset();
         }
-        self.scratch = scratch;
+        for chunk in out.chunks_mut(self.scratch.len()) {
+            let scratch = &mut self.scratch[..chunk.len()];
+            self.adapter.fill_f32(&mut gate.queue, scratch);
+            for (sample, value) in chunk.iter_mut().zip(scratch.iter()) {
+                *sample = convert(*value);
+            }
+        }
     }
 }
 
@@ -782,15 +889,24 @@ impl<B: OutputBackend + 'static> FollowedOutput<B> {
 
     /// Opens the default output and starts following it. `make_backend`
     /// runs on the worker thread; this returns once the first stream plays
-    /// or failed.
+    /// or failed, or after [`FollowPolicy::open_wait`].
     ///
     /// # Errors
     ///
-    /// Why the first stream could not open, or the thread could not start.
+    /// Why the first stream could not open in time, the thread could not
+    /// start, or too many earlier workers are still stuck
+    /// ([`MAX_ABANDONED_OUTPUT_WORKERS`]).
     pub fn start_with(
         policy: FollowPolicy,
         make_backend: impl FnOnce() -> B + Send + 'static,
     ) -> Result<Self, String> {
+        let abandoned = ABANDONED_OUTPUT_WORKERS.load(Ordering::Acquire);
+        if abandoned >= MAX_ABANDONED_OUTPUT_WORKERS {
+            return Err(format!(
+                "Audio output is unavailable: {abandoned} earlier audio devices have not \
+                 finished opening or closing"
+            ));
+        }
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate {
                 queue: PlaybackQueue::new(),
@@ -801,19 +917,23 @@ impl<B: OutputBackend + 'static> FollowedOutput<B> {
             signals: Mutex::new(Signals::default()),
             wake: Condvar::new(),
             status: Mutex::new(OutputStatus::default()),
+            render_misses: AtomicU64::new(0),
+            worker_state: AtomicU8::new(WORKER_RUNNING),
         });
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let worker_shared = Arc::clone(&shared);
+        let exit = WorkerExit(Arc::clone(&shared));
         let worker = std::thread::Builder::new()
             .name("audio-output".to_owned())
             .spawn(move || {
+                let _exit = exit;
                 let _done = done_tx;
                 let backend = make_backend();
                 run_worker(&worker_shared, policy, backend, started_tx);
             })
             .map_err(|error| format!("Could not start the audio output thread: {error}"))?;
-        match started_rx.recv() {
+        match started_rx.recv_timeout(policy.open_wait) {
             Ok(Ok(())) => Ok(Self {
                 shared,
                 worker: Some((worker, done_rx)),
@@ -824,9 +944,24 @@ impl<B: OutputBackend + 'static> FollowedOutput<B> {
                 let _ = worker.join();
                 Err(error)
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = worker.join();
                 Err("The audio output thread ended before opening a device".to_owned())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A stream that opens late is never activated and is
+                // released at once; the thread finishes on its own.
+                shared.shut();
+                shared.abandon_worker();
+                let wait_ms = u64::try_from(policy.open_wait.as_millis()).unwrap_or(u64::MAX);
+                tracing::warn!(
+                    target: crate::log_target::AUDIO,
+                    wait_ms,
+                    "audio output device did not open in time; audio unavailable"
+                );
+                Err(format!(
+                    "The audio output device did not open within {wait_ms} ms"
+                ))
             }
         }
     }
@@ -864,18 +999,17 @@ impl<B> FollowedOutput<B> {
         lock(&self.shared.status).clone()
     }
 
+    /// Device callbacks that found the queue busy and played silence.
+    #[must_use]
+    pub fn render_misses(&self) -> u64 {
+        self.shared.render_misses.load(Ordering::Relaxed)
+    }
+
     /// Ends playback for good: silences every stream at once, drops what
     /// is queued, and waits at most [`FollowPolicy::close_wait`] for the
     /// worker to release its stream. Idempotent.
     pub fn close(&mut self) {
-        {
-            let mut gate = lock(&self.shared.gate);
-            gate.closed = true;
-            gate.active = None;
-            gate.queue.reset();
-        }
-        lock(&self.shared.signals).stop = true;
-        self.shared.wake.notify_all();
+        self.shared.shut();
         let Some((worker, done)) = self.worker.take() else {
             return;
         };
@@ -884,6 +1018,7 @@ impl<B> FollowedOutput<B> {
                 let _ = worker.join();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.shared.abandon_worker();
                 tracing::warn!(
                     target: crate::log_target::AUDIO,
                     wait_ms = u64::try_from(self.close_wait.as_millis()).unwrap_or(u64::MAX),

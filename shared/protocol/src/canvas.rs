@@ -1266,6 +1266,37 @@ impl CanvasStatusMsg {
             Err(CanvasRecordError::Message)
         }
     }
+
+    /// The terms a Deck enforces once this status passed
+    /// [`Self::validate`] against `offered`: each limit the Pier stated,
+    /// an omitted one at the Deck's offer, the canvas side always the
+    /// offer's (the hello does not state it). A zero cache budget or zero
+    /// slots is no cache, as in [`CanvasCapability::terms`].
+    #[must_use]
+    pub fn effective_terms(&self, offered: &CanvasTerms) -> CanvasTerms {
+        let cache_bytes = self
+            .cache_bytes
+            .unwrap_or(offered.cache_bytes)
+            .min(offered.cache_bytes);
+        let cache_slots = self
+            .cache_slots
+            .unwrap_or(offered.cache_slots)
+            .min(offered.cache_slots);
+        let (cache_bytes, cache_slots) = if cache_bytes == 0 || cache_slots == 0 {
+            (0, 0)
+        } else {
+            (cache_bytes, cache_slots)
+        };
+        CanvasTerms {
+            max_canvas_px: offered.max_canvas_px,
+            max_surfaces_per_monitor: self
+                .max_surfaces_per_monitor
+                .unwrap_or(offered.max_surfaces_per_monitor)
+                .min(offered.max_surfaces_per_monitor),
+            cache_bytes,
+            cache_slots,
+        }
+    }
 }
 
 /// Deck → Pier canvas messages on the control lane, sent only for a monitor
@@ -2010,6 +2041,49 @@ mod tests {
             })
             .collect();
         refused(many);
+    }
+
+    #[test]
+    fn the_status_s_stated_limits_are_the_terms_the_deck_enforces() {
+        let offered = CanvasTerms {
+            max_canvas_px: 8_192,
+            max_surfaces_per_monitor: 4,
+            cache_bytes: 100 << 20,
+            cache_slots: 25_600,
+        };
+        let on = CanvasStatusMsg {
+            state: CanvasStateMsg::On,
+            reason: None,
+            tile_codec: Some(CODEC_DELTA_ZSTD1_TOKEN.into()),
+            cache_bytes: Some(64 << 20),
+            cache_slots: Some(4_096),
+            max_surfaces_per_monitor: Some(1),
+            monitors: Vec::new(),
+        };
+        assert_eq!(
+            on.effective_terms(&offered),
+            CanvasTerms {
+                max_canvas_px: 8_192,
+                max_surfaces_per_monitor: 1,
+                cache_bytes: 64 << 20,
+                cache_slots: 4_096,
+            }
+        );
+        // Omitted: the Deck's offer.
+        let silent = CanvasStatusMsg {
+            cache_bytes: None,
+            cache_slots: None,
+            max_surfaces_per_monitor: None,
+            ..on.clone()
+        };
+        assert_eq!(silent.effective_terms(&offered), offered);
+        // Either half of the cache at zero is no cache.
+        let no_cache = CanvasStatusMsg {
+            cache_slots: Some(0),
+            ..on
+        }
+        .effective_terms(&offered);
+        assert_eq!((no_cache.cache_bytes, no_cache.cache_slots), (0, 0));
     }
 
     #[test]

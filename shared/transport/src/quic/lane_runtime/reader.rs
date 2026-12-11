@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arcen_protocol::lanes::{LaneRole, LaneStreamCode};
 use bytes::Bytes;
 use quinn::ReadError;
+use zeroize::Zeroizing;
 
 use crate::lanes::{LaneFailure, LaneRecoveryAction, lane_max_frame_bytes};
 
@@ -39,11 +40,15 @@ pub struct LaneReceiver {
 
 /// Bytes of the frame being read, kept across calls so that a cancelled
 /// [`LaneReceiver::recv_frame`] loses nothing and the next call resumes.
+///
+/// A body that never completes (the lane failed or ended mid-frame) is
+/// zeroed when it is dropped: it may hold part of a sign-in. A completed
+/// body is handed out as it is, without a copy or a wipe.
 #[derive(Default)]
 struct PartialFrame {
     length: [u8; 4],
     length_filled: usize,
-    body: Option<Vec<u8>>,
+    body: Option<Zeroizing<Vec<u8>>>,
     body_filled: usize,
 }
 
@@ -58,7 +63,7 @@ impl PartialFrame {
         &mut self,
         stream: &mut quinn::RecvStream,
         max_frame: usize,
-    ) -> Result<Bytes, ReadFail> {
+    ) -> Result<Vec<u8>, ReadFail> {
         while self.length_filled < self.length.len() {
             match stream.read(&mut self.length[self.length_filled..]).await? {
                 Some(count) => self.length_filled += count,
@@ -74,7 +79,7 @@ impl PartialFrame {
             if length > max_frame {
                 return Err(ReadFail::Oversize);
             }
-            self.body = Some(vec![0_u8; length]);
+            self.body = Some(Zeroizing::new(vec![0_u8; length]));
             self.body_filled = 0;
         }
         let Some(body) = self.body.as_mut() else {
@@ -86,9 +91,13 @@ impl PartialFrame {
                 None => return Err(ReadFail::Finished { mid_frame: true }),
             }
         }
-        let frame = self.body.take().unwrap_or_default();
+        let frame = self
+            .body
+            .take()
+            .map(|mut body| std::mem::take(&mut *body))
+            .unwrap_or_default();
         *self = Self::default();
-        Ok(Bytes::from(frame))
+        Ok(frame)
     }
 }
 
@@ -185,6 +194,12 @@ impl LaneReceiver {
     /// cancellation (superseded, disabled, attachment ended), or connection
     /// loss. Every later call returns the same exit.
     pub async fn recv_frame(&mut self) -> Result<Bytes, LaneExit> {
+        self.recv_frame_owned().await.map(Bytes::from)
+    }
+
+    /// [`Self::recv_frame`] as the buffer the frame was read into, for a
+    /// reader that decodes it in place ([`crate::quic::SessionLaneReader`]).
+    pub(crate) async fn recv_frame_owned(&mut self) -> Result<Vec<u8>, LaneExit> {
         if let Some(exit) = &self.exit {
             return Err(exit.clone());
         }
@@ -314,12 +329,12 @@ impl LaneReceiver {
         exit
     }
 
-    fn settle(&mut self, result: Result<Bytes, ReadFail>) -> Result<Bytes, LaneExit> {
+    fn settle<T: AsRef<[u8]>>(&mut self, result: Result<T, ReadFail>) -> Result<T, LaneExit> {
         let exit = match result {
             Ok(frame) => {
                 let stats = self.shared.stats(self.role);
                 bump(&stats.records_received);
-                add(&stats.bytes_received, frame.len() as u64);
+                add(&stats.bytes_received, frame.as_ref().len() as u64);
                 if !self.healthy {
                     self.healthy = true;
                     self.shared.mark_healthy(self.role, self.lane_generation);
@@ -341,6 +356,8 @@ impl LaneReceiver {
                 LaneExit::Failed { failure, action }
             }
         };
+        // Nothing more is read: an unfinished frame is wiped now.
+        self.partial = PartialFrame::default();
         self.exit = Some(exit.clone());
         Err(exit)
     }

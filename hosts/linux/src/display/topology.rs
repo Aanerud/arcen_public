@@ -885,6 +885,80 @@ pub fn plan_topology_within(
     })
 }
 
+impl LinuxTopologyError {
+    /// Whether an exact plan refused for this reason may be met with a
+    /// closest fit ([`plan_closest_fit_within`]): a monitor this desktop
+    /// cannot show (its size, or a turn its head cannot make), fewer heads
+    /// than monitors, or a screen too large for all of them. A request or
+    /// inventory that is invalid is refused, never fitted.
+    #[must_use]
+    pub const fn fit_eligible(&self) -> bool {
+        matches!(
+            self,
+            Self::InsufficientHeads { .. }
+                | Self::MonitorTooSmall(..)
+                | Self::MonitorTooLarge(..)
+                | Self::OddMonitorDimensions(..)
+                | Self::UnsupportedRotationForHead(..)
+                | Self::VirtualFramebufferTooLarge(..)
+        )
+    }
+}
+
+/// The closest fit of `requested` onto one dedicated Xorg screen (or a
+/// joined console's screen) when the whole layout cannot be planned: the
+/// shared choice ([`arcen_outputs::closest_fit::closest_fit_planned`]) of
+/// the Deck's primary and as many of its other monitors as this desktop
+/// can show, the Deck's roster order deciding ties (ADR 0009, amendment
+/// 2026-12-06). A head shows a monitor when the monitor's size is one this
+/// path drives and the head can make its turn; each candidate set is then
+/// planned whole by [`plan_topology_within`], so a set too wide for the
+/// screen is passed over for the next. The plan names only the monitors
+/// it shows, numbered in roster order; the Deck names the rest. `None` when
+/// no set holding the primary can be planned.
+#[must_use]
+pub fn plan_closest_fit_within(
+    requested: &RequestedMonitorTopology,
+    generation: TopologyGeneration,
+    inventory: &HeadInventory,
+    max_screen_edge: u32,
+) -> Option<LinuxTopologyPlan> {
+    let monitors = requested.monitors();
+    let primary = monitors
+        .iter()
+        .position(|monitor| monitor.monitor().primary)?;
+    let shows = |monitor_index: usize, head_index: usize| {
+        let monitor = monitors[monitor_index].monitor();
+        validate_monitor_dimensions(&monitor.identity.id, monitor.width_px, monitor.height_px)
+            .is_ok()
+            && (monitor.rotation == Rotation::Degrees0
+                || inventory.heads()[head_index].supports_rotation)
+    };
+    arcen_outputs::closest_fit::closest_fit_planned(
+        monitors.len(),
+        primary,
+        inventory.len(),
+        shows,
+        |pairs| {
+            // The planner gives the primary the first head and the others
+            // the next heads in roster order: the order the pairs come in.
+            let mut shown: Vec<usize> = pairs.iter().map(|pair| pair.monitor).collect();
+            shown.sort_unstable();
+            let topology = RequestedMonitorTopology::new(
+                shown.iter().map(|&index| monitors[index].clone()).collect(),
+            )?;
+            let heads = HeadInventory::new(
+                pairs
+                    .iter()
+                    .map(|pair| inventory.heads()[pair.output].clone())
+                    .collect(),
+            )?;
+            plan_topology_within(&topology, generation, &heads, max_screen_edge)
+        },
+    )
+    .map(|(_, plan)| plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

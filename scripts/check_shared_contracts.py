@@ -47,8 +47,15 @@ and ``scripts/ci/shared-contracts.toml`` and checks:
   locations and platform-specific keys) and ``platform`` may differ, so an
   administrator gets the same defaults on every host.
 
+With ``--base REV`` (without ``--impact``) the plain check also compares the
+clone baseline with its merge base: a change may lower ceilings, never raise
+one, widen the window or drop a recorded pair, unless it names the raise
+under ``[raised]`` with a reason (``platform_differences.check_clone_baseline_edit``).
+
 It also prints the Shared Adoption Index trend (see
-``shared_adoption_index.py``); that number is informational, not a gate.
+``shared_adoption_index.py``); that number is informational, not a gate. Its
+published history is gated: one row per release, and a released ``VERSION``
+must have its row (``shared_adoption_index.py --check-record``).
 
 Change-impact mode (``--impact --base REV [--head REV]``) lists, for the
 shared crates a change touches, every affected consumer path and the
@@ -58,7 +65,7 @@ results; ``--gate`` fails while a mandatory validation lacks a ``passed``
 result for the head revision.
 
 Usage: ``scripts/check_shared_contracts.py [--root DIR] [--write-baseline]
-[--write-report] [--write-clone-baseline] [--impact --base REV [--head REV] [--evidence FILE]... [--gate]]``
+[--write-report] [--write-clone-baseline] [--base REV] [--impact --base REV [--head REV] [--evidence FILE]... [--gate]]``
 """
 
 from __future__ import annotations
@@ -138,10 +145,15 @@ def strip_test_code(source: str) -> str:
 
 
 def production_sources(root: Path, prefix: str) -> dict[str, str]:
-    """Production Rust source under ``prefix``, test code removed."""
+    """Production Rust source under ``prefix`` (a directory or one file),
+    test code removed."""
     base = root / prefix
     sources: dict[str, str] = {}
     if not base.exists():
+        return sources
+    if base.is_file():
+        if base.suffix == ".rs":
+            sources[prefix] = strip_test_code(base.read_text(errors="replace"))
         return sources
     for path in sorted(base.rglob("*.rs")):
         relative = path.relative_to(root).as_posix()
@@ -366,6 +378,17 @@ PATH_ATTR = re.compile(r'#\[path\s*=\s*"(?P<path>[^"]+)"\s*\]')
 GLOBAL_BUILD_INPUTS = re.compile(r"^(?:rust-toolchain(?:\.toml)?|\.cargo/.*)$")
 
 Reader = Callable[[str], "str | None"]
+
+
+def check_adoption_history(root: Path, report: Report) -> None:
+    """The adoption history stays one row per release (``--check-record``)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import shared_adoption_index  # noqa: PLC0415
+
+    errors = shared_adoption_index.check_record(root)
+    report.failures.extend(errors)
+    if not errors:
+        report.notes.append("adoption history: one row per release")
 
 
 def check_operations_references(root: Path, report: Report) -> None:
@@ -2382,6 +2405,7 @@ def run(
     check_ratchet(root, contracts, report, write_baseline)
     check_default_configs(root, contracts, report)
     check_operations_references(root, report)
+    check_adoption_history(root, report)
     platform_differences.check(root, report, write_report, write_clone_baseline)
     return report
 
@@ -2515,7 +2539,10 @@ def main() -> int:
     )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--impact", action="store_true", help="list validation a change requires")
-    parser.add_argument("--base", help="comparison revision for --impact")
+    parser.add_argument(
+        "--base",
+        help="comparison revision for --impact; without it, the clone baseline's merge base",
+    )
     parser.add_argument("--head", default="HEAD", help="candidate revision (default HEAD)")
     parser.add_argument("--evidence", type=Path, action="append", default=[])
     parser.add_argument(
@@ -2550,6 +2577,14 @@ def main() -> int:
         write_report=args.write_report,
         write_clone_baseline=args.write_clone_baseline,
     )
+    if args.base:
+        base_clones = platform_differences.read_clone_baseline_at(args.root, args.base)
+        if base_clones is None:
+            report.failures.append(f"clones: cannot read the clone baseline at {args.base}")
+        else:
+            platform_differences.check_clone_baseline_edit(
+                base_clones, platform_differences.read_clone_baseline(args.root), report
+            )
     if args.verbose:
         for note in report.notes:
             print(f"  {note}")

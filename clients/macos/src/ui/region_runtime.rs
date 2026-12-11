@@ -476,6 +476,33 @@ mod tests {
                 )
                 .unwrap(),
         );
+        // The pen leaves before the mouse clicks: while it is in range the
+        // mouse may not press (ED-0001).
+        sequence = sequence.saturating_add(1);
+        emitted.push(
+            runtime
+                .pen(
+                    secondary,
+                    PenEvent {
+                        x: 0.25,
+                        y: 0.75,
+                        pressure: 0.0,
+                        tilt_x_degrees: 0.0,
+                        tilt_y_degrees: 0.0,
+                        rotation_degrees: 0.0,
+                        tool: PenTool::Tip,
+                        in_proximity: false,
+                        touching: false,
+                        buttons: 0,
+                        metadata: LowLatencyMetadata {
+                            sequence,
+                            timestamp_ns: 14,
+                            coalescable: false,
+                        },
+                    },
+                )
+                .unwrap(),
+        );
         emitted.extend(
             runtime
                 .pointer_button(secondary, (0.75, 0.5), 3, true, &mut sequence, 15)
@@ -500,6 +527,7 @@ mod tests {
                 "region_pointer_leave",
                 "region_pointer_enter",
                 "region_pointer_button",
+                "region_pen_event",
                 "region_pen_event",
                 "region_pointer_button",
                 "region_pointer_button",

@@ -126,6 +126,60 @@
           "owner": "Windows Host"
         }
       ]
+    },
+    {
+      "package": "arcen-session",
+      "dependency_kind": "normal",
+      "contracts": ["direct_resume", "local_proof"]
+    },
+    {
+      "package": "arcen-pier-macos",
+      "dependency_kind": "normal",
+      "contracts": ["code_identity"],
+      "paths": [
+        {
+          "id": "macos-pier-agent-identity",
+          "entry_points": ["hosts/macos/src/microphone_input.rs"],
+          "build_profiles": ["macos-pier"],
+          "validation": ["macos-pier-test"],
+          "owner": "macOS Host"
+        }
+      ]
+    },
+    {
+      "package": "arcen-usb-helper",
+      "dependency_kind": "normal",
+      "contracts": ["code_identity", "local_proof"],
+      "paths": [
+        {
+          "id": "macos-usb-helper-deck-proof",
+          "entry_points": ["clients/macos/usb-helper/src/proof.rs"],
+          "build_profiles": ["macos-usb-helper-apple-silicon", "macos-usb-helper-intel"],
+          "validation": ["macos-usb-helper-iousbhost-test", "macos-deck-usb-lab"],
+          "owner": "macOS Client"
+        }
+      ]
+    },
+    {
+      "package": "arcen-usb-service",
+      "dependency_kind": "normal",
+      "contracts": ["code_identity"],
+      "paths": [
+        {
+          "id": "windows-usb-component-signed-deck",
+          "entry_points": [
+            "clients/windows/usb/service/src/win/pipe.rs",
+            "clients/windows/usb/service/src/win/signer.rs"
+          ],
+          "build_profiles": ["windows-usb-component"],
+          "validation": [
+            "windows-usb-component-typecheck",
+            "windows-usb-component-test",
+            "windows-usb-component-lab"
+          ],
+          "owner": "Windows Client"
+        }
+      ]
     }
   ]
 }

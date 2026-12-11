@@ -56,6 +56,38 @@ pub fn resume_hold_ended(reason_class: &str, held_ms: u64) -> Option<StructuredF
     Some(fields)
 }
 
+/// Builds the fields for `ENCODER_ADMISSION_FPS_REDUCED`: the rate the
+/// session asked for and the one its encoder set was admitted at, why, which
+/// candidate set was chosen and how many displays it serves.
+#[must_use]
+pub fn encoder_admission_fps_reduced(
+    requested_fps: u32,
+    admitted_fps: u32,
+    reason: &str,
+    selected_candidate_index: usize,
+    monitor_count: usize,
+) -> Option<StructuredFields> {
+    let count = |value: usize| FieldValue::Integer(i64::try_from(value).unwrap_or(i64::MAX));
+    let mut fields = StructuredFields::default();
+    fields
+        .insert(
+            "requested_fps",
+            FieldValue::Integer(i64::from(requested_fps)),
+        )
+        .ok()?;
+    fields
+        .insert("admitted_fps", FieldValue::Integer(i64::from(admitted_fps)))
+        .ok()?;
+    fields
+        .insert("reason", FieldValue::String(reason.to_owned()))
+        .ok()?;
+    fields
+        .insert("candidate", count(selected_candidate_index))
+        .ok()?;
+    fields.insert("monitor_count", count(monitor_count)).ok()?;
+    Some(fields)
+}
+
 /// Builds the fields for `SESSION_HANDOVER`.
 ///
 /// `reason_class` says what became of the sign-in or the change of account;
@@ -512,6 +544,23 @@ mod tests {
         };
         ValidatedLifecycleEvent::new(kind, CorrelationId::from_uuid_v4_bytes([5; 16]), fields)
             .is_ok()
+    }
+
+    #[test]
+    fn an_encoder_fps_step_down_carries_the_schemas_fields() {
+        let fields = encoder_admission_fps_reduced(60, 30, "encoder_budget", 2, usize::MAX);
+        assert!(accepted(
+            LifecycleEventKind::EncoderAdmissionFpsReduced,
+            fields.clone()
+        ));
+        let fields = fields.expect("fields");
+        let value = |key: &str| serde_json::to_value(&fields).expect("json")[key].clone();
+        assert_eq!(value("requested_fps"), 60);
+        assert_eq!(value("admitted_fps"), 30);
+        assert_eq!(value("reason"), "encoder_budget");
+        assert_eq!(value("candidate"), 2);
+        // A count past the field's range saturates rather than wrapping.
+        assert_eq!(value("monitor_count"), i64::MAX);
     }
 
     #[test]

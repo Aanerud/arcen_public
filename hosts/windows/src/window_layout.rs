@@ -100,18 +100,20 @@ pub(crate) fn record_path(journal: &Path) -> PathBuf {
 fn write_record(path: &Path, record: &WindowLayoutRecord) -> Result<(), String> {
     let payload = serde_json::to_vec(record)
         .map_err(|error| format!("serialise window layout record: {error}"))?;
-    crate::recovery::write_atomic_bytes(path, &payload, MAX_RECORD_BYTES, "window layout record")
+    crate::recovery::write_atomic_agent_record(
+        path,
+        &payload,
+        MAX_RECORD_BYTES,
+        "window layout record",
+    )
 }
 
 fn read_record(path: &Path) -> Result<Option<WindowLayoutRecord>, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("read window layout record {path:?}: {error}")),
+    let Some(bytes) =
+        crate::recovery::read_agent_record(path, MAX_RECORD_BYTES, "window layout record")?
+    else {
+        return Ok(None);
     };
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(format!("window layout record {path:?} is too large"));
-    }
     let record: WindowLayoutRecord = serde_json::from_slice(&bytes)
         .map_err(|error| format!("parse window layout record {path:?}: {error}"))?;
     if record.version != RECORD_VERSION {
@@ -185,13 +187,13 @@ impl SessionWindows {
 
     /// The lease changed nothing: forget the record.
     pub(crate) fn discard(self) {
-        let _ = crate::recovery::remove_file(&self.path, "window layout record");
+        let _ = crate::recovery::remove_agent_record(&self.path, "window layout record");
     }
 
     /// Moves the windows the session stranded, after the displays are back.
     pub(crate) fn repatriate(self) {
         repatriate_record(&self.record);
-        let _ = crate::recovery::remove_file(&self.path, "window layout record");
+        let _ = crate::recovery::remove_agent_record(&self.path, "window layout record");
     }
 }
 
@@ -205,13 +207,13 @@ pub(crate) fn repatriate_pending(journal: &Path) {
         Ok(None) => return,
         Err(error) => tracing::warn!(target: DISPLAY, %error, "window layout record ignored"),
     }
-    let _ = crate::recovery::remove_file(&path, "window layout record");
+    let _ = crate::recovery::remove_agent_record(&path, "window layout record");
 }
 
 /// Forgets the window record next to the display journal at `journal` (its
 /// windows belonged to a desktop that is gone).
 pub(crate) fn discard_pending(journal: &Path) {
-    let _ = crate::recovery::remove_file(&record_path(journal), "window layout record");
+    let _ = crate::recovery::remove_agent_record(&record_path(journal), "window layout record");
 }
 
 fn repatriate_record(record: &WindowLayoutRecord) {

@@ -525,9 +525,207 @@ impl ServiceStartWatch {
     }
 }
 
+/// One installed file a native installer replaced or created during an
+/// install, in the order it did so: `live` is the file's installed path, and
+/// `previous` where the file it replaced was moved (`None`: there was none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedFile<P> {
+    pub live: P,
+    pub previous: Option<P>,
+}
+
+/// One step of putting the previous version back after a failed install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreStep<P> {
+    /// Remove what the install put at `live` (if anything), then move
+    /// `previous` back to it.
+    PutBack { previous: P, live: P },
+    /// Remove what the install put at `live`, where nothing was before.
+    Remove { live: P },
+}
+
+/// How an install that failed puts back the version it replaced: every
+/// file it replaced or created, undone in the reverse order, so a file
+/// replaced twice (moved aside, then written again) ends as it was first
+/// found. An install that replaced nothing it had found (a first install)
+/// has nothing to put back: `None`, and its files stay for a retry.
+#[must_use]
+pub fn restore_previous_version<P: Clone>(
+    replaced: &[ReplacedFile<P>],
+) -> Option<Vec<RestoreStep<P>>> {
+    if replaced.iter().all(|file| file.previous.is_none()) {
+        return None;
+    }
+    Some(
+        replaced
+            .iter()
+            .rev()
+            .map(|file| match &file.previous {
+                Some(previous) => RestoreStep::PutBack {
+                    previous: previous.clone(),
+                    live: file.live.clone(),
+                },
+                None => RestoreStep::Remove {
+                    live: file.live.clone(),
+                },
+            })
+            .collect(),
+    )
+}
+
+/// What the service manager reports about the Pier service an uninstall is
+/// about to remove, before or after asking it to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstalledServiceReading {
+    /// The manager knows no such service, and none of it runs.
+    Absent,
+    /// The service is known, not running, and has no process left.
+    Stopped,
+    /// The service runs, starts or stops, or a process of it remains:
+    /// `state` is the manager's name for its state, `process_id` 0 when it
+    /// reports none.
+    Active { state: String, process_id: u32 },
+    /// The state could not be read, and why.
+    Unreadable(String),
+}
+
+impl InstalledServiceReading {
+    /// Whether the uninstall must ask the manager to stop the service. Only
+    /// a service the manager does not know at all is left alone; one it
+    /// cannot read is stopped, and then proven stopped.
+    #[must_use]
+    pub const fn needs_stop(&self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+}
+
+/// Why an uninstall removes nothing: the service may still be running the
+/// files it would remove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UninstallStopRefusal {
+    /// The service is still running after the stop request.
+    StillRunning {
+        state: String,
+        process_id: u32,
+        /// Why the stop request failed, when it did.
+        stop_error: Option<String>,
+    },
+    /// Whether the service stopped cannot be proven.
+    Inconclusive {
+        reading: String,
+        stop_error: Option<String>,
+    },
+}
+
+impl Display for UninstallStopRefusal {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        let stop_error = |error: &Option<String>| {
+            error
+                .as_deref()
+                .map_or_else(String::new, |error| format!(" (stop request: {error})"))
+        };
+        match self {
+            Self::StillRunning {
+                state,
+                process_id,
+                stop_error: error,
+            } => {
+                write!(formatter, "the Pier service is still {state}")?;
+                if *process_id != 0 {
+                    write!(formatter, " (main process {process_id})")?;
+                }
+                write!(formatter, "{}", stop_error(error))
+            }
+            Self::Inconclusive {
+                reading,
+                stop_error: error,
+            } => write!(
+                formatter,
+                "whether the Pier service stopped cannot be read: {reading}{}",
+                stop_error(error)
+            ),
+        }?;
+        write!(
+            formatter,
+            "; nothing was removed, so the running service keeps its files"
+        )
+    }
+}
+
+impl Error for UninstallStopRefusal {}
+
+/// Whether an uninstall may remove the service's files, from the result of
+/// its stop request (`Err` when the manager refused or failed it) and what
+/// the manager reports afterwards. Only a service proven absent or stopped
+/// with no process left admits removal; a failed stop request over a
+/// service that did stop is not a refusal.
+///
+/// # Errors
+///
+/// [`UninstallStopRefusal`] while the service may still run.
+pub fn confirm_stopped_for_uninstall(
+    stop: Result<(), String>,
+    after: &InstalledServiceReading,
+) -> Result<(), UninstallStopRefusal> {
+    let stop_error = stop.err();
+    match after {
+        InstalledServiceReading::Absent | InstalledServiceReading::Stopped => Ok(()),
+        InstalledServiceReading::Active { state, process_id } => {
+            Err(UninstallStopRefusal::StillRunning {
+                state: state.clone(),
+                process_id: *process_id,
+                stop_error,
+            })
+        }
+        InstalledServiceReading::Unreadable(reading) => Err(UninstallStopRefusal::Inconclusive {
+            reading: reading.clone(),
+            stop_error,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uninstall_removes_files_only_under_a_service_proven_stopped() {
+        assert!(!InstalledServiceReading::Absent.needs_stop());
+        assert!(InstalledServiceReading::Stopped.needs_stop());
+        assert!(InstalledServiceReading::Unreadable("bus".into()).needs_stop());
+
+        assert_eq!(
+            confirm_stopped_for_uninstall(Ok(()), &InstalledServiceReading::Stopped),
+            Ok(())
+        );
+        assert_eq!(
+            confirm_stopped_for_uninstall(Err("refused".into()), &InstalledServiceReading::Absent),
+            Ok(()),
+            "a stop that failed over a service that is gone is no refusal"
+        );
+        let running = InstalledServiceReading::Active {
+            state: "active".into(),
+            process_id: 4242,
+        };
+        let refusal = confirm_stopped_for_uninstall(Err("access denied".into()), &running)
+            .expect_err("a running service keeps its files");
+        let text = refusal.to_string();
+        assert!(text.contains("still active"), "{text}");
+        assert!(text.contains("4242"), "{text}");
+        assert!(text.contains("access denied"), "{text}");
+        assert!(text.contains("nothing was removed"), "{text}");
+        assert!(matches!(
+            confirm_stopped_for_uninstall(Ok(()), &running),
+            Err(UninstallStopRefusal::StillRunning { .. })
+        ));
+        assert!(matches!(
+            confirm_stopped_for_uninstall(
+                Ok(()),
+                &InstalledServiceReading::Unreadable("no bus".into())
+            ),
+            Err(UninstallStopRefusal::Inconclusive { .. })
+        ));
+    }
 
     #[test]
     fn only_a_proven_service_or_an_explicit_no_service_install_finishes() {
@@ -871,5 +1069,46 @@ mod tests {
             }
         );
         assert_eq!(transaction.phase(), InstallPhase::New);
+    }
+
+    /// #711 R4-11: a failed upgrade puts back every file it replaced, last
+    /// change first; a first install has no previous version to restore.
+    #[test]
+    fn a_failed_upgrade_puts_the_previous_version_back_in_reverse() {
+        let replaced = [
+            ReplacedFile {
+                live: "pier.exe",
+                previous: Some("rollback/pier.exe.pre-1"),
+            },
+            ReplacedFile {
+                live: "pier.json",
+                previous: Some("pier.json.unreadable-1"),
+            },
+            ReplacedFile {
+                live: "pier.json",
+                previous: None,
+            },
+            ReplacedFile {
+                live: "NOTICE",
+                previous: None,
+            },
+        ];
+        assert_eq!(
+            restore_previous_version(&replaced),
+            Some(vec![
+                RestoreStep::Remove { live: "NOTICE" },
+                RestoreStep::Remove { live: "pier.json" },
+                RestoreStep::PutBack {
+                    previous: "pier.json.unreadable-1",
+                    live: "pier.json",
+                },
+                RestoreStep::PutBack {
+                    previous: "rollback/pier.exe.pre-1",
+                    live: "pier.exe",
+                },
+            ])
+        );
+        assert_eq!(restore_previous_version(&replaced[2..]), None);
+        assert_eq!(restore_previous_version::<&str>(&[]), None);
     }
 }

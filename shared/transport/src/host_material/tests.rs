@@ -629,6 +629,13 @@ fn reload_keeps_the_last_good_material_and_expiry_refuses_new_handshakes() {
         .expect("key")
         .bytes = issued("other.example").1;
     let failed = material.reload(&mismatch);
+    // What a Pier does with it: every event, in order, then the result.
+    let mut emitted = Vec::new();
+    assert_eq!(
+        failed.clone().emit_then_result(|event| emitted.push(event)),
+        Err(HostTlsError::CertificateRejected)
+    );
+    assert_eq!(emitted, failed.events);
     assert_eq!(failed.result, Err(HostTlsError::CertificateRejected));
     assert_eq!(failed.events.len(), 1);
     assert_eq!(
@@ -642,6 +649,14 @@ fn reload_keeps_the_last_good_material_and_expiry_refuses_new_handshakes() {
     );
 
     let reloaded = material.reload(&good_file_system());
+    let mut emitted = Vec::new();
+    assert_eq!(
+        reloaded
+            .clone()
+            .emit_then_result(|event| emitted.push(event)),
+        Ok(())
+    );
+    assert_eq!(emitted, reloaded.events);
     assert_eq!(reloaded.result, Ok(()));
     assert_eq!(
         reloaded.events[0].kind,

@@ -246,6 +246,211 @@ impl From<MediaContractError> for VirtualTopologyError {
     }
 }
 
+/// The order a roster is placed and numbered in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RosterOrder {
+    /// The Deck's own order: monitor `n` of the request is session
+    /// monitor `n` (the Linux Pier's virtual outputs).
+    Requested,
+    /// The Deck's primary first, then the others in the Deck's order,
+    /// numbered in that order (the macOS Pier's virtual displays).
+    PrimaryFirst,
+}
+
+/// One monitor placed on the virtual desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualGeometryRow {
+    /// The monitor's index in the request.
+    pub roster_index: usize,
+    pub client_display_id: String,
+    /// Its session monitor id, from its position in the [`RosterOrder`].
+    pub session_monitor_id: SessionMonitorId,
+    /// Its requested logical rectangle, as the Deck arranged it.
+    pub logical_rect: LayoutRect,
+    /// Its signed pixel rectangle, placed around the primary at `(0, 0)`.
+    pub signed_rect: LayoutRect,
+    /// The same rectangle translated so the desktop starts at `(0, 0)`.
+    pub applied_rect: LayoutRect,
+}
+
+/// A roster placed on a virtual desktop, in its [`RosterOrder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualGeometry {
+    pub rows: Vec<VirtualGeometryRow>,
+    /// The width of the desktop's bounding box.
+    pub desktop_width: u32,
+    /// The height of the desktop's bounding box.
+    pub desktop_height: u32,
+}
+
+/// Places every monitor of `requested` in `order`: one edge-aware walk from
+/// the Deck's primary, as-seen sizes (`AlreadyCompositorOriented`), each
+/// monitor's signed rectangle around the primary and the same rectangle
+/// translated so the desktop starts at `(0, 0)`, numbered from 1 in `order`.
+/// Geometry only: a backend's own limits (sizes, refresh, rotation, desktop
+/// size) are checked by its planner, such as [`plan_virtual_topology`].
+///
+/// # Errors
+///
+/// [`VirtualTopologyError`] for a roster without exactly one primary, a
+/// placement the shared walk refuses, or a coordinate out of range.
+pub fn place_virtual_roster(
+    requested: &RequestedMonitorTopology,
+    order: RosterOrder,
+) -> Result<VirtualGeometry, VirtualTopologyError> {
+    let monitors = requested.monitors();
+    let primary_index = monitors
+        .iter()
+        .position(|monitor| monitor.monitor().primary)
+        .ok_or(MediaContractError::PrimaryMonitorCount(0))?;
+    let ordered: Vec<usize> = match order {
+        RosterOrder::Requested => (0..monitors.len()).collect(),
+        RosterOrder::PrimaryFirst => std::iter::once(primary_index)
+            .chain((0..monitors.len()).filter(|index| *index != primary_index))
+            .collect(),
+    };
+    let ordered_monitors: Vec<_> = ordered
+        .iter()
+        .map(|&index| monitors[index].clone())
+        .collect();
+    let primary_position = ordered
+        .iter()
+        .position(|&index| index == primary_index)
+        .unwrap_or(0);
+    let signed = arcen_media::place_monitors(
+        &ordered_monitors,
+        primary_position,
+        VIRTUAL_TRANSFORM_CONVENTION,
+        OriginPolicy::PreserveSigned,
+    )?;
+    let applied = arcen_media::apply_origin_policy(signed.rects().to_vec(), VIRTUAL_ORIGIN_POLICY)?;
+    let bounds = applied.bounds();
+    let mut rows = Vec::with_capacity(ordered.len());
+    for (position, ((&roster_index, signed_rect), applied_rect)) in ordered
+        .iter()
+        .zip(signed.rects())
+        .zip(applied.rects())
+        .enumerate()
+    {
+        let monitor = &monitors[roster_index];
+        let session_monitor_id = u16::try_from(position + 1)
+            .map_err(|_| MediaContractError::CoordinateOverflow)
+            .and_then(SessionMonitorId::new)?;
+        rows.push(VirtualGeometryRow {
+            roster_index,
+            client_display_id: monitor.client_display_id()?.as_str().to_owned(),
+            session_monitor_id,
+            logical_rect: monitor.logical_arrangement_rect()?,
+            signed_rect: *signed_rect,
+            applied_rect: *applied_rect,
+        });
+    }
+    Ok(VirtualGeometry {
+        rows,
+        desktop_width: bounds.width,
+        desktop_height: bounds.height,
+    })
+}
+
+/// How a created display's refresh follows the rate it is captured at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshCadence {
+    /// The lowest refresh a display is created at.
+    pub min_hz: u32,
+    /// The highest refresh a display is created at.
+    pub max_hz: u32,
+    /// Display refreshes per captured frame: a capture that lands on every
+    /// vsync of a display refreshing at exactly its rate can lose half of
+    /// them, so a backend asks for a spare one.
+    pub vsyncs_per_frame: u32,
+}
+
+impl RefreshCadence {
+    /// The highest capture rate this cadence serves: one frame per
+    /// `vsyncs_per_frame` refreshes of its fastest display.
+    #[must_use]
+    pub const fn max_capture_fps(self) -> u32 {
+        match self.max_hz.checked_div(self.vsyncs_per_frame) {
+            Some(fps) => fps,
+            None => self.max_hz,
+        }
+    }
+}
+
+/// The refresh to create a display at for capture at `fps`: `fps` times the
+/// cadence's vsyncs per frame, at least the Deck display's own
+/// `requested_hz` when the request names one, within the cadence's range.
+/// Not the rate the monitor is served at; that is the session's.
+#[must_use]
+pub fn arranged_hz(fps: u32, requested_hz: Option<u32>, cadence: RefreshCadence) -> u32 {
+    let floor = cadence.min_hz.min(cadence.max_hz);
+    requested_hz
+        .unwrap_or(0)
+        .max(fps.max(1).saturating_mul(cadence.vsyncs_per_frame.max(1)))
+        .clamp(floor, cadence.max_hz)
+}
+
+/// The name a created display takes when the Deck display has none.
+pub const UNNAMED_PANEL: &str = "Deck display";
+
+/// What a Deck display reports about its panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanelInput<'a> {
+    /// The Deck display's name, untrimmed.
+    pub name: &'a str,
+    /// Reported width in millimetres; zero or not finite when unknown.
+    pub width_mm: f32,
+    /// Reported height in millimetres; zero or not finite when unknown.
+    pub height_mm: f32,
+    /// The Deck display's scale, for a size derived when none is reported.
+    pub scale: f32,
+    /// The Deck display's colour report, interpreted by the shared rule.
+    pub color: Option<arcen_media::display_color::DisplayColor>,
+}
+
+/// The panel a created display presents for a Deck display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelFacts {
+    /// Physical width and height in millimetres: the Deck's when it reports
+    /// them, otherwise derived from the served pixels and its scale.
+    pub size_mm: (u32, u32),
+    /// The Deck display's name, trimmed, or [`UNNAMED_PANEL`].
+    pub name: String,
+    /// The Deck display's colour report.
+    pub color: Option<arcen_media::display_color::DisplayColor>,
+}
+
+/// The panel facts for a display served at `served` (width, height) pixels,
+/// by the size rule the Windows Pier's EDID uses
+/// ([`crate::edid::physical_size_mm`]), so every created display gives a
+/// Deck panel the same density.
+#[must_use]
+pub fn panel_facts(input: PanelInput<'_>, served: (u32, u32)) -> PanelFacts {
+    let size_mm = crate::edid::physical_size_mm(crate::edid::EdidRequest {
+        width: served.0,
+        height: served.1,
+        refresh_hz: 0,
+        width_mm: input.width_mm,
+        height_mm: input.height_mm,
+        scale: input.scale,
+        product_id: 0,
+        serial: 0,
+        // shared-contract colourless-edid: `physical_size_mm` reads only the
+        // size facts; the colour is carried in the panel facts below.
+        color: None,
+    });
+    let name = input.name.trim();
+    PanelFacts {
+        size_mm,
+        name: if name.is_empty() {
+            UNNAMED_PANEL.to_owned()
+        } else {
+            name.to_owned()
+        },
+        color: input.color,
+    }
+}
+
 /// Plans `requested` onto one virtual output per monitor, as `generation`.
 ///
 /// Atomic: either every monitor is planned or the whole topology is refused.
@@ -300,42 +505,31 @@ pub fn plan_virtual_topology(
             });
         }
     }
-    let primary_index = monitors
-        .iter()
-        .position(|monitor| monitor.monitor().primary)
-        .ok_or(MediaContractError::PrimaryMonitorCount(0))?;
-    let placed = arcen_media::place_monitors(
-        monitors,
-        primary_index,
-        VIRTUAL_TRANSFORM_CONVENTION,
-        VIRTUAL_ORIGIN_POLICY,
-    )?;
-    let bounds = placed.bounds();
-    if bounds.width > limits.max_desktop_edge || bounds.height > limits.max_desktop_edge {
+    let geometry = place_virtual_roster(requested, RosterOrder::Requested)?;
+    if geometry.desktop_width > limits.max_desktop_edge
+        || geometry.desktop_height > limits.max_desktop_edge
+    {
         return Err(VirtualTopologyError::DesktopTooLarge {
-            width: bounds.width,
-            height: bounds.height,
+            width: geometry.desktop_width,
+            height: geometry.desktop_height,
         });
     }
     let mut outputs = Vec::with_capacity(monitors.len());
-    for (index, (monitor, rect)) in monitors.iter().zip(placed.rects()).enumerate() {
+    for row in geometry.rows {
+        let monitor = &monitors[row.roster_index];
         let raw = monitor.monitor();
-        let session_monitor_id = u16::try_from(index + 1)
-            .map_err(|_| MediaContractError::CoordinateOverflow)
-            .and_then(SessionMonitorId::new)?;
+        let rect = row.applied_rect;
         let physical_size = PhysicalSize::new(raw.width_px, raw.height_px)
             .map_err(TopologyPlacementError::Region)?;
         outputs.push(VirtualOutputPlan {
-            session_monitor_id,
-            client_display_id: monitor.client_display_id()?.as_str().to_owned(),
+            session_monitor_id: row.session_monitor_id,
+            client_display_id: row.client_display_id,
             x: rect.x,
             y: rect.y,
             width: rect.width,
             height: rect.height,
             refresh_hz: raw.refresh_hz,
-            logical_rect: arcen_media::logical_rect_from_layout(
-                monitor.logical_arrangement_rect()?,
-            )?,
+            logical_rect: arcen_media::logical_rect_from_layout(row.logical_rect)?,
             physical_size,
             scale: arcen_media::scale120_from_scale(raw.scale)?,
             width_mm: crate::ui_scale::whole_millimetres(raw.width_mm),
@@ -346,8 +540,8 @@ pub fn plan_virtual_topology(
     }
     Ok(VirtualTopologyPlan {
         generation,
-        desktop_width: bounds.width,
-        desktop_height: bounds.height,
+        desktop_width: geometry.desktop_width,
+        desktop_height: geometry.desktop_height,
         outputs,
     })
 }
@@ -400,6 +594,197 @@ mod tests {
 
     fn generation() -> TopologyGeneration {
         TopologyGeneration::new(1).expect("generation")
+    }
+
+    fn ids(geometry: &VirtualGeometry) -> Vec<(&str, u16)> {
+        geometry
+            .rows
+            .iter()
+            .map(|row| (row.client_display_id.as_str(), row.session_monitor_id.get()))
+            .collect()
+    }
+
+    #[test]
+    fn the_roster_order_decides_the_numbering_and_not_the_places() {
+        let roster = topology(vec![
+            monitor("left", -1920, 0, 1920, 1080, false),
+            monitor("primary", 0, 0, 1920, 1080, true),
+            monitor("above", 0, -1080, 1920, 1080, false),
+        ]);
+        let requested = place_virtual_roster(&roster, RosterOrder::Requested).expect("placed");
+        let first = place_virtual_roster(&roster, RosterOrder::PrimaryFirst).expect("placed");
+        assert_eq!(ids(&requested), [("left", 1), ("primary", 2), ("above", 3)]);
+        assert_eq!(ids(&first), [("primary", 1), ("left", 2), ("above", 3)]);
+        let place = |geometry: &VirtualGeometry, id: &str| {
+            geometry
+                .rows
+                .iter()
+                .find(|row| row.client_display_id == id)
+                .map(|row| (row.signed_rect, row.applied_rect))
+        };
+        for id in ["left", "primary", "above"] {
+            assert_eq!(place(&requested, id), place(&first, id));
+        }
+    }
+
+    /// The macOS Pier's offset fixture: a 1800x1130 built-in left of and
+    /// below a 2560x1440 primary.
+    #[test]
+    fn a_primary_first_roster_keeps_signed_and_translated_places_apart() {
+        let geometry = place_virtual_roster(
+            &topology(vec![
+                monitor("built-in", -1800, 832, 1800, 1130, false),
+                monitor("primary", 0, 0, 2560, 1440, true),
+            ]),
+            RosterOrder::PrimaryFirst,
+        )
+        .expect("placed");
+        assert_eq!(
+            (geometry.desktop_width, geometry.desktop_height),
+            (4360, 1962)
+        );
+        assert_eq!(ids(&geometry), [("primary", 1), ("built-in", 2)]);
+        let (primary, built_in) = (&geometry.rows[0], &geometry.rows[1]);
+        assert_eq!((primary.applied_rect.x, primary.applied_rect.y), (1800, 0));
+        assert_eq!((built_in.applied_rect.x, built_in.applied_rect.y), (0, 832));
+        assert_eq!(
+            (built_in.signed_rect.x, built_in.signed_rect.y),
+            (-1800, 832)
+        );
+        assert_eq!(
+            (built_in.logical_rect.x, built_in.logical_rect.y),
+            (-1800, 832)
+        );
+    }
+
+    const MAC_CADENCE: RefreshCadence = RefreshCadence {
+        min_hz: 60,
+        max_hz: 120,
+        vsyncs_per_frame: 2,
+    };
+
+    #[test]
+    fn a_created_display_refreshes_at_a_spare_vsync_within_the_cadence() {
+        assert_eq!(arranged_hz(0, None, MAC_CADENCE), 60);
+        assert_eq!(arranged_hz(30, None, MAC_CADENCE), 60);
+        assert_eq!(arranged_hz(45, None, MAC_CADENCE), 90);
+        assert_eq!(arranged_hz(60, None, MAC_CADENCE), 120);
+        assert_eq!(arranged_hz(u32::MAX, None, MAC_CADENCE), 120);
+        assert_eq!(
+            arranged_hz(30, Some(100), MAC_CADENCE),
+            100,
+            "the Deck display's own faster rate"
+        );
+        assert_eq!(arranged_hz(30, Some(240), MAC_CADENCE), 120);
+        assert_eq!(arranged_hz(60, Some(50), MAC_CADENCE), 120);
+        assert_eq!(MAC_CADENCE.max_capture_fps(), 60);
+        let inverted = RefreshCadence {
+            min_hz: 90,
+            max_hz: 60,
+            vsyncs_per_frame: 0,
+        };
+        assert_eq!(arranged_hz(10, None, inverted), 60, "never panics");
+        assert_eq!(inverted.max_capture_fps(), 60);
+    }
+
+    #[test]
+    fn panel_facts_take_the_reported_size_or_derive_it_from_the_served_pixels() {
+        let reported = panel_facts(
+            PanelInput {
+                name: "  Studio  ",
+                width_mm: 302.0,
+                height_mm: 196.0,
+                scale: 2.0,
+                color: None,
+            },
+            (1800, 1130),
+        );
+        assert_eq!(reported.size_mm, (302, 196));
+        assert_eq!(reported.name, "Studio");
+        let derived = panel_facts(
+            PanelInput {
+                name: " ",
+                width_mm: 0.0,
+                height_mm: f32::NAN,
+                scale: 2.0,
+                color: None,
+            },
+            (1800, 1130),
+        );
+        assert_eq!(derived.size_mm, (238, 149));
+        assert_eq!(derived.name, UNNAMED_PANEL);
+    }
+
+    /// The macOS Pier's mixed-scale fixture: a 1x monitor listed first on the
+    /// left, a 2x Retina primary (1440x900 points, 2880x1800 pixels) and a 1x
+    /// quarter-turned portrait monitor on the right, 300 points higher.
+    #[test]
+    fn mixed_scales_and_a_rotation_place_from_the_primary_in_pixels() {
+        let retina = {
+            let mut placed = monitor("retina", 0, 0, 2880, 1800, true).monitor().clone();
+            placed.scale = 2.0;
+            RequestedMonitor::new(placed, 1440, 900).expect("retina")
+        };
+        let portrait = {
+            let mut placed = monitor("portrait", 1440, -300, 1080, 1920, false)
+                .monitor()
+                .clone();
+            placed.rotation = Rotation::Degrees90;
+            RequestedMonitor::new(placed, 1080, 1920).expect("portrait")
+        };
+        let geometry = place_virtual_roster(
+            &topology(vec![
+                monitor("left", -1920, 0, 1920, 1080, false),
+                retina,
+                portrait,
+            ]),
+            RosterOrder::PrimaryFirst,
+        )
+        .expect("placed");
+        assert_eq!(
+            ids(&geometry),
+            [("retina", 1), ("left", 2), ("portrait", 3)]
+        );
+        let rects = geometry
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    (row.signed_rect.x, row.signed_rect.y),
+                    (row.logical_rect.x, row.logical_rect.y),
+                    (row.applied_rect.x, row.applied_rect.y),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rects,
+            [
+                ((0, 0), (0, 0), (1920, 600)),
+                ((-1920, 0), (-1920, 0), (0, 600)),
+                ((2880, -600), (1440, -300), (4800, 0)),
+            ]
+        );
+        assert_eq!(
+            (geometry.desktop_width, geometry.desktop_height),
+            (5880, 2400)
+        );
+    }
+
+    #[test]
+    fn the_wayland_plan_is_the_requested_order_geometry() {
+        let roster = topology(vec![
+            monitor("left", -1920, 0, 1920, 1080, false),
+            monitor("primary", 0, 0, 1920, 1080, true),
+        ]);
+        let plan = plan_virtual_topology(&roster, generation(), LIMITS).expect("plan");
+        let geometry = place_virtual_roster(&roster, RosterOrder::Requested).expect("placed");
+        for (output, row) in plan.outputs.iter().zip(&geometry.rows) {
+            assert_eq!(output.session_monitor_id, row.session_monitor_id);
+            assert_eq!(
+                (output.x, output.y),
+                (row.applied_rect.x, row.applied_rect.y)
+            );
+        }
     }
 
     #[test]

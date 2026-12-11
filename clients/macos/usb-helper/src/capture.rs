@@ -193,6 +193,13 @@ impl Drop for CapturedPhysicalUsb {
     }
 }
 
+/// What one transfer moved: the data an IN transfer read, or the count of
+/// bytes libusb says an OUT transfer wrote (#718 R1-05).
+enum Moved {
+    Read(Vec<u8>),
+    Written(usize),
+}
+
 /// The libusb backend: one thread per transfer, synchronous libusb calls.
 ///
 /// Kept only until the IOUSBHost backend replaces it (ADR 0019 M2/M3).
@@ -208,15 +215,18 @@ impl RusbDevice {
     fn spawn(
         &self,
         completion: PendingCompletion,
-        transfer: impl FnOnce(&CapturedPhysicalUsb, &PendingCompletion) -> (BackendStatus, Vec<u8>)
+        transfer: impl FnOnce(&CapturedPhysicalUsb, &PendingCompletion) -> (BackendStatus, Moved)
             + Send
             + 'static,
     ) {
         let device = Arc::clone(&self.device);
         std::thread::spawn(move || {
-            let (status, data) = transfer(&device, &completion);
+            let (status, moved) = transfer(&device, &completion);
             drop(device);
-            completion.complete(status, data);
+            match moved {
+                Moved::Read(data) => completion.complete(status, data),
+                Moved::Written(written) => completion.complete_written(status, written),
+            }
         });
     }
 }
@@ -234,11 +244,11 @@ impl CapturedUsbDevice for RusbDevice {
     ) {
         self.spawn(completion, move |device, _| {
             let Ok(_control) = device.control_lock.lock() else {
-                return (BackendStatus::Io, Vec::new());
+                return (BackendStatus::Io, Moved::Read(Vec::new()));
             };
             match perform_control(device, operation, timeout) {
-                Ok(data) => (BackendStatus::Completed, data),
-                Err(error) => (map_rusb_error(error), Vec::new()),
+                Ok(moved) => (BackendStatus::Completed, moved),
+                Err(error) => (map_rusb_error(error), Moved::Read(Vec::new())),
             }
         });
     }
@@ -251,7 +261,7 @@ impl CapturedUsbDevice for RusbDevice {
     ) {
         self.spawn(completion, move |device, completion| {
             let mut data = vec![0_u8; length];
-            hold_until_report(completion, || {
+            let (status, data) = hold_until_report(completion, || {
                 match device
                     .handle
                     .read_interrupt(endpoint.0, &mut data, INTERRUPT_POLL)
@@ -260,7 +270,8 @@ impl CapturedUsbDevice for RusbDevice {
                     Err(rusb::Error::Timeout) => InterruptPoll::Idle,
                     Err(error) => InterruptPoll::Failed(map_rusb_error(error)),
                 }
-            })
+            });
+            (status, Moved::Read(data))
         });
     }
 
@@ -273,8 +284,8 @@ impl CapturedUsbDevice for RusbDevice {
     ) {
         self.spawn(completion, move |device, _| {
             match device.handle.write_interrupt(endpoint.0, &data, timeout) {
-                Ok(_) => (BackendStatus::Completed, Vec::new()),
-                Err(error) => (map_rusb_error(error), Vec::new()),
+                Ok(written) => (BackendStatus::Completed, Moved::Written(written)),
+                Err(error) => (map_rusb_error(error), Moved::Read(Vec::new())),
             }
         });
     }
@@ -306,7 +317,7 @@ fn perform_control(
     device: &CapturedPhysicalUsb,
     operation: ControlOperation,
     timeout: Duration,
-) -> rusb::Result<Vec<u8>> {
+) -> rusb::Result<Moved> {
     match operation {
         ControlOperation::SelectAlternateSetting {
             interface,
@@ -314,10 +325,11 @@ fn perform_control(
         } => device
             .handle
             .set_alternate_setting(interface.0, alternate.0)
-            .map(|()| Vec::new()),
-        ControlOperation::ClearHalt { endpoint } => {
-            device.handle.clear_halt(endpoint.0).map(|()| Vec::new())
-        }
+            .map(|()| Moved::Read(Vec::new())),
+        ControlOperation::ClearHalt { endpoint } => device
+            .handle
+            .clear_halt(endpoint.0)
+            .map(|()| Moved::Read(Vec::new())),
         ControlOperation::Transfer {
             setup, in_length, ..
         } if setup.request_type & 0x80 != 0 => {
@@ -331,7 +343,7 @@ fn perform_control(
                 timeout,
             )?;
             data.truncate(actual);
-            Ok(data)
+            Ok(Moved::Read(data))
         }
         ControlOperation::Transfer { setup, data, .. } => device
             .handle
@@ -343,7 +355,7 @@ fn perform_control(
                 &data,
                 timeout,
             )
-            .map(|_| Vec::new()),
+            .map(Moved::Written),
     }
 }
 

@@ -2188,18 +2188,19 @@ differs is where the monitors come from.
 | Applied capability | `DedicatedXorg`, refresh placeholder | `VirtualOutputs`, the monitor's refresh |
 | Another layout at reattach | the desktop is replaced | the outputs move in place before the first capture epoch; the desktop stays |
 
-Speed is not admitted per output: the record's Speed rates are
+Speed is not admitted on several outputs: the record's Speed rates are
 single-output ones, the runtime guard watches one capture, and
-`facts.multi_output` measures Auto. Each output's capture serves a Speed
-request as Auto (`copy_path_not_rate_qualified`; the Pier logs
-`speed_multi_output_unqualified`), and the hello labels the set with what
-every monitor serves, until a concurrent Speed proof exists.
+`facts.multi_output` measures Auto. A multi-monitor sign-in that asks for
+Speed is resolved as Auto before its desktop or encoders exist
+(`speed_multi_output_unqualified`, a shared `AdmissionReason`), and no
+output's capture is given Speed evidence, until a concurrent Speed proof
+exists.
 Grading and HDR are not admitted on several outputs either: the record's
 wide-composition proof (`facts.fidelity`) is a single-output one, so a
 multi-monitor sign-in that asks for either is resolved as Auto, eight-bit
 and without the wide composition route, before its desktop or encoders
 exist (`fidelity_multi_output_unqualified`, a shared `AdmissionReason`).
-The Deck is told the reason twice: in `served_pipeline` after the hello,
+In each case the Deck is told the reason twice: in `served_pipeline` after the hello,
 and on every display's applied media plan in the hello itself
 (`degraded`, `degradation_reason`; the shared
 `arcen_media::session_degradation`, which the Linux and Windows Piers use, puts a plan-time

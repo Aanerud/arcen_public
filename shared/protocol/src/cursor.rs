@@ -494,6 +494,8 @@ pub struct PreparedRelayRecord {
     pub inline_image: bool,
     sequence: u64,
     image: Option<(CursorImageId, usize, u64)>,
+    lane: u64,
+    revision: u64,
 }
 
 /// Puts a session agent's cursor records on the Deck's input/cursor lane.
@@ -520,6 +522,9 @@ pub struct CursorRecordRelay {
     sequence: u64,
     last_agent_sequence: Option<u64>,
     refused: u64,
+    /// Counts accepted agent records, so a prepared record knows whether it
+    /// still carries the newest state.
+    revision: u64,
 }
 
 impl CursorRecordRelay {
@@ -554,6 +559,7 @@ impl CursorRecordRelay {
         self.last_agent_sequence = Some(update.sequence);
         self.latest = Some(update);
         self.latest_sent = false;
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -608,7 +614,23 @@ impl CursorRecordRelay {
             inline_image,
             sequence,
             image,
+            lane: lane_generation,
+            revision: self.revision,
         })
+    }
+
+    /// Whether `prepared` is still exactly what [`Self::prepare`] would
+    /// build for the lane of generation `lane_generation`: no newer agent
+    /// record, no commit and no lane reopen since. A relay whose lane was
+    /// full keeps the record it framed and sends it again while this holds,
+    /// instead of fingerprinting and encoding the same image every retry.
+    #[must_use]
+    pub fn is_current(&self, prepared: &PreparedRelayRecord, lane_generation: u64) -> bool {
+        !self.latest_sent
+            && prepared.lane == lane_generation
+            && self.lane == Some(lane_generation)
+            && prepared.revision == self.revision
+            && prepared.sequence == self.sequence + 1
     }
 
     /// Commits a record the lane accepted.
@@ -860,6 +882,26 @@ mod tests {
         assert_eq!(relay_once(&mut relay, 7, &mut deck), Some(true));
         assert_eq!(deck.shown.as_ref().map(|png| png[40]), Some(2));
         assert!(!relay.is_pending());
+    }
+
+    #[test]
+    fn a_prepared_record_stays_current_until_the_state_lane_or_commit_changes() {
+        let mut relay = CursorRecordRelay::default();
+        relay.offer(&agent_record(1, 1, 1)).unwrap();
+        let prepared = relay.prepare(7).unwrap();
+        assert!(relay.is_current(&prepared, 7));
+        assert!(!relay.is_current(&prepared, 8));
+        relay.offer(&agent_record(2, 2, 2)).unwrap();
+        assert!(!relay.is_current(&prepared, 7));
+        let prepared = relay.prepare(7).unwrap();
+        assert!(relay.is_current(&prepared, 7));
+        let retained = prepared.clone();
+        relay.commit(prepared);
+        assert!(!relay.is_current(&retained, 7));
+        // A reopened lane sends the state again from a fresh preparation.
+        let reopened = relay.prepare(8).unwrap();
+        assert!(!relay.is_current(&retained, 8));
+        assert!(relay.is_current(&reopened, 8));
     }
 
     #[test]

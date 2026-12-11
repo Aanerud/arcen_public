@@ -27,7 +27,7 @@ Install with the Linux installer; see [Install the Pier](../install.md#the-host-
 HOST=root@host packaging/linux/deploy-pier.sh
 ```
 
-Both install the runtime files, validate `/etc/arcen/pier.json`, install the systemd unit, enable the service and start it.
+Both install the runtime files, validate `/etc/arcen/pier.json`, install the systemd unit, enable the service and start it. Both keep an existing `/etc/arcen/pier.json` and `/etc/arcen/xorg.conf`: the installer replaces them only with `--force`, `deploy-pier.sh` only with `--replace-config` (after a copy that keeps owner and mode), and `deploy-pier.sh` installs nothing when the kept configuration does not validate with the new build. A file the installer edits in place (a QUIC migration, the login-display move) keeps its owner and never becomes more readable; neither does `/etc/arcen`.
 
 | Item | Path |
 | --- | --- |
@@ -227,7 +227,8 @@ children also run with `CUDA_DEVICE_ORDER=PCI_BUS_ID`. The capture log line
 cannot open that GPU, the NVIDIA path reports itself unavailable and Auto falls
 back to software encoding rather than capturing on a different GPU.
 
-`install_arcen_pier --uninstall` stops and disables the service and removes
+`install_arcen_pier --uninstall` stops and disables the service, proves it
+stopped (inactive, no main process left), and only then removes
 the binary, the `PATH` link, the systemd unit, the documentation, the
 logrotate rule and the tmpfiles rule. It also removes what the installer's Wayland and firewall
 steps added: the qualification record
@@ -240,7 +241,9 @@ administrator or an earlier installer opened is left open, with the command
 to close it). Closing does not reload firewalld, and a runtime rule for the
 port that existed before the install is kept. It never removes system packages or touches driver
 configuration. `/etc/arcen`, other contents of `/var/lib/arcen` and the logs
-(including `/var/log/arcen/install.log`) stay unless `--purge` is given. The
+(including `/var/log/arcen/install.log`) stay unless `--purge` is given. A
+service that does not stop, or whose state cannot be read, refuses the
+uninstall with nothing removed and says how to stop it. The
 manual equivalent, for hosts installed before the installer existed, is:
 
 ```sh
@@ -874,7 +877,7 @@ own one-rule policy module before the qualification runs (see
 uninstall; the summary reports the SELinux mode and whether that module is
 loaded. Required commands are checked per desktop before anything is
 written: `openssl` and `systemctl` always, `semodule` where SELinux is
-enabled, `xauth` for X11, and `useradd`, `userdel`, `chpasswd`, `loginctl`
+enabled, and `useradd`, `userdel`, `chpasswd`, `loginctl`
 and `systemd-run` for the Wayland qualification; `pactl` (and on Wayland a PulseAudio server, normally
 `pipewire-pulse`) is reported if missing, since sessions then have no audio.
 
@@ -1325,6 +1328,19 @@ update see [Native tablet after a kernel update](#8-upgrade-and-rollback).
 - The bridge ends with the attachment; a starting Pier removes rules a
   crashed one left.
 
+**Arcen's pen and the Wacom X driver (X11).** When the Wacom X driver
+(`xorg-x11-drv-wacom`, `xserver-xorg-input-wacom`) is installed, the installer
+writes `/etc/X11/xorg.conf.d/95-arcen-virtual-pen-wacom.conf`: Arcen's virtual
+tablet pen is then driven by that driver and appears as a Wacom stylus and
+eraser (`xsetwacom --list devices`), as a local tablet does. It matches the
+pen by Arcen's name, never by a vendor id; a file of that name that is not
+Arcen's is kept, and uninstall removes Arcen's. A desktop that is already
+running uses it after its user signs out and in. In Autodesk Flame set the
+tablet's pointer margins to 0: Flame shrinks a Wacom pen's area by its
+margin, which scales a pen that reports screen positions. To keep the pen on
+libinput, replace the file with your own (any content without Arcen's class
+identifier is kept by later installs) and sign out and in.
+
 **Upgrading from 0.18.** The 0.18 switch, `Environment=ARCEN_USB_HARD_LAB=1`
 in a service drop-in, is no longer read (since 0.19.0): `usb.native_tablet`
 is the only switch. Before upgrading such a host, run the installer with
@@ -1363,14 +1379,33 @@ attaches no device to Windows and installs no driver: it reads the bridged
 pen's reports itself, with the same shared readers as a macOS Pier (the
 Intuos family by a dedicated reader, any standard HID pen by its own report
 descriptor), and injects each sample through the session's synthetic Windows
-Ink pen, the device Tablet support uses. It offers Native tablet exactly when
-that pen device exists (Windows 10 version 1809 or later) and ignores
-`usb.native_tablet`. The pen reaches only the signed-in session it serves:
+Ink pen, the device Tablet support uses. By default it offers Native tablet
+exactly when that pen device exists (Windows 10 version 1809 or later). The
+pen reaches only the signed-in session it serves:
 Windows delivers synthetic pointer input to the calling session's input
 desktop, a locked session's secure desktop refuses it, and the Pier ends the
 attachment when the session locks or disconnects. The tablet's touch,
 ExpressKeys and its maker's driver settings are not used; applications must
 use Windows Ink (not Wintab), as with Tablet support.
+
+**Turning Native tablet off on Windows and macOS.** Both Piers offer Native
+tablet by default where they can (Windows: the session's Windows Ink pen
+device; macOS: the virtual-HID entitlement, ADR 0022). An administrator of a
+locked-down workstation turns it off in `pier.json` and restarts the Pier:
+
+```json
+"usb": { "native_tablet": "disabled" }
+```
+
+`disabled` means the same on every Pier: the hello offers no Native tablet,
+a Deck that forwards its tablet shows the reason on the tablet's row
+(`usb.native_tablet is "disabled"`), keeps the tablet, and its pen uses
+Tablet support. Device forwarding (`usb.hid_devices`) is a separate switch.
+Neither installer has an option for it; both keep `pier.json` on upgrade
+(Windows: `%ProgramData%\Arcen\pier.json`; macOS:
+`/Library/Application Support/Arcen/pier.json`). The Pier logs its decision
+(`Native tablet policy`) when it starts; an explicit `"enabled"` on a Pier
+that cannot provide it is logged as a warning with the reason.
 
 ### Windows
 
@@ -1456,10 +1491,12 @@ occasionally the opposite of what an operator expects:
 | `install-arcen-pier.exe` | binaries, ACLs, service registration | `pier.json`, TLS material |
 | `install-arcen-pier.exe --force` | additionally the TLS certificate and key | **`pier.json`** |
 | `install-arcen-pier.exe --uninstall` | binaries, service, event source | all of `%ProgramData%\Arcen` |
-| `install-arcen-pier.exe --uninstall --purge` | the above plus `%ProgramData%\Arcen` | a dated copy of `pier.json` |
+| `install-arcen-pier.exe --uninstall --purge` | the above plus the Pier's own entries in `%ProgramData%\Arcen` | a dated copy of `pier.json`; anything else in the directory, and the directory while it is not empty |
 
 `--purge` copies `pier.json` to `C:\ProgramData\arcen-pier.json.purged-<epoch>`
-before it deletes the tree, and the Linux installer copies `/etc/arcen/pier.json`
+before it deletes the Pier's entries (it refuses a drive root, `%ProgramData%`
+itself, or a `--programdata` neither named `Arcen` nor holding `pier.json` or
+`pier-administration.md`), and the Linux installer copies `/etc/arcen/pier.json`
 to `/etc/arcen-pier.json.purged-<epoch>`. The configuration is the one thing on
 a Pier the installer cannot reconstruct — GPU pinning, monitor layout and
 transport tuning are site decisions, and `safe_auto` deliberately refuses to
@@ -1526,7 +1563,10 @@ and needs a reboot. Installers built before that behaviour was corrected stopped
 at that point *without* removing `%ProgramData%\Arcen`, so a configuration the
 operator was purging in order to escape survived into the next install. If the
 uninstall mentions a reboot, confirm the directory is actually gone before
-trusting that the machine is clean.
+trusting that the machine is clean. Current installers purge the directory and
+keep only `pier-administration.md` for a `--programdata` not named `Arcen`;
+rerun the same `--uninstall --purge` after the reboot to finish, including when
+the directory is already gone.
 
 The manual service command is:
 
@@ -1603,6 +1643,13 @@ dark, and what it reports when it cannot:
   event tap. Without the Accessibility grant, or with
   `input_backend` `virtual_hid`, the input is reported live; a display that
   stays lit for two seconds is reported, and reported again once it is dark.
+  When desk privacy is off, while the Deck is attached its primary display
+  is the Mac's main display for that login session only, and the desk's own
+  displays mirror it and stay lit, so people at the desk see the session
+  itself. A private desk is left as it is: still the main display, and kept
+  dark. The displays get their own arrangement back when the
+  Deck leaves. At the lock screen and the login window nothing is
+  rearranged.
 
 On Windows a resumed session keeps the choice its sign-in made, and a
 changed Deck setting applies from the next sign-in; on Linux each returning
@@ -2420,7 +2467,9 @@ Deck has not timed out yet (its connection is silent but open), the new
 sign-in proves it silent within about 3 s and takes over the same way; a
 Deck that is still connected and answering keeps the session. Another user
 is still refused until the window ends. With a sign-in disclaimer
-configured, only resume continues a detached session.
+configured, the sign-in is shown it and must acknowledge it first; a 0.23.x or
+older Deck cannot read it during a hold and is refused until the window
+ends.
 
 A Windows Pier does the same for its signed-in Windows session: the same
 account signing in again takes over a detached session at once, and proves a

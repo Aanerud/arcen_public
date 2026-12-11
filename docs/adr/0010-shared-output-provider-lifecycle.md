@@ -532,6 +532,31 @@ reason.
 - Any protocol, wire, packaging, signing, or release change, and any product
   capability claim.
 
+## Amendment (2026-12-06): what the verify stage proves
+
+*Accepted 2026-12-06 (#629).*
+
+The verify stage proves one thing: that the operating system applied the
+layout the Pier committed to. Three checks stay distinct and none stands in
+for another:
+
+1. **The stage's proof** is
+   [`arcen_outputs::applied_topology`](../../shared/outputs/src/applied_topology.rs):
+   a comparison of the committed plan, with its claims fixed before the
+   read, against a fresh observation in the same scope and space. It
+   matches outputs by the provider's own key, counts every observation,
+   checks the order only where the plan claims capture ordinals, and treats
+   a claimed field it could not read as unproven, never as a match.
+2. **Provider recovery** stays the provider's: what to do about a
+   difference (refuse, roll back, or the Windows Pier's served and re-plan
+   model in `windows_served_outputs`) is not decided by the comparison.
+3. **The Deck's verdict** stays independent: `arcen_protocol::served_layout`
+   compares what the hello says with what the Deck asked for, so a hello
+   cannot validate itself.
+
+No lifecycle stage is added. Each Pier moves its comparison onto the shared
+one in its own pull request; the differences ledger records which have.
+
 ## Legal and provenance boundary
 
 This ADR introduces no source intake. The implementation it authorises must be

@@ -1,6 +1,6 @@
 # ADR 0025: Arcen joins the user's session
 
-**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor); amended 2026-12-02 (§8: Arcen's own login session beside the product, active before its X server listens, is waited for, not refused; §8 again: another product's desktop is not laid out while that product is still leaving it, #496); amended 2026-12-03 (§10: the login session's X screen follows each Deck's layout, so a later Deck's larger or rotated layout fits, #531; the hand-back restores the layout the session was created with, #540; §10 again: the desk's monitors, recorded before Arcen's own login session takes the GPU, stay off while a Deck is attached and are set back on the lock screen when it leaves, #520; §4: under `required` a Windows agent whose attachment ended on an error keeps the desk until the session locks, and the broker never ends it before, #585); amended 2026-12-04 (§10: a desktop the Linux Pier created is kept, locked, when a Deck that opted into resume quits or its hold ends unresumed, #594; §15: a sign-in typed through the macOS Pier's streamed login window is held as a hand-over by the signed-in account's agent and locked when no Deck takes it over, #595); amended 2026-12-05 (§3: a login screen a dedicated desktop left stranded on its terminal is replaced, so the desk gets a working login screen back, #616). Product-wide; the Linux Pier is its main
+**Status:** Accepted 2026-11-16 (proposed and proved the same day); amended 2026-11-17 (§10: a real login session on hosts without a display manager; §3 domain accounts; §4 stop safety; §8: outputs from the live X server, guest mode on another product's desktop; §8 again in the 0.20.2 re-issue: a guest desktop is mapped onto the Deck by arrangement); amended 2026-11-18 (§5: desk privacy on by default on every Pier, `privacy.desk`); amended 2026-11-24 (§5: desk privacy is the Deck user's choice, best effort unless the administrator sets `privacy.desk = "required"`); amended 2026-11-25 (§8: another product's desktop takes the Deck's monitors on attach while that product has no client attached, and keeps them when the Deck leaves; §4 and §12: under `privacy.desk = "required"` a desk whose session will not lock stays private until it locks; §4 and §12 again: the Windows Pier locks a session held for its Deck's resume at once, and locks first under `required`); amended 2026-11-26 (§13: same-account continuity from any Deck, a confirmed and graceful change of account when no remote client is attached, and fresh display negotiation on every attachment; §7: `console_remote_state_unknown`, `console_switch_in_progress` and `console_signing_out`, which only ever block a change of account and reach only a Deck that negotiated `account_switch_v1`; §8: Arcen's own login session on a console whose login screen another product withholds, when the Pier proves the seat, the GPU and GDM free for it); amended 2026-11-27 (§7, §8, §13: the account's own desktop is refused `console_in_use_other_product` again while the product that holds it uses it, as before 0.21.5); amended 2026-11-30 (§10: a login session a several-monitor Deck starts has one head per monitor); amended 2026-12-02 (§8: Arcen's own login session beside the product, active before its X server listens, is waited for, not refused; §8 again: another product's desktop is not laid out while that product is still leaving it, #496); amended 2026-12-03 (§10: the login session's X screen follows each Deck's layout, so a later Deck's larger or rotated layout fits, #531; the hand-back restores the layout the session was created with, #540; §10 again: the desk's monitors, recorded before Arcen's own login session takes the GPU, stay off while a Deck is attached and are set back on the lock screen when it leaves, #520; §4: under `required` a Windows agent whose attachment ended on an error keeps the desk until the session locks, and the broker never ends it before, #585); amended 2026-12-04 (§10: a desktop the Linux Pier created is kept, locked, when a Deck that opted into resume quits or its hold ends unresumed, #594; §15: a sign-in typed through the macOS Pier's streamed login window is held as a hand-over by the signed-in account's agent and locked when no Deck takes it over, #595); amended 2026-12-05 (§3: a login screen a dedicated desktop left stranded on its terminal is replaced, so the desk gets a working login screen back, #616); amended 2026-12-08 (§14: a display the macOS Pier created is never left another display's mirror, #842; §6, §5 and §14: the macOS Pier makes the Deck's primary the main display and the console's own displays mirrors of it for the attachment, dark or shown as desk privacy says, and gives them back, #843). Product-wide; the Linux Pier is its main
 part. Builds on [ADR 0005](0005-direct-transport-resume-authority.md)
 (resume), [ADR 0008](0008-virtual-display-for-windows-hosts.md) and
 [ADR 0014](0014-quic-lanes-and-capture-contracts.md); changes the Linux
@@ -762,6 +762,14 @@ where they differ:
   (`ConsolePrivacy::replan`), makes it private again if this Deck asks, and
   answers with the status its hello carries. A resumed Windows attachment
   keeps the choice its sign-in made.
+- **A macOS desk mirrors the session.** *Amended 2026-12-08 (#843).* On
+  the macOS Pier the desk's displays mirror the Deck's primary while the
+  Deck is attached (§6) when `visible` or `off`: they are lit mirrors, so
+  "shown" means the desk shows the session itself, never a desktop of its
+  own. Private, the desk is left as it is, the main display and kept dark,
+  as in the public release: the arrangement is made before desk privacy is
+  armed, so a mirror would show the session on a lit desk (F-01), and an
+  unmirrored desk at the origin keeps the main display (LF-M01).
 
 ### 6. Displays and layout
 
@@ -814,6 +822,13 @@ authority while it is attached:
    cannot take this layout." The Deck recognises this and offers Primary
    Display Only, which is served as one picture. The Pier logs the typed
    reason (`console_outputs_insufficient`, `console_layout_refused`, …).
+   *Amended 2026-12-06 (#626):* once the shared decision
+   of ADR 0009's "disclosed closest fit" amendment drives this Pier, a
+   console that cannot take the whole layout may serve the closest layout
+   it can prove that keeps the Deck's primary, with every omitted or
+   changed monitor named to the Deck, instead of ending the sign-in. The
+   refusal above remains for a console that can serve no such layout. A
+   console another product's client uses is still never laid out (§8).
 6. A launcher that is killed usually leaves the login screen in front of
    the session, and NVIDIA applies no mode while its X server is off the
    active VT. The Pier keeps the layout journal and restores the console's
@@ -870,6 +885,49 @@ one first, and a stale display journal is replayed before anything
 changes. The macOS Pier creates each connection's displays and has no
 resume. A joined GNOME Wayland console (§9) is not laid out to a Deck yet
 (GAP-042).
+
+**The Deck's layout owns a macOS desktop.** *Amended 2026-12-08 (#843).*
+The macOS Pier added its displays beside the console's own display and
+left that display the main one: the menu bar, the Dock, new windows and
+dialogs opened where the Deck could not see them, and with Match My Layout
+the desk's display was a desktop of its own. People set Mirror to fix it,
+which made the Pier's display the mirror and broke capture (#842). Now,
+while a Deck's displays are attached (shared
+`console_session::attached_desk`, PD-057):
+
+1. **The Deck's primary is the main display.** One CoreGraphics
+   transaction places it at the desktop's origin (the Pier's other
+   displays keep their places relative to it) and makes every display of
+   the console's own a mirror of it. The Pier's display is the mirror set's
+   master, so it keeps its picture and stays capturable; the direction is
+   never the reverse. The transaction is applied only once the lock guard
+   is armed and the attachment recorded, after the hello (A1-03): an agent
+   that dies earlier has changed nothing at the desk. It is read back. An
+   arrangement macOS does not take is logged and given back, and the
+   session is served as before it.
+2. **What the desk shows follows desk privacy (§5).** Private (the
+   default): the desk is not arranged; it stays the main display, as in
+   the public release, and is kept dark by the existing transfer-table
+   blanking. The arrangement is made before desk privacy is armed, so a
+   mirror would show the session on a lit desk (F-01), and an unmirrored
+   desk at the origin keeps the main display (LF-M01). Shown (the Deck's user or the
+   administrator turned desk privacy off): they mirror the session and
+   stay lit, so people at the desk can follow it.
+3. **For the attachment only.** It is completed for the login session
+   (`kCGConfigureForSession`), never saved, so macOS keeps no mirror set or
+   main display against the Pier's display identity. Every ending gives
+   each desk display the mirror set it had: the hand-back, before the
+   Pier's displays go; a dead agent's lock guard and a restarted agent take
+   a desk display out of a mirror set whose master was the Pier's or is
+   gone, back into the mirror set it had (kept beside the attachment record
+   from before the desk changes until it is given back, F-03), and leave a
+   person's own mirror set between desk displays alone.
+   §14's restore reading then puts the desk's places, and so its main
+   display, back.
+4. **Unchanged at the lock screen and the login window (§15).** No display
+   of the Pier's own serves them, so the desk is left as it is; the
+   hand-over's new attachment, made unlocked, is arranged. A developer's
+   `serve` is not arranged either.
 
 ### 7. Refusals
 
@@ -1944,6 +2002,9 @@ monitor fitted to the output in its place, and the layout is not changed
 (`AttachmentDisplays::may_change_layout`). A layout journal, a
 satisfied flag or an earlier connection's monitors never skip this, and a
 one-display login surface never completes a request of several displays.
+*Amended 2026-12-06 (#626):* where the Pier cannot serve the
+request exactly, ADR 0009's "disclosed closest fit" decides what it serves
+instead; the Deck is told every monitor that was omitted or changed.
 A resume grant authorizes exactly the request it was bound to; a Deck whose
 displays changed has the grant refused with `topology_changed`, its binding
 untouched, and authenticates afresh into the same OS session. The
@@ -2091,8 +2152,17 @@ back, not on what the Pier believes it set:
    - **macOS** changes no physical display's mode. It reads CoreGraphics
      before a virtual display exists and after it is gone, puts a physical
      display's place (and so the main display) back when macOS did not, and
-     reports anything else. macOS has no HDR switch and CoreGraphics reports
+     reports anything else. *Amended 2026-12-08 (#843):* the desk's
+     displays it made mirrors of the Deck's primary for the attachment
+     (§6) get their own mirror sets back before that reading. macOS has no HDR switch and CoreGraphics reports
      no EDID or link depth, so those are not compared there.
+     *Amended 2026-12-08 (#842):* a display the macOS Pier created is never
+     left another display's mirror (shared `arcen_outputs::display_mirror`):
+     macOS applies a person's saved Mirror choice to every display with the
+     Pier's identity, and a mirror has no picture of its own to capture. The
+     Pier takes it out of the mirror set before capture and during the
+     session, saved so the choice is not applied again, and a display it
+     cannot take out refuses the session with `display_mirrored`.
 2. **The Pier sets what the Deck asks for.** A display is reused as it is
    only when it already serves the request, refresh included
    (`mode_already_serves`); a size match alone never skips the change.

@@ -230,10 +230,17 @@ impl CpCoordinator {
             })?;
         // From here the provider has the credential, or may have it: a lost
         // or failed acknowledgement does not mean Windows will not use it.
-        let armed = reply_rx
-            .await
-            .map_err(|_| FirstLoginError::Unconfirmed("no push acknowledgement".into()))?
-            .map_err(FirstLoginError::Unconfirmed)?;
+        // The connection thread gives up a stalled push at ACK_TIMEOUT; this
+        // bound only covers a thread that could not, so the single sign-in
+        // slot (`_permit`) is never held past it.
+        let armed = tokio::time::timeout(
+            windows_impl::ACK_TIMEOUT + std::time::Duration::from_secs(5),
+            reply_rx,
+        )
+        .await
+        .map_err(|_| FirstLoginError::Unconfirmed("no push acknowledgement in time".into()))?
+        .map_err(|_| FirstLoginError::Unconfirmed("no push acknowledgement".into()))?
+        .map_err(FirstLoginError::Unconfirmed)?;
         if !armed {
             return Err(FirstLoginError::PushFailed(
                 "credential provider did not arm the pushed credential".into(),
@@ -297,7 +304,7 @@ mod windows_impl {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use arcen_cp_ipc::broker::{push_credential, recv_ready};
+    use arcen_cp_ipc::broker::{recv_ready, seal_push, send_sealed_push};
     use arcen_cp_ipc::transport::StreamFrames;
     use arcen_cp_ipc::{CredentialPayload, NonceTracker, UsageScenario};
     use windows::core::PCWSTR;
@@ -323,6 +330,134 @@ mod windows_impl {
     };
 
     use super::{image_basename_matches, CpCoordinatorConfig};
+
+    /// Pushes `job` to the provider on `frames` and replies with its armed
+    /// flag. The plaintext is sealed and dropped (scrubbed) before anything
+    /// is written. The acknowledgement must arrive within `ack_timeout`: a
+    /// provider that stalls has the push reported unconfirmed, so the
+    /// sign-in slot is released. (The write is one small frame into the
+    /// pipe's 64 KiB buffer; it does not wait for the provider.)
+    pub(super) fn push_job(
+        frames: &mut StreamFrames<PolledPipe>,
+        tracker: &mut NonceTracker,
+        readiness: &arcen_cp_ipc::broker::ProviderReadiness,
+        job: PushJob,
+        ack_timeout: Duration,
+    ) {
+        let PushJob {
+            account_sid,
+            request_id,
+            payload,
+            reply,
+        } = job;
+        let push_nonce = request_id ^ 0x5a5a_5a5a_5a5a_5a5a;
+        let sealed = seal_push(
+            readiness,
+            &account_sid,
+            request_id,
+            push_nonce.max(1),
+            &payload,
+            true, // peer already verified at connect time
+        );
+        // The provider only ever gets the sealed envelope; the plaintext goes now.
+        drop(payload);
+        let result = match sealed {
+            Err(error) => Err(error.to_string()),
+            Ok(push) => {
+                frames.get_mut().deadline = Some(std::time::Instant::now() + ack_timeout);
+                let sent = send_sealed_push(frames, tracker, push);
+                let pipe = frames.get_mut();
+                pipe.deadline = None;
+                match sent {
+                    Ok(armed) => Ok(armed),
+                    Err(_) if pipe.expired => Err(format!(
+                        "no push acknowledgement within {} s",
+                        ack_timeout.as_secs()
+                    )),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+        };
+        let _ = reply.send(result);
+    }
+
+    /// The broker's end of a provider's pipe. Reads wait for bytes by
+    /// polling `PeekNamedPipe` while a deadline is set, and read only what
+    /// is there, so a read never blocks past the deadline; without one they
+    /// block as a plain pipe does.
+    pub(super) struct PolledPipe {
+        file: std::fs::File,
+        deadline: Option<std::time::Instant>,
+        /// The deadline passed before the bytes came.
+        expired: bool,
+    }
+
+    /// How often a bounded read looks for bytes.
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+    impl PolledPipe {
+        pub(super) fn new(file: std::fs::File) -> Self {
+            Self {
+                file,
+                deadline: None,
+                expired: false,
+            }
+        }
+
+        /// Bytes waiting to be read; an error when the provider is gone.
+        fn available(&self) -> std::io::Result<u32> {
+            use std::os::windows::io::AsRawHandle as _;
+            let mut available = 0u32;
+            // SAFETY: a live pipe handle owned by `file`; only the count is read.
+            unsafe {
+                windows::Win32::System::Pipes::PeekNamedPipe(
+                    HANDLE(self.file.as_raw_handle()),
+                    None,
+                    0,
+                    None,
+                    Some(&mut available),
+                    None,
+                )
+            }
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, error.to_string())
+            })?;
+            Ok(available)
+        }
+    }
+
+    impl std::io::Read for PolledPipe {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Some(deadline) = self.deadline else {
+                return self.file.read(buffer);
+            };
+            loop {
+                let available = self.available()?;
+                if available > 0 {
+                    let take = buffer.len().min(available as usize);
+                    return self.file.read(&mut buffer[..take]);
+                }
+                if std::time::Instant::now() >= deadline {
+                    self.expired = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the provider did not answer in time",
+                    ));
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+    }
+
+    impl std::io::Write for PolledPipe {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.file.write(buffer)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
 
     /// A push request handed from the async `first_login` to the connection
     /// thread that owns the verified CP pipe.
@@ -430,6 +565,10 @@ mod windows_impl {
     /// "credential provider did not arm". Recycling at 4 min forces the CP to
     /// reconnect and re-arm a fresh session before the 5-min key expires.
     const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(240);
+    /// How long a provider has to read a pushed credential and acknowledge
+    /// it. LogonUI acknowledges at once; past this the push is unconfirmed
+    /// and the single sign-in slot is free again.
+    pub(super) const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
     impl Server {
         pub fn start(config: CpCoordinatorConfig) -> Arc<Self> {
@@ -513,7 +652,7 @@ mod windows_impl {
 
         pub fn dispatch(&self, ticket: &ReadyTicket, job: PushJob) -> Result<(), ()> {
             let sender = {
-                let state = self.state.lock().map_err(|_| ())?;
+                let mut state = self.state.lock().map_err(|_| ())?;
                 let peer = state.ready.get(&ticket.generation).ok_or(())?;
                 if peer.usage != ticket.usage
                     || peer.pid != ticket.pid
@@ -521,7 +660,9 @@ mod windows_impl {
                 {
                     return Err(());
                 }
-                peer.job_tx.clone()
+                // A provider takes one push: retired now, so nothing else is
+                // dispatched to it while it acknowledges (or stalls).
+                state.ready.remove(&ticket.generation).ok_or(())?.job_tx
             };
             sender.send(ConnectionJob::Push(job)).map_err(|_| ())
         }
@@ -651,7 +792,7 @@ mod windows_impl {
             // SAFETY: `pipe` is a live, verified, connected pipe handle owned here
             // and consumed exactly once by from_raw_handle.
             let file = unsafe { std::fs::File::from_raw_handle(pipe.0 as *mut _) };
-            let mut frames = StreamFrames::new(file);
+            let mut frames = StreamFrames::new(PolledPipe::new(file));
             let mut tracker = NonceTracker::new();
 
             let readiness = match recv_ready(&mut frames, &mut tracker) {
@@ -690,26 +831,7 @@ mod windows_impl {
             // recycle. An idle timeout keeps a stale CP from pinning the slot.
             match job_rx.recv_timeout(IDLE_CONNECTION_TIMEOUT) {
                 Ok(ConnectionJob::Push(job)) => {
-                    let PushJob {
-                        account_sid,
-                        request_id,
-                        payload,
-                        reply,
-                    } = job;
-                    let push_nonce = request_id ^ 0x5a5a_5a5a_5a5a_5a5a;
-                    let result = push_credential(
-                        &mut frames,
-                        &mut tracker,
-                        &readiness,
-                        &account_sid,
-                        request_id,
-                        push_nonce.max(1),
-                        &payload,
-                        true, // peer already verified at connect time
-                    )
-                    .map_err(|error| error.to_string());
-                    // `payload` is dropped here (scrubbed) regardless of outcome.
-                    let _ = reply.send(result);
+                    push_job(&mut frames, &mut tracker, &readiness, job, ACK_TIMEOUT);
                 }
                 Ok(ConnectionJob::Recycle) => {
                     tracing::debug!(
@@ -809,6 +931,107 @@ mod windows_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// A connected pipe pair: the broker's end, and a provider thread on
+        /// the other that sends Hello/Ready, decrypts the push and then
+        /// never acknowledges until `release` is sent.
+        fn stalled_provider() -> (
+            StreamFrames<PolledPipe>,
+            std::sync::mpsc::Sender<()>,
+            std::thread::JoinHandle<()>,
+        ) {
+            use arcen_cp_ipc::cp_session::{provider_serve, CredentialSession, ProviderIdentity};
+            use std::os::windows::io::FromRawHandle as _;
+
+            let name = format!(
+                r"\\.\pipe\arcen-cp-deadline-test-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            );
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: a NUL-terminated name; default security for the test's
+            // own account.
+            let server = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide.as_ptr()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    64 * 1024,
+                    64 * 1024,
+                    0,
+                    None,
+                )
+            };
+            assert!(!server.is_invalid() && server != INVALID_HANDLE_VALUE);
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let provider = std::thread::spawn(move || {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&name)
+                    .expect("open the test pipe");
+                let mut frames = StreamFrames::new(file);
+                let mut session = CredentialSession::generate(60_000).expect("session");
+                let identity = ProviderIdentity {
+                    clsid: "{2FBE34F2-9E7A-42FA-BFBF-44897694BE60}".to_string(),
+                    usage: UsageScenario::UnlockWorkstation,
+                    pid: 4321,
+                };
+                let _ =
+                    provider_serve(&mut frames, &mut session, &identity, &|| 0, |_, payload| {
+                        // LogonUI stuck before it answers.
+                        let _ = released.recv();
+                        Ok(payload)
+                    });
+            });
+            // SAFETY: the instance created above, on this thread.
+            let connected = unsafe { ConnectNamedPipe(server, None) };
+            if let Err(error) = connected {
+                assert_eq!(error.code(), ERROR_PIPE_CONNECTED.to_hresult());
+            }
+            // SAFETY: the connected instance, owned from here by the File.
+            let file = unsafe { std::fs::File::from_raw_handle(server.0) };
+            (StreamFrames::new(PolledPipe::new(file)), release, provider)
+        }
+
+        #[test]
+        fn a_provider_that_never_acknowledges_frees_the_push_at_its_deadline() {
+            let (mut frames, release, provider) = stalled_provider();
+            let mut tracker = NonceTracker::new();
+            let readiness = recv_ready(&mut frames, &mut tracker).expect("ready");
+            let (reply, mut replied) = tokio::sync::oneshot::channel();
+            let job = PushJob {
+                account_sid: "S-1-5-21-7".to_string(),
+                request_id: 7,
+                payload: CredentialPayload::new("alice", "pw").expect("payload"),
+                reply,
+            };
+            let (finished, done) = std::sync::mpsc::channel();
+            let pusher = std::thread::spawn(move || {
+                push_job(
+                    &mut frames,
+                    &mut tracker,
+                    &readiness,
+                    job,
+                    Duration::from_millis(500),
+                );
+                let _ = finished.send(());
+                frames
+            });
+            let ended = done.recv_timeout(Duration::from_secs(10));
+            let _ = release.send(());
+            assert!(ended.is_ok(), "the push outlived its deadline");
+            let result = replied.try_recv().expect("a reply");
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.contains("no push acknowledgement within")),
+                "{result:?}"
+            );
+            drop(pusher.join().expect("pusher"));
+            provider.join().expect("provider");
+        }
 
         fn peer(generation: u64, usage: UsageScenario, pid: u32, session_id: u32) -> ReadyPeer {
             let (job_tx, _job_rx) = std::sync::mpsc::channel();

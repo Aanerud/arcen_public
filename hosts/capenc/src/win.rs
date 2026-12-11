@@ -2013,6 +2013,54 @@ unsafe fn run_encode(
     // desktop at the full frame rate spent the whole bitrate on nothing.
     let mut submission_gate = arcen_keel::SubmissionGate::new(IDLE_KEEPALIVE);
     let mut last_emit = Instant::now();
+    // A wide (FP16) capture is landed when it arrives and converted only when
+    // a submission is due, for the newest landing: a desktop that redraws
+    // faster than the stream's rate costs one conversion per submitted
+    // frame, not one per redraw (#717 R4-16). Eight-bit capture is a GPU copy
+    // into the encoder's input and keeps its own path.
+    let convert_at_submission = encoder.converts_at_submission();
+    let mut wide_conversion = arcen_keel::ConvertAtSubmission::new();
+    // Publishes the staged capture into the encoder's input: converts it
+    // (wide) or maps and converts it (CPU path), with its stage timings. A
+    // failed publish ends the encode, as a frame that did not convert must
+    // never be announced.
+    macro_rules! publish_staged {
+        ($copy_ms:expr) => {{
+            let publish_started = Instant::now();
+            let published = match refine.as_mut() {
+                Some(refine) => {
+                    encoder.convert_and_publish_staging_observed(&mut |bytes, pitch| {
+                        refine.observe_mapped(bytes, pitch);
+                    })
+                }
+                None => encoder.convert_and_publish_staging(),
+            };
+            let stage_ms = $copy_ms + publish_started.elapsed().as_secs_f64() * 1000.0;
+            stage_count += 1;
+            stage_ms_sum += stage_ms;
+            stage_ms_max = stage_ms_max.max(stage_ms);
+            match published {
+                Ok(()) => {
+                    let timing = encoder.stage_timing();
+                    dxgi_copy_ms_sum += timing.copy_ms;
+                    dxgi_copy_ms_max = dxgi_copy_ms_max.max(timing.copy_ms);
+                    readback_ms_sum += timing.readback_ms;
+                    readback_ms_max = readback_ms_max.max(timing.readback_ms);
+                    conversion_ms_sum += timing.conversion_ms;
+                    conversion_ms_max = conversion_ms_max.max(timing.conversion_ms);
+                    mirror_ms_sum += timing.mirror_ms;
+                    mirror_ms_max = mirror_ms_max.max(timing.mirror_ms);
+                    have_latest = true;
+                }
+                Err(e) => {
+                    // A failed publish must not announce a new frame: the ring
+                    // keeps republishing the last frame that did convert.
+                    log(&format!("stage failed: {e}"));
+                    return 3;
+                }
+            }
+        }};
+    }
 
     while !control.stop_requested() {
         if let Some(refine) = refine.as_mut() {
@@ -2088,49 +2136,22 @@ unsafe fn run_encode(
                     return 3;
                 }
             }
-            let publish_started = Instant::now();
-            let published = match refine.as_mut() {
-                Some(refine) => {
-                    encoder.convert_and_publish_staging_observed(&mut |bytes, pitch| {
-                        refine.observe_mapped(bytes, pitch);
-                    })
-                }
-                None => encoder.convert_and_publish_staging(),
-            };
-            let stage_ms = copy_ms + publish_started.elapsed().as_secs_f64() * 1000.0;
-            stage_count += 1;
-            stage_ms_sum += stage_ms;
-            stage_ms_max = stage_ms_max.max(stage_ms);
-            match published {
-                Ok(()) => {
-                    let timing = encoder.stage_timing();
-                    dxgi_copy_ms_sum += timing.copy_ms;
-                    dxgi_copy_ms_max = dxgi_copy_ms_max.max(timing.copy_ms);
-                    readback_ms_sum += timing.readback_ms;
-                    readback_ms_max = readback_ms_max.max(timing.readback_ms);
-                    conversion_ms_sum += timing.conversion_ms;
-                    conversion_ms_max = conversion_ms_max.max(timing.conversion_ms);
-                    mirror_ms_sum += timing.mirror_ms;
-                    mirror_ms_max = mirror_ms_max.max(timing.mirror_ms);
-                    have_frame = true;
-                    have_latest = true;
-                    submission_gate.note_frame();
-                    // The encode deadline is usually still in the future when
-                    // a capture lands: the loop polls DXGI every ~2 ms while
-                    // the ring only submits every ~33 ms. Without carrying
-                    // this across iterations, a genuinely fresh frame would be
-                    // classified as a restage simply because the poll that
-                    // happened to coincide with the deadline was empty, and
-                    // `avg_fresh_encode_ms` would measure almost nothing.
-                    fresh_pending = true;
-                }
-                Err(e) => {
-                    // A failed publish must not announce a new frame: the ring
-                    // keeps republishing the last frame that did convert.
-                    log(&format!("stage failed: {e}"));
-                    return 3;
-                }
+            if convert_at_submission {
+                // Landed; converted when the next submission is due.
+                wide_conversion.note_capture();
+            } else {
+                publish_staged!(copy_ms);
             }
+            have_frame = true;
+            submission_gate.note_frame();
+            // The encode deadline is usually still in the future when
+            // a capture lands: the loop polls DXGI every ~2 ms while
+            // the ring only submits every ~33 ms. Without carrying
+            // this across iterations, a genuinely fresh frame would be
+            // classified as a restage simply because the poll that
+            // happened to coincide with the deadline was empty, and
+            // `avg_fresh_encode_ms` would measure almost nothing.
+            fresh_pending = true;
         }
         // Serve-black-until-content parity with the Python capture backend:
         // if no desktop present arrives within the grace window (headless VM,
@@ -2156,6 +2177,10 @@ unsafe fn run_encode(
                 }
                 continue;
             };
+            if convert_at_submission && wide_conversion.take_for_submission() {
+                // The newest landed capture, converted for this submission.
+                publish_staged!(0.0);
+            }
             let action = choose_frame_action(new_frame || fresh_pending, have_latest, have_frame);
             match action {
                 FrameAction::NewFrameStaged | FrameAction::SubmitBlank => {}
@@ -2453,6 +2478,15 @@ unsafe fn run_encode(
                     blank_encode_ms_sum,
                 ]),
             ));
+            if convert_at_submission {
+                // A line of its own, like refinement's below: the Pier
+                // parses the stats line above into fixed fields.
+                let counts = wide_conversion.take_counts();
+                log(&format!(
+                    "wide conversion stats: conversions={} capture_unconverted={}",
+                    counts.converted, counts.superseded
+                ));
+            }
             // A line of its own: the Pier parses the stats line above into
             // fixed fields, and refinement's would be lost in it.
             if let Some(refine) = refine.as_mut() {

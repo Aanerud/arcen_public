@@ -35,6 +35,7 @@
         "keymap",
         "logging",
         "microphone",
+        "microphone::tone",
         "multi_window",
         "network",
         "paste_keys",
@@ -73,6 +74,11 @@
           "id": "audio-follows-default-output",
           "symbol": "FollowedOutput",
           "reason": "The Deck plays host audio through the shared default-output lifecycle (runtime::audio_output, GAP-026 closed): it moves to the new default on a change or a stream error, backs off, never plays two streams at once and never plays after close; the platform adapter only opens streams."
+        },
+        {
+          "id": "match-my-layout-fit-note",
+          "symbol": "hello_layout_note",
+          "reason": "Match My Layout against a host that offers fewer monitors asks for the primary and the first others (runtime::multi_monitor::bound_to_offer, ADR 0009 amendment 2026-12-06) and compares the served layout with every local monitor; this note names each display the host left out or showed at another size, as a closest fit or a kept host layout, on every multi-window attachment."
         }
       ],
       "paths": [
@@ -132,7 +138,8 @@
           "id": "macos-deck-statistics",
           "entry_points": [
             "clients/macos/src/ui/session_truth.rs",
-            "clients/macos/src/ui/display_fit.rs"
+            "clients/macos/src/ui/display_fit.rs",
+            "clients/macos/src/ui/app.rs"
           ],
           "build_profiles": [
             "macos-deck-apple-silicon",
@@ -272,6 +279,16 @@
           "id": "audio-follows-default-output",
           "symbol": "FollowedOutput",
           "reason": "The Deck plays host audio through the shared default-output lifecycle (runtime::audio_output, GAP-026 closed): it moves to the new default on a change or a stream error, backs off, never plays two streams at once and never plays after close; the platform adapter only opens streams."
+        },
+        {
+          "id": "match-my-layout-fit-note",
+          "symbol": "hello_layout_note",
+          "reason": "Match My Layout against a host that offers fewer monitors asks for the primary and the first others (runtime::multi_monitor::bound_to_offer, ADR 0009 amendment 2026-12-06) and compares the served layout with every local monitor; this note names each display the host left out or showed at another size, as a closest fit or a kept host layout, on every multi-window attachment."
+        },
+        {
+          "id": "windows-clipboard-prepared-bitmap",
+          "symbol": "wants_image_bitmap",
+          "reason": "The Windows Deck's clipboard asks for a host image's CF_DIBV5 through the shared seam, so the session's image checker makes it from the decode that proves the PNG and the window thread writes it without decoding (#716)."
         }
       ],
       "paths": [
@@ -319,6 +336,7 @@
             "clients/windows/src/shell/launcher.rs",
             "clients/windows/src/shell/displays.rs",
             "clients/windows/src/shell/secondary.rs",
+            "clients/windows/src/shell/session.rs",
             "clients/windows/src/shell/windowed_test.rs"
           ],
           "build_profiles": [

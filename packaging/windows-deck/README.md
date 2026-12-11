@@ -284,7 +284,10 @@ and stamps `unsigned` into the build, which `arcen-deck.exe --version` and
 (`ARCEN_SIGN_CERT_THUMBPRINT` + `ARCEN_SIGN_TIMESTAMP_URL`, `signtool` with
 SHA-256 and an RFC 3161 timestamp) so that a fork with its own certificate
 does not need to change it; no signing material is ever stored in the
-repository or the build directory.
+repository or the build directory. A build signed that way must sign
+`arcen-deck.exe` and `arcen-usb-service.exe` with the same certificate, as
+the hook does: a signed USB service serves only a Deck signed by its own
+publisher (ADR 0024, amendment of 2026-12-07).
 
 ### What users see with an unsigned MSI
 

@@ -870,50 +870,19 @@ pub(crate) fn random_correlation_id() -> CorrelationId {
 // Bounded native-event query seam (Support Bundle follow-on contract).
 // ---------------------------------------------------------------------------
 
-/// Default record cap for [`query_recent_events`].
-pub(crate) const DEFAULT_EVENT_EXCERPT_RECORDS: usize = 500;
-/// Hard record cap for [`query_recent_events`].
-pub(crate) const MAX_EVENT_EXCERPT_RECORDS: usize = 500;
-/// Default byte cap for [`query_recent_events`].
-pub(crate) const DEFAULT_EVENT_EXCERPT_BYTES: usize = 4 * 1024 * 1024;
-/// Hard byte cap for [`query_recent_events`].
-pub(crate) const MAX_EVENT_EXCERPT_BYTES: usize = 4 * 1024 * 1024;
-
 /// The packaging-approved conventional syslog files scanned only when
 /// journald itself is unavailable. No recursive or unbounded filesystem
 /// search is permitted.
 #[cfg(target_os = "linux")]
 const APPROVED_SYSLOG_FILES: &[&str] = &["/var/log/syslog", "/var/log/messages"];
 
-/// Validated bounds for one [`query_recent_events`] call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EventExcerptLimits {
-    pub(crate) max_records: usize,
-    pub(crate) max_bytes: usize,
-}
+/// Validated bounds for one [`query_recent_events`] call (shared
+/// `arcen_observability::event_excerpt`).
+pub(crate) use arcen_observability::event_excerpt::EventExcerptLimits;
 
-impl EventExcerptLimits {
-    pub(crate) fn new(max_records: usize, max_bytes: usize) -> Result<Self, NativeEventQueryError> {
-        if max_records == 0
-            || max_records > MAX_EVENT_EXCERPT_RECORDS
-            || max_bytes == 0
-            || max_bytes > MAX_EVENT_EXCERPT_BYTES
-        {
-            return Err(NativeEventQueryError::InvalidLimits);
-        }
-        Ok(Self {
-            max_records,
-            max_bytes,
-        })
-    }
-}
-
-impl Default for EventExcerptLimits {
-    fn default() -> Self {
-        Self {
-            max_records: DEFAULT_EVENT_EXCERPT_RECORDS,
-            max_bytes: DEFAULT_EVENT_EXCERPT_BYTES,
-        }
+impl From<arcen_observability::event_excerpt::InvalidExcerptLimits> for NativeEventQueryError {
+    fn from(_: arcen_observability::event_excerpt::InvalidExcerptLimits) -> Self {
+        Self::InvalidLimits
     }
 }
 
@@ -1010,7 +979,7 @@ fn bound_lines_newest_first(
     let mut truncated = false;
     for line in lines {
         let candidate_len = bytes.len() + line.len() + 1;
-        if record_count >= limits.max_records || candidate_len > limits.max_bytes {
+        if record_count >= limits.max_records() || candidate_len > limits.max_bytes() {
             truncated = true;
             break;
         }
@@ -1043,7 +1012,7 @@ fn query_journal(limits: EventExcerptLimits) -> Result<BoundedEventExcerpt, Nati
             "--no-pager",
             "-r",
             "-n",
-            &limits.max_records.to_string(),
+            &limits.max_records().to_string(),
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1061,7 +1030,7 @@ fn query_journal(limits: EventExcerptLimits) -> Result<BoundedEventExcerpt, Nati
         .stderr
         .take()
         .ok_or(NativeEventQueryError::CommandFailed)?;
-    let stdout_limit = limits.max_bytes + 1;
+    let stdout_limit = limits.max_bytes() + 1;
     let stdout_thread = std::thread::spawn(move || drain_event_query_stream(stdout, stdout_limit));
     let stderr_thread = std::thread::spawn(move || drain_event_query_stream(stderr, 4096));
     let deadline = std::time::Instant::now() + JOURNAL_QUERY_TIMEOUT;
@@ -1093,9 +1062,9 @@ fn query_journal(limits: EventExcerptLimits) -> Result<BoundedEventExcerpt, Nati
     let (stderr, _) = stderr_thread
         .join()
         .map_err(|_| NativeEventQueryError::CommandFailed)?;
-    let truncated = stdout_truncated || bytes.len() > limits.max_bytes;
+    let truncated = stdout_truncated || bytes.len() > limits.max_bytes();
     if truncated {
-        bytes.truncate(limits.max_bytes);
+        bytes.truncate(limits.max_bytes());
         if let Some(last_complete) = bytes.iter().rposition(|byte| *byte == b'\n') {
             bytes.truncate(last_complete + 1);
         } else {
@@ -1174,14 +1143,14 @@ fn query_syslog_files(
         };
         any_file_found = true;
         let length = file.metadata().map_err(NativeEventQueryError::Io)?.len();
-        let start = length.saturating_sub(limits.max_bytes as u64);
+        let start = length.saturating_sub(limits.max_bytes() as u64);
         if start > 0 {
             truncated = true;
             file.seek(SeekFrom::Start(start))
                 .map_err(NativeEventQueryError::Io)?;
         }
-        let mut tail = Vec::with_capacity(limits.max_bytes.min(64 * 1024));
-        file.take(limits.max_bytes as u64)
+        let mut tail = Vec::with_capacity(limits.max_bytes().min(64 * 1024));
+        file.take(limits.max_bytes() as u64)
             .read_to_end(&mut tail)
             .map_err(NativeEventQueryError::Io)?;
         if start > 0 {
@@ -1197,7 +1166,7 @@ fn query_syslog_files(
                 let line_bytes = line.len() + 1;
                 matches.push_back(line);
                 matched_bytes += line_bytes;
-                while matches.len() > limits.max_records || matched_bytes > limits.max_bytes {
+                while matches.len() > limits.max_records() || matched_bytes > limits.max_bytes() {
                     if let Some(removed) = matches.pop_front() {
                         matched_bytes = matched_bytes.saturating_sub(removed.len() + 1);
                         truncated = true;
@@ -1791,16 +1760,6 @@ mod tests {
         let second = random_correlation_id();
         assert_ne!(first, second);
         assert_eq!(first.as_str().len(), 36);
-    }
-
-    #[test]
-    fn excerpt_limits_reject_zero_and_oversized_bounds() {
-        assert!(EventExcerptLimits::new(0, 1024).is_err());
-        assert!(EventExcerptLimits::new(1, 0).is_err());
-        assert!(EventExcerptLimits::new(MAX_EVENT_EXCERPT_RECORDS + 1, 1024).is_err());
-        assert!(EventExcerptLimits::new(1, MAX_EVENT_EXCERPT_BYTES + 1).is_err());
-        assert!(EventExcerptLimits::new(500, 4 * 1024 * 1024).is_ok());
-        assert_eq!(EventExcerptLimits::default().max_records, 500);
     }
 
     #[cfg(target_os = "linux")]

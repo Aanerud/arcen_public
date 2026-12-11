@@ -15,11 +15,13 @@
 //! this module converts, and re-emits parameter sets ahead of every keyframe so
 //! a client that joins or reconnects mid-stream can start decoding.
 
+use std::borrow::Cow;
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use apple_cf::cf::{AsCFType, CFArray, CFDictionary, CFString, CFType};
-use apple_cf::cm::CMSampleBuffer;
+use apple_cf::cm::{CMBlockBuffer, CMSampleBuffer};
 use apple_cf::cv::CVPixelBuffer;
 use apple_cf::iosurface::IOSurface;
 use serde::Serialize;
@@ -711,40 +713,45 @@ impl VtCompressionSession {
         duration: apple_cf::cm::CMTime,
         frame_properties: Option<CFDictionary>,
         timeout: Duration,
-    ) -> Result<Result<CMSampleBuffer, videotoolbox::VTError>, ()> {
+    ) -> Result<Result<CMSampleBuffer, videotoolbox::VTError>, PendingFrame> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let context = Box::into_raw(Box::new(EncodeCallbackContext { tx }));
-        let frame_properties_ref = frame_properties.as_ref();
-        // SAFETY: the session and pixel buffer are live. `context` is consumed
-        // by `low_latency_encode_callback`; if VideoToolbox refuses submission
-        // synchronously it is reclaimed below.
+        let image_buffer_ref = image_buffer.as_ptr();
+        let frame_properties_ref = frame_properties
+            .as_ref()
+            .map_or(std::ptr::null(), |dict| dict.as_ptr().cast_const());
+        let context = Arc::new(EncodeCallbackContext {
+            tx,
+            resources: Mutex::new(Some(SubmittedFrame {
+                image_buffer,
+                frame_properties,
+            })),
+        });
+        let callback_ref = Arc::into_raw(Arc::clone(&context));
+        // SAFETY: the session is live. The pixel buffer and properties are
+        // owned by `context` and so outlive the call. VideoToolbox's
+        // reference to `context` is consumed by `low_latency_encode_callback`;
+        // if VideoToolbox refuses submission synchronously it is reclaimed
+        // below.
         let status = unsafe {
             videotoolbox::ffi::VTCompressionSessionEncodeFrame(
                 self.session,
-                image_buffer.as_ptr().cast(),
+                image_buffer_ref.cast(),
                 presentation_timestamp,
                 duration,
-                frame_properties_ref
-                    .map_or(std::ptr::null(), |dict| dict.as_ptr().cast_const().cast()),
-                context.cast::<c_void>(),
+                frame_properties_ref.cast(),
+                callback_ref.cast_mut().cast::<c_void>(),
                 std::ptr::null_mut(),
             )
         };
         if status != 0 {
-            // SAFETY: VideoToolbox did not take ownership when submission
-            // failed synchronously, so reclaim the box.
-            unsafe { drop(Box::from_raw(context)) };
+            // SAFETY: VideoToolbox did not take its reference when submission
+            // failed synchronously, so reclaim it.
+            unsafe { drop(Arc::from_raw(callback_ref)) };
             return Ok(Err(videotoolbox::VTError::EncodeFailed(status)));
         }
         match rx.recv_timeout(timeout) {
             Ok(result) => Ok(result),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                std::mem::forget(image_buffer);
-                if let Some(properties) = frame_properties {
-                    std::mem::forget(properties);
-                }
-                Err(())
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(PendingFrame { context }),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Ok(Err(videotoolbox::VTError::EncoderCallback(-1)))
             }
@@ -766,8 +773,60 @@ impl Drop for VtCompressionSession {
     }
 }
 
+/// The pixel buffer and per-frame options one submission handed to
+/// `VideoToolbox`, owned until the frame completes.
+#[allow(
+    dead_code,
+    reason = "held only so the frame's references are released once"
+)]
+struct SubmittedFrame {
+    image_buffer: CVPixelBuffer,
+    frame_properties: Option<CFDictionary>,
+}
+
+// SAFETY: a CVPixelBuffer and an immutable CFDictionary may be retained and
+// released on any thread; nothing reads them, and `EncodeCallbackContext`
+// takes them under its mutex, on the submitting thread or `VideoToolbox`'s
+// callback thread, only to release them.
+#[allow(unsafe_code)]
+unsafe impl Send for SubmittedFrame {}
+
+/// Shared between the submitting thread and `VideoToolbox`'s reference.
+///
+/// The frame's resources sit in `resources` so exactly one owner releases
+/// them: the completion callback, or the submitter after a timed-out frame's
+/// session has been invalidated. Forgetting them instead leaked an
+/// IOSurface-backed buffer on every encoder stall.
 struct EncodeCallbackContext {
     tx: std::sync::mpsc::SyncSender<Result<CMSampleBuffer, videotoolbox::VTError>>,
+    resources: Mutex<Option<SubmittedFrame>>,
+}
+
+impl EncodeCallbackContext {
+    fn release_resources(&self) {
+        let released = self
+            .resources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(released);
+    }
+}
+
+/// A frame whose completion did not arrive in time.
+///
+/// Drop it only after the session that took it has been invalidated: from
+/// then on the encoder no longer reads the frame, and it holds its own
+/// retain on anything it still needs. A completion that arrives late finds
+/// the resources already released and frees only its own reference.
+struct PendingFrame {
+    context: Arc<EncodeCallbackContext>,
+}
+
+impl Drop for PendingFrame {
+    fn drop(&mut self) {
+        self.context.release_resources();
+    }
 }
 
 unsafe extern "C" fn low_latency_encode_callback(
@@ -780,9 +839,16 @@ unsafe extern "C" fn low_latency_encode_callback(
     if source_frame_ref_con.is_null() {
         return;
     }
-    // SAFETY: `encode_frame` allocated this exact box for the frame and
-    // VideoToolbox calls the callback at most once for that frame.
-    let context = unsafe { Box::from_raw(source_frame_ref_con.cast::<EncodeCallbackContext>()) };
+    // SAFETY: `encode_frame` gave VideoToolbox exactly one reference to this
+    // context for the frame, and VideoToolbox calls the callback at most once
+    // for that frame, so this consumes that reference.
+    let context = unsafe {
+        Arc::from_raw(
+            source_frame_ref_con
+                .cast_const()
+                .cast::<EncodeCallbackContext>(),
+        )
+    };
     let result = if status != 0 {
         Err(videotoolbox::VTError::EncoderCallback(status))
     } else if sample_buffer.is_null() {
@@ -794,6 +860,7 @@ unsafe extern "C" fn low_latency_encode_callback(
             .ok_or(videotoolbox::VTError::EncoderCallback(-1))
     };
     let _ = context.tx.send(result);
+    context.release_resources();
 }
 
 impl Encoder {
@@ -988,7 +1055,7 @@ impl Encoder {
         let Some(block) = sample.data_buffer() else {
             return Err(EncodeError::SampleData);
         };
-        let Some(data) = block.copy_data_bytes(0, block.data_length()) else {
+        let Some(data) = sample_bytes(&block) else {
             return Err(EncodeError::SampleData);
         };
         self.finish_access_unit(&data, sample.as_ptr().cast::<c_void>(), pts, timescale)
@@ -1047,7 +1114,7 @@ impl Encoder {
         let Some(block) = sample.data_buffer() else {
             return Err(EncodeError::SampleData);
         };
-        let Some(data) = block.copy_data_bytes(0, block.data_length()) else {
+        let Some(data) = sample_bytes(&block) else {
             return Err(EncodeError::SampleData);
         };
         self.finish_access_unit(&data, sample.as_ptr().cast::<c_void>(), pts, timescale)
@@ -1082,7 +1149,12 @@ impl Encoder {
             ENCODE_COMPLETION_TIMEOUT,
         ) {
             Ok(completed) => completed,
-            Err(()) => {
+            Err(pending) => {
+                // Invalidate the stalled session before releasing what the
+                // frame borrowed, so the release cannot race the encoder.
+                drop(session);
+                drop(pending);
+                drop(retained_frame);
                 return Err(EncodeError::Encode(format!(
                     "{label} timed out after {ENCODE_COMPLETION_TIMEOUT:?}"
                 )));
@@ -1686,6 +1758,17 @@ const fn nal_codec(codec: EncoderCodec) -> arcen_media::annexb::NalCodec {
 /// length-prefixed form, so a copy here would be the second of three.
 fn append_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
     arcen_media::annexb::append_length_prefixed_as_annex_b(out, sample);
+}
+
+/// The compressed sample's bytes, borrowed from the block buffer when they are
+/// contiguous (the encoder's ordinary output), so the Annex B assembly is the
+/// only copy. A scattered block falls back to one owned gather.
+fn sample_bytes(block: &CMBlockBuffer) -> Option<Cow<'_, [u8]>> {
+    block.as_slice().map(Cow::Borrowed).or_else(|| {
+        block
+            .copy_data_bytes(0, block.data_length())
+            .map(Cow::Owned)
+    })
 }
 
 /// Reports whether a length-prefixed sample contains an IRAP/IDR unit.

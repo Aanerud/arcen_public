@@ -762,16 +762,13 @@ impl DesktopSeat {
 }
 
 /// The logind session id a process belongs to, from its
-/// `/proc/<pid>/cgroup` (`…/session-<id>.scope`).
+/// `/proc/<pid>/cgroup` (`/user.slice/user-<uid>.slice/session-<id>.scope`,
+/// read from the root: [`crate::login_cgroup::LoginCgroup`]).
 #[must_use]
 pub fn session_id_from_cgroup(cgroup: &str) -> Option<String> {
-    cgroup.lines().find_map(|line| {
-        let path = line.rsplit(':').next()?;
-        path.split('/').find_map(|part| {
-            let id = part.strip_prefix("session-")?.strip_suffix(".scope")?;
-            valid_session_id(id).then(|| id.to_owned())
-        })
-    })
+    crate::login_cgroup::LoginCgroup::parse(cgroup)?
+        .session()
+        .map(str::to_owned)
 }
 
 /// What `pkcheck` answered for a process in the desktop's session.

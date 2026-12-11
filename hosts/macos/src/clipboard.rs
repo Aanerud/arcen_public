@@ -35,6 +35,17 @@ pub enum ClipboardPayload {
     ImagePng(Vec<u8>),
 }
 
+/// What [`Pasteboard::read_permitted`] found.
+#[derive(Debug)]
+pub enum LocalRead {
+    /// Nothing the session may carry.
+    Nothing,
+    /// A permitted payload within the cap.
+    Payload(ClipboardPayload),
+    /// A permitted payload above the cap; nothing was copied.
+    TooLarge { bytes: usize },
+}
+
 impl ClipboardPayload {
     /// Returns the payload size in bytes, for policy checks.
     #[must_use]
@@ -139,6 +150,36 @@ impl Pasteboard {
         self.read_png().map(ClipboardPayload::ImagePng)
     }
 
+    /// Reads only what may leave this desktop: text when `text` is
+    /// permitted, then a PNG when `image` is, and nothing else. Each size is
+    /// checked against `max_bytes` on the `AppKit` object before any byte is
+    /// copied into Rust, so a refused kind is never read and an oversized one
+    /// never copied.
+    #[must_use]
+    pub fn read_permitted(&self, text: bool, image: bool, max_bytes: usize) -> LocalRead {
+        if text {
+            let uti = NSString::from_str(UTI_PLAIN_TEXT);
+            if let Some(string) = self.inner.stringForType(&uti) {
+                let bytes = string.len();
+                if bytes > max_bytes {
+                    return LocalRead::TooLarge { bytes };
+                }
+                return LocalRead::Payload(ClipboardPayload::Text(string.to_string()));
+            }
+        }
+        if image {
+            let uti = NSString::from_str(UTI_PNG);
+            if let Some(data) = self.inner.dataForType(&uti) {
+                let bytes = data.len();
+                if bytes > max_bytes {
+                    return LocalRead::TooLarge { bytes };
+                }
+                return LocalRead::Payload(ClipboardPayload::ImagePng(data.to_vec()));
+            }
+        }
+        LocalRead::Nothing
+    }
+
     fn read_text(&self) -> Option<String> {
         let uti = NSString::from_str(UTI_PLAIN_TEXT);
         self.inner
@@ -180,6 +221,39 @@ impl Pasteboard {
         } else {
             Err(ClipboardError::WriteRejected)
         }
+    }
+
+    /// Writes checked clipboard bytes, borrowed, and records the change as
+    /// our own (see [`Self::write_owned`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ClipboardError::WriteRejected`] when `AppKit` refuses the write or
+    /// the text is not UTF-8.
+    pub fn write_owned_bytes(
+        &mut self,
+        kind: arcen_media::clipboard::ClipboardKind,
+        bytes: &[u8],
+    ) -> Result<(), ClipboardError> {
+        self.inner.clearContents();
+        let accepted = match kind {
+            arcen_media::clipboard::ClipboardKind::TextUtf8 => {
+                let text = std::str::from_utf8(bytes).map_err(|_| ClipboardError::WriteRejected)?;
+                let uti = NSString::from_str(UTI_PLAIN_TEXT);
+                self.inner
+                    .setString_forType(&NSString::from_str(text), &uti)
+            }
+            arcen_media::clipboard::ClipboardKind::ImagePng => {
+                let uti = NSString::from_str(UTI_PNG);
+                self.inner
+                    .setData_forType(Some(&NSData::with_bytes(bytes)), &uti)
+            }
+        };
+        if !accepted {
+            return Err(ClipboardError::WriteRejected);
+        }
+        self.last_change_count = self.change_count();
+        Ok(())
     }
 
     /// Writes a payload and records the resulting change counter as our own.

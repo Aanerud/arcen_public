@@ -5,10 +5,11 @@
 #
 # Install with:  scripts/review/install-hooks.sh
 #
-# Runs three guards:
+# Runs four guards:
 #   1. check-publication-hygiene.sh  nothing unpublishable may enter the tree
 #   2. secret-scan.sh                opt-in local credential scan
 #   3. doc-guard.sh                  no documentation file may lose content
+#   4. check-fix-budget.py           a fix stays a fix (AGENTS.md, Earned differences)
 #
 # secret-scan is opt-in: it matches against literal values supplied in
 # ARCEN_SECRET_VALUES, which is a private, per-machine list and deliberately not
@@ -81,6 +82,16 @@ if [ "${ARCEN_DOC_GUARD_ALLOW:-0}" = "1" ]; then
 elif git rev-parse --verify --quiet "$BASE" >/dev/null; then
   if ! "$REPO/scripts/review/doc-guard.sh" "$BASE"; then
     echo "pre-commit: BLOCKED by doc-guard." >&2
+    FAILED=1
+  fi
+fi
+
+# ---- guard 4: earned differences --------------------------------------------
+# The branch's product-code change must fit its class (fix/, repair/,
+# rewrite/). Override one commit with ARCEN_FIX_BUDGET_ALLOW=1 and say why.
+if [ -f "$REPO/scripts/ci/check-fix-budget.py" ]; then
+  if ! python3 "$REPO/scripts/ci/check-fix-budget.py"; then
+    echo "pre-commit: BLOCKED by the change budget (AGENTS.md, Earned differences)." >&2
     FAILED=1
   fi
 fi

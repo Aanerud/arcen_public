@@ -371,9 +371,114 @@ impl Display for LogPolicyError {
 
 impl Error for LogPolicyError {}
 
+/// Whether `name` is an archived Pier log, `arcen-pier-<epoch>[-<n>].log`
+/// with `n` at most 999, as the Windows Pier's log maintenance names it.
+/// The installer's `--purge` takes from a shared `logs` folder only what
+/// this accepts, so the two never disagree.
+#[must_use]
+pub fn is_pier_log_archive_name(name: &str) -> bool {
+    name.strip_prefix("arcen-pier-")
+        .and_then(|name| name.strip_suffix(".log"))
+        .is_some_and(is_epoch_with_optional_suffix)
+}
+
+/// Whether `name` is a session agent's log,
+/// `arcen-session-agent-<uuid>.log`, or an archived one,
+/// `arcen-session-agent-<uuid>-<epoch>[-<n>].log` with `n` at most 999,
+/// the UUID in [`crate::CorrelationId::parse_uuid`] form.
+#[must_use]
+pub fn is_session_agent_log_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("arcen-session-agent-")
+        .and_then(|name| name.strip_suffix(".log"))
+    else {
+        return false;
+    };
+    let (Some(id), Some(remainder)) = (stem.get(..36), stem.get(36..)) else {
+        return false;
+    };
+    if crate::CorrelationId::parse_uuid(id).is_err() {
+        return false;
+    }
+    remainder.is_empty()
+        || remainder
+            .strip_prefix('-')
+            .is_some_and(is_epoch_with_optional_suffix)
+}
+
+/// `<epoch>[-<n>]` exactly as the Windows Pier's log maintenance writes it
+/// (`unique_archive_path`): the epoch a `u64` in `format!("{}")` form, and
+/// a collision suffix, when there is one, from 1 to 999 in the same form.
+/// No sign, no leading zero, no `-0` (R6-06).
+fn is_epoch_with_optional_suffix(value: &str) -> bool {
+    let mut pieces = value.split('-');
+    if pieces.next().and_then(canonical_u64).is_none() {
+        return false;
+    }
+    match (pieces.next(), pieces.next()) {
+        (None, None) => true,
+        (Some(suffix), None) => {
+            canonical_u64(suffix).is_some_and(|suffix| (1..=999).contains(&suffix))
+        }
+        _ => false,
+    }
+}
+
+/// `text` as a `u64` when it is exactly what `format!("{}")` writes for
+/// one.
+fn canonical_u64(text: &str) -> Option<u64> {
+    let value = text.parse::<u64>().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_owned_log_names_are_recognized() {
+        assert!(is_pier_log_archive_name("arcen-pier-1720000000.log"));
+        assert!(is_pier_log_archive_name("arcen-pier-1720000000-999.log"));
+        assert!(!is_pier_log_archive_name("arcen-pier-1720000000-1000.log"));
+        assert!(!is_pier_log_archive_name("arcen-pier.log"));
+        assert!(!is_pier_log_archive_name("arcen-pier-private.log"));
+        // R6-06: only the canonical form the Pier writes.
+        assert!(is_pier_log_archive_name("arcen-pier-0.log"));
+        assert!(is_pier_log_archive_name(
+            "arcen-pier-18446744073709551615-1.log"
+        ));
+        for name in [
+            "arcen-pier-0001-0.log",
+            "arcen-pier-01720000000.log",
+            "arcen-pier-+1720000000.log",
+            "arcen-pier-1720000000-0.log",
+            "arcen-pier-1720000000-01.log",
+            "arcen-pier-1720000000-+1.log",
+            "arcen-pier-18446744073709551616.log",
+            "arcen-pier--1.log",
+            "arcen-pier-1720000000-.log",
+        ] {
+            assert!(!is_pier_log_archive_name(name), "{name}");
+        }
+        assert!(!is_session_agent_log_name(
+            "arcen-session-agent-01234567-89ab-cdef-8123-456789abcdef-0001-0.log"
+        ));
+        assert!(is_session_agent_log_name(
+            "arcen-session-agent-01234567-89ab-cdef-8123-456789abcdef.log"
+        ));
+        assert!(is_session_agent_log_name(
+            "arcen-session-agent-01234567-89ab-cdef-8123-456789abcdef-1720000000-1.log"
+        ));
+        assert!(!is_session_agent_log_name(
+            "arcen-session-agent-01234567-89AB-cdef-8123-456789abcdef.log"
+        ));
+        assert!(!is_session_agent_log_name(
+            "arcen-session-agent-private.log"
+        ));
+        assert!(!is_session_agent_log_name("arcen-session-agent-.log"));
+        assert!(!is_session_agent_log_name("Xorg.log"));
+        assert!(!is_session_agent_log_name("customer.log"));
+    }
 
     fn record(id: u32, kind: LogFileKind, size_bytes: u64, age_seconds: u64) -> LogFileRecord {
         LogFileRecord {

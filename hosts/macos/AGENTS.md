@@ -2,6 +2,13 @@
 
 **Owner role:** macOS Pier (packaging co-owned with Release/Security)
 
+> **Earned differences.** The public release (`scripts/ci/public-baseline.toml`)
+> is the baseline; review every change against it. A bug fix here is a Fix: at
+> most 30 product-code lines in 3 files, no contract change (signature, return
+> meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
+> platform build run. Anything larger stops until the maintainers agree. Rules:
+> root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+
 Own only irreducible macOS host integration here: LoginWindow/Aqua session
 activation, ScreenCaptureKit/VideoToolbox, CoreGraphics/AppKit input, native
 pasteboard access, AudioServerPlugIn, USB host-controller integration, and
@@ -183,6 +190,7 @@ arcen-pier-macos probe-input        # pointer placement, read back and restored
 arcen-pier-macos probe-keyboard     # key delivery via HID system key state
 arcen-pier-macos probe-clipboard    # pasteboard round-trip and change tracking
 arcen-pier-macos probe-audio        # tap, format, mute evidence, samples heard
+arcen-pier-macos probe-microphone   # Arcen Microphone read back: the Deck smoke's tone heard?
 arcen-pier-macos probe-virtual-hid  # may this signature create a HID device
 arcen-pier-macos probe-pen          # lab builds only: Tablet support pen, read back from AppKit (hovers unless --strokes)
 arcen-pier-macos probe-pen-hid      # what a virtual pen digitizer delivers (hovers only)
@@ -523,7 +531,8 @@ Audio or VideoToolbox and refuses the Deck with a reason, and the watchdog
 `_exit(75)`s an agent whose warm-up runs past `REPLACE_AFTER` or whose
 executor stops after Core Audio restarted under it (shared
 `arcen_session::native_warmup`). Only the agent starts the watchdog,
-because launchd starts it again; `serve` has nothing to restart it, so its
+because launchd starts it again, and an agent whose watchdog thread cannot
+start exits 75 before it admits a Deck (`warmup::replace_without_watchdog`); `serve` has nothing to restart it, so its
 refusal asks for a restart (`Recovery::Manual`) instead of promising one.
 Never add a Core Audio or VideoToolbox
 call before that gate. Reproduce on a lab Mac with `kill -STOP` on
@@ -618,7 +627,9 @@ answered while somebody is logged in.
   `lock_screen_sign_in`). A `CGVirtualDisplay` made while the session is
   locked cannot be removed until that lock ends (the window server answers
   "not found"; the display outlives its process). So a Deck that attaches
-  to a locked session gets the existing display, no virtual display (a
+  to a locked session, or to one whose lock state could not be read in
+  `LOCK_READING_ATTEMPTS` tries (#712 R5-23), gets the existing display, no
+  virtual display (a
   Match My Layout request gets its primary monitor there, the rest omitted:
   `multi_monitor::admit_on_existing_display`), and a hello that says
   `login_window`; the unlock (read twice, on the console)
@@ -642,14 +653,75 @@ answered while somebody is logged in.
   other stop (the system's own, -3821; a lost window-server connection,
   -3805; a display gone) is a capture failure: no close reason,
   the Deck may reconnect, the session is locked.
+* **The Pier's displays are never a mirror** (#842, PD-056, shared
+  `arcen_outputs::display_mirror`). macOS saves a person's Mirror choice
+  against the identity every display this Pier creates shares and applies
+  it about 10 ms after creation; a mirror's slave is not listed by
+  `ScreenCaptureKit`. `display_mirror::keep_extended` takes a created
+  display out of the set (`CGConfigureDisplayMirrorOfDisplay` to
+  `kCGNullDirectDisplay`, completed `kCGConfigurePermanently` so the saved
+  set is rewritten) before capture, in the agent and the display child, and
+  `MirrorWatch` does the same every 500 ms during a session. A set-up that
+  cannot is refused with `display_mirrored` before anything is armed or
+  shown (`HandshakeError::DisplayMirrored`; a Match My Layout set-up, which
+  is admitted with the sign-in, is refused as `multi_monitor_refused` whose
+  reason is `display_mirrored`, `MacOsMultiMonitorError::DisplayMirrored`,
+  after a second check once the displays settled); a capture start that finds the
+  display mirrored ends `StreamEnd::DisplayMirrored`, with the same close
+  reason, and locks as every departure does. Only the Pier's own displays
+  are touched.
+* **The Deck's primary is the main display** (#843, PD-057, ADR 0025 §6,
+  shared `console_session::attached_desk`). `attached_desk::DeskArrangement`
+  places the Deck's primary at the origin and makes every non-Pier display
+  a lit mirror of it when the desk is shown, in one transaction
+  completed `kCGConfigureForSession` (never `Permanently`: nothing is saved
+  against the panel identity), and reads it back. A private desk is left as
+  it is, as in the public release: the arrangement comes before desk
+  privacy is armed (F-01), and an unmirrored desk at the origin keeps the
+  main display (LF-M01); it stays main and dark through `desk_privacy`'s
+  tables. The handshake only plans it (`DeskArrangement::apply`, held in
+  `Handshake::desk_arrangement` or Match My Layout's `MacOsVirtualDisplays`)
+  and changes nothing at the desk; it is applied once the lock guard is
+  armed and the attachment recorded (`DeskArrangement::arrange`, shared `ATTACH_STEPS`,
+  `mirrors_desk`, A1-03), so an agent that dies before then leaves a
+  person's mirror sets untouched, and only after the last refusal before
+  the stream (`serve_one`, A3-05), so no refusal lets the guard and its
+  record go while the desk is arranged. `arrange` reads the desk again then,
+  so what is given back is the desk as it was when it changed (A3-08), and
+  keeps those mirror sets beside the record, staged and renamed whole,
+  before the transaction; when they cannot be kept the desk is left as it
+  is (A3-06). Match My Layout's displays then take
+  their new places for input, all of them or none: a place that does not
+  read back gives the desk back to the places the handshake proved
+  (`take_arranged_origins`, A3-09). Arranged, it is held in
+  `Handshake::desk_arrangement`, declared before the displays so it is
+  given back first (mirror sets and the Pier displays' places, one
+  transaction, read back and made again up to three times; the kept mirror
+  sets go only once it is). A give-back that still fails hands the desk to
+  the lock guard before the admission goes (`LockGuard::hand_to_recovery`,
+  A3-07), which gives it back from the kept mirror sets as after an agent
+  that died, including a desk display the Pier's departed display left
+  mirroring nothing; the lock guard and a restarted agent call
+  `release_left_behind` after `lock_after_owner`, whatever the desk's
+  privacy or the lock's outcome. Never arranged at the lock screen, the login
+  window or in `serve`. The direction is always desk-mirrors-Pier; the
+  reverse is #842.
 * **An agent that dies locks too** (`lock_guard`, shared
-  `console_session::owner_death`). For each Deck attached
+  `console_session::owner_death`). A session is served only when the
+  shared `OwnerDeathCover` admits what was armed (the guard, the record, or
+  both); with neither it is refused with `DECK_REASON_UNCOVERED` before the
+  desk is touched, as on the Windows Pier (#712 R5-10). For each Deck attached
   to a signed-in session, the agent starts `lock-guard`: the same binary, in
   its own process group. launchd sends `SIGTERM` to a dead agent's process
   group and only that group; this was measured with a `KeepAlive` agent
   killed by `SIGKILL`. If the guard's pipe closes without a release, it
   darkens the desk (when the desk was private), locks, proves the lock and
-  gives the displays back. The agent also writes
+  gives the displays back, writing nothing to its stderr (the dead
+  agent's) until the lock is decided. The guard and a restarted agent wait
+  as the live hand-back does (shared `lock_after_owner` over `LockWait`):
+  under `privacy.desk = "required"` (`lock-guard --required`) a desk whose
+  session refuses to lock stays dark past the grace until it locks or the
+  console leaves the account. The agent also writes
   `~/Library/Application Support/Arcen/Pier/deck-attachment`, naming the
   security session (public `SessionGetInfo(callerSecuritySession)`: the
   audit session every process of the login session shares, and the `asid`
@@ -666,10 +738,32 @@ answered while somebody is logged in.
   is not filtered, because the tap's Accessibility grant is the agent's.
 * **A change of account goes through the service** (`handover.rs`, shared
   `session_handover`, ADR 0025 §13). An agent serves only its own account,
-  as before; when another account proves its password from a Deck that
-  sent `account_switch_v1`, the agent answers the service with
-  `AgentMessage::SwitchCandidate` instead of `auth_result` and shows that
-  account nothing. The service (`_arcen`, never root) keeps the one
+  and a person's agent is never handed another account's password: the
+  service refuses that sign-in before forwarding it (`SignInGate`, shared
+  `credential_route`, #712 R5-03), with the "someone else is signed in"
+  words. An `auth_response` whose account the gate cannot read is refused
+  too, never forwarded with its credential. So a person's agent no longer proves another account, and no
+  `AgentMessage::SwitchCandidate` comes from one; the graceful logout is off
+  anyway (below). With `platform.service_checks_sign_in` (R5-03's second
+  step, off until #708 L26) the service checks passwords itself, builds the
+  candidate from its own check, and gives a signed-in account's agent a
+  grant answering the agent's own challenge instead of the credential
+  (`crate::sign_in_grant`, shared `credential_route::GrantChallenges`).
+  That agent's successful `auth_result` counts (the ledger's admission, the
+  lanes) only after the service issued the grant for this attachment, and
+  its own `SwitchCandidate` is refused (shared
+  `agent_relay::ConnectionSignIn`). The relay decides on an agent's
+  message by its decoded type and fields, as the Deck reads them, never by
+  raw text, and refuses one that is not a plain object before the
+  attachment (`agent_sign_in_claim`), and an `auth_result` the Deck cannot
+  read (shared `read_auth_result`, which the Deck reads with too). On every
+  path an agent's success or `SwitchCandidate` counts only after the Deck
+  answered on that connection, and a `lane_attachment` (or anything a Deck
+  could read as one) from the agent ends the relay, before or after the
+  attachment: only the relay's transport grants lanes. The
+  agent's code that answers `SwitchCandidate` instead of `auth_result` for
+  a Deck that sent `account_switch_v1`, and shows that account nothing,
+  stays for the default path. The service (`_arcen`, never root) keeps the one
   `SwitchLedger` and decides from the facts: the console user record
   `State:/Users/ConsoleUser` through `scutil` (account, window-server
   session, audit session, unique session id), `kern.bootsessionuuid`,
@@ -687,7 +781,9 @@ answered while somebody is logged in.
   `loginwindow` addressed by pid (by bundle id the Apple Event daemon
   answers `procNotFound`), the exact session's absence from the console
   user record as proof, then the same Deck at the login window's agent
-  with the `auth_response` it sent — but on macOS 26.5.2 it has not yet
+  with the `auth_response` it sent (a Deck answers once per connection,
+  before its attachment: any later `auth_response`, and any after the
+  attachment, ends the relay unforwarded, `ConnectionSignIn::deck_answer`) — but on macOS 26.5.2 it has not yet
   logged a session out. Without `com.apple.security.automation.apple-events`
   on the helper, tccd refuses its Apple events and `loginwindow` ignores
   them. With it (lab build only), `loginwindow` received
@@ -718,9 +814,16 @@ answered while somebody is logged in.
   `input_backend: virtual_hid`. Displays: an all-zero
   `CGSetDisplayTransferByTable` on every display but the Pier's own virtual
   ones (vendor `0x3456`), read back, re-asserted every 100 ms; a display
-  lit for 2 s ends the session (shared `PrivacyWatch`). Hand-back: lock
+  lit for 2 s ends the session (shared `PrivacyWatch`). A tap the window
+  server disabled is re-enabled and read back on the same check; one that
+  stays disabled is the input's own verdict (`watched_part`, never hidden
+  by dark screens) and ends a `required` session. A filter start that
+  timed out is never joined and holds the one start permit until its
+  thread returns; the next start is refused meanwhile. Hand-back: lock
   (retried every 5 s, at most `UNLOCKED_GRACE`; under `required`, until
-  it locks), displays, sound, input; a
+  it locks), displays, sound, input (the privacy joins on their own thread,
+  awaited in order, off the agent's shared executor); kept transfer tables
+  are forgotten only for a display that reads back lit or is gone; a
   console that leaves the account for three readings gets the desk back and
   ends the session with what the shared `WatchVerdict::deck_refusal` says
   (read fail-closed, `console::console_is_ours`, as the lock reads it):

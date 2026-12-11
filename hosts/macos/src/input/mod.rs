@@ -25,6 +25,7 @@ pub mod virtual_keyboard;
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use arcen_input::{
     KeyboardEvent, PenEdge, PenTool, PenToolState, PointerButton, PointerMotion, PointerMotionMode,
@@ -77,6 +78,14 @@ const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 
 // Event fields.
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+/// `kCGMouseEventClickState`: which click of a sequence this is. A synthetic
+/// event gets none from the system, so an application reads every press as a
+/// single click unless it is set here.
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+
+/// How far, in points, a press may land from the previous one and still be
+/// the next click of its sequence.
+const CLICK_SLOP_POINTS: f64 = 4.0;
 
 // Scroll units.
 //
@@ -149,6 +158,10 @@ unsafe extern "C" {
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    #[cfg(test)]
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    #[cfg(test)]
+    fn CGEventGetType(event: CGEventRef) -> u32;
     fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     fn CGEventSetType(event: CGEventRef, event_type: u32);
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
@@ -178,7 +191,8 @@ unsafe extern "C" {
     fn CFRelease(reference: *const c_void);
 }
 
-/// Releases a Core Foundation object.
+/// Releases a Core Foundation object; a null reference (a create call that
+/// failed) is ignored rather than handed to `CFRelease`, which aborts on it.
 ///
 /// Exposed so the rest of this crate never declares `CFRelease` a second time.
 /// Two declarations of one symbol that disagree about their signature is
@@ -187,12 +201,14 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `reference` must be non-null and must be an object this caller owns a
-/// retain count on. The count is consumed.
+/// `reference` must be null, or an object this caller owns a retain count
+/// on. The count is consumed.
 pub(crate) unsafe fn release_core_foundation(reference: *const c_void) {
-    // SAFETY: the caller guarantees a non-null, owned reference, which is
-    // exactly what `CFRelease` requires; it aborts on null rather than
-    // tolerating it.
+    if reference.is_null() {
+        return;
+    }
+    // SAFETY: the caller guarantees an owned reference, checked non-null
+    // above, which is exactly what `CFRelease` requires.
     unsafe { CFRelease(reference) }
 }
 
@@ -214,6 +230,9 @@ pub enum InputError {
     InvalidGesture(&'static str),
     /// This gesture cannot be injected by the current adapter.
     Unsupported,
+    /// A pointer button no held-button mask carries (shared
+    /// `held_button_bit`); refused before anything is posted.
+    UnsupportedButton(u8),
 }
 
 impl std::fmt::Display for InputError {
@@ -230,6 +249,9 @@ impl std::fmt::Display for InputError {
                 .write_str("input here goes only through virtual HID, which is unavailable"),
             Self::InvalidGesture(what) => write!(formatter, "invalid {what} gesture"),
             Self::Unsupported => formatter.write_str("input gesture is unsupported"),
+            Self::UnsupportedButton(button) => {
+                write!(formatter, "pointer button {button} is unsupported")
+            }
         }
     }
 }
@@ -360,6 +382,50 @@ fn key_event(
     Some(event)
 }
 
+/// A button event carrying its click count, owned by the caller
+/// (`CFRelease`), or `None` when `CoreGraphics` refuses one.
+fn button_event(
+    source: CGEventSourceRef,
+    button: u8,
+    pressed: bool,
+    point: CGPoint,
+    clicks: u32,
+) -> Option<CGEventRef> {
+    let number = button_number(button);
+    // SAFETY: `source` is a live event source or null, which the call takes.
+    let event = unsafe {
+        CGEventCreateMouseEvent(source, button_event_type(button, pressed), point, number)
+    };
+    if event.is_null() {
+        return None;
+    }
+    // SAFETY: `event` is a live event we own.
+    unsafe {
+        if !matches!(button, 1 | 3) {
+            CGEventSetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER, i64::from(number));
+        }
+        CGEventSetIntegerValueField(event, K_CG_MOUSE_EVENT_CLICK_STATE, i64::from(clicks));
+    }
+    Some(event)
+}
+
+/// The user's double-click interval (`+[NSEvent doubleClickInterval]`), or
+/// the shared default when `AppKit` cannot say.
+fn double_click_interval() -> Duration {
+    let Some(class) = objc2::runtime::AnyClass::get(c"NSEvent") else {
+        return arcen_input::click_sequence::DEFAULT_CLICK_INTERVAL;
+    };
+    // SAFETY: `doubleClickInterval` is a class property of `NSEvent` that
+    // returns an `NSTimeInterval` (a double) and has no preconditions.
+    let seconds: f64 = unsafe { objc2::msg_send![class, doubleClickInterval] };
+    if seconds.is_finite() && seconds > 0.0 {
+        Duration::try_from_secs_f64(seconds)
+            .unwrap_or(arcen_input::click_sequence::DEFAULT_CLICK_INTERVAL)
+    } else {
+        arcen_input::click_sequence::DEFAULT_CLICK_INTERVAL
+    }
+}
+
 /// `kVK_Return` and `kVK_ANSI_KeypadEnter`: the keys that submit a password.
 const KEY_CODE_RETURN: u16 = 0x24;
 const KEY_CODE_KEYPAD_ENTER: u16 = 0x4C;
@@ -416,6 +482,17 @@ pub const fn modifier_flags(modifiers: u32, caps_lock_on: Option<bool>) -> u64 {
         flags |= K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
     }
     flags
+}
+
+/// The modifier state a key event leaves, as a click sequence compares it
+/// (`ClickSequence::modifiers`): Shift, Control, Option, Command and Caps
+/// Lock, never a key's own flags such as the keypad's.
+fn click_modifiers(event: &KeyboardEvent) -> u64 {
+    modifier_flags(
+        event.modifiers.0
+            & (keymap::MOD_SHIFT | keymap::MOD_CTRL | keymap::MOD_ALT | keymap::MOD_META),
+        event.caps_lock_on,
+    )
 }
 
 /// The flags a Mac keyboard puts on a key's own events whatever is held:
@@ -545,20 +622,75 @@ unsafe fn annotate_tablet_point(event: CGEventRef, point: pen::TabletPoint) {
     }
 }
 
-/// Chooses the motion event type for the currently held buttons.///
+/// Chooses the motion event type for the currently held buttons, and the
+/// `CoreGraphics` number of the button it drags ([`dragged_button`]).
+///
 /// macOS distinguishes a move from a drag. Posting a plain move while a button
 /// is down breaks text selection and window dragging, so the held set decides.
 #[must_use]
-const fn motion_event_type(held: u32) -> (u32, u32) {
-    if held & (1 << 1) != 0 {
-        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-    } else if held & (1 << 3) != 0 {
-        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-    } else if held != 0 {
-        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-    } else {
-        (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+fn motion_event_type(held: u32) -> (u32, u32) {
+    match dragged_button(held) {
+        Some(1) => (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT),
+        Some(3) => (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT),
+        Some(button) => (K_CG_EVENT_OTHER_MOUSE_DRAGGED, button_number(button)),
+        None => (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT),
     }
+}
+
+/// `held` once `button` is pressed or released, or the refusal of a button
+/// the mask cannot carry (shared `held_button_bit`): decided before any event
+/// is created, so a button above the mask never stands in for another.
+fn held_after(held: u32, button: u8, pressed: bool) -> Result<u32, InputError> {
+    let bit = arcen_input::held_button_bit(button).ok_or(InputError::UnsupportedButton(button))?;
+    Ok(if pressed { held | bit } else { held & !bit })
+}
+
+/// The held button a drag stands for: the left, else the right, else the
+/// lowest other held button. Its event type, its button number and its
+/// click count all follow from it ([`motion_event`]).
+fn dragged_button(held: u32) -> Option<u8> {
+    if held & (1 << 1) != 0 {
+        Some(1)
+    } else if held & (1 << 3) != 0 {
+        Some(3)
+    } else if held != 0 {
+        u8::try_from(held.trailing_zeros()).ok()
+    } else {
+        None
+    }
+}
+
+/// A move, or a drag of the held button [`dragged_button`] picks, carrying
+/// that button's number and its press's click count; owned by the caller
+/// (`CFRelease`), or `None` when `CoreGraphics` refuses one.
+fn motion_event(
+    source: CGEventSourceRef,
+    held: u32,
+    point: CGPoint,
+    clicks: &arcen_input::click_sequence::ClickSequence,
+) -> Option<CGEventRef> {
+    let (event_type, number) = motion_event_type(held);
+    // SAFETY: `source` is a live event source or null, which the call takes.
+    let event = unsafe { CGEventCreateMouseEvent(source, event_type, point, number) };
+    if event.is_null() {
+        return None;
+    }
+    if let Some(button) = dragged_button(held) {
+        // SAFETY: `event` is a live event we own.
+        unsafe {
+            if !matches!(button, 1 | 3) {
+                CGEventSetIntegerValueField(
+                    event,
+                    K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+                    i64::from(number),
+                );
+            }
+            if let Some(count) = clicks.held_count(button) {
+                CGEventSetIntegerValueField(event, K_CG_MOUSE_EVENT_CLICK_STATE, i64::from(count));
+            }
+        }
+    }
+    Some(event)
 }
 
 /// Where input is sent.
@@ -622,6 +754,9 @@ pub struct InputController {
     hid_desktop: DesktopBounds,
     held_keys: BTreeSet<u16>,
     held_buttons: u32,
+    /// Which click of a sequence each posted press is (shared): `CoreGraphics`
+    /// derives no count for a synthetic event.
+    clicks: arcen_input::click_sequence::ClickSequence,
     /// Fractional pixels of continuous scroll not yet posted.
     scroll_remainder: (f64, f64),
     last_position: CGPoint,
@@ -744,6 +879,18 @@ impl InputController {
             },
             held_keys: BTreeSet::new(),
             held_buttons: 0,
+            // The login window's virtual pointer is a HID device whose
+            // clicks the system counts itself, and AppKit is not asked there.
+            clicks: arcen_input::click_sequence::ClickSequence::new(
+                arcen_input::click_sequence::ClickRules::new(
+                    if hid_only {
+                        arcen_input::click_sequence::DEFAULT_CLICK_INTERVAL
+                    } else {
+                        double_click_interval()
+                    },
+                    CLICK_SLOP_POINTS,
+                ),
+            ),
             scroll_remainder: (0.0, 0.0),
             last_position: NativePoint {
                 x: bounds.origin_x + bounds.width / 2.0,
@@ -934,6 +1081,9 @@ impl InputController {
         event: &KeyboardEvent,
         decide: bool,
     ) -> Result<KeyOutcome, InputError> {
+        // A change of modifiers ends a click sequence (shared), whichever
+        // device posts the key.
+        self.clicks.modifiers(click_modifiers(event));
         let Some(code) = keymap::qt_key_to_macos(event.key_id, event.modifiers.0) else {
             self.stats.unmapped_keys += 1;
             return Ok(KeyOutcome::Applied);
@@ -1121,7 +1271,6 @@ impl InputController {
     }
 
     pub fn post_native_motion(&mut self, point: NativePoint) -> Result<(), InputError> {
-        let (event_type, button) = motion_event_type(self.held_buttons);
         // Absolute placement has to be exact. Posting a mouse event alone goes
         // through the HID system's pointer acceleration, which lands the
         // cursor near the requested point rather than on it, so the remote
@@ -1135,11 +1284,9 @@ impl InputController {
             // the cursor until it is restored.
             CGAssociateMouseAndMouseCursorPosition(true);
         }
-        // SAFETY: the source is live for the controller's lifetime.
-        let event = unsafe { CGEventCreateMouseEvent(self.source, event_type, point, button) };
-        if event.is_null() {
-            return Err(InputError::EventCreationFailed("pointer motion"));
-        }
+        self.clicks.motion((point.x, point.y));
+        let event = motion_event(self.source, self.held_buttons, point, &self.clicks)
+            .ok_or(InputError::EventCreationFailed("pointer motion"))?;
         // SAFETY: `event` is a live event we own.
         unsafe {
             CGEventPost(K_CG_HID_EVENT_TAP, event);
@@ -1177,31 +1324,18 @@ impl InputController {
     }
 
     fn post_button(&mut self, button: u8, pressed: bool, point: CGPoint) -> Result<(), InputError> {
-        let event_type = button_event_type(button, pressed);
-        let number = button_number(button);
-        // SAFETY: the source is live for the controller's lifetime.
-        let event = unsafe { CGEventCreateMouseEvent(self.source, event_type, point, number) };
-        if event.is_null() {
-            return Err(InputError::EventCreationFailed("pointer button"));
-        }
+        let held = held_after(self.held_buttons, button, pressed)?;
+        let clicks = self
+            .clicks
+            .transition(button, pressed, (point.x, point.y), Instant::now());
+        let event = button_event(self.source, button, pressed, point, clicks)
+            .ok_or(InputError::EventCreationFailed("pointer button"))?;
         // SAFETY: `event` is a live event we own.
         unsafe {
-            if !matches!(button, 1 | 3) {
-                CGEventSetIntegerValueField(
-                    event,
-                    K_CG_MOUSE_EVENT_BUTTON_NUMBER,
-                    i64::from(number),
-                );
-            }
             CGEventPost(K_CG_HID_EVENT_TAP, event);
             CFRelease(event.cast_const());
         }
-        let bit = 1_u32 << u32::from(button.min(31));
-        if pressed {
-            self.held_buttons |= bit;
-        } else {
-            self.held_buttons &= !bit;
-        }
+        self.held_buttons = held;
         self.last_position = point;
         Ok(())
     }
@@ -1483,7 +1617,6 @@ impl InputController {
         point: CGPoint,
         annotations: pen::TabletPoint,
     ) -> Result<(), InputError> {
-        let (event_type, button) = motion_event_type(self.held_buttons);
         // Absolute placement, for the same reason as the pointer: without the
         // warp the HID system's acceleration lands the tip near the requested
         // point rather than on it, and a drawing application records the drift.
@@ -1492,11 +1625,9 @@ impl InputController {
             CGWarpMouseCursorPosition(point);
             CGAssociateMouseAndMouseCursorPosition(true);
         }
-        // SAFETY: the source is live for the controller's lifetime.
-        let event = unsafe { CGEventCreateMouseEvent(self.source, event_type, point, button) };
-        if event.is_null() {
-            return Err(InputError::EventCreationFailed("pen motion"));
-        }
+        self.clicks.motion((point.x, point.y));
+        let event = motion_event(self.source, self.held_buttons, point, &self.clicks)
+            .ok_or(InputError::EventCreationFailed("pen motion"))?;
         // SAFETY: `event` is a live event we own and release below.
         unsafe {
             annotate_tablet_point(event, annotations);
@@ -1514,32 +1645,19 @@ impl InputController {
         point: CGPoint,
         annotations: pen::TabletPoint,
     ) -> Result<(), InputError> {
-        let event_type = button_event_type(button, pressed);
-        let number = button_number(button);
-        // SAFETY: the source is live for the controller's lifetime.
-        let event = unsafe { CGEventCreateMouseEvent(self.source, event_type, point, number) };
-        if event.is_null() {
-            return Err(InputError::EventCreationFailed("pen button"));
-        }
+        let held = held_after(self.held_buttons, button, pressed)?;
+        let clicks = self
+            .clicks
+            .transition(button, pressed, (point.x, point.y), Instant::now());
+        let event = button_event(self.source, button, pressed, point, clicks)
+            .ok_or(InputError::EventCreationFailed("pen button"))?;
         // SAFETY: `event` is a live event we own and release below.
         unsafe {
-            if !matches!(button, 1 | 3) {
-                CGEventSetIntegerValueField(
-                    event,
-                    K_CG_MOUSE_EVENT_BUTTON_NUMBER,
-                    i64::from(number),
-                );
-            }
             annotate_tablet_point(event, annotations);
             CGEventPost(K_CG_HID_EVENT_TAP, event);
             CFRelease(event.cast_const());
         }
-        let bit = 1_u32 << u32::from(button.min(31));
-        if pressed {
-            self.held_buttons |= bit;
-        } else {
-            self.held_buttons &= !bit;
-        }
+        self.held_buttons = held;
         self.last_position = point;
         Ok(())
     }
@@ -1551,6 +1669,7 @@ impl InputController {
         entering: bool,
         carrier: pen::ProximityCarrier,
     ) -> Result<(), InputError> {
+        self.clicks.motion((point.x, point.y));
         // SAFETY: the source is live for the controller's lifetime.
         let event = unsafe {
             CGEventCreateMouseEvent(
@@ -1859,6 +1978,7 @@ impl InputController {
                 first_error.get_or_insert(error);
             }
         }
+        self.clicks.modifiers(0);
 
         self.stats.releases += 1;
         first_error.map_or(Ok(()), Err)
@@ -2510,6 +2630,179 @@ mod tests {
         assert_eq!(motion_event_type(1 << 1).0, K_CG_EVENT_LEFT_MOUSE_DRAGGED);
         assert_eq!(motion_event_type(1 << 3).0, K_CG_EVENT_RIGHT_MOUSE_DRAGGED);
         assert_eq!(motion_event_type(1 << 4).0, K_CG_EVENT_OTHER_MOUSE_DRAGGED);
+    }
+
+    #[test]
+    fn a_drag_stands_for_the_button_its_event_type_names() {
+        assert_eq!(dragged_button(0), None);
+        assert_eq!(dragged_button((1 << 1) | (1 << 3)), Some(1));
+        assert_eq!(dragged_button(1 << 3), Some(3));
+        assert_eq!(dragged_button((1 << 2) | (1 << 5)), Some(2));
+    }
+
+    /// b1 re-review R4-09: a button above the held mask is refused before
+    /// any event is made, never folded into button 31's bit. A drag stands
+    /// for the button actually held, and only its own release clears it.
+    #[test]
+    fn a_button_above_the_mask_is_refused_and_never_stands_for_another() {
+        use arcen_input::click_sequence::{ClickRules, ClickSequence, DEFAULT_CLICK_INTERVAL};
+        let top = arcen_input::MAX_POINTER_BUTTON;
+        assert_eq!(
+            held_after(0, top + 1, true),
+            Err(InputError::UnsupportedButton(top + 1))
+        );
+        assert_eq!(
+            held_after(0, 0, true),
+            Err(InputError::UnsupportedButton(0))
+        );
+        let held = held_after(0, top, true).expect("the top button is carried");
+        assert_eq!(
+            held_after(held, 40, true),
+            Err(InputError::UnsupportedButton(40))
+        );
+        assert_eq!(
+            held_after(held, 40, false),
+            Err(InputError::UnsupportedButton(40))
+        );
+        // Created and read back, never posted: nothing reaches the desktop.
+        // SAFETY: creating an event source has no preconditions.
+        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) };
+        assert!(!source.is_null());
+        let point = NativePoint { x: 10.0, y: 20.0 };
+        let clicks = ClickSequence::new(ClickRules::new(DEFAULT_CLICK_INTERVAL, 4.0));
+        let event = motion_event(source, held, point, &clicks).expect("drag event");
+        // SAFETY: a live event we own, released after the reads; then the
+        // source we created above.
+        unsafe {
+            assert_eq!(CGEventGetType(event), K_CG_EVENT_OTHER_MOUSE_DRAGGED);
+            assert_eq!(
+                CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER),
+                i64::from(top)
+            );
+            release_core_foundation(event.cast_const());
+            release_core_foundation(source.cast_const());
+        }
+        assert_eq!(held_after(held, top, false), Ok(0));
+    }
+
+    /// b1 re-review R3-15: a drag is one held button's: its event type,
+    /// its button number and its press's click count, a side button's
+    /// included, never the centre button standing in for it.
+    #[test]
+    fn a_drag_carries_its_own_button_and_count() {
+        use arcen_input::click_sequence::{ClickRules, ClickSequence, DEFAULT_CLICK_INTERVAL};
+        // Created and read back, never posted: nothing reaches the desktop.
+        // SAFETY: creating an event source has no preconditions.
+        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) };
+        assert!(!source.is_null());
+        let point = NativePoint { x: 10.0, y: 20.0 };
+        let start = Instant::now();
+        for (button, event_type) in [
+            (1_u8, K_CG_EVENT_LEFT_MOUSE_DRAGGED),
+            (3, K_CG_EVENT_RIGHT_MOUSE_DRAGGED),
+            (2, K_CG_EVENT_OTHER_MOUSE_DRAGGED),
+            (4, K_CG_EVENT_OTHER_MOUSE_DRAGGED),
+            (5, K_CG_EVENT_OTHER_MOUSE_DRAGGED),
+        ] {
+            let mut clicks = ClickSequence::new(ClickRules::new(DEFAULT_CLICK_INTERVAL, 4.0));
+            clicks.transition(button, true, (point.x, point.y), start);
+            clicks.transition(button, false, (point.x, point.y), start);
+            let second = start + Duration::from_millis(100);
+            assert_eq!(
+                clicks.transition(button, true, (point.x, point.y), second),
+                2
+            );
+            let held = 1_u32 << button;
+            let event = motion_event(source, held, point, &clicks).expect("drag event");
+            // SAFETY: a live event we own, released after the reads.
+            unsafe {
+                assert_eq!(CGEventGetType(event), event_type, "button {button}");
+                // The left and right drags name their button by their type.
+                if !matches!(button, 1 | 3) {
+                    assert_eq!(
+                        CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER),
+                        i64::from(button_number(button)),
+                        "button {button}"
+                    );
+                }
+                assert_eq!(
+                    CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_CLICK_STATE),
+                    2,
+                    "button {button}"
+                );
+                release_core_foundation(event.cast_const());
+            }
+        }
+        let moved = motion_event(
+            source,
+            0,
+            point,
+            &ClickSequence::new(ClickRules::new(DEFAULT_CLICK_INTERVAL, 4.0)),
+        )
+        .expect("move event");
+        // SAFETY: a live event we own, released after the read; then the
+        // source we created above.
+        unsafe {
+            assert_eq!(CGEventGetType(moved), K_CG_EVENT_MOUSE_MOVED);
+            release_core_foundation(moved.cast_const());
+            release_core_foundation(source.cast_const());
+        }
+    }
+
+    /// b1 re-review R3-14: a click sequence compares the modifier state a
+    /// key leaves (Shift, Control, Option, Command, Caps Lock), never a
+    /// key's own flags.
+    #[test]
+    fn a_click_sequence_sees_the_modifiers_a_key_leaves() {
+        let key = |modifiers: u32, caps_lock_on: Option<bool>| KeyboardEvent {
+            key_id: 0x41,
+            pressed: true,
+            modifiers: arcen_input::ModifierMask(modifiers),
+            caps_lock_on,
+            num_lock_on: None,
+            scroll_lock_on: None,
+            metadata: arcen_input::LowLatencyMetadata::default(),
+        };
+        assert_eq!(click_modifiers(&key(0, None)), 0);
+        assert_eq!(click_modifiers(&key(keymap::MOD_KEYPAD, Some(false))), 0);
+        assert_eq!(
+            click_modifiers(&key(keymap::MOD_SHIFT | keymap::MOD_KEYPAD, None)),
+            K_CG_EVENT_FLAG_MASK_SHIFT
+        );
+        assert_ne!(click_modifiers(&key(0, Some(true))), 0);
+        assert_ne!(
+            click_modifiers(&key(keymap::MOD_META, None)),
+            click_modifiers(&key(keymap::MOD_CTRL, None))
+        );
+    }
+
+    #[test]
+    fn button_events_carry_their_click_count() {
+        // Created and read back, never posted: nothing reaches the desktop.
+        // SAFETY: creating an event source has no preconditions.
+        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) };
+        assert!(!source.is_null());
+        let point = NativePoint { x: 10.0, y: 20.0 };
+        for (button, pressed, clicks) in [(1, true, 2), (1, false, 2), (3, true, 3), (4, false, 1)]
+        {
+            let event = button_event(source, button, pressed, point, clicks).expect("button event");
+            // SAFETY: a live event we own, released after the reads.
+            unsafe {
+                assert_eq!(
+                    CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_CLICK_STATE),
+                    i64::from(clicks)
+                );
+                if button == 4 {
+                    assert_eq!(
+                        CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER),
+                        4
+                    );
+                }
+                release_core_foundation(event.cast_const());
+            }
+        }
+        // SAFETY: the source we created above.
+        unsafe { release_core_foundation(source.cast_const()) };
     }
 
     #[test]

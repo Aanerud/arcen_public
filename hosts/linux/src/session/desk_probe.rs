@@ -72,19 +72,6 @@ pub(crate) fn probe_config(template: &str) -> String {
     out
 }
 
-/// One `Xauthority` entry for any host: family `FamilyWild`, display
-/// `number`, `MIT-MAGIC-COOKIE-1` `cookie`.
-fn xauthority_entry(number: u32, cookie: &[u8]) -> Vec<u8> {
-    let display = number.to_string();
-    let mut entry = 0xffff_u16.to_be_bytes().to_vec();
-    for field in [&b""[..], display.as_bytes(), b"MIT-MAGIC-COOKIE-1", cookie] {
-        let length = u16::try_from(field.len()).unwrap_or(u16::MAX);
-        entry.extend_from_slice(&length.to_be_bytes());
-        entry.extend_from_slice(field);
-    }
-    entry
-}
-
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -182,10 +169,10 @@ fn probe_in(
     let config = dir.join("xorg.conf");
     write_private(&config, probe_config(template_text).as_bytes())
         .map_err(|error| format!("write the probe configuration: {error}"))?;
-    let mut cookie = [0_u8; 16];
-    getrandom(&mut cookie)?;
+    let mut cookie = zeroize::Zeroizing::new([0_u8; 16]);
+    getrandom(cookie.as_mut())?;
     let xauthority = dir.join("Xauthority");
-    write_private(&xauthority, &xauthority_entry(number, &cookie))
+    super::console::write_xauthority(&xauthority, number, &cookie, None)
         .map_err(|error| format!("write the probe X authority: {error}"))?;
     let mut server = Command::new(xorg_binary)
         .arg(x_display)
@@ -294,14 +281,5 @@ mod tests {
             "no input device"
         );
         assert!(config.contains("Driver         \"nvidia\""));
-    }
-
-    #[test]
-    fn the_probe_authority_holds_one_cookie_for_its_display() {
-        let entry = xauthority_entry(7, &[0xab; 16]);
-        assert_eq!(
-            arcen_session::console_session::mit_magic_cookie(&entry, 7),
-            Some(vec![0xab; 16])
-        );
     }
 }

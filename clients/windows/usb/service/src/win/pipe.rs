@@ -12,6 +12,9 @@
 //!   process token is that session's user, and its image is an allowed
 //!   Deck executable. The PID is checked again after the handle is open, so
 //!   a process that exited and had its PID reused cannot pass.
+//! - A release-signed service also requires that image to be signed by its
+//!   own publisher ([`Connection::signed`], `signer`); the session refuses
+//!   an accepted client that is not, with the reason (#791).
 //! - The accept records the console session and the console generation
 //!   (read before verification) that the lease is granted under; the lease
 //!   ends when either moves (`arcen_usb_bridge::component_lease`).
@@ -20,6 +23,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arcen_identity::code_identity::{SignedClient, signed_client};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
@@ -95,6 +99,10 @@ pub(crate) struct Connection {
     pub(crate) console_session: u32,
     /// The console generation read before verification began.
     pub(crate) generation: u64,
+    /// `Ok` when the client is the Deck this service's publisher signed,
+    /// or this service is unsigned and serves on the user check alone;
+    /// otherwise why not (#791).
+    pub(crate) signed: Result<(), String>,
 }
 
 struct OwnedHandle(HANDLE);
@@ -148,8 +156,13 @@ impl Connection {
     }
 
     /// Whether the client sent anything within `wait` (polled without
-    /// reading): a current Deck sends its device request at once.
-    pub(crate) fn readable_within(&self, wait: std::time::Duration) -> bool {
+    /// reading): a current Deck sends its device request at once. Ends
+    /// early once `interrupted` says so (#715 R6-02).
+    pub(crate) fn arrival_within(
+        &self,
+        wait: std::time::Duration,
+        interrupted: impl Fn() -> bool,
+    ) -> Arrival {
         let deadline = std::time::Instant::now() + wait;
         loop {
             let mut available = 0_u32;
@@ -158,13 +171,16 @@ impl Connection {
                 PeekNamedPipe(self.pipe.0.0, None, 0, None, Some(&raw mut available), None)
             };
             if peeked.is_err() {
-                return false;
+                return Arrival::Closed;
             }
             if available > 0 {
-                return true;
+                return Arrival::Data;
+            }
+            if interrupted() {
+                return Arrival::Interrupted;
             }
             if std::time::Instant::now() >= deadline {
-                return false;
+                return Arrival::Silent;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -177,6 +193,19 @@ impl Connection {
         let state = unsafe { WaitForSingleObject(self.client_process.0, 0) };
         state == WAIT_OBJECT_0
     }
+}
+
+/// What came of the wait for a Deck's device request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// Bytes are waiting: the request.
+    Data,
+    /// Nothing within the wait: a Deck that names no device.
+    Silent,
+    /// The pipe is broken: the Deck went away.
+    Closed,
+    /// The lease was revoked or the component is stopping.
+    Interrupted,
 }
 
 /// Blocking byte I/O on the pipe.
@@ -394,6 +423,7 @@ pub(crate) fn accept(
         Ok((client, pid, image, console_session)) => Ok(Connection {
             pipe,
             client_process: client,
+            signed: signed_deck(&image),
             client_image: image,
             client_pid: pid,
             console_session,
@@ -475,6 +505,28 @@ fn verify(
         return Err("the client changed while it was verified".to_owned());
     }
     Ok((process, pid, image, console))
+}
+
+/// Whether the verified client's image is the Deck this service's own
+/// publisher signed (`arcen_identity::code_identity::signed_client`; #791).
+/// An unsigned service cannot tell, and serves on the user check alone.
+fn signed_deck(image: &Path) -> Result<(), String> {
+    let component = super::signer::own_publisher()?;
+    let client = component
+        .as_ref()
+        .map(|_| super::signer::client_publisher(image));
+    let client_publisher = client.as_ref().and_then(|client| client.as_ref().ok());
+    match signed_client(component.as_deref(), client_publisher.map(String::as_str)) {
+        SignedClient::NotRequired | SignedClient::Proven => Ok(()),
+        SignedClient::Refused => Err(match client {
+            Some(Err(reason)) => reason,
+            Some(Ok(other)) => format!(
+                "{} is signed by {other}, not by this service's publisher",
+                image.display()
+            ),
+            None => format!("{} has no publisher", image.display()),
+        }),
+    }
 }
 
 fn same_user_as_console(console: u32, client_user: &str) -> Result<(), String> {

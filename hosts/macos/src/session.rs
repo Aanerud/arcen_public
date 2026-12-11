@@ -33,12 +33,10 @@ use crate::net::{self, PierSocket};
 
 use arcen_input::{
     CapabilityAvailability as InputCapabilityTruth, CursorMode as InputCursorMode,
-    TabletMode as InputTabletMode, resolve_automatic_cursor_mode, resolve_cursor_mode,
-    resolve_tablet_mode,
+    TabletModeNegotiationReason, resolve_automatic_cursor_mode, resolve_cursor_mode,
 };
 use arcen_protocol::messages::{
-    CursorModeReason, CursorModeResultMsg, InputCapabilityAvailability, TabletModeReason,
-    TabletModeResultMsg,
+    CursorModeReason, CursorModeResultMsg, InputCapabilityAvailability,
 };
 
 /// How long a client has to answer the credential prompt: the same for every
@@ -47,6 +45,56 @@ const AUTH_TIMEOUT: Duration = arcen_session::session_admission::AUTH_RESPONSE_T
 /// How long the whole application handshake may take: the sign-in prompt plus
 /// the shared per-message bound for the hello and settings around it.
 use arcen_session::session_admission::APPLICATION_HANDSHAKE_TIMEOUT;
+
+/// The displays a handshake offers: read before the prompt, or, when they
+/// were asleep, after the account is proved (#712 R5-24).
+enum Offer<'p> {
+    /// Read before the prompt.
+    Ready(Box<AdvertisedCapabilities>),
+    /// Asleep before the prompt: woken and read for a proven account.
+    AfterSignIn(&'p SessionPolicy),
+}
+
+impl Offer<'_> {
+    /// The Match My Layout offer the prompt carries: the one read, or, for
+    /// displays still asleep, the one the configuration and the displays
+    /// online would give.
+    fn prompt_multi_monitor(&self) -> Option<arcen_protocol::messages::AuthMultiMonitorOfferMsg> {
+        match self {
+            Self::Ready(advertised) => advertised.multi_monitor_v1.clone(),
+            Self::AfterSignIn(policy) => crate::multi_monitor::build_offer_for_count(
+                &policy.multi_monitor,
+                crate::displays::online_count(),
+            )
+            .ok(),
+        }
+    }
+
+    /// Wakes and reads displays that were asleep; the account is proved.
+    async fn resolve(&mut self) -> Result<(), HandshakeError> {
+        if let Self::AfterSignIn(policy) = *self {
+            crate::power::wake_displays().await;
+            *self = Self::Ready(Box::new(advertise_with_config(policy)?));
+        }
+        Ok(())
+    }
+
+    /// The displays read, or none yet (a sign-in that was not proved never
+    /// reads them).
+    fn ready_or_unread(&self) -> Option<&AdvertisedCapabilities> {
+        match self {
+            Self::Ready(advertised) => Some(advertised.as_ref()),
+            Self::AfterSignIn(_) => None,
+        }
+    }
+
+    fn into_ready(self) -> Option<AdvertisedCapabilities> {
+        match self {
+            Self::Ready(advertised) => Some(*advertised),
+            Self::AfterSignIn(_) => None,
+        }
+    }
+}
 
 /// What the Pier told the Deck about itself.
 #[allow(clippy::struct_excessive_bools)]
@@ -100,10 +148,13 @@ pub struct AdvertisedCapabilities {
     /// This session can type committed text: it may post `CGEvent`s (not
     /// the HID-only login window) and holds the grant keyboard posting needs.
     pub text_input: bool,
-    /// Whether Native tablet is offered (ADR 0022), or why not. Forwarded
-    /// HID devices need the same virtual HID devices and are offered only
-    /// with it.
+    /// Whether Native tablet is offered (ADR 0022), or why not: the
+    /// administrator's `usb.native_tablet` first, then [`Self::virtual_hid`].
     pub native_tablet: Result<(), String>,
+    /// Whether this session can create the virtual HID devices Native tablet
+    /// and forwarded HID devices need, or why not. Forwarded devices are
+    /// offered only with it, whatever `usb.native_tablet` says.
+    pub virtual_hid: Result<(), String>,
     /// The administrator's device-forwarding policy (`usb.hid_devices`, on
     /// when absent; ADR 0030).
     pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
@@ -172,12 +223,21 @@ pub struct SessionPolicy {
     pub desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy,
     /// `usb.hid_devices`: device forwarding (ADR 0030), on when absent.
     pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
+    /// `usb.native_tablet`: on where this session can create virtual HID
+    /// devices unless the administrator disabled it.
+    pub native_tablet: arcen_session::pier_config::NativeTabletPolicy,
     /// The network service's id for this connection's relay, under the
     /// service: the session that takes the slot reports it
     /// (`SessionAdmissionRuntime::record_holder`), so a newcomer of the
     /// same account can ask the service whether its Deck is still there.
     /// `None` in `serve`, where there is no service to ask.
     pub relay_carrier: Option<u64>,
+    /// The service checks this Deck's password itself and grants the
+    /// sign-in for this agent's account (`platform.service_checks_sign_in`,
+    /// #712 R5-03): the agent never checks a password then, and admits the
+    /// sign-in only with a grant answering its own challenge
+    /// (`crate::sign_in_grant`). Set for each relayed connection.
+    pub service_checks_sign_in: bool,
 }
 
 impl SessionPolicy {
@@ -225,7 +285,9 @@ impl SessionPolicy {
                 );
                 policy
             },
+            native_tablet: native_tablet_policy(config.usb.native_tablet),
             relay_carrier: None,
+            service_checks_sign_in: false,
         })
     }
 
@@ -238,12 +300,65 @@ impl SessionPolicy {
         &self,
         deck: arcen_session::console_session::desk_privacy::DeckDeskPrivacy,
     ) -> Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan> {
-        use arcen_session::console_session::desk_privacy::DeskExposure;
-        if self.login_window || self.serving_uid.is_none() {
-            return None;
-        }
-        Some(self.desk_privacy.plan(DeskExposure::PhysicalDesk, deck))
+        desk_privacy_plan(self.users_desk_privacy(), deck)
     }
+
+    /// The administrator's desk privacy when this agent serves the console
+    /// owner's own desktop; `None` at the login window and in `serve`.
+    #[must_use]
+    pub fn users_desk_privacy(
+        &self,
+    ) -> Option<arcen_session::console_session::desk_privacy::DeskPrivacyPolicy> {
+        (!self.login_window && self.serving_uid.is_some()).then_some(self.desk_privacy)
+    }
+}
+
+/// [`SessionPolicy::desk_privacy_plan`] from its parts: the console owner's
+/// Aqua session is on the desk's own displays.
+fn desk_privacy_plan(
+    users_desk_privacy: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPolicy>,
+    deck: arcen_session::console_session::desk_privacy::DeckDeskPrivacy,
+) -> Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan> {
+    use arcen_session::console_session::desk_privacy::DeskExposure;
+    users_desk_privacy.map(|policy| policy.plan(DeskExposure::PhysicalDesk, deck))
+}
+
+/// `usb.native_tablet` on the macOS Pier: the Pier reads the pen itself and
+/// publishes only pen and vendor interfaces (ADR 0022), so Native tablet is
+/// on by default wherever this session can create virtual HID devices. An
+/// explicit `enabled` in a build without the adapter is a warning; whether
+/// this Mac grants virtual HID devices is warned about at each hello
+/// ([`native_tablet_offer`]).
+#[must_use]
+pub fn native_tablet_policy(
+    setting: Option<arcen_session::pier_config::NativeTabletSetting>,
+) -> arcen_session::pier_config::NativeTabletPolicy {
+    use arcen_session::pier_config::{NativeTabletDefault, NativeTabletPolicy};
+    let policy = NativeTabletPolicy::resolve(setting, NativeTabletDefault::OnWhenCapable);
+    let built = if cfg!(feature = "native-tablet") {
+        Ok(())
+    } else {
+        Err(crate::bridged_tablet::NOT_BUILT.to_owned())
+    };
+    if let Some(warning) = policy.unprovidable_warning(&built) {
+        tracing::warn!(target: arcen_telemetry::names::target::HID, "{warning}");
+    }
+    policy
+}
+
+/// What this session's hello offers for Native tablet: the administrator's
+/// `usb.native_tablet` (shared policy) over `virtual_hid`. An explicit
+/// `enabled` a desktop session cannot provide is logged as a warning.
+fn native_tablet_offer(
+    policy: &SessionPolicy,
+    virtual_hid: &Result<(), String>,
+) -> Result<(), String> {
+    if !policy.login_window {
+        if let Some(warning) = policy.native_tablet.unprovidable_warning(virtual_hid) {
+            tracing::warn!(target: arcen_telemetry::names::target::HID, "{warning}");
+        }
+    }
+    policy.native_tablet.offer(virtual_hid.clone())
 }
 
 impl Default for SessionPolicy {
@@ -264,7 +379,9 @@ impl Default for SessionPolicy {
             desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default(
             ),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: native_tablet_policy(None),
             relay_carrier: None,
+            service_checks_sign_in: false,
         }
     }
 }
@@ -365,6 +482,9 @@ pub struct Handshake {
     pub requested_width: u32,
     /// See [`Handshake::requested_width`].
     pub requested_height: u32,
+    /// The desk arranged around [`Handshake::arranged_display`] (#843):
+    /// declared first, so it is given back before the display goes.
+    pub desk_arrangement: Option<crate::attached_desk::DeskArrangement>,
     /// A display arranged for a legacy primary-only session, held so it lives exactly as long.
     ///
     /// `None` means the host's own display was already the right size, or none
@@ -413,214 +533,272 @@ pub struct Handshake {
 /// screen happened to be. A Deck asking for 1920x1080 in front of a 3600x2338
 /// host was served 3600x2338: four times the pixels to encode and send, and a
 /// picture the Deck then had to resample anyway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestedDesktop {
-    /// The Deck named a size.
-    Exact { width: u32, height: u32 },
-    /// The Deck named nothing usable, so the host's own geometry stands.
-    HostChoice,
-}
-
-/// The panel attributes a Deck display lends the arranged display.
 ///
-/// Physical size comes from the shared rule the Windows Pier's EDID uses, so
-/// both hosts give a Deck panel the same density: the Deck's millimetres when
-/// it reports them, otherwise a size derived from its scale.
+/// The request contract is shared (`arcen_outputs::requested_desktop`);
+/// this Pier reads it from the auth fields ([`requested_desktop_from_auth`])
+/// and arranges a display for it ([`arrange_requested_display`]).
+pub use arcen_outputs::requested_desktop::RequestedDesktop;
+
+/// The panel attributes a Deck display lends the arranged display: the
+/// shared panel facts ([`arcen_outputs::virtual_topology::panel_facts`]), the
+/// size rule the Windows Pier's EDID uses, so both hosts give a Deck panel the
+/// same density.
 fn panel_identity(
     monitor: &arcen_protocol::messages::ClientMonitor,
     width: u32,
     height: u32,
 ) -> crate::virtual_display::PanelIdentity {
-    let size_mm = arcen_outputs::edid::physical_size_mm(arcen_outputs::edid::EdidRequest {
-        width,
-        height,
-        refresh_hz: monitor.refresh_hz,
-        width_mm: monitor.width_mm,
-        height_mm: monitor.height_mm,
-        scale: monitor.scale,
-        product_id: 0,
-        serial: 0,
-        // shared-contract colourless-edid: `physical_size_mm` ignores colour;
-        // panel selection consumes the Deck display's colour contract separately.
-        color: None,
-    });
-    crate::virtual_display::PanelIdentity {
-        size_mm,
-        name: if monitor.name.trim().is_empty() {
-            "Deck display".to_owned()
-        } else {
-            monitor.name.trim().to_owned()
+    let facts = arcen_outputs::virtual_topology::panel_facts(
+        arcen_outputs::virtual_topology::PanelInput {
+            name: &monitor.name,
+            width_mm: monitor.width_mm,
+            height_mm: monitor.height_mm,
+            scale: monitor.scale,
+            color: monitor
+                .color
+                .as_ref()
+                .map(arcen_media::display_color::DisplayColor::from_msg),
         },
-        color: monitor
-            .color
-            .as_ref()
-            .map(arcen_media::display_color::DisplayColor::from_msg),
+        (width, height),
+    );
+    crate::virtual_display::PanelIdentity {
+        size_mm: facts.size_mm,
+        name: facts.name,
+        color: facts.color,
         serial: 0x4152_4345,
     }
 }
 
+/// How an arranged display's refresh follows the rate it is captured at.
+///
+/// Deliberately not the captured rate. A display that refreshes at exactly
+/// the rate we want to capture leaves no slack, and `ScreenCaptureKit` does not
+/// reliably take every single vsync of the display it is capturing — it
+/// lands on every other one, which halves the rate rather than shaving it.
+/// Measured on the lab Mac: a 30 Hz arranged display serving a 30 fps request
+/// delivered a frame every 67.4 ms, exactly two of its vsyncs, for 15 fps.
+/// The capture callback was occupied 0.013 ms of that and superseded
+/// nothing, so the ceiling was the display's, not the host's.
+///
+/// Two vsyncs per frame give the compositor a whole spare vsync per captured
+/// frame. The floor of 60 keeps an ordinary desktop feeling normal to anyone
+/// sitting at it, and the ceiling of 120 keeps the request inside rates
+/// virtual displays are known to accept. The arithmetic is the shared
+/// [`arcen_outputs::virtual_topology::arranged_hz`].
+pub(crate) const ARRANGED_CADENCE: arcen_outputs::virtual_topology::RefreshCadence =
+    arcen_outputs::virtual_topology::RefreshCadence {
+        min_hz: 60,
+        max_hz: 120,
+        vsyncs_per_frame: 2,
+    };
+
 /// The refresh rate to build an arranged display at, for a session capturing
-/// at `fps`.
-///
-/// Deliberately not `fps`. A display that refreshes at exactly the rate we
-/// want to capture leaves no slack, and ScreenCaptureKit does not reliably
-/// take every single vsync of the display it is capturing — it lands on every
-/// other one, which halves the rate rather than shaving it. Measured on the
-/// lab Mac: a 30 Hz arranged display serving a 30 fps request delivered a
-/// frame every 67.4 ms, exactly two of its vsyncs, for 15 fps. The capture
-/// callback was occupied 0.013 ms of that and superseded nothing, so the
-/// ceiling was the display's, not the host's.
-///
-/// Doubling gives the compositor a whole spare vsync per captured frame. The
-/// floor of 60 keeps an ordinary desktop feeling normal to anyone sitting at
-/// it, and the ceiling keeps the request inside rates virtual displays are
-/// known to accept.
+/// at `fps` ([`ARRANGED_CADENCE`]).
 fn arranged_refresh_hz(fps: u32) -> f64 {
-    const MIN_HZ: u32 = 60;
-    f64::from(
-        fps.max(1)
-            .saturating_mul(2)
-            .clamp(MIN_HZ, MAX_ARRANGED_REFRESH_HZ),
-    )
+    f64::from(arcen_outputs::virtual_topology::arranged_hz(
+        fps,
+        None,
+        ARRANGED_CADENCE,
+    ))
 }
 
-/// The highest refresh an arranged virtual display is asked for.
-const MAX_ARRANGED_REFRESH_HZ: u32 = 120;
+/// Reads the request out of an auth response.
+///
+/// Zero means the Deck did not enumerate its display, which is different
+/// from asking for a zero-sized desktop. Absurd sizes are refused rather
+/// than clamped: a host that quietly serves something other than what was
+/// asked for is the behaviour this type exists to end.
+#[must_use]
+pub fn requested_desktop_from_auth(width: u32, height: u32) -> RequestedDesktop {
+    RequestedDesktop::from_legacy_ceiling(width, height, MAX_REQUESTED_EDGE)
+}
 
-impl RequestedDesktop {
-    /// Reads the request out of an auth response.
-    ///
-    /// Zero means the Deck did not enumerate its display, which is different
-    /// from asking for a zero-sized desktop. Absurd sizes are refused rather
-    /// than clamped: a host that quietly serves something other than what was
-    /// asked for is the behaviour this type exists to end.
-    #[must_use]
-    pub const fn from_auth(width: u32, height: u32) -> Self {
-        if width == 0 || height == 0 || width > MAX_REQUESTED_EDGE || height > MAX_REQUESTED_EDGE {
-            return Self::HostChoice;
-        }
-        Self::Exact { width, height }
+/// Arranges a display of the requested size, when one is needed and can be
+/// had.
+///
+/// With `desk` arranging the desk (#843), the display is made the main
+/// display and the desk's displays mirror it; an arrangement that cannot
+/// be made or read back is logged and the session served as before.
+///
+/// Returns `Ok(None)` when the host's own display already is the size
+/// (`host_size`: its size as [`RequestedDesktop::fit_capture`] takes it, the
+/// display's `CGDisplayPixelsWide`/`High`), or when this macOS provides
+/// no way to add one — both of which leave the session serving the real
+/// display at the size `fit_capture` produces.
+///
+/// # Errors
+///
+/// The display it made, when macOS keeps it a mirror of another display
+/// (#842): the session is refused with that reason, and the display is
+/// removed.
+pub fn arrange_requested_display(
+    requested: RequestedDesktop,
+    host_display: u32,
+    host_size: (u32, u32),
+    fps: u32,
+    panel: crate::virtual_display::VirtualPanel,
+    client_display: Option<&arcen_protocol::messages::ClientMonitor>,
+    desk: arcen_session::console_session::attached_desk::DeskDisplays,
+) -> Result<Option<ArrangedDisplay>, arcen_outputs::display_mirror::MirroredDisplay> {
+    let Some((width, height)) = requested.size() else {
+        return Ok(None);
+    };
+    // Asked, not assumed. A host with a real monitor that already serves
+    // the size must not gain a second display it did not need — unless
+    // HDR was asked for and the real one cannot show it.
+    let host_can_serve_panel = panel == crate::virtual_display::VirtualPanel::Sdr
+        || crate::displays::potential_headroom(host_display).is_some_and(|headroom| headroom > 1.0);
+    if host_display_serves((width, height), host_size, host_can_serve_panel) {
+        return Ok(None);
     }
-
-    /// Arranges a display of the requested size, when one is needed and can be
-    /// had.
-    ///
-    /// Returns `None` when the host's own display already is the size
-    /// (`host_size`: its size as [`RequestedDesktop::resolve`] takes it, the
-    /// display's `CGDisplayPixelsWide`/`High`), or when this macOS provides
-    /// no way to add one — both of which leave the session serving the real
-    /// display at the size `resolve` produces.
-    #[must_use]
-    pub fn arrange(
-        self,
-        host_display: u32,
-        host_size: (u32, u32),
-        fps: u32,
-        panel: crate::virtual_display::VirtualPanel,
-        client_display: Option<&arcen_protocol::messages::ClientMonitor>,
-    ) -> Option<crate::virtual_display::VirtualDisplay> {
-        let Self::Exact { width, height } = self else {
-            return None;
-        };
-        // Asked, not assumed. A host with a real monitor that already serves
-        // the size must not gain a second display it did not need — unless
-        // HDR was asked for and the real one cannot show it.
-        let host_can_serve_panel = panel == crate::virtual_display::VirtualPanel::Sdr
-            || crate::displays::potential_headroom(host_display)
-                .is_some_and(|headroom| headroom > 1.0);
-        if host_display_serves((width, height), host_size, host_can_serve_panel) {
-            return None;
-        }
-        let identity = client_display.map(|monitor| panel_identity(monitor, width, height));
-        match crate::virtual_display::VirtualDisplay::create_panel(
-            width,
-            height,
-            arranged_refresh_hz(fps),
-            panel,
-            identity.as_ref(),
-        ) {
-            Ok(display) => {
-                tracing::info!(
-                    target: arcen_telemetry::names::target::MEDIA,
-                    width,
-                    height,
-                    panel = ?panel,
-                    size_mm = ?identity.as_ref().map(|identity| identity.size_mm),
-                    from = ?identity.as_ref().map(|identity| identity.name.as_str()),
-                    "arranged a display the size the client asked for"
-                );
-                // The window server publishes it asynchronously, and capturing
-                // a display that is not there yet fails in a way that reads as
-                // a capture fault.
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                Some(display)
+    let identity = client_display.map(|monitor| panel_identity(monitor, width, height));
+    match crate::virtual_display::VirtualDisplay::create_panel(
+        width,
+        height,
+        arranged_refresh_hz(fps),
+        panel,
+        identity.as_ref(),
+    ) {
+        Ok(display) => {
+            tracing::info!(
+                target: arcen_telemetry::names::target::MEDIA,
+                width,
+                height,
+                panel = ?panel,
+                size_mm = ?identity.as_ref().map(|identity| identity.size_mm),
+                from = ?identity.as_ref().map(|identity| identity.name.as_str()),
+                "arranged a display the size the client asked for"
+            );
+            // The window server publishes it asynchronously, and capturing
+            // a display that is not there yet fails in a way that reads as
+            // a capture fault: wait until capture lists it, to a deadline.
+            // Read outside the macro: `tracing`'s field expansion imports a
+            // `display` function that would shadow the binding.
+            let display_id = display.display_id();
+            // A saved mirror set macOS applies to the new display makes it a
+            // mirror, which capture never lists (#842). A refusal returns
+            // here and drops the display.
+            crate::display_mirror::keep_extended(display_id)?;
+            let mut listed =
+                crate::capture::wait_until_capturable(display_id, DISPLAY_PUBLISH_DEADLINE);
+            // The saved mirror set can arrive after the first reading.
+            if !listed && crate::display_mirror::keep_extended(display_id)? {
+                listed =
+                    crate::capture::wait_until_capturable(display_id, DISPLAY_PUBLISH_DEADLINE);
             }
-            Err(error) => {
+            if !listed {
                 tracing::warn!(
                     target: arcen_telemetry::names::target::MEDIA,
-                    width,
-                    height,
-                    %error,
-                    reason_code = arcen_outputs::display_truth::DisplayTruthReason::DisplayNotCreated.code(),
-                    "serving this host's own display instead"
+                    display_id,
+                    deadline = ?DISPLAY_PUBLISH_DEADLINE,
+                    "the arranged display mirrors no display but was not listed for capture by \
+                     the deadline; capture reports what it finds"
                 );
-                None
             }
+            let desk_arrangement =
+                crate::attached_desk::DeskArrangement::apply(desk, display_id, &[display_id])
+                    .unwrap_or_else(|reason| {
+                        tracing::error!(
+                            target: arcen_telemetry::names::target::MEDIA,
+                            %reason,
+                            desk = desk.token(),
+                            "the Deck's display could not be made the main display; the desk \
+                             was put back as it was"
+                        );
+                        None
+                    });
+            Ok(Some(ArrangedDisplay {
+                desk: desk_arrangement,
+                display,
+            }))
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: arcen_telemetry::names::target::MEDIA,
+                width,
+                height,
+                %error,
+                reason_code = arcen_outputs::display_truth::DisplayTruthReason::DisplayNotCreated.code(),
+                "serving this host's own display instead"
+            );
+            Ok(None)
         }
     }
+}
 
-    /// Returns the size to capture, given the desktop this host actually has.
-    ///
-    /// Two rules, both learned the hard way:
-    ///
-    /// **Never change the shape.** `ScreenCaptureKit` fits the desktop inside
-    /// whatever output size it is given, so asking for an aspect ratio the
-    /// desktop does not have produces a picture with bars down two of its
-    /// sides. Pointer coordinates arrive normalised against the picture and are
-    /// mapped onto the desktop, and nothing in that path knows the bars are
-    /// there — so every click lands short, by more the further it is from the
-    /// centre. A 1920x1080 desktop asked for 1800x1130 put roughly 59 pixels of
-    /// black above and below the image, and made the desktop impossible to
-    /// click accurately.
-    ///
-    /// **Never scale up.** A desktop has the detail it has. Encoding a
-    /// 1920x1080 desktop as 2560x1440 costs 1.8 times the pixels and 1.8 times
-    /// the bandwidth to deliver exactly the same picture, slightly blurrier for
-    /// having been through an interpolator.
-    ///
-    /// So the request sets a *ceiling*, and the desktop sets the shape. A Deck
-    /// asking for less than the host has gets a faithful reduction of it; a
-    /// Deck asking for more gets the desktop as it really is, and scales it
-    /// itself if it wants to fill its screen.
-    #[must_use]
-    pub fn resolve(self, host_width: u32, host_height: u32) -> (u32, u32) {
-        let Self::Exact { width, height } = self else {
-            return (host_width, host_height);
-        };
-        if host_width == 0 || host_height == 0 {
-            return (host_width, host_height);
-        }
-        let fit = (f64::from(width) / f64::from(host_width))
-            .min(f64::from(height) / f64::from(host_height))
-            .min(1.0);
-        if fit <= 0.0 {
-            return (host_width, host_height);
-        }
-        // Rounded to even pixels: every chroma-subsampled format this host
-        // sends has two-pixel chroma siting, and an odd dimension is a
-        // half-sample nothing downstream can represent.
-        let scaled = |edge: u32| -> u32 {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let value = (f64::from(edge) * fit).round() as u32;
-            value.max(2) & !1
-        };
-        (scaled(host_width), scaled(host_height))
-    }
+/// A display arranged for a single-display session and the desk arranged
+/// around it (#843). Fields drop in order: the desk gets its own mirror
+/// sets back before the display goes.
+#[derive(Debug)]
+pub struct ArrangedDisplay {
+    pub desk: Option<crate::attached_desk::DeskArrangement>,
+    pub display: crate::virtual_display::VirtualDisplay,
+}
+
+/// How long an arranged display may take to be listed for capture
+/// ([`crate::capture::wait_until_capturable`]).
+const DISPLAY_PUBLISH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`arrange_requested_display`] on a blocking thread, in the slot Match My
+/// Layout's set-up uses ([`DISPLAY_SET_UP`]): creating the display and
+/// waiting for the window server to publish it takes seconds, and the Aqua
+/// agent's sign-in slots share one executor, so doing it inline stopped
+/// every other slot's timers and handshakes for that long. A handshake
+/// abandoned meanwhile drops the result, and with it the display.
+///
+/// When the slot is held by another session's set-up, or the worker cannot
+/// run, the session serves the host's own display, as it does when no
+/// display can be made.
+async fn arrange_requested_display_off_runtime(
+    requested: RequestedDesktop,
+    host_display: u32,
+    host_size: (u32, u32),
+    fps: u32,
+    panel: crate::virtual_display::VirtualPanel,
+    client_display: Option<arcen_protocol::messages::ClientMonitor>,
+    desk: arcen_session::console_session::attached_desk::DeskDisplays,
+) -> Result<Option<ArrangedDisplay>, arcen_outputs::display_mirror::MirroredDisplay> {
+    crate::blocking::run_exclusive(
+        "display-set-up",
+        &DISPLAY_SET_UP,
+        |failure| match failure {
+            crate::blocking::ExclusiveFailure::Busy => {
+                "another session's displays are still being set up".to_owned()
+            }
+            crate::blocking::ExclusiveFailure::Spawn(error) => {
+                format!("the display set-up could not start: {error}")
+            }
+            crate::blocking::ExclusiveFailure::Disconnected => {
+                "the display set-up stopped".to_owned()
+            }
+        },
+        move || {
+            arrange_requested_display(
+                requested,
+                host_display,
+                host_size,
+                fps,
+                panel,
+                client_display.as_ref(),
+                desk,
+            )
+        },
+    )
+    .await
+    .unwrap_or_else(|reason: String| {
+        tracing::warn!(
+            target: arcen_telemetry::names::target::MEDIA,
+            %reason,
+            reason_code = arcen_outputs::display_truth::DisplayTruthReason::DisplayNotCreated.code(),
+            "serving this host's own display instead"
+        );
+        Ok(None)
+    })
 }
 
 /// Whether the host's own display serves an exact `requested` size as it
 /// is, so no display is arranged: it shows that size now (`host_size`, in
-/// the units [`RequestedDesktop::resolve`] serves it in: the "looks like"
+/// the units [`RequestedDesktop::fit_capture`] serves it in: the "looks like"
 /// size of a Retina mode) and can show the panel asked for (shared
 /// [`arcen_outputs::display_truth::mode_already_serves`], ADR 0025 §14).
 /// Any other request gets its own display, a smaller one of the same shape
@@ -634,15 +812,15 @@ pub fn host_display_serves(
     host_size: (u32, u32),
     can_serve_panel: bool,
 ) -> bool {
-    use arcen_outputs::display_truth::{ModeTruth, mode_already_serves};
+    use arcen_outputs::requested_desktop::{DisplayChoice, choose_display};
     // The size alone: this Pier sets no refresh on a display it did not
     // make, and an arranged one is made at its own rate (`arranged_refresh_hz`).
-    can_serve_panel
-        && mode_already_serves(
-            ModeTruth::at_hz(requested.0, requested.1, 0),
-            ModeTruth::at_hz(host_size.0, host_size.1, 0),
-            false,
-        )
+    match RequestedDesktop::from_legacy_ceiling(requested.0, requested.1, u32::MAX) {
+        RequestedDesktop::HostChoice => false,
+        ask @ RequestedDesktop::Exact(_) => {
+            choose_display(ask, host_size, can_serve_panel) == DisplayChoice::KeepCurrent
+        }
+    }
 }
 
 /// The largest edge a Deck may ask for.
@@ -675,6 +853,12 @@ pub enum HandshakeError {
     },
     /// The client did not answer the credential prompt in time.
     AuthTimeout,
+    /// The client sent another message where its answer to the credential
+    /// prompt was expected. Its type is not kept: what a client sends here
+    /// is untrusted and is never echoed.
+    WrongAuthFrame,
+    /// The client's answer to the credential prompt could not be read.
+    MalformedAuthResponse,
     /// The client did not complete the application handshake in time.
     ApplicationHandshakeTimeout,
     /// The client could not prove an account.
@@ -686,6 +870,9 @@ pub enum HandshakeError {
     SetupRefused(arcen_session::session_setup::SetupRefusal),
     /// No measured encoder can serve even the compatibility stream.
     EncoderUnavailable(String),
+    /// The display arranged for the Deck stayed another display's mirror
+    /// (#842); the Deck is told so, never the generic capture failure.
+    DisplayMirrored(arcen_outputs::display_mirror::MirroredDisplay),
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -694,13 +881,30 @@ impl std::fmt::Display for HandshakeError {
             Self::NoDisplays(detail) => write!(formatter, "no capturable display: {detail}"),
             Self::Transport(detail) => write!(formatter, "{detail}"),
             Self::PeerClosed => formatter.write_str("the client closed before replying"),
+            // What a client sends is untrusted: only a protocol-shaped
+            // message type is repeated, never free text.
             Self::UnexpectedMessage(kind) => {
-                write!(formatter, "expected client_hello, received '{kind}'")
+                let protocol_type = !kind.is_empty()
+                    && kind.len() <= 32
+                    && kind
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_');
+                if protocol_type {
+                    write!(formatter, "expected client_hello, received '{kind}'")
+                } else {
+                    formatter.write_str("expected client_hello, received another message")
+                }
             }
             Self::LeftBeforeHello { .. } => {
                 formatter.write_str("the Deck left before its client_hello")
             }
             Self::AuthTimeout => formatter.write_str("the client did not authenticate in time"),
+            Self::WrongAuthFrame => {
+                formatter.write_str("the client sent another message instead of its sign-in answer")
+            }
+            Self::MalformedAuthResponse => {
+                formatter.write_str("the client's sign-in answer could not be read")
+            }
             Self::ApplicationHandshakeTimeout => {
                 formatter.write_str("the client did not complete the application handshake in time")
             }
@@ -708,6 +912,7 @@ impl std::fmt::Display for HandshakeError {
             Self::VideoRequest(detail) => write!(formatter, "video request refused: {detail}"),
             Self::SetupRefused(refusal) => write!(formatter, "session setup refused: {refusal}"),
             Self::EncoderUnavailable(detail) => write!(formatter, "encoder unavailable: {detail}"),
+            Self::DisplayMirrored(mirrored) => write!(formatter, "{}", mirrored.message()),
         }
     }
 }
@@ -778,6 +983,10 @@ pub fn advertise_with_config(
             pcm: true,
         },
     };
+    let virtual_hid = {
+        crate::bridged_tablet::refresh_probe();
+        crate::bridged_tablet::availability(policy.login_window)
+    };
     Ok(AdvertisedCapabilities {
         display_id: primary.display_id,
         login_window: policy.login_window,
@@ -805,10 +1014,8 @@ pub fn advertise_with_config(
         // Measured at the handshake, in the process that will post the
         // events: the same Accessibility grant key events need.
         text_input: !policy.login_window && crate::input::text_injection_available(),
-        native_tablet: {
-            crate::bridged_tablet::refresh_probe();
-            crate::bridged_tablet::availability(policy.login_window)
-        },
+        native_tablet: policy.native_tablet.offer(virtual_hid.clone()),
+        virtual_hid,
         hid_forward: policy.hid_forward.clone(),
         // Set once the Deck's choice is known (`perform_application_handshake`).
         desk_privacy: None,
@@ -1279,11 +1486,13 @@ pub fn server_hello_json_for_multi(
     .with_build_identity(crate::build_identity());
     // Forwarded HID devices (ADR 0030) need what Native tablet needs here:
     // virtual HID devices this session may create. The per-device records
-    // carry the tablet too, so they are stated with Native tablet.
-    if capabilities.native_tablet.is_ok() {
+    // carry the tablet too, so they are stated with either.
+    if capabilities.native_tablet.is_ok() || forwarding_offered(capabilities) {
         hello = hello.with_usb_hard_devices(capabilities.hid_forward.max_devices());
     }
     hello = hello.with_usb_hid_forward(forwarding_offered(capabilities));
+    // The shared completion decoder reads OUT written counts (#718 R1-05).
+    hello = hello.with_usb_out_written_v1();
 
     if let Some(multi_monitor) = multi_monitor {
         hello = match hello.with_multi_monitor_v1(&multi_monitor.server_capability) {
@@ -1303,23 +1512,6 @@ pub fn server_hello_json_for_multi(
 /// session this process serves.
 static AUTH_THROTTLE: std::sync::LazyLock<arcen_session::auth_throttle::HostAuthThrottle> =
     std::sync::LazyLock::new(arcen_session::auth_throttle::HostAuthThrottle::default);
-
-/// What the throttle learns from a sign-in. Only a credential or account the
-/// directory refused counts; a host that could not start PAM has not learned
-/// anything about the person asking.
-const fn throttle_outcome(
-    checked: &Result<crate::auth::Authenticated, crate::auth::AuthFailure>,
-) -> arcen_session::auth_throttle::AttemptOutcome {
-    use arcen_session::auth_throttle::AttemptOutcome;
-    match checked {
-        Ok(_) => AttemptOutcome::Accepted,
-        Err(
-            crate::auth::AuthFailure::InvalidCredentials
-            | crate::auth::AuthFailure::AccountNotPermitted,
-        ) => AttemptOutcome::Refused,
-        Err(_) => AttemptOutcome::Undecided,
-    }
-}
 
 /// Refuses an account this agent cannot serve.
 ///
@@ -1630,13 +1822,87 @@ async fn ask_service_about_holder(
         .unwrap_or(IncumbentProof::Unknown)
 }
 
+/// How long the agent waits for the service's grant after its challenge:
+/// the shared challenge lifetime, read on this agent's clock.
+const GRANT_WAIT: Duration = arcen_session::agent_relay::PROOF_LIFETIME;
+
+/// The sign-in the service checked for this agent: a fresh challenge for
+/// this attachment (`connection`) goes to the service alone, and only its
+/// [`arcen_session::agent_relay::ServiceMessage::AuthGranted`] answering it,
+/// for this agent's own account, admits the account (#712 R5-03,
+/// `crate::sign_in_grant`). Anything else, or nothing in time, is refused
+/// without a word about the password.
+async fn granted_sign_in(
+    socket: &mut PierSocket,
+    connection: u64,
+    serving_uid: Option<u32>,
+) -> Result<crate::auth::Authenticated, crate::auth::AuthFailure> {
+    use crate::auth::AuthFailure;
+    // Only a signed-in account's agent is given a grant; the login window's
+    // always checks the credential itself.
+    let own_uid = serving_uid.ok_or(AuthFailure::SignInServiceUnavailable)?;
+    let nonce = crate::sign_in_grant::challenge(connection, own_uid)
+        .ok_or(AuthFailure::SignInServiceUnavailable)?;
+    let challenge =
+        serde_json::to_string(&arcen_session::agent_relay::AgentMessage::GrantChallenge {
+            nonce: nonce.to_hex(),
+        })
+        .map_err(|_| AuthFailure::SignInServiceUnavailable)?;
+    net::send_json(socket, challenge)
+        .await
+        .map_err(|_| AuthFailure::SignInServiceUnavailable)?;
+    // The Deck sends nothing while it waits for its `auth_result`, so the
+    // service's answer is the next message that matters.
+    let answer = async {
+        loop {
+            match net::receive_json(socket).await {
+                Ok(Some(text)) => {
+                    if let Some(arcen_session::agent_relay::ServiceMessage::AuthGranted { grant }) =
+                        arcen_protocol::lanes::plain_session_message(
+                            &text,
+                            arcen_session::agent_relay::ServiceMessage::is_service_type,
+                        )
+                    {
+                        return Some(grant);
+                    }
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    };
+    let grant = tokio::time::timeout(GRANT_WAIT, answer)
+        .await
+        .ok()
+        .flatten()
+        .ok_or(AuthFailure::SignInServiceUnavailable)?;
+    match crate::sign_in_grant::admit(grant, connection) {
+        Ok(user) => Ok(crate::auth::Authenticated {
+            user,
+            uid: Some(own_uid),
+        }),
+        Err(refusal) => {
+            tracing::warn!(
+                target: arcen_telemetry::names::target::AUTH,
+                ?refusal,
+                "the service's sign-in grant was refused"
+            );
+            Err(AuthFailure::SignInServiceUnavailable)
+        }
+    }
+}
+
 /// The service's answer about `carrier`, when `text` is one.
 fn incumbent_proof_from(
     text: &str,
     carrier: u64,
 ) -> Option<arcen_session::session_admission::IncumbentProof> {
-    match serde_json::from_str::<arcen_session::agent_relay::ServiceMessage>(text) {
-        Ok(arcen_session::agent_relay::ServiceMessage::IncumbentProof {
+    // Only a plain object (shared `plain_session_message`): the same type the
+    // service's relay read, never an array or a repeated `type` it forwarded.
+    match arcen_protocol::lanes::plain_session_message(
+        text,
+        arcen_session::agent_relay::ServiceMessage::is_service_type,
+    ) {
+        Some(arcen_session::agent_relay::ServiceMessage::IncumbentProof {
             carrier: answered,
             proof,
         }) if answered == carrier => Some(proof),
@@ -1672,8 +1938,18 @@ async fn perform_application_handshake(
     admission: Option<&std::sync::Arc<arcen_session::session_admission::SessionAdmissionRuntime>>,
 ) -> Result<Handshake, HandshakeError> {
     // Read the display inventory before speaking, so a host with nothing to
-    // serve refuses before asking anyone for a password.
-    let mut advertised = advertise_with_config(policy)?;
+    // serve refuses before asking anyone for a password. A Mac whose displays
+    // are asleep asks for the password first and wakes them only for a
+    // proven account: nothing on the desk changes for a connection that has
+    // given none (#712 R5-24).
+    let mut offer = match advertise_with_config(policy) {
+        Ok(advertised) => Offer::Ready(Box::new(advertised)),
+        Err(HandshakeError::NoDisplays(_)) if crate::displays::online_count() > 0 => {
+            Offer::AfterSignIn(policy)
+        }
+        Err(error) => return Err(error),
+    };
+    let prompt_offer = offer.prompt_multi_monitor();
 
     // Credentials first. The Deck chooses its authenticated path from this
     // message; greeting first would tell it no credentials are wanted.
@@ -1693,15 +1969,35 @@ async fn perform_application_handshake(
         lock_screen,
     ) = authenticate(
         socket,
-        &advertised,
-        advertised.multi_monitor_v1.clone(),
+        &mut offer,
+        prompt_offer,
         policy.serving_uid,
         policy.account_switch_relay,
         peer,
         admission,
         policy.relay_carrier,
+        policy
+            .relay_carrier
+            .filter(|_| policy.service_checks_sign_in),
+        policy.users_desk_privacy(),
     )
     .await?;
+    let Some(mut advertised) = offer.into_ready() else {
+        return Err(HandshakeError::NoDisplays(
+            "the displays were not read after the sign-in".to_owned(),
+        ));
+    };
+    // Read again now that the slot is held: the inventory read before the
+    // prompt can name a leaving attachment's display, gone since (LF-M02). A
+    // reading that fails keeps the first one.
+    if let Some(primary) = crate::displays::probe()
+        .ok()
+        .and_then(|displays| displays.first().copied())
+    {
+        advertised.display_id = primary.display_id;
+        advertised.width = u32::try_from(primary.pixel_width).unwrap_or(1920);
+        advertised.height = u32::try_from(primary.pixel_height).unwrap_or(1080);
+    }
 
     // Resolved before the greeting for the same reason everything else here
     // is: the greeting states the size the Deck is about to receive, and the
@@ -1753,29 +2049,41 @@ async fn perform_application_handshake(
         1,
         arcen_protocol::messages::AuthMultiMonitorRequestMsg::monitor_count,
     );
-    let arranged = if single_monitor_session && !lock_screen {
-        requested_desktop.arrange(
+    // Bound after the display, so dropped before it on an early return.
+    let (arranged, desk_arrangement) = if single_monitor_session && !lock_screen {
+        // The desk around the Deck's display, by the shared rule (#843).
+        let desk = arcen_session::console_session::attached_desk::DeskDisplays::for_attachment(
+            true,
+            policy.desk_privacy_plan(deck_desk_privacy),
+        );
+        arrange_requested_display_off_runtime(
+            requested_desktop,
             advertised.display_id,
             (advertised.width, advertised.height),
             admitted_video.session_fps(),
             panel,
-            client_display.as_ref(),
+            client_display.clone(),
+            desk,
         )
+        .await
+        .map_err(HandshakeError::DisplayMirrored)?
+        .map_or((None, None), |arranged| {
+            (Some(arranged.display), arranged.desk)
+        })
     } else {
-        None
+        (None, None)
     };
     let (capture_width, capture_height) = arranged.as_ref().map_or_else(
-        || requested_desktop.resolve(advertised.width, advertised.height),
+        || requested_desktop.fit_capture((advertised.width, advertised.height)),
         crate::virtual_display::VirtualDisplay::size,
     );
     let display_id = arranged.as_ref().map_or(
         advertised.display_id,
         crate::virtual_display::VirtualDisplay::display_id,
     );
-    let (requested_width, requested_height) = match requested_desktop {
-        RequestedDesktop::Exact { width, height } => (width, height),
-        RequestedDesktop::HostChoice => (capture_width, capture_height),
-    };
+    let (requested_width, requested_height) = requested_desktop
+        .size()
+        .unwrap_or((capture_width, capture_height));
 
     // Resolved before the greeting, because the greeting has to state what
     // this session will actually be served. Resolving after would let the host
@@ -1841,11 +2149,12 @@ async fn perform_application_handshake(
     // capability probe started before authentication; a probe still running
     // now (an agent that just started, or a re-probe after a refusal) is
     // waited for, bounded, rather than answered with "still checking".
-    advertised.native_tablet = crate::bridged_tablet::settled_availability(
+    advertised.virtual_hid = crate::bridged_tablet::settled_availability(
         policy.login_window,
         crate::bridged_tablet::PROBE_WAIT,
     )
     .await;
+    advertised.native_tablet = native_tablet_offer(policy, &advertised.virtual_hid);
     // The hello states the plan's own status; what arming the desk cannot
     // do follows as `desk_privacy_update` (`DeskPrivacy::arm`).
     advertised.desk_privacy = policy
@@ -1975,6 +2284,7 @@ async fn perform_application_handshake(
         capture_height,
         requested_width,
         requested_height,
+        desk_arrangement,
         arranged_display: arranged,
         multi_monitor_displays,
         // What was settled, not what was asked: the automatic cursor may
@@ -2027,6 +2337,25 @@ async fn exchange_hellos(
     receive_client_hello(socket).await
 }
 
+/// Whether the relayed stream's next records end in the relay's close,
+/// passing over the relay's own records (as [`receive_client_hello`] does):
+/// a Deck that left. Anything else, or a broken stream, is not.
+async fn read_departure(socket: &mut PierSocket) -> bool {
+    loop {
+        match net::receive_json(socket).await {
+            Ok(None) => return true,
+            Ok(Some(record)) => {
+                let moot = arcen_protocol::lanes::session_text_type(&record)
+                    .is_some_and(|kind| arcen_transport::quic::moot_before_streaming(&kind));
+                if !moot {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Reads the Deck's answer to `server_hello`.
 ///
 /// The Deck's lanes are granted at `auth_result`, so the network service's
@@ -2050,15 +2379,9 @@ async fn receive_client_hello(socket: &mut PierSocket) -> Result<HelloRead, Hand
         else {
             return Ok(HelloRead::Left { passed_over });
         };
-        let kind = serde_json::from_str::<serde_json::Value>(&reply)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "unparseable".to_owned());
+        // Only the type is read; no JSON tree of the Deck's message is built.
+        let kind = arcen_protocol::lanes::session_text_type(&reply)
+            .map_or_else(|| "unparseable".to_owned(), std::borrow::Cow::into_owned);
         if kind == arcen_protocol::messages::CLIENT_HELLO {
             return Ok(HelloRead::Hello(reply));
         }
@@ -2293,30 +2616,27 @@ fn host_tablet_mode_capabilities(
     }
 }
 
+/// What this macOS Pier says when its side of a tablet mode is missing.
+const MACOS_TABLET_REFUSALS: arcen_input::TabletRefusalNotices<'static> =
+    arcen_input::TabletRefusalNotices {
+        local_termination: TabletModeNegotiationReason::HostLocalTerminationUnavailable.as_str(),
+        usb_tablet_bridge: TabletModeNegotiationReason::NativeTabletUnavailable.as_str(),
+    };
+
 fn input_mode_results(
     requested_cursor: arcen_protocol::messages::CursorMode,
     requested_tablet: arcen_protocol::messages::TabletModeMsg,
     client_capabilities: arcen_protocol::messages::TabletModeCapabilitiesMsg,
     host_capabilities: arcen_protocol::messages::TabletModeCapabilitiesMsg,
 ) -> crate::stream::InputModeResults {
-    let tablet = resolve_tablet_mode(
-        tablet_mode_to_input(requested_tablet),
-        capability_to_input(client_capabilities.local_termination),
-        capability_to_input(host_capabilities.local_termination),
-        capability_to_input(client_capabilities.usb_tablet_bridge),
-        capability_to_input(host_capabilities.usb_tablet_bridge),
-    );
     crate::stream::InputModeResults {
         cursor: cursor_result(requested_cursor, false, false),
-        tablet: TabletModeResultMsg {
-            requested: requested_tablet,
-            active: tablet_mode_from_input(tablet.active),
-            accepted: tablet.accepted,
-            reason: TabletModeReason::try_from(tablet.reason.as_str().to_owned())
-                .unwrap_or_default(),
-            reconnect_required: tablet.reconnect_required,
-            ..TabletModeResultMsg::default()
-        },
+        tablet: arcen_input::tablet_mode_result(
+            requested_tablet,
+            client_capabilities,
+            host_capabilities,
+            &MACOS_TABLET_REFUSALS,
+        ),
         native_tablet: None,
         forwarding: crate::forwarded_devices::ForwardingTerms::default(),
     }
@@ -2326,7 +2646,7 @@ fn input_mode_results(
 /// (as for Native tablet) and the administrator has not turned it off.
 #[must_use]
 pub fn forwarding_offered(capabilities: &AdvertisedCapabilities) -> bool {
-    capabilities.native_tablet.is_ok() && capabilities.hid_forward.enabled()
+    capabilities.virtual_hid.is_ok() && capabilities.hid_forward.enabled()
 }
 
 /// What the handshake settled about forwarded HID devices (ADR 0030): what
@@ -2338,7 +2658,7 @@ pub fn forwarding_terms(
     capabilities: &AdvertisedCapabilities,
 ) -> crate::forwarded_devices::ForwardingTerms {
     let unavailable = if capabilities.hid_forward.enabled() {
-        capabilities.native_tablet.clone().err()
+        capabilities.virtual_hid.clone().err()
     } else {
         Some(arcen_usb_bridge::ForwardRefusal::Disabled.to_string())
     };
@@ -2368,42 +2688,6 @@ const fn cursor_mode_from_input(mode: InputCursorMode) -> arcen_protocol::messag
     match mode {
         InputCursorMode::Local => arcen_protocol::messages::CursorMode::Local,
         InputCursorMode::Host => arcen_protocol::messages::CursorMode::Host,
-    }
-}
-
-const fn tablet_mode_to_input(mode: arcen_protocol::messages::TabletModeMsg) -> InputTabletMode {
-    match mode {
-        arcen_protocol::messages::TabletModeMsg::LocalTermination => {
-            InputTabletMode::LocalTermination
-        }
-        arcen_protocol::messages::TabletModeMsg::UsbTabletBridge => {
-            InputTabletMode::UsbTabletBridge
-        }
-        arcen_protocol::messages::TabletModeMsg::DisabledMouseCompat => {
-            InputTabletMode::DisabledMouseCompat
-        }
-    }
-}
-
-const fn tablet_mode_from_input(mode: InputTabletMode) -> arcen_protocol::messages::TabletModeMsg {
-    match mode {
-        InputTabletMode::LocalTermination => {
-            arcen_protocol::messages::TabletModeMsg::LocalTermination
-        }
-        InputTabletMode::UsbTabletBridge => {
-            arcen_protocol::messages::TabletModeMsg::UsbTabletBridge
-        }
-        InputTabletMode::DisabledMouseCompat => {
-            arcen_protocol::messages::TabletModeMsg::DisabledMouseCompat
-        }
-    }
-}
-
-const fn capability_to_input(availability: InputCapabilityAvailability) -> InputCapabilityTruth {
-    match availability {
-        InputCapabilityAvailability::Available => InputCapabilityTruth::Available,
-        InputCapabilityAvailability::Unavailable => InputCapabilityTruth::Unavailable,
-        InputCapabilityAvailability::Unknown => InputCapabilityTruth::Unknown,
     }
 }
 
@@ -2681,7 +2965,7 @@ fn admit_initial_video(
             arcen_media::video::FrameRateBasis::Encoder,
         )
         .narrow_fps(
-            MAX_ARRANGED_REFRESH_HZ / 2,
+            ARRANGED_CADENCE.max_capture_fps(),
             arcen_media::video::FrameRateBasis::CaptureSource,
         );
     let codec = match host_resolved.video.codec {
@@ -2829,16 +3113,33 @@ struct AuthenticatedCursor {
 #[must_use]
 /// Whether a signed-in user's agent (`serving_uid`) serves this attachment
 /// at the session's lock screen (shared `lock_screen_sign_in`): the
-/// session reads as locked. Never the login window or `serve`, which serve
-/// no account of their own.
-fn serves_lock_screen(serving_uid: Option<u32>) -> bool {
+/// session is not read as unlocked. Never the login window or `serve`,
+/// which serve no account of their own.
+async fn serves_lock_screen(serving_uid: Option<u32>) -> bool {
     let signed_in_user = serving_uid.is_some();
-    arcen_session::console_session::lock_screen_sign_in::serves_lock_screen(
-        signed_in_user,
-        signed_in_user
-            .then(crate::screen_lock::screen_is_locked)
-            .flatten(),
-    )
+    let locked = if signed_in_user {
+        read_lock_state(crate::screen_lock::screen_is_locked).await
+    } else {
+        None
+    };
+    arcen_session::console_session::lock_screen_sign_in::serves_lock_screen(signed_in_user, locked)
+}
+
+/// Whether the session is locked, asked up to
+/// `LOCK_READING_ATTEMPTS` times (`None`: no reading succeeded).
+async fn read_lock_state(mut read: impl FnMut() -> Option<bool>) -> Option<bool> {
+    use arcen_session::console_session::lock_screen_sign_in::{
+        LOCK_READING_ATTEMPTS, LOCK_READING_RETRY,
+    };
+    for attempt in 1..=LOCK_READING_ATTEMPTS {
+        if let Some(locked) = read() {
+            return Some(locked);
+        }
+        if attempt < LOCK_READING_ATTEMPTS {
+            tokio::time::sleep(LOCK_READING_RETRY).await;
+        }
+    }
+    None
 }
 
 /// Match My Layout's plan and the virtual displays it runs on, when the Deck
@@ -2869,6 +3170,7 @@ fn admit_multi_monitor(
     initial_video: Option<&arcen_protocol::messages::InitialVideoRequestMsg>,
     request: Option<&arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
     video: &AdmittedInitialVideo,
+    desk: arcen_session::console_session::attached_desk::DeskDisplays,
 ) -> Result<AdmittedMultiMonitor, String> {
     if request.is_none() {
         return Ok(None);
@@ -2897,9 +3199,63 @@ fn admit_multi_monitor(
         &monitor_fps,
         pq_requested,
         force_sdr_panel(),
+        desk,
     )
     .map(|admitted| admitted.map(|(plan, displays)| (plan, Some(displays))))
     .map_err(|error| error.to_string())
+}
+
+/// One display set-up at a time, Match My Layout's
+/// ([`admit_multi_monitor_off_runtime`]) or a single arranged display's
+/// ([`arrange_requested_display_off_runtime`]).
+static DISPLAY_SET_UP: crate::blocking::BlockingSlot = crate::blocking::BlockingSlot::new();
+
+/// [`admit_multi_monitor`] on a blocking thread: making the displays waits
+/// on the display child, the settle and the read-back (seconds, more when a
+/// smaller layout is tried after a failed one), which must not hold a
+/// runtime worker that other connections' handshakes share. One set-up at
+/// a time (`crate::blocking::run_exclusive`): a handshake abandoned
+/// meanwhile drops the result, and with it the displays, and the next
+/// waits for the native calls to end rather than overlap them.
+async fn admit_multi_monitor_off_runtime(
+    capabilities: &AdvertisedCapabilities,
+    initial_video: Option<&arcen_protocol::messages::InitialVideoRequestMsg>,
+    request: Option<&arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
+    video: &AdmittedInitialVideo,
+    desk: arcen_session::console_session::attached_desk::DeskDisplays,
+) -> Result<AdmittedMultiMonitor, String> {
+    if request.is_none() {
+        return Ok(None);
+    }
+    let capabilities = capabilities.clone();
+    let initial_video = initial_video.cloned();
+    let request = request.cloned();
+    let video = video.clone();
+    crate::blocking::run_exclusive(
+        "display-set-up",
+        &DISPLAY_SET_UP,
+        |failure| match failure {
+            crate::blocking::ExclusiveFailure::Busy => {
+                "another session's displays are still being set up".to_owned()
+            }
+            crate::blocking::ExclusiveFailure::Spawn(error) => {
+                format!("the display set-up could not start: {error}")
+            }
+            crate::blocking::ExclusiveFailure::Disconnected => {
+                "the display set-up stopped".to_owned()
+            }
+        },
+        move || {
+            admit_multi_monitor(
+                &capabilities,
+                initial_video.as_ref(),
+                request.as_ref(),
+                &video,
+                desk,
+            )
+        },
+    )
+    .await?
 }
 
 /// Admits a Match My Layout request at a locked session's lock screen
@@ -2936,11 +3292,7 @@ fn admit_lock_screen_monitor(
     };
     let main = crate::displays::probe()
         .ok()
-        .and_then(|displays| {
-            displays
-                .into_iter()
-                .find(|display| display.display_id == capabilities.display_id)
-        })
+        .and_then(current_main_display)
         .ok_or_else(|| "the session's main display could not be read".to_owned())?;
     crate::multi_monitor::admit_on_existing_display(
         capabilities.multi_monitor_v1.as_ref(),
@@ -2952,6 +3304,14 @@ fn admit_lock_screen_monitor(
     )
     .map(|plan| plan.map(|plan| (plan, None)))
     .map_err(|error| error.to_string())
+}
+
+/// The main display of an inventory, read as the offer reads it: the first.
+/// Not the offer's display ID, which a departing attachment's panel can hold.
+fn current_main_display(
+    displays: Vec<crate::displays::DisplaySnapshot>,
+) -> Option<crate::displays::DisplaySnapshot> {
+    displays.into_iter().next()
 }
 
 /// A monitor's rate: its own Deck display's, never above the session's.
@@ -2974,10 +3334,12 @@ fn monitor_rate_for(
 fn credentials_from(response: &arcen_protocol::messages::AuthResponse) -> Option<(&str, &str)> {
     // Only PAM is offered, so anything else is a client asking for a scheme
     // this host did not advertise.
-    if response.method != "pam" {
+    if response.method != arcen_protocol::auth::PASSWORD_SIGN_IN {
         return None;
     }
-    if response.username.is_empty() {
+    // A name no account has is refused before the throttle remembers it
+    // (#712 R1-02).
+    if !arcen_session::auth_throttle::account_name_admissible(&response.username) {
         return None;
     }
     Some((&response.username, &response.credential))
@@ -2991,13 +3353,15 @@ fn credentials_from(response: &arcen_protocol::messages::AuthResponse) -> Option
 #[allow(clippy::too_many_arguments)]
 async fn authenticate(
     socket: &mut PierSocket,
-    capabilities: &AdvertisedCapabilities,
+    offer: &mut Offer<'_>,
     multi_monitor_v1: Option<arcen_protocol::messages::AuthMultiMonitorOfferMsg>,
     serving_uid: Option<u32>,
     account_switch_relay: bool,
     peer: Option<std::net::IpAddr>,
     admission: Option<&std::sync::Arc<arcen_session::session_admission::SessionAdmissionRuntime>>,
     relay_carrier: Option<u64>,
+    service_check: Option<u64>,
+    users_desk_privacy: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPolicy>,
 ) -> Result<
     (
         String,
@@ -3020,18 +3384,32 @@ async fn authenticate(
 
     let request = AuthRequest {
         msg_type: AUTH_REQUEST.to_owned(),
-        auth_methods: vec!["pam".to_owned()],
+        auth_methods: arcen_protocol::auth::offered_sign_in_methods(),
         challenge: String::new(),
         salt: String::new(),
         auth_mode: Some("pam".to_owned()),
         disclaimer: None,
+        sign_in_disclaimer: None,
         multi_monitor_v1,
     };
     let request = serde_json::to_string(&request)
         .map_err(|error| HandshakeError::Transport(format!("encode auth_request: {error}")))?;
-    net::send_json(socket, request)
-        .await
-        .map_err(HandshakeError::Transport)?;
+    // A Deck that left while the session was offered makes the service
+    // close the relayed stream, so the prompt can fail to send (a broken
+    // pipe). As with `server_hello` ([`exchange_hellos`]), one bounded read
+    // tells a departure, which the service records, from a broken stream.
+    if let Err(error) = net::send_json(socket, request).await {
+        return Err(
+            if tokio::time::timeout(DEPARTURE_READ, read_departure(socket))
+                .await
+                .unwrap_or(false)
+            {
+                HandshakeError::PeerClosed
+            } else {
+                HandshakeError::Transport(error)
+            },
+        );
+    }
 
     // The reply carries the password: wipe the frame once parsed.
     let reply = tokio::time::timeout(AUTH_TIMEOUT, net::receive_json(socket))
@@ -3041,26 +3419,18 @@ async fn authenticate(
         .map(Zeroizing::new)
         .ok_or(HandshakeError::PeerClosed)?;
 
-    let mut response: AuthResponse = serde_json::from_str(&reply).map_err(|_| {
-        let kind = serde_json::from_str::<serde_json::Value>(&reply)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "unparseable".to_owned());
-        HandshakeError::UnexpectedMessage(kind)
-    })?;
-    if response.msg_type != arcen_protocol::messages::AUTH_RESPONSE {
-        return Err(HandshakeError::UnexpectedMessage(std::mem::take(
-            &mut response.msg_type,
-        )));
-    }
+    // Another message is a wrong frame; a reply that is not even a message,
+    // or an answer that cannot be read, is malformed (the shared reader,
+    // which reads the type before the answer).
+    let mut response: AuthResponse =
+        arcen_protocol::messages::read_auth_response(&reply).map_err(refused_auth_reply)?;
 
-    let outcome = match credentials_from(&response) {
-        Some((username, credential)) => match AUTH_THROTTLE.begin(peer, username) {
+    let outcome = match (service_check, credentials_from(&response)) {
+        // The service proved the password: the credential was not relayed,
+        // and only a grant answering this agent's own challenge admits the
+        // sign-in (#712 R5-03).
+        (Some(connection), _) => granted_sign_in(socket, connection, serving_uid).await,
+        (None, Some((username, credential))) => match AUTH_THROTTLE.begin(peer, username) {
             Err(refusal) => {
                 tracing::warn!(
                     target: arcen_telemetry::names::target::AUTH,
@@ -3086,11 +3456,11 @@ async fn authenticate(
                     );
                     Err(crate::auth::AuthFailure::PolicyUnavailable)
                 });
-                attempt.finish(throttle_outcome(&checked));
+                attempt.finish(crate::auth::throttle_outcome(&checked));
                 checked
             }
         },
-        None => Err(crate::auth::AuthFailure::InvalidCredentials),
+        (None, None) => Err(crate::auth::AuthFailure::InvalidCredentials),
     };
     // Another account proved its password and its Deck can confirm a change
     // of account: the service decides (`crate::handover`), not this agent,
@@ -3112,12 +3482,31 @@ async fn authenticate(
     }
     let outcome =
         outcome.and_then(|authenticated| admit_serving_account(authenticated, serving_uid));
+    // The displays, read now if they were asleep before the sign-in: only a
+    // proven account wakes them (#712 R5-24).
+    if outcome.is_ok() {
+        if let Err(error) = offer.resolve().await {
+            let result = serde_json::to_string(&AuthResult::session_setup_refused(
+                "this Mac has no display it can serve",
+            ))
+            .map_err(|error| HandshakeError::Transport(format!("encode auth_result: {error}")))?;
+            net::send_json(socket, result)
+                .await
+                .map_err(HandshakeError::Transport)?;
+            return Err(error);
+        }
+    }
+    // Read whenever the account is proved (above); only a proved sign-in
+    // uses them below.
+    let capabilities = offer.ready_or_unread();
+    let unread = || HandshakeError::NoDisplays("the displays were not read".to_owned());
     // The video request, only once the account is proved and before the Deck
     // is answered (`arcen_session::session_setup`): a request this host cannot
     // serve is refused with its reason, is not a failed sign-in, and takes no
     // session slot.
     let outcome = match outcome {
         Ok(authenticated) => {
+            let capabilities = capabilities.ok_or_else(unread)?;
             match admit_initial_video(
                 response.initial_video.as_ref(),
                 response.display_refresh_hz(),
@@ -3175,17 +3564,31 @@ async fn authenticate(
     // cannot build is refused with its reason (`multi_monitor_refused`), not
     // closed without a word after "authenticated".
     // Read once the account is proved, before any display is made.
-    let lock_screen = outcome.is_ok() && serves_lock_screen(serving_uid);
+    let lock_screen = outcome.is_ok() && serves_lock_screen(serving_uid).await;
     let outcome = match outcome {
         Ok((authenticated, admission, video)) => match if lock_screen {
+            let capabilities = capabilities.ok_or_else(unread)?;
             admit_lock_screen_monitor(capabilities, response.multi_monitor_v1.as_ref(), &video)
         } else {
-            admit_multi_monitor(
-                capabilities,
+            // The desk around Match My Layout's displays, by the shared rule
+            // (#843): the Deck's primary main, the desk's displays mirroring it.
+            let desk = arcen_session::console_session::attached_desk::DeskDisplays::for_attachment(
+                true,
+                desk_privacy_plan(
+                    users_desk_privacy,
+                    arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
+                        response.desk_privacy_request.as_deref(),
+                    ),
+                ),
+            );
+            admit_multi_monitor_off_runtime(
+                capabilities.ok_or_else(unread)?,
                 response.initial_video.as_ref(),
                 response.multi_monitor_v1.as_ref(),
                 &video,
+                desk,
             )
+            .await
         } {
             Ok(multi_monitor) => Ok((authenticated, admission, video, multi_monitor)),
             Err(detail) => {
@@ -3238,7 +3641,7 @@ async fn authenticate(
             authenticated.user,
             response.initial_video.take(),
             response.multi_monitor_v1.take(),
-            RequestedDesktop::from_auth(response.screen_width, response.screen_height),
+            requested_desktop_from_auth(response.screen_width, response.screen_height),
             response
                 .monitors
                 .iter()
@@ -3262,10 +3665,55 @@ async fn authenticate(
     }
 }
 
+/// What a sign-in reply that did not parse as an `AuthResponse` was: another
+/// message, or an answer that cannot be read. Only its type is read (the
+/// shared `auth_response_is_another_message`), so no JSON tree of a reply
+/// that may carry the password is built, as on the Windows and Linux Piers.
+fn refused_auth_reply(refusal: arcen_protocol::messages::AuthResponseRefusal) -> HandshakeError {
+    match refusal {
+        arcen_protocol::messages::AuthResponseRefusal::AnotherMessage => {
+            HandshakeError::WrongAuthFrame
+        }
+        arcen_protocol::messages::AuthResponseRefusal::Malformed(_) => {
+            HandshakeError::MalformedAuthResponse
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unparsed_sign_in_reply_is_classified_by_its_type_alone() {
+        let monitor = serde_json::json!({
+            "id": 1, "x": 0, "y": 0, "width_px": 1920, "height_px": 1080,
+            "scale": 1.0, "refresh_hz": 60, "is_primary": false, "name": "display",
+        });
+        let too_many = serde_json::json!({
+            "type": "auth_response", "method": "pam", "username": "artist",
+            "credential": "hunter2", "screen_width": 1920, "screen_height": 1080,
+            "monitors": vec![monitor; arcen_protocol::messages::MAX_AUTH_RESPONSE_MONITORS + 1],
+        })
+        .to_string();
+        assert!(serde_json::from_str::<arcen_protocol::messages::AuthResponse>(&too_many).is_err());
+        let refused = |reply: &str| {
+            refused_auth_reply(arcen_protocol::messages::read_auth_response(reply).unwrap_err())
+        };
+        assert!(matches!(
+            refused(&too_many),
+            HandshakeError::MalformedAuthResponse
+        ));
+        assert!(matches!(
+            refused(r#"{"type":"client_hello","credential":"hunter2"}"#),
+            HandshakeError::WrongAuthFrame
+        ));
+        assert!(matches!(
+            refused("hunter2 is not json"),
+            HandshakeError::MalformedAuthResponse
+        ));
+    }
 
     /// A framed session socket and the relay's end of it.
     async fn relayed_pair() -> (
@@ -3545,6 +3993,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_lock_screen_serves_the_fresh_inventorys_main_not_the_offers() {
+        let display = |display_id| crate::displays::DisplaySnapshot {
+            display_id,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            origin_x: 0.0,
+            origin_y: 0.0,
+        };
+        // Read before the prompt: the departing Deck's panel is main.
+        let offered = current_main_display(vec![display(7), display(1)]).unwrap();
+        assert_eq!(offered.display_id, 7);
+        // Read after the slot: that panel is gone and the desk's display is main.
+        let fresh = current_main_display(vec![display(1)]).unwrap();
+        assert_eq!(fresh.display_id, 1);
+    }
+
     fn capabilities() -> AdvertisedCapabilities {
         AdvertisedCapabilities {
             display_id: 1,
@@ -3578,6 +4043,7 @@ mod tests {
             multi_monitor_v1: None,
             text_input: false,
             native_tablet: Err(crate::bridged_tablet::NOT_BUILT.to_owned()),
+            virtual_hid: Err(crate::bridged_tablet::NOT_BUILT.to_owned()),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
             desk_privacy: None,
         }
@@ -4592,6 +5058,88 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_native_tablet_is_not_offered_and_a_forwarded_tablet_hears_why() {
+        use arcen_protocol::messages::InputCapabilityAvailability::{Available, Unavailable};
+        use arcen_protocol::messages::{
+            ClientHelloMsg, CursorMode, TabletModeCapabilitiesMsg, TabletModeMsg, UsbHardDeviceMsg,
+            UsbHidReportDescriptorMsg,
+        };
+        use arcen_session::pier_config::NativeTabletSetting;
+        let policy = SessionPolicy {
+            native_tablet: native_tablet_policy(Some(NativeTabletSetting::Disabled)),
+            ..SessionPolicy::default()
+        };
+        let reason = policy
+            .native_tablet
+            .disabled_reason()
+            .expect("disabled has a reason");
+        // This Mac could create virtual HID devices; the administrator said no.
+        let offer = native_tablet_offer(&policy, &Ok(()));
+        assert_eq!(offer, Err(reason.to_owned()));
+        let offered = AdvertisedCapabilities {
+            native_tablet: offer.clone(),
+            virtual_hid: Ok(()),
+            ..capabilities()
+        };
+        let hello = serde_json::from_str::<arcen_protocol::messages::ServerHelloMsg>(
+            &server_hello_json(&offered, "alice"),
+        )
+        .expect("parse");
+        assert!(!hello.usb_hard_v1);
+        assert_eq!(
+            hello.tablet_mode_capabilities.usb_tablet_bridge,
+            Unavailable
+        );
+        assert_eq!(hello.tablet_mode_capabilities.local_termination, Available);
+        // Device forwarding is its own switch (`usb.hid_devices`).
+        assert!(forwarding_offered(&offered));
+
+        let intuos5 = UsbHardDeviceMsg {
+            vendor_id: 0x056a,
+            product_id: 0x0317,
+            bcd_device: 0x0100,
+            device_class: 0,
+            speed: arcen_usb_bridge::UsbSpeed::Full,
+            hid_report_descriptors: (0..3)
+                .map(|interface| {
+                    UsbHidReportDescriptorMsg::new(
+                        interface,
+                        arcen_usb_bridge::WacomIntuos5::report_descriptor(interface)
+                            .expect("fixture"),
+                    )
+                })
+                .collect(),
+            serial_number: None,
+        };
+        let client = ClientHelloMsg {
+            usb_hard_v1: true,
+            usb_hard_device: Some(intuos5),
+            tablet_mode_requested: TabletModeMsg::UsbTabletBridge,
+            tablet_mode_capabilities: TabletModeCapabilitiesMsg {
+                local_termination: Available,
+                usb_tablet_bridge: Available,
+                disabled_mouse_compat: Available,
+            },
+            ..ClientHelloMsg::default()
+        };
+        let results = negotiate_input_modes(CursorMode::Local, Some(&client), &offer, false);
+        assert!(results.native_tablet.is_none());
+        assert!(!results.tablet.accepted);
+        assert_ne!(results.tablet.active, TabletModeMsg::UsbTabletBridge);
+        assert!(
+            results.tablet.reason.as_str().contains(reason),
+            "{}",
+            results.tablet.reason.as_str()
+        );
+
+        // Absent, the macOS default: on wherever virtual HID is.
+        let default = SessionPolicy::default();
+        assert_eq!(native_tablet_offer(&default, &Ok(())), Ok(()));
+        let no_hid = Err(crate::bridged_tablet::NO_PROGRAM.to_owned());
+        assert_eq!(native_tablet_offer(&default, &no_hid), no_hid);
+    }
+
+    #[test]
     fn host_pointer_positions_are_reported_only_for_a_pen_this_host_reads() {
         use arcen_protocol::messages::{
             ClientHelloMsg, CursorMode, TabletModeCapabilitiesMsg, TabletModeMsg, UsbHardDeviceMsg,
@@ -4959,18 +5507,158 @@ mod tests {
             serde_json::from_str::<AuthResult>(&result).expect("auth_result parses")
         };
         let capabilities = capabilities();
+        let mut offer = Offer::Ready(Box::new(capabilities.clone()));
         let pier_side = authenticate(
+            &mut pier, &mut offer, None, None, false, None, None, None, None, None,
+        );
+        let (result, outcome) = tokio::join!(deck_side, pier_side);
+        (result, outcome.map(|_| ()))
+    }
+
+    /// A Mac whose displays are asleep still asks for the password, and a
+    /// sign-in that is not proved never wakes or reads them: nothing on the
+    /// desk changes for a connection that gave no valid password (#712
+    /// R5-24).
+    #[tokio::test]
+    async fn sleeping_displays_are_woken_only_for_a_proven_account() {
+        use arcen_protocol::messages::{AUTH_REQUEST, AuthResponse, AuthResult};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+        let _turn = SIGN_IN_TESTS.lock().await;
+        let (pier_end, deck_end) = tokio::net::UnixStream::pair().expect("socket pair");
+        let mut pier = net::framed(net::PierStream::Relayed(pier_end)).await;
+        let mut deck =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(deck_end, Role::Client, None).await;
+        let deck_side = async {
+            let Message::Text(request) = deck.next().await.expect("prompt").expect("frame") else {
+                panic!("the prompt is text");
+            };
+            assert!(request.contains(AUTH_REQUEST));
+            deck.send(Message::Text(
+                serde_json::to_string(&AuthResponse::pam("arcen-no-such-account-r5-24", "wrong"))
+                    .expect("encode"),
+            ))
+            .await
+            .expect("send auth_response");
+            let Message::Text(result) = deck.next().await.expect("auth_result").expect("frame")
+            else {
+                panic!("auth_result is text");
+            };
+            serde_json::from_str::<AuthResult>(&result).expect("auth_result parses")
+        };
+        let policy = SessionPolicy::default();
+        let mut offer = Offer::AfterSignIn(&policy);
+        let pier_side = authenticate(
+            &mut pier, &mut offer, None, None, false, None, None, None, None, None,
+        );
+        let (result, outcome) = tokio::join!(deck_side, pier_side);
+        assert!(!result.success);
+        assert!(outcome.is_err());
+        assert!(
+            matches!(offer, Offer::AfterSignIn(_)),
+            "a sign-in that was not proved never woke or read the displays"
+        );
+    }
+
+    /// A Deck that left before the prompt reached it is a departure (which
+    /// the service records), never a transport failure the agent logs too.
+    #[tokio::test]
+    async fn a_deck_gone_before_the_prompt_is_a_departure_not_a_transport_failure() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let _turn = SIGN_IN_TESTS.lock().await;
+        // The relay releases held input and closes the agent's stream at
+        // once; the prompt's send then fails, and the close is read back.
+        let (mut pier, mut relay) = relayed_pair().await;
+        relay
+            .send(Message::Text(
+                r#"{"type":"key_reset_modifiers","reason":"input_lane_recovery"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        relay.close(None).await.unwrap();
+        drop(relay);
+        let capabilities = capabilities();
+        let outcome = authenticate(
             &mut pier,
-            &capabilities,
+            &mut Offer::Ready(Box::new(capabilities.clone())),
             None,
             None,
             false,
             None,
             None,
             None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(HandshakeError::PeerClosed)),
+            "{:?}",
+            outcome.map(|_| ())
         );
-        let (result, outcome) = tokio::join!(deck_side, pier_side);
-        (result, outcome.map(|_| ()))
+
+        // A stream that broke without the relay's close stays a transport
+        // failure.
+        let (mut pier, relay) = relayed_pair().await;
+        drop(relay);
+        let outcome = authenticate(
+            &mut pier,
+            &mut Offer::Ready(Box::new(capabilities.clone())),
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(HandshakeError::Transport(_))),
+            "{:?}",
+            outcome.map(|_| ())
+        );
+    }
+
+    /// What a Deck sends instead of its sign-in answer is classified, never
+    /// kept: another message is a wrong frame, anything unreadable is
+    /// malformed, and neither echoes what was sent.
+    #[tokio::test]
+    async fn a_wrong_or_unreadable_sign_in_answer_is_named_and_not_echoed() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let _turn = SIGN_IN_TESTS.lock().await;
+        for (sent, expected) in [
+            (
+                r#"{"type":"key_event","password":"hunter2"}"#,
+                "the client sent another message instead of its sign-in answer",
+            ),
+            (
+                "hunter2 is not json",
+                "the client's sign-in answer could not be read",
+            ),
+            (
+                r#"{"type":"auth_response","username":7}"#,
+                "the client's sign-in answer could not be read",
+            ),
+        ] {
+            let (mut pier, mut deck) = relayed_pair().await;
+            let deck_side = async {
+                let _request = deck.next().await.expect("auth_request").expect("frame");
+                deck.send(Message::Text(sent.into())).await.expect("send");
+            };
+            let capabilities = capabilities();
+            let mut offer = Offer::Ready(Box::new(capabilities.clone()));
+            let pier_side = authenticate(
+                &mut pier, &mut offer, None, None, false, None, None, None, None, None,
+            );
+            let ((), outcome) = tokio::join!(deck_side, pier_side);
+            let error = outcome.map(|_| ()).expect_err("refused");
+            assert_eq!(error.to_string(), expected);
+            assert!(!format!("{error:?}").contains("hunter2"));
+        }
     }
 
     #[tokio::test]
@@ -5001,15 +5689,9 @@ mod tests {
         };
         // This host offered no multi-monitor support at all.
         let capabilities = capabilities();
+        let mut offer = Offer::Ready(Box::new(capabilities.clone()));
         let pier_side = authenticate(
-            &mut pier,
-            &capabilities,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
+            &mut pier, &mut offer, None, None, false, None, None, None, None, None,
         );
         let (result, outcome) = tokio::join!(deck_side, pier_side);
         assert!(!result.success);
@@ -5124,9 +5806,51 @@ mod tests {
         );
     }
 
+    /// A lock reading that fails is asked again before the attachment is
+    /// decided, and one that never succeeds makes no display: the session
+    /// may be locked (#712 R5-23).
+    #[tokio::test]
+    async fn an_unreadable_lock_state_is_asked_again_and_then_makes_no_display() {
+        use arcen_session::console_session::lock_screen_sign_in::{
+            LOCK_READING_ATTEMPTS, serves_lock_screen,
+        };
+        let mut readings = vec![Some(false), None].into_iter();
+        let mut asked = 0;
+        let locked = read_lock_state(|| {
+            asked += 1;
+            readings.next_back().flatten()
+        })
+        .await;
+        assert_eq!((locked, asked), (Some(false), 2));
+        assert!(!serves_lock_screen(true, locked));
+
+        let mut asked = 0;
+        let locked = read_lock_state(|| {
+            asked += 1;
+            None
+        })
+        .await;
+        assert_eq!(locked, None);
+        assert_eq!(asked, u32::from(LOCK_READING_ATTEMPTS));
+        assert!(serves_lock_screen(true, locked));
+    }
+
     #[test]
     fn an_empty_username_is_refused_before_reaching_pam() {
         let response = arcen_protocol::messages::AuthResponse::pam("", "s3cr3t");
+        assert!(credentials_from(&response).is_none());
+    }
+
+    /// A name longer than any account's is refused before the throttle
+    /// remembers it or PAM sees it; the longest admissible name is read
+    /// (#712 R1-02).
+    #[test]
+    fn an_account_name_past_the_shared_limit_is_refused_before_the_throttle() {
+        let limit = arcen_session::auth_throttle::MAX_ACCOUNT_NAME_BYTES;
+        let longest = "a".repeat(limit);
+        let response = arcen_protocol::messages::AuthResponse::pam(&longest, "s3cr3t");
+        assert!(credentials_from(&response).is_some());
+        let response = arcen_protocol::messages::AuthResponse::pam("a".repeat(limit + 1), "s3cr3t");
         assert!(credentials_from(&response).is_none());
     }
 
@@ -5184,21 +5908,18 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod requested_desktop_tests {
-    use super::{MAX_REQUESTED_EDGE, RequestedDesktop};
+    use super::{MAX_REQUESTED_EDGE, RequestedDesktop, requested_desktop_from_auth};
 
     #[test]
     fn a_named_size_is_what_gets_captured() {
-        let requested = RequestedDesktop::from_auth(1920, 1080);
+        let requested = requested_desktop_from_auth(1920, 1080);
         assert_eq!(
             requested,
-            RequestedDesktop::Exact {
-                width: 1920,
-                height: 1080
-            }
+            RequestedDesktop::Exact(arcen_media::PhysicalSize::new(1920, 1080).expect("size"))
         );
         // 3600x2338 reduced to fit inside 1920x1080 keeps the desktop's shape,
         // so it is not 1920x1080: that would stretch a 1.54:1 desktop to 1.78:1.
-        let (width, height) = requested.resolve(3600, 2338);
+        let (width, height) = requested.fit_capture((3600, 2338));
         assert!(width <= 1920 && height <= 1080);
         let host_aspect = 3600.0 / 2338.0;
         assert!((f64::from(width) / f64::from(height) - host_aspect).abs() < 0.01);
@@ -5207,7 +5928,7 @@ mod requested_desktop_tests {
     #[test]
     fn a_request_smaller_than_the_desktop_reduces_it_faithfully() {
         assert_eq!(
-            RequestedDesktop::from_auth(960, 540).resolve(1920, 1080),
+            requested_desktop_from_auth(960, 540).fit_capture((1920, 1080)),
             (960, 540)
         );
     }
@@ -5220,7 +5941,7 @@ mod requested_desktop_tests {
         // below. Pointer coordinates are normalised against the picture and
         // know nothing about the bars, so every click landed short, by more
         // the further it was from the centre.
-        let (width, height) = RequestedDesktop::from_auth(1800, 1130).resolve(1920, 1080);
+        let (width, height) = requested_desktop_from_auth(1800, 1130).fit_capture((1920, 1080));
         let host_aspect = 1920.0 / 1080.0;
         let got_aspect = f64::from(width) / f64::from(height);
         assert!(
@@ -5238,7 +5959,7 @@ mod requested_desktop_tests {
         // A desktop has the detail it has. 2560x1440 of a 1080p desktop is
         // 1.8x the pixels for exactly the same picture.
         assert_eq!(
-            RequestedDesktop::from_auth(2560, 1440).resolve(1920, 1080),
+            requested_desktop_from_auth(2560, 1440).fit_capture((1920, 1080)),
             (1920, 1080)
         );
     }
@@ -5246,7 +5967,7 @@ mod requested_desktop_tests {
     #[test]
     fn captured_edges_are_even_for_chroma_siting() {
         for (rw, rh) in [(999_u32, 563_u32), (1501, 845), (777, 439)] {
-            let (width, height) = RequestedDesktop::from_auth(rw, rh).resolve(1920, 1080);
+            let (width, height) = requested_desktop_from_auth(rw, rh).fit_capture((1920, 1080));
             assert_eq!(width % 2, 0, "{width} is odd");
             assert_eq!(height % 2, 0, "{height} is odd");
         }
@@ -5255,7 +5976,7 @@ mod requested_desktop_tests {
     #[test]
     fn a_host_with_no_desktop_is_not_divided_by() {
         assert_eq!(
-            RequestedDesktop::from_auth(1920, 1080).resolve(0, 0),
+            requested_desktop_from_auth(1920, 1080).fit_capture((0, 0)),
             (0, 0)
         );
     }
@@ -5265,15 +5986,15 @@ mod requested_desktop_tests {
         // Zero means the Deck did not enumerate its display, which is not the
         // same as asking for a zero-sized desktop.
         assert_eq!(
-            RequestedDesktop::from_auth(0, 1080),
+            requested_desktop_from_auth(0, 1080),
             RequestedDesktop::HostChoice
         );
         assert_eq!(
-            RequestedDesktop::from_auth(1920, 0),
+            requested_desktop_from_auth(1920, 0),
             RequestedDesktop::HostChoice
         );
         assert_eq!(
-            RequestedDesktop::from_auth(0, 0).resolve(3600, 2338),
+            requested_desktop_from_auth(0, 0).fit_capture((3600, 2338)),
             (3600, 2338)
         );
     }
@@ -5283,11 +6004,11 @@ mod requested_desktop_tests {
         // Clamping would serve something other than what was asked for without
         // saying so, which is the behaviour this type exists to end.
         assert_eq!(
-            RequestedDesktop::from_auth(MAX_REQUESTED_EDGE + 1, 1080),
+            requested_desktop_from_auth(MAX_REQUESTED_EDGE + 1, 1080),
             RequestedDesktop::HostChoice
         );
         assert_eq!(
-            RequestedDesktop::from_auth(1920, u32::MAX),
+            requested_desktop_from_auth(1920, u32::MAX),
             RequestedDesktop::HostChoice
         );
     }
@@ -5295,11 +6016,11 @@ mod requested_desktop_tests {
     #[test]
     fn the_largest_accepted_request_is_still_accepted() {
         assert_eq!(
-            RequestedDesktop::from_auth(MAX_REQUESTED_EDGE, MAX_REQUESTED_EDGE),
-            RequestedDesktop::Exact {
-                width: MAX_REQUESTED_EDGE,
-                height: MAX_REQUESTED_EDGE
-            }
+            requested_desktop_from_auth(MAX_REQUESTED_EDGE, MAX_REQUESTED_EDGE),
+            RequestedDesktop::Exact(
+                arcen_media::PhysicalSize::new(MAX_REQUESTED_EDGE, MAX_REQUESTED_EDGE)
+                    .expect("size")
+            )
         );
     }
 
@@ -5311,7 +6032,7 @@ mod requested_desktop_tests {
         // 1920x1080, letterboxed on the Deck.
         assert!(!host_display_serves((1920, 1200), (2560, 1440), true));
         assert_eq!(
-            RequestedDesktop::from_auth(1920, 1200).resolve(2560, 1440),
+            requested_desktop_from_auth(1920, 1200).fit_capture((2560, 1440)),
             (1920, 1080)
         );
         // A smaller size of the same shape gets its own display too.
@@ -5330,7 +6051,7 @@ mod requested_desktop_tests {
         // the requested size is arranged.
         assert!(!host_display_serves((3600, 2338), (1800, 1169), true));
         assert_eq!(
-            RequestedDesktop::from_auth(3600, 2338).resolve(1800, 1169),
+            requested_desktop_from_auth(3600, 2338).fit_capture((1800, 1169)),
             (1800, 1168)
         );
         // Asked for exactly the looks-like size: served as it is.

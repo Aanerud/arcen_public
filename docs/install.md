@@ -156,11 +156,24 @@ installer:
 
 It removes the service, the binaries, the credential provider registration, the
 event source and the installer's firewall rule. `--purge` first saves
-`pier.json` as `C:\ProgramData\arcen-pier.json.purged-<epoch>`. It leaves the
-Windows Deck's USB component alone: `C:\ProgramData\Arcen\USB` (and the
-directory itself) stays while that component is installed. If it reports
-that the credential provider is still loaded by the sign-in screen, reboot and
-confirm the directory is gone.
+`pier.json` as `C:\ProgramData\arcen-pier.json.purged-<epoch>`, then deletes
+only the files and folders the Pier and its installer create there; from
+`logs`, `Support`, `disclaimers`, `recovery` and `rollback` it takes only the
+Pier's own files. The directory is held open from its first check, before
+anything is stopped, until the purge ends. Anything
+else, such as the Windows Deck's USB component in `C:\ProgramData\Arcen\USB`,
+stays, and so does each folder while it holds anything. A `--programdata`
+that is a drive root, `C:\ProgramData` itself, a folder neither named
+`Arcen` nor holding `pier.json` or `pier-administration.md`, or a path through a
+junction or link is refused before anything is removed. Uninstall also refuses,
+before it stops anything, a service under the Pier's name that does not start
+`<prefix>\arcen-pier.exe` (with `--purge`, or that reads another configuration
+than `<programdata>\pier.json`, its default `C:\ProgramData\Arcen\pier.json`
+when it names none): pass the `--prefix` and `--programdata` that Pier was
+installed with. If it reports that the credential provider is still loaded by
+the sign-in screen, reboot and rerun the same command; in a folder not named
+`Arcen` it keeps `pier-administration.md` until then so the rerun still
+recognises it.
 
 **macOS Pier** — the uninstaller ships inside the app, so it cannot go missing:
 

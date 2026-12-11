@@ -63,6 +63,78 @@ pub fn exact_status_line(
     }
 }
 
+/// Frames a Deck presented per second over the same window: the ones the
+/// presenter confirmed, and the ones submitted to it (an estimate for a
+/// presenter that confirms nothing).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PresentRates {
+    /// Frames the presenter confirmed on screen.
+    pub confirmed: f64,
+    /// Frames submitted to the presenter.
+    pub submitted_estimate: f64,
+}
+
+impl PresentRates {
+    /// The rate the statistics show: confirmed frames when there are any,
+    /// else the submitted estimate, else zero. The two are never summed.
+    #[must_use]
+    pub fn shown(self) -> f64 {
+        if self.confirmed > 0.0 {
+            self.confirmed
+        } else if self.submitted_estimate > 0.0 {
+            self.submitted_estimate
+        } else {
+            0.0
+        }
+    }
+}
+
+/// What a Deck knows when it shows Stream Statistics (#633 A): a small
+/// snapshot, never the app, a lock guard or a frame history. Each value is
+/// the Deck's own evidence; nothing here is requested-as-served.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamStatsFacts<'a> {
+    /// What the presenter showed.
+    pub rates: PresentRates,
+    /// The Pier's latest path measurement.
+    pub path: Option<&'a arcen_protocol::messages::PathQualityMsg>,
+    /// The stream's frame-rate ceiling; zero when not known.
+    pub max_fps: u32,
+    /// The colour axes the Pier says it serves.
+    pub axes: Option<&'a arcen_media::colour_check::ColourAxes>,
+    /// The served pipeline's wire token (`auto`, `grading`, …).
+    pub pipeline_token: Option<&'a str>,
+    /// The serving encoder backend's wire token.
+    pub encoder_token: Option<&'a str>,
+    /// The Exact still image line ([`exact_status_line`]).
+    pub exact: &'a str,
+}
+
+/// Stream Statistics' rows: the three shared base rows
+/// (`arcen_media::stats_overlay`) from `facts`, then each Deck's own
+/// supplemental rows in the order it gives them, skipping the ones it has
+/// nothing for. Rendering and frame accounting stay with the Deck.
+#[must_use]
+pub fn stream_stats_rows(
+    facts: StreamStatsFacts<'_>,
+    supplemental: impl IntoIterator<Item = Option<String>>,
+) -> Vec<String> {
+    let mut rows = arcen_media::stats_overlay::stats_overlay_lines(
+        &arcen_media::stats_overlay::StatsOverlayInputs {
+            path: facts.path,
+            presented_fps: facts.rates.shown(),
+            max_fps: facts.max_fps,
+            axes: facts.axes,
+            pipeline: facts.pipeline_token.map(stream_pipeline_label),
+            refine: Some(facts.exact),
+            encoder: facts.encoder_token,
+        },
+    )
+    .to_vec();
+    rows.extend(supplemental.into_iter().flatten());
+    rows
+}
+
 /// The compact statistics box (P2-4), bottom left of the picture.
 pub fn paint_stream_stats(ui: &egui::Ui, image_rect: egui::Rect, lines: &[String]) {
     let text = lines.join("\n");
@@ -767,6 +839,61 @@ pub fn paint_tablet_monitor_panel(ui: &egui::Ui, rect: egui::Rect, facts: &Table
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shown rate is the confirmed one, else the submitted estimate,
+    /// never their sum, and zero without either.
+    #[test]
+    fn the_shown_rate_prefers_confirmed_presents() {
+        let rates = |confirmed, submitted_estimate| PresentRates {
+            confirmed,
+            submitted_estimate,
+        };
+        assert!((rates(59.5, 60.0).shown() - 59.5).abs() < f64::EPSILON);
+        assert!((rates(0.0, 58.0).shown() - 58.0).abs() < f64::EPSILON);
+        assert!(rates(0.0, 0.0).shown().abs() < f64::EPSILON);
+    }
+
+    /// The base rows come from the shared overlay with the token mapped to
+    /// its label; the Deck's rows follow in its order, empty ones skipped.
+    #[test]
+    fn stream_stats_rows_are_the_base_rows_then_the_decks_own() {
+        let facts = StreamStatsFacts {
+            rates: PresentRates {
+                confirmed: 0.0,
+                submitted_estimate: 30.0,
+            },
+            path: None,
+            max_fps: 0,
+            axes: None,
+            pipeline_token: Some("grading"),
+            encoder_token: None,
+            exact: "Exact: off (Deck setting)",
+        };
+        let rows = stream_stats_rows(
+            facts,
+            [
+                Some("Decoder: refused".to_owned()),
+                None,
+                Some("Layout: kept".to_owned()),
+            ],
+        );
+        let base = arcen_media::stats_overlay::stats_overlay_lines(
+            &arcen_media::stats_overlay::StatsOverlayInputs {
+                path: None,
+                presented_fps: 30.0,
+                max_fps: 0,
+                axes: None,
+                pipeline: Some("Grading"),
+                refine: Some("Exact: off (Deck setting)"),
+                encoder: None,
+            },
+        );
+        assert_eq!(rows[..3], base);
+        assert!(rows[0].contains("path not reported"), "{rows:?}");
+        assert!(rows[1].contains("30.0 fps"), "{rows:?}");
+        assert!(rows[1].contains("Grading"), "{rows:?}");
+        assert_eq!(rows[3..], ["Decoder: refused", "Layout: kept"]);
+    }
     use arcen_protocol::messages::{ServerHelloMsg, StreamRateMsg};
 
     /// The badge's box and the one text shape `paint_truth_badge` painted on

@@ -18,15 +18,16 @@
 
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use arcen_keel::BgraFrame;
 
 use super::pipeline::{PipelineId, pipeline_contract};
 use super::{
-    ColorTransform, ConversionError, EncodedAccessUnit, FrameLayoutError, I420Frame, I420FrameMut,
-    KeyframePolicy, MAX_SOFTWARE_H264_FPS, MAX_SOFTWARE_H264_THREADS, SoftwareH264Config,
-    SoftwareH264Content, SoftwareH264Encoder, SoftwareH264Error, SoftwareH264Threading,
-    StageDamage, convert_bgra_to_i420_rows_parallel,
+    ColorTransform, ConversionError, ConversionPool, EncodedAccessUnit, FrameLayoutError,
+    I420Frame, I420FrameMut, KeyframePolicy, MAX_SOFTWARE_H264_FPS, MAX_SOFTWARE_H264_THREADS,
+    SoftwareH264Config, SoftwareH264Content, SoftwareH264Encoder, SoftwareH264Error,
+    SoftwareH264Threading, StageDamage, convert_bgra_to_i420_rows_on_pool,
 };
 use crate::{
     BitDepth, ChromaSubsampling, DirtyRatio, RepresentativeFrameKind, VideoCodec,
@@ -150,8 +151,11 @@ pub struct SoftwareH264Session {
     ceiling_bps: u32,
     rate: SoftwareRate,
     max_fps: u32,
-    /// Threads BGRA to I420 conversion is spread over (the encoder's).
-    convert_workers: usize,
+    /// The BGRA to I420 conversion threads: the session's own (as many as
+    /// the encoder's), or the pool its owner lends every session it keeps.
+    convert_pool: Arc<ConversionPool>,
+    /// The dirty block rows of the frame being staged, kept between frames.
+    dirty_rows: Vec<std::ops::Range<usize>>,
 }
 
 /// The Software contract's start and ceiling bitrate for this stream.
@@ -185,6 +189,34 @@ impl SoftwareH264Session {
     /// eight-bit, an allocation failure, or a configuration `OpenH264`
     /// refuses (odd dimensions, beyond its 3840x2160 or 60 fps).
     pub fn new(config: SoftwareSessionConfig) -> Result<Self, SoftwareSessionError> {
+        let pool = Self::conversion_pool_for(config.threads);
+        Self::with_conversion_pool(config, pool)
+    }
+
+    /// A conversion pool for sessions of `threads` encoder threads, to lend
+    /// to every session an owner keeps through
+    /// [`Self::with_conversion_pool`]. A pool that cannot start costs only
+    /// speed: conversion then stays on the staging thread.
+    #[must_use]
+    pub(crate) fn conversion_pool_for(threads: u16) -> Arc<ConversionPool> {
+        Arc::new(
+            ConversionPool::new(usize::from(threads.max(1)), "i420")
+                .unwrap_or_else(|_| ConversionPool::serial()),
+        )
+    }
+
+    /// [`Self::new`], converting on `pool` instead of starting its own
+    /// threads: an owner of several sessions (the canvas encoder's
+    /// surfaces and spares) lends them all one pool. Sessions staged from
+    /// different threads at once share the pool's threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub(crate) fn with_conversion_pool(
+        config: SoftwareSessionConfig,
+        pool: Arc<ConversionPool>,
+    ) -> Result<Self, SoftwareSessionError> {
         let video = config.video;
         if video.codec != VideoCodec::H264
             || video.chroma != ChromaSubsampling::Yuv420
@@ -231,7 +263,8 @@ impl SoftwareH264Session {
             ceiling_bps,
             rate: config.rate,
             max_fps: MAX_SOFTWARE_H264_FPS,
-            convert_workers: usize::from(config.threads.max(1)),
+            convert_pool: pool,
+            dirty_rows: Vec::new(),
         })
     }
 
@@ -244,6 +277,12 @@ impl SoftwareH264Session {
             .ok()
             .and_then(|count| u16::try_from(count.get()).ok())
             .map_or(1, |count| count.clamp(1, MAX_SOFTWARE_H264_THREADS))
+    }
+
+    /// The pool this session converts on.
+    #[must_use]
+    pub(crate) const fn conversion_pool(&self) -> &Arc<ConversionPool> {
+        &self.convert_pool
     }
 
     /// The slices and worker threads `OpenH264` encodes with.
@@ -294,21 +333,45 @@ impl SoftwareH264Session {
         source: BgraFrame<'_>,
         damage: StageDamage<'_>,
     ) -> Result<(), SoftwareSessionError> {
-        let (transform, workers) = (self.transform, self.convert_workers);
         let height = self.height as usize;
         let full = 0..height;
-        let dirty: Vec<std::ops::Range<usize>>;
-        let ranges = match damage {
-            StageDamage::Clean => return Ok(()),
+        let mut dirty = std::mem::take(&mut self.dirty_rows);
+        dirty.clear();
+        let ranges: &[std::ops::Range<usize>] = match damage {
+            StageDamage::Clean => {
+                self.dirty_rows = dirty;
+                return Ok(());
+            }
             StageDamage::Full => std::slice::from_ref(&full),
             StageDamage::Rows(map) => {
-                dirty = map.dirty_block_rows().collect();
+                dirty.extend(map.dirty_block_rows());
                 &dirty
             }
         };
-        let mut destination = self.planes_mut()?;
-        convert_bgra_to_i420_rows_parallel(source, &mut destination, ranges, transform, workers)
+        let (transform, width) = (self.transform, self.width as usize);
+        let result = I420FrameMut::new(
+            self.width,
+            self.height,
+            &mut self.y,
+            width,
+            &mut self.u,
+            width / 2,
+            &mut self.v,
+            width / 2,
+        )
+        .map_err(SoftwareSessionError::Layout)
+        .and_then(|mut destination| {
+            convert_bgra_to_i420_rows_on_pool(
+                source,
+                &mut destination,
+                ranges,
+                transform,
+                &self.convert_pool,
+            )
             .map_err(SoftwareSessionError::Conversion)
+        });
+        self.dirty_rows = dirty;
+        result
     }
 
     /// Writes a representative encoder-admission picture into the retained
@@ -347,21 +410,6 @@ impl SoftwareH264Session {
         self.y.fill(coded(self.transform.luma(0, 0, 0)));
         self.u.fill(coded(self.transform.cb(0, 0, 0)));
         self.v.fill(coded(self.transform.cr(0, 0, 0)));
-    }
-
-    fn planes_mut(&mut self) -> Result<I420FrameMut<'_>, SoftwareSessionError> {
-        let width = self.width as usize;
-        I420FrameMut::new(
-            self.width,
-            self.height,
-            &mut self.y,
-            width,
-            &mut self.u,
-            width / 2,
-            &mut self.v,
-            width / 2,
-        )
-        .map_err(SoftwareSessionError::Layout)
     }
 
     /// Encodes the retained picture. `Ok(None)` is `OpenH264`'s skip.

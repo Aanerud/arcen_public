@@ -26,11 +26,11 @@ use arcen_protocol::lanes::{
 use arcen_transport::BoundedTransportPolicy;
 use arcen_transport::lanes::{LaneFailure, LaneState};
 use arcen_transport::quic::{
-    DirectQuicDialParams, LaneConnection, LaneExit, LaneRecoveryStep, LaneRuntimeConfig,
-    LaneSenderSlot, SessionLane, SessionLaneSetupError, accept_attachment, accept_direct,
-    accept_session_lanes, connect_direct, connect_session_lanes, follow_lane_exit,
-    grant_attachment, lane_transport_config_arc, recommended_transport_config_arc,
-    session_record_bytes,
+    ADMISSION_DEADLINE_CLOSE_REASON, DirectQuicDialParams, LaneConnection, LaneExit,
+    LaneRecoveryStep, LaneRuntimeConfig, LaneSenderSlot, SessionLane, SessionLaneSetupError,
+    accept_attachment, accept_direct, accept_session_lanes, connect_direct, connect_session_lanes,
+    follow_lane_exit, grant_attachment, lane_transport_config_arc,
+    recommended_transport_config_arc, session_record_bytes,
 };
 use bytes::Bytes;
 use support::{
@@ -470,6 +470,92 @@ async fn a_pre_lane_deck_reaching_a_lane_pier_is_closed_with_the_mismatch() {
         ),
         "{setup:?}"
     );
+}
+
+/// A Deck whose QUIC transport is healthy (it answers keep-alives) but
+/// that never opens its control lane. Returns the Pier's and the Deck's
+/// handles of the connection.
+async fn silent_deck(endpoints: &Endpoints) -> (quinn::Connection, quinn::Connection) {
+    let server = endpoints.server.clone();
+    let accept = tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+    let deck = timed(
+        endpoints
+            .client
+            .connect_with(
+                endpoints.client_config.clone(),
+                endpoints.address,
+                "localhost",
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    (timed(accept).await.unwrap(), deck)
+}
+
+/// Waits for the Deck to see its connection closed. A connection nothing
+/// closes stays up on keep-alives for longer than [`STEP`].
+async fn admission_close_seen_by(deck: &quinn::Connection) {
+    let close = timed(deck.closed()).await;
+    let quinn::ConnectionError::ApplicationClosed(close) = close else {
+        panic!("application close expected, got {close:?}");
+    };
+    assert_eq!(close.error_code, quinn::VarInt::from_u32(0));
+    assert_eq!(&close.reason[..], ADMISSION_DEADLINE_CLOSE_REASON);
+}
+
+#[tokio::test]
+async fn a_control_lane_timeout_closes_the_connection() {
+    let endpoints = endpoints(true, true);
+    let (pier, deck) = silent_deck(&endpoints).await;
+    let setup = timed(accept_session_lanes(
+        pier,
+        LaneRuntimeConfig::new(LaneEndpoint::Pier),
+        Duration::from_millis(200),
+    ))
+    .await;
+    assert!(
+        matches!(setup, Err(SessionLaneSetupError::Timeout)),
+        "{setup:?}"
+    );
+    admission_close_seen_by(&deck).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_control_lane_setup_closes_the_connection() {
+    let endpoints = endpoints(true, true);
+    let (pier, deck) = silent_deck(&endpoints).await;
+    let setup = accept_session_lanes(
+        pier,
+        LaneRuntimeConfig::new(LaneEndpoint::Pier),
+        Duration::from_secs(60),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), setup)
+            .await
+            .is_err()
+    );
+    admission_close_seen_by(&deck).await;
+}
+
+#[tokio::test]
+async fn dropping_the_piers_lanes_closes_the_connection() {
+    let Session {
+        _endpoints,
+        pier,
+        deck,
+        pier_control,
+        deck_control,
+    } = session().await;
+    drop((pier, pier_control));
+    // Nothing on the Pier holds the connection once its lanes are gone,
+    // the send-window follower included, so QUIC closes it.
+    let close = timed(deck.connection().closed()).await;
+    assert!(
+        matches!(close, quinn::ConnectionError::ApplicationClosed(_)),
+        "{close:?}"
+    );
+    drop(deck_control);
 }
 
 #[tokio::test]

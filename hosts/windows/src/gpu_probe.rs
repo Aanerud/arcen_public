@@ -317,6 +317,11 @@ pub enum ProbeDepth {
     /// Everything: a D3D11 device per adapter, display modes, Media
     /// Foundation encoders, the firmware fingerprint.
     Full,
+    /// What the output inventory plans with (a D3D11 device per adapter,
+    /// display modes, the CCD topology), without enumerating Media
+    /// Foundation encoders or hashing the firmware: the multi-monitor offer
+    /// and topology planning read nothing else (#799 R4-08).
+    Outputs,
     /// Only what desk privacy judges (adapters, outputs, the CCD topology):
     /// no device is created and no encoder enumerated, so a streaming
     /// session's capture and encode are not disturbed while it runs.
@@ -329,7 +334,8 @@ pub fn probe_at(depth: ProbeDepth) -> Result<HostCapabilityReport, String> {
         Err(error) => (HashMap::new(), Some(error)),
     };
     let full = depth == ProbeDepth::Full;
-    let nvenc_runtime_dll = full && nvenc_runtime_dll();
+    let devices = depth != ProbeDepth::DeskTopology;
+    let nvenc_runtime_dll = devices && nvenc_runtime_dll();
     let mut adapters = enumerate_adapters(&ccd, nvenc_runtime_dll, depth)?;
     assign_stable_ordinals(&mut adapters);
     let recommendation = recommend(&adapters);
@@ -474,7 +480,7 @@ fn enumerate_adapters(
     nvenc_runtime_dll: bool,
     depth: ProbeDepth,
 ) -> Result<Vec<AdapterCapability>, String> {
-    let full = depth == ProbeDepth::Full;
+    let devices = depth != ProbeDepth::DeskTopology;
     // SAFETY: windows-rs owns and releases all returned COM interfaces.
     unsafe {
         let factory: IDXGIFactory1 =
@@ -504,7 +510,7 @@ fn enumerate_adapters(
                 0,
             );
             let session_luid = format!("{:08x}:{:08x}", luid.HighPart as u32, luid.LowPart);
-            let (feature_level, video_device) = if full {
+            let (feature_level, video_device) = if devices {
                 d3d11_capability(&adapter)
             } else {
                 (None, false)
@@ -542,12 +548,12 @@ fn enumerate_adapters(
                         width: rect.right.saturating_sub(rect.left),
                         height: rect.bottom.saturating_sub(rect.top),
                     },
-                    current_mode: if attached && full {
+                    current_mode: if attached && devices {
                         current_mode(&device_name).ok()
                     } else {
                         None
                     },
-                    supported_modes: if attached && full {
+                    supported_modes: if attached && devices {
                         supported_modes(&device_name).unwrap_or_default()
                     } else {
                         Vec::new()
@@ -908,7 +914,7 @@ fn read_inventory(
 > {
     use crate::multi_monitor_gate::OutputInventoryError;
 
-    let report = probe().map_err(OutputInventoryError::Unreadable)?;
+    let report = probe_at(ProbeDepth::Outputs).map_err(OutputInventoryError::Unreadable)?;
     if let Some(error) = report.topology_error.as_deref() {
         return Err(OutputInventoryError::Unreadable(format!(
             "CCD topology probe failed: {error}"

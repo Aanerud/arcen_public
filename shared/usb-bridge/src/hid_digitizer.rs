@@ -658,6 +658,55 @@ pub(crate) struct InputUsage {
     /// Usage page of the innermost collection of type Application around
     /// it.
     pub(crate) application: Option<u16>,
+    /// Whether the field is relative (motion), Constant or not, inside a
+    /// collection or not.
+    pub(crate) relative: bool,
+    /// Whether macOS's event driver finds a pen around it: walking out from
+    /// its innermost collection, the nearest Digitizer Application with
+    /// usage `0x01..=0x0E`, or Digitizer Logical or Physical collection with
+    /// usage `0x20..=0x24`, is one with usage other than Device Settings
+    /// (`0x23`) or Gesture Character (`0x24`)
+    /// (`IOHIDEventDriver::parseDigitizerElement`). A collection macOS
+    /// could name otherwise met on the way ends the walk with no pen.
+    pub(crate) pen_parent: bool,
+}
+
+/// One open collection as macOS names it, for the walk to a pen parent.
+#[derive(Debug, Clone, Copy)]
+struct OpenCollection {
+    /// The Usage Page in force at the Collection item.
+    page: u16,
+    /// The low 16 bits of its first usage.
+    usage: u16,
+    kind: u8,
+    /// Unnamed, or named by an extended usage on another page: macOS may
+    /// name it otherwise.
+    ambiguous: bool,
+}
+
+/// Whether, walking out from the innermost of `open`, macOS's event driver
+/// finds a pen parent ([`InputUsage::pen_parent`]).
+fn pen_parent(open: &[OpenCollection]) -> bool {
+    for collection in open.iter().rev() {
+        if collection.ambiguous {
+            return false;
+        }
+        if collection.page != USAGE_PAGE_DIGITIZER {
+            continue;
+        }
+        match collection.kind {
+            CollectionUsage::APPLICATION if (0x01..=0x0E).contains(&collection.usage) => {
+                return true;
+            }
+            CollectionUsage::PHYSICAL | CollectionUsage::LOGICAL
+                if (0x20..=0x24).contains(&collection.usage) =>
+            {
+                return collection.usage <= 0x22;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The usage that names one collection (Application, Physical, Logical or
@@ -669,6 +718,54 @@ pub(crate) struct CollectionUsage {
     /// The collection type byte: `0x00` Physical, `0x01` Application,
     /// `0x02` Logical, and so on.
     pub(crate) kind: u8,
+    /// The Usage Page in force at the Collection item: the page macOS
+    /// gives the collection (`HIDProcessCollection`), whatever page an
+    /// extended usage names.
+    pub(crate) global_page: u16,
+    /// Whether a usage named it. macOS gives a collection without one the
+    /// next usage declared after it.
+    pub(crate) named: bool,
+    /// Whether it opened outside every other collection.
+    pub(crate) top_level: bool,
+}
+
+/// What in a descriptor could make macOS's parser name its collections or
+/// inputs otherwise than this one does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NamingHazards {
+    /// Offset of a Main item other than Input, Output, Feature or
+    /// Collection (an End Collection, mostly) with usages declared before
+    /// it. This parser drops them there; macOS does not reset its first
+    /// usage at End Collection, so they name the next Collection or Input.
+    pub(crate) stray_usage: Option<usize>,
+    /// Offset of a Delimiter item, which macOS reads as alternative usages
+    /// and this parser ignores.
+    pub(crate) delimiter: Option<usize>,
+    /// Offset of a Collection item whose type does not fit one byte. macOS
+    /// keeps the whole value (`HIDProcessCollection`), so `A2 01 01` is an
+    /// unknown type to it, which its digitizer walk passes over, and an
+    /// Application to a parser that reads the low byte.
+    pub(crate) wide_collection: Option<usize>,
+    /// Offset of a Usage Page item wider than 16 bits. macOS keeps all 32
+    /// (`HIDProcessGlobalItem`), so `07 0D 00 01 00` is page `0x1000D` to
+    /// it and Digitizers to a parser that masks it.
+    pub(crate) wide_usage_page: Option<usize>,
+    /// Offset of a Collection item whose first usage is a Usage Minimum and
+    /// Maximum range. macOS names a collection by its first Usage item,
+    /// which a range never sets (`HIDProcessCollection`), so it reads usage
+    /// 0 or a stale one where this parser reads the range's minimum.
+    pub(crate) range_named_collection: Option<usize>,
+}
+
+impl NamingHazards {
+    /// Whether there is any.
+    pub(crate) const fn any(self) -> bool {
+        self.stray_usage.is_some()
+            || self.delimiter.is_some()
+            || self.wide_collection.is_some()
+            || self.wide_usage_page.is_some()
+            || self.range_named_collection.is_some()
+    }
 }
 
 impl CollectionUsage {
@@ -676,6 +773,8 @@ impl CollectionUsage {
     pub(crate) const PHYSICAL: u8 = 0x00;
     /// Application (`0x01`).
     pub(crate) const APPLICATION: u8 = 0x01;
+    /// Logical (`0x02`).
+    pub(crate) const LOGICAL: u8 = 0x02;
 }
 
 // Independent observed facts about one collection, not a state machine.
@@ -789,6 +888,7 @@ const COLLECTION_APPLICATION: u32 = 0x01;
 const NESTED_INPUT_USAGES: [u16; 4] = [0x01, 0x02, 0x06, 0x07];
 /// Generic Desktop X, Y and Wheel.
 const RELATIVE_MOTION_USAGES: [u16; 3] = [USAGE_X, USAGE_Y, 0x38];
+
 const fn is_controller_usage(page: u16, usage: u16) -> bool {
     page == USAGE_PAGE_GENERIC_DESKTOP && matches!(usage, 0x04 | 0x05 | 0x08)
 }
@@ -842,6 +942,9 @@ struct DescriptorParser {
     /// The usage of every collection, of any type and at any depth, in the
     /// order they open.
     collection_usages: Vec<CollectionUsage>,
+    hazards: NamingHazards,
+    /// The open collections as macOS names them, innermost last.
+    open_collections: Vec<OpenCollection>,
 }
 
 impl DescriptorParser {
@@ -850,6 +953,24 @@ impl DescriptorParser {
             0 => {
                 let locals =
                     std::mem::take(&mut self.local).resolve(self.global.usage_page, item.offset)?;
+                // Input, Output, Feature and Collection take their usages;
+                // anything else leaves them to macOS's next item.
+                if !locals.usages.is_empty()
+                    && !matches!(item.tag, 0x8..=0xB)
+                    && self.hazards.stray_usage.is_none()
+                {
+                    self.hazards.stray_usage = Some(item.offset);
+                }
+                if item.tag == 0xA && item.data > 0xFF {
+                    self.hazards.wide_collection.get_or_insert(item.offset);
+                }
+                if item.tag == 0xA
+                    && matches!(locals.usages.first(), Some(LocalUsage::Range { .. }))
+                {
+                    self.hazards
+                        .range_named_collection
+                        .get_or_insert(item.offset);
+                }
                 self.main_item(item, &locals)
             }
             1 => self.global_item(item),
@@ -866,12 +987,15 @@ impl DescriptorParser {
         match item.tag {
             0x8 => {
                 let application = self.typed_applications.last().copied().flatten();
+                let pen_parent = pen_parent(&self.open_collections);
                 self.inputs
                     .extend(locals.inputs.iter().map(|&(page, first, last)| InputUsage {
                         page,
                         first,
                         last,
                         application,
+                        relative: item.data & 0x04 != 0,
+                        pen_parent,
                     }));
                 // Constant fields are padding and declare nothing.
                 if item.data & 0x01 == 0 {
@@ -947,10 +1071,19 @@ impl DescriptorParser {
             self.typed_applications.last().copied().flatten()
         };
         self.typed_applications.push(typed_application);
+        self.open_collections.push(OpenCollection {
+            page: self.global.usage_page,
+            usage,
+            kind: kind.to_le_bytes()[0],
+            ambiguous: locals.usages.is_empty() || page != self.global.usage_page,
+        });
         self.collection_usages.push(CollectionUsage {
             page,
             usage,
             kind: kind.to_le_bytes()[0],
+            global_page: self.global.usage_page,
+            named: !locals.usages.is_empty(),
+            top_level: self.depth == 0,
         });
         let application = self.depth == 0 || kind & 0xFF == COLLECTION_APPLICATION;
         if application {
@@ -995,6 +1128,7 @@ impl DescriptorParser {
         }
         self.depth -= 1;
         self.typed_applications.pop();
+        self.open_collections.pop();
         if self
             .applications
             .last()
@@ -1010,7 +1144,12 @@ impl DescriptorParser {
     fn global_item(&mut self, item: ShortItem) -> Result<(), HidDescriptorError> {
         let global = &mut self.global;
         match item.tag {
-            0x0 => global.usage_page = u16::try_from(item.data & 0xFFFF).unwrap_or(0),
+            0x0 => {
+                if item.data > 0xFFFF {
+                    self.hazards.wide_usage_page.get_or_insert(item.offset);
+                }
+                global.usage_page = u16::try_from(item.data & 0xFFFF).unwrap_or(0);
+            }
             0x1 => global.logical_min = sign_extend(item.data, item.size),
             0x2 => {
                 global.logical_max_raw = item.data;
@@ -1068,6 +1207,10 @@ impl DescriptorParser {
                     offset: item.offset,
                 }),
             },
+            0xA => {
+                self.hazards.delimiter.get_or_insert(item.offset);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1106,10 +1249,11 @@ pub fn parse_report_descriptor(
 pub(crate) fn parse_with_inputs(
     bytes: &[u8],
 ) -> Result<(ReportDescriptorSummary, Vec<InputUsage>), HidDescriptorError> {
-    parse_with_collections(bytes).map(|(summary, inputs, _)| (summary, inputs))
+    parse_with_collections(bytes).map(|(summary, inputs, _, _)| (summary, inputs))
 }
 
-/// [`parse_with_inputs`], with the usage of every collection at any depth.
+/// [`parse_with_inputs`], with the usage of every collection at any depth
+/// and what could make macOS name them otherwise.
 pub(crate) fn parse_with_collections(
     bytes: &[u8],
 ) -> Result<
@@ -1117,6 +1261,7 @@ pub(crate) fn parse_with_collections(
         ReportDescriptorSummary,
         Vec<InputUsage>,
         Vec<CollectionUsage>,
+        NamingHazards,
     ),
     HidDescriptorError,
 > {
@@ -1172,7 +1317,12 @@ pub(crate) fn parse_with_collections(
     if parser.depth != 0 {
         return Err(HidDescriptorError::UnterminatedCollection);
     }
-    Ok((parser.summary, parser.inputs, parser.collection_usages))
+    Ok((
+        parser.summary,
+        parser.inputs,
+        parser.collection_usages,
+        parser.hazards,
+    ))
 }
 
 /// Why a device is not a pen tablet. Every variant fails closed.

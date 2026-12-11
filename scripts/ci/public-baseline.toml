@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
+# Copyright (C) 2026 TUTTIFRUTTI AS
+#
+# The baseline every change is measured against: the release that is public
+# (the latest public release). The release that publishes a new version
+# updates this tag in the same change. See AGENTS.md, "Earned differences".
+tag = "v0.23.2"

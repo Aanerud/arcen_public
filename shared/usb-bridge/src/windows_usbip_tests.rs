@@ -480,3 +480,35 @@ fn a_device_with_more_nodes_than_read_is_refused_even_if_the_rest_hides_a_keyboa
     assert!(matches!(prove_nodes(&too_many, 1), NodeVerdict::Refused(_)));
     assert!(unreadable_nodes("CR_FAILURE").contains("CR_FAILURE"));
 }
+
+/// #711 R4-07: a `usbip port` that could not be read is not proof the
+/// device is gone, so the lease is kept and the release retried.
+#[test]
+fn a_lease_is_retired_only_when_the_list_was_read_without_it() {
+    let busid = UsbipBusId::new("41-7").expect("busid");
+    let listed = ImportListing::read(Some(PORT_LIST), 49_746, &busid);
+    assert_eq!(listed, ImportListing::Present(1));
+    assert_eq!(
+        ImportListing::read(Some(PORT_LIST), 49_747, &busid),
+        ImportListing::Absent
+    );
+    let unread = ImportListing::read(None, 49_746, &busid);
+    assert_eq!(unread, ImportListing::Unknown);
+
+    assert_eq!(
+        release_verdict(Ok::<(), String>(()), ImportListing::Absent),
+        Ok(())
+    );
+    assert_eq!(
+        release_verdict(Ok::<(), String>(()), listed),
+        Err("usbip port still lists hub port 1 after the detach".to_owned())
+    );
+    assert!(
+        release_verdict(Ok::<(), String>(()), unread)
+            .is_err_and(|reason| reason.contains("not known to be gone"))
+    );
+    assert_eq!(
+        release_verdict(Err("access denied"), ImportListing::Absent),
+        Err("stopping the reconnects failed: access denied".to_owned())
+    );
+}

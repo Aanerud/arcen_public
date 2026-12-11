@@ -813,6 +813,28 @@ async fn read_live<T: Send + 'static>(
         })
 }
 
+/// The root depth of `display`, connected and read off the async runtime
+/// within `timeout`: an X server that accepted the socket but never
+/// completes the handshake is no answer, and its socket is shut down so the
+/// worker ends (#799 R3-13).
+pub(crate) async fn root_depth_within(
+    display: &SessionDisplay,
+    timeout: std::time::Duration,
+) -> Result<u8, String> {
+    on_display(display, timeout, |connection, _| {
+        Ok(connection
+            .setup()
+            .roots
+            .first()
+            .map_or(24, |screen| screen.root_depth))
+    })
+    .await
+    .map_err(|error| match error {
+        DisplayWorkError::Failed(error) => error,
+        DisplayWorkError::Unanswered => "the X server did not answer in time".to_owned(),
+    })
+}
+
 /// How long one NV-CONTROL request may take: a MetaMode change is a mode
 /// set on every head.
 const NV_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -920,6 +942,24 @@ impl WorkSocket {
     }
 }
 
+/// Shuts the work's X connection when the future awaiting it goes away
+/// before the work finished: a caller's own deadline (the pre-auth console
+/// read's, #714 R3-09) drops [`on_display`] without reaching its timeout, and
+/// the worker, stuck on an X server that never answers, must not keep its
+/// connection open.
+struct AbandonOnDrop {
+    socket: std::sync::Arc<WorkSocket>,
+    finished: bool,
+}
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.socket.abandon();
+        }
+    }
+}
+
 /// Connects to `display` and runs `work`, reporting the socket to `socket`.
 fn display_work<T>(
     display: &SessionDisplay,
@@ -942,16 +982,24 @@ async fn on_display<T: Send + 'static>(
     let display = display.clone();
     let socket = std::sync::Arc::new(WorkSocket::default());
     let reported = std::sync::Arc::clone(&socket);
+    let mut guard = AbandonOnDrop {
+        socket: std::sync::Arc::clone(&socket),
+        finished: false,
+    };
     let work = tokio::task::spawn_blocking(move || display_work(&display, &reported, work));
     match tokio::time::timeout(timeout, work).await {
-        Ok(Ok(result)) => result.map_err(DisplayWorkError::Failed),
-        Ok(Err(error)) => Err(DisplayWorkError::Failed(format!(
-            "work on the X server: {error}"
-        ))),
-        Err(_) => {
-            socket.abandon();
-            Err(DisplayWorkError::Unanswered)
+        Ok(Ok(result)) => {
+            guard.finished = true;
+            result.map_err(DisplayWorkError::Failed)
         }
+        Ok(Err(error)) => {
+            guard.finished = true;
+            Err(DisplayWorkError::Failed(format!(
+                "work on the X server: {error}"
+            )))
+        }
+        // Unanswered: the guard shuts the socket as it goes.
+        Err(_) => Err(DisplayWorkError::Unanswered),
     }
 }
 
@@ -1220,25 +1268,60 @@ async fn console_candidates() -> Result<
         })
         .collect();
     candidates.sort_by_key(|fact| (!fact.active, fact.class != "user"));
-    let mut last_error = "no X11 session on the console seat".to_owned();
-    let mut found = Vec::new();
-    for fact in candidates {
-        let Some(home) = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(fact.uid))
-            .ok()
-            .flatten()
-            .map(|user| user.dir)
-        else {
-            continue;
-        };
-        match super::console::find_session_display(&fact.id, fact.uid, &home) {
-            Some(display) => found.push((fact, display)),
-            None => last_error = format!("session {} has no display Arcen can open", fact.id),
+    // A home directory may be a remote directory lookup, and a display is
+    // found by scanning /proc: blocking work, kept off the async workers on
+    // a thread of its own (#714 R3-09). At most one such thread runs: a read
+    // abandoned at its deadline may leave it hung in a lookup, and a new
+    // read then fails at once instead of starting another.
+    static EXAMINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Examined;
+    impl Drop for Examined {
+        fn drop(&mut self) {
+            EXAMINING.store(false, std::sync::atomic::Ordering::Release);
         }
     }
-    if found.is_empty() {
-        return Err(last_error);
+    if EXAMINING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Err(
+            "an earlier read of the console sessions has not finished (a directory lookup may not be answering)"
+                .to_owned(),
+        );
     }
-    Ok(found)
+    let examined = Examined;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let examine = move || {
+        let mut last_error = "no X11 session on the console seat".to_owned();
+        let mut found = Vec::new();
+        for fact in candidates {
+            let Some(home) = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(fact.uid))
+                .ok()
+                .flatten()
+                .map(|user| user.dir)
+            else {
+                continue;
+            };
+            match super::console::find_session_display(&fact.id, fact.uid, &home) {
+                Some(display) => found.push((fact, display)),
+                None => {
+                    last_error = format!("session {} has no display Arcen can open", fact.id);
+                }
+            }
+        }
+        if found.is_empty() {
+            Err(last_error)
+        } else {
+            Ok(found)
+        }
+    };
+    std::thread::Builder::new()
+        .name("arcen-console-read".to_owned())
+        .spawn(move || {
+            let _examined = examined;
+            let _ = sender.send(examine());
+        })
+        .map_err(|error| format!("start the console read: {error}"))?;
+    receiver
+        .await
+        .map_err(|_| "the console sessions could not be examined".to_owned())?
 }
 
 /// Reads the console's live X server: the `seat0` X11 desktop in front
@@ -1266,11 +1349,11 @@ pub(crate) async fn live_console() -> Result<LiveConsole, String> {
             })
         } else {
             // Arcen's own login session offers the Deck's heads, never the
-            // desk's monitors beside them (#520).
-            let desk = (origin == ConsoleOrigin::Arcen)
-                .then(|| recorded_desk(&fact.id))
-                .flatten();
+            // desk's monitors beside them (#520). Its desk record is read on
+            // the display worker, off the async workers.
+            let arcen = (origin == ConsoleOrigin::Arcen).then(|| fact.id.clone());
             read_live(&display, move |connection, root| {
+                let desk = arcen.as_deref().and_then(recorded_desk);
                 let (outputs, _) = read_outputs(connection, root)?;
                 match desk.as_ref() {
                     Some(desk) => Ok(without_outputs(&outputs, &desk_outputs(connection, desk)?)),
@@ -1720,54 +1803,154 @@ fn verify(
         .reply()
         .map_err(|error| error.to_string())?
         .config_timestamp;
-    let active: Vec<&OutputFacts> = facts.iter().filter(|fact| fact.crtc != 0).collect();
-    let active_names: Vec<&str> = active.iter().map(|fact| fact.name.as_str()).collect();
-    let planned: Vec<&str> = plan.heads.iter().map(|head| head.output.as_str()).collect();
-    if active_names != planned {
-        return Err(format!(
-            "active outputs {active_names:?}, planned {planned:?}"
-        ));
-    }
-    for (head, fact) in plan.heads.iter().zip(active) {
+    let mut observed = Vec::new();
+    for fact in facts.iter().filter(|fact| fact.crtc != 0) {
         let crtc = connection
             .randr_get_crtc_info(fact.crtc, timestamp)
             .map_err(|error| error.to_string())?
             .reply()
             .map_err(|error| error.to_string())?;
-        let (width, height) = head.screen_extent();
-        let rotation = crtc.rotation
-            & (randr::Rotation::ROTATE0
-                | randr::Rotation::ROTATE90
-                | randr::Rotation::ROTATE180
-                | randr::Rotation::ROTATE270);
-        if plan.scaling == HeadScaling::NativeOnly {
+        let scaling_transform = if plan.scaling == HeadScaling::NativeOnly {
             let transform = connection
                 .randr_get_crtc_transform(fact.crtc)
                 .map_err(|error| error.to_string())?
                 .reply()
                 .map_err(|error| error.to_string())?
                 .current_transform;
-            if !is_identity(&transform) {
-                return Err(format!(
-                    "{} keeps a scaling transform ({:?}); another product's desktop is never scaled",
-                    head.output, transform
-                ));
-            }
-        }
-        if i32::from(crtc.x) != head.x
-            || i32::from(crtc.y) != head.y
-            || u32::from(crtc.width) != width
-            || u32::from(crtc.height) != height
-            || rotation != rotation_bits(head.rotation)
-        {
+            (!is_identity(&transform)).then(|| format!("{transform:?}"))
+        } else {
+            None
+        };
+        observed.push(ObservedCrtc {
+            output: fact.name.clone(),
+            x: i32::from(crtc.x),
+            y: i32::from(crtc.y),
+            width: u32::from(crtc.width),
+            height: u32::from(crtc.height),
+            rotation: rotation_from_bits(crtc.rotation),
+            rotation_text: format!("{:?}", crtc.rotation),
+            scaling_transform,
+        });
+    }
+    compare_console_crtcs(plan, &observed)
+}
+
+/// One active output's CRTC as the X server reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedCrtc {
+    output: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    /// `None` when the rotation bits name no single quarter turn.
+    rotation: Option<Rotation>,
+    rotation_text: String,
+    /// The CRTC's transform when it is not the identity (read only for a
+    /// native layout).
+    scaling_transform: Option<String>,
+}
+
+/// Whether the active CRTCs are the plan, with the shared comparison
+/// (`arcen_outputs::applied_topology`): the active outputs exactly the
+/// planned ones in the planned order (capture addresses heads by that
+/// position), every observation counted, and each head's place, extent and
+/// turn. A native layout's head must also keep no scaling transform. The
+/// screen's containment is checked before (`held_by_screen`), and the
+/// primary is not claimed here.
+fn compare_console_crtcs(
+    plan: &ConsoleLayoutPlan,
+    observed: &[ObservedCrtc],
+) -> Result<(), String> {
+    use arcen_outputs::applied_topology::{
+        compare_applied_topology, BoundsRule, DesktopPixels, Expect, Fact, ObservedRow,
+        ObservedTopology, Placement, PlannedRow, PlannedTopology, RosterOrder, TopologyDifference,
+    };
+    let planned_names: Vec<&str> = plan.heads.iter().map(|head| head.output.as_str()).collect();
+    let active_names: Vec<&str> = observed.iter().map(|crtc| crtc.output.as_str()).collect();
+    let roster_error = || format!("active outputs {active_names:?}, planned {planned_names:?}");
+    let planned = PlannedTopology::<String, DesktopPixels>::new(
+        plan.heads
+            .iter()
+            .map(|head| {
+                let (width, height) = head.screen_extent();
+                PlannedRow {
+                    key: head.output.clone(),
+                    placement: Expect::Equal(Placement {
+                        x: head.x,
+                        y: head.y,
+                        width,
+                        height,
+                    }),
+                    rotation: Expect::Equal(head.rotation),
+                    primary: Expect::NotClaimed,
+                }
+            })
+            .collect(),
+        RosterOrder::CaptureOrdinals,
+        BoundsRule::NotClaimed,
+    )
+    .map_err(|_| roster_error())?;
+    let seen = ObservedTopology::<String, DesktopPixels>::new(
+        observed
+            .iter()
+            .map(|crtc| ObservedRow {
+                key: crtc.output.clone(),
+                placement: Fact::Known(Placement {
+                    x: crtc.x,
+                    y: crtc.y,
+                    width: crtc.width,
+                    height: crtc.height,
+                }),
+                rotation: crtc.rotation.map_or(Fact::Unreadable, Fact::Known),
+                primary: Fact::Unreadable,
+            })
+            .collect(),
+        Fact::Unreadable,
+    );
+    let differences = match compare_applied_topology(&planned, &seen) {
+        Ok(_) => Vec::new(),
+        Err(diff) => diff.differences().to_vec(),
+    };
+    if differences.iter().any(|difference| {
+        matches!(
+            difference,
+            TopologyDifference::Duplicate(_)
+                | TopologyDifference::Unexpected(_)
+                | TopologyDifference::Missing(_)
+                | TopologyDifference::CaptureOrder { .. }
+        )
+    }) {
+        return Err(roster_error());
+    }
+    for head in &plan.heads {
+        let Some(crtc) = observed.iter().find(|crtc| crtc.output == head.output) else {
+            return Err(roster_error());
+        };
+        if let Some(transform) = &crtc.scaling_transform {
             return Err(format!(
-                "{} shows {}x{}+{}+{} rotation {:?}, planned {width}x{height}+{}+{} {:?}",
+                "{} keeps a scaling transform ({transform}); another product's desktop is never scaled",
+                head.output
+            ));
+        }
+        let differs = differences.iter().any(|difference| match difference {
+            TopologyDifference::Placement { key, .. }
+            | TopologyDifference::Rotation { key, .. } => *key == head.output,
+            TopologyDifference::Unproven { key, .. } => {
+                key.as_deref() == Some(head.output.as_str())
+            }
+            _ => false,
+        });
+        if differs {
+            let (width, height) = head.screen_extent();
+            return Err(format!(
+                "{} shows {}x{}+{}+{} rotation {}, planned {width}x{height}+{}+{} {:?}",
                 head.output,
                 crtc.width,
                 crtc.height,
                 crtc.x,
                 crtc.y,
-                crtc.rotation,
+                crtc.rotation_text,
                 head.x,
                 head.y,
                 head.rotation
@@ -1775,6 +1958,24 @@ fn verify(
         }
     }
     Ok(())
+}
+
+/// The quarter turn a CRTC's `RandR` rotation bits name, the inverse of
+/// [`rotation_bits`]; `None` for anything else.
+fn rotation_from_bits(bits: randr::Rotation) -> Option<Rotation> {
+    let turn = bits
+        & (randr::Rotation::ROTATE0
+            | randr::Rotation::ROTATE90
+            | randr::Rotation::ROTATE180
+            | randr::Rotation::ROTATE270);
+    [
+        Rotation::Degrees0,
+        Rotation::Degrees90,
+        Rotation::Degrees180,
+        Rotation::Degrees270,
+    ]
+    .into_iter()
+    .find(|rotation| rotation_bits(*rotation) == turn)
 }
 
 /// Whether a CRTC's `RandR` transform is the identity (16.16 fixed point).
@@ -2923,6 +3124,40 @@ fn restore_when_shown() {
 mod tests {
     use super::*;
 
+    /// #714 R3-09 review: a display wait dropped before its work finished
+    /// (a caller's deadline) shuts the work's X connection; a finished one
+    /// leaves it alone.
+    #[test]
+    fn a_dropped_display_wait_shuts_its_connection() {
+        use std::io::Read;
+        let read_one = |peer: &mut std::os::unix::net::UnixStream| {
+            peer.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                .unwrap();
+            let mut byte = [0_u8; 1];
+            peer.read(&mut byte)
+        };
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = std::sync::Arc::new(WorkSocket::default());
+        socket.connected(&ours);
+        drop(AbandonOnDrop {
+            socket: std::sync::Arc::clone(&socket),
+            finished: false,
+        });
+        assert_eq!(read_one(&mut peer).unwrap(), 0, "the connection is shut");
+
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = std::sync::Arc::new(WorkSocket::default());
+        socket.connected(&ours);
+        drop(AbandonOnDrop {
+            socket: std::sync::Arc::clone(&socket),
+            finished: true,
+        });
+        assert!(
+            read_one(&mut peer).is_err(),
+            "still open: the read times out"
+        );
+    }
+
     #[test]
     fn a_journal_says_whether_the_decks_layout_stays_and_an_older_one_restores() {
         let older = r#"{"session_id":"7","display":{"display":":100","number":100,"xauthority":"/run/user/1000/xauth"},"metamode":"DPY-0: 3840x2160 @3840x2160 +0+0","primary":"DP-0","hidden":[]}"#;
@@ -3192,6 +3427,108 @@ mod tests {
         // Only a local display and a session id.
         assert!(owed_desk("530", "203.0.113.7:1", xauthority, 1520).is_none());
         assert!(owed_desk("../530", ":1", xauthority, 1520).is_none());
+    }
+
+    fn two_heads(scaling: HeadScaling) -> ConsoleLayoutPlan {
+        let head = |output: &str, x: i32, rotation: Rotation| {
+            arcen_outputs::console_layout::ConsoleHeadPlan {
+                output: output.to_owned(),
+                mode: OutputMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                },
+                viewport_in: (1920, 1080),
+                x,
+                y: 0,
+                rotation,
+                primary: x == 0,
+                scaled: false,
+                mode_name: None,
+            }
+        };
+        ConsoleLayoutPlan {
+            heads: vec![
+                head("DP-0", 0, Rotation::Degrees0),
+                head("DP-2", 1920, Rotation::Degrees0),
+            ],
+            unused: Vec::new(),
+            scaling,
+        }
+    }
+
+    fn crtc(output: &str, x: i32, y: i32) -> ObservedCrtc {
+        ObservedCrtc {
+            output: output.to_owned(),
+            x,
+            y,
+            width: 1920,
+            height: 1080,
+            rotation: Some(Rotation::Degrees0),
+            rotation_text: "ROTATE0".to_owned(),
+            scaling_transform: None,
+        }
+    }
+
+    /// The joined console's CRTC proof goes through the shared comparison
+    /// (#629): the planned heads in the planned order, each in place.
+    #[test]
+    fn the_console_crtcs_are_compared_in_capture_order_and_in_place() {
+        let plan = two_heads(HeadScaling::ViewPortIn);
+        assert_eq!(
+            compare_console_crtcs(&plan, &[crtc("DP-0", 0, 0), crtc("DP-2", 1920, 0)]),
+            Ok(())
+        );
+        let reordered =
+            compare_console_crtcs(&plan, &[crtc("DP-2", 1920, 0), crtc("DP-0", 0, 0)]).unwrap_err();
+        assert!(
+            reordered.starts_with("active outputs [\"DP-2\", \"DP-0\"]"),
+            "{reordered}"
+        );
+        let twice = compare_console_crtcs(
+            &plan,
+            &[
+                crtc("DP-0", 0, 0),
+                crtc("DP-2", 1920, 0),
+                crtc("DP-0", 0, 0),
+            ],
+        );
+        assert!(twice.is_err());
+        let moved = compare_console_crtcs(&plan, &[crtc("DP-0", 0, 0), crtc("DP-2", 1920, 200)])
+            .unwrap_err();
+        assert!(
+            moved.starts_with("DP-2 shows 1920x1080+1920+200"),
+            "{moved}"
+        );
+        let mut unturned = crtc("DP-2", 1920, 0);
+        unturned.rotation = None;
+        assert!(compare_console_crtcs(&plan, &[crtc("DP-0", 0, 0), unturned]).is_err());
+    }
+
+    #[test]
+    fn a_native_head_with_a_scaling_transform_is_refused_before_its_geometry() {
+        let plan = two_heads(HeadScaling::NativeOnly);
+        let mut scaled = crtc("DP-0", 0, 0);
+        scaled.scaling_transform = Some("matrix11: 98304".to_owned());
+        scaled.x = 5;
+        let error = compare_console_crtcs(&plan, &[scaled, crtc("DP-2", 1920, 0)]).unwrap_err();
+        assert!(error.contains("keeps a scaling transform"), "{error}");
+    }
+
+    #[test]
+    fn rotation_bits_read_back_as_the_turn_they_were_set_for() {
+        for rotation in [
+            Rotation::Degrees0,
+            Rotation::Degrees90,
+            Rotation::Degrees180,
+            Rotation::Degrees270,
+        ] {
+            assert_eq!(rotation_from_bits(rotation_bits(rotation)), Some(rotation));
+        }
+        assert_eq!(
+            rotation_from_bits(randr::Rotation::ROTATE0 | randr::Rotation::ROTATE90),
+            None
+        );
     }
 
     #[test]

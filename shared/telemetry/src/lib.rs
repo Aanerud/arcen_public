@@ -11,14 +11,17 @@ use std::fmt::{Display, Formatter};
 
 use serde::Serialize;
 
+pub mod encoder_admission;
 mod health;
 mod lifecycle;
 pub mod lifecycle_fields;
 mod log_policy;
+pub mod microphone;
 pub mod names;
 mod network;
 mod path_signal;
 mod schema;
+pub mod session_failure;
 pub mod session_summary;
 mod stream_stats;
 mod support_bundle;
@@ -42,11 +45,12 @@ pub use lifecycle::{
 pub use log_policy::{
     DEFAULT_RETENTION_DAYS, DEFAULT_ROTATE_BYTES, LevelSpec, LogFileId, LogFileKind, LogFileRecord,
     LogMaintenancePlan, LogPolicyError, MAX_LOG_FILE_RECORDS, MAX_RETENTION_DAYS, MAX_ROTATE_BYTES,
-    MIN_RETENTION_DAYS, OperationalProfile, RetentionPolicy, VerbosityTier, plan_log_maintenance,
+    MIN_RETENTION_DAYS, OperationalProfile, RetentionPolicy, VerbosityTier,
+    is_pier_log_archive_name, is_session_agent_log_name, plan_log_maintenance,
 };
 pub use network::{
-    InterfaceKind, MAX_NETWORK_IDENTITY_BYTES, MAX_NETWORK_MTU, MIN_NETWORK_MTU, NetworkScope,
-    NetworkSnapshot, NetworkValidationError, classify_ip, classify_ip_literal,
+    InterfaceKind, MAX_NETWORK_IDENTITY_BYTES, MAX_NETWORK_MTU, MIN_NETWORK_MTU, NetworkPathChange,
+    NetworkScope, NetworkSnapshot, NetworkValidationError, classify_ip, classify_ip_literal,
 };
 pub use path_signal::{PATH_BASELINE_WINDOW, PathSignal, PathSignalCounters, PathSignalState};
 pub use schema::{

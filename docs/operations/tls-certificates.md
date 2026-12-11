@@ -112,7 +112,11 @@ so the directory always holds the whole old pair or the whole new one. Each
 holds the directory's exclusive lock (`.arcen-cert.lock`) for the whole
 transaction, so a second run while one is active is refused rather than
 interleaved. The Linux and macOS tools refuse a certificate directory that is
-writable by anyone but its owner (and on Linux one reached through a link).
+writable by anyone but its owner (and on Linux one reached through a link). The
+macOS package is the one exception to "the next run of any of them": on a
+`tls` a person could have written, it discards journals and backups instead
+of recovering them, then always replaces the key (below). On the machine's
+own `tls` it recovers them like any other run.
 
 Windows initial generation, in elevated PowerShell 7+ from the repository
 (`-Installer` names `install-arcen-pier.exe`, for example a repository build,
@@ -190,6 +194,49 @@ sudo systemctl reload arcen-pier
 
 Rekey changes SPKI. Verify the new hash out of band; Medium-security Deck
 connections capture-and-reject the unknown-issuer probe and prompt again.
+
+macOS (`sudo -u _arcen` keeps the key owned by the service account that
+reads it):
+
+```sh
+sudo -u _arcen "/Applications/Arcen Pier.app/Contents/MacOS/arcen-pier-macos" \
+  new-host-cert --new-key --directory "/Library/Application Support/Arcen/tls"
+sudo launchctl kill HUP system/pier.arcen.tech.service
+```
+
+The macOS package does this itself when it finds that a person could have
+read the key, and records every key it creates or keeps
+(`/Library/Application Support/Arcen/identity.spki-sha256`, root's alone).
+It replaces the key in these cases:
+- an account other than root or `_arcen` owns the support folder, `tls` or
+  anything in it, or one of them carries an ACL, with or without a key;
+- the key is readable by every account;
+- the key is neither the recorded one nor one made after the record. Only
+  root or `_arcen` can do that, as with the command above, so such a key is
+  kept;
+- on the first install with no record, the key was created before 0.13.0,
+  the first released package. This birth-time test is only a heuristic.
+
+Before it repairs anything, it writes
+`/Library/Application Support/Arcen/identity.rekey-required`. While that file
+exists the tree counts as exposed, whatever the key's state. Only a rekey the
+installer itself completes in a run removes it, after it has claimed the
+tree and given every file a new inode, and that run records the new key. An
+administrator who replaces the pair by hand accepts it explicitly as root
+(`arcen_accept_identity`; see `hosts/macos/PACKAGING.md`). Deleting the file
+by hand keeps a key that may have been copied.
+
+On such an exposed `tls`, the installer removes transaction journals,
+backups and staging files before provisioning, so nothing a former owner
+left is recovered. On the machine's own `tls`, an interrupted transaction is
+recovered by the ordinary provisioning run, as with every other run. A Mac
+that ever ran an unreleased pre-0.13.0 branch build should be rekeyed once
+by hand with the command above. An operator's own CA-issued pair is never
+replaced. The install stops and names the `sudo install -m 600 …` commands
+that put a new pair in place, and the explicit acceptance that the next
+install then honours. The install log and
+the installer's closing note give the new certificate SHA-256 to compare on
+each Deck before pinning it again; see `hosts/macos/PACKAGING.md`.
 
 ## Reload behavior
 

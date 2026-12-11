@@ -32,7 +32,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::component_ipc::{
     ComponentHello, ComponentInfo, TAG_CANCEL, TAG_COMPLETE, TAG_ERROR, TAG_HELD, TAG_HELLO,
-    TAG_HOLD, TAG_INFO, TAG_SUBMIT, encode_error, encode_hello, read_frame, write_frame,
+    TAG_HOLD, TAG_INFO, TAG_OUT_WRITTEN, TAG_SUBMIT, encode_error, encode_hello, read_frame,
+    write_frame,
 };
 use crate::{AttachmentGeneration, ExportedCompletion, UrbId, UrbSubmission, UsbExporter};
 
@@ -64,6 +65,22 @@ pub trait UrbCodec: Send + Sync {
     ///
     /// A description of why it cannot be encoded.
     fn encode_completion(&self, completion: &ExportedCompletion) -> Result<Vec<u8>, String>;
+
+    /// Encodes the OUT written count of `completion`
+    /// ([`ExportedCompletion::out_written`]) as the completion form that
+    /// carries it, sent as [`TAG_OUT_WRITTEN`] just before the plain
+    /// completion. `None` (the default) when there is no count to tell.
+    ///
+    /// # Errors
+    ///
+    /// A description of why it cannot be encoded.
+    fn encode_out_written(
+        &self,
+        completion: &ExportedCompletion,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let _ = completion;
+        Ok(None)
+    }
 }
 
 /// The hello a component sends for the device an exporter verified.
@@ -99,8 +116,12 @@ pub enum SessionEnd {
 
 /// What the single writer sends.
 enum Outbound {
-    /// A `usb_urb_complete` frame.
-    Completion(Vec<u8>),
+    /// A `usb_urb_complete` frame, after the frame with its OUT written
+    /// count when it has one.
+    Completion {
+        written: Option<Vec<u8>>,
+        frame: Vec<u8>,
+    },
     /// The revocation notice; the writer aborts the stream after it.
     Notice(Vec<u8>),
     /// The device is held ([`TAG_HELD`]).
@@ -280,10 +301,16 @@ pub fn serve_session<W: Write + Send + 'static>(
             if drain_revocation.is_revoked() {
                 break;
             }
-            let Ok(frame) = drain_codec.encode_completion(&completion) else {
+            let (Ok(written), Ok(frame)) = (
+                drain_codec.encode_out_written(&completion),
+                drain_codec.encode_completion(&completion),
+            ) else {
                 break;
             };
-            if drain_outbound.send(Outbound::Completion(frame)).is_err() {
+            if drain_outbound
+                .send(Outbound::Completion { written, frame })
+                .is_err()
+            {
                 break;
             }
         }
@@ -310,7 +337,17 @@ pub fn serve_session<W: Write + Send + 'static>(
 fn pump(queued: &Receiver<Outbound>, mut writer: impl Write, abort: &(dyn Fn() + Send + Sync)) {
     while let Ok(item) = queued.recv() {
         let (tag, frame, last) = match item {
-            Outbound::Completion(frame) => (TAG_COMPLETE, frame, false),
+            Outbound::Completion { written, frame } => {
+                // An older Deck skips the tag it does not know and keeps
+                // the plain completion that follows.
+                if let Some(written) = written
+                    && write_frame(&mut writer, TAG_OUT_WRITTEN, &written).is_err()
+                {
+                    abort();
+                    break;
+                }
+                (TAG_COMPLETE, frame, false)
+            }
             Outbound::Notice(reason) => (TAG_ERROR, reason, true),
             Outbound::Held => (TAG_HELD, Vec::new(), false),
         };
@@ -352,7 +389,10 @@ fn run_requests(
                     .map_err(|error| error.to_string())?;
                 let frame = codec.encode_completion(&cancelled)?;
                 // The writer is gone: the session is ending anyway.
-                let _ = outbound.send(Outbound::Completion(frame));
+                let _ = outbound.send(Outbound::Completion {
+                    written: None,
+                    frame,
+                });
                 Ok(())
             }),
             // Completions queued before the answer are the old attachment's;
@@ -467,6 +507,19 @@ mod tests {
             });
             out.extend_from_slice(&completion.data);
             Ok(out)
+        }
+
+        /// urb u32, 0xEE, written u32.
+        fn encode_out_written(
+            &self,
+            completion: &ExportedCompletion,
+        ) -> Result<Option<Vec<u8>>, String> {
+            Ok(completion.out_written.map(|written| {
+                let mut out = completion.urb_id.get().to_le_bytes().to_vec();
+                out.push(0xEE);
+                out.extend_from_slice(&written.to_le_bytes());
+                out
+            }))
         }
     }
 
@@ -648,6 +701,40 @@ mod tests {
             .collect();
         assert_eq!(cancelled.len(), 1, "exactly one terminal completion");
         assert_eq!(cancelled[0].1[4], 1, "cancelled");
+    }
+
+    /// #718 R1-05: an OUT transfer's written count goes to the Deck just
+    /// before its completion, which stays the frame it always was, so an
+    /// older Deck (which skips the unknown tag) forwards what it always did.
+    #[test]
+    fn an_out_written_count_precedes_its_plain_completion() {
+        // GET_DESCRIPTOR(Device), then a two-byte SET_REPORT.
+        let get_device = [0x80, 6, 0x00, 0x01, 0, 0, 18, 0];
+        let set_report = [0x21, 0x09, 0x02, 0x03, 0, 0, 2, 0];
+        let mut out = 7_u64.to_le_bytes().to_vec();
+        out.extend_from_slice(&3_u32.to_le_bytes());
+        out.extend_from_slice(&[0x00, 0]);
+        out.extend_from_slice(&2_u32.to_le_bytes());
+        out.extend_from_slice(&set_report);
+        out.extend_from_slice(&[0x55, 0x66]);
+        let out = crate::component_ipc::encode_frame(TAG_SUBMIT, &out).expect("frame");
+        let (end, frames, _, _) = served(&[submit(1, 0x00, 18, Some(get_device)), out]);
+        assert_eq!(end, SessionEnd::Closed);
+        let answers: Vec<_> = frames
+            .iter()
+            .filter(|(tag, _)| matches!(*tag, TAG_COMPLETE | TAG_OUT_WRITTEN))
+            .map(|(tag, body)| (*tag, body.clone()))
+            .collect();
+        let mut written = 3_u32.to_le_bytes().to_vec();
+        written.push(0xEE);
+        // The synthetic tablet stalls SET_REPORT: nothing was taken.
+        written.extend_from_slice(&0_u32.to_le_bytes());
+        let mut plain = 3_u32.to_le_bytes().to_vec();
+        plain.push(2);
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        assert_eq!(answers[0].0, TAG_COMPLETE, "an IN request has no count");
+        assert_eq!(answers[1], (TAG_OUT_WRITTEN, written));
+        assert_eq!(answers[2], (TAG_COMPLETE, plain));
     }
 
     #[test]

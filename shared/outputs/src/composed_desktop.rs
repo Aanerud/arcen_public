@@ -27,6 +27,18 @@
 //! to act ([`ComposedDesktopWatch`]). It keeps no clock: the adapter passes
 //! the time since the display change.
 //!
+//! The stuck shell outlived the session that left it: every later session
+//! found the desktop black before its own display change, which reads as
+//! black by choice. So a desktop black before a change is judged after all
+//! when the adapter says the shell is set to draw something lit there and
+//! nothing covers it ([`ShellBackground`], [`Baseline::Stuck`]). The watch
+//! asks the adapter to act twice: first the cheap notification Windows itself
+//! sends after a mode set, then, when that did not bring the desktop back, a
+//! repaint of the shell's own background ([`WatchStep::RefreshShell`]). The
+//! same watch, shorter, follows a session's restore
+//! ([`ComposedDesktopWatch::restore_budget`]), so a shell left black by a
+//! restore is seen by the session that caused it.
+//!
 //! [`is_black`]: DesktopSample::is_black
 
 use std::time::Duration;
@@ -154,15 +166,231 @@ pub enum Reading {
     Unreadable,
 }
 
+/// What the shell is set to draw where no window covers the desktop, as the
+/// adapter reads it beside the baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellBackground {
+    /// A wallpaper whose pixels are lit, or a solid colour that is not
+    /// black, and nothing but the shell itself (its desktop or taskbar) has
+    /// the foreground.
+    Lit,
+    /// A black solid colour and no wallpaper, or a wallpaper that is black.
+    Black,
+    /// Not known: a wallpaper that could not be examined, or an application
+    /// has the foreground and may cover the desktop (a black full-screen
+    /// player).
+    Unknown,
+}
+
+impl ShellBackground {
+    /// What the shell draws with a wallpaper placed as `placement` says:
+    /// judged from the picture's own pixels, as the desktop is
+    /// ([`sample_bgra`]), only where the picture is all the desktop shows.
+    /// A black picture is black by choice. A picture that leaves the
+    /// background colour showing is lit, or black, only when the colour
+    /// agrees with it; otherwise how much of each the desktop shows is not
+    /// known. A wallpaper the adapter could not examine (`None`), or whose
+    /// placement it could not read, is not known either, never taken as
+    /// lit: a desktop black before the change is then not judged stuck on
+    /// its account.
+    #[must_use]
+    pub const fn of_wallpaper(
+        examined: Option<DesktopSample>,
+        placement: WallpaperPlacement,
+    ) -> Self {
+        let Some(picture) = examined else {
+            return Self::Unknown;
+        };
+        match placement {
+            WallpaperPlacement::Covers | WallpaperPlacement::Cropped { .. }
+                if picture.is_black() =>
+            {
+                Self::Black
+            }
+            WallpaperPlacement::Covers | WallpaperPlacement::Cropped { .. } => Self::Lit,
+            WallpaperPlacement::Framed { background_lit } => {
+                match (picture.is_black(), background_lit) {
+                    (true, false) => Self::Black,
+                    (false, true) => Self::Lit,
+                    _ => Self::Unknown,
+                }
+            }
+            WallpaperPlacement::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Where the shell puts its wallpaper picture on a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperPosition {
+    /// At its own size in the middle.
+    Center,
+    /// Repeated from the corner.
+    Tile,
+    /// Scaled to the monitor, out of proportion.
+    Stretch,
+    /// Scaled whole into the monitor, in proportion.
+    Fit,
+    /// Scaled in proportion until it covers the monitor, cropped.
+    Fill,
+    /// One picture across every monitor.
+    Span,
+}
+
+/// A rectangle of a wallpaper picture, in the picture's own pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureRect {
+    /// Its left edge.
+    pub x: u32,
+    /// Its top edge.
+    pub y: u32,
+    /// Its width, at least one pixel.
+    pub width: u32,
+    /// Its height, at least one pixel.
+    pub height: u32,
+}
+
+/// How the desktop composes the wallpaper, as the adapter reads it.
+///
+/// The adapter judges the picture only by the part of it the monitors show
+/// ([`WallpaperPlacement::visible_part`]): it decodes and samples that part,
+/// never the whole picture when the shell crops it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperPlacement {
+    /// The whole picture covers every monitor: stretched or tiled.
+    Covers,
+    /// The picture is scaled in proportion until it covers a monitor
+    /// `screen_width` by `screen_height` (in any unit) and cropped to it,
+    /// centred: filled, or spanned over a single monitor. Only the centred
+    /// crop shows.
+    Cropped {
+        /// The monitors' width.
+        screen_width: u32,
+        /// The monitors' height.
+        screen_height: u32,
+    },
+    /// The one picture may leave the background colour showing around it
+    /// (fitted or centred); `background_lit` is whether that colour is lit.
+    Framed {
+        /// Whether the background colour is lit ([`BLACK_CHANNEL_SUM`]).
+        background_lit: bool,
+    },
+    /// Not known: the position could not be read, or the monitors show
+    /// different pictures.
+    Unknown,
+}
+
+impl WallpaperPlacement {
+    /// The placement of a wallpaper at `position` (`None`: not read).
+    /// `one_picture` says every monitor shows the same picture: a desktop
+    /// whose monitors show different ones is not judged by one of them.
+    /// `monitors` are the sizes of the monitors on the desktop. A filled
+    /// picture shows one crop on monitors of one shape and different crops
+    /// on monitors of different shapes, and a spanned one shows a crop of
+    /// the whole desktop's bounding box, which on more than one monitor
+    /// includes parts no monitor shows: only one crop that every monitor
+    /// shows is judged, otherwise the placement is not known.
+    #[must_use]
+    pub fn of(
+        position: Option<WallpaperPosition>,
+        one_picture: bool,
+        background_lit: bool,
+        monitors: &[(u32, u32)],
+    ) -> Self {
+        let cropped_to = |shape: Option<&(u32, u32)>| match shape {
+            Some(&(screen_width, screen_height)) if screen_width > 0 && screen_height > 0 => {
+                Self::Cropped {
+                    screen_width,
+                    screen_height,
+                }
+            }
+            _ => Self::Unknown,
+        };
+        match position {
+            _ if !one_picture => Self::Unknown,
+            None => Self::Unknown,
+            Some(WallpaperPosition::Tile | WallpaperPosition::Stretch) => Self::Covers,
+            Some(WallpaperPosition::Fill) => {
+                let first = monitors.first();
+                let one_shape = first.is_some_and(|&(width, height)| {
+                    monitors.iter().all(|&(other_width, other_height)| {
+                        u64::from(width) * u64::from(other_height)
+                            == u64::from(other_width) * u64::from(height)
+                    })
+                });
+                cropped_to(first.filter(|_| one_shape))
+            }
+            Some(WallpaperPosition::Span) => {
+                cropped_to(monitors.first().filter(|_| monitors.len() == 1))
+            }
+            Some(WallpaperPosition::Center | WallpaperPosition::Fit) => {
+                Self::Framed { background_lit }
+            }
+        }
+    }
+
+    /// The part of a `picture_width` by `picture_height` picture the
+    /// monitors show and the adapter samples: all of it, unless the shell
+    /// crops it ([`Self::Cropped`]); `None` when the placement or the
+    /// picture's size is not known.
+    #[must_use]
+    pub fn visible_part(self, picture_width: u32, picture_height: u32) -> Option<PictureRect> {
+        if picture_width == 0 || picture_height == 0 {
+            return None;
+        }
+        let whole = PictureRect {
+            x: 0,
+            y: 0,
+            width: picture_width,
+            height: picture_height,
+        };
+        match self {
+            Self::Covers | Self::Framed { .. } => Some(whole),
+            Self::Unknown => None,
+            Self::Cropped {
+                screen_width,
+                screen_height,
+            } => {
+                let (picture_w, picture_h) = (u64::from(picture_width), u64::from(picture_height));
+                let (screen_w, screen_h) = (u64::from(screen_width), u64::from(screen_height));
+                if screen_w == 0 || screen_h == 0 {
+                    return None;
+                }
+                if picture_w * screen_h > picture_h * screen_w {
+                    // Wider than the monitors: its sides are cut off.
+                    let width = (picture_h * screen_w / screen_h).clamp(1, picture_w);
+                    Some(PictureRect {
+                        x: u32::try_from((picture_w - width) / 2).ok()?,
+                        width: u32::try_from(width).ok()?,
+                        ..whole
+                    })
+                } else {
+                    // Taller (or the same shape): its top and bottom are.
+                    let height = (picture_w * screen_h / screen_w).clamp(1, picture_h);
+                    Some(PictureRect {
+                        y: u32::try_from((picture_h - height) / 2).ok()?,
+                        height: u32::try_from(height).ok()?,
+                        ..whole
+                    })
+                }
+            }
+        }
+    }
+}
+
 /// What the desktop was just before the display change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Baseline {
     /// Lit: a black desktop after the change is a change.
     Lit,
     /// Already black: a desktop that is black by choice (a black wallpaper
-    /// with the taskbar hidden, a black full-screen app) or one already
-    /// stuck. Black after the change is not acted on.
+    /// with the taskbar hidden, a black full-screen app). Black after the
+    /// change is not acted on.
     Dark,
+    /// Black although the shell is set to draw a lit background and nothing
+    /// covers it: a shell an earlier display change left drawing black
+    /// (#553). Judged after the change as a lit baseline is.
+    Stuck,
     /// Not read (a secure desktop, a locked session, a failed read). Black
     /// after the change is not acted on either.
     Unknown,
@@ -178,6 +406,34 @@ impl Baseline {
             Reading::Unreadable => Self::Unknown,
         }
     }
+
+    /// The baseline a reading gives together with what the shell is set to
+    /// draw: a black desktop whose shell should draw it lit is
+    /// [`Baseline::Stuck`], never black by choice.
+    #[must_use]
+    pub const fn judge(reading: Reading, background: ShellBackground) -> Self {
+        match (Self::from_reading(reading), background) {
+            (Self::Dark, ShellBackground::Lit) => Self::Stuck,
+            (baseline, _) => baseline,
+        }
+    }
+
+    /// Whether a desktop black after the change is a fault to act on.
+    #[must_use]
+    pub const fn judges_black(self) -> bool {
+        matches!(self, Self::Lit | Self::Stuck)
+    }
+
+    /// Stable token for logs.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Lit => "lit",
+            Self::Dark => "dark",
+            Self::Stuck => "stuck",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// What the adapter does next.
@@ -187,6 +443,9 @@ pub enum WatchStep {
     SampleAgain,
     /// Tell the shell the displays changed, then sample again.
     NotifyShell,
+    /// The notification did not bring the desktop back: have the shell
+    /// repaint its own background, then sample again.
+    RefreshShell,
     /// The watch is over.
     Done(WatchOutcome),
 }
@@ -202,7 +461,10 @@ pub enum WatchOutcome {
     Unreadable,
     /// It stayed black, the shell was notified, and it came back.
     RecoveredAfterNotify,
-    /// It stayed black after the notification.
+    /// It stayed black after the notification, the shell repainted its
+    /// background, and it came back.
+    RecoveredAfterRefresh,
+    /// It stayed black after the notification and the repaint.
     StillBlack,
     /// It stayed black and the shell was notified, but the desktop stopped
     /// being readable, or the time ran out, before it was judged again.
@@ -225,6 +487,7 @@ impl WatchOutcome {
             Self::Composed => "composed",
             Self::Unreadable => "unreadable",
             Self::RecoveredAfterNotify => "recovered_after_notify",
+            Self::RecoveredAfterRefresh => "recovered_after_refresh",
             Self::StillBlack => "still_black",
             Self::NotifiedUnconfirmed => "notified_unconfirmed",
             Self::OutOfTime => "out_of_time",
@@ -240,23 +503,35 @@ impl WatchOutcome {
         matches!(
             self,
             Self::RecoveredAfterNotify
+                | Self::RecoveredAfterRefresh
                 | Self::StillBlack
                 | Self::NotifiedUnconfirmed
                 | Self::ShellNotRunning
         )
     }
+
+    /// Whether the watch is worth a record the field keeps (a lifecycle
+    /// event): the desktop was black for the whole settle, or a stuck shell
+    /// was seen before the change.
+    #[must_use]
+    pub const fn worth_record(self, baseline: Baseline) -> bool {
+        self.was_black() || matches!(baseline, Baseline::Stuck)
+    }
 }
 
 /// Watches the composed desktop after one display change: a desktop that
-/// was lit before the change and is black for the whole [`BLACK_SETTLE`]
-/// after it, while the shell runs, gets one shell notification and
-/// [`AFTER_NOTIFY`] to come back. A lit sample ends the watch at once, and
-/// so does a black one when the desktop was not lit before the change, so a
-/// working or a dark-by-choice desktop costs one sample.
+/// was lit (or stuck, [`Baseline::Stuck`]) before the change and is black
+/// for the whole [`BLACK_SETTLE`] after it, while the shell runs, gets one
+/// shell notification and [`AFTER_NOTIFY`] to come back, then one repaint of
+/// the shell's background and [`AFTER_NOTIFY`] again. A lit sample ends the
+/// watch at once, and so does a black one when the desktop was black by
+/// choice before the change, so a working or a dark-by-choice desktop costs
+/// one sample.
 #[derive(Debug, Clone)]
 pub struct ComposedDesktopWatch {
     baseline: Baseline,
     notified_at: Option<Duration>,
+    refreshed_at: Option<Duration>,
 }
 
 impl ComposedDesktopWatch {
@@ -265,6 +540,7 @@ impl ComposedDesktopWatch {
         Self {
             baseline,
             notified_at: None,
+            refreshed_at: None,
         }
     }
 
@@ -284,25 +560,29 @@ impl ComposedDesktopWatch {
             } => (sample, shell_running),
         };
         if !sample.is_black() {
-            return WatchStep::Done(if self.notified_at.is_some() {
-                WatchOutcome::RecoveredAfterNotify
-            } else {
-                WatchOutcome::Composed
+            return WatchStep::Done(match (self.notified_at, self.refreshed_at) {
+                (_, Some(_)) => WatchOutcome::RecoveredAfterRefresh,
+                (Some(_), None) => WatchOutcome::RecoveredAfterNotify,
+                (None, None) => WatchOutcome::Composed,
             });
         }
         match self.baseline {
-            Baseline::Lit => {}
+            Baseline::Lit | Baseline::Stuck => {}
             Baseline::Dark => return WatchStep::Done(WatchOutcome::AlreadyDark),
             Baseline::Unknown => return WatchStep::Done(WatchOutcome::NoBaseline),
         }
-        match self.notified_at {
-            Some(at) if elapsed.saturating_sub(at) >= AFTER_NOTIFY => {
+        match (self.notified_at, self.refreshed_at) {
+            (_, Some(at)) if elapsed.saturating_sub(at) >= AFTER_NOTIFY => {
                 WatchStep::Done(WatchOutcome::StillBlack)
             }
-            Some(_) => WatchStep::SampleAgain,
-            None if elapsed < BLACK_SETTLE => WatchStep::SampleAgain,
-            None if !shell_running => WatchStep::Done(WatchOutcome::ShellNotRunning),
-            None => {
+            (Some(at), None) if elapsed.saturating_sub(at) >= AFTER_NOTIFY => {
+                self.refreshed_at = Some(elapsed);
+                WatchStep::RefreshShell
+            }
+            (_, Some(_)) | (Some(_), None) => WatchStep::SampleAgain,
+            (None, None) if elapsed < BLACK_SETTLE => WatchStep::SampleAgain,
+            (None, None) if !shell_running => WatchStep::Done(WatchOutcome::ShellNotRunning),
+            (None, None) => {
                 self.notified_at = Some(elapsed);
                 WatchStep::NotifyShell
             }
@@ -319,15 +599,25 @@ impl ComposedDesktopWatch {
         }
     }
 
-    /// The longest a watch runs: the settle, the wait after the
-    /// notification, and a second for the samples themselves (a GDI sample
-    /// of a large desktop takes tens of milliseconds, so the notification
-    /// lands a little after the settle).
+    /// The longest a watch runs: the settle, the wait after each of the two
+    /// nudges, and a second for the samples themselves (a GDI sample of a
+    /// large desktop takes tens of milliseconds, so each nudge lands a
+    /// little after its turn).
     #[must_use]
     pub const fn budget() -> Duration {
         BLACK_SETTLE
             .saturating_add(AFTER_NOTIFY)
+            .saturating_add(AFTER_NOTIFY)
             .saturating_add(Duration::from_secs(1))
+    }
+
+    /// The longest the watch after a session's restore runs: the settle and
+    /// the wait after the notification. The session is leaving and its
+    /// process may be ended soon after, so the repaint is left to the next
+    /// session, which finds the shell stuck ([`Baseline::Stuck`]).
+    #[must_use]
+    pub const fn restore_budget() -> Duration {
+        BLACK_SETTLE.saturating_add(AFTER_NOTIFY)
     }
 }
 
@@ -367,7 +657,9 @@ mod tests {
         loop {
             match watch.observe(elapsed, reading) {
                 WatchStep::Done(outcome) => return outcome,
-                WatchStep::NotifyShell => panic!("the shell was notified"),
+                WatchStep::NotifyShell | WatchStep::RefreshShell => {
+                    panic!("the shell was nudged")
+                }
                 WatchStep::SampleAgain => elapsed += SAMPLE_INTERVAL,
             }
         }
@@ -558,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn a_desktop_still_black_after_the_notification_is_reported() {
+    fn a_desktop_still_black_after_the_notification_is_repainted_then_reported() {
         let mut watch = ComposedDesktopWatch::new(Baseline::Lit);
         assert_eq!(
             watch.observe(ms(3_100), sample(0, true)),
@@ -570,9 +862,289 @@ mod tests {
         );
         assert_eq!(
             watch.observe(ms(5_100), sample(0, true)),
+            WatchStep::RefreshShell
+        );
+        assert_eq!(
+            watch.observe(ms(7_099), sample(0, true)),
+            WatchStep::SampleAgain
+        );
+        assert_eq!(
+            watch.observe(ms(7_100), sample(0, true)),
             WatchStep::Done(WatchOutcome::StillBlack)
         );
         assert!(WatchOutcome::StillBlack.was_black());
+    }
+
+    #[test]
+    fn a_desktop_that_comes_back_after_the_repaint_is_reported_as_such() {
+        let mut watch = ComposedDesktopWatch::new(Baseline::Lit);
+        assert_eq!(
+            watch.observe(ms(3_000), sample(0, true)),
+            WatchStep::NotifyShell
+        );
+        assert_eq!(
+            watch.observe(ms(5_000), sample(0, true)),
+            WatchStep::RefreshShell
+        );
+        assert_eq!(
+            watch.observe(ms(5_250), sample(640, true)),
+            WatchStep::Done(WatchOutcome::RecoveredAfterRefresh)
+        );
+        assert!(WatchOutcome::RecoveredAfterRefresh.was_black());
+    }
+
+    #[test]
+    fn a_shell_left_black_by_an_earlier_change_is_judged_not_taken_as_chosen() {
+        let black = sample(2, true);
+        // Black before the change, the shell set to draw a wallpaper and
+        // nothing in front of it: the stuck shell of #553.
+        let baseline = Baseline::judge(black, ShellBackground::Lit);
+        assert_eq!(baseline, Baseline::Stuck);
+        assert!(baseline.judges_black());
+        let mut watch = ComposedDesktopWatch::new(baseline);
+        assert_eq!(watch.observe(ms(0), black), WatchStep::SampleAgain);
+        assert_eq!(watch.observe(ms(3_000), black), WatchStep::NotifyShell);
+        assert_eq!(
+            watch.observe(ms(3_250), sample(900, true)),
+            WatchStep::Done(WatchOutcome::RecoveredAfterNotify)
+        );
+        // A composed desktop after the change is still worth the record:
+        // the shell was stuck before it.
+        assert!(WatchOutcome::Composed.worth_record(Baseline::Stuck));
+        assert!(!WatchOutcome::Composed.worth_record(Baseline::Lit));
+    }
+
+    #[test]
+    fn black_by_choice_stays_black_by_choice() {
+        let black = sample(2, true);
+        // A black solid colour, or an application in front (a black
+        // full-screen player), is never a stuck shell.
+        assert_eq!(
+            Baseline::judge(black, ShellBackground::Black),
+            Baseline::Dark
+        );
+        assert_eq!(
+            Baseline::judge(black, ShellBackground::Unknown),
+            Baseline::Dark
+        );
+        // A lit desktop is lit whatever the shell is set to draw.
+        assert_eq!(
+            Baseline::judge(sample(500, true), ShellBackground::Black),
+            Baseline::Lit
+        );
+        assert_eq!(
+            Baseline::judge(Reading::Unreadable, ShellBackground::Lit),
+            Baseline::Unknown
+        );
+    }
+
+    #[test]
+    fn only_a_wallpaper_with_lit_pixels_makes_a_black_desktop_stuck() {
+        let black_desktop = sample(0, true);
+        let black_picture = sample_bgra(&[0, 0, 0, 255].repeat(16), 16, 4, 4).unwrap();
+        let picture = sample_bgra(&[90, 60, 30, 255].repeat(16), 16, 4, 4).unwrap();
+        let covers = WallpaperPlacement::Covers;
+        assert_eq!(
+            ShellBackground::of_wallpaper(Some(picture), covers),
+            ShellBackground::Lit
+        );
+        assert_eq!(
+            Baseline::judge(
+                black_desktop,
+                ShellBackground::of_wallpaper(Some(picture), covers)
+            ),
+            Baseline::Stuck
+        );
+        // A deliberately black wallpaper, icons and taskbar hidden: black by
+        // choice, never a stuck shell to nudge again and again.
+        assert_eq!(
+            ShellBackground::of_wallpaper(Some(black_picture), covers),
+            ShellBackground::Black
+        );
+        assert_eq!(
+            Baseline::judge(
+                black_desktop,
+                ShellBackground::of_wallpaper(Some(black_picture), covers)
+            ),
+            Baseline::Dark
+        );
+        // A wallpaper that could not be examined proves nothing.
+        assert_eq!(
+            ShellBackground::of_wallpaper(None, covers),
+            ShellBackground::Unknown
+        );
+        assert_eq!(
+            Baseline::judge(black_desktop, ShellBackground::of_wallpaper(None, covers)),
+            Baseline::Dark
+        );
+    }
+
+    #[test]
+    fn a_wallpaper_is_judged_only_where_its_placement_shows_what_the_desktop_draws() {
+        let black_desktop = sample(0, true);
+        let black_picture = sample_bgra(&[0, 0, 0, 255].repeat(16), 16, 4, 4).unwrap();
+        let picture = sample_bgra(&[90, 60, 30, 255].repeat(16), 16, 4, 4).unwrap();
+        // A small lit picture centred on a black background: the desktop is
+        // mostly black by choice, never a stuck shell.
+        let centred_on_black =
+            WallpaperPlacement::of(Some(WallpaperPosition::Center), true, false, HD);
+        assert_eq!(
+            centred_on_black,
+            WallpaperPlacement::Framed {
+                background_lit: false
+            }
+        );
+        assert_eq!(
+            ShellBackground::of_wallpaper(Some(picture), centred_on_black),
+            ShellBackground::Unknown
+        );
+        assert_eq!(
+            Baseline::judge(
+                black_desktop,
+                ShellBackground::of_wallpaper(Some(picture), centred_on_black)
+            ),
+            Baseline::Dark
+        );
+        // Picture and background agree: what the desktop draws is known.
+        let fitted_on_lit = WallpaperPlacement::of(Some(WallpaperPosition::Fit), true, true, HD);
+        assert_eq!(
+            ShellBackground::of_wallpaper(Some(picture), fitted_on_lit),
+            ShellBackground::Lit
+        );
+        assert_eq!(
+            ShellBackground::of_wallpaper(Some(black_picture), centred_on_black),
+            ShellBackground::Black
+        );
+        assert_eq!(
+            ShellBackground::of_wallpaper(Some(black_picture), fitted_on_lit),
+            ShellBackground::Unknown
+        );
+        // A placement not read, or monitors that show different pictures.
+        for unknown in [
+            WallpaperPlacement::of(None, true, true, HD),
+            WallpaperPlacement::of(Some(WallpaperPosition::Fill), false, true, HD),
+        ] {
+            assert_eq!(unknown, WallpaperPlacement::Unknown);
+            assert_eq!(
+                ShellBackground::of_wallpaper(Some(picture), unknown),
+                ShellBackground::Unknown
+            );
+        }
+        for covering in [WallpaperPosition::Tile, WallpaperPosition::Stretch] {
+            assert_eq!(
+                WallpaperPlacement::of(Some(covering), true, false, HD),
+                WallpaperPlacement::Covers
+            );
+        }
+    }
+
+    const HD: &[(u32, u32)] = &[(1920, 1080)];
+
+    /// A filled picture shows only its centred crop: a wide picture lit at
+    /// its sides and black in the middle is black on a 16:9 desktop, and
+    /// is judged by that crop, never by the whole picture.
+    #[test]
+    fn a_filled_wallpaper_is_judged_by_the_crop_the_monitors_show() {
+        let filled = WallpaperPlacement::of(Some(WallpaperPosition::Fill), true, false, HD);
+        assert_eq!(
+            filled,
+            WallpaperPlacement::Cropped {
+                screen_width: 1920,
+                screen_height: 1080
+            }
+        );
+        // A 32:9 picture on 16:9 monitors: the middle half shows.
+        assert_eq!(
+            filled.visible_part(3840, 1080),
+            Some(PictureRect {
+                x: 960,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
+        );
+        // A 4:3 picture: its top and bottom are cut off.
+        assert_eq!(
+            filled.visible_part(1600, 1200),
+            Some(PictureRect {
+                x: 0,
+                y: 150,
+                width: 1600,
+                height: 900
+            })
+        );
+        // A picture of the monitors' own shape shows whole.
+        assert_eq!(
+            filled.visible_part(3840, 2160),
+            Some(PictureRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160
+            })
+        );
+        // Lit only where it is cut off: the crop the adapter samples is
+        // black, and so is what the shell draws.
+        let (width, height) = (32_u32, 9_u32);
+        let mut pixels = Vec::new();
+        for _ in 0..height {
+            for column in 0..width {
+                let lit = !(8..24).contains(&column);
+                pixels.extend_from_slice(if lit {
+                    &[200, 200, 200, 255]
+                } else {
+                    &[0, 0, 0, 255]
+                });
+            }
+        }
+        let crop = filled.visible_part(width, height).unwrap();
+        assert_eq!((crop.x, crop.width), (8, 16));
+        let shown = sample_bgra(
+            &pixels[(crop.x as usize * 4)..],
+            width as usize * 4,
+            crop.width,
+            crop.height,
+        )
+        .unwrap();
+        assert_eq!(
+            ShellBackground::of_wallpaper(Some(shown), filled),
+            ShellBackground::Black
+        );
+        // Monitors of different shapes show different crops; a picture
+        // spanned over several monitors shows parts of a bounding box no
+        // monitor may show: neither is judged.
+        for unknown in [
+            WallpaperPlacement::of(
+                Some(WallpaperPosition::Fill),
+                true,
+                false,
+                &[(1920, 1080), (1920, 1200)],
+            ),
+            WallpaperPlacement::of(
+                Some(WallpaperPosition::Span),
+                true,
+                false,
+                &[(1920, 1080), (1920, 1080)],
+            ),
+            WallpaperPlacement::of(Some(WallpaperPosition::Fill), true, false, &[]),
+        ] {
+            assert_eq!(unknown, WallpaperPlacement::Unknown);
+            assert_eq!(unknown.visible_part(1920, 1080), None);
+        }
+        // Monitors of one shape share one crop; one spanned monitor is filled.
+        assert_eq!(
+            WallpaperPlacement::of(
+                Some(WallpaperPosition::Fill),
+                true,
+                false,
+                &[(1920, 1080), (2560, 1440)],
+            ),
+            filled
+        );
+        assert_eq!(
+            WallpaperPlacement::of(Some(WallpaperPosition::Span), true, false, HD),
+            filled
+        );
     }
 
     #[test]
@@ -635,7 +1207,7 @@ mod tests {
                     assert_eq!(outcome, WatchOutcome::StillBlack);
                     break;
                 }
-                WatchStep::SampleAgain | WatchStep::NotifyShell => {}
+                WatchStep::SampleAgain | WatchStep::NotifyShell | WatchStep::RefreshShell => {}
             }
             // Each sample costs time of its own on top of the interval.
             elapsed += SAMPLE_INTERVAL + ms(40);
@@ -643,5 +1215,22 @@ mod tests {
             assert!(steps < 100);
         }
         assert!(elapsed <= ComposedDesktopWatch::budget(), "{elapsed:?}");
+    }
+
+    #[test]
+    fn the_restore_budget_lets_the_notification_land() {
+        let mut watch = ComposedDesktopWatch::new(Baseline::Lit);
+        let mut elapsed = ms(0);
+        let mut notified = false;
+        while elapsed < ComposedDesktopWatch::restore_budget() {
+            match watch.observe(elapsed, sample(0, true)) {
+                WatchStep::NotifyShell => notified = true,
+                WatchStep::SampleAgain => {}
+                other => panic!("unexpected {other:?} inside the restore budget"),
+            }
+            elapsed += SAMPLE_INTERVAL + ms(40);
+        }
+        assert!(notified);
+        assert_eq!(watch.out_of_time(), WatchOutcome::NotifiedUnconfirmed);
     }
 }

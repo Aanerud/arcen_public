@@ -27,6 +27,8 @@ Before you add a file, ask one question:
 > Could this compile and pass its tests on another operating system?
 
 If yes, it belongs in `shared/`. If you are unsure, it belongs in `shared/`.
+What moves next, and what stays native and why, is in
+[`docs/architecture/shared-roadmap.md`](docs/architecture/shared-roadmap.md).
 
 Platform directories are for the irreducible parts only: grabbing pixels,
 driving a GPU encoder, injecting input, authenticating a user, putting a window
@@ -36,6 +38,60 @@ validation, framing, error taxonomy — is shared.
 The proof this works: of roughly 108,000 lines in the macOS Deck, about 18,000
 are the decoder, the Metal presenter and the display, tablet and HID modules a
 port would replace. A second client is mostly a decoder and a window.
+
+---
+
+## Earned differences: the public release is the baseline
+
+**What is public works. Every difference from it must be earned.**
+
+The baseline is the latest public release, named in
+[`scripts/ci/public-baseline.toml`](scripts/ci/public-baseline.toml). Every
+review compares a change with that release, not only with the previous pull
+request. A difference from the baseline is earned by evidence: a reproduced bug,
+a field report, a measurement. A plausible improvement does not earn it.
+
+Version 0.24.0 taught this. Between v0.23.2 and 0.24.0-b1, 239 commits changed
+about 87,000 lines; one night of "fixes" added 7,200 lines, one of them 910
+lines. Five High bugs came out of that night, each from a change that looked
+reasonable on its own: a weakened guarantee callers could ignore, a side effect
+added to a teardown that may finish late, a copied parser, an identity observed
+rather than handed over. None of them was in the public release.
+
+Every change is one of three classes. Count changed product-code lines
+(`shared/`, `hosts/`, `clients/`, `packaging/`), not tests, comments or blank
+lines.
+
+| Class | Limit | Needs, before it merges |
+| --- | --- | --- |
+| **Fix** (the default; branch `fix/`) | 30 lines, 3 files, one bug. No renames, moves, reformatting or new types; no change to a signature, a return value's meaning, ordering, a timeout, a spawn or what a `Drop` does. | Evidence of the bug against the baseline or `main`; a test that fails before and passes after, or the lab step that shows it; the platform build and tests actually run. |
+| **Repair** (branch `repair/`) | 100 lines, or any contract change. | All of a Fix, plus every caller of a changed contract listed and checked, plus agreement with the maintainers **before the work starts**, recorded as a `Repair-Approved-By:` trailer. |
+| **Rewrite** (branch `rewrite/`) | Any size, a whole path or a feature. | An agreed earned-difference record in [`docs/earned-differences/`](docs/earned-differences/README.md), named by an `Earned-Difference:` trailer: why the baseline path is the cause, which minimal fixes were tried and why they failed, tests that pin the baseline's behaviour first, the lab plan and the way back. |
+
+The rules that come with the classes:
+
+- **Prefer the baseline.** Before writing new logic, read what the public
+  release does for that step. Restoring it is often the whole fix.
+- **Stop at the limit.** A fix that does not fit its class is not grown. Stop,
+  write down the minimal change and its size, and ask the maintainers for the
+  next class.
+  Agents do the same.
+- **A contract change is never a Fix.** If a function now means something
+  weaker, change its type so callers must handle it (`#[must_use]`, a result
+  enum), and check every caller, tests and other platforms included.
+- **One source of truth.** A safety check reads the real thing: the shared
+  parser, the identity the claim returned. Not a copy, not an observation of a
+  shared path.
+- **Run it.** Nothing that changes session order, displays, privacy or deletes
+  data merges without a native build, its tests and a lab run.
+- **Keep the record.** Every merged change gets a line in the maintainers'
+  ledger (kept with the maintainers, outside the published tree),
+  updated when the lab or the field shows whether it held: the track record of
+  fixes within their limit, regressions and reverts.
+
+`scripts/ci/check-fix-budget.py` enforces the limits in the pre-commit hook and
+in CI. `ARCEN_FIX_BUDGET_ALLOW=1` overrides it for one commit; say why in the
+commit message.
 
 ---
 
@@ -266,6 +322,8 @@ cargo clippy --locked -p arcen-deck-core --features runtime,egui,wgpu-presenter 
   -- -D warnings
 python3 scripts/check_shared_contracts.py
 scripts/ci/check-publication-hygiene.sh
+python3 -m unittest scripts/test_check_fix_budget.py
+python3 scripts/ci/check-fix-budget.py   # the change fits its class
 ```
 
 The shared crates are the strict-lint gate. Migrated platform crates still carry

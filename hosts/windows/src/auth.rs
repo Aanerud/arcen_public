@@ -24,8 +24,9 @@ pub struct CheckError {
     /// [`REFUSED_REASON`], or the shared [`SIGN_IN_SERVICE_UNAVAILABLE`]
     /// when Windows could not check the credential (#562).
     pub deck_reason: &'static str,
-    /// `SESSION_AUTH_FAIL`'s reason class.
-    pub reason_class: &'static str,
+    /// The shared fact `SESSION_AUTH_FAIL` is logged as
+    /// (`arcen_telemetry::session_failure`).
+    pub failure: arcen_telemetry::session_failure::CommonFailure,
     /// The log's detail.
     pub detail: String,
 }
@@ -37,7 +38,7 @@ impl CheckError {
     pub fn refused(detail: impl Into<String>) -> Self {
         Self {
             deck_reason: REFUSED_REASON,
-            reason_class: "invalid_credentials",
+            failure: arcen_telemetry::session_failure::CommonFailure::InvalidCredentials,
             detail: detail.into(),
         }
     }
@@ -47,7 +48,7 @@ impl CheckError {
     pub fn unavailable(detail: impl Into<String>) -> Self {
         Self {
             deck_reason: SIGN_IN_SERVICE_UNAVAILABLE,
-            reason_class: "sign_in_service_unavailable",
+            failure: arcen_telemetry::session_failure::CommonFailure::CheckUnavailable,
             detail: detail.into(),
         }
     }
@@ -324,9 +325,10 @@ fn authenticate_windows_blocking(
         )
     };
     if let Err(error) = result {
+        // Before the password is proved the name is only a claim: it is
+        // not written to a failed sign-in's log, here or in its record.
         tracing::warn!(
             target: crate::logging::AUTH,
-            user = %username,
             code = error.code().0,
             "LogonUser failed"
         );
@@ -481,9 +483,9 @@ fn authenticate_windows_blocking(
     username: &str,
     _password: &str,
 ) -> Result<AuthenticatedAccount, LogonFailure> {
+    let _ = username;
     tracing::warn!(
         target: crate::logging::AUTH,
-        user = %username,
         "authenticate_windows stub on non-Windows build - denying"
     );
     Err(LogonFailure::Logon(

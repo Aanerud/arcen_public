@@ -3,8 +3,10 @@
 //! The service's work: recover at start, then serve verified Deck
 //! connections, one device each and several at once — claim the prepared
 //! device the Deck asked for (`component_ipc::TAG_SELECT`; an older Deck
-//! gets the tablet the service picks), bridge it through the shared
-//! exporter and session, and put it back when the Deck goes away.
+//! that names none is refused, unless an administrator chose to give it the
+//! tablet the service picks: `component_ipc::SilentDeck`, #791), bridge it
+//! through the shared exporter and session, and put it back when the Deck
+//! goes away.
 //!
 //! Each session holds a lease of the shared
 //! `arcen_usb_bridge::component_lease` policy, granted for the console
@@ -12,7 +14,10 @@
 //! ([`session_changed`]), a console poll, the client's exit and a stop
 //! revoke it; the session then tells the Deck why, stops serving, cancels
 //! its transfers and gives the tablet its own driver back. A screen lock by
-//! the same user keeps the lease.
+//! the same user keeps the lease. The lease is watched from the grant: a
+//! revocation or the request deadline cancels the read of the Deck's
+//! request, and a claim checks the lease under the journal lock and again
+//! once the device is bound (`OpeningPhase`, #715 R6-02).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -21,19 +26,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arcen_usb_bridge::component_ipc::{
-    CaptureKind, CaptureRequest, ComponentInfo, SELECT_WAIT, TAG_ERROR, encode_error, read_select,
-    write_frame,
+    CaptureKind, CaptureRequest, ComponentInfo, PROOF_REFUSED, SELECT_WAIT, SilentDeck, TAG_ERROR,
+    encode_error, read_select, write_frame,
 };
-use arcen_usb_bridge::component_lease::{Lease, LeaseAuthority, Revocation, SessionChange};
+use arcen_usb_bridge::component_lease::{
+    Lease, LeaseAuthority, OpeningPhase, Revocation, SessionChange,
+};
 use arcen_usb_bridge::component_session::{
     SessionEnd, SessionRevocation, SessionStop, UrbCodec, serve_session,
 };
 use arcen_usb_bridge::winusb_package::{ClaimChoice, choose_instance, instance_serial};
-use arcen_usb_bridge::{CapturedUsbDevice, UsbExporter};
+use arcen_usb_bridge::{CapturedUsbDevice, ReleaseReason, UsbExporter};
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 
 use super::claim::{self, Journal, Package};
-use super::pipe::{self, ClientPolicy, Connection};
+use super::pipe::{self, Arrival, ClientPolicy, Connection};
 use super::winusb::WinUsbDevice;
 use crate::codec::ProtocolUrbCodec;
 
@@ -94,6 +101,9 @@ pub(crate) fn session_changed(event: u32, session: u32) {
     let revoked = authority().on_change(change);
     revoke_current(revoked);
 }
+/// The file in the component root by which an administrator gives a Deck
+/// that names no device the first tablet, as before #791.
+pub(crate) const ALLOW_UNNAMED_CAPTURE: &str = "allow-unnamed-capture";
 /// The log is cut in half when it grows past this.
 const LOG_LIMIT: u64 = 1024 * 1024;
 
@@ -102,6 +112,9 @@ const LOG_LIMIT: u64 = 1024 * 1024;
 pub(crate) struct Config {
     pub(crate) root: PathBuf,
     pub(crate) policy: ClientPolicy,
+    /// What a Deck that names no device gets: refused, unless an
+    /// administrator chose the first tablet (`allow-unnamed-capture`).
+    pub(crate) silent: SilentDeck,
     /// Lab only: serve an emulated tablet instead of claiming one.
     pub(crate) emulate: bool,
     /// Also print log lines (console mode).
@@ -109,10 +122,18 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    /// The installed configuration: the component root, and the Deck
+    /// The installed configuration: the component root, the Deck
     /// executables listed in `allowed-clients.txt` (one path per line;
-    /// written by the installer) or the default install path.
+    /// written by the installer) or the default install path, and, only
+    /// when an administrator put the file `allow-unnamed-capture` there,
+    /// the first tablet for a Deck that names no device (#791).
     pub(crate) fn installed(root: PathBuf) -> Self {
+        let unnamed = root.join(ALLOW_UNNAMED_CAPTURE);
+        let silent = if unnamed.exists() && super::common::require_trusted(&unnamed).is_ok() {
+            SilentDeck::FirstTablet
+        } else {
+            SilentDeck::Refused
+        };
         let list = root.join("allowed-clients.txt");
         // Only an administrator's list is honoured; otherwise the default.
         let trusted = list.exists() && super::common::require_trusted(&list).is_ok();
@@ -144,6 +165,7 @@ impl Config {
                 #[cfg(feature = "lab-emulate")]
                 any_session: false,
             },
+            silent,
             emulate: false,
             echo: false,
         }
@@ -208,6 +230,18 @@ pub(crate) fn run(config: &Config, stop: &AtomicBool) {
         env!("CARGO_PKG_VERSION"),
         config.policy.allowed_images
     ));
+    log.line(&match super::signer::own_publisher() {
+        Ok(Some(publisher)) => {
+            format!("release-signed by {publisher}: serving only a Deck it signed")
+        }
+        Ok(None) => "unsigned service: Decks are checked by user and path only".to_owned(),
+        Err(error) => format!("{error}: serving no Deck until it can be verified"),
+    });
+    if config.silent == SilentDeck::FirstTablet {
+        log.line(&format!(
+            "{ALLOW_UNNAMED_CAPTURE}: a Deck that names no device gets the first tablet"
+        ));
+    }
     for line in claim::recover(&config.journal()) {
         log.line(&line);
     }
@@ -276,6 +310,11 @@ fn serve_one(config: &Config, log: &Log, connection: &Connection) {
     if let Some(reason) = super::common::system_refusal() {
         return refuse(connection, log, &reason);
     }
+    // Before the lease: only the Deck this service's publisher signed.
+    if let Err(reason) = &connection.signed {
+        log.line(&format!("not the signed Deck: {reason}"));
+        return refuse(connection, log, PROOF_REFUSED);
+    }
     // The lease comes first: nothing touches the tablet for a Deck whose
     // console moved while it was verified.
     let revocation = Arc::new(SessionRevocation::new());
@@ -319,28 +358,120 @@ fn serve_leased(
     lease: Lease,
     revocation: &Arc<SessionRevocation>,
 ) {
-    // A current Deck names the device first; an older one sends nothing
-    // until the hello and gets the tablet the service picks.
-    let request = if connection.readable_within(SELECT_WAIT) {
-        match read_select(&mut connection.reader()) {
-            Ok(request) => Some(request),
-            Err(error) => return refuse(connection, log, &error),
-        }
+    let handle = connection.handle();
+    let stop = SessionStop {
+        // After a revocation notice, only cancel our own I/O so the Deck can
+        // still read the notice; the handle closes when the session ends.
+        abort: {
+            let revocation = Arc::clone(revocation);
+            Arc::new(move || {
+                if revocation.is_revoked() {
+                    handle.cancel();
+                } else {
+                    handle.abort();
+                }
+            })
+        },
+        revocation: Arc::clone(revocation),
+    };
+    let phase = Mutex::new(OpeningPhase::Request);
+    let cleared = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Watched from the lease on, so a revocation, the request deadline or
+        // a stop also ends the opening's read (#715 R6-02).
+        scope.spawn(|| watch(connection, lease, &stop, &phase, &cleared, &finished));
+        // Set however the session ends (a panic included), or the scope
+        // would wait for the watcher forever with the tablet claimed.
+        let _finish = Finish(&finished);
+        open_and_serve(config, log, connection, lease, &stop, &phase, &cleared);
+    });
+}
+
+fn set_phase(phase: &Mutex<OpeningPhase>, next: OpeningPhase) {
+    *phase
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+}
+
+/// `Ok` while lease `lease` is held and not revoked; otherwise the reason
+/// the Deck is given.
+fn still_held(lease: Lease, revocation: &SessionRevocation) -> Result<(), String> {
+    if let Some(reason) = revocation.reason() {
+        return Err(reason);
+    }
+    if authority().holds(lease.id) {
+        Ok(())
     } else {
-        None
+        Err("the tablet was released: this Deck's lease is no longer valid".to_owned())
+    }
+}
+
+/// The connection was refused or ended before it named a device.
+struct Ended;
+
+/// The Deck's device request, or `None` for a Deck that names none where
+/// an administrator allows it.
+fn read_request(
+    config: &Config,
+    log: &Log,
+    connection: &Connection,
+    lease: Lease,
+    revocation: &SessionRevocation,
+) -> Result<Option<CaptureRequest>, Ended> {
+    // A current Deck names the device first. One that names none (an older
+    // Deck) is served as the shared `SilentDeck` policy says: refused,
+    // unless an administrator chose the first tablet (#791).
+    let refusal = match connection.arrival_within(SELECT_WAIT, || revocation.is_revoked()) {
+        Arrival::Data => match read_select(&mut connection.reader()) {
+            Ok(request) => return Ok(Some(request)),
+            Err(error) => revocation.reason().unwrap_or(error),
+        },
+        Arrival::Silent => match config.silent.request() {
+            Ok(_) => return Ok(None),
+            Err(refusal) => refusal.to_owned(),
+        },
+        Arrival::Closed => {
+            log.line(&format!(
+                "lease {}: the Deck went away before naming a device",
+                lease.id
+            ));
+            return Err(Ended);
+        }
+        Arrival::Interrupted => revocation.reason().unwrap_or_else(|| "stopped".to_owned()),
+    };
+    refuse(connection, log, &refusal);
+    Err(Ended)
+}
+
+fn open_and_serve(
+    config: &Config,
+    log: &Log,
+    connection: &Connection,
+    lease: Lease,
+    stop: &SessionStop,
+    phase: &Mutex<OpeningPhase>,
+    cleared: &AtomicBool,
+) {
+    let revocation = &stop.revocation;
+    let Ok(request) = read_request(config, log, connection, lease, revocation) else {
+        return;
     };
     log.line(&format!(
         "lease {}: {}",
         lease.id,
         request.as_ref().map_or_else(
-            || "an older Deck: the attached tablet".to_owned(),
+            || format!("names no device, {ALLOW_UNNAMED_CAPTURE}: the attached tablet"),
             |request| format!("asks for {}", request.describe())
         )
     ));
+    set_phase(phase, OpeningPhase::Claim);
     let captured = if config.emulate {
         emulated(request.as_ref())
     } else {
-        claim_requested(config, log, request.as_ref())
+        claim_requested(config, log, request.as_ref(), || {
+            still_held(lease, revocation)
+        })
     };
     let Captured {
         device,
@@ -350,6 +481,16 @@ fn serve_leased(
         Ok(captured) => captured,
         Err(error) => return refuse(connection, log, &error),
     };
+    // A revocation that raced the bind gives the device back at once: its
+    // release hook restores the driver (#715 R6-02).
+    if let Err(reason) = still_held(lease, revocation) {
+        let outcome = device.release(ReleaseReason::UserSwitch);
+        log.line(&format!(
+            "lease {}: revoked while binding; device given back ({outcome:?})",
+            lease.id
+        ));
+        return refuse(connection, log, &reason);
+    }
     let admitted = if forwarded {
         UsbExporter::forwarded(device)
     } else {
@@ -368,24 +509,6 @@ fn serve_leased(
         }
     };
     let codec: Arc<dyn UrbCodec> = Arc::new(ProtocolUrbCodec);
-    let handle = connection.handle();
-    let stop = SessionStop {
-        // After a revocation notice, only cancel our own I/O so the Deck can
-        // still read the notice; the handle closes when the session ends.
-        abort: {
-            let revocation = Arc::clone(revocation);
-            Arc::new(move || {
-                if revocation.is_revoked() {
-                    handle.cancel();
-                } else {
-                    handle.abort();
-                }
-            })
-        },
-        revocation: Arc::clone(revocation),
-    };
-    let cleared = AtomicBool::new(false);
-    let finished = AtomicBool::new(false);
     let backend = if config.emulate { "emulated" } else { "winusb" };
     let info = if request.is_some() {
         ComponentInfo {
@@ -398,21 +521,16 @@ fn serve_leased(
     } else {
         ComponentInfo::legacy(backend)
     };
-    let outcome = std::thread::scope(|scope| {
-        scope.spawn(|| watch(connection, lease, &stop, &cleared, &finished));
-        // Set however the session ends (a panic included), or the scope
-        // would wait for the watcher forever with the tablet claimed.
-        let _finish = Finish(&finished);
-        serve_session(
-            &exporter,
-            &codec,
-            &info,
-            &mut connection.reader(),
-            connection.writer(),
-            || cleared.store(true, Ordering::Release),
-            &stop,
-        )
-    });
+    set_phase(phase, OpeningPhase::Serving);
+    let outcome = serve_session(
+        &exporter,
+        &codec,
+        &info,
+        &mut connection.reader(),
+        connection.writer(),
+        || cleared.store(true, Ordering::Release),
+        stop,
+    );
     match outcome {
         Ok(SessionEnd::Closed) => {}
         Ok(SessionEnd::Refused(reason)) => log.line(&format!("session refused: {reason}")),
@@ -439,29 +557,44 @@ impl Drop for Finish<'_> {
     }
 }
 
-/// Watches one session until it finishes: the first-request deadline, the
-/// console (a poll that backs up session notifications and is the only
-/// signal in console mode), the verified client process, and a revoked
-/// session that has not ended within [`NOTICE_GRACE`] (its I/O is cancelled,
-/// then, after three times that, the client is disconnected).
+/// Watches one session from its lease until it finishes: while the request
+/// is read, the shared opening rule (a revocation or the request deadline
+/// cancels the read; `OpeningPhase::cancels_io`); once serving, the
+/// first-request deadline; throughout, the console (a poll that backs up
+/// session notifications and is the only signal in console mode) and the
+/// verified client process; and a serving session revoked but not ended
+/// within [`NOTICE_GRACE`] (its I/O is cancelled, then, after three times
+/// that, the client is disconnected).
 fn watch(
     connection: &Connection,
     lease: Lease,
     stop: &SessionStop,
+    phase: &Mutex<OpeningPhase>,
     cleared: &AtomicBool,
     finished: &AtomicBool,
 ) {
-    let started = std::time::Instant::now();
+    let leased = std::time::Instant::now();
+    let mut serving_since = None;
     let mut revoked_at = None;
     let mut aborted = false;
     let mut disconnected = false;
     while !finished.load(Ordering::Acquire) {
-        if !cleared.load(Ordering::Acquire)
-            && started.elapsed() >= FIRST_REQUEST_TIMEOUT
-            && !aborted
-        {
-            (stop.abort)();
-            aborted = true;
+        let current = *phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // At every step: a cancel reaches only I/O already pending.
+        if current.cancels_io(leased.elapsed(), stop.revocation.is_revoked()) {
+            connection.handle().cancel();
+        }
+        if current == OpeningPhase::Serving {
+            let since = *serving_since.get_or_insert_with(std::time::Instant::now);
+            if !cleared.load(Ordering::Acquire)
+                && since.elapsed() >= FIRST_REQUEST_TIMEOUT
+                && !aborted
+            {
+                (stop.abort)();
+                aborted = true;
+            }
         }
         // SAFETY: no arguments.
         let console = unsafe { WTSGetActiveConsoleSessionId() };
@@ -479,7 +612,7 @@ fn watch(
             stop.revocation
                 .revoke("the tablet was released: this Deck's lease is no longer valid");
         }
-        if stop.revocation.is_revoked() {
+        if stop.revocation.is_revoked() && current == OpeningPhase::Serving {
             let since = *revoked_at.get_or_insert_with(std::time::Instant::now);
             if since.elapsed() >= NOTICE_GRACE && !aborted {
                 (stop.abort)();
@@ -494,13 +627,14 @@ fn watch(
     }
 }
 
-/// Claims the attached, prepared device `request` names (an older Deck's
-/// request is the first attached tablet), and nothing else
-/// (`winusb_package::choose_instance`).
+/// Claims the attached, prepared device `request` names (no request: the
+/// first attached tablet, an administrator's choice), and nothing else
+/// (`winusb_package::choose_instance`), while `leased` says the lease holds.
 fn claim_requested(
     config: &Config,
     log: &Log,
     request: Option<&CaptureRequest>,
+    leased: impl Fn() -> Result<(), String>,
 ) -> Result<Captured, String> {
     let journal = config.journal();
     // Recovery, the choice and the claim run under the journal's one lock,
@@ -512,13 +646,16 @@ fn claim_requested(
             log.line(&line);
         }
     }
+    // The wait for the lock may have outlived the lease: nothing is bound
+    // for a revoked one (#715 R6-02).
+    leased()?;
     let request = request
         .cloned()
         .unwrap_or_else(|| CaptureRequest::tablet(None, None));
     let models = Package::prepared_models(&config.packages());
     let attached = super::devices::present_usb_instances()?;
     let claimed: Vec<String> = journal
-        .load()
+        .load()?
         .claims
         .iter()
         .map(|claim| claim.instance_id.clone())

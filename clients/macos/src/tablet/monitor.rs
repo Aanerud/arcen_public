@@ -185,7 +185,22 @@ impl TabletEventMonitor {
                         sample,
                         dispatch_age,
                     }),
-                    None if is_mouse_button(event_ref) => Some(TabletMonitorEvent::InputEdge),
+                    None if is_mouse_button(event_ref) => {
+                        let kind = event_ref.r#type();
+                        Some(
+                            match driver_click_for_event(
+                                kind.0,
+                                other_button_number(event_ref, kind),
+                            ) {
+                                Some((click, pressed)) => TabletMonitorEvent::DriverClick {
+                                    click,
+                                    pressed,
+                                    dispatch_age,
+                                },
+                                None => TabletMonitorEvent::InputEdge,
+                            },
+                        )
+                    }
                     None => None,
                 }
             }));

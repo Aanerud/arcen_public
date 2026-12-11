@@ -15,8 +15,9 @@
 //!   ([`LaneRole::for_frame_type`]).
 //! - **Establishing the carrier.** [`connect_session_lanes`] (Deck) and
 //!   [`accept_session_lanes`] (Pier) start the lane runtime on a QUIC
-//!   connection, keep its send window interactive and open or accept the
-//!   control lane.
+//!   connection, open or accept the control lane and then keep its send
+//!   window interactive for as long as the lanes live. A Pier's setup that
+//!   ends without a control lane closes the connection.
 //! - **Authorizing the attachment.** [`grant_attachment`] (Pier, after
 //!   authentication) and [`accept_attachment`] (Deck, on `lane_attachment`).
 //! - **Reading and writing session records.** [`SessionLaneReader`] and
@@ -29,6 +30,7 @@
 //!   newest sender of a role across reopenings.
 
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arcen_protocol::lanes::{
@@ -40,12 +42,11 @@ use arcen_protocol::lanes::{
 use arcen_telemetry::lifecycle_fields::PreauthEnd;
 use bytes::Bytes;
 use quinn::{Connection, ConnectionError, VarInt};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::{
     DirectQuicDialParams, Lane, LaneConnection, LaneExit, LaneOpenFailure, LaneQueueBounds,
     LaneReceiver, LaneRuntimeConfig, LaneSender, LaneWaitError, QuicTransportError,
-    keep_send_window_interactive,
 };
 use crate::lanes::{
     LaneEndReason, LaneFailure, LaneRecoveryAction, LaneRegistryError, SupersededLane,
@@ -89,13 +90,17 @@ impl SessionLaneReader {
 
     /// Reads the next session record.
     ///
+    /// The record keeps the buffer it was read into, and a record that does
+    /// not decode is zeroed (`SessionRecord::decode_owned`), so a Pier that
+    /// wipes a sign-in text leaves no other copy of it here.
+    ///
     /// # Errors
     ///
     /// The lane's [`LaneExit`]; a record that fails to decode is reported as
     /// [`LaneFailure::MalformedFrame`] first.
     pub async fn next_record(&mut self) -> Result<SessionRecord, LaneExit> {
-        let body = self.receiver.recv_frame().await?;
-        SessionRecord::decode_body(&body).map_err(|_: SessionRecordError| {
+        let body = self.receiver.recv_frame_owned().await?;
+        SessionRecord::decode_owned(body).map_err(|_: SessionRecordError| {
             let failure = LaneFailure::MalformedFrame;
             let action = self.receiver.fail(failure);
             LaneExit::Failed { failure, action }
@@ -196,10 +201,11 @@ impl std::fmt::Display for SessionLaneSetupError {
 
 impl std::error::Error for SessionLaneSetupError {}
 
-/// Deck: dials the Pier, starts the lane runtime, keeps the connection's
-/// send window interactive (the Deck's equivalent of the Pier's
-/// [`keep_send_window_interactive`], so bulk clipboard bytes cannot sit in
-/// QUIC ahead of input and microphone frames) and opens the control lane.
+/// Deck: dials the Pier, starts the lane runtime, opens the control lane and
+/// then keeps the connection's send window interactive
+/// ([`LaneConnection::keep_send_window_interactive`], so bulk clipboard bytes
+/// cannot sit in QUIC ahead of input and microphone frames) for as long as
+/// the lanes live.
 ///
 /// The endpoint in `params` is kept alive by the returned connection's
 /// endpoint handle; the caller keeps `params.endpoint` (cloned) for as long
@@ -219,7 +225,6 @@ pub async fn connect_session_lanes(
     let connection = connecting
         .await
         .map_err(|error| SessionLaneSetupError::Connect(QuicTransportError::Connection(error)))?;
-    tokio::spawn(keep_send_window_interactive(connection.clone()));
     let lanes = LaneConnection::start(connection, config);
     let control = match lanes.open_lane(LaneRole::Control).await {
         Ok(lane) => lane,
@@ -229,14 +234,44 @@ pub async fn connect_session_lanes(
         }) => return Err(SessionLaneSetupError::Mismatch(mismatch)),
         Err(error) => return Err(SessionLaneSetupError::Open(error)),
     };
+    lanes.keep_send_window_interactive();
     Ok((lanes, split_control(control)))
 }
 
-/// Pier: starts the lane runtime on an accepted connection, keeps its send
-/// window interactive and waits up to `control_timeout` for the Deck's
-/// control lane. A pre-lane Deck is told why on its own stream and closed
-/// with the version-mismatch code; this returns
-/// [`SessionLaneSetupError::Mismatch`] for it, which the Pier logs.
+/// Close reason a Pier sends when a connection was not admitted before its
+/// deadline (application close code 0).
+pub const ADMISSION_DEADLINE_CLOSE_REASON: &[u8] = b"admission deadline exceeded";
+
+/// Closes a connection that setup has not admitted, on every exit but an
+/// admission or a mismatch refusal, which closes it itself after telling
+/// the peer why. Covers a cancelled setup future as well as an error.
+struct CloseUnlessAdmitted(Option<Connection>);
+
+impl CloseUnlessAdmitted {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseUnlessAdmitted {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            connection.close(VarInt::from_u32(0), ADMISSION_DEADLINE_CLOSE_REASON);
+        }
+    }
+}
+
+/// Pier: starts the lane runtime on an accepted connection, waits up to
+/// `control_timeout` for the Deck's control lane and then keeps the
+/// connection's send window interactive for as long as the lanes live. A
+/// pre-lane Deck is told why on its own stream and closed with the
+/// version-mismatch code; this returns [`SessionLaneSetupError::Mismatch`]
+/// for it, which the Pier logs.
+///
+/// Any other unsuccessful exit, a timeout included, closes the connection
+/// with [`ADMISSION_DEADLINE_CLOSE_REASON`] before it returns, and so does
+/// dropping the returned future before it completes: nothing this function
+/// started keeps an unadmitted connection open.
 ///
 /// # Errors
 ///
@@ -247,17 +282,25 @@ pub async fn accept_session_lanes(
     config: LaneRuntimeConfig,
     control_timeout: Duration,
 ) -> Result<(LaneConnection, SessionLane), SessionLaneSetupError> {
-    tokio::spawn(keep_send_window_interactive(connection.clone()));
+    let unadmitted = CloseUnlessAdmitted(Some(connection.clone()));
     let lanes = LaneConnection::start(connection, config);
-    let lane = tokio::time::timeout(control_timeout, lanes.next_peer_lane(LaneRole::Control))
+    let lane = match tokio::time::timeout(control_timeout, lanes.next_peer_lane(LaneRole::Control))
         .await
-        .map_err(|_| SessionLaneSetupError::Timeout)?
-        .map_err(|error| {
-            lanes.local_mismatch().map_or(
-                SessionLaneSetupError::Ended(error),
-                SessionLaneSetupError::Mismatch,
-            )
-        })?;
+    {
+        Ok(Ok(lane)) => lane,
+        Ok(Err(error)) => {
+            return Err(match lanes.local_mismatch() {
+                Some(mismatch) => {
+                    unadmitted.disarm();
+                    SessionLaneSetupError::Mismatch(mismatch)
+                }
+                None => SessionLaneSetupError::Ended(error),
+            });
+        }
+        Err(_elapsed) => return Err(SessionLaneSetupError::Timeout),
+    };
+    unadmitted.disarm();
+    lanes.keep_send_window_interactive();
     Ok((lanes, split_control(lane)))
 }
 
@@ -933,6 +976,27 @@ enum SocketReadState {
 /// that never answers holds nothing longer than this.
 pub const SESSION_CONTROL_LINGER: Duration = Duration::from_secs(2);
 
+/// Graceful closes of dropped [`SessionLaneSocket`]s that may run at once
+/// in one process. Past it a dropped socket closes its connection in order
+/// at once, without waiting for the peer, so overlapping refusals and
+/// disconnects cannot pile up closing tasks while new connections arrive.
+pub const SESSION_LINGER_CAPACITY: usize = 64;
+
+/// Bytes a graceful close reads and discards from the peer's control lane
+/// while it waits for the peer to finish; a peer that keeps sending past
+/// it is closed then rather than at [`SESSION_CONTROL_LINGER`].
+pub const SESSION_LINGER_DISCARD_BYTES: usize = 1024 * 1024;
+
+static SESSION_LINGER_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn session_linger_slot() -> Option<OwnedSemaphorePermit> {
+    Arc::clone(
+        SESSION_LINGER_SLOTS.get_or_init(|| Arc::new(Semaphore::new(SESSION_LINGER_CAPACITY))),
+    )
+    .try_acquire_owned()
+    .ok()
+}
+
 /// Whether the peer closed `connection` in order
 /// ([`SESSION_CLOSED_CLOSE_CODE`]): it ended the session deliberately after
 /// its control lane was delivered, so the end is not a transport loss.
@@ -983,6 +1047,38 @@ pub fn preauth_end(close: Option<&ConnectionError>) -> PreauthEnd {
     }
 }
 
+/// How a control lane that failed ended, for a Pier waiting for a sign-in:
+/// a departure, a client that sent no session record, or a lane failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlLaneEnd {
+    /// The QUIC connection ended: the client closed it, or it was lost. Its
+    /// close reason says which ([`preauth_end`]).
+    ConnectionLost,
+    /// The client sent something that is no session record: a partial,
+    /// oversized or malformed frame, or another transport layout.
+    Malformed,
+    /// The lane failed or was cancelled while the connection stayed up.
+    Failed,
+}
+
+/// How the control lane that yielded `exit` ended (#503, #632): only
+/// [`ControlLaneEnd::ConnectionLost`] is a departure; the others are a
+/// failed sign-in, whatever the connection does afterwards.
+#[must_use]
+pub const fn control_lane_end(exit: &LaneExit) -> ControlLaneEnd {
+    match exit {
+        LaneExit::ConnectionLost { mismatch: None } => ControlLaneEnd::ConnectionLost,
+        LaneExit::ConnectionLost { mismatch: Some(_) }
+        | LaneExit::Failed {
+            failure: LaneFailure::PartialFrame | LaneFailure::Oversize | LaneFailure::MalformedFrame,
+            ..
+        } => ControlLaneEnd::Malformed,
+        LaneExit::Failed { .. } | LaneExit::Cancelled(_) | LaneExit::Finished => {
+            ControlLaneEnd::Failed
+        }
+    }
+}
+
 /// The control lane of one connection as a `Stream` of received
 /// [`SessionRecord`]s and a `Sink` of records to send, so a product's
 /// existing session code (authentication, hello, attachment dispatch) runs
@@ -997,7 +1093,8 @@ pub fn preauth_end(close: Option<&ConnectionError>) -> PreauthEnd {
 /// the control lane, as a WebSocket close does.
 ///
 /// Dropping the socket closes the session gracefully in the background,
-/// bounded by [`SESSION_CONTROL_LINGER`]: the control lane is finished, the
+/// bounded by [`SESSION_CONTROL_LINGER`], [`SESSION_LINGER_DISCARD_BYTES`]
+/// and [`SESSION_LINGER_CAPACITY`]: the control lane is finished, the
 /// peer's QUIC stack must acknowledge all of it (so a refusal or close
 /// reason written just before the drop is delivered, not abandoned), the
 /// peer is given the chance to read to the end and finish its own side, and
@@ -1054,11 +1151,16 @@ impl Drop for SessionLaneSocket {
             close_in_order(&self.lanes);
             return;
         };
-        runtime.spawn(close_gracefully(
-            self.lanes.clone(),
-            self.sender.clone(),
-            read,
-        ));
+        let Some(slot) = session_linger_slot() else {
+            close_in_order(&self.lanes);
+            return;
+        };
+        let lanes = self.lanes.clone();
+        let sender = self.sender.clone();
+        runtime.spawn(async move {
+            close_gracefully(lanes, sender, read).await;
+            drop(slot);
+        });
     }
 }
 
@@ -1097,7 +1199,8 @@ async fn close_gracefully(lanes: LaneConnection, sender: LaneSender, read: Socke
 }
 
 /// Reads the peer's side of the control lane to its end, discarding what
-/// remains: the socket's owner is gone.
+/// remains without decoding it (the socket's owner is gone), and gives up
+/// after [`SESSION_LINGER_DISCARD_BYTES`].
 async fn drain_control(read: SocketReadState) {
     let mut reader = match read {
         SocketReadState::Idle(reader) => reader,
@@ -1107,7 +1210,13 @@ async fn drain_control(read: SocketReadState) {
         },
         SocketReadState::Done => return,
     };
-    while reader.next_record().await.is_ok() {}
+    let mut discarded = 0_usize;
+    while discarded < SESSION_LINGER_DISCARD_BYTES {
+        match reader.receiver.recv_frame().await {
+            Ok(frame) => discarded = discarded.saturating_add(frame.len().max(1)),
+            Err(_) => return,
+        }
+    }
 }
 
 impl futures_core::Stream for SessionLaneSocket {

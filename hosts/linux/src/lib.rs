@@ -30,6 +30,7 @@ pub mod input;
 pub mod logging;
 pub mod media;
 pub mod microphone_input;
+pub mod microphone_probe;
 pub mod net;
 pub mod netinfo;
 pub mod service_signals;

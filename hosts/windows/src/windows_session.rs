@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 
-use arcen_protocol::messages::{AuthResponse, VideoSelectionIntent};
+use arcen_protocol::messages::{AuthMultiMonitorOfferMsg, AuthResponse, VideoSelectionIntent};
 use arcen_protocol::{ChromaSubsampling, VideoCodec};
 use arcen_session::console_session::{ConsoleNotice, ConsoleRefusal, ForeignService};
 use arcen_telemetry::CorrelationId;
@@ -144,6 +144,10 @@ pub struct AgentConfig {
     /// `pier.json`. Absent (an older service): on.
     #[serde(default)]
     hid_forward: arcen_usb_bridge::HidForwardPolicy,
+    /// `usb.native_tablet` as written; absent (or an older service): the
+    /// Windows default, on where the session has a Windows Ink pen device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_tablet: Option<arcen_session::pier_config::NativeTabletSetting>,
 }
 
 const fn media_foundation_hardware_default() -> bool {
@@ -221,6 +225,7 @@ impl AgentConfig {
             iddcx: config.iddcx.clone(),
             multi_monitor: config.multi_monitor.clone(),
             hid_forward: config.hid_forward.clone(),
+            native_tablet: config.native_tablet,
         }
     }
 
@@ -361,10 +366,20 @@ impl AgentConfig {
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             hid_forward: self.hid_forward,
+            native_tablet: self.native_tablet,
         };
         config.apply_software_h264_backend(encoder)?;
         Ok(config)
     }
+}
+
+/// The `multi_monitor_v1` offer the broker sent this connection before
+/// authentication, exactly as sent (`None`: it sent none). The session
+/// agent admits the Deck's layout against this, never against an offer it
+/// builds again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentMultiMonitorOffer {
+    pub offer: Option<AuthMultiMonitorOfferMsg>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -384,11 +399,16 @@ pub struct AgentStart {
     /// environment is the signed-in user's, so the service hands it over.
     #[serde(default)]
     pub video_backlog_legacy: bool,
+    /// Absent from a broker that predates it: the agent then refuses a
+    /// Match My Layout request rather than guess the offer.
+    #[serde(default)]
+    pub sent_multi_monitor_offer: Option<SentMultiMonitorOffer>,
 }
 
 impl AgentStart {
     pub const TYPE: &'static str = "windows_session_agent_start";
 
+    #[allow(clippy::too_many_arguments)] // One start packet's fields, each from the broker.
     pub fn new(
         peer: String,
         config: &HostConfig,
@@ -398,6 +418,7 @@ impl AgentStart {
         session_log_id: &CorrelationId,
         log_control: AgentControl,
         transport_capability: &str,
+        sent_multi_monitor_offer: Option<AuthMultiMonitorOfferMsg>,
     ) -> Self {
         zeroize::Zeroize::zeroize(&mut auth_response.credential);
         Self {
@@ -411,6 +432,9 @@ impl AgentStart {
             log_control,
             transport_capability: transport_capability.to_string(),
             video_backlog_legacy: arcen_media::video::video_backlog_is_legacy_from_env(),
+            sent_multi_monitor_offer: Some(SentMultiMonitorOffer {
+                offer: sent_multi_monitor_offer,
+            }),
         }
     }
 }
@@ -460,14 +484,10 @@ impl AgentControl {
     }
 
     pub fn decode(text: &str) -> Result<Option<Self>, String> {
-        let value: serde_json::Value = match serde_json::from_str(text) {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        if value.get("type").and_then(serde_json::Value::as_str) != Some(Self::TYPE) {
+        if arcen_protocol::lanes::session_text_type(text).as_deref() != Some(Self::TYPE) {
             return Ok(None);
         }
-        let control: Self = serde_json::from_value(value)
+        let control: Self = serde_json::from_str(text)
             .map_err(|error| format!("decode private agent log control: {error}"))?;
         arcen_telemetry::OperationalProfile::try_from(control.profile_level)
             .map_err(|error| format!("private agent log control: {error}"))?;
@@ -475,16 +495,7 @@ impl AgentControl {
     }
 
     pub fn is_reserved(text: &str) -> bool {
-        serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .as_deref()
-            == Some(Self::TYPE)
+        arcen_protocol::lanes::session_text_type(text).as_deref() == Some(Self::TYPE)
     }
 }
 
@@ -502,16 +513,7 @@ impl AgentStreamingReady {
     pub const TYPE: &'static str = "arcen_private_agent_streaming_ready";
 
     pub fn is(text: &str) -> bool {
-        serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .as_deref()
-            == Some(Self::TYPE)
+        arcen_protocol::lanes::session_text_type(text).as_deref() == Some(Self::TYPE)
     }
 }
 
@@ -543,11 +545,10 @@ impl AgentHealth {
         if !text.contains(Self::TYPE) {
             return None;
         }
-        let value: serde_json::Value = serde_json::from_str(text).ok()?;
-        if value.get("type").and_then(serde_json::Value::as_str) != Some(Self::TYPE) {
+        if arcen_protocol::lanes::session_text_type(text).as_deref() != Some(Self::TYPE) {
             return None;
         }
-        Some(serde_json::from_value(value).unwrap_or_else(|_| Self::new(None)))
+        Some(serde_json::from_str(text).unwrap_or_else(|_| Self::new(None)))
     }
 }
 
@@ -601,29 +602,16 @@ impl AgentAttachmentCommand {
     }
 
     pub fn decode(text: &str) -> Result<Option<Self>, String> {
-        let value: serde_json::Value = match serde_json::from_str(text) {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        if value.get("type").and_then(serde_json::Value::as_str) != Some(Self::TYPE) {
+        if arcen_protocol::lanes::session_text_type(text).as_deref() != Some(Self::TYPE) {
             return Ok(None);
         }
-        serde_json::from_value(value)
+        serde_json::from_str(text)
             .map(Some)
             .map_err(|error| format!("decode private agent attachment command: {error}"))
     }
 
     pub fn is_reserved(text: &str) -> bool {
-        serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .as_deref()
-            == Some(Self::TYPE)
+        arcen_protocol::lanes::session_text_type(text).as_deref() == Some(Self::TYPE)
     }
 }
 
@@ -676,14 +664,10 @@ impl AgentAttachmentStatus {
     }
 
     pub fn decode(text: &str) -> Result<Option<Self>, String> {
-        let value: serde_json::Value = match serde_json::from_str(text) {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        if value.get("type").and_then(serde_json::Value::as_str) != Some(Self::TYPE) {
+        if arcen_protocol::lanes::session_text_type(text).as_deref() != Some(Self::TYPE) {
             return Ok(None);
         }
-        serde_json::from_value(value)
+        serde_json::from_str(text)
             .map(Some)
             .map_err(|error| format!("decode private agent attachment status: {error}"))
     }
@@ -1158,10 +1142,49 @@ impl LockOutcome {
 }
 
 /// Locks the Deck's session `session_id` when it is still the active,
-/// unlocked session of `expected_sid`, and waits until Windows reports it
-/// locked; disconnects it from the console when it will not lock.
-pub(crate) fn lock_session(session_id: u32, expected_sid: &str) -> Result<LockOutcome, String> {
-    platform::lock_session(session_id, expected_sid)
+/// unlocked session of `expected_sid` (and, when the caller knows it, of
+/// the logon `expected_logon`), and waits until Windows reports it locked;
+/// disconnects it from the console when it will not lock.
+///
+/// The logon read first is pinned: the lock helper runs with that logon's
+/// own token, and the disconnect, which names the session only by its
+/// number, runs only when a fresh read still finds that same logon (shared
+/// `exact_logon`). A session id another logon took meanwhile is left alone
+/// (`Elsewhere`); one whose owner cannot be read again is not disconnected.
+pub(crate) fn lock_session(
+    session_id: u32,
+    expected_sid: &str,
+    expected_logon: Option<u64>,
+) -> Result<LockOutcome, String> {
+    platform::lock_session(session_id, expected_sid, expected_logon)
+}
+
+/// What [`lock_session`] does once it would disconnect a session that did
+/// not lock, given a fresh read of the session's owner: only the pinned
+/// logon is taken off the console.
+fn disconnect_verdict(
+    pinned: &SessionOwner,
+    read: Result<Option<SessionOwner>, String>,
+) -> Result<DisconnectVerdict, String> {
+    use arcen_session::console_session::exact_logon::LogonReading;
+    match arcen_session::console_session::exact_logon::LogonReading::of(pinned, read) {
+        LogonReading::Same => Ok(DisconnectVerdict::Disconnect),
+        LogonReading::Other => Ok(DisconnectVerdict::NotOurs),
+        LogonReading::Unreadable => Err(
+            "the session's logon could not be read again before taking it off the console; \
+             it was left connected"
+                .to_string(),
+        ),
+    }
+}
+
+/// [`disconnect_verdict`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisconnectVerdict {
+    /// The pinned logon still holds the session: disconnect it.
+    Disconnect,
+    /// Another logon holds the session id, or nobody: leave it alone.
+    NotOurs,
 }
 
 /// Whether `session_id` is still the active, unlocked session of
@@ -1498,8 +1521,8 @@ mod platform {
         SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::{
-        DuplicateTokenEx, GetTokenInformation, SecurityIdentification, TokenLinkedToken,
-        TokenPrimary, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_LINKED_TOKEN,
+        DuplicateTokenEx, GetTokenInformation, SecurityIdentification, TokenPrimary,
+        SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
     };
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::JobObjects::{
@@ -1536,33 +1559,6 @@ mod platform {
     fn own(handle: HANDLE) -> OwnedHandle {
         // SAFETY: callers pass a newly-created uniquely-owned handle and transfer ownership here.
         unsafe { OwnedHandle::from_raw_handle(handle.0) }
-    }
-
-    fn elevated_linked_token(token: HANDLE) -> Option<OwnedHandle> {
-        let mut linked = TOKEN_LINKED_TOKEN::default();
-        let mut returned = 0u32;
-        // SAFETY: token is a live WTS user token; linked and returned are valid
-        // out-parameters sized exactly for TOKEN_LINKED_TOKEN.
-        match unsafe {
-            GetTokenInformation(
-                token,
-                TokenLinkedToken,
-                Some((&mut linked as *mut TOKEN_LINKED_TOKEN).cast()),
-                std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
-                &mut returned,
-            )
-        } {
-            Ok(()) if !linked.LinkedToken.is_invalid() => Some(own(linked.LinkedToken)),
-            Ok(()) => None,
-            Err(error) => {
-                tracing::debug!(
-                    target: crate::logging::SESSION,
-                    %error,
-                    "interactive user token has no elevated linked token"
-                );
-                None
-            }
-        }
     }
 
     struct WtsSessions(*mut WTS_SESSION_INFOW);
@@ -2478,19 +2474,16 @@ mod platform {
         inherit_iddcx_control: bool,
     ) -> Result<LaunchedAgent, String> {
         observe_session(&selected.identity)?;
-        // WTSQueryUserToken returns the interactive user's filtered token under
-        // UAC. NvAPI EDID mutation requires the authenticated administrator's
-        // elevated linked token, while ordinary users legitimately have no
-        // linked token and continue with their original session token.
-        let elevated = elevated_linked_token(raw(&selected.token));
-        let source_token = elevated
-            .as_ref()
-            .map(raw)
-            .unwrap_or_else(|| raw(&selected.token));
+        // WTSQueryUserToken returns the interactive user's token, filtered
+        // under UAC for an administrator. The agent always runs with it, never
+        // the elevated linked token (#765, #711 R4-06): the one call that
+        // needs an administrator, NvAPI_GPU_SetEDID, is made by this broker
+        // over the agent's EDID write channel (`nvapi_broker`).
+        let source_token = raw(&selected.token);
         tracing::info!(
             target: crate::logging::SESSION,
             windows_session_id = selected.identity.session_id,
-            elevated_linked_token = elevated.is_some(),
+            elevated_linked_token = false,
             "selected token for per-session host agent"
         );
         let mut primary = HANDLE::default();
@@ -2521,6 +2514,10 @@ mod platform {
         };
         let (child_read, parent_write) = create_pipe_pair(&security)?;
         let (parent_read, child_write) = create_pipe_pair(&security)?;
+        // The EDID write channel (#765): the agent's requests and the
+        // broker's answers, apart from the Deck's stream.
+        let (edid_child_read, edid_parent_write) = create_pipe_pair(&security)?;
+        let (edid_parent_read, edid_child_write) = create_pipe_pair(&security)?;
         // SAFETY: parent endpoints are valid handles; clearing inheritance keeps them broker-only.
         unsafe {
             SetHandleInformation(
@@ -2531,6 +2528,18 @@ mod platform {
             .map_err(|error| format!("make broker IPC write handle private: {error}"))?;
             SetHandleInformation(raw(&parent_read), HANDLE_FLAG_INHERIT.0, Default::default())
                 .map_err(|error| format!("make broker IPC read handle private: {error}"))?;
+            SetHandleInformation(
+                raw(&edid_parent_write),
+                HANDLE_FLAG_INHERIT.0,
+                Default::default(),
+            )
+            .map_err(|error| format!("make broker EDID write handle private: {error}"))?;
+            SetHandleInformation(
+                raw(&edid_parent_read),
+                HANDLE_FLAG_INHERIT.0,
+                Default::default(),
+            )
+            .map_err(|error| format!("make broker EDID read handle private: {error}"))?;
         }
 
         let executable = std::env::current_exe()
@@ -2563,7 +2572,13 @@ mod platform {
             unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
                 .map_err(|error| format!("make IddCx control handle inheritable: {error}"))?;
         }
-        let mut inherited_handles = vec![raw(&child_read), raw(&child_write), log_handle];
+        let mut inherited_handles = vec![
+            raw(&child_read),
+            raw(&child_write),
+            raw(&edid_child_read),
+            raw(&edid_child_write),
+            log_handle,
+        ];
         if let Some(handle) = iddcx_handle {
             inherited_handles.push(handle);
         }
@@ -2572,11 +2587,13 @@ mod platform {
             format!(" --iddcx-control {}", handle.0 as isize)
         });
         let command_line = format!(
-            "{} session-agent --ipc-read {} --ipc-write {} --session-log-id {} \
-             --log-path {} --profile {}{}",
+            "{} session-agent --ipc-read {} --ipc-write {} --nvapi-edid-read {} \
+             --nvapi-edid-write {} --session-log-id {} --log-path {} --profile {}{}",
             quote_windows_argument(executable_text),
             raw(&child_read).0 as isize,
             raw(&child_write).0 as isize,
+            raw(&edid_child_read).0 as isize,
+            raw(&edid_child_write).0 as isize,
             session_log_id,
             quote_windows_argument(
                 log_path
@@ -2674,7 +2691,32 @@ mod platform {
         drop(thread);
         drop(child_read);
         drop(child_write);
+        drop(edid_child_read);
+        drop(edid_child_write);
         drop(log_file);
+        // Serves the agent's EDID writes until it closes the channel (#765).
+        let edid_reader = into_file(edid_parent_read);
+        let edid_writer = into_file(edid_parent_write);
+        let edid_session = session_log_id.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("arcen-agent-edid-writes".to_string())
+            .spawn(move || {
+                crate::nvapi_broker::serve(
+                    edid_reader,
+                    edid_writer,
+                    &edid_session,
+                    crate::nvapi_broker::write_as_service,
+                );
+            })
+        {
+            // The agent's EDID writes then fail and are refused visibly; the
+            // session itself runs.
+            tracing::warn!(
+                target: crate::logging::SESSION,
+                %error,
+                "the session agent's EDID write channel could not be served"
+            );
+        }
 
         let parent_read = into_file(parent_read);
         let parent_write = into_file(parent_write);
@@ -3137,7 +3179,11 @@ mod platform {
     const LOCK_HELPER_TIMEOUT_MS: u32 = 5_000;
     const LOCK_SCREEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-    pub fn lock_session(session_id: u32, expected_sid: &str) -> Result<super::LockOutcome, String> {
+    pub fn lock_session(
+        session_id: u32,
+        expected_sid: &str,
+        expected_logon: Option<u64>,
+    ) -> Result<super::LockOutcome, String> {
         let Some(candidate) = enumerate_sessions()?
             .into_iter()
             .find(|candidate| candidate.id == session_id)
@@ -3155,7 +3201,10 @@ mod platform {
         unsafe { WTSQueryUserToken(session_id, &mut token) }
             .map_err(|error| format!("WTSQueryUserToken({session_id}): {error}"))?;
         let token = own(token);
-        if !crate::auth::token_string_sid(raw(&token))?.eq_ignore_ascii_case(expected_sid) {
+        let pinned = token_owner(session_id, &token)?;
+        if !pinned.sid.eq_ignore_ascii_case(expected_sid)
+            || expected_logon.is_some_and(|logon| logon != pinned.logon_id)
+        {
             return Ok(super::LockOutcome::Elsewhere);
         }
         if let Err(error) = run_lock_helper(&token) {
@@ -3178,8 +3227,15 @@ mod platform {
         }
         // It would not lock: take it off the console instead. The desk then
         // shows the sign-in screen, and the account's next sign-in, at the
-        // desk or through Arcen, reconnects the same session.
-        // SAFETY: plain WTS call on a session id from enumeration.
+        // desk or through Arcen, reconnects the same session. The call names
+        // the session only by its number, so the pinned logon is proved
+        // again right before it (R4-05).
+        match super::disconnect_verdict(&pinned, session_owner(session_id))? {
+            super::DisconnectVerdict::NotOurs => return Ok(super::LockOutcome::Elsewhere),
+            super::DisconnectVerdict::Disconnect => {}
+        }
+        // SAFETY: plain WTS call on a session id from enumeration, whose
+        // logon was proved again just above.
         unsafe { WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, session_id, true) }
             .map_err(|error| format!("WTSDisconnectSession({session_id}): {error}"))?;
         Ok(super::LockOutcome::Disconnected)
@@ -3220,19 +3276,23 @@ mod platform {
     }
 
     fn owner_of(session_id: u32) -> Result<super::SessionOwner, String> {
-        use windows::Win32::Security::{TokenStatistics, TOKEN_STATISTICS};
         let mut token = HANDLE::default();
         // SAFETY: token is a valid out-param; WTS validates the session id.
         unsafe { WTSQueryUserToken(session_id, &mut token) }
             .map_err(|error| format!("WTSQueryUserToken({session_id}): {error}"))?;
-        let token = own(token);
-        let sid = crate::auth::token_string_sid(raw(&token))?;
+        token_owner(session_id, &own(token))
+    }
+
+    /// The account and logon of `token`, the user token of `session_id`.
+    fn token_owner(session_id: u32, token: &OwnedHandle) -> Result<super::SessionOwner, String> {
+        use windows::Win32::Security::{TokenStatistics, TOKEN_STATISTICS};
+        let sid = crate::auth::token_string_sid(raw(token))?;
         let mut statistics = TOKEN_STATISTICS::default();
         let mut written = 0u32;
         // SAFETY: the buffer is a live TOKEN_STATISTICS of the size passed.
         unsafe {
             GetTokenInformation(
-                raw(&token),
+                raw(token),
                 TokenStatistics,
                 Some((&raw mut statistics).cast()),
                 std::mem::size_of::<TOKEN_STATISTICS>() as u32,
@@ -3733,6 +3793,7 @@ mod platform {
     pub fn lock_session(
         _session_id: u32,
         _expected_sid: &str,
+        _expected_logon: Option<u64>,
     ) -> Result<super::LockOutcome, String> {
         Err("Windows WTS sessions are unavailable on this platform".to_string())
     }
@@ -3797,6 +3858,77 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R4-05: the broker's lock of a session that will not lock proves the
+    /// pinned logon again right before `WTSDisconnectSession`, which names
+    /// the session only by its number. Before the fix it disconnected
+    /// whichever logon held the number after the five-second wait.
+    #[test]
+    fn the_lock_fallback_proves_the_logon_before_it_disconnects() {
+        let source = include_str!("windows_session.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests")];
+        let lock = production
+            .find("    pub fn lock_session(\n        session_id: u32,")
+            .expect("the WTS lock_session");
+        let body = &production[lock..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let pin = body
+            .find("token_owner(session_id, &token)")
+            .expect("the logon is pinned");
+        let helper = body
+            .find("run_lock_helper(&token)")
+            .expect("the lock helper");
+        let proof = body
+            .find("disconnect_verdict(&pinned, session_owner(session_id))")
+            .expect("the logon is proved again");
+        let disconnect = body
+            .find("unsafe { WTSDisconnectSession(")
+            .expect("the fallback");
+        assert!(pin < helper && helper < proof && proof < disconnect);
+        assert_eq!(body.matches("unsafe { WTSDisconnectSession(").count(), 1);
+    }
+
+    /// R4-05: a session that would not lock is taken off the console only
+    /// while the logon pinned before the wait still holds its number.
+    #[test]
+    fn only_the_pinned_logon_is_disconnected() {
+        let pinned = SessionOwner {
+            sid: "S-1-5-21-1-2-3-1001".to_owned(),
+            logon_id: 0x0000_0001_0000_3e7a,
+        };
+        assert_eq!(
+            disconnect_verdict(&pinned, Ok(Some(pinned.clone()))),
+            Ok(DisconnectVerdict::Disconnect)
+        );
+        // The account signed out and in again under the same session id.
+        let relogon = SessionOwner {
+            logon_id: 0x0000_0001_0000_4f00,
+            ..pinned.clone()
+        };
+        assert_eq!(
+            disconnect_verdict(&pinned, Ok(Some(relogon))),
+            Ok(DisconnectVerdict::NotOurs)
+        );
+        let other_account = SessionOwner {
+            sid: "S-1-5-21-1-2-3-1002".to_owned(),
+            ..pinned.clone()
+        };
+        assert_eq!(
+            disconnect_verdict(&pinned, Ok(Some(other_account))),
+            Ok(DisconnectVerdict::NotOurs)
+        );
+        assert_eq!(
+            disconnect_verdict(&pinned, Ok(None)),
+            Ok(DisconnectVerdict::NotOurs)
+        );
+        let unreadable = disconnect_verdict(&pinned, Err("WTSQueryUserToken(3): 5".to_owned()));
+        assert!(
+            unreadable
+                .as_ref()
+                .is_err_and(|error| error.contains("left connected")),
+            "{unreadable:?}"
+        );
+    }
 
     #[test]
     fn the_user_cannot_write_into_inject_into_or_take_handles_from_its_agent() {
@@ -3905,6 +4037,7 @@ mod tests {
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         let decoded: AgentConfig =
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
@@ -5212,6 +5345,7 @@ mod tests {
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         assert!(config.into_host().is_err());
     }
@@ -5254,6 +5388,7 @@ mod tests {
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         assert!(config.into_host().is_err());
     }
@@ -5296,6 +5431,7 @@ mod tests {
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         assert_eq!(
             software.into_host().unwrap().encoder,
@@ -5344,6 +5480,7 @@ mod tests {
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            native_tablet: None,
         };
         let mode = |config: AgentConfig| {
             let decoded: AgentConfig =

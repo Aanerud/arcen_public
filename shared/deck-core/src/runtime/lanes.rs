@@ -70,6 +70,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 
 use super::session::SessionEvent;
+use super::session_events::{PeerEventSender, PeerSource};
 use crate::runtime::frame_queue::IncomingMediaSender;
 
 /// Bulk messages waiting for the bulk lane worker, in either direction.
@@ -323,6 +324,7 @@ pub fn spawn_deck_lane_workers(
     lanes: &LaneConnection,
     media: IncomingMediaSender,
     events: mpsc::UnboundedSender<SessionEvent>,
+    peer_events: PeerEventSender,
     input: mpsc::UnboundedReceiver<Value>,
 ) -> DeckLaneWorkers {
     let activity = LaneActivity::new();
@@ -334,6 +336,7 @@ pub fn spawn_deck_lane_workers(
             lanes.clone(),
             media.clone(),
             events.clone(),
+            peer_events.clone(),
             activity.clone(),
             ended_tx.clone(),
         )),
@@ -351,7 +354,7 @@ pub fn spawn_deck_lane_workers(
         tokio::spawn(input_lane_worker(
             lanes.clone(),
             input,
-            events,
+            peer_events,
             ended_tx.clone(),
         )),
         tokio::spawn(bulk_lane_worker(
@@ -417,6 +420,7 @@ async fn video_lane_reader(
     lanes: LaneConnection,
     media: IncomingMediaSender,
     events: mpsc::UnboundedSender<SessionEvent>,
+    peer_events: PeerEventSender,
     activity: LaneActivity,
     ended: mpsc::Sender<LaneTerminal>,
 ) {
@@ -437,7 +441,7 @@ async fn video_lane_reader(
                     "video lane opened"
                 );
                 if request_keyframe {
-                    let _ = events.send(SessionEvent::PresentationRecoveryRequested);
+                    peer_events.request_presentation_recovery();
                 }
             }
             Ok(PeerLaneEvent::Lost {
@@ -448,7 +452,7 @@ async fn video_lane_reader(
                 refine.decoder_reset(arcen_media::refine::PRIMARY_MONITOR, "video_lane_lost");
                 fence_for_next = None;
                 if request_keyframe {
-                    let _ = events.send(SessionEvent::PresentationRecoveryRequested);
+                    peer_events.request_presentation_recovery();
                 }
             }
             Ok(PeerLaneEvent::Frame(frame)) => {
@@ -488,7 +492,7 @@ async fn video_lane_reader(
                     reader.fail(LaneFailure::MalformedFrame);
                     continue;
                 }
-                let outcome = match media.enqueue_bytes(&frame) {
+                let outcome = match media.enqueue_frame(frame.clone()) {
                     Ok(outcome) => outcome,
                     Err(error) => media.record_malformed(&frame, format!("{error:?}")),
                 };
@@ -574,7 +578,7 @@ async fn audio_lane_reader(
             Ok(PeerLaneEvent::Lost { .. }) => {}
             Ok(PeerLaneEvent::Frame(frame)) => {
                 activity.touch();
-                if audio.push_frame(&frame).is_err() {
+                if audio.push_owned_frame(frame).is_err() {
                     tracing::debug!(
                         target: crate::log_target::AUDIO,
                         "malformed audio frame dropped"
@@ -645,11 +649,28 @@ async fn reopen_session_lane(
     }
 }
 
-/// Sends what the input lane has room for, in order.
+/// Logs a reset of the input backlog since `resets_before`.
+fn note_backlog_reset(outbox: &arcen_input::InputLaneOutbox, resets_before: u64) {
+    if outbox.backlog_resets() != resets_before {
+        tracing::warn!(
+            target: crate::log_target::INPUT,
+            discarded = outbox.backlog_discarded(),
+            resets = outbox.backlog_resets(),
+            "input lane stalled: waiting input discarded and every held key and button released"
+        );
+    }
+}
+
+/// Sends what the input lane has room for, in order. A backlog that grew
+/// obsolete behind a stalled lane is released rather than replayed
+/// ([`arcen_input::InputLaneOutbox`]).
 fn flush_input(
     sender: &arcen_transport::quic::LaneSender,
     outbox: &mut arcen_input::InputLaneOutbox,
 ) {
+    let resets = outbox.backlog_resets();
+    outbox.expire();
+    note_backlog_reset(outbox, resets);
     while let Some(message) = outbox.front() {
         let record = session_record_bytes(&SessionRecord::Text(message.to_string()));
         match sender.try_send(record) {
@@ -670,10 +691,16 @@ fn flush_input(
 }
 
 /// Deck input out, host cursor messages in, on the input/cursor lane.
+///
+/// Host messages and cursor images wait for the media worker within the
+/// bounds of [`PeerEventSender`]; when they are reached this lane is not
+/// read until the worker has taken one, so the Pier is held back by the
+/// lane's flow control instead of the Deck queuing without limit. Deck
+/// input keeps flowing meanwhile.
 async fn input_lane_worker(
     lanes: LaneConnection,
     mut input: mpsc::UnboundedReceiver<Value>,
-    events: mpsc::UnboundedSender<SessionEvent>,
+    events: PeerEventSender,
     ended: mpsc::Sender<LaneTerminal>,
 ) {
     let mut lane = match open_session_lane(&lanes, LaneRole::InputCursor).await {
@@ -686,6 +713,8 @@ async fn input_lane_worker(
     let mut outbox = arcen_input::InputLaneOutbox::default();
     let mut retry = tokio::time::interval(INPUT_RETRY);
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A host message or cursor image the worker had no room for yet.
+    let mut held: Option<(SessionEvent, usize)> = None;
     loop {
         tokio::select! {
             biased;
@@ -694,24 +723,41 @@ async fn input_lane_worker(
                     lane.sender.finish();
                     return;
                 };
+                let resets = outbox.backlog_resets();
                 outbox.push(value);
+                note_backlog_reset(&outbox, resets);
                 flush_input(&lane.sender, &mut outbox);
             }
-            record = lane.reader.next_record() => match record {
+            () = events.room(), if held.is_some() => {
+                if let Some((event, bytes)) = held.take() {
+                    held = events
+                        .try_send(PeerSource::InputLane, event, bytes)
+                        .err()
+                        .map(|event| (event, bytes));
+                }
+            }
+            record = lane.reader.next_record(), if held.is_none() => match record {
                 Ok(SessionRecord::Text(text)) => {
                     if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                        let _ = events.send(SessionEvent::Json(value));
+                        held = events
+                            .try_send(PeerSource::InputLane, SessionEvent::Json(value), text.len())
+                            .err()
+                            .map(|event| (event, text.len()));
                     }
                 }
                 Ok(SessionRecord::Binary(bytes))
                     if bytes.first() == Some(&(arcen_protocol::FrameType::CursorUpdate as u8)) =>
                 {
-                    let _ = events.send(SessionEvent::CursorUpdate(bytes));
+                    let len = bytes.len();
+                    held = events
+                        .try_send(PeerSource::InputLane, SessionEvent::CursorUpdate(bytes), len)
+                        .err()
+                        .map(|event| (event, len));
                 }
                 Ok(SessionRecord::Binary(bytes))
                     if bytes.first() == Some(&(arcen_protocol::FrameType::CursorPosition as u8)) =>
                 {
-                    let _ = events.send(SessionEvent::CursorPosition(bytes));
+                    events.send_cursor_position(bytes);
                 }
                 Ok(_) => {}
                 Err(exit) => match reopen_session_lane(&lanes, LaneRole::InputCursor, &exit).await {
@@ -722,7 +768,7 @@ async fn input_lane_worker(
                         );
                         // The host forgets which cursor images this Deck
                         // holds when the lane is replaced; so does the Deck.
-                        let _ = events.send(SessionEvent::CursorLaneReset);
+                        events.send_cursor_lane_reset();
                         lane = replacement;
                         flush_input(&lane.sender, &mut outbox);
                     }
@@ -1036,9 +1082,11 @@ mod tests {
             let (media, receiver) = incoming_media_inbox();
             let hub = media.refine().clone();
             hub.set_accepting(true);
-            let (events_tx, _events) = mpsc::unbounded_channel();
+            let (events_tx, peer_events, _events) =
+                crate::runtime::session_events::session_events();
             let (_input_tx, input_rx) = mpsc::unbounded_channel();
-            let _workers = spawn_deck_lane_workers(&pair.deck, media, events_tx, input_rx);
+            let _workers =
+                spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
             let video = open_writer(&pair.pier, LaneRole::Video).await;
             let refine = open_writer(&pair.pier, LaneRole::Refine).await;
             let scope = RefineScope {
@@ -1120,9 +1168,11 @@ mod tests {
             // The video inbox is never drained: a stalled decoder.
             let (media, receiver) = incoming_media_inbox();
             let audio_queue = receiver.audio_lane().clone();
-            let (events_tx, mut events) = mpsc::unbounded_channel();
+            let (events_tx, peer_events, mut events) =
+                crate::runtime::session_events::session_events();
             let (input_tx, input_rx) = mpsc::unbounded_channel();
-            let workers = spawn_deck_lane_workers(&pair.deck, media, events_tx, input_rx);
+            let workers =
+                spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
 
             let video = open_writer(&pair.pier, LaneRole::Video).await;
             let audio = open_writer(&pair.pier, LaneRole::AudioOutput).await;
@@ -1230,13 +1280,96 @@ mod tests {
             drop(workers);
         }
 
+        /// A media worker that takes nothing in (a stalled decoder) never
+        /// makes the Deck hold without limit what the Pier sends on the
+        /// input/cursor lane: pointer positions wait latest-wins, and host
+        /// messages wait within bounds while the lane is held back, none
+        /// dropped and none reordered.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn host_events_wait_for_a_stalled_worker_within_bounds() {
+            use crate::runtime::session_events::{PEER_EVENT_LIMIT, session_events};
+            let pair = pair().await;
+            let (media, _receiver) = incoming_media_inbox();
+            let (events_tx, peer_events, mut events) = session_events();
+            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let _workers =
+                spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
+            let pier_input = SessionLane::split(
+                tokio::time::timeout(STEP, pair.pier.next_peer_lane(LaneRole::InputCursor))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let positions = 300_u16;
+            let messages = PEER_EVENT_LIMIT + 200;
+            let padding = "x".repeat(15 * 1024);
+            let writer = tokio::spawn(async move {
+                for n in 0..positions {
+                    let [low, high] = n.to_le_bytes();
+                    let record = SessionRecord::Binary(vec![
+                        arcen_protocol::FrameType::CursorPosition as u8,
+                        low,
+                        high,
+                    ]);
+                    pier_input
+                        .sender
+                        .send(session_record_bytes(&record))
+                        .await
+                        .unwrap();
+                }
+                for n in 0..messages {
+                    let text =
+                        format!("{{\"type\":\"cursor_shape\",\"n\":{n},\"pad\":\"{padding}\"}}");
+                    pier_input
+                        .sender
+                        .send(session_record_bytes(&SessionRecord::Text(text)))
+                        .await
+                        .unwrap();
+                }
+                pier_input
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                !writer.is_finished(),
+                "the Deck kept reading the lane past its bound"
+            );
+
+            let mut handed_positions = Vec::new();
+            let mut handed_messages = Vec::new();
+            while handed_messages.len() < messages {
+                match tokio::time::timeout(STEP, events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    SessionEvent::CursorPosition(record) => {
+                        handed_positions.push(u16::from_le_bytes([record[1], record[2]]));
+                    }
+                    SessionEvent::Json(value) => {
+                        handed_messages.push(value["n"].as_u64().unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(handed_positions, vec![positions - 1]);
+            assert_eq!(
+                handed_messages,
+                (0..messages as u64).collect::<Vec<_>>(),
+                "every message, in order"
+            );
+            tokio::time::timeout(STEP, writer).await.unwrap().unwrap();
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_disabled_bulk_lane_turns_bulk_off_without_failing_its_senders() {
             let pair = pair().await;
             let (media, _receiver) = incoming_media_inbox();
-            let (events_tx, _events) = mpsc::unbounded_channel();
+            let (events_tx, peer_events, _events) =
+                crate::runtime::session_events::session_events();
             let (_input_tx, input_rx) = mpsc::unbounded_channel();
-            let mut workers = spawn_deck_lane_workers(&pair.deck, media, events_tx, input_rx);
+            let mut workers =
+                spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
             // The Pier fails every bulk lane the Deck opens until the role's
             // recovery budget is spent.
             let mut pier_bulk = PeerLaneReader::new(&pair.pier, LaneRole::BulkAux);
@@ -1274,9 +1407,11 @@ mod tests {
             let pair = pair().await;
             let (media, receiver) = incoming_media_inbox();
             let audio_queue = receiver.audio_lane().clone();
-            let (events_tx, mut events) = mpsc::unbounded_channel();
+            let (events_tx, peer_events, mut events) =
+                crate::runtime::session_events::session_events();
             let (_input_tx, input_rx) = mpsc::unbounded_channel();
-            let _workers = spawn_deck_lane_workers(&pair.deck, media, events_tx, input_rx);
+            let _workers =
+                spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
             let video = open_writer(&pair.pier, LaneRole::Video).await;
             let audio = open_writer(&pair.pier, LaneRole::AudioOutput).await;
             let failed = video.lane_generation();

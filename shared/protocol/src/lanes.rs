@@ -1250,6 +1250,54 @@ impl SessionRecord {
             },
         })
     }
+
+    /// [`Self::decode_body`] for a body the caller owns, without copying a
+    /// text, binary, ping or pong payload: the record keeps the body's own
+    /// allocation, so wiping a sign-in text wipes the bytes that were read
+    /// (#799 R1-11). A close, and every body that fails to decode, is
+    /// zeroed before it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_body`].
+    pub fn decode_owned(mut body: Vec<u8>) -> Result<Self, SessionRecordError> {
+        use zeroize::Zeroize;
+        let Some(&kind) = body.first() else {
+            return Err(SessionRecordError::Empty);
+        };
+        let Some(kind) = SessionRecordKind::from_wire(kind) else {
+            body.zeroize();
+            return Err(SessionRecordError::UnknownKind(kind));
+        };
+        // Each payload is moved down in place; the stale last byte left in
+        // the spare capacity is wiped with the rest when the record is.
+        match kind {
+            SessionRecordKind::Close => {
+                let record = Self::decode_body(&body);
+                body.zeroize();
+                record
+            }
+            SessionRecordKind::Text => {
+                body.remove(0);
+                String::from_utf8(body).map(Self::Text).map_err(|error| {
+                    error.into_bytes().zeroize();
+                    SessionRecordError::InvalidUtf8
+                })
+            }
+            SessionRecordKind::Binary => {
+                body.remove(0);
+                Ok(Self::Binary(body))
+            }
+            SessionRecordKind::Ping => {
+                body.remove(0);
+                Ok(Self::Ping(body))
+            }
+            SessionRecordKind::Pong => {
+                body.remove(0);
+                Ok(Self::Pong(body))
+            }
+        }
+    }
 }
 
 /// A session message serialized as a text record. `None` only when the
@@ -1358,15 +1406,215 @@ pub fn is_usb_bridge_session_text(text: &str) -> bool {
         .is_some_and(|msg_type| USB_BRIDGE_MESSAGE_TYPES.contains(&msg_type.as_ref()))
 }
 
-fn session_text_type(text: &str) -> Option<std::borrow::Cow<'_, str>> {
-    #[derive(Deserialize)]
-    struct Typed<'a> {
-        #[serde(rename = "type", borrow)]
-        msg_type: Option<std::borrow::Cow<'a, str>>,
+/// The `type` of a session text message, read without building a JSON tree
+/// of the rest (borrowed unless the type itself is escaped). `None` when the
+/// text is not a plain object with one string `type` ([`classify_session_text`]).
+/// Use it to classify a peer's message before, or instead of, parsing it
+/// whole.
+#[must_use]
+pub fn session_text_type(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    match classify_session_text(text) {
+        SessionText::Typed(msg_type) => Some(msg_type),
+        SessionText::Untyped | SessionText::NotAPlainObject | SessionText::Unreadable => None,
     }
-    serde_json::from_str::<Typed<'_>>(text)
-        .ok()
-        .and_then(|typed| typed.msg_type)
+}
+
+/// What a session text message is, read without building a JSON tree of it
+/// ([`classify_session_text`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionText<'a> {
+    /// A JSON object with exactly one `type` key, a string.
+    Typed(std::borrow::Cow<'a, str>),
+    /// A JSON object with no string `type`: no message any reader acts on.
+    Untyped,
+    /// JSON that is not a plain object: an array or a scalar, or an object
+    /// with more than one `type` key. Readers disagree about these (an
+    /// internally tagged enum takes an array's first element as its type; a
+    /// JSON tree keeps the last `type`), so a relay that classifies a
+    /// message by its type must refuse them rather than forward them.
+    NotAPlainObject,
+    /// Not JSON.
+    Unreadable,
+}
+
+/// Classifies a session text message by its top-level `type`, skipping the
+/// rest unread.
+#[must_use]
+pub fn classify_session_text(text: &str) -> SessionText<'_> {
+    serde_json::from_str::<Classified<'_>>(text).map_or(SessionText::Unreadable, |c| c.0)
+}
+
+/// The message in `text`, parsed typed, when it is a plain object whose
+/// type `accepts`: the one way a reader acts on a message that a relay
+/// classified by [`classify_session_text`], so both read the same type.
+#[must_use]
+pub fn plain_session_message<'a, T: Deserialize<'a>>(
+    text: &'a str,
+    accepts: impl FnOnce(&str) -> bool,
+) -> Option<T> {
+    match classify_session_text(text) {
+        SessionText::Typed(msg_type) if accepts(&msg_type) => serde_json::from_str(text).ok(),
+        _ => None,
+    }
+}
+
+/// Whether a reader could take a session text message for a grant only the
+/// transport issues (a [`LaneAttachmentMsg`]): one of that type, or one that
+/// is not a plain object, which a reader may read as any type
+/// ([`SessionText::NotAPlainObject`]). A relay never forwards such a
+/// message from the session it relays: the Deck acts on a lane attachment
+/// as its authorization, and only the relay's own transport grants one.
+#[must_use]
+pub fn may_read_as_transport_grant(text: &str) -> bool {
+    match classify_session_text(text) {
+        SessionText::Typed(msg_type) => msg_type == LANE_ATTACHMENT_MSG_TYPE,
+        SessionText::NotAPlainObject => true,
+        SessionText::Untyped | SessionText::Unreadable => false,
+    }
+}
+
+struct Classified<'a>(SessionText<'a>);
+
+impl<'de> Deserialize<'de> for Classified<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(ClassifyVisitor)
+            .map(Classified)
+    }
+}
+
+struct ClassifyVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ClassifyVisitor {
+    type Value = SessionText<'de>;
+
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a session message")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut msg_type: Option<Option<std::borrow::Cow<'de, str>>> = None;
+        let mut duplicate = false;
+        while let Some(is_type) = map.next_key_seed(IsTypeKey)? {
+            if is_type {
+                let value = map.next_value::<MaybeStr<'de>>()?.0;
+                duplicate |= msg_type.is_some();
+                msg_type = Some(value);
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(match msg_type {
+            _ if duplicate => SessionText::NotAPlainObject,
+            Some(Some(msg_type)) => SessionText::Typed(msg_type),
+            Some(None) | None => SessionText::Untyped,
+        })
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(SessionText::NotAPlainObject)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(SessionText::NotAPlainObject)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(SessionText::NotAPlainObject)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(SessionText::NotAPlainObject)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(SessionText::NotAPlainObject)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(SessionText::NotAPlainObject)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(SessionText::NotAPlainObject)
+    }
+}
+
+/// A map key, read as whether it is `type` (unescaped), without keeping it.
+struct IsTypeKey;
+
+impl<'de> serde::de::DeserializeSeed<'de> for IsTypeKey {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        struct KeyVisitor;
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = bool;
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a key")
+            }
+            fn visit_str<E>(self, key: &str) -> Result<bool, E> {
+                Ok(key == "type")
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+/// A `type` value: the string, or `None` for any other value (read and
+/// skipped).
+struct MaybeStr<'a>(Option<std::borrow::Cow<'a, str>>);
+
+impl<'de> Deserialize<'de> for MaybeStr<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = MaybeStr<'de>;
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a value")
+            }
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(MaybeStr(Some(std::borrow::Cow::Borrowed(value))))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(MaybeStr(Some(std::borrow::Cow::Owned(value.to_owned()))))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeStr(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeStr(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeStr(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeStr(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybeStr(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MaybeStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(MaybeStr(None))
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
 }
 
 /// The lane that carries a binary message, by its leading [`FrameType`]
@@ -1801,6 +2049,37 @@ mod tests {
                 SessionRecord::decode_body(&encoded[SESSION_RECORD_LENGTH_BYTES..]).unwrap(),
                 record
             );
+            assert_eq!(
+                SessionRecord::decode_owned(encoded[SESSION_RECORD_LENGTH_BYTES..].to_vec())
+                    .unwrap(),
+                record
+            );
+        }
+    }
+
+    /// An owned text body becomes the record's text without a copy, so the
+    /// Pier that wipes a sign-in text wipes the bytes it read (#799 R1-11).
+    #[test]
+    fn an_owned_text_record_keeps_the_read_allocation() {
+        let mut body = vec![SessionRecordKind::Text.wire()];
+        body.extend_from_slice(br#"{"credential":"placeholder"}"#);
+        let read_at = body.as_ptr();
+        let SessionRecord::Text(text) = SessionRecord::decode_owned(body).unwrap() else {
+            panic!("a text record");
+        };
+        assert_eq!(text, r#"{"credential":"placeholder"}"#);
+        assert_eq!(text.as_ptr(), read_at);
+    }
+
+    #[test]
+    fn malformed_owned_session_records_are_refused() {
+        for (body, error) in [
+            (Vec::new(), SessionRecordError::Empty),
+            (vec![9], SessionRecordError::UnknownKind(9)),
+            (vec![1, 0xff], SessionRecordError::InvalidUtf8),
+            (vec![3, 0], SessionRecordError::MalformedClose),
+        ] {
+            assert_eq!(SessionRecord::decode_owned(body), Err(error));
         }
     }
 
@@ -2008,5 +2287,101 @@ mod tests {
         }
         assert!(!is_usb_bridge_session_text(r#"{"type":"clipboard_data"}"#));
         assert!(!is_usb_bridge_session_text("not json"));
+    }
+
+    /// A relay and the reader behind it must read one type: a message is
+    /// typed only as a plain object with one string `type`. An array (which
+    /// an internally tagged enum reads by its first element) and a repeated
+    /// `type` (a JSON tree keeps the last) are not plain objects.
+    #[test]
+    fn a_session_message_is_typed_only_as_a_plain_object_with_one_type() {
+        use std::borrow::Cow;
+        assert_eq!(
+            classify_session_text(r#"{"type":"health_ping","n":[1,{"type":"x"}]}"#),
+            SessionText::Typed(Cow::Borrowed("health_ping"))
+        );
+        assert_eq!(
+            classify_session_text(r#"{"t\u0079pe":"video_released"}"#),
+            SessionText::Typed(Cow::Borrowed("video_released"))
+        );
+        for untyped in [r#"{}"#, r#"{"type":7}"#, r#"{"type":null,"a":1}"#] {
+            assert_eq!(
+                classify_session_text(untyped),
+                SessionText::Untyped,
+                "{untyped}"
+            );
+        }
+        for not_plain in [
+            r#"{"type":"health_ping","type":"video_released","released":1}"#,
+            r#"{"type":"health_ping","t\u0079pe":"path_signal"}"#,
+            r#"{"type":7,"type":"video_released"}"#,
+            r#"["video_released",0,9]"#,
+            r#""video_released""#,
+            "7",
+            "null",
+        ] {
+            assert_eq!(
+                classify_session_text(not_plain),
+                SessionText::NotAPlainObject,
+                "{not_plain}"
+            );
+            assert_eq!(session_text_type(not_plain), None);
+        }
+        assert_eq!(classify_session_text("not json"), SessionText::Unreadable);
+        assert_eq!(
+            classify_session_text(r#"{"type":"a"} trailing"#),
+            SessionText::Unreadable
+        );
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Tagged {
+            VideoReleased { released: u64 },
+        }
+        let accepts = |kind: &str| kind == "video_released";
+        assert_eq!(
+            plain_session_message::<Tagged>(r#"{"type":"video_released","released":9}"#, accepts),
+            Some(Tagged::VideoReleased { released: 9 })
+        );
+        // The same message as an array, which the enum alone would read.
+        assert!(serde_json::from_str::<Tagged>(r#"["video_released",9]"#).is_ok());
+        assert_eq!(
+            plain_session_message::<Tagged>(r#"["video_released",9]"#, accepts),
+            None
+        );
+        assert_eq!(
+            plain_session_message::<Tagged>(
+                r#"{"type":"health_ping","type":"video_released","released":9}"#,
+                accepts
+            ),
+            None
+        );
+    }
+
+    /// b1 re-review R3-12: a relay never forwards what a Deck could act on
+    /// as a lane attachment from the session it relays; any other message,
+    /// and an attachment only named in a field, passes.
+    #[test]
+    fn only_the_transport_grants_a_lane_attachment() {
+        let grant = serde_json::to_string(&LaneAttachmentMsg::new(
+            attachment(),
+            LaneRoleSet::for_grant(false),
+        ))
+        .unwrap();
+        for refused in [
+            grant.as_str(),
+            r#"{"type":"lane\u005fattachment"}"#,
+            r#"["lane_attachment",7]"#,
+            r#"{"type":"health_ping","type":"lane_attachment"}"#,
+        ] {
+            assert!(may_read_as_transport_grant(refused), "{refused}");
+        }
+        for passes in [
+            r#"{"type":"health_stats","note":"lane_attachment"}"#,
+            r#"{"kind":"lane_attachment"}"#,
+            "lane_attachment",
+        ] {
+            assert!(!may_read_as_transport_grant(passes), "{passes}");
+        }
     }
 }

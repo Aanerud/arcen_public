@@ -260,6 +260,9 @@ pub struct UsbDeviceFailure {
 pub struct UsbDevices {
     slots: Vec<UsbDeviceSlot>,
     per_device: bool,
+    /// Whether the Pier reads OUT written counts
+    /// ([`arcen_protocol::messages::USB_OUT_WRITTEN_CAPABILITY`]).
+    out_written: bool,
     next_handle: u16,
 }
 
@@ -269,6 +272,7 @@ impl std::fmt::Debug for UsbDevices {
             .debug_struct("UsbDevices")
             .field("handles", &self.handles())
             .field("per_device", &self.per_device)
+            .field("out_written", &self.out_written)
             .field("next_handle", &self.next_handle)
             .finish_non_exhaustive()
     }
@@ -288,8 +292,24 @@ impl UsbDevices {
         Self {
             slots: Vec::new(),
             per_device,
+            out_written: false,
             next_handle: HELLO_USB_DEVICE + 1,
         }
+    }
+
+    /// The same set, for a Pier that reads OUT written counts when
+    /// `out_written` ([`arcen_protocol::messages::ServerHelloMsg::usb_out_written_v1`]).
+    /// Every other Pier gets the completion a Deck always sent
+    /// ([`arcen_protocol::wire::usb_urb_completion_for_pier`]).
+    #[must_use]
+    pub const fn with_out_written(mut self, out_written: bool) -> Self {
+        self.out_written = out_written;
+        self
+    }
+
+    /// A completion frame as this session's Pier reads it.
+    fn for_pier(&self, frame: Vec<u8>) -> Vec<u8> {
+        arcen_protocol::wire::usb_urb_completion_for_pier(frame, self.out_written)
     }
 
     /// Whether the Pier speaks the per-device records.
@@ -505,11 +525,15 @@ impl UsbDevices {
             return Ok(None);
         };
         let handle = slot.handle;
-        slot.responder
+        let result = slot
+            .responder
             .submit(header, payload)
             .await
-            .map(Some)
-            .map_err(|reason| UsbDeviceFailure { handle, reason })
+            .map_err(|reason| UsbDeviceFailure { handle, reason })?;
+        Ok(Some(match result {
+            UsbSubmitResult::Immediate(frame) => UsbSubmitResult::Immediate(self.for_pier(frame)),
+            UsbSubmitResult::Pending => UsbSubmitResult::Pending,
+        }))
     }
 
     /// Cancels one URB on the device it is for; `Ok(None)` when no device
@@ -527,10 +551,12 @@ impl UsbDevices {
             return Ok(None);
         };
         let handle = slot.handle;
-        slot.responder
+        let frame = slot
+            .responder
             .cancel(generation, urb_id)
             .await
-            .map_err(|reason| UsbDeviceFailure { handle, reason })
+            .map_err(|reason| UsbDeviceFailure { handle, reason })?;
+        Ok(frame.map(|frame| self.for_pier(frame)))
     }
 
     /// The next asynchronous completion of any device (pending forever
@@ -557,7 +583,8 @@ impl UsbDevices {
         if waiting.is_empty() {
             return std::future::pending().await;
         }
-        futures_util::future::select_all(waiting).await.0
+        let frame = futures_util::future::select_all(waiting).await.0?;
+        Ok(self.for_pier(frame))
     }
 }
 

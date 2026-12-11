@@ -29,6 +29,23 @@ land. Write them, and the public release body, plainly: one sentence per
 change from the user's side, grouped by product, at most about five items per
 product, under a headline of one or two sentences.
 
+## Shared adoption at each release
+
+Before a release is tagged, Shared/Architecture does three things:
+
+- Reviews the owners and the blocked rows in
+  [the shared roadmap](../architecture/shared-roadmap.md), and chooses the
+  next cross-platform slice.
+- Records the Shared Adoption Index once for the release with
+  `python3 scripts/shared_adoption_index.py --record`. This is never done once
+  per extraction under the same `VERSION`: `--record` refuses a second row
+  for a `VERSION`, and `check_shared_contracts.py` fails when a released
+  `VERSION` (a dated `CHANGELOG.md` heading) has no row
+  (`shared_adoption_index.py --check-record`).
+- Confirms that `scripts/ci/clone-baseline.toml` holds the measured clones:
+  `python3 scripts/check_shared_contracts.py --base <previous tag>` must pass,
+  and any raised ceiling must carry a reviewed `[raised]` reason.
+
 ## Release manifest
 
 Each distributable release must record:

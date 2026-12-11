@@ -34,8 +34,16 @@ const SECRET_DIR_SDDL: &str = "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const PUBLIC_FILE_SDDL: &str = "O:SYG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)";
 const SECRET_FILE_SDDL: &str = "O:SYG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)";
 /// Writable by the per-session agent, which runs under the signed-in user's
-/// token and is not elevated. `0x1301bf` is the Modify right set.
-const AGENT_DIR_SDDL: &str = "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)";
+/// token and is not elevated. On the directory itself, Authenticated Users
+/// may only list it, traverse it and add files and folders (`0x1200af`):
+/// never delete, rename, re-attribute or re-permission it. Adding files is
+/// the same right as writing data, which also lets an account turn an empty
+/// copy of this directory into a mount point; the console restore, run as
+/// SYSTEM, therefore refuses any path that does not resolve to itself
+/// (`recovery::open_verified`, #711). What they create in it gets Modify
+/// (`0x1301bf`), inherit-only.
+const AGENT_DIR_SDDL: &str =
+    "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;AU)(A;OICIIO;0x1301bf;;;AU)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AclClass {
@@ -75,7 +83,8 @@ impl AclClass {
             Self::AgentWritableDirectory => &[
                 "*S-1-5-18:(OI)(CI)(F)",
                 "*S-1-5-32-544:(OI)(CI)(F)",
-                "*S-1-5-11:(OI)(CI)(M)",
+                "*S-1-5-11:(RD,WD,AD,REA,X,RA,RC,S)",
+                "*S-1-5-11:(OI)(CI)(IO)(M)",
             ],
             Self::PublicFile => &["*S-1-5-18:(F)", "*S-1-5-32-544:(F)", "*S-1-5-11:(RX)"],
             Self::SecretFile => &["*S-1-5-18:(F)", "*S-1-5-32-544:(F)"],
@@ -995,11 +1004,60 @@ mod tests {
         assert!(
             assert_acl_sddl(
                 RUNTIME_PATH,
-                &sddl("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)"),
+                &sddl("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;AU)(A;OICIIO;0x1301bf;;;AU)"),
                 AclClass::AgentWritableDirectory
             )
             .is_ok(),
-            "the known-working live ACL must be accepted"
+            "the agent-writable ACL must be accepted"
+        );
+        // The ACL every install had before #711 gives Authenticated Users
+        // Modify on the directory itself; an upgrade must replace it.
+        assert!(
+            assert_acl_sddl(
+                RUNTIME_PATH,
+                &sddl("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)"),
+                AclClass::AgentWritableDirectory
+            )
+            .is_err(),
+            "Modify on the runtime directory itself must be replaced"
+        );
+    }
+
+    /// The console restore, run as SYSTEM, reads and removes the agent's journal
+    /// through this directory. No signed-in account may delete or rename the
+    /// directory, write its attributes, or change its rule or owner; they may
+    /// only add files and folders, which inherit Modify (#711). (Adding files
+    /// is also the right a mount point needs on an empty directory; the
+    /// restore refuses a redirected path instead.)
+    #[test]
+    fn no_account_may_change_the_runtime_directory_itself() {
+        const DIRECTORY_CHANGES: u32 = DELETE // delete or rename it
+            | 0x0000_0040 // delete what others put in it
+            | 0x0000_0100 // write attributes
+            | 0x0000_0010 // write extended attributes
+            | 0x0004_0000 // change its rule
+            | 0x0008_0000; // take it over
+        let Ok(meaning) = dacl_meaning(AclClass::AgentWritableDirectory.sddl()) else {
+            panic!("the agent-writable rule has a meaning");
+        };
+        let authenticated_users = |reach| {
+            meaning
+                .get(&(
+                    "A".to_owned(),
+                    SID_AUTHENTICATED_USERS.to_owned(),
+                    reach,
+                    false,
+                ))
+                .copied()
+                .unwrap_or_default()
+        };
+        let itself = authenticated_users(Reach::Itself);
+        assert_eq!(itself & DIRECTORY_CHANGES, 0, "{itself:#x}");
+        assert_eq!(itself & 0x6, 0x6, "agents still add files and folders");
+        assert_eq!(
+            authenticated_users(Reach::Files { one_level: false }),
+            0x0013_01bf,
+            "what agents write inherits Modify"
         );
     }
 

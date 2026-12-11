@@ -599,47 +599,13 @@ pub(crate) fn random_correlation_id() -> CorrelationId {
 // Bounded native-event query seam (Support Bundle follow-on contract).
 // ---------------------------------------------------------------------------
 
-/// Default record cap for [`query_recent_events`].
-pub(crate) const DEFAULT_EVENT_EXCERPT_RECORDS: usize = 500;
-/// Hard record cap for [`query_recent_events`].
-#[allow(dead_code)]
-pub(crate) const MAX_EVENT_EXCERPT_RECORDS: usize = 500;
-/// Default byte cap for [`query_recent_events`].
-pub(crate) const DEFAULT_EVENT_EXCERPT_BYTES: usize = 4 * 1024 * 1024;
-/// Hard byte cap for [`query_recent_events`].
-#[allow(dead_code)]
-pub(crate) const MAX_EVENT_EXCERPT_BYTES: usize = 4 * 1024 * 1024;
+/// Validated bounds for one [`query_recent_events`] call (shared
+/// `arcen_observability::event_excerpt`).
+pub(crate) use arcen_observability::event_excerpt::EventExcerptLimits;
 
-/// Validated bounds for one [`query_recent_events`] call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EventExcerptLimits {
-    pub(crate) max_records: usize,
-    pub(crate) max_bytes: usize,
-}
-
-impl EventExcerptLimits {
-    #[allow(dead_code)]
-    pub(crate) fn new(max_records: usize, max_bytes: usize) -> Result<Self, NativeEventQueryError> {
-        if max_records == 0
-            || max_records > MAX_EVENT_EXCERPT_RECORDS
-            || max_bytes == 0
-            || max_bytes > MAX_EVENT_EXCERPT_BYTES
-        {
-            return Err(NativeEventQueryError::InvalidLimits);
-        }
-        Ok(Self {
-            max_records,
-            max_bytes,
-        })
-    }
-}
-
-impl Default for EventExcerptLimits {
-    fn default() -> Self {
-        Self {
-            max_records: DEFAULT_EVENT_EXCERPT_RECORDS,
-            max_bytes: DEFAULT_EVENT_EXCERPT_BYTES,
-        }
+impl From<arcen_observability::event_excerpt::InvalidExcerptLimits> for NativeEventQueryError {
+    fn from(_: arcen_observability::event_excerpt::InvalidExcerptLimits) -> Self {
+        Self::InvalidLimits
     }
 }
 
@@ -845,7 +811,7 @@ pub(crate) fn query_recent_events(
             break;
         }
         for &raw_handle in &raw_handles[..returned as usize] {
-            if inspected_count >= limits.max_records {
+            if inspected_count >= limits.max_records() {
                 truncated = true;
                 break 'outer;
             }
@@ -857,8 +823,8 @@ pub(crate) fn query_recent_events(
                 continue;
             };
             let fragment_len = xml.len();
-            if record_count >= limits.max_records
-                || bytes.len() + fragment_len + b"</Events>".len() > limits.max_bytes
+            if record_count >= limits.max_records()
+                || bytes.len() + fragment_len + b"</Events>".len() > limits.max_bytes()
             {
                 truncated = true;
                 break 'outer;
@@ -1328,23 +1294,6 @@ mod tests {
         let emitter = LifecycleEmitter::disabled();
         emitter.emit(&service_start_event());
         assert!(!emitter.failure_reported.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn excerpt_limits_reject_zero_and_oversized_bounds() {
-        assert!(EventExcerptLimits::new(0, 1024).is_err());
-        assert!(EventExcerptLimits::new(10, 0).is_err());
-        assert!(EventExcerptLimits::new(MAX_EVENT_EXCERPT_RECORDS + 1, 1024).is_err());
-        assert!(EventExcerptLimits::new(10, MAX_EVENT_EXCERPT_BYTES + 1).is_err());
-        assert!(EventExcerptLimits::new(
-            DEFAULT_EVENT_EXCERPT_RECORDS,
-            DEFAULT_EVENT_EXCERPT_BYTES
-        )
-        .is_ok());
-        assert_eq!(
-            EventExcerptLimits::default().max_records,
-            DEFAULT_EVENT_EXCERPT_RECORDS
-        );
     }
 
     #[test]

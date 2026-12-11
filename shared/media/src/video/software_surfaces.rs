@@ -2,14 +2,17 @@
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! The canvas loop's encoder on every Pier: one shared
 //! [`SoftwareH264Session`] per canvas surface, and one at the monitor's
-//! size for a Deck that receives full frames (ADR 0028).
+//! size for a Deck that receives full frames (ADR 0028). Every session one
+//! encoder keeps converts on the same [`ConversionPool`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use arcen_keel::BgraFrame;
 
 use super::{
-    SoftwareH264Content, SoftwareH264Session, SoftwareRate, SoftwareSessionConfig, StageDamage,
+    ConversionPool, SoftwareH264Content, SoftwareH264Session, SoftwareRate, SoftwareSessionConfig,
+    StageDamage,
 };
 use crate::VideoConfiguration;
 use crate::canvas::encode_loop::{FullFrameUnit, LoopEncoder};
@@ -26,6 +29,9 @@ pub struct SoftwareSurfaces {
     fps: u32,
     threads: u16,
     content: SoftwareH264Content,
+    /// The one conversion pool lent to the full-frame, surface and spare
+    /// sessions, started with the first of them.
+    pool: Option<Arc<ConversionPool>>,
     full: Option<SoftwareH264Session>,
     surfaces: Vec<Option<Surface>>,
     spare: Vec<SoftwareH264Session>,
@@ -48,6 +54,7 @@ impl SoftwareSurfaces {
             fps: fps.max(1),
             threads: SoftwareH264Session::host_threads(),
             content: SoftwareH264Content::Motion,
+            pool: None,
             full: None,
             surfaces: Vec::new(),
             spare: Vec::new(),
@@ -63,6 +70,7 @@ impl SoftwareSurfaces {
         fps: u32,
     ) -> Self {
         let mut surfaces = Self::for_canvas(video, fps);
+        surfaces.pool = Some(Arc::clone(session.conversion_pool()));
         surfaces.full = Some(session);
         surfaces
     }
@@ -102,12 +110,19 @@ impl SoftwareSurfaces {
             session.force_idr();
             return Ok(session);
         }
-        SoftwareH264Session::new(SoftwareSessionConfig {
-            threads: self.threads,
-            content: self.content,
-            rate: SoftwareRate::Granted,
-            ..SoftwareSessionConfig::for_stream(width, height, self.fps, self.surface_video)
-        })
+        let threads = self.threads;
+        let pool = self
+            .pool
+            .get_or_insert_with(|| SoftwareH264Session::conversion_pool_for(threads));
+        SoftwareH264Session::with_conversion_pool(
+            SoftwareSessionConfig {
+                threads,
+                content: self.content,
+                rate: SoftwareRate::Granted,
+                ..SoftwareSessionConfig::for_stream(width, height, self.fps, self.surface_video)
+            },
+            Arc::clone(pool),
+        )
         .map_err(|_| SurfaceEncodeError::Open)
     }
 
@@ -432,5 +447,53 @@ mod tests {
         assert_eq!(u64::from(config.bitrate_bps), grant);
         assert_eq!(config.fps, 20);
         assert_eq!(config.content, crate::video::SoftwareH264Content::Motion);
+    }
+
+    /// Open surfaces and parked spares convert on one pool, not one pool
+    /// (and its resident threads) per session (b1 review B-12).
+    #[test]
+    fn every_surface_and_spare_session_shares_one_conversion_pool() {
+        let mut surfaces = SoftwareSurfaces::for_canvas(canvas_surface_video(), 30);
+        for (surface, width) in [(0, 64), (1, 128), (2, 96), (3, 160)] {
+            surfaces.open(surface, width, 64).expect("open");
+        }
+        surfaces.close(1);
+        surfaces.close(3);
+        assert_eq!(surfaces.open_surfaces(), 2);
+        assert_eq!(surfaces.spare.len(), 2);
+        let pool = surfaces.pool.clone().expect("pool");
+        let sessions = surfaces
+            .surfaces
+            .iter()
+            .flatten()
+            .map(|surface| &surface.session)
+            .chain(&surfaces.spare);
+        let mut count = 0;
+        for session in sessions {
+            assert!(Arc::ptr_eq(session.conversion_pool(), &pool));
+            count += 1;
+        }
+        assert_eq!(count, 4);
+        // The encoder, the four sessions and this test: no other pool holder.
+        assert_eq!(Arc::strong_count(&pool), 6);
+        // A reused spare keeps the shared pool.
+        surfaces.open(5, 128, 64).expect("reopen");
+        let reopened = &surfaces.surfaces[5].as_ref().expect("open").session;
+        assert!(Arc::ptr_eq(reopened.conversion_pool(), &pool));
+    }
+
+    #[test]
+    fn a_full_frame_encoder_lends_its_sessions_pool_to_surfaces() {
+        let video = canvas_surface_video();
+        let session = SoftwareH264Session::new(SoftwareSessionConfig {
+            threads: 2,
+            ..SoftwareSessionConfig::for_stream(64, 64, 30, video)
+        })
+        .expect("session");
+        let full_pool = Arc::clone(session.conversion_pool());
+        let mut surfaces = SoftwareSurfaces::for_full_frame(session, video, 30);
+        surfaces.open(0, 64, 64).expect("open");
+        let surface = &surfaces.surfaces[0].as_ref().expect("open").session;
+        assert!(Arc::ptr_eq(surface.conversion_pool(), &full_pool));
     }
 }

@@ -26,6 +26,7 @@
 //! cache), with one slot per [`CACHE_SLOT_BYTES`].
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use arcen_media::canvas::{
@@ -480,8 +481,11 @@ pub struct CanvasEnv<'e, D: VideoDecoderBackend, P> {
     /// Decodes tile payloads (`delta-zstd1` at depth 8).
     pub tiles: &'e mut dyn TileDecoder,
     /// The sink that executes and presents this monitor's canvas; `None`
-    /// when the monitor has no presenter yet.
-    pub sink: Option<&'e mut P>,
+    /// when the monitor has no presenter yet. Its lock is taken only for
+    /// each [`VideoPresenterSink::execute`]: tile decompression and surface
+    /// decoding run without it, so a large record never holds up a reader
+    /// of the presenter (#717, R2-12).
+    pub sink: Option<&'e Mutex<P>>,
     /// When to show the canvas.
     pub timing: PresentTiming,
 }
@@ -599,6 +603,10 @@ struct PixelShares {
 /// One connection's canvases: admission, validation, decode, execution,
 /// flow control, recovery, digests and statistics (see the module docs).
 pub struct DeckCanvas<D: VideoDecoderBackend> {
+    /// What this Deck offered (`canvas_v1`), clamped to the protocol.
+    offered: Option<CanvasTerms>,
+    /// What every monitor's canvas enforces: the host's validated answer
+    /// (`CanvasStatusMsg::effective_terms`); `None` until a valid hello.
     terms: Option<CanvasTerms>,
     status: Option<CanvasStatusMsg>,
     roster: Option<RegionFrameRoster>,
@@ -617,6 +625,7 @@ impl<D: VideoDecoderBackend> std::fmt::Debug for DeckCanvas<D> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("DeckCanvas")
+            .field("offered", &self.offered)
             .field("terms", &self.terms)
             .field("monitors", &self.monitors.keys().collect::<Vec<_>>())
             .field("stats", &self.stats)
@@ -629,7 +638,8 @@ impl<D: VideoDecoderBackend> DeckCanvas<D> {
     #[must_use]
     pub fn new(request: &CanvasRequest) -> Self {
         Self {
-            terms: request.capability().and_then(CanvasCapability::terms),
+            offered: request.capability().and_then(CanvasCapability::terms),
+            terms: None,
             status: None,
             roster: None,
             session_color: SessionColor::default(),
@@ -649,11 +659,15 @@ impl<D: VideoDecoderBackend> DeckCanvas<D> {
 
     /// The host's answer (`ServerHelloMsg.canvas`), checked against what
     /// this Deck offered (`CanvasStatusMsg::validate`); an invalid answer
-    /// reads as off. A new hello starts every canvas over.
+    /// reads as off. A valid one sets the limits every canvas enforces: the
+    /// host's own, which may be below the offer
+    /// (`CanvasStatusMsg::effective_terms`). A new hello starts every canvas
+    /// over.
     pub fn on_hello(&mut self, status: Option<&CanvasStatusMsg>) {
         self.monitors.clear();
         self.status = None;
-        let Some(terms) = self.terms else {
+        self.terms = None;
+        let Some(offered) = self.offered else {
             self.stats.session = CanvasSessionState::Off("not_requested".to_owned());
             return;
         };
@@ -661,7 +675,7 @@ impl<D: VideoDecoderBackend> DeckCanvas<D> {
             self.stats.session = CanvasSessionState::Off("not_offered".to_owned());
             return;
         };
-        if let Err(error) = status.validate(&terms) {
+        if let Err(error) = status.validate(&offered) {
             tracing::warn!(
                 target: crate::log_target::VIDEO,
                 %error,
@@ -684,6 +698,7 @@ impl<D: VideoDecoderBackend> DeckCanvas<D> {
             surfaces = status.max_surfaces_per_monitor.unwrap_or(0),
             "canvas negotiated",
         );
+        self.terms = Some(status.effective_terms(&offered));
         self.status = Some(status.clone());
     }
 
@@ -939,7 +954,7 @@ impl<D: VideoDecoderBackend> DeckCanvas<D> {
             && monitor
                 .last_digest_request
                 .is_none_or(|at| env.now.saturating_duration_since(at) >= DIGEST_INTERVAL);
-        let Some(sink) = env.sink.as_deref_mut() else {
+        let Some(sink) = env.sink else {
             monitor.lose("no_presenter");
             return CanvasApplied::Lost("no_presenter");
         };
@@ -1312,7 +1327,7 @@ struct Execution<'x, D: VideoDecoderBackend, P> {
     now: Instant,
     decoders: &'x dyn Fn() -> D,
     tiles: &'x mut dyn TileDecoder,
-    sink: &'x mut P,
+    sink: &'x Mutex<P>,
     timing: PresentTiming,
     color: SessionColor,
     latency: DecodeLatencyPolicy,
@@ -1325,7 +1340,8 @@ struct Execution<'x, D: VideoDecoderBackend, P> {
 /// sink in parts, each applied without presenting; the last part presents
 /// (the record is applied whole before the canvas is shown). The Deck so
 /// never holds more than one part's decoded tiles, whatever the record's
-/// payloads expand to.
+/// payloads expand to. The sink's lock is held only while it executes a
+/// part, never while its inputs are decoded.
 fn execute_record<D, P>(
     monitor: &mut MonitorCanvas<D>,
     work: &CanvasWork<'_>,
@@ -1357,7 +1373,7 @@ where
         ops.push(op.clone());
         inputs.push(input);
         if tile_bytes >= x.part_tile_bytes && index + 1 < count {
-            let outcome = x.sink.execute(&CanvasExecution {
+            let outcome = lock_sink(x.sink).execute(&CanvasExecution {
                 work: &part(std::mem::take(&mut ops)),
                 inputs: &std::mem::take(&mut inputs),
                 arrival: x.now,
@@ -1371,7 +1387,7 @@ where
             tile_bytes = 0;
         }
     }
-    Ok(x.sink.execute(&CanvasExecution {
+    Ok(lock_sink(x.sink).execute(&CanvasExecution {
         work: &part(ops),
         inputs: &inputs,
         arrival: x.now,
@@ -1379,6 +1395,11 @@ where
         present: true,
         readback: x.readback,
     }))
+}
+
+fn lock_sink<P>(sink: &Mutex<P>) -> std::sync::MutexGuard<'_, P> {
+    sink.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn native<N>(

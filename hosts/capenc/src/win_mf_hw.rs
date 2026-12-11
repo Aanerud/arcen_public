@@ -43,7 +43,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
-use crate::mf_encoder::{Config as EncoderConfig, Encoder, MfRuntime};
+use crate::mf_encoder::{Config as EncoderConfig, Encoder, InputHold, MfRuntime};
 use crate::win::OutputSelector;
 use crate::{log, ColorSpec, CursorCaptureMode};
 
@@ -54,6 +54,9 @@ pub(crate) const MF_DEVICE_FLAGS: D3D11_CREATE_DEVICE_FLAG = D3D11_CREATE_DEVICE
 );
 const IDLE_KEEPALIVE: Duration = Duration::from_secs(1);
 const NV12_POOL: usize = 4;
+/// How long the encoder may hold every pooled NV12 texture before the
+/// stream is declared stalled.
+const NV12_RELEASE_WAIT: Duration = Duration::from_secs(2);
 /// Frames an admission probe may submit before its first proven keyframe.
 const ADMISSION_FRAMES: u32 = 8;
 
@@ -83,8 +86,17 @@ pub(crate) fn nv12_color_space(color: ColorSpec) -> Option<DXGI_COLOR_SPACE_TYPE
     }
 }
 
+/// One converted NV12 picture and the encoder's holds on its texture.
+#[derive(Clone)]
+struct Nv12Picture {
+    texture: ID3D11Texture2D,
+    hold: InputHold,
+}
+
 /// GPU BGRA -> NV12 into a small texture pool, so the encoder can still be
-/// reading one picture while the next is converted.
+/// reading one picture while the next is converted. A pooled texture is
+/// rewritten only once the encoder has released every sample of it, and
+/// never while it is the latest picture a keepalive or IDR may re-send.
 struct Nv12Converter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -92,8 +104,9 @@ struct Nv12Converter {
     processor: ID3D11VideoProcessor,
     landing: ID3D11Texture2D,
     landing_view: ID3D11VideoProcessorInputView,
-    outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView, InputHold)>,
     next: usize,
+    latest: Option<usize>,
     width: u32,
     height: u32,
 }
@@ -191,6 +204,7 @@ impl Nv12Converter {
             outputs.push((
                 texture,
                 view.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
+                InputHold::default(),
             ));
         }
         Ok(Self {
@@ -202,6 +216,7 @@ impl Nv12Converter {
             landing_view,
             outputs,
             next: 0,
+            latest: None,
             width,
             height,
         })
@@ -231,10 +246,18 @@ impl Nv12Converter {
         Ok(())
     }
 
-    /// Converts the landing texture into the next pooled NV12 texture.
-    unsafe fn convert(&mut self) -> windows::core::Result<ID3D11Texture2D> {
-        let (texture, view) = self.outputs[self.next].clone();
-        self.next = (self.next + 1) % self.outputs.len();
+    /// Converts the landing texture into the next pooled NV12 texture the
+    /// encoder has released. `None` when the encoder still holds every
+    /// other texture: the caller drains the encoder and tries again.
+    unsafe fn convert(&mut self) -> windows::core::Result<Option<Nv12Picture>> {
+        let count = self.outputs.len();
+        let Some(index) = (0..count)
+            .map(|offset| (self.next + offset) % count)
+            .find(|&index| Some(index) != self.latest && self.outputs[index].2.is_free())
+        else {
+            return Ok(None);
+        };
+        let (texture, view, hold) = self.outputs[index].clone();
         let mut stream: D3D11_VIDEO_PROCESSOR_STREAM = std::mem::zeroed();
         stream.Enable = true.into();
         stream.pInputSurface = std::mem::ManuallyDrop::new(Some(self.landing_view.clone()));
@@ -246,7 +269,35 @@ impl Nv12Converter {
         );
         std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
         result?;
-        Ok(texture)
+        self.next = (index + 1) % count;
+        self.latest = Some(index);
+        Ok(Some(Nv12Picture { texture, hold }))
+    }
+
+    /// [`Self::convert`], draining `encoder` until it releases a texture or
+    /// [`NV12_RELEASE_WAIT`] runs out.
+    unsafe fn convert_when_released(
+        &mut self,
+        encoder: &mut Encoder,
+        out: &mut Vec<Vec<u8>>,
+    ) -> windows::core::Result<Nv12Picture> {
+        let deadline = Instant::now() + NV12_RELEASE_WAIT;
+        loop {
+            if let Some(picture) = self.convert()? {
+                return Ok(picture);
+            }
+            if Instant::now() >= deadline {
+                return Err(windows::core::Error::new(
+                    E_FAIL,
+                    format!(
+                        "the encoder held every NV12 texture for {} ms",
+                        NV12_RELEASE_WAIT.as_millis()
+                    ),
+                ));
+            }
+            encoder.drain(out)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Fills the landing texture with `bgra` (tightly packed, this size).
@@ -398,14 +449,15 @@ unsafe fn prove_codec(
     let mut produced = Vec::new();
     let mut total_ms = 0.0;
     let mut submitted = 0u32;
+    let name = encoder.name.clone();
     for frame in 0..ADMISSION_FRAMES {
         converter
             .land_pixels(&synthetic_bgra(width, height, frame))
-            .and_then(|()| converter.convert())
+            .and_then(|()| converter.convert_when_released(&mut encoder, &mut produced))
             .and_then(|nv12| {
                 let started = Instant::now();
                 let before = produced.len();
-                encoder.submit(&nv12, frame == 0, &mut produced)?;
+                encoder.submit(&nv12.texture, &nv12.hold, frame == 0, &mut produced)?;
                 if produced.len() > before {
                     total_ms += started.elapsed().as_secs_f64() * 1000.0;
                     submitted += 1;
@@ -415,7 +467,7 @@ unsafe fn prove_codec(
             .map_err(|error| {
                 (
                     BackendUnavailableReason::HardwareUnavailable,
-                    format!("{}: encode failed: {error}", encoder.name),
+                    format!("{name}: encode failed: {error}"),
                 )
             })?;
         if let Some(first) = produced.first() {
@@ -668,6 +720,19 @@ fn unavailable(reason: BackendUnavailableReason, detail: &str) -> i32 {
     6
 }
 
+/// The exit code for an encode failure: 5 once streaming, otherwise a typed
+/// `UNAVAILABLE` so the Pier falls through.
+fn encode_failed(ready: bool, error: &windows::core::Error) -> i32 {
+    if ready {
+        log(&format!("MF hardware: encode failed: {error}"));
+        return 5;
+    }
+    unavailable(
+        BackendUnavailableReason::HardwareUnavailable,
+        &error.to_string(),
+    )
+}
+
 #[derive(Default)]
 struct SecondStats {
     captured: u64,
@@ -785,7 +850,8 @@ pub(crate) fn run(opts: &RunOpts<'_>) -> i32 {
     let mut fps = opts.fps.max(1);
     let mut target_dt = crate::frame_interval_from_fps(fps);
     let mut next = Instant::now();
-    let mut latest: Option<ID3D11Texture2D> = None;
+    let mut latest: Option<Nv12Picture> = None;
+    let mut held_since: Option<Instant> = None;
     let mut fresh = false;
     let mut first = true;
     let mut ready = false;
@@ -870,85 +936,107 @@ pub(crate) fn run(opts: &RunOpts<'_>) -> i32 {
         if !due && now >= next {
             stats.skipped_no_new += 1;
         }
+        let mut held = false;
         if now >= next && due && fresh {
             // Convert only what will be encoded: the landing copy holds the
             // newest capture, and a keepalive or forced IDR re-sends the last
             // converted picture.
             let convert_started = Instant::now();
             match unsafe { converter.convert() } {
-                Ok(texture) => latest = Some(texture),
+                Ok(Some(picture)) => {
+                    latest = Some(picture);
+                    held_since = None;
+                    let ms = convert_started.elapsed().as_secs_f64() * 1000.0;
+                    stats.convert_ms_sum += ms;
+                    stats.convert_ms_max = stats.convert_ms_max.max(ms);
+                    stats.converted += 1;
+                }
+                Ok(None) => held = true,
                 Err(error) => {
                     log(&format!("MF hardware: NV12 conversion failed: {error}"));
                     return 3;
                 }
             }
-            let ms = convert_started.elapsed().as_secs_f64() * 1000.0;
-            stats.convert_ms_sum += ms;
-            stats.convert_ms_max = stats.convert_ms_max.max(ms);
-            stats.converted += 1;
         }
-        if let (true, true, Some(texture)) = (now >= next, due, latest.as_ref()) {
+        produced.clear();
+        let mut encode_ms = None;
+        if held {
+            // The encoder still holds every texture the new picture could go
+            // into: collect what it has finished so it can let one go, and
+            // keep the picture fresh for the next pass.
+            let since = *held_since.get_or_insert(now);
+            let drained = if now.duration_since(since) >= NV12_RELEASE_WAIT {
+                Err(windows::core::Error::new(
+                    E_FAIL,
+                    format!(
+                        "the encoder held every NV12 texture for {} ms",
+                        NV12_RELEASE_WAIT.as_millis()
+                    ),
+                ))
+            } else {
+                unsafe { encoder.drain(&mut produced) }
+            };
+            if let Err(error) = drained {
+                return encode_failed(ready, &error);
+            }
+        } else if let (true, true, Some(picture)) = (now >= next, due, latest.as_ref()) {
             let force = first || (idr_pending && control.take_idr());
             let encode_started = Instant::now();
-            produced.clear();
-            if let Err(error) = unsafe { encoder.submit(texture, force, &mut produced) } {
-                if ready {
-                    log(&format!("MF hardware: encode failed: {error}"));
-                    return 5;
-                }
-                return unavailable(
-                    BackendUnavailableReason::HardwareUnavailable,
-                    &error.to_string(),
-                );
+            if let Err(error) =
+                unsafe { encoder.submit(&picture.texture, &picture.hold, force, &mut produced) }
+            {
+                return encode_failed(ready, &error);
             }
-            let ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+            encode_ms = Some(encode_started.elapsed().as_secs_f64() * 1000.0);
             fresh = false;
             first = false;
             last_emit = now;
-            for access_unit in produced.drain(..) {
-                if !ready {
-                    match prove_encoded_access_unit(
-                        &claimed(opts.codec, opts.color),
-                        width,
-                        height,
-                        &access_unit,
-                    ) {
-                        Ok(format) => log(&format!(
-                            "MF hardware: first access unit proves {} profile_idc={} \
-                             chroma_format_idc={} {}-bit visible {}x{} (coded {}x{}) vui={:?}",
-                            opts.codec.token(),
-                            format.profile_idc,
-                            format.chroma_format_idc,
-                            format.bit_depth_luma,
-                            format.visible.2,
-                            format.visible.3,
-                            format.coded_width,
-                            format.coded_height,
-                            format.colour
-                        )),
-                        Err(error) => {
-                            return unavailable(
-                                BackendUnavailableReason::UnsupportedConfiguration,
-                                &format!("the first access unit does not prove the plan: {error}"),
-                            );
-                        }
+        }
+        for access_unit in produced.drain(..) {
+            if !ready {
+                match prove_encoded_access_unit(
+                    &claimed(opts.codec, opts.color),
+                    width,
+                    height,
+                    &access_unit,
+                ) {
+                    Ok(format) => log(&format!(
+                        "MF hardware: first access unit proves {} profile_idc={} \
+                         chroma_format_idc={} {}-bit visible {}x{} (coded {}x{}) vui={:?}",
+                        opts.codec.token(),
+                        format.profile_idc,
+                        format.chroma_format_idc,
+                        format.bit_depth_luma,
+                        format.visible.2,
+                        format.visible.3,
+                        format.coded_width,
+                        format.coded_height,
+                        format.colour
+                    )),
+                    Err(error) => {
+                        return unavailable(
+                            BackendUnavailableReason::UnsupportedConfiguration,
+                            &format!("the first access unit does not prove the plan: {error}"),
+                        );
                     }
-                    if crate::announce_ready_from_with_conversion(
-                        ready_plan,
-                        Some(source.capture_backend()),
-                        Some(ConversionBackend::Gpu),
-                    )
-                    .is_err()
-                    {
-                        return 5;
-                    }
-                    ready = true;
                 }
-                stats.bytes += access_unit.len() as u64;
-                if crate::write_access_unit(&mut stdout, &access_unit, opts.framed).is_err() {
-                    return 0;
+                if crate::announce_ready_from_with_conversion(
+                    ready_plan,
+                    Some(source.capture_backend()),
+                    Some(ConversionBackend::Gpu),
+                )
+                .is_err()
+                {
+                    return 5;
                 }
+                ready = true;
             }
+            stats.bytes += access_unit.len() as u64;
+            if crate::write_access_unit(&mut stdout, &access_unit, opts.framed).is_err() {
+                return 0;
+            }
+        }
+        if let Some(ms) = encode_ms {
             stats.encoded += 1;
             stats.encode_ms_sum += ms;
             stats.encode_ms_max = stats.encode_ms_max.max(ms);

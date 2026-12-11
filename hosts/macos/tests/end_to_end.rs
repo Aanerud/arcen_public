@@ -398,7 +398,10 @@ async fn a_client_connects_over_quic_and_completes_the_handshake() {
 
     let user = "e2e-user".to_owned();
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept a client");
+        let (mut socket, _peer) = listener
+            .accept_without_sign_in()
+            .await
+            .expect("accept a client");
         // Returns the offer so the client's view can be checked against it.
         let offered = arcen_pier_macos::session::advertise().expect("a display");
         arcen_pier_macos::net::send_json(
@@ -486,7 +489,7 @@ async fn frames_reach_the_client_and_a_full_frame_request_forces_a_keyframe() {
 
     const WANTED: u64 = 120;
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(offered.display_id, 64, 64, 60);
         arcen_pier_macos::stream::stream(
@@ -645,7 +648,7 @@ async fn a_grading_stream_for_an_srgb_deck_says_srgb_in_its_sps() {
 
     const WANTED: u64 = 10;
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture =
             arcen_pier_macos::capture::CaptureConfig::grading(offered.display_id, 256, 256, 30)
@@ -763,7 +766,7 @@ async fn idle_desktop_full_frame_request_reencodes_the_last_frame_as_a_keyframe(
     let bound = listener.local_addr().expect("bound");
 
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -913,7 +916,7 @@ async fn input_sent_during_a_stream_moves_the_real_pointer() {
     let expected_y = f64::from(offered.height) * 0.25;
 
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -1170,7 +1173,7 @@ async fn a_client_clipboard_reaches_the_real_pasteboard() {
     let bound = listener.local_addr().expect("bound");
 
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -1373,7 +1376,7 @@ async fn a_streamed_session_records_what_it_measured() {
 
     const WANTED: u64 = 90;
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -1511,7 +1514,7 @@ async fn pen_samples_sent_by_a_client_are_injected_as_tablet_events() {
 
     const WANTED: u64 = 60;
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -1703,7 +1706,7 @@ async fn committed_text_is_typed_and_health_stats_carry_the_path() {
     let bound = listener.local_addr().expect("bound");
 
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -1899,7 +1902,7 @@ async fn host_audio_reaches_the_client_when_capture_is_available() {
 
     const WANTED: u64 = 45;
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -2114,7 +2117,7 @@ async fn a_thirty_fps_session_delivers_near_thirty_fps() {
     const WANTED: u64 = 90;
     const REQUESTED_FPS: u32 = 30;
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -2326,7 +2329,7 @@ async fn a_still_desktop_sends_almost_nothing() {
     const OBSERVE: Duration = Duration::from_secs(4);
     const REQUESTED_FPS: u32 = 30;
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -2514,7 +2517,7 @@ async fn a_still_screen_stays_healthy_for_a_minute() {
     });
 
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         let offered = hello_only(&mut socket).await;
         let capture = arcen_pier_macos::capture::CaptureConfig::sdr(
             offered.display_id,
@@ -2719,7 +2722,7 @@ async fn a_bridged_tablet_is_published_as_hid_devices_fed_and_torn_down() {
     let listener = Listener::bind("127.0.0.1:0".parse().expect("address"), config).expect("bind");
     let bound = listener.local_addr().expect("bound");
     let server = tokio::spawn(async move {
-        let (mut socket, _peer) = listener.accept().await.expect("accept");
+        let (mut socket, _peer) = listener.accept_without_sign_in().await.expect("accept");
         // The handshake's own steps, minus the credential gate: advertise,
         // settle Native tablet before the hello (the first connection is
         // offered it), then negotiate from the Deck's real client hello.

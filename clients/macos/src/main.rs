@@ -420,7 +420,7 @@ async fn main() {
                   arcen-client\n\
                   arcen-client --connect <host> [port] [--ca-bundle PATH] [--pin-sha256 FP] [--insecure-skip-verify] [--username USER] [--password PASS | --password-file PATH] [--credentials-stdin] [--pipeline auto|speed|grading|hdr] [--codec h264|h265|av1] [--chroma yuv420|yuv444] [--video-selection exact|adaptive-performance|color-fidelity] [--bit-depth 8|10|12] [--color-range limited|full] [--color-matrix bt709|identity|bt601|bt2020ncl] [--transfer bt709|srgb|pq|hlg] [--color-primaries bt709|bt2020|display_p3] [--encode-intent interactive|quality] [--max-fps N] [--microphone]\n\
                   arcen-client connect-smoke <host> [port] [--ca-bundle PATH] [--pin-sha256 FP] [--insecure-skip-verify] [--username USER] [--password PASS | --password-file PATH] [--credentials-stdin] [--pipeline auto|speed|grading|hdr] [--video-selection exact|adaptive-performance|color-fidelity] [--cursor-mode local|host] [--displays-mode match_layout|single_primary|windowed] [--hidpi-displays MASK] [--remote-ui-scale auto|PCT]\n\
-                  arcen-client media-smoke <host> [port] [--ca-bundle PATH] [--pin-sha256 FP] [--insecure-skip-verify] [--username USER] [--password PASS | --password-file PATH] [--credentials-stdin] [--account-switch confirm|cancel (test only)] [--pipeline auto|speed|grading|hdr [--require-served-pipeline]] [--video-selection exact|adaptive-performance|color-fidelity] [--video-only] [--microphone] [--cursor-mode local|host] [--displays-mode match_layout|single_primary|windowed] [--hidpi-displays MASK] [--remote-ui-scale auto|PCT]\n\
+                  arcen-client media-smoke <host> [port] [--ca-bundle PATH] [--pin-sha256 FP] [--insecure-skip-verify] [--username USER] [--password PASS | --password-file PATH] [--credentials-stdin] [--account-switch confirm|cancel (test only)] [--pipeline auto|speed|grading|hdr [--require-served-pipeline]] [--video-selection exact|adaptive-performance|color-fidelity] [--video-only] [--microphone | --microphone-tone] [--cursor-mode local|host] [--displays-mode match_layout|single_primary|windowed] [--hidpi-displays MASK] [--remote-ui-scale auto|PCT]\n\
                   arcen-client multi-monitor-smoke <host> [port] [--ca-bundle PATH] [--pin-sha256 FP] [--insecure-skip-verify] [--username USER] [--password PASS | --password-file PATH] [--credentials-stdin] [--accept-disclaimer] [--account-switch confirm|cancel (test only)] [--pipeline auto|speed|grading|hdr [--require-served-pipeline]] [--accept-host-layout] [--monitor-fixture PATH] [--hidpi-displays MASK] [--remote-ui-scale auto|PCT] [--full-color-display ID] [--tablet-mode light|hard|off]\n\
                   arcen-client input-smoke <host> [port] [--ca-bundle PATH] [--pin-sha256 FP] [--insecure-skip-verify] [--username USER] [--password PASS | --password-file PATH] [--credentials-stdin] [--account-switch confirm|cancel (test only)] [--cursor-mode local|host] [--displays-mode match_layout|single_primary|windowed] [--tablet-mode light|hard|off] [--pen | --pen-full [--pen-wait-ms MS] [--pen-end-in-contact] | --pen-file PATH [--pen-go-file PATH]] [--text STRING]... [--keys SCRIPT | --keys-file PATH (quiet: tokens never printed) [--keyboard-shortcuts automatic|windows_app|swap_command_control|command_is_control] [--left-option-altgr]]... [--paste-file PATH [--paste-rate CHARS_PER_SECOND] [--paste-wait-ms MS] [--paste-click] [--paste-return]] [--magnify SCALE]\n\
                   arcen-client multi-monitor-harness [1|2|4] [--frames N]\n\
@@ -885,8 +885,18 @@ fn connect_options_from_cli_args(args: &[String]) -> Result<ConnectOptions, Stri
         .get(3)
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(18_444);
-    let options = connect_options_from_parts(args, host, port)?;
-    if options.microphone_enabled && args.get(1).map(String::as_str) != Some("media-smoke") {
+    let mut options = connect_options_from_parts(args, host, port)?;
+    let media_smoke = args.get(1).map(String::as_str) == Some("media-smoke");
+    if args.iter().any(|arg| arg == "--microphone-tone") {
+        if !media_smoke {
+            return Err("--microphone-tone is only for media-smoke".to_string());
+        }
+        // The deterministic tone instead of the Mac's microphone: no
+        // device, no permission prompt, nothing recorded.
+        options.microphone_enabled = true;
+        options.services = arcen_deck::platform_services::tone_microphone_services();
+    }
+    if options.microphone_enabled && !media_smoke {
         return Err("--microphone requires media-smoke for verified capture".to_string());
     }
     Ok(options)
@@ -904,6 +914,9 @@ fn quick_connect_options_from_cli_args(args: &[String]) -> Result<Option<Connect
         .get(connect_index + 2)
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(18_444);
+    if args.iter().any(|arg| arg == "--microphone-tone") {
+        return Err("--microphone-tone is only for media-smoke".to_string());
+    }
     connect_options_from_parts(args, host, port).map(Some)
 }
 
@@ -3349,13 +3362,21 @@ async fn media_smoke(
                 if let Some((name, kind, bytes)) = clipboard_plan.pop_front() {
                     clipboard_sequence += 1;
                     let size = bytes.len();
-                    let queued = arcen_deck::clipboard::ClipboardItem::new(
-                        clipboard_sequence,
-                        kind,
-                        bytes,
-                        false,
-                    )
-                    .is_some_and(|item| session.clipboard.queue_outbound(item));
+                    let queued = session
+                        .clipboard
+                        .negotiation()
+                        .and_then(|negotiation| {
+                            arcen_deck::clipboard::ClipboardItem::checked(
+                                negotiation,
+                                arcen_media::clipboard::ClipboardFlow::ClientToHost,
+                                clipboard_sequence,
+                                kind.into(),
+                                bytes,
+                                false,
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|item| session.clipboard.queue_outbound(item));
                     println!(
                         "clipboard-sent sequence={clipboard_sequence} kind={kind:?} bytes={size} file={name} queued={queued} elapsed_ms={}",
                         started.elapsed().as_millis()
@@ -3367,14 +3388,17 @@ async fn media_smoke(
         while let Some(item) = session.clipboard.take_inbound() {
             let matches = clipboard_expected
                 .iter()
-                .find(|(_, kind, bytes)| *kind == item.kind && *bytes == item.bytes)
+                .find(|(_, kind, bytes)| {
+                    arcen_media::clipboard::ClipboardKind::from(*kind) == item.kind()
+                        && bytes.as_slice() == item.bytes()
+                })
                 .map_or("none", |(name, _, _)| name.as_str());
             println!(
                 "clipboard-received sequence={} kind={:?} bytes={} truncated={} matches={matches} elapsed_ms={}",
-                item.sequence,
-                item.kind,
-                item.bytes.len(),
-                item.truncated,
+                item.sequence(),
+                arcen_protocol::messages::ClipboardContentKind::from(item.kind()),
+                item.bytes().len(),
+                item.truncated(),
                 started.elapsed().as_millis()
             );
         }
@@ -3646,7 +3670,7 @@ async fn media_smoke(
                         .collect::<Result<Vec<_>, String>>()?;
                     let layout_note = arcen_deck_core::multi_window::layout_note::applied_layout_note(
                         &requested.topology,
-                        applied,
+                        &capability,
                     );
                     for monitor_id in &expected_monitor_ids {
                         decoders.insert(*monitor_id, decoder_for(session_color));
@@ -4875,6 +4899,37 @@ mod tests {
         assert_eq!(
             connect_options_from_cli_args(&args).unwrap_err(),
             "--microphone requires media-smoke for verified capture"
+        );
+    }
+
+    #[test]
+    fn the_microphone_tone_is_only_for_media_smoke() {
+        let mut args = vec![
+            "arcen-client".to_string(),
+            "media-smoke".to_string(),
+            "host.example".to_string(),
+            "18444".to_string(),
+            "--microphone-tone".to_string(),
+        ];
+        assert!(
+            connect_options_from_cli_args(&args)
+                .unwrap()
+                .microphone_enabled
+        );
+        args[1] = "connect-smoke".to_string();
+        assert_eq!(
+            connect_options_from_cli_args(&args).unwrap_err(),
+            "--microphone-tone is only for media-smoke"
+        );
+        let window = [
+            "arcen-client".to_string(),
+            "--connect".to_string(),
+            "host.example".to_string(),
+            "--microphone-tone".to_string(),
+        ];
+        assert_eq!(
+            quick_connect_options_from_cli_args(&window).unwrap_err(),
+            "--microphone-tone is only for media-smoke"
         );
     }
 

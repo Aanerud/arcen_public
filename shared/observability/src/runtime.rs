@@ -22,8 +22,8 @@ use tracing_subscriber::registry::{LookupSpan, Registry};
 use tracing_subscriber::reload;
 
 use crate::sink::{
-    BoundedSink, DeliveryOutcome, Sink, SinkBuildError, SinkLossDelta, SinkStats, WaitError,
-    WriterRecordSink, WriterTextSink,
+    BoundedSink, DeliveryOutcome, Sink, SinkBuildError, SinkError, SinkLossDelta, SinkStats,
+    WaitError, WriterRecordSink, WriterTextSink,
 };
 use crate::{DEFAULT_CANONICAL_QUEUE_CAPACITY, DEFAULT_CONSOLE_QUEUE_CAPACITY};
 
@@ -239,8 +239,11 @@ impl ObservabilityBuilder {
                 return Err(BuildError::DuplicateSinkName(pending.name));
             }
             names.push(pending.name.clone());
+            let sink: Box<dyn Sink<CanonicalRecord>> = Box::new(HumanTextSink {
+                inner: pending.sink,
+            });
             text_sinks.push(
-                BoundedSink::new_boxed(&pending.name, pending.capacity, pending.sink)
+                BoundedSink::new_boxed(&pending.name, pending.capacity, sink)
                     .map_err(BuildError::Sink)?,
             );
         }
@@ -505,25 +508,26 @@ impl ObservabilityHandle {
             .insert("dropped_count", FieldValue::Integer(count))
             .map_err(|error| RuntimeError::Lifecycle(error.to_string()))?;
         let target = TelemetryTarget::new("arcen::telemetry").map_err(RuntimeError::Schema)?;
-        let timestamp = timestamp.into();
+        let record = CanonicalRecord::new(
+            timestamp,
+            0,
+            OperationalProfile::Critical,
+            EventSeverity::Warn,
+            self.inner.role,
+            self.inner.component.clone(),
+            self.inner.platform,
+            target,
+            "telemetry delivery loss detected",
+        )
+        .map_err(RuntimeError::Schema)?
+        .with_event(LifecycleEventKind::TelemetryDropped)
+        .with_fields(fields);
         self.inner.with_next_sequence(|sequence| {
-            let record = CanonicalRecord::new(
-                timestamp,
-                sequence,
-                OperationalProfile::Critical,
-                EventSeverity::Warn,
-                self.inner.role,
-                self.inner.component.clone(),
-                self.inner.platform,
-                target,
-                "telemetry delivery loss detected",
-            )
-            .map_err(RuntimeError::Schema)?
-            .with_event(LifecycleEventKind::TelemetryDropped)
-            .with_fields(fields);
-            Ok(self
-                .inner
-                .route_record_excluding(&record, Some(delta.sink()), true))
+            Ok(self.inner.route_record_excluding(
+                &record.with_sequence(sequence),
+                Some(delta.sink()),
+                true,
+            ))
         })
     }
 
@@ -645,28 +649,27 @@ impl ObservabilityHandle {
     ) -> Result<EmissionReport, RuntimeError> {
         let timestamp = canonical_now().map_err(|()| RuntimeError::TimestampUnavailable)?;
         let message = message.into();
-        self.inner.with_next_sequence(|sequence| {
-            let mut record = CanonicalRecord::new(
-                timestamp,
-                sequence,
-                minimum_profile,
-                severity,
-                self.inner.role,
-                self.inner.component.clone(),
-                self.inner.platform,
-                target,
-                message,
-            )
-            .map_err(RuntimeError::Schema)?
-            .with_sid(context.sid)
-            .with_identity(context.user, context.host, context.peer_addr)
-            .map_err(RuntimeError::Schema)?
-            .with_fields(fields);
-            if let Some(health_state) = context.health_state {
-                record = record.with_health_state(health_state);
-            }
-            self.emit_record(&record)
-        })
+        let mut record = CanonicalRecord::new(
+            timestamp,
+            0,
+            minimum_profile,
+            severity,
+            self.inner.role,
+            self.inner.component.clone(),
+            self.inner.platform,
+            target,
+            message,
+        )
+        .map_err(RuntimeError::Schema)?
+        .with_sid(context.sid)
+        .with_identity(context.user, context.host, context.peer_addr)
+        .map_err(RuntimeError::Schema)?
+        .with_fields(fields);
+        if let Some(health_state) = context.health_state {
+            record = record.with_health_state(health_state);
+        }
+        self.inner
+            .with_next_sequence(|sequence| self.emit_record(&record.with_sequence(sequence)))
     }
 
     /// Emits the mandatory effective-profile lifecycle record.
@@ -751,29 +754,28 @@ impl ObservabilityHandle {
         }
         let timestamp = timestamp.into();
         let message = message.into();
-        self.inner.with_next_sequence(|sequence| {
-            let mut record = CanonicalRecord::new(
-                timestamp,
-                sequence,
-                event.definition().minimum_profile,
-                event.definition().severity.into(),
-                self.inner.role,
-                self.inner.component.clone(),
-                self.inner.platform,
-                target,
-                message,
-            )
-            .map_err(RuntimeError::Schema)?
-            .with_event(event.kind())
-            .with_sid(context.sid)
-            .with_identity(context.user, context.host, context.peer_addr)
-            .map_err(RuntimeError::Schema)?
-            .with_fields(event.fields().clone());
-            if let Some(health_state) = context.health_state {
-                record = record.with_health_state(health_state);
-            }
-            self.emit_record(&record)
-        })
+        let mut record = CanonicalRecord::new(
+            timestamp,
+            0,
+            event.definition().minimum_profile,
+            event.definition().severity.into(),
+            self.inner.role,
+            self.inner.component.clone(),
+            self.inner.platform,
+            target,
+            message,
+        )
+        .map_err(RuntimeError::Schema)?
+        .with_event(event.kind())
+        .with_sid(context.sid)
+        .with_identity(context.user, context.host, context.peer_addr)
+        .map_err(RuntimeError::Schema)?
+        .with_fields(event.fields().clone());
+        if let Some(health_state) = context.health_state {
+            record = record.with_health_state(health_state);
+        }
+        self.inner
+            .with_next_sequence(|sequence| self.emit_record(&record.with_sequence(sequence)))
     }
 
     /// Returns per-sink monotonic delivery counters.
@@ -852,21 +854,27 @@ impl ObservabilityHandle {
             self.inner.format_failures.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        // Built and validated before the sequence is taken: the sequence
+        // lock covers only numbering and the nonblocking hand-off to each
+        // sink, so one producer never waits behind another's formatting
+        // (R2-04). Human text is rendered on the console sink's worker.
+        let Ok(record) = CanonicalRecord::new(
+            timestamp,
+            0,
+            minimum_profile,
+            severity,
+            self.inner.role,
+            self.inner.component.clone(),
+            self.inner.platform,
+            target,
+            message,
+        ) else {
+            self.inner.format_failures.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let record = record.with_fields(visitor.fields);
         let result = self.inner.with_next_sequence(|sequence| {
-            let record = CanonicalRecord::new(
-                timestamp,
-                sequence,
-                minimum_profile,
-                severity,
-                self.inner.role,
-                self.inner.component.clone(),
-                self.inner.platform,
-                target,
-                message,
-            )
-            .map_err(RuntimeError::Schema)?
-            .with_fields(visitor.fields);
-            Ok(self.inner.route_record(&record))
+            Ok(self.inner.route_record(&record.with_sequence(sequence)))
         });
         if result.is_err() {
             self.inner.format_failures.fetch_add(1, Ordering::Relaxed);
@@ -902,7 +910,9 @@ struct RuntimeInner {
     sequence: Mutex<u64>,
     format_failures: AtomicU64,
     record_sinks: Vec<BoundedSink<CanonicalRecord>>,
-    text_sinks: Vec<BoundedSink<String>>,
+    /// Human console sinks: each renders its line on its own worker
+    /// ([`HumanTextSink`]).
+    text_sinks: Vec<BoundedSink<CanonicalRecord>>,
     reload_state: Mutex<ReloadState>,
 }
 
@@ -999,7 +1009,6 @@ impl RuntimeInner {
         excluded_sink: Option<&str>,
         healthy_only: bool,
     ) -> EmissionReport {
-        let human = format_human(record);
         let mut report = EmissionReport {
             included: true,
             enqueued: 0,
@@ -1013,40 +1022,42 @@ impl RuntimeInner {
                 report.add(sink.try_send(record.clone()));
             }
         }
-        match human {
-            Ok(line) => {
-                for sink in &self.text_sinks {
-                    if sink.is_alive()
-                        && (!healthy_only || sink.is_healthy())
-                        && excluded_sink != Some(sink.name())
-                    {
-                        report.add(sink.try_send(line.clone()));
-                    }
-                }
-            }
-            Err(()) => {
-                self.format_failures.fetch_add(1, Ordering::Relaxed);
+        for sink in &self.text_sinks {
+            if sink.is_alive()
+                && (!healthy_only || sink.is_healthy())
+                && excluded_sink != Some(sink.name())
+            {
+                report.add(sink.try_send(record.clone()));
             }
         }
         report
     }
 }
 
-fn format_human(record: &CanonicalRecord) -> Result<String, ()> {
-    let value = serde_json::to_value(record).map_err(|_| ())?;
-    let severity = value
-        .get("severity")
-        .and_then(serde_json::Value::as_str)
-        .ok_or(())?;
-    let target = value
-        .get("target")
-        .and_then(serde_json::Value::as_str)
-        .ok_or(())?;
-    let message = value
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .ok_or(())?;
-    Ok(format!("{severity:<5} {target}: {message}\n"))
+/// A human console writer behind its bounded worker: the line is rendered
+/// there, from the record's typed fields, never on the producer's thread.
+struct HumanTextSink {
+    inner: Box<dyn Sink<String>>,
+}
+
+impl Sink<CanonicalRecord> for HumanTextSink {
+    fn deliver(&mut self, item: CanonicalRecord) -> Result<(), SinkError> {
+        self.inner.deliver(human_line(&item))
+    }
+
+    fn flush(&mut self) -> Result<(), SinkError> {
+        self.inner.flush()
+    }
+}
+
+/// `"{severity:<5} {target}: {message}\n"`, the human console line.
+fn human_line(record: &CanonicalRecord) -> String {
+    format!(
+        "{:<5} {}: {}\n",
+        record.severity().as_str(),
+        record.target().as_str(),
+        record.message()
+    )
 }
 
 fn build_filter(

@@ -21,11 +21,6 @@ use crate::session::console_layout::{nv_assign, nv_assign_blocking, nv_snapshot}
 use crate::LifecycleEmitter;
 use arcen_telemetry::{CorrelationId, FieldValue, LifecycleEventKind, StructuredFields};
 
-const MIN_WIDTH: u32 = 320;
-const MIN_HEIGHT: u32 = 240;
-const MAX_WIDTH: u32 = 16_384;
-const MAX_HEIGHT: u32 = 8_640;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resolution {
     pub width: u32,
@@ -33,14 +28,12 @@ pub struct Resolution {
 }
 
 impl Resolution {
+    /// A size inside the shared desktop limits with both edges even
+    /// (`arcen_outputs::requested_desktop::validate_size`).
     pub fn new(width: u32, height: u32) -> Result<Self, DisplayError> {
-        if !(MIN_WIDTH..=MAX_WIDTH).contains(&width) || !(MIN_HEIGHT..=MAX_HEIGHT).contains(&height)
-        {
-            return Err(DisplayError::InvalidResolution(width, height));
-        }
-        if width % 2 != 0 || height % 2 != 0 {
-            return Err(DisplayError::InvalidResolution(width, height));
-        }
+        use arcen_outputs::requested_desktop::{validate_size, AxisAlignment, SizeLimits};
+        validate_size(width, height, SizeLimits::desktop(AxisAlignment::EvenBoth))
+            .map_err(|_| DisplayError::InvalidResolution(width, height))?;
         Ok(Self { width, height })
     }
 }
@@ -137,7 +130,7 @@ struct FakeNvControl {
     current: Mutex<String>,
     fail_assign: bool,
     assign_delay: std::time::Duration,
-    assigned: Mutex<Vec<String>>,
+    assigned: Arc<Mutex<Vec<String>>>,
 }
 
 #[cfg(test)]
@@ -173,6 +166,10 @@ pub struct MetaModeGuard {
     prior: String,
     resolution: Resolution,
     changed: bool,
+    /// A reassignment did not finish (it failed, or the resize that ran it
+    /// was cancelled): the screen may be at either size until
+    /// [`Self::settle`] puts it back at `resolution`.
+    unsettled: bool,
     restore_hold: Option<Box<dyn Send>>,
     emitter: LifecycleEmitter,
     correlation_id: CorrelationId,
@@ -229,6 +226,8 @@ fn emit_display_restored(emitter: &LifecycleEmitter, correlation_id: Correlation
 /// no separate recovery journal, so `journal_pending` reflects only whether
 /// this guard will still retry on `Drop` (`stage == "explicit_restore"`) or
 /// has already exhausted its only fallback (`stage == "drop_fallback"`).
+/// `stage == "capture_not_exited"` is a restore given up because the capture
+/// before it was not seen to exit.
 fn emit_display_restore_failed(
     emitter: &LifecycleEmitter,
     correlation_id: CorrelationId,
@@ -378,6 +377,7 @@ impl MetaModeGuard {
             prior,
             resolution,
             changed,
+            unsettled: false,
             restore_hold,
             emitter,
             correlation_id,
@@ -406,11 +406,18 @@ impl MetaModeGuard {
     /// the canonical rebuilt MetaMode string never byte-matches the raw
     /// query snapshot, and a redundant restore to the same raster is
     /// harmless.
+    ///
+    /// The obligation is armed before the write: a reassignment that fails
+    /// or is cancelled (a live resize runs beside the attachment loop and
+    /// ends with it) may still have changed the screen, so it is restored,
+    /// and the guard stays unsettled until [`Self::settle`].
     pub async fn reassign(&mut self, resolution: Resolution) -> Result<(), DisplayError> {
         let requested = build_viewport_metamode(&self.prior, resolution)?;
+        self.changed = true;
+        self.unsettled = true;
         self.controller.assign(&requested).await?;
         self.resolution = resolution;
-        self.changed = true;
+        self.unsettled = false;
         tracing::info!(
             target: target::DISPLAY,
             width = resolution.width,
@@ -421,6 +428,60 @@ impl MetaModeGuard {
         );
         emit_display_armed(&self.emitter, self.correlation_id.clone(), resolution);
         Ok(())
+    }
+
+    /// Puts the screen back at the guard's resolution after a reassignment
+    /// that did not finish, so what the guard reports is what the screen
+    /// shows; nothing to do otherwise.
+    pub async fn settle(&mut self) -> Result<(), DisplayError> {
+        if !self.unsettled {
+            return Ok(());
+        }
+        let requested = build_viewport_metamode(&self.prior, self.resolution)?;
+        self.controller.assign(&requested).await?;
+        self.unsettled = false;
+        tracing::info!(
+            target: target::DISPLAY,
+            width = self.resolution.width,
+            height = self.resolution.height,
+            active = %requested,
+            "NV-CONTROL ViewPortIn settled after an unfinished reassignment"
+        );
+        Ok(())
+    }
+
+    /// The size the screen shows now, read back over NV-CONTROL: the
+    /// `ViewPortIn` of the held head when it is the only active head, at
+    /// the origin and panned no wider (what a capture sees;
+    /// `arcen_outputs::console_layout::single_head_viewport`).
+    ///
+    /// # Errors
+    ///
+    /// The query failed, or its answer does not show the screen as that
+    /// one head's viewport.
+    pub async fn read_back(&mut self) -> Result<Resolution, DisplayError> {
+        let current = self.controller.snapshot().await?;
+        let (head, _) = self
+            .prior
+            .split_once(':')
+            .ok_or(DisplayError::InvalidMetaMode)?;
+        let (width, height) =
+            arcen_outputs::console_layout::single_head_viewport(&current, head.trim())
+                .ok_or(DisplayError::InvalidMetaMode)?;
+        Resolution::new(width, height).map_err(|_| DisplayError::InvalidMetaMode)
+    }
+
+    /// Takes `resolution`, read back after a settle that failed, as what
+    /// the screen shows: the guard reports it, and the restore stays armed.
+    pub fn adopt(&mut self, resolution: Resolution) {
+        self.resolution = resolution;
+        self.unsettled = false;
+        tracing::info!(
+            target: target::DISPLAY,
+            width = resolution.width,
+            height = resolution.height,
+            "NV-CONTROL ViewPortIn read back after an unfinished reassignment"
+        );
     }
 
     /// Returns the physical raster (X11 virtual screen) dimensions by parsing
@@ -440,6 +501,28 @@ impl MetaModeGuard {
 
     pub fn resolution(&self) -> Resolution {
         self.resolution
+    }
+
+    /// Gives the restore up: a capture that was not seen to exit may still
+    /// hold the screen, and a write under it is not safe. The screen is
+    /// left as it is, and the guard's `Drop` no longer restores it.
+    pub fn abandon(&mut self) {
+        if !self.changed {
+            return;
+        }
+        self.changed = false;
+        self.restore_hold.take();
+        tracing::error!(
+            target: target::DISPLAY,
+            prior = %self.prior,
+            "NV-CONTROL MetaMode restore given up: the previous capture was not seen to exit"
+        );
+        emit_display_restore_failed(
+            &self.emitter,
+            self.correlation_id.clone(),
+            "capture_not_exited",
+            false,
+        );
     }
 
     pub async fn restore(&mut self) -> Result<(), DisplayError> {
@@ -532,6 +615,60 @@ fn parse_size_prefix(value: &str) -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::{
+        Arc, CorrelationId, FakeNvControl, LifecycleEmitter, MetaModeGuard, Mutex, NvControl,
+        Resolution, Target,
+    };
+
+    /// A guard over a scripted NV-CONTROL whose screen shows `current`
+    /// (a MetaMode), applied at `resolution`, and what was written to it.
+    pub(crate) async fn scripted_guard(
+        current: &str,
+        resolution: Resolution,
+    ) -> (MetaModeGuard, Arc<Mutex<Vec<String>>>) {
+        let fake = Arc::new(FakeNvControl {
+            current: Mutex::new(current.to_owned()),
+            ..FakeNvControl::default()
+        });
+        let guard = MetaModeGuard::apply(
+            NvControl {
+                target: Target::Fake(Arc::clone(&fake)),
+            },
+            resolution,
+            LifecycleEmitter::disabled(),
+            CorrelationId::from_uuid_v4_bytes([0; 16]),
+        )
+        .await
+        .expect("a scripted guard applies");
+        fake.assigned.lock().unwrap().clear();
+        (guard, Arc::clone(&fake.assigned))
+    }
+
+    /// A guard held at `held` whose last reassignment did not finish, over
+    /// a scripted NV-CONTROL whose screen shows `shown` and which refuses
+    /// every write.
+    pub(crate) fn unsettled_guard(shown: &str, held: Resolution) -> MetaModeGuard {
+        MetaModeGuard {
+            controller: NvControl {
+                target: Target::Fake(Arc::new(FakeNvControl {
+                    current: Mutex::new(shown.to_owned()),
+                    fail_assign: true,
+                    ..FakeNvControl::default()
+                })),
+            },
+            prior: "DPY-0: 3840x2160 @3840x2160 +0+0".to_owned(),
+            resolution: held,
+            changed: true,
+            unsettled: true,
+            restore_hold: None,
+            emitter: LifecycleEmitter::disabled(),
+            correlation_id: CorrelationId::from_uuid_v4_bytes([0; 16]),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -572,6 +709,7 @@ mod tests {
                 height: 2160,
             },
             changed: true,
+            unsettled: false,
             restore_hold: None,
             emitter,
             correlation_id: test_correlation_id(),
@@ -828,6 +966,44 @@ mod tests {
             .expect("reassign back to prior succeeds");
         assert_eq!(guard.prior, original_prior);
         assert!(guard.changed, "restore obligation stays armed");
+        guard.changed = false;
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_reassign_keeps_the_restore_and_is_settled() {
+        // A session served at the desktop's own size changed nothing.
+        let satisfied = "DPY-0: 3840x2160 { ViewPortIn=3600x2338, ViewPortOut=3840x2160+0+0 }";
+        let refusing = Arc::new(FakeNvControl {
+            fail_assign: true,
+            ..scripted(satisfied)
+        });
+        let (emitter, _recorded) = LifecycleEmitter::recording();
+        let held = Resolution::new(3600, 2338).unwrap();
+        let mut guard =
+            MetaModeGuard::apply(controller(&refusing), held, emitter, test_correlation_id())
+                .await
+                .expect("apply succeeds");
+        assert!(!guard.changed);
+
+        // A live resize whose write did not finish may have changed the
+        // screen: the restore is armed and the guard is unsettled.
+        guard
+            .reassign(Resolution::new(1920, 1080).unwrap())
+            .await
+            .expect_err("the write fails");
+        assert!(guard.changed, "an attempted reassign arms the restore");
+        assert_eq!(guard.resolution(), held);
+
+        // The next attachment puts the screen back at the held size.
+        let fake = Arc::new(scripted(satisfied));
+        guard.controller = controller(&fake);
+        guard.settle().await.expect("settle succeeds");
+        assert_eq!(
+            *fake.assigned.lock().unwrap(),
+            vec![build_viewport_metamode(&guard.prior, held).unwrap()]
+        );
+        guard.settle().await.expect("nothing left to settle");
+        assert_eq!(fake.assigned.lock().unwrap().len(), 1);
         guard.changed = false;
     }
 

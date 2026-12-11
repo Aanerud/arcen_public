@@ -2,6 +2,13 @@
 
 **Owner role:** Linux Host
 
+> **Earned differences.** The public release (`scripts/ci/public-baseline.toml`)
+> is the baseline; review every change against it. A bug fix here is a Fix: at
+> most 30 product-code lines in 3 files, no contract change (signature, return
+> meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
+> platform build run. Anything larger stops until the maintainers agree. Rules:
+> root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+
 Own Linux capture, input injection, machine authentication integration, host
 session lifecycle, and Linux packaging coordination in this path.
 
@@ -306,7 +313,45 @@ These are the rules. Why each holds, and how the code meets it, is in
   `arcen_outputs::virtual_topology`.
 - A capture epoch that ends on its own is restarted inside the attachment
   (`CaptureRestartBudget`); never end the session for it, and never loop
-  past the budget.
+  past the budget. In a multi-monitor set only the monitor whose pipeline
+  ended is restarted, on its own spec, as the shared
+  `arcen_media::video::MonitorRestarts` decides (#685); the other monitors
+  keep streaming, and a spent budget ends every monitor together.
+  Every replacement capture (a restart, a monitor's, the Auto epoch after a
+  Speed shortfall, a resized output's) starts and proves its keyframe
+  beside the attachment's `select!` loop (`EpochReplacement`,
+  `MonitorRecovery`), never awaited inside an arm: teardown drops it and
+  kills its child, and only a still-current result is adopted. An X11
+  resize retires the old capture (bounded, reaped on a task of its own,
+  `capture_retirement`) and retargets the screen inside that replacement
+  too; it borrows the held display and hands it back with its outcome,
+  and the display's guard, never the replacement, owns the restore. The
+  writer barrier runs in that replacement too (a Wayland output resize's
+  as well), and every later write to the held display (restore, settle,
+  hand-off, the `Drop` of resources nobody took) waits until the retiring
+  capture is seen to exit (`HeldDisplayResources::write_after`,
+  `arcen_media::video::retired_display_write`). A bound that elapsed is
+  not an exit, nor is a kill whose reap was not seen: the restore then
+  waits for the exit apart from the attachment, and is given up, never
+  written, when no exit is seen. The replacement the resize starts is
+  fenced before it waits for READY (`capenc::spawn_fenced`) and stays
+  fenced while it serves, so the restore after a cancelled resize, a
+  teardown or an aborted attachment waits for its reap too; a fenced
+  stop that outlives its bound reports it overdue. An attachment's single
+  first capture is fenced the same way on its held display
+  (`spawn_first_capture`), only when that display holds a guard
+  (`can_reassign`), and so is every replacement of it that can serve
+  there (`capture_fence`: the automatic restart, the Speed-to-Auto
+  fallback, the client codec respawn). Teardown waits for its capture's stop only within the
+  fence's bound (`stop_within`, `capenc::FENCED_REAP_BOUND`); past it the
+  stop goes on on its own task, keeping the fence, and the restore defers
+  to its exit. A
+  resumed attachment whose screen could not be settled captures what its
+  single head reads back
+  (`arcen_outputs::console_layout::single_head_viewport`), or is refused
+  (`arcen_media::video::resumed_capture_size`). Wayland
+  input follows a replacement that came up on another output generation,
+  single capture and multi-monitor alike.
 - A lock never ends a desktop. When the shell inhibits remote access (its
   shield is up on a compositor that is not `--headless`), Mutter closes
   every RemoteDesktop/ScreenCast session; the agent keeps the desktop and
@@ -425,6 +470,13 @@ older deployments may be removed from `/opt/arcen/bin/`.
   `console_session::wayland_attach`; keep the launcher's
   `run_wayland_join` an adapter. A joined Wayland session is never held for a
   resume.
+- Direct resume (#625): the authority is the shared
+  `arcen_session::resume_registry` (feature `resume-registry`): process key,
+  bindings, slot, decision matrix. `session/resume.rs` keeps only the QUIC
+  session socket, the owner mailbox (`OwnerMailbox`, the registry's
+  `OwnerRoute`) and the Linux-only hand-off and takeover request
+  (`LinuxResumeRegistry`). Never add a key, slot or resume decision there;
+  `scripts/ci/shared-contracts.toml` forbids a host key or slot.
 - Another product's X11 desktop (ADR 0025 §8) takes the Deck's layout only
   when the shared `console_session::guest_layout::guest_layout_policy` says
   `ApplyOnAttach` (its client proved absent just before, `platform.session.guest_layout`

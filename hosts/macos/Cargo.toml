@@ -54,6 +54,7 @@ lab-bridged-hid-probe = ["native-tablet"]
 
 [dependencies]
 arcen-observability = { workspace = true, features = ["support-bundle"] }
+arcen-identity.workspace = true
 arcen-input.workspace = true
 arcen-keel = { workspace = true }
 arcen-media = { workspace = true, features = ["audio-opus"] }

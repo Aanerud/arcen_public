@@ -20,13 +20,14 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-use arcen_protocol::messages::UsbHardDeviceMsg;
+use arcen_protocol::messages::{HELLO_USB_DEVICE, UsbHardDeviceMsg};
 use arcen_protocol::{
     FrameType, UsbUrbCompletionHeader, UsbUrbSubmitHeader, decode_usb_urb_cancel,
     decode_usb_urb_complete, decode_usb_urb_submit,
 };
 use arcen_telemetry::OperationalProfile;
 use arcen_telemetry::usb_forward::{TARGET, UsbForwardEvent, field};
+use arcen_usb_bridge::device_lifecycle::{AttachRefusal, PierDevices};
 pub use arcen_usb_bridge::forward_trace::{
     ForwardCounters, ForwardDirection, ForwardRoute, ForwardSide, FrameObserver,
 };
@@ -607,6 +608,7 @@ const fn status_bit(status: UrbStatus) -> u8 {
         UrbStatus::Disconnected => 16,
         UrbStatus::Protocol => 32,
         UrbStatus::Io => 64,
+        UrbStatus::Undelivered => 128,
     }
 }
 
@@ -739,6 +741,44 @@ pub fn request(
         );
     }
     line.reason(reason).emit(UsbForwardEvent::Request);
+}
+
+/// A Pier's first step for the Deck's attach request: records it
+/// ([`request`]), checks it against this connection's devices
+/// ([`PierDevices::check`]; the hello's handle is the hello's device) and
+/// records a device refused earlier on this connection ([`refused`]).
+///
+/// # Errors
+///
+/// The refusal, as the Deck is told it.
+pub fn pier_attach_request<B>(
+    devices: &PierDevices<B>,
+    handle: u16,
+    device: &UsbHardDeviceMsg,
+    reason: &str,
+) -> Result<(), String> {
+    request(
+        ForwardSide::Pier,
+        DeviceRequest::Attach,
+        handle,
+        Some(device),
+        ForwardSide::Deck,
+        reason,
+    );
+    let checked = devices.check(
+        handle,
+        handle == HELLO_USB_DEVICE,
+        device.vendor_id,
+        device.product_id,
+    );
+    if let Err(refusal @ AttachRefusal::RefusedEarlier { .. }) = &checked {
+        refused(
+            ForwardSide::Pier,
+            Some(offered_identity(device)),
+            &refusal.to_string(),
+        );
+    }
+    checked.map_err(|refusal| refusal.to_string())
 }
 
 /// Level 2: one admission decision as a whole: the device a Deck offered,

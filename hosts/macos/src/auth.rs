@@ -32,8 +32,6 @@ use serde::Serialize;
 pub const PAM_SERVICE: &str = "arcen";
 
 const PAM_SUCCESS: c_int = 0;
-const PAM_PROMPT_ECHO_OFF: c_int = 1;
-const PAM_PROMPT_ECHO_ON: c_int = 2;
 // OpenPAM's numbering (`security/pam_constants.h`), not Linux-PAM's.
 const PAM_OPEN_ERR: c_int = 1;
 const PAM_SYMBOL_ERR: c_int = 2;
@@ -96,7 +94,9 @@ unsafe extern "C" {
 #[link(name = "c")]
 unsafe extern "C" {
     fn calloc(count: usize, size: usize) -> *mut c_void;
+    fn free(pointer: *mut c_void);
     fn strdup(source: *const c_char) -> *mut c_char;
+    fn strlen(source: *const c_char) -> usize;
     fn getpwnam_r(
         name: *const c_char,
         record: *mut Passwd,
@@ -173,8 +173,10 @@ pub fn resolve_account(name: &str) -> Option<Account> {
     })
 }
 
-/// The password, carried only as long as the conversation needs it.
+/// The account and its password, carried only as long as the conversation
+/// needs them.
 struct Secret {
+    username: CString,
     password: CString,
 }
 
@@ -185,7 +187,10 @@ impl Drop for Secret {
     }
 }
 
-/// Supplies the password to PAM.
+/// Answers PAM by the shared conversation rule
+/// (`arcen_session::credential_check::pam_answer`): the password only to a
+/// hidden prompt, the account's name to a visible one, nothing to text, and
+/// any other interaction refused (#712 R5-11).
 ///
 /// # Safety
 ///
@@ -197,6 +202,7 @@ unsafe extern "C" fn converse(
     resp: *mut *mut PamResponse,
     appdata: *mut c_void,
 ) -> c_int {
+    use arcen_session::credential_check::{PamAnswer, PamPrompt, pam_answer};
     if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata.is_null() {
         return PAM_CONV_ERR;
     }
@@ -213,27 +219,62 @@ unsafe extern "C" fn converse(
     for index in 0..count {
         // SAFETY: PAM guarantees `num_msg` entries.
         let message = unsafe { *msg.add(index) };
-        if message.is_null() {
-            continue;
-        }
-        // SAFETY: the entry is a live message for this call.
-        let style = unsafe { (*message).msg_style };
-        if style == PAM_PROMPT_ECHO_OFF || style == PAM_PROMPT_ECHO_ON {
-            // SAFETY: duplicated with the allocator PAM frees with.
-            let copy = unsafe { strdup(secret.password.as_ptr()) };
-            if copy.is_null() {
+        let answer = if message.is_null() {
+            PamAnswer::Refuse
+        } else {
+            // SAFETY: the entry is a live message for this call.
+            pam_answer(PamPrompt::from_style(unsafe { (*message).msg_style }))
+        };
+        let text = match answer {
+            PamAnswer::Password => secret.password.as_ptr(),
+            PamAnswer::Username => secret.username.as_ptr(),
+            // Informational and error messages need no answer. They are not
+            // forwarded anywhere: PAM text can name accounts and policy.
+            PamAnswer::Nothing => continue,
+            PamAnswer::Refuse => {
+                // SAFETY: `responses` holds `count` entries, set or null.
+                unsafe { release_responses(responses, count) };
                 return PAM_CONV_ERR;
             }
-            // SAFETY: `responses` has `count` initialised entries.
-            unsafe { (*responses.add(index)).resp = copy };
+        };
+        // SAFETY: duplicated with the allocator PAM frees with.
+        let copy = unsafe { strdup(text) };
+        if copy.is_null() {
+            // SAFETY: as above.
+            unsafe { release_responses(responses, count) };
+            return PAM_CONV_ERR;
         }
-        // Informational and error messages need no answer. They are not
-        // forwarded anywhere: PAM text can name accounts and policy.
+        // SAFETY: `responses` has `count` initialised entries.
+        unsafe { (*responses.add(index)).resp = copy };
     }
 
     // SAFETY: the caller owns the array from here.
     unsafe { *resp = responses };
     PAM_SUCCESS
+}
+
+/// Wipes and frees the answers given so far and their array, when the
+/// conversation fails and PAM will not take them.
+///
+/// # Safety
+///
+/// `responses` is a `calloc`ed array of `count` entries whose `resp` is null
+/// or a `strdup`ed string.
+unsafe fn release_responses(responses: *mut PamResponse, count: usize) {
+    for index in 0..count {
+        // SAFETY: within the array.
+        let answer = unsafe { (*responses.add(index)).resp };
+        if !answer.is_null() {
+            // SAFETY: a NUL-terminated string this conversation allocated.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(answer.cast::<u8>(), strlen(answer)) };
+            zeroize::Zeroize::zeroize(bytes);
+            // SAFETY: allocated by `strdup`.
+            unsafe { free(answer.cast::<c_void>()) };
+        }
+    }
+    // SAFETY: allocated by `calloc`.
+    unsafe { free(responses.cast::<c_void>()) };
 }
 
 /// Why a client was refused.
@@ -291,6 +332,32 @@ impl AuthFailure {
             ClaimRefusal::LockRefused => Self::HostLockRefused,
             ClaimRefusal::StillEnding => Self::HostStillEnding,
         }
+    }
+
+    /// The `stage` and `reason_class` of the `SESSION_AUTH_FAIL` it ends a
+    /// sign-in with. A fact every Pier observes takes the shared name
+    /// (`arcen_telemetry::session_failure`); one only this Pier observes
+    /// keeps a reviewed static class ([`Self::as_str`]).
+    #[must_use]
+    pub const fn failure_class(self) -> (&'static str, &'static str) {
+        use arcen_telemetry::session_failure::{CommonFailure, classify};
+        let common = match self {
+            Self::InvalidCredentials => CommonFailure::InvalidCredentials,
+            Self::SignInServiceUnavailable | Self::PolicyUnavailable => {
+                CommonFailure::CheckUnavailable
+            }
+            Self::TooManyAttempts => CommonFailure::Throttled,
+            // Proved or refused by this Pier's own account and console
+            // rules.
+            Self::AccountNotPermitted | Self::MalformedInput | Self::NotConsoleOwner => {
+                return ("authenticate", self.as_str());
+            }
+            Self::HostBusy | Self::HostLockRefused | Self::HostStillEnding => {
+                return ("session_admission", self.as_str());
+            }
+        };
+        let record = classify(common);
+        (record.stage(), record.reason_class())
     }
 
     /// Returns a stable code safe to log.
@@ -354,6 +421,23 @@ pub struct Authenticated {
     pub uid: Option<u32>,
 }
 
+/// What the sign-in throttle learns from a password check. Only a credential
+/// or account the directory refused counts; a host that could not start PAM
+/// has not learned anything about the person asking.
+#[must_use]
+pub const fn throttle_outcome(
+    checked: &Result<Authenticated, AuthFailure>,
+) -> arcen_session::auth_throttle::AttemptOutcome {
+    use arcen_session::auth_throttle::AttemptOutcome;
+    match checked {
+        Ok(_) => AttemptOutcome::Accepted,
+        Err(AuthFailure::InvalidCredentials | AuthFailure::AccountNotPermitted) => {
+            AttemptOutcome::Refused
+        }
+        Err(_) => AttemptOutcome::Undecided,
+    }
+}
+
 /// Open PAM's result by its name, for the shared credential-check rule.
 const fn pam_status(code: c_int) -> arcen_session::credential_check::PamStatus {
     use arcen_session::credential_check::PamStatus;
@@ -399,6 +483,7 @@ pub fn authenticate(user: &str, password: &str) -> Result<Authenticated, AuthFai
     let service = CString::new(PAM_SERVICE).map_err(|_| AuthFailure::PolicyUnavailable)?;
     let user_c = CString::new(user).map_err(|_| AuthFailure::MalformedInput)?;
     let secret = Box::new(Secret {
+        username: user_c.clone(),
         password: CString::new(password).map_err(|_| AuthFailure::MalformedInput)?,
     });
 
@@ -491,8 +576,86 @@ pub fn describe(code: c_int) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Runs the conversation on messages of `styles` and returns its status
+    /// and each answer.
+    fn converse_with(styles: &[c_int]) -> (c_int, Vec<Option<String>>) {
+        let secret = Secret {
+            username: CString::new("artist").unwrap(),
+            password: CString::new("hunter2").unwrap(),
+        };
+        let prompt = CString::new("prompt").unwrap();
+        let messages: Vec<PamMessage> = styles
+            .iter()
+            .map(|style| PamMessage {
+                msg_style: *style,
+                msg: prompt.as_ptr(),
+            })
+            .collect();
+        let mut pointers: Vec<*const PamMessage> =
+            messages.iter().map(std::ptr::from_ref).collect();
+        let mut responses: *mut PamResponse = ptr::null_mut();
+        // SAFETY: every pointer is live for the call.
+        let status = unsafe {
+            converse(
+                c_int::try_from(styles.len()).unwrap(),
+                pointers.as_mut_ptr(),
+                &raw mut responses,
+                std::ptr::from_ref(&secret).cast::<c_void>().cast_mut(),
+            )
+        };
+        if responses.is_null() {
+            return (status, Vec::new());
+        }
+        let answers = (0..styles.len())
+            .map(|index| {
+                // SAFETY: the conversation returned `styles.len()` entries.
+                let answer = unsafe { (*responses.add(index)).resp };
+                (!answer.is_null()).then(|| {
+                    // SAFETY: a string the conversation allocated.
+                    let text = unsafe { CStr::from_ptr(answer) }
+                        .to_string_lossy()
+                        .into_owned();
+                    unsafe { free(answer.cast::<c_void>()) };
+                    text
+                })
+            })
+            .collect();
+        // SAFETY: the array the conversation allocated.
+        unsafe { free(responses.cast::<c_void>()) };
+        (status, answers)
+    }
+
+    /// The password answers only a hidden prompt; a visible one gets the
+    /// account's name, text gets nothing, and a conversation the Pier
+    /// cannot hold fails with nothing handed over (#712 R5-11).
+    #[test]
+    fn the_password_answers_only_a_hidden_prompt() {
+        const ECHO_OFF: c_int = 1;
+        const ECHO_ON: c_int = 2;
+        const ERROR_MSG: c_int = 3;
+        const TEXT_INFO: c_int = 4;
+        const BINARY_PROMPT: c_int = 7;
+        assert_eq!(
+            converse_with(&[ECHO_ON, ECHO_OFF, TEXT_INFO, ERROR_MSG]),
+            (
+                PAM_SUCCESS,
+                vec![
+                    Some("artist".to_owned()),
+                    Some("hunter2".to_owned()),
+                    None,
+                    None
+                ]
+            )
+        );
+        assert_eq!(
+            converse_with(&[ECHO_OFF, BINARY_PROMPT]),
+            (PAM_CONV_ERR, Vec::new())
+        );
+    }
 
     #[test]
     fn a_wrong_password_is_refused() {

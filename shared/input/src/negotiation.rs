@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 
+use arcen_protocol::messages::{
+    InputCapabilityAvailability, TabletModeCapabilitiesMsg, TabletModeMsg, TabletModeReason,
+    TabletModeResultMsg,
+};
+
 use crate::{
     CapabilityAvailability, CursorMode, CursorModeNegotiation, TabletMode, TabletModeNegotiation,
 };
@@ -227,6 +232,77 @@ pub const fn resolve_tablet_mode(
     }
 }
 
+/// What a Pier says, in its own words, when its side of a tablet mode is
+/// missing (#633 B). The Deck shows the reason verbatim, so each names what
+/// is missing on this host and what to use instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabletRefusalNotices<'a> {
+    /// Tablet support (local termination) is refused because this host's
+    /// pen backend did not start.
+    pub local_termination: &'a str,
+    /// Native tablet (USB bridged) is refused because this host cannot
+    /// bridge a tablet.
+    pub usb_tablet_bridge: &'a str,
+}
+
+/// Tablet support is refused because the Deck did not claim a pen.
+const DECK_LACKS_LOCAL_TERMINATION: &str =
+    "local termination unavailable: client did not advertise detected tablet/input-v3 pen support";
+
+/// Native tablet is refused because the Deck offered no captured tablet.
+const DECK_LACKS_USB_TABLET: &str = "Native tablet (USB bridged) unavailable: the Deck did not offer a captured USB tablet. Use Tablet support instead.";
+
+/// The `tablet_mode_result` a Pier sends for both endpoints' claims, the
+/// same on every Pier (#633 B): the mode that can truthfully be active,
+/// whether the request was accepted, the reconnect reminder for a refused
+/// Native tablet, and a reason that blames the endpoint that is missing.
+/// Tablet support blames the Deck first (it must claim a pen before the
+/// host's backend matters); Native tablet blames the host first, in the
+/// host's own words from `notices`. A precise later route or authorisation
+/// denial still replaces this reason (`bridged_pen`).
+#[must_use]
+pub fn tablet_mode_result(
+    requested: TabletModeMsg,
+    client: TabletModeCapabilitiesMsg,
+    host: TabletModeCapabilitiesMsg,
+    notices: &TabletRefusalNotices<'_>,
+) -> TabletModeResultMsg {
+    let resolved = resolve_tablet_mode(
+        requested.into(),
+        client.local_termination.into(),
+        host.local_termination.into(),
+        client.usb_tablet_bridge.into(),
+        host.usb_tablet_bridge.into(),
+    );
+    let available =
+        |claim: InputCapabilityAvailability| claim == InputCapabilityAvailability::Available;
+    let reason = if resolved.accepted {
+        ""
+    } else {
+        match requested {
+            TabletModeMsg::LocalTermination if !available(client.local_termination) => {
+                DECK_LACKS_LOCAL_TERMINATION
+            }
+            TabletModeMsg::LocalTermination => notices.local_termination,
+            TabletModeMsg::UsbTabletBridge if !available(host.usb_tablet_bridge) => {
+                notices.usb_tablet_bridge
+            }
+            TabletModeMsg::UsbTabletBridge => DECK_LACKS_USB_TABLET,
+            TabletModeMsg::DisabledMouseCompat => {
+                TabletModeNegotiationReason::MouseCompatibilityUnavailable.as_str()
+            }
+        }
+    };
+    TabletModeResultMsg {
+        requested,
+        active: resolved.active.into(),
+        accepted: resolved.accepted,
+        reason: TabletModeReason::try_from(reason.to_owned()).unwrap_or_default(),
+        reconnect_required: resolved.reconnect_required,
+        ..TabletModeResultMsg::default()
+    }
+}
+
 /// The pen mode a Deck uses once the host answered its tablet-mode
 /// request.
 ///
@@ -260,6 +336,88 @@ pub const fn deck_pen_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOTICES: TabletRefusalNotices<'static> = TabletRefusalNotices {
+        local_termination: "host pen: none here",
+        usb_tablet_bridge: "host bridge: none here",
+    };
+
+    /// Every requested mode against every pair of the three claims on each
+    /// side (#633 B): the active mode and acceptance follow
+    /// `resolve_tablet_mode`, the reconnect reminder is set exactly on a
+    /// refused Native tablet, an accepted request has no reason, and a
+    /// refusal blames the endpoint that is missing.
+    #[test]
+    fn every_tablet_claim_pair_gets_one_result_and_names_the_missing_endpoint() {
+        use InputCapabilityAvailability::{Available, Unavailable, Unknown};
+        let claims = [Available, Unavailable, Unknown];
+        for requested in [
+            TabletModeMsg::LocalTermination,
+            TabletModeMsg::UsbTabletBridge,
+            TabletModeMsg::DisabledMouseCompat,
+        ] {
+            for client_claim in claims {
+                for host_claim in claims {
+                    let client = TabletModeCapabilitiesMsg {
+                        local_termination: client_claim,
+                        usb_tablet_bridge: client_claim,
+                        ..TabletModeCapabilitiesMsg::default()
+                    };
+                    let host = TabletModeCapabilitiesMsg {
+                        local_termination: host_claim,
+                        usb_tablet_bridge: host_claim,
+                        ..TabletModeCapabilitiesMsg::default()
+                    };
+                    let result = tablet_mode_result(requested, client, host, &NOTICES);
+                    let both = client_claim == Available && host_claim == Available;
+                    let label =
+                        format!("{requested:?} client {client_claim:?} host {host_claim:?}");
+                    assert_eq!(result.requested, requested, "{label}");
+                    let accepted = both || requested == TabletModeMsg::DisabledMouseCompat;
+                    assert_eq!(result.accepted, accepted, "{label}");
+                    assert_eq!(
+                        result.active,
+                        if accepted {
+                            requested
+                        } else {
+                            TabletModeMsg::DisabledMouseCompat
+                        },
+                        "{label}"
+                    );
+                    assert_eq!(
+                        result.reconnect_required,
+                        requested == TabletModeMsg::UsbTabletBridge && !accepted,
+                        "{label}"
+                    );
+                    let reason = result.reason.as_str();
+                    let expected = match (requested, accepted) {
+                        (_, true) => "",
+                        (TabletModeMsg::LocalTermination, false) if client_claim != Available => {
+                            DECK_LACKS_LOCAL_TERMINATION
+                        }
+                        (TabletModeMsg::LocalTermination, false) => NOTICES.local_termination,
+                        (TabletModeMsg::UsbTabletBridge, false) if host_claim != Available => {
+                            NOTICES.usb_tablet_bridge
+                        }
+                        (TabletModeMsg::UsbTabletBridge, false) => DECK_LACKS_USB_TABLET,
+                        (TabletModeMsg::DisabledMouseCompat, false) => unreachable!(),
+                    };
+                    assert_eq!(reason, expected, "{label}");
+                }
+            }
+        }
+    }
+
+    /// A reason too long for the wire is dropped, never truncated mid-word.
+    #[test]
+    fn every_shared_refusal_fits_the_wire_reason() {
+        for reason in [DECK_LACKS_LOCAL_TERMINATION, DECK_LACKS_USB_TABLET] {
+            assert!(
+                TabletModeReason::try_from(reason.to_owned()).is_ok(),
+                "{reason}"
+            );
+        }
+    }
 
     #[test]
     fn the_automatic_cursor_is_the_decks_with_images_and_the_hosts_without() {

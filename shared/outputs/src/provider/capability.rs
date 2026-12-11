@@ -35,6 +35,41 @@ impl fmt::Display for OutputSurface {
     }
 }
 
+/// Whose outputs a session's layout is shown on, as its applied
+/// capability tells the Deck: the [`OutputSurface`] and whether the
+/// provider made the outputs for this request (created them, or gave each
+/// the requested display's EDID).
+///
+/// Only outputs the host already had keep the host's layout: a Deck names a
+/// display left out of such a layout `host_layout_kept`. Outputs made for
+/// the request are the Deck's layout, so a display left out is the offer's
+/// limit (`host_max_monitors=N`) (#739).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownOutputs {
+    pub surface: OutputSurface,
+    pub made_for_request: bool,
+}
+
+impl ShownOutputs {
+    /// Whether the host keeps its own layout (`fixed_topology`).
+    #[must_use]
+    pub const fn keeps_host_layout(self) -> bool {
+        !self.made_for_request
+    }
+
+    /// The outputs as the protocol names them. The one dedicated physical
+    /// provider is a dedicated Xorg server.
+    #[must_use]
+    pub const fn topology_backend(self) -> arcen_protocol::messages::TopologyBackendKindMsg {
+        use arcen_protocol::messages::TopologyBackendKindMsg;
+        match self.surface {
+            OutputSurface::SharedPhysical => TopologyBackendKindMsg::PhysicalOutputs,
+            OutputSurface::DedicatedPhysical => TopologyBackendKindMsg::DedicatedXorg,
+            OutputSurface::Virtual => TopologyBackendKindMsg::VirtualOutputs,
+        }
+    }
+}
+
 /// The strongest teardown guarantee a provider can prove.
 ///
 /// Ordered weakest to strongest, so admission can compare a provided
@@ -389,7 +424,7 @@ pub fn admits(
 mod tests {
     use super::{
         CapabilityMismatch, CapabilityRangeError, MAX_MULTI_MONITOR_COUNT, OutputCapabilities,
-        OutputDemand, OutputSurface, RollbackGuarantee, admits,
+        OutputDemand, OutputSurface, RollbackGuarantee, ShownOutputs, admits,
     };
 
     fn full_capabilities() -> OutputCapabilities {
@@ -643,5 +678,44 @@ mod tests {
         assert!(RollbackGuarantee::None < RollbackGuarantee::BestEffort);
         assert!(RollbackGuarantee::BestEffort < RollbackGuarantee::SafePrimary);
         assert!(RollbackGuarantee::SafePrimary < RollbackGuarantee::ExactRestore);
+    }
+
+    #[test]
+    fn only_outputs_the_host_already_had_keep_its_layout() {
+        use arcen_protocol::messages::TopologyBackendKindMsg;
+        let cases = [
+            (
+                OutputSurface::SharedPhysical,
+                false,
+                true,
+                TopologyBackendKindMsg::PhysicalOutputs,
+            ),
+            (
+                OutputSurface::SharedPhysical,
+                true,
+                false,
+                TopologyBackendKindMsg::PhysicalOutputs,
+            ),
+            (
+                OutputSurface::DedicatedPhysical,
+                true,
+                false,
+                TopologyBackendKindMsg::DedicatedXorg,
+            ),
+            (
+                OutputSurface::Virtual,
+                true,
+                false,
+                TopologyBackendKindMsg::VirtualOutputs,
+            ),
+        ];
+        for (surface, made_for_request, keeps, backend) in cases {
+            let shown = ShownOutputs {
+                surface,
+                made_for_request,
+            };
+            assert_eq!(shown.keeps_host_layout(), keeps, "{shown:?}");
+            assert_eq!(shown.topology_backend(), backend, "{shown:?}");
+        }
     }
 }

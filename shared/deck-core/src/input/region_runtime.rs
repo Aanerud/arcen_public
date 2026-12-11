@@ -331,6 +331,16 @@ fn saturating_i64_to_i32(value: i64) -> i32 {
 }
 
 /// Deck's authoritative per-session region aggregate.
+///
+/// It is also where every Deck applies who owns the pointer (ED-0001): while
+/// a pen holds it ([`Self::pen`] in proximity, or the pen's pointer fallback,
+/// `super::pen_path`), the mouse of every window sends no motion and no
+/// press of buttons 1-3 (the pen's tip and its clicks); it may still
+/// release a button it holds, where the pointer already is. The wheel
+/// scrolls only where the pointer fallback put the pen; a typed pen is not
+/// where the host's pointer is, so the wheel waits until it leaves. On a
+/// Linux Pier a mouse event between pen samples switches the X pointer's
+/// source device, so pressure and clicks were lost mid-stroke.
 #[derive(Debug, Clone)]
 pub struct DeckRegionRuntime {
     requested: RegionSet,
@@ -339,6 +349,13 @@ pub struct DeckRegionRuntime {
     monitor_viewports: BTreeMap<SessionMonitorId, RegionViewport>,
     emitter: RegionInputEmitter,
     legacy_adapter: Option<TemporaryLegacyRegionInputAdapter>,
+    pen_holds_pointer: bool,
+    /// Buttons the pointer fallback's pen pressed (bit per button), which
+    /// no mouse release may lift.
+    pen_buttons: u8,
+    /// The pen holds the pointer as the pointer itself (the fallback), so
+    /// the host's pointer is where the pen is.
+    pen_is_pointer: bool,
 }
 
 impl DeckRegionRuntime {
@@ -492,6 +509,9 @@ impl DeckRegionRuntime {
             monitor_viewports,
             emitter: RegionInputEmitter::new(),
             legacy_adapter,
+            pen_holds_pointer: false,
+            pen_buttons: 0,
+            pen_is_pointer: false,
         })
     }
 
@@ -558,7 +578,149 @@ impl DeckRegionRuntime {
         self.emitter.state()
     }
 
+    /// Whether a pen holds the pointer, so the mouse sends no motion or
+    /// press (see the type's documentation).
+    #[must_use]
+    pub const fn pen_holds_pointer(&self) -> bool {
+        self.pen_holds_pointer
+    }
+
+    /// The pen's claim on the pointer: set while a pen is in range on a
+    /// path that does not pass through [`Self::pen`] (samples a Deck holds
+    /// back to keep their order), cleared when it leaves. Setting it keeps
+    /// what the claim already is: a fallback pen held back is still the
+    /// pointer, so the wheel still scrolls there.
+    pub const fn set_pen_holds_pointer(&mut self, holds: bool) {
+        self.pen_holds_pointer = holds;
+        if !holds {
+            self.pen_is_pointer = false;
+        }
+    }
+
+    /// The pointer fallback's claim: the pen is the pointer.
+    pub(crate) const fn set_pen_is_pointer(&mut self) {
+        self.pen_holds_pointer = true;
+        self.pen_is_pointer = true;
+    }
+
+    /// The mouse's motion; nothing while a pen holds the pointer.
     pub fn pointer_motion(
+        &mut self,
+        viewport: RegionViewport,
+        local_fraction: (f64, f64),
+        sequence: &mut u64,
+        timestamp_ns: u64,
+    ) -> Result<Vec<RegionInputWireMessage>, DeckRegionRuntimeError> {
+        if self.pen_holds_pointer {
+            return Ok(Vec::new());
+        }
+        self.pen_pointer_motion(viewport, local_fraction, sequence, timestamp_ns)
+    }
+
+    /// The mouse's position and held buttons; while a pen holds the
+    /// pointer, only the release of a button the mouse holds.
+    pub fn pointer_sample(
+        &mut self,
+        viewport: RegionViewport,
+        local_fraction: (f64, f64),
+        buttons: &[(u8, bool)],
+        sequence: &mut u64,
+        timestamp_ns: u64,
+    ) -> Result<Vec<RegionInputWireMessage>, DeckRegionRuntimeError> {
+        if self.pen_holds_pointer {
+            let mut messages = Vec::new();
+            for &(button, pressed) in buttons {
+                if !pressed {
+                    messages.extend(self.release_beside_pen(button, sequence, timestamp_ns)?);
+                }
+            }
+            return Ok(messages);
+        }
+        let position = self.logical_position(viewport, local_fraction)?;
+        self.emit(sequence, |emitter, regions| {
+            emitter.pointer_sample(regions, position, buttons, timestamp_ns)
+        })
+    }
+
+    /// One mouse button edge; while a pen holds the pointer, presses of
+    /// buttons 1-3 are not sent, and other presses and the release of a
+    /// button the mouse holds go where the pointer already is.
+    pub fn pointer_button(
+        &mut self,
+        viewport: RegionViewport,
+        local_fraction: (f64, f64),
+        button: u8,
+        pressed: bool,
+        sequence: &mut u64,
+        timestamp_ns: u64,
+    ) -> Result<Vec<RegionInputWireMessage>, DeckRegionRuntimeError> {
+        if self.pen_holds_pointer {
+            let message = if !pressed {
+                self.release_beside_pen(button, sequence, timestamp_ns)?
+            } else if (1..=3).contains(&button) {
+                None
+            } else {
+                // A side button (back, forward) where the pen put the
+                // pointer, without moving it.
+                self.pointer_button_at_latest(button, true, sequence, timestamp_ns)?
+            };
+            return Ok(message.into_iter().collect());
+        }
+        self.pen_pointer_button(
+            viewport,
+            local_fraction,
+            button,
+            pressed,
+            sequence,
+            timestamp_ns,
+        )
+    }
+
+    /// Where a scroll goes: where the mouse is; while the pointer fallback's
+    /// pen is the pointer, where it already is; `None` while a typed pen
+    /// holds the pointer (the host's pointer is not where the pen is, and
+    /// moving it there, or scrolling where it is, would come between pen
+    /// samples).
+    fn scroll_position(
+        &self,
+        viewport: RegionViewport,
+        local_fraction: (f64, f64),
+    ) -> Result<Option<RegionLogicalPosition>, DeckRegionRuntimeError> {
+        if !self.pen_holds_pointer {
+            return self.logical_position(viewport, local_fraction).map(Some);
+        }
+        let state = self.emitter.state();
+        Ok(state
+            .latest_pointer_position()
+            .filter(|_| self.pen_is_pointer && state.is_focused()))
+    }
+
+    /// The release of a button the mouse holds, at the latest position.
+    fn release_beside_pen(
+        &mut self,
+        button: u8,
+        sequence: &mut u64,
+        timestamp_ns: u64,
+    ) -> Result<Option<RegionInputWireMessage>, DeckRegionRuntimeError> {
+        if pen_bit(button) & self.pen_buttons != 0 {
+            return Ok(None);
+        }
+        if !self
+            .emitter
+            .state()
+            .held_buttons()
+            .any(|held| held == button)
+        {
+            return Ok(None);
+        }
+        self.emit(sequence, |emitter, regions| {
+            emitter.pointer_button_at_latest(regions, button, false, timestamp_ns)
+        })
+    }
+
+    /// The pen's own pointer motion (the pointer fallback), which the pen's
+    /// claim never stops.
+    pub(crate) fn pen_pointer_motion(
         &mut self,
         viewport: RegionViewport,
         local_fraction: (f64, f64),
@@ -571,21 +733,8 @@ impl DeckRegionRuntime {
         })
     }
 
-    pub fn pointer_sample(
-        &mut self,
-        viewport: RegionViewport,
-        local_fraction: (f64, f64),
-        buttons: &[(u8, bool)],
-        sequence: &mut u64,
-        timestamp_ns: u64,
-    ) -> Result<Vec<RegionInputWireMessage>, DeckRegionRuntimeError> {
-        let position = self.logical_position(viewport, local_fraction)?;
-        self.emit(sequence, |emitter, regions| {
-            emitter.pointer_sample(regions, position, buttons, timestamp_ns)
-        })
-    }
-
-    pub fn pointer_button(
+    /// The pen's own button edge (the pointer fallback).
+    pub(crate) fn pen_pointer_button(
         &mut self,
         viewport: RegionViewport,
         local_fraction: (f64, f64),
@@ -595,9 +744,15 @@ impl DeckRegionRuntime {
         timestamp_ns: u64,
     ) -> Result<Vec<RegionInputWireMessage>, DeckRegionRuntimeError> {
         let position = self.logical_position(viewport, local_fraction)?;
-        self.emit(sequence, |emitter, regions| {
+        let messages = self.emit(sequence, |emitter, regions| {
             emitter.pointer_button(regions, position, button, pressed, timestamp_ns)
-        })
+        })?;
+        if pressed {
+            self.pen_buttons |= pen_bit(button);
+        } else {
+            self.pen_buttons &= !pen_bit(button);
+        }
+        Ok(messages)
     }
 
     pub fn pointer_button_at_latest(
@@ -626,7 +781,9 @@ impl DeckRegionRuntime {
         // out-of-range gesture before any state or sequence advances.
         let delta_x = scroll_delta_to_wire(delta_x_ticks)?;
         let delta_y = scroll_delta_to_wire(delta_y_ticks)?;
-        let position = self.logical_position(viewport, local_fraction)?;
+        let Some(position) = self.scroll_position(viewport, local_fraction)? else {
+            return Ok(Vec::new());
+        };
         self.emit(sequence, |emitter, regions| {
             emitter.pointer_scroll(regions, position, delta_x, delta_y, timestamp_ns)
         })
@@ -680,7 +837,9 @@ impl DeckRegionRuntime {
         };
         let delta_x = bound(delta_x_units)?;
         let delta_y = bound(delta_y_units)?;
-        let position = self.logical_position(viewport, local_fraction)?;
+        let Some(position) = self.scroll_position(viewport, local_fraction)? else {
+            return Ok(Vec::new());
+        };
         self.emit(sequence, |emitter, regions| {
             emitter.pointer_scroll_with_details(
                 regions,
@@ -694,7 +853,9 @@ impl DeckRegionRuntime {
         })
     }
 
-    /// Emits one pen sample through its authoritative region.
+    /// Emits one pen sample through its authoritative region; a pen in
+    /// proximity holds the pointer from then on, one out of proximity
+    /// gives it back.
     ///
     /// The tablet pipeline already allocated this sample's sequence from the
     /// session-global input counter, so the emitter adopts it rather than
@@ -716,13 +877,16 @@ impl DeckRegionRuntime {
             touching: event.touching,
             buttons: event.buttons,
         };
-        Ok(self.emitter.pen_with_sequence(
+        let message = self.emitter.pen_with_sequence(
             &self.applied,
             sample,
             event.metadata.sequence,
             event.metadata.timestamp_ns,
             event.metadata.coalescable,
-        )?)
+        )?;
+        self.pen_holds_pointer = event.in_proximity;
+        self.pen_is_pointer = false;
+        Ok(message)
     }
 
     pub fn adapt_legacy(
@@ -751,6 +915,9 @@ impl DeckRegionRuntime {
 
     pub fn release_all(&mut self) {
         let _ = self.emitter.release_all();
+        self.pen_holds_pointer = false;
+        self.pen_is_pointer = false;
+        self.pen_buttons = 0;
     }
 
     /// Runs one shared emission against this session's applied aggregate,
@@ -769,6 +936,11 @@ impl DeckRegionRuntime {
         *sequence = self.emitter.sequence();
         Ok(emitted?)
     }
+}
+
+/// `button`'s bit in [`DeckRegionRuntime`]'s pen buttons (none past 7).
+const fn pen_bit(button: u8) -> u8 {
+    if button < 8 { 1 << button } else { 0 }
 }
 
 fn fraction_to_logical(fraction: f64, extent: u64) -> Result<i64, DeckRegionRuntimeError> {

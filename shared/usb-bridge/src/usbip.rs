@@ -78,7 +78,7 @@ pub const fn linux_urb_status(status: UrbStatus) -> i32 {
         UrbStatus::Stall => -linux_errno::EPIPE,
         UrbStatus::Disconnected => -linux_errno::ENODEV,
         UrbStatus::Protocol => -linux_errno::EPROTO,
-        UrbStatus::Io => -linux_errno::EIO,
+        UrbStatus::Io | UrbStatus::Undelivered => -linux_errno::EIO,
     }
 }
 

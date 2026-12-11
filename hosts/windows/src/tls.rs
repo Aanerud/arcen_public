@@ -14,62 +14,37 @@
 use std::path::Path;
 #[cfg(windows)]
 use std::path::{Component, PathBuf, Prefix};
-use std::sync::Arc;
 
 use arcen_transport::host_material::{
     CertificateEvent, HostTlsError, HostTlsMaterial, HostTlsSource, MaterialKind, SecureFileSystem,
     WindowsFileFacts,
 };
-use arcen_transport::tls::SystemUnixClock;
 
 /// The process named in certificate lifecycle events.
 const COMPONENT: &str = "pier_broker";
 
-/// The material this Pier serves.
-pub(crate) struct TlsLifecycle {
-    material: HostTlsMaterial,
+/// The shared material, read without following reparse points and with
+/// the key's DACL checked, named `pier_broker` in its events.
+pub(crate) fn load(source: HostTlsSource) -> Result<HostTlsMaterial, HostTlsError> {
+    HostTlsMaterial::load_on_system_clock(&SystemSecureFileSystem, source, COMPONENT)
 }
 
-impl TlsLifecycle {
-    pub(crate) fn load(source: HostTlsSource) -> Result<Self, HostTlsError> {
-        let material = HostTlsMaterial::load(
-            &SystemSecureFileSystem,
-            source,
-            Arc::new(SystemUnixClock),
-            COMPONENT,
-        )?;
-        Ok(Self { material })
-    }
-
-    /// The rustls server configuration for the QUIC endpoint; the caller
-    /// sets ALPN.
-    pub(crate) fn rustls_server_config_for_quic(
-        &self,
-    ) -> Result<rustls::ServerConfig, HostTlsError> {
-        self.material.server_config()
-    }
-
-    /// Stable direct-session Host identity derived only from the validated TLS SPKI.
-    pub(crate) fn host_identity(&self) -> Result<arcen_identity::HostIdentity, HostTlsError> {
-        self.material.host_identity()
-    }
-
-    pub(crate) fn emit_startup(&self, emitter: &crate::LifecycleEmitter) {
-        emit(emitter, self.material.startup_event());
-    }
-
-    pub(crate) fn reload(&self, emitter: &crate::LifecycleEmitter) -> Result<(), HostTlsError> {
-        let outcome = self.material.reload(&SystemSecureFileSystem);
-        emit(emitter, outcome.events);
-        outcome.result
-    }
-
-    pub(crate) fn check_and_emit_status(&self, emitter: &crate::LifecycleEmitter) {
-        emit(emitter, self.material.status_events());
-    }
+/// Reloads `material` through this Pier's file-system checks and emits
+/// what the reload says, in order.
+pub(crate) fn reload(
+    material: &HostTlsMaterial,
+    emitter: &crate::LifecycleEmitter,
+) -> Result<(), HostTlsError> {
+    let outcome = material.reload(&SystemSecureFileSystem);
+    outcome.emit_then_result(|event| emit(emitter, [event]))
 }
 
-fn emit(emitter: &crate::LifecycleEmitter, events: impl IntoIterator<Item = CertificateEvent>) {
+/// Emits certificate lifecycle events (startup, status, reload) with a
+/// fresh correlation id each.
+pub(crate) fn emit(
+    emitter: &crate::LifecycleEmitter,
+    events: impl IntoIterator<Item = CertificateEvent>,
+) {
     for event in events {
         crate::emit_lifecycle_event(emitter, event.kind, random_correlation_id(), event.fields);
     }
