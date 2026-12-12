@@ -58,7 +58,7 @@ use arcen_transport::lanes::LaneFailure;
 use arcen_transport::quic::{
     LaneConnection, LaneRecoveryStep, LaneSendError, LaneTerminal, LaneWriteOutcome,
     LocalLaneWriter, PeerLaneEvent, PeerLaneReader, SessionLane, SessionLaneSocket,
-    accept_attachment, follow_lane_exit, session_record_bytes,
+    accept_attachment, follow_lane_exit, lane_terminal, session_record_bytes,
 };
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
@@ -606,7 +606,7 @@ async fn open_session_lane(
             };
             match follow_lane_exit(lanes, &exit).await {
                 LaneRecoveryStep::Reopened { lane, .. } => lane,
-                step => return Err(terminal_of(lanes, role, step)),
+                step => return Err(lane_terminal(lanes, role, &step)),
             }
         }
         Err(arcen_transport::quic::LaneOpenFailure::Registry(_)) => {
@@ -616,18 +616,6 @@ async fn open_session_lane(
         }
     };
     SessionLane::split(lane).map_err(|_| LaneTerminal::Disabled(role))
-}
-
-fn terminal_of(lanes: &LaneConnection, role: LaneRole, step: LaneRecoveryStep) -> LaneTerminal {
-    match step {
-        LaneRecoveryStep::Disabled(role) => LaneTerminal::Disabled(role),
-        LaneRecoveryStep::Ended(reason) => LaneTerminal::Ended(reason),
-        LaneRecoveryStep::ConnectionLost(mismatch) => LaneTerminal::ConnectionLost(mismatch),
-        LaneRecoveryStep::Finished => LaneTerminal::Finished,
-        _ => lanes
-            .ended()
-            .map_or(LaneTerminal::Disabled(role), LaneTerminal::Ended),
-    }
 }
 
 /// Follows a Deck-opened session lane's exit: the replacement lane, or why
@@ -645,7 +633,7 @@ async fn reopen_session_lane(
         LaneRecoveryStep::Superseded if lanes.ended().is_none() => {
             open_session_lane(lanes, role).await
         }
-        step => Err(terminal_of(lanes, role, step)),
+        step => Err(lane_terminal(lanes, role, &step)),
     }
 }
 
@@ -1359,6 +1347,37 @@ mod tests {
                 "every message, in order"
             );
             tokio::time::timeout(STEP, writer).await.unwrap().unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_deck_lane_names_how_its_connection_ended() {
+            use arcen_transport::lanes::{ConnectionEnd, LaneEndReason};
+
+            let pair = pair().await;
+            let mut input = open_session_lane(&pair.deck, LaneRole::InputCursor)
+                .await
+                .unwrap();
+            let _pier_input =
+                tokio::time::timeout(STEP, pair.pier.next_peer_lane(LaneRole::InputCursor))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            pair.pier
+                .connection()
+                .close(quinn::VarInt::from_u32(7), b"pier closed");
+            let exit = tokio::time::timeout(STEP, input.reader.next_record())
+                .await
+                .unwrap()
+                .unwrap_err();
+            let terminal = reopen_session_lane(&pair.deck, LaneRole::InputCursor, &exit)
+                .await
+                .err();
+            assert_eq!(
+                terminal,
+                Some(LaneTerminal::Ended(LaneEndReason::ConnectionEnded(
+                    ConnectionEnd::PeerClosed { code: 7 }
+                )))
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

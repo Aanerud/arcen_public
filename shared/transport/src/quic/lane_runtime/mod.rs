@@ -47,7 +47,9 @@ use arcen_protocol::lanes::{LaneEndpoint, LaneRole};
 
 use crate::BoundedTransportPolicy;
 
-pub use connection::{LaneConnection, LaneOpenFailure, LaneWaitError, classify_peer_close};
+pub use connection::{
+    LaneConnection, LaneOpenFailure, LaneWaitError, classify_peer_close, connection_end,
+};
 pub use lane::{Lane, LaneDuplex};
 pub use reader::LaneReceiver;
 pub use stats::{LaneDropCounts, LaneRoleStatus, LaneStatusSnapshot};

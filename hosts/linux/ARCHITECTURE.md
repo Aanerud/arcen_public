@@ -847,8 +847,9 @@ cursor event (`arcen_media::capenc_stream`, bounded before allocation).
 
 ### A Native tablet on an Xorg desktop
 
-`usb.native_tablet = "enabled"` is the only switch; no lab feature or
-environment variable turns Native tablet on.
+`usb.passthrough` is the only switch: enabled by default, and
+`"disabled"` turns off Native tablet and device forwarding together; no lab
+feature or environment variable turns Native tablet on.
 
 A Native tablet (ADR 0021) is the one device a dedicated Xorg admits beside
 its own session's uinput devices. It stays on `seat0`, its nodes tagged for

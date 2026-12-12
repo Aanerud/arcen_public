@@ -72,6 +72,27 @@ pub const KEY_RESET_MODIFIERS: &str = "key_reset_modifiers";
 /// (ADR 0014), and by a Deck that discarded an input backlog behind a
 /// stalled input lane (`arcen_input::InputLaneOutbox`).
 pub const RELEASE_ALL_HELD_INPUT_REASON: &str = "input_lane_recovery";
+/// The `KeyResetModifiersMsg::reason`s Decks and Piers send. A Pier logs a
+/// reason only as one of these ([`KeyResetModifiersMsg::reason_token`]),
+/// never as the peer's own text.
+pub const KEY_RESET_REASONS: [&str; 16] = [
+    RELEASE_ALL_HELD_INPUT_REASON,
+    "disconnect",
+    "focus_out",
+    "menu_release_modifiers",
+    "paste_as_keystrokes",
+    "paste_as_keystrokes_declined",
+    "paste_as_keystrokes_stopped",
+    "release_keyboard",
+    "release_stuck_keys",
+    "send_key",
+    "session_teardown",
+    "viewport_switch",
+    "input_smoke_teardown",
+    "input_smoke_keys_reset",
+    "input_smoke_paste",
+    "unknown",
+];
 pub const TEXT_COMMIT: &str = "text_commit";
 /// Pier notice that a `text_commit` was not (fully) typed, or typed without
 /// proof. See [`TextCommitResultMsg`].
@@ -99,6 +120,15 @@ pub const BUILD_IDENTITY_CAPABILITY: &str = "build_identity";
 /// tablet. In a `client_hello`, `true` says the Deck may put a non-tablet
 /// device in `usb_hard_device`; it does so only for a Pier that sent `true`.
 pub const USB_HID_FORWARD_CAPABILITY: &str = "usb_hid_forward_v1";
+
+/// `device_capabilities` key in a `server_hello` (#963): a string, present
+/// only when this Pier's administrator turned USB passthrough off
+/// (`usb.passthrough = "disabled"`). It is the one reason a Deck shows for
+/// Native tablet and for every HID device alike; such a Pier offers
+/// neither. At most [`MAX_TABLET_MODE_REASON_BYTES`], no control
+/// characters; anything else is ignored. A Deck that predates it shows its
+/// own wording.
+pub const USB_PASSTHROUGH_DISABLED_CAPABILITY: &str = "usb_passthrough_disabled";
 
 /// `device_capabilities` key in a `server_hello` (#718 R1-05): `true` says
 /// this Pier reads a URB completion that carries an OUT transfer's written
@@ -147,6 +177,12 @@ pub enum UsbHidForward {
     Off,
     /// The Pier forwards admitted HID devices.
     On,
+}
+
+fn valid_passthrough_reason(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= MAX_TABLET_MODE_REASON_BYTES
+        && !reason.chars().any(char::is_control)
 }
 
 fn capability_flag(capabilities: &BTreeMap<String, Value>, key: &str) -> Option<bool> {
@@ -317,6 +353,31 @@ impl ServerHelloMsg {
             Value::Bool(forwarding),
         );
         self
+    }
+
+    /// States [`USB_PASSTHROUGH_DISABLED_CAPABILITY`]: this Pier's
+    /// administrator turned USB passthrough off, for `reason`. A reason
+    /// over [`MAX_TABLET_MODE_REASON_BYTES`] or with a control character is
+    /// not sent.
+    #[must_use]
+    pub fn with_usb_passthrough_disabled(mut self, reason: &str) -> Self {
+        if valid_passthrough_reason(reason) {
+            self.device_capabilities.insert(
+                USB_PASSTHROUGH_DISABLED_CAPABILITY.to_owned(),
+                Value::String(reason.to_owned()),
+            );
+        }
+        self
+    }
+
+    /// The administrator's reason when this Pier turned USB passthrough
+    /// off; `None` when it did not say so (or said it malformed).
+    #[must_use]
+    pub fn usb_passthrough_disabled(&self) -> Option<&str> {
+        self.device_capabilities
+            .get(USB_PASSTHROUGH_DISABLED_CAPABILITY)
+            .and_then(Value::as_str)
+            .filter(|reason| valid_passthrough_reason(reason))
     }
 
     /// What this Pier said about HID device forwarding.
@@ -5577,6 +5638,36 @@ impl KeyResetModifiersMsg {
     pub fn releases_all_held_input(&self) -> bool {
         self.reason == RELEASE_ALL_HELD_INPUT_REASON
     }
+
+    /// The reason as a bounded token from [`KEY_RESET_REASONS`]; `unknown`
+    /// for any other text.
+    #[must_use]
+    pub fn reason_token(&self) -> &'static str {
+        known_token(&self.reason, &KEY_RESET_REASONS)
+    }
+}
+
+/// What kind of JSON a peer's message was rejected for, for a Pier's log:
+/// never the parser's message, which can quote the peer's text.
+#[must_use]
+pub fn rejection_kind(error: &serde_json::Error) -> &'static str {
+    match error.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    }
+}
+
+/// `text` as one of the `known` tokens, or `unknown`: what a Pier may log
+/// of a reason a peer sent, never the peer's own text.
+#[must_use]
+pub fn known_token(text: &str, known: &[&'static str]) -> &'static str {
+    known
+        .iter()
+        .copied()
+        .find(|token| *token == text)
+        .unwrap_or("unknown")
 }
 
 impl Default for KeyResetModifiersMsg {
@@ -9175,6 +9266,44 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_message_is_logged_by_kind_never_by_its_text() {
+        let error =
+            |json: &str| serde_json::from_str::<KeyResetModifiersMsg>(json).expect_err("rejected");
+        assert_eq!(
+            rejection_kind(&error(r#"{"reason": 7, "x": "secret"}"#)),
+            "data"
+        );
+        assert_eq!(rejection_kind(&error(r#"{"reason": "secret""#)), "eof");
+        assert_eq!(rejection_kind(&error(r#"{"reason": secret}"#)), "syntax");
+    }
+
+    #[test]
+    fn a_reset_reason_is_logged_only_as_a_known_token() {
+        let reset = |reason: &str| KeyResetModifiersMsg {
+            reason: reason.to_owned(),
+            ..KeyResetModifiersMsg::default()
+        };
+        assert_eq!(reset("focus_out").reason_token(), "focus_out");
+        // The macOS Deck's input smoke test.
+        assert_eq!(
+            reset("input_smoke_paste").reason_token(),
+            "input_smoke_paste"
+        );
+        assert_eq!(
+            reset(RELEASE_ALL_HELD_INPUT_REASON).reason_token(),
+            RELEASE_ALL_HELD_INPUT_REASON
+        );
+        for text in [
+            "",
+            "Focus_Out",
+            "focus_out\nforged line",
+            "a".repeat(4096).as_str(),
+        ] {
+            assert_eq!(reset(text).reason_token(), "unknown");
+        }
+    }
+
+    #[test]
     fn text_commit_round_trips_with_type_field() {
         let msg = TextCommitMsg {
             text: "あ".to_string(),
@@ -9751,6 +9880,39 @@ mod tests {
         let back: ClientHelloMsg = serde_json::from_str(&wire).unwrap();
         assert!(back.usb_hid_forward_v1());
         assert!(!back.usb_hard_v1, "it implies no Hard USB capture");
+
+        // An administrator's passthrough refusal travels as its words;
+        // a malformed one is ignored.
+        assert_eq!(old_pier.usb_passthrough_disabled(), None);
+        let disabled = old_pier
+            .clone()
+            .with_usb_hid_forward(false)
+            .with_usb_passthrough_disabled("USB passthrough is disabled");
+        let back: ServerHelloMsg =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert_eq!(
+            back.usb_passthrough_disabled(),
+            Some("USB passthrough is disabled")
+        );
+        for bad in [
+            "",
+            "two\nlines",
+            &"x".repeat(MAX_TABLET_MODE_REASON_BYTES + 1),
+        ] {
+            assert_eq!(
+                old_pier
+                    .clone()
+                    .with_usb_passthrough_disabled(bad)
+                    .usb_passthrough_disabled(),
+                None
+            );
+            let mut forged = old_pier.clone();
+            forged.device_capabilities.insert(
+                USB_PASSTHROUGH_DISABLED_CAPABILITY.to_owned(),
+                serde_json::Value::String(bad.to_owned()),
+            );
+            assert_eq!(forged.usb_passthrough_disabled(), None);
+        }
 
         // Anything but `true` is no offer.
         for value in [r#""yes""#, "1", "null", "{}"] {

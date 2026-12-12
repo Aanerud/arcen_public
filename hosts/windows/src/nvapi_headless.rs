@@ -32,11 +32,54 @@ use crate::nvapi_inventory::{DisplayIdEntry, GpuEntry, NvapiInventoryReport};
 use arcen_outputs::edid_provisioning::EdidProvisioning;
 
 const JOURNAL_VERSION: u32 = 1;
+/// `NvAPI_GPU_GetEDID`: the display has no EDID.
+const NVAPI_DATA_NOT_FOUND: i32 = -121;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
 const MAX_EDID_BYTES: usize = 256;
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SETTLE_POLL: Duration = Duration::from_millis(100);
 const MAX_HOLD_MS: u64 = 30_000;
+
+/// An NVIDIA display id (NvAPI's `displayId`): what a headless display is
+/// provisioned and paired by, never a position in a list (#968).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NvidiaDisplayId(pub u32);
+
+impl std::fmt::Display for NvidiaDisplayId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "0x{:08x}", self.0)
+    }
+}
+
+/// The display provisioned for one Deck monitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProvisionedDisplay {
+    pub client_display_id: String,
+    pub display_id: NvidiaDisplayId,
+}
+
+/// Each requested monitor with the display provisioned for it: `monitors`
+/// are the client display ids the contracts were made from, in the same
+/// order, and `display_ids` what provisioning returned for those contracts.
+pub(crate) fn provisioned_displays<'a>(
+    monitors: impl ExactSizeIterator<Item = &'a str>,
+    display_ids: &[NvidiaDisplayId],
+) -> Result<Vec<ProvisionedDisplay>, String> {
+    if monitors.len() != display_ids.len() {
+        return Err(format!(
+            "NVIDIA headless provisioning returned {} display ids for {} monitors",
+            display_ids.len(),
+            monitors.len()
+        ));
+    }
+    Ok(monitors
+        .zip(display_ids)
+        .map(|(client_display_id, display_id)| ProvisionedDisplay {
+            client_display_id: client_display_id.to_owned(),
+            display_id: *display_id,
+        })
+        .collect())
+}
 
 /// Final monitor contract an NVIDIA headless output must advertise before the
 /// session starts.
@@ -170,9 +213,16 @@ pub(crate) struct PreparedEdidProvision {
     changes: Vec<EdidProvisionChange>,
     expected: Vec<ExpectedHeadlessDisplay>,
     recovery_entries: Vec<HeadlessEdidRecovery>,
+    /// The NVIDIA display id provisioned for each contract, in the caller's
+    /// order.
+    display_ids: Vec<NvidiaDisplayId>,
 }
 
 impl PreparedEdidProvision {
+    pub(crate) fn display_ids(&self) -> Vec<NvidiaDisplayId> {
+        self.display_ids.clone()
+    }
+
     pub(crate) fn recovery_entries(&self) -> Vec<HeadlessEdidRecovery> {
         self.recovery_entries.clone()
     }
@@ -191,6 +241,28 @@ pub(crate) struct HeadlessEdidRecovery {
     pub adapter_luid: AdapterLuid,
     pub original_edid: Option<Vec<u8>>,
     pub intended_edid_sha256: String,
+    /// What an empty head (no original EDID) reported before provisioning,
+    /// which its rollback returns to (#968). Absent in older journals and
+    /// for heads that carried an EDID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_baseline: Option<EmptyHeadBaseline>,
+}
+
+/// An empty head's connection and activity before provisioning.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EmptyHeadBaseline {
+    pub connected: bool,
+    pub active: bool,
+}
+
+impl EmptyHeadBaseline {
+    fn of(display: &DisplayIdEntry, original_edid: Option<&[u8]>) -> Option<Self> {
+        original_edid.is_none().then_some(Self {
+            connected: display.flags.connected,
+            active: display.flags.active,
+        })
+    }
 }
 
 impl HeadlessEdidRecovery {
@@ -715,7 +787,8 @@ fn desired_display_ids(
             .filter(|display| {
                 !keep.contains(&display.display_id)
                     && display.output_id.is_some()
-                    && (display.edid.byte_length == 0 || display.edid.written_by_arcen)
+                    && (edid_known_empty(display) || display.edid.written_by_arcen)
+                    && !keeps_its_own_edid(display, gpu.is_vgpu_guest())
             })
             .collect::<Vec<_>>();
         spares.sort_by_key(|display| std::cmp::Reverse(display.output_id.unwrap_or(0)));
@@ -738,14 +811,128 @@ fn desired_display_ids(
         .iter()
         .filter(|display| !keep.contains(&display.display_id))
         .filter(|display| {
-            display.edid.written_by_arcen
+            (display.edid.written_by_arcen
                 || (display.flags.connected
-                    && display.edid.byte_length == 0
-                    && !display.flags.physically_connected)
+                    && edid_known_empty(display)
+                    && !display.flags.physically_connected))
+                && !keeps_its_own_edid(display, gpu.is_vgpu_guest())
         })
         .map(|display| display.display_id)
         .collect::<Vec<_>>();
     Ok((keep, remove))
+}
+
+/// NVAPI read this display's EDID and found none: `NVAPI_DATA_NOT_FOUND`,
+/// or a successful read of no bytes. A read that failed, or never ran, is
+/// unknown, never empty (#968).
+fn edid_known_empty(display: &DisplayIdEntry) -> bool {
+    display.edid.queried
+        && display.edid.byte_length == 0
+        && (display.edid.status == NVAPI_DATA_NOT_FOUND || display.edid.status == 0)
+}
+
+/// A display that is somebody else's monitor, left as it is, and never a
+/// spare ([`desired_display_ids`]): connected with an EDID Arcen did not
+/// write. On a GPU with real connectors every connected head Arcen did not
+/// write is one, as the baseline had it. Only on a vGPU guest, whose heads
+/// are the profile's virtual heads (NVIDIA vGPU User Guide, "Virtual Displays
+/// per vGPU"), is a connected head known to carry no EDID a spare: the GRID
+/// driver reports such a head connected, even physically connected (#968).
+fn keeps_its_own_edid(display: &DisplayIdEntry, vgpu_guest: bool) -> bool {
+    display.flags.connected
+        && !display.edid.written_by_arcen
+        && !(vgpu_guest && edid_known_empty(display))
+}
+
+/// A spare whose fresh EDID read is somebody else's: refused before anything
+/// is written over it (#968). The inventory may have missed it (a failed or
+/// stale read).
+fn refuse_foreign_edid(display_id: u32, fresh: Option<&[u8]>) -> Result<(), String> {
+    match fresh {
+        Some(bytes)
+            if !bytes.is_empty()
+                && !crate::nvapi_inventory::summarize_edid(bytes).written_by_arcen =>
+        {
+            Err(format!(
+                "display id 0x{display_id:08x} carries an EDID Arcen did not write; it is \
+                 somebody's display, not a spare, and is left as it is"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`refuse_foreign_edid`] on a read taken immediately before a write, under
+/// the journal and its watchdog (#969): a monitor plugged in since the
+/// provisioning was prepared is never written over.
+#[cfg(windows)]
+fn refuse_foreign_edid_now(
+    driver: &mut impl crate::nvapi::NvapiDriver,
+    mapping: DisplayMapping,
+) -> Result<(), String> {
+    let fresh = driver.get_edid(mapping)?;
+    refuse_foreign_edid(mapping.display_id, fresh.as_deref())
+}
+
+/// A head rollback leaves as it is: since the journal was written it took
+/// an EDID that is neither the one rollback would restore nor Arcen's, so
+/// somebody's monitor is there now (#969).
+fn somebody_elses_now(fresh: Option<&[u8]>, original: Option<&[u8]>) -> bool {
+    fresh != original && refuse_foreign_edid(0, fresh).is_err()
+}
+
+/// Whether rollback restores a head from what it reads first: a read that
+/// fails could be a monitor's, so the head is deferred (an error: the
+/// journal is kept, the other heads still rolled back); a head that now
+/// carries somebody's EDID is left out (#969).
+fn rolls_back(
+    fresh: Result<Option<Vec<u8>>, String>,
+    original: Option<&[u8]>,
+) -> Result<bool, String> {
+    let fresh = fresh.map_err(|error| format!("deferred: its EDID could not be read ({error})"))?;
+    Ok(!somebody_elses_now(fresh.as_deref(), original))
+}
+
+/// Whether rollback writes `original` back over what the head reads after
+/// its purge. Differing from the original is not enough: a head that now
+/// carries somebody's EDID, plugged in meanwhile, is left as it is and the
+/// journal kept (#969).
+fn original_needs_writing(after_purge: Option<&[u8]>, original: &[u8]) -> Result<bool, String> {
+    if after_purge == Some(original) {
+        return Ok(false);
+    }
+    if somebody_elses_now(after_purge, Some(original)) {
+        return Err(
+            "after the purge the head carries an EDID Arcen did not write; somebody's display \
+             is left as it is"
+                .to_string(),
+        );
+    }
+    Ok(true)
+}
+
+/// Every head's NVAPI state, at debug, for a step of a headless session
+/// (#968): what was connected, physically connected, active and carrying
+/// which EDID before and after the step.
+pub(crate) fn log_heads(stage: &'static str, gpu: &GpuEntry) {
+    for head in &gpu.displays {
+        tracing::debug!(
+            target: crate::logging::DISPLAY,
+            stage,
+            display_id = %NvidiaDisplayId(head.display_id),
+            output_id = format_args!("0x{:08x}", head.output_id.unwrap_or(0)),
+            connected = head.flags.connected,
+            physically_connected = head.flags.physically_connected,
+            active = head.flags.active,
+            edid_bytes = head.edid.byte_length,
+            edid_status = head.edid.status,
+            edid_sha256 = head.edid.sha256.as_deref().map_or("-", |sha| &sha[..sha.len().min(12)]),
+            written_by_arcen = head.edid.written_by_arcen,
+            in_nvapi_display_config = head.in_nvapi_display_config,
+            vgpu_guest = gpu.is_vgpu_guest(),
+            "NVIDIA headless head state"
+        );
+    }
 }
 
 fn keep_display_needs_edid_change(
@@ -770,8 +957,13 @@ pub(crate) fn prepare_provisioning(
             arcen_media::MAX_MULTI_MONITOR_COUNT
         ));
     }
-    let mut contracts = contracts.to_vec();
-    contracts.sort_by_key(|contract| !contract.primary);
+    // Primary first; `order` keeps each contract's place in the request.
+    let mut order = (0..contracts.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&index| !contracts[index].primary);
+    let contracts = order
+        .iter()
+        .map(|&index| contracts[index])
+        .collect::<Vec<_>>();
     if contracts.iter().filter(|contract| contract.primary).count() != 1 {
         return Err("NVIDIA headless display contracts require exactly one primary".to_string());
     }
@@ -784,6 +976,7 @@ pub(crate) fn prepare_provisioning(
 
     let report = crate::nvapi_inventory::inventory()?;
     let gpu = matching_gpu(&report, adapter_name)?;
+    log_heads("before provisioning", gpu);
     require_edid_provisioning_class(adapter_name, gpu)?;
     let adapter_luid = gpu
         .adapter_luid
@@ -805,6 +998,10 @@ pub(crate) fn prepare_provisioning(
                 .map(|display| display.display_id)
         });
     let (keep, remove) = desired_display_ids(&report, gpu, target_count, preferred_display_id)?;
+    let mut display_ids = vec![NvidiaDisplayId(0); target_count];
+    for (&index, &display_id) in order.iter().zip(&keep) {
+        display_ids[index] = NvidiaDisplayId(display_id);
+    }
 
     let mut driver = crate::nvapi::Nvapi::load()?;
     let mut changes = Vec::with_capacity(keep.len() + remove.len());
@@ -817,7 +1014,7 @@ pub(crate) fn prepare_provisioning(
             .iter()
             .find(|display| display.display_id == display_id)
             .expect("selected display came from this GPU");
-        if display.flags.connected && !display.edid.written_by_arcen {
+        if keeps_its_own_edid(display, gpu.is_vgpu_guest()) {
             continue;
         }
         let output_id = display
@@ -830,6 +1027,7 @@ pub(crate) fn prepare_provisioning(
             ));
         }
         let original_edid = driver.get_edid(mapping)?;
+        refuse_foreign_edid(display_id, original_edid.as_deref())?;
         let request = crate::edid::EdidRequest {
             width: contract.width,
             height: contract.height,
@@ -849,6 +1047,7 @@ pub(crate) fn prepare_provisioning(
             adapter_luid,
             original_edid: original_edid.clone(),
             intended_edid_sha256: intended_edid_sha256.clone(),
+            empty_baseline: EmptyHeadBaseline::of(display, original_edid.as_deref()),
         };
         expected.push(ExpectedHeadlessDisplay {
             display_id,
@@ -882,10 +1081,12 @@ pub(crate) fn prepare_provisioning(
             ));
         }
         let original_edid = driver.get_edid(mapping)?;
+        refuse_foreign_edid(display_id, original_edid.as_deref())?;
         let recovery = HeadlessEdidRecovery {
             display_id,
             output_id,
             adapter_luid,
+            empty_baseline: EmptyHeadBaseline::of(display, original_edid.as_deref()),
             original_edid,
             intended_edid_sha256: format!("{:x}", Sha256::digest(b"")),
         };
@@ -903,6 +1104,7 @@ pub(crate) fn prepare_provisioning(
         changes,
         expected,
         recovery_entries,
+        display_ids,
     })
 }
 
@@ -931,8 +1133,10 @@ pub(crate) fn apply_provisioning(prepared: &PreparedEdidProvision) -> Result<(),
         if change.desired_edid.is_some()
             && change.recovery.original_edid.as_deref() == change.desired_edid.as_deref()
         {
+            refuse_foreign_edid_now(&mut driver, mapping)?;
             driver.set_edid(mapping, &[])?;
         }
+        refuse_foreign_edid_now(&mut driver, mapping)?;
         driver.set_edid(mapping, change.desired_edid.as_deref().unwrap_or_default())?;
         let current = driver.get_edid(mapping)?;
         if current.as_deref() != change.desired_edid.as_deref() {
@@ -962,6 +1166,11 @@ pub(crate) fn apply_provisioning(prepared: &PreparedEdidProvision) -> Result<(),
         requested_display_ids = ?requested_display_ids,
         "exact NVIDIA headless display set activated before Windows topology planning"
     );
+    if let Ok(report) = crate::nvapi_inventory::inventory() {
+        if let Ok(gpu) = matching_gpu(&report, &prepared.adapter_name) {
+            log_heads("after activation", gpu);
+        }
+    }
     // The GRID driver can keep an emptied head marked connected until the
     // topology no longer references it. Clear removed heads once more after
     // the exact topology commit so the connector state itself converges, not
@@ -973,6 +1182,7 @@ pub(crate) fn apply_provisioning(prepared: &PreparedEdidProvision) -> Result<(),
     {
         let mapping = driver
             .map_headless_display_id(change.recovery.display_id, change.recovery.adapter_luid)?;
+        refuse_foreign_edid_now(&mut driver, mapping)?;
         driver.set_edid(mapping, &[])?;
         tracing::debug!(
             target: crate::logging::DISPLAY,
@@ -1001,6 +1211,64 @@ pub(crate) fn apply_provisioning(prepared: &PreparedEdidProvision) -> Result<(),
 
 #[cfg(not(windows))]
 pub(crate) fn apply_provisioning(_prepared: &PreparedEdidProvision) -> Result<(), String> {
+    Err("NVIDIA headless provisioning is available only on Windows".into())
+}
+
+/// Each Windows output's NVIDIA display id, as NVAPI names it from the
+/// output's `\\.\DISPLAYn`, bound to the monitor `provisioned` (client
+/// display id, display id) wrote its EDID for. The planner pairs them
+/// (#968); a monitor left unbound is refused there.
+#[cfg(windows)]
+pub(crate) fn provisioned_bindings(
+    inventory: &arcen_outputs::windows_topology::PhysicalOutputInventory,
+    provisioned: &[ProvisionedDisplay],
+) -> Result<Vec<arcen_outputs::windows_topology::MonitorOutputBinding>, String> {
+    use crate::nvapi::NvapiDriver as _;
+
+    let mut driver = crate::nvapi::Nvapi::load()?;
+    let mut bindings = Vec::with_capacity(provisioned.len());
+    for output in inventory.outputs() {
+        let mapping = match driver.map_display(&output.device_name, output.adapter_luid) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                tracing::debug!(
+                    target: crate::logging::DISPLAY,
+                    device = %output.device_name,
+                    %error,
+                    "Windows output names no NVIDIA display"
+                );
+                continue;
+            }
+        };
+        let Some(monitor) = provisioned
+            .iter()
+            .find(|monitor| monitor.display_id == NvidiaDisplayId(mapping.display_id))
+        else {
+            continue;
+        };
+        tracing::info!(
+            target: crate::logging::DISPLAY,
+            monitor = %monitor.client_display_id,
+            display_id = %monitor.display_id,
+            output_id = format_args!("0x{:08x}", mapping.output_id),
+            device = %output.device_name,
+            target_id = output.target_id,
+            "NVIDIA headless monitor paired with the output provisioned for it"
+        );
+        bindings.push(arcen_outputs::windows_topology::MonitorOutputBinding {
+            client_display_id: monitor.client_display_id.clone(),
+            adapter_luid: output.adapter_luid,
+            target_id: output.target_id,
+        });
+    }
+    Ok(bindings)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn provisioned_bindings(
+    _inventory: &arcen_outputs::windows_topology::PhysicalOutputInventory,
+    _provisioned: &[ProvisionedDisplay],
+) -> Result<Vec<arcen_outputs::windows_topology::MonitorOutputBinding>, String> {
     Err("NVIDIA headless provisioning is available only on Windows".into())
 }
 
@@ -1283,7 +1551,9 @@ pub(crate) fn clear_arcen_edids(_request: ClearRequest) -> Result<ClearOutcome, 
 
 #[cfg(windows)]
 fn wait_for_provisioned_state(prepared: &PreparedEdidProvision) -> Result<(), String> {
-    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    // Inside the session's setup budget, so a display set that never settles
+    // is rolled back here and refused by name (#968).
+    let deadline = crate::session::AGENT_SETUP.wait_deadline(Instant::now(), SETTLE_TIMEOUT);
     let last = loop {
         let last = match crate::nvapi_inventory::inventory() {
             Ok(report) => {
@@ -1325,7 +1595,7 @@ fn wait_for_provisioned_state(prepared: &PreparedEdidProvision) -> Result<(), St
                             .iter()
                             .find(|display| display.display_id == change.recovery.display_id)
                             .is_some_and(|display| {
-                                !display.flags.active && display.edid.byte_length == 0
+                                !display.flags.active && edid_known_empty(display)
                             })
                     });
                 let connected_ids = gpu
@@ -1359,6 +1629,7 @@ fn wait_for_provisioned_state(prepared: &PreparedEdidProvision) -> Result<(), St
                     .collect::<Vec<_>>()
                     .join(",");
                 if active == prepared.target_count && expected_match && removals_match {
+                    log_heads("provisioned", gpu);
                     if connected != prepared.target_count {
                         tracing::debug!(
                             target: crate::logging::DISPLAY,
@@ -1382,6 +1653,11 @@ fn wait_for_provisioned_state(prepared: &PreparedEdidProvision) -> Result<(), St
         }
         std::thread::sleep(SETTLE_POLL);
     };
+    if let Ok(report) = crate::nvapi_inventory::inventory() {
+        if let Ok(gpu) = matching_gpu(&report, &prepared.adapter_name) {
+            log_heads("did not settle", gpu);
+        }
+    }
     Err(format!(
         "NVIDIA headless outputs did not settle within {}ms ({last})",
         SETTLE_TIMEOUT.as_millis()
@@ -1443,6 +1719,11 @@ fn wait_for_restored_state(entries: &[HeadlessEdidRecovery]) -> Result<(), Strin
         }
         std::thread::sleep(SETTLE_POLL);
     };
+    if let Ok(report) = crate::nvapi_inventory::inventory() {
+        for gpu in &report.gpus {
+            log_heads("rollback did not settle", gpu);
+        }
+    }
     Err(format!(
         "NVIDIA headless EDID rollback did not settle within {}ms ({last})",
         SETTLE_TIMEOUT.as_millis()
@@ -1460,16 +1741,32 @@ fn restored_entry_matches(
 ) -> Result<bool, String> {
     use sha2::{Digest as _, Sha256};
 
-    let (_, display, adapter_luid, output_id) = selected_display(report, entry.display_id)?;
+    let (gpu, display, adapter_luid, output_id) = selected_display(report, entry.display_id)?;
     if adapter_luid != entry.adapter_luid || output_id != entry.output_id {
         return Err(format!(
             "adapter/output identity changed to output 0x{output_id:08x}"
         ));
     }
     Ok(match entry.original_edid.as_deref() {
-        // A spare target Arcen provisioned from nothing: NVAPI must report it
-        // disconnected and inactive with no EDID again.
-        None => !display.flags.connected && !display.flags.active && display.edid.byte_length == 0,
+        // A spare target Arcen provisioned from nothing: back with no EDID,
+        // and no more connected or active than it was before provisioning
+        // (#968). A journal without that record expects it disconnected and
+        // inactive, except a vGPU guest's head the GRID driver keeps
+        // physically connected.
+        None => {
+            let (connected_ok, active_ok) = match entry.empty_baseline {
+                Some(baseline) => (
+                    !display.flags.connected || baseline.connected,
+                    !display.flags.active || baseline.active,
+                ),
+                None => (
+                    !display.flags.connected
+                        || (display.flags.physically_connected && gpu.is_vgpu_guest()),
+                    !display.flags.active,
+                ),
+            };
+            connected_ok && active_ok && edid_known_empty(display)
+        }
         // A target that already carried an EDID: the exact original must be back.
         Some(original) => {
             let expected = format!("{:x}", Sha256::digest(original));
@@ -1559,7 +1856,7 @@ fn restore_edid(
         let current = driver
             .get_edid(mapping)
             .map_err(|error| format!("read EDID after purge: {error}"))?;
-        if current.as_deref() != Some(original) {
+        if original_needs_writing(current.as_deref(), original)? {
             driver
                 .set_edid(mapping, original)
                 .map_err(|error| format!("restore original EDID: {error}"))?;
@@ -1693,6 +1990,7 @@ pub(crate) fn probe(
             adapter_luid,
             original_edid: original_edid.clone(),
             intended_edid_sha256: intended_edid_sha256.clone(),
+            empty_baseline: None,
         }],
     };
     write_journal(&journal_path, &journal)?;
@@ -1791,8 +2089,11 @@ pub(crate) fn restore_from_path(_path: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 pub(crate) fn restore_recovery_entries(entries: &[HeadlessEdidRecovery]) -> Result<(), String> {
+    use crate::nvapi::NvapiDriver as _;
+
     let mut driver = crate::nvapi::Nvapi::load()?;
     let mut errors = Vec::new();
+    let mut restored = Vec::new();
     for entry in entries.iter().rev() {
         let result = (|| {
             entry.validate()?;
@@ -1803,20 +2104,32 @@ pub(crate) fn restore_recovery_entries(entries: &[HeadlessEdidRecovery]) -> Resu
                     entry.output_id, mapping.output_id
                 ));
             }
-            restore_edid(&mut driver, mapping, entry.original_edid.as_deref())
+            if !rolls_back(driver.get_edid(mapping), entry.original_edid.as_deref())? {
+                return Ok(false);
+            }
+            restore_edid(&mut driver, mapping, entry.original_edid.as_deref()).map(|()| true)
         })();
-        if let Err(error) = result {
-            errors.push(format!("display 0x{:08x}: {error}", entry.display_id));
+        match result {
+            Ok(true) => restored.push(entry.clone()),
+            Ok(false) => tracing::warn!(
+                target: crate::logging::DISPLAY,
+                display_id = %NvidiaDisplayId(entry.display_id),
+                "NVIDIA head left out of rollback: it carries an EDID Arcen did not write, \
+                 somebody's display plugged in since provisioning (#969)"
+            ),
+            Err(error) => errors.push(format!("display 0x{:08x}: {error}", entry.display_id)),
         }
-    }
-    if !errors.is_empty() {
-        return Err(errors.join("; "));
     }
     // Purging the EDID is not the end of the rollback -- NVAPI and Windows CCD
     // converge afterwards, asynchronously. The caller re-applies and verifies
     // the original topology immediately after this returns, so it must not
-    // return until that convergence is observable.
-    wait_for_restored_state(entries)
+    // return until that convergence is observable. A head that failed or was
+    // deferred keeps the journal (#969).
+    let settled = wait_for_restored_state(&restored);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    settled
 }
 
 #[cfg(not(windows))]
@@ -2285,6 +2598,7 @@ mod tests {
                 adapter_luid: AdapterLuid::default(),
                 original_edid: None,
                 intended_edid_sha256: "0".repeat(64),
+                empty_baseline: None,
             }],
         };
         assert!(journal.validate().is_err());
@@ -2331,6 +2645,97 @@ mod tests {
         let (keep, remove) = desired_display_ids(&report, gpu, 3, None).expect("plan");
         assert_eq!(keep, vec![1, 2, 3]);
         assert!(remove.is_empty());
+    }
+
+    /// The Windows lab's V100D-16Q vGPU (#968): one Arcen display, two empty
+    /// heads, and the fourth reported connected and physically connected
+    /// with no EDID. On a vGPU guest every head is a virtual head of the
+    /// profile, so four screens keep all four and the fourth is written and
+    /// activated. On a GPU with real connectors a physically connected head
+    /// is somebody's monitor: never a spare, so four are refused at once.
+    #[test]
+    fn a_spare_is_only_a_head_provisioning_will_write() {
+        let mut head = display(0x8006_1083, 0x100, false);
+        head.flags.connected = true;
+        head.flags.physically_connected = true;
+        let report_with = |head: &DisplayIdEntry, vgpu: bool| {
+            let mut gpu = gpu(vec![
+                display(0x8006_1080, 0x800, true),
+                display(0x8006_1081, 0x400, false),
+                display(0x8006_1082, 0x200, false),
+                head.clone(),
+            ]);
+            if !vgpu {
+                gpu.virtualization_mode = None;
+            }
+            inventory(gpu, 1)
+        };
+
+        let report = report_with(&head, true);
+        let gpu = matching_gpu(&report, "NVIDIA GRID RTX6000-8Q").expect("GPU");
+        assert!(gpu.is_vgpu_guest());
+        let (keep, remove) = desired_display_ids(&report, gpu, 4, None).expect("four heads");
+        assert!(keep.contains(&0x8006_1083));
+        assert!(remove.is_empty());
+        assert!(!keeps_its_own_edid(&head, true));
+
+        let report = report_with(&head, false);
+        let gpu = matching_gpu(&report, "NVIDIA GRID RTX6000-8Q").expect("GPU");
+        assert!(!gpu.is_vgpu_guest());
+        let error = desired_display_ids(&report, gpu, 4, None).expect_err("three usable heads");
+        assert!(error.contains("fewer than requested 4"), "{error}");
+        let (keep, _) = desired_display_ids(&report, gpu, 3, None).expect("three");
+        assert!(!keep.contains(&0x8006_1083));
+        assert!(keeps_its_own_edid(&head, false));
+
+        // On a GPU with real connectors every connected head Arcen did not
+        // write is left alone, physically connected or not; a monitor with
+        // its own EDID is left alone anywhere.
+        head.flags.physically_connected = false;
+        assert!(keeps_its_own_edid(&head, false));
+        assert!(!keeps_its_own_edid(&head, true));
+        let report = report_with(&head, false);
+        let gpu = matching_gpu(&report, "NVIDIA GRID RTX6000-8Q").expect("GPU");
+        assert!(desired_display_ids(&report, gpu, 4, None).is_err());
+
+        // A failed EDID read is unknown, never empty: not a spare, even on a
+        // vGPU guest.
+        let mut unread = head.clone();
+        unread.edid.status = -104;
+        assert!(!edid_known_empty(&unread));
+        assert!(keeps_its_own_edid(&unread, true));
+        let report = report_with(&unread, true);
+        let gpu = matching_gpu(&report, "NVIDIA GRID RTX6000-8Q").expect("GPU");
+        assert!(desired_display_ids(&report, gpu, 4, None).is_err());
+        unread.edid.queried = false;
+        unread.edid.status = -121;
+        assert!(!edid_known_empty(&unread));
+
+        // A fresh read that finds somebody's EDID refuses the write.
+        let mut foreign = vec![0_u8; 128];
+        foreign[8] = 0x10;
+        foreign[9] = 0xac; // "DEL"
+        assert!(refuse_foreign_edid(0x8006_1083, Some(&foreign)).is_err());
+        assert!(refuse_foreign_edid(0x8006_1083, None).is_ok());
+        assert!(refuse_foreign_edid(0x8006_1083, Some(&[])).is_ok());
+        let mut monitor = display(0x8006_1083, 0x100, true);
+        monitor.edid.written_by_arcen = false;
+        assert!(keeps_its_own_edid(&monitor, false));
+        assert!(keeps_its_own_edid(&monitor, true));
+        assert!(!keeps_its_own_edid(
+            &display(0x8006_1080, 0x800, true),
+            true
+        ));
+    }
+
+    #[test]
+    fn provisioned_displays_need_one_display_per_monitor() {
+        let ids = [NvidiaDisplayId(0x8006_1080), NvidiaDisplayId(0x8006_1082)];
+        let paired = provisioned_displays(["1", "3"].into_iter(), &ids).expect("paired");
+        assert_eq!(paired[1].client_display_id, "3");
+        assert_eq!(paired[1].display_id, NvidiaDisplayId(0x8006_1082));
+        assert_eq!(paired[1].display_id.to_string(), "0x80061082");
+        assert!(provisioned_displays(["1"].into_iter(), &ids).is_err());
     }
 
     #[test]
@@ -2421,6 +2826,63 @@ mod tests {
         );
     }
 
+    /// On a GPU with real connectors a connected head Arcen did not write,
+    /// with no EDID and not physically connected, is never a spare, and never
+    /// cleared either when other heads fill the request (#969).
+    #[test]
+    fn a_protected_head_is_in_neither_write_list() {
+        let mut protected = display(4, 0x100, false);
+        protected.flags.connected = true;
+        let mut gpu = gpu(vec![
+            display(1, 0x800, true),
+            display(2, 0x400, false),
+            display(3, 0x200, false),
+            protected,
+        ]);
+        gpu.virtualization_mode = None;
+        let report = inventory(gpu, 1);
+        let gpu = matching_gpu(&report, "GRID RTX6000-8Q").expect("GPU");
+        let (keep, remove) = desired_display_ids(&report, gpu, 3, None).expect("plan");
+        assert!(!keep.contains(&4), "{keep:?}");
+        assert!(!remove.contains(&4), "{remove:?}");
+    }
+
+    /// After a purge the original is written back only over nothing or
+    /// Arcen's own EDID, never over a monitor plugged in meanwhile (#969).
+    #[test]
+    fn rollback_never_writes_the_original_over_a_new_monitor() {
+        let original = vec![0xAA_u8; 128];
+        let mut foreign = vec![0_u8; 128];
+        foreign[8] = 0x10;
+        foreign[9] = 0xac;
+        assert!(original_needs_writing(Some(&foreign), &original).is_err());
+        assert_eq!(
+            original_needs_writing(Some(&original), &original),
+            Ok(false)
+        );
+        assert_eq!(original_needs_writing(None, &original), Ok(true));
+        assert_eq!(original_needs_writing(Some(&[]), &original), Ok(true));
+
+        // A head whose EDID cannot be read is deferred, never purged.
+        assert!(rolls_back(Err("NVAPI_ERROR".into()), None).is_err());
+        assert_eq!(rolls_back(Ok(Some(foreign)), None), Ok(false));
+        assert_eq!(rolls_back(Ok(None), None), Ok(true));
+    }
+
+    /// Rollback leaves a head alone only when it now carries somebody's
+    /// EDID, plugged in since the journal was written (#969).
+    #[test]
+    fn rollback_leaves_a_monitor_plugged_in_since_provisioning() {
+        let mut foreign = vec![0_u8; 128];
+        foreign[8] = 0x10;
+        foreign[9] = 0xac;
+        assert!(somebody_elses_now(Some(&foreign), None));
+        assert!(!somebody_elses_now(Some(&foreign), Some(&foreign)));
+        assert!(!somebody_elses_now(None, None));
+        assert!(!somebody_elses_now(Some(&[]), None));
+        assert!(!somebody_elses_now(None, Some(&foreign)));
+    }
+
     #[test]
     fn configured_display_id_wins_over_inventory_order() {
         let report = inventory(
@@ -2503,6 +2965,7 @@ mod tests {
             },
             original_edid,
             intended_edid_sha256: "ab".repeat(32),
+            empty_baseline: None,
         }
     }
 
@@ -2533,6 +2996,50 @@ mod tests {
             1,
         );
         assert!(!restored_entry_matches(&leaked, &spare).expect("leaked spare is not settled"));
+
+        // The V100D-16Q guest's fourth head (#968) is physically connected,
+        // as far as the GRID driver says, before and after: back without an
+        // EDID and inactive is its baseline. Not on a GPU with connectors.
+        let mut virtual_head = display(3, 0x200, false);
+        virtual_head.flags.connected = true;
+        virtual_head.flags.physically_connected = true;
+        let vgpu = inventory(gpu(vec![display(1, 0x800, true), virtual_head.clone()]), 1);
+        assert!(restored_entry_matches(&vgpu, &spare).expect("virtual head settled"));
+        let mut physical = gpu(vec![display(1, 0x800, true), virtual_head.clone()]);
+        physical.virtualization_mode = None;
+        let physical = inventory(physical, 1);
+        assert!(!restored_entry_matches(&physical, &spare).expect("a real connector"));
+        virtual_head.flags.active = true;
+        let still_active = inventory(gpu(vec![display(1, 0x800, true), virtual_head]), 1);
+        assert!(!restored_entry_matches(&still_active, &spare).expect("still active"));
+
+        // A connected, inactive, empty head that provisioning took as a spare
+        // on a GPU with connectors: its recorded baseline is what rollback
+        // returns it to, not "disconnected".
+        let mut stale = display(3, 0x200, false);
+        stale.flags.connected = true;
+        let mut physical = gpu(vec![display(1, 0x800, true), stale]);
+        physical.virtualization_mode = None;
+        let physical = inventory(physical, 1);
+        let mut recorded = recovery(3, 0x200, None);
+        assert!(!restored_entry_matches(&physical, &recorded).expect("no record"));
+        recorded.empty_baseline = Some(EmptyHeadBaseline {
+            connected: true,
+            active: false,
+        });
+        assert!(restored_entry_matches(&physical, &recorded).expect("its baseline"));
+        recorded.empty_baseline = Some(EmptyHeadBaseline {
+            connected: false,
+            active: false,
+        });
+        assert!(!restored_entry_matches(&physical, &recorded).expect("was disconnected"));
+
+        // A failed EDID probe reports no bytes too: unknown, never "back to
+        // empty", so the rollback keeps waiting (#969).
+        let mut unread = display(3, 0x200, false);
+        unread.edid.status = -104;
+        let unread = inventory(gpu(vec![display(1, 0x800, true), unread]), 1);
+        assert!(!restored_entry_matches(&unread, &spare).expect("unread"));
 
         // An overwritten target whose EDID came back with different bytes is
         // not restored either, even though it is connected again.

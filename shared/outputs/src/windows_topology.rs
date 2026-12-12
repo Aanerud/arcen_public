@@ -72,10 +72,11 @@
 //! the primary landed on top of it.
 //!
 //! A monitor with no touching path back to the primary — a genuine gap in the
-//! client's logical layout, or a deliberately disconnected cluster — still
-//! falls back to converting its absolute logical offset at the primary's own
-//! scale, so intentionally separated layouts are preserved rather than
-//! collapsed together.
+//! client's logical layout, or a Deck monitor the offer left out between it
+//! and the primary — is moved flush against the monitors already placed, on
+//! its own side, because Windows keeps no gap: it set a portrait monitor
+//! planned at x -4700 at -1692 (#968). It keeps its other coordinate when
+//! that still meets a placed monitor.
 //!
 //! # Signed Windows virtual-desktop coordinates
 //!
@@ -435,6 +436,17 @@ pub struct AvailableOutput {
     pub primary: bool,
 }
 
+/// The output a provider made for one requested monitor (an NVIDIA
+/// headless display whose EDID was written for it), by stable identity.
+/// The planners put that monitor on that output, whatever order Windows
+/// enumerates its outputs in (#968).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorOutputBinding {
+    pub client_display_id: String,
+    pub adapter_luid: AdapterLuid,
+    pub target_id: u32,
+}
+
 /// Typed rejection building/using a [`PhysicalOutputInventory`] or planning a
 /// topology onto one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +517,12 @@ pub enum WindowsTopologyError {
     InvalidRegion(RegionContractError),
     /// The shared topology placement primitives rejected this layout.
     Placement(TopologyPlacementError),
+    /// The inventory binds monitors to the outputs made for them, and this
+    /// monitor's output is not among them.
+    UnboundMonitor { client_display_id: String },
+    /// The bindings give this monitor more than one output, or give its
+    /// output to another monitor too.
+    AmbiguousBinding { client_display_id: String },
 }
 
 impl From<TopologyPlacementError> for WindowsTopologyError {
@@ -624,6 +642,14 @@ impl std::fmt::Display for WindowsTopologyError {
                     "shared topology placement rejected the Windows layout: {error}"
                 )
             }
+            Self::UnboundMonitor { client_display_id } => write!(
+                formatter,
+                "monitor {client_display_id:?} has no output made for it among this host's outputs"
+            ),
+            Self::AmbiguousBinding { client_display_id } => write!(
+                formatter,
+                "monitor {client_display_id:?} is bound to more than one output, or shares its output with another monitor"
+            ),
         }
     }
 }
@@ -654,10 +680,14 @@ impl From<RegionContractError> for WindowsTopologyError {
 /// Validated, ordered inventory of physical Windows outputs available to
 /// plan against. Order is significant: outputs are assigned to requested
 /// monitors in inventory order (primary first), so callers list preferred
-/// outputs first (e.g. the operator-configured/probed adapter order).
+/// outputs first (e.g. the operator-configured/probed adapter order), unless
+/// [`Self::with_bindings`] names the output each monitor goes on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalOutputInventory {
     outputs: Vec<AvailableOutput>,
+    /// `Some` once [`Self::with_bindings`] made bindings required: every
+    /// requested monitor must then have exactly one output of its own.
+    bindings: Option<Vec<MonitorOutputBinding>>,
 }
 
 impl PhysicalOutputInventory {
@@ -698,7 +728,69 @@ impl PhysicalOutputInventory {
                 });
             }
         }
-        Ok(Self { outputs })
+        Ok(Self {
+            outputs,
+            bindings: None,
+        })
+    }
+
+    /// This inventory with each monitor planned onto its own output, matched
+    /// by `(adapter_luid, target_id)`, never by inventory position. The
+    /// bindings are then required: a monitor with no binding, more than one,
+    /// an output missing from the inventory, or an output another monitor is
+    /// bound to is refused, even when `bindings` is empty (#968).
+    #[must_use]
+    pub fn with_bindings(mut self, bindings: Vec<MonitorOutputBinding>) -> Self {
+        self.bindings = Some(bindings);
+        self
+    }
+
+    /// The outputs in the order the planners give them to `requested`
+    /// ([`assignment_order`]): each monitor's bound output first, then the
+    /// rest. Without required bindings, the inventory as it is.
+    fn assigned(
+        &self,
+        requested: &RequestedMonitorTopology,
+    ) -> Result<std::borrow::Cow<'_, Self>, WindowsTopologyError> {
+        let Some(bindings) = self.bindings.as_ref() else {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        };
+        let mut outputs: Vec<AvailableOutput> = Vec::with_capacity(self.outputs.len());
+        for index in assignment_order(requested) {
+            let id = &requested.monitors()[index].monitor().identity.id;
+            let unbound = || WindowsTopologyError::UnboundMonitor {
+                client_display_id: id.clone(),
+            };
+            let ambiguous = || WindowsTopologyError::AmbiguousBinding {
+                client_display_id: id.clone(),
+            };
+            let mut own = bindings
+                .iter()
+                .filter(|binding| &binding.client_display_id == id);
+            let binding = own.next().ok_or_else(unbound)?;
+            if own.next().is_some() {
+                return Err(ambiguous());
+            }
+            let output = self
+                .outputs
+                .iter()
+                .find(|output| {
+                    (output.adapter_luid, output.target_id)
+                        == (binding.adapter_luid, binding.target_id)
+                })
+                .ok_or_else(unbound)?;
+            if outputs.contains(output) {
+                return Err(ambiguous());
+            }
+            outputs.push(output.clone());
+        }
+        let rest = self
+            .outputs
+            .iter()
+            .filter(|output| !outputs.contains(output));
+        let rest = rest.cloned().collect::<Vec<_>>();
+        outputs.extend(rest);
+        Self::new(outputs).map(std::borrow::Cow::Owned)
     }
 
     #[must_use]
@@ -1125,11 +1217,174 @@ fn plan_monitor_offsets(
     monitors: &[RequestedMonitor],
     primary_index: usize,
 ) -> Result<Vec<(i32, i32)>, WindowsTopologyError> {
-    Ok(arcen_media::plan_edge_aware_offsets(
-        monitors,
-        primary_index,
-        TRANSFORM_CONVENTION,
-    )?)
+    let offsets =
+        arcen_media::plan_edge_aware_offsets(monitors, primary_index, TRANSFORM_CONVENTION)?;
+    close_gaps(monitors, primary_index, offsets)
+}
+
+/// Windows keeps no gap between monitors: a portrait monitor planned at x
+/// -4700, beyond the place of a Deck monitor the offer left out, was set at
+/// -1692 (#968). A monitor that touches none placed before it (an edge or a
+/// corner) moves towards them on its Deck side until it does, keeping its
+/// other coordinate when that still meets one ([`place_beside`]).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass that places each monitor or cluster beyond a gap"
+)]
+fn close_gaps(
+    monitors: &[RequestedMonitor],
+    primary_index: usize,
+    mut offsets: Vec<(i32, i32)>,
+) -> Result<Vec<(i32, i32)>, WindowsTopologyError> {
+    let size = |index: usize| {
+        let monitor = monitors[index].monitor();
+        (monitor.width_px, monitor.height_px)
+    };
+    let rect =
+        |index: usize, (x, y): (i32, i32)| LayoutRect::new(x, y, size(index).0, size(index).1);
+    let touches = |a: LayoutRect, b: LayoutRect, overlap: bool| {
+        let (ax, ay, bx, by) = (
+            i64::from(a.x),
+            i64::from(a.y),
+            i64::from(b.x),
+            i64::from(b.y),
+        );
+        if overlap {
+            ax < b.right_exclusive()
+                && bx < a.right_exclusive()
+                && ay < b.bottom_exclusive()
+                && by < a.bottom_exclusive()
+        } else {
+            ax <= b.right_exclusive()
+                && bx <= a.right_exclusive()
+                && ay <= b.bottom_exclusive()
+                && by <= a.bottom_exclusive()
+        }
+    };
+    let primary_centre = requested_centre(monitors[primary_index].monitor());
+    let mut placed = vec![rect(primary_index, offsets[primary_index])?];
+    let mut pending = (0..monitors.len())
+        .filter(|index| *index != primary_index)
+        .collect::<Vec<_>>();
+    while !pending.is_empty() {
+        let mut touching = None;
+        for (slot, &index) in pending.iter().enumerate() {
+            let candidate = rect(index, offsets[index])?;
+            if placed.iter().any(|rect| touches(*rect, candidate, false)) {
+                touching = Some(slot);
+                break;
+            }
+        }
+        if let Some(slot) = touching {
+            let index = pending.remove(slot);
+            placed.push(rect(index, offsets[index])?);
+            continue;
+        }
+        // Nothing touches: the cluster nearest the placed monitors moves as
+        // one, so screens beyond a gap keep their order and their offsets to
+        // each other (#968).
+        let gap = |candidate: LayoutRect| {
+            placed
+                .iter()
+                .map(|rect| {
+                    let dx = (i64::from(candidate.x) - rect.right_exclusive())
+                        .max(i64::from(rect.x) - candidate.right_exclusive())
+                        .max(0);
+                    let dy = (i64::from(candidate.y) - rect.bottom_exclusive())
+                        .max(i64::from(rect.y) - candidate.bottom_exclusive())
+                        .max(0);
+                    dx + dy
+                })
+                .min()
+                .unwrap_or(0)
+        };
+        let mut nearest = 0;
+        let mut nearest_gap = i64::MAX;
+        for (slot, &index) in pending.iter().enumerate() {
+            let candidate_gap = gap(rect(index, offsets[index])?);
+            if candidate_gap < nearest_gap {
+                (nearest, nearest_gap) = (slot, candidate_gap);
+            }
+        }
+        let index = pending.remove(nearest);
+        let mut cluster = vec![index];
+        let mut grown = true;
+        while grown {
+            grown = false;
+            for slot in 0..pending.len() {
+                let candidate = rect(pending[slot], offsets[pending[slot]])?;
+                let mut joins = false;
+                for &member in &cluster {
+                    if touches(rect(member, offsets[member])?, candidate, false) {
+                        joins = true;
+                    }
+                }
+                if joins {
+                    cluster.push(pending.remove(slot));
+                    grown = true;
+                    break;
+                }
+            }
+        }
+        let before = offsets[index];
+        {
+            let centre = requested_centre(monitors[index].monitor());
+            let offset = (centre.0 - primary_centre.0, centre.1 - primary_centre.1);
+            let (x, y) = offsets[index];
+            // Beside the monitors in its own row (or column) first.
+            let (dx, dy) = if offset.0.abs() >= offset.1.abs() {
+                (0, y)
+            } else {
+                (x, 0)
+            };
+            let shifted = placed
+                .iter()
+                .map(|rect| LayoutRect::new(rect.x - dx, rect.y - dy, rect.width, rect.height))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (x, y) = place_beside(&shifted, offset, size(index))?;
+            let kept = rect(index, (x + dx, y + dy))?;
+            offsets[index] = if placed.iter().any(|rect| touches(*rect, kept, false))
+                && !placed.iter().any(|rect| touches(*rect, kept, true))
+            {
+                (kept.x, kept.y)
+            } else {
+                place_beside(&placed, offset, size(index))?
+            };
+        }
+        let shift = (
+            i64::from(offsets[index].0) - i64::from(before.0),
+            i64::from(offsets[index].1) - i64::from(before.1),
+        );
+        let fit =
+            |value: i64| i32::try_from(value).map_err(|_| MediaContractError::CoordinateOverflow);
+        let mut moved = Vec::with_capacity(cluster.len());
+        for &member in &cluster[1..] {
+            let (x, y) = offsets[member];
+            moved.push((
+                member,
+                (fit(i64::from(x) + shift.0)?, fit(i64::from(y) + shift.1)?),
+            ));
+        }
+        let mut overlaps = false;
+        for &(member, at) in &moved {
+            let candidate = rect(member, at)?;
+            if placed.iter().any(|rect| touches(*rect, candidate, true)) {
+                overlaps = true;
+            }
+        }
+        placed.push(rect(index, offsets[index])?);
+        if overlaps {
+            // The cluster does not fit there as one: its other members are
+            // placed one at a time, as any monitor beyond a gap.
+            pending.extend(&cluster[1..]);
+        } else {
+            for (member, at) in moved {
+                offsets[member] = at;
+                placed.push(rect(member, at)?);
+            }
+        }
+    }
+    Ok(offsets)
 }
 
 fn client_display_id_of(applied: &AppliedMonitor) -> Result<String, WindowsTopologyError> {
@@ -1160,6 +1415,8 @@ pub fn plan_current_topology(
             available: inventory.len(),
         });
     }
+    let assigned = inventory.assigned(requested)?;
+    let inventory = &*assigned;
     plan_current_monitors(
         requested,
         &assignment_order(requested),
@@ -1208,6 +1465,8 @@ pub fn plan_shown_topology(
     if inventory.is_empty() {
         return Err(WindowsTopologyError::EmptyInventory);
     }
+    let assigned = inventory.assigned(requested)?;
+    let inventory = &*assigned;
     let requested_monitors = requested.monitors();
     let outputs = inventory.outputs();
     let primary_index = assignment_order(requested)[0];
@@ -1595,6 +1854,8 @@ pub fn plan_topology(
             available: inventory.len(),
         });
     }
+    let assigned = inventory.assigned(requested)?;
+    let inventory = &*assigned;
 
     // Windows always anchors the primary display's own desktop origin at
     // `(0, 0)` (see the module documentation) and this planner never
@@ -3570,15 +3831,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_disconnected_monitor_keeps_its_intentional_separation() {
+    fn a_disconnected_monitor_is_moved_flush_as_windows_sets_it() {
         let inventory = PhysicalOutputInventory::new(vec![
             output(luid(1), 0, 1_920, 1_080),
             output(luid(1), 1, 1_280, 720),
         ])
         .expect("inventory");
-        // No touching edge anywhere: the island is not dragged flush against
-        // the primary, it keeps its absolute logical offset at the primary's
-        // own 2x scale.
+        // No touching edge anywhere: Windows keeps no gap, so the island
+        // goes flush against the primary on its own side (#968).
         let requested = RequestedMonitorTopology::new(vec![
             monitor_scaled(
                 "primary",
@@ -3601,37 +3861,281 @@ pub(crate) mod tests {
         ])
         .expect("requested topology");
         let plan = plan_topology(&requested, generation(), &inventory).expect("plan");
-        let primary = monitor_plan(&plan, "primary");
         let island = monitor_plan(&plan, "island");
-        assert_eq!(placed_rect(island), (4_000, 0, 1_280, 720));
-        assert_eq!(horizontal_separation_px(primary, island), 2_080);
+        assert_eq!(placed_rect(island), (1_920, 0, 1_280, 720));
         assert_no_overlap_and_exact_signed_bounds(&plan);
-        assert_eq!((plan.desktop_width, plan.desktop_height), (5_280, 1_080));
+        assert_eq!((plan.desktop_width, plan.desktop_height), (3_200, 1_080));
+    }
+
+    /// The lab's two-screen session (#968): the Deck's middle 3008-wide
+    /// monitor was left out by the offer, its portrait monitor kept its
+    /// place beyond it at x -4700, and Windows set it at -1692.
+    #[test]
+    fn a_portrait_monitor_beyond_a_left_out_one_is_placed_flush() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            output(luid(1), 0, 1_800, 1_130),
+            output(luid(1), 1, 1_692, 3_008),
+        ])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("1", (0, 0), (1_800, 1_130), true, Rotation::Degrees0),
+            monitor(
+                "3",
+                (-4_700, -2_293),
+                (1_692, 3_008),
+                false,
+                Rotation::Degrees0,
+            ),
+        ])
+        .expect("requested topology");
+        let plan = plan_topology(&requested, generation(), &inventory).expect("plan");
+        assert_eq!(
+            placed_rect(monitor_plan(&plan, "3")),
+            (-1_692, -2_293, 1_692, 3_008)
+        );
+        assert_eq!((plan.desktop_x, plan.desktop_width), (-1_692, 3_492));
+    }
+
+    /// Two screens beyond a gap keep their order and their offsets to each
+    /// other whatever order the Deck lists them in (#968).
+    #[test]
+    fn a_cluster_beyond_a_gap_moves_as_one_in_either_roster_order() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            output(luid(1), 0, 1_920, 1_080),
+            output(luid(1), 1, 1_920, 1_080),
+            output(luid(1), 2, 1_920, 1_080),
+        ])
+        .expect("inventory");
+        let primary = monitor("p", (0, 0), (1_920, 1_080), true, Rotation::Degrees0);
+        let near = monitor(
+            "near",
+            (3_840, 0),
+            (1_920, 1_080),
+            false,
+            Rotation::Degrees0,
+        );
+        let far = monitor(
+            "far",
+            (5_760, 100),
+            (1_920, 1_080),
+            false,
+            Rotation::Degrees0,
+        );
+        for roster in [
+            vec![primary.clone(), far.clone(), near.clone()],
+            vec![primary.clone(), near.clone(), far.clone()],
+        ] {
+            let requested = RequestedMonitorTopology::new(roster).expect("requested topology");
+            let plan = plan_topology(&requested, generation(), &inventory).expect("plan");
+            assert_eq!(
+                placed_rect(monitor_plan(&plan, "near")),
+                (1_920, 0, 1_920, 1_080)
+            );
+            assert_eq!(
+                placed_rect(monitor_plan(&plan, "far")),
+                (3_840, 100, 1_920, 1_080)
+            );
+            assert_no_overlap_and_exact_signed_bounds(&plan);
+        }
     }
 
     #[test]
-    fn rejects_a_disconnected_layout_that_exceeds_the_desktop_ceiling() {
+    fn a_portrait_monitor_left_of_the_primary_is_flush() {
         let inventory = PhysicalOutputInventory::new(vec![
-            output(luid(1), 0, 1_920, 1_080),
+            output(luid(1), 0, 2_560, 1_440),
+            output(luid(1), 1, 1_692, 3_008),
+            output(luid(1), 2, 2_560, 1_440),
+        ])
+        .expect("inventory");
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("1", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor("2", (2_560, 0), (2_560, 1_440), false, Rotation::Degrees0),
+            monitor(
+                "3",
+                (-1_692, -784),
+                (1_692, 3_008),
+                false,
+                Rotation::Degrees0,
+            ),
+        ])
+        .expect("requested topology");
+        let plan = plan_topology(&requested, generation(), &inventory).expect("plan");
+        assert_eq!(
+            placed_rect(monitor_plan(&plan, "3")),
+            (-1_692, -784, 1_692, 3_008)
+        );
+        assert_eq!(
+            placed_rect(monitor_plan(&plan, "2")),
+            (2_560, 0, 2_560, 1_440)
+        );
+        assert_no_overlap_and_exact_signed_bounds(&plan);
+    }
+
+    /// Outputs that each offer one size only, as an NVIDIA headless display
+    /// does once its EDID was written for one Deck monitor.
+    fn provisioned_outputs() -> Vec<AvailableOutput> {
+        let edid = |target_id, width, height| AvailableOutput {
+            global_index: 3 - target_id,
+            primary: false,
+            ..fixed_mode_output(luid(1), target_id, vec![mode(width, height, 60)])
+        };
+        vec![
+            edid(0, 2_560, 1_440),
+            edid(1, 1_920, 1_080),
+            edid(2, 1_692, 3_008),
+        ]
+    }
+
+    #[test]
+    fn bound_monitors_are_paired_with_their_outputs_in_any_enumeration_order() {
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("3", (-1_692, 0), (1_692, 3_008), false, Rotation::Degrees0),
+            monitor("1", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor("2", (2_560, 0), (1_920, 1_080), false, Rotation::Degrees0),
+        ])
+        .expect("requested topology");
+        let bindings = [("1", 0), ("2", 1), ("3", 2)]
+            .map(|(id, target_id)| MonitorOutputBinding {
+                client_display_id: id.to_owned(),
+                adapter_luid: luid(1),
+                target_id,
+            })
+            .to_vec();
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let outputs = provisioned_outputs();
+            let permuted = order.iter().map(|&i| outputs[i].clone()).collect();
+            let inventory = PhysicalOutputInventory::new(permuted)
+                .expect("inventory")
+                .with_bindings(bindings.clone());
+            for plan in [
+                plan_topology(&requested, generation(), &inventory),
+                plan_current_topology(&requested, generation(), &inventory),
+                plan_shown_topology(&requested, generation(), &inventory),
+            ] {
+                let plan = plan.unwrap_or_else(|error| panic!("{order:?}: {error}"));
+                let pairing = plan
+                    .monitors
+                    .iter()
+                    .map(|monitor| (monitor.client_display_id.as_str(), monitor.target_id))
+                    .collect::<Vec<_>>();
+                assert_eq!(pairing, [("3", 2), ("1", 0), ("2", 1)], "{order:?}");
+            }
+        }
+        // Without the bindings, position decides: the order that fails.
+        let outputs = provisioned_outputs();
+        let inventory = PhysicalOutputInventory::new(vec![
+            outputs[0].clone(),
+            outputs[1].clone(),
+            outputs[2].clone(),
+        ])
+        .expect("inventory");
+        assert!(matches!(
+            plan_topology(&requested, generation(), &inventory),
+            Err(WindowsTopologyError::NoMatchingMode { .. })
+        ));
+    }
+
+    #[test]
+    fn required_bindings_refuse_empty_missing_and_ambiguous_mappings() {
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("1", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor("2", (2_560, 0), (1_920, 1_080), false, Rotation::Degrees0),
+        ])
+        .expect("requested topology");
+        let bind = |id: &str, target_id| MonitorOutputBinding {
+            client_display_id: id.to_owned(),
+            adapter_luid: luid(1),
+            target_id,
+        };
+        let plan = |bindings: Vec<MonitorOutputBinding>| {
+            let inventory = PhysicalOutputInventory::new(provisioned_outputs())
+                .expect("inventory")
+                .with_bindings(bindings);
+            plan_topology(&requested, generation(), &inventory)
+        };
+        // Every identity lost: refused, never planned by position.
+        assert_eq!(
+            plan(Vec::new()),
+            Err(WindowsTopologyError::UnboundMonitor {
+                client_display_id: "1".to_owned()
+            })
+        );
+        // An output the inventory does not have.
+        assert_eq!(
+            plan(vec![bind("1", 0), bind("2", 9)]),
+            Err(WindowsTopologyError::UnboundMonitor {
+                client_display_id: "2".to_owned()
+            })
+        );
+        // Two outputs for one monitor, and one output for two monitors.
+        assert_eq!(
+            plan(vec![bind("1", 0), bind("1", 1), bind("2", 1)]),
+            Err(WindowsTopologyError::AmbiguousBinding {
+                client_display_id: "1".to_owned()
+            })
+        );
+        assert_eq!(
+            plan(vec![bind("1", 0), bind("2", 0)]),
+            Err(WindowsTopologyError::AmbiguousBinding {
+                client_display_id: "2".to_owned()
+            })
+        );
+        assert!(plan(vec![bind("1", 0), bind("2", 1)]).is_ok());
+    }
+
+    #[test]
+    fn a_bound_inventory_refuses_a_monitor_without_its_output() {
+        let requested = RequestedMonitorTopology::new(vec![
+            monitor("1", (0, 0), (2_560, 1_440), true, Rotation::Degrees0),
+            monitor("2", (2_560, 0), (1_920, 1_080), false, Rotation::Degrees0),
+        ])
+        .expect("requested topology");
+        let inventory = PhysicalOutputInventory::new(provisioned_outputs())
+            .expect("inventory")
+            .with_bindings(vec![MonitorOutputBinding {
+                client_display_id: "1".to_owned(),
+                adapter_luid: luid(1),
+                target_id: 0,
+            }]);
+        assert_eq!(
+            plan_topology(&requested, generation(), &inventory),
+            Err(WindowsTopologyError::UnboundMonitor {
+                client_display_id: "2".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_layout_that_exceeds_the_desktop_ceiling() {
+        let inventory = PhysicalOutputInventory::new(vec![
+            output(luid(1), 0, 7_680, 4_320),
             output(luid(1), 1, 1_280, 720),
         ])
         .expect("inventory");
-        // A disconnected island 4000 logical units out at the primary's 2x
-        // scale lands at 8000px, so the bounding desktop exceeds the encode
-        // ceiling: the whole topology is rejected, never partially planned.
+        // The island right of a 7680-wide primary ends at 8960px, beyond the
+        // encode ceiling: the whole topology is rejected, never partially
+        // planned.
         let requested = RequestedMonitorTopology::new(vec![
             monitor_scaled(
                 "primary",
                 (0, 0),
-                (1_920, 1_080),
-                (960, 540),
+                (7_680, 4_320),
+                (3_840, 2_160),
                 2.0,
                 true,
                 Rotation::Degrees0,
             ),
             monitor_scaled(
                 "island",
-                (4_000, 0),
+                (3_840, 0),
                 (1_280, 720),
                 (1_280, 720),
                 1.0,
@@ -3644,8 +4148,8 @@ pub(crate) mod tests {
         assert_eq!(
             error,
             WindowsTopologyError::DesktopTooLarge {
-                width: 9_280,
-                height: 1_080,
+                width: 8_960,
+                height: 4_320,
             }
         );
     }

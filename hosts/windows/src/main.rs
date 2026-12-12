@@ -413,24 +413,11 @@ pub struct HostConfig {
     pub deck_canvas: Option<arcen_protocol::canvas::CanvasCapability>,
     /// `video.software.cpu_share`: what the canvas loop may spend.
     pub software_cpu_share: arcen_media::canvas::CpuShare,
-    /// `usb.hid_devices`: USB HID device forwarding (ADR 0030); absent, on.
-    pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
-    /// `usb.native_tablet`: absent, Native tablet is on whenever the
-    /// session's Windows Ink pen device exists; `disabled` turns it off.
-    pub native_tablet: Option<arcen_session::pier_config::NativeTabletSetting>,
-}
-
-/// `usb.native_tablet` on the Windows Pier: Native tablet attaches no USB
-/// device to the kernel here (the Pier reads the pen itself, ADR 0023), so
-/// it is on by default wherever the session can provide it.
-#[must_use]
-pub fn native_tablet_policy(
-    setting: Option<arcen_session::pier_config::NativeTabletSetting>,
-) -> arcen_session::pier_config::NativeTabletPolicy {
-    arcen_session::pier_config::NativeTabletPolicy::resolve(
-        setting,
-        arcen_session::pier_config::NativeTabletDefault::OnWhenCapable,
-    )
+    /// `usb.passthrough` as the shared policy resolved it (deprecated keys
+    /// included): Native tablet, where the session's Windows Ink pen device
+    /// exists, and USB HID device forwarding (ADR 0030), both on unless
+    /// the administrator disabled it.
+    pub usb_passthrough: arcen_session::pier_config::ResolvedUsbPassthrough,
 }
 
 impl HostConfig {
@@ -1795,8 +1782,7 @@ where
     let mut microphone_input_enabled = false;
     let mut lossless_refinement = true;
     let mut software_cpu_share = arcen_media::canvas::CpuShare::default();
-    let mut hid_forward = arcen_usb_bridge::HidForwardPolicy::default();
-    let mut native_tablet = None;
+    let mut usb_passthrough = arcen_session::pier_config::ResolvedUsbPassthrough::default();
     let mut clipboard_policy = arcen_media::clipboard::ClipboardPolicy::default();
     let mut timezone_redirection = false;
     let mut font_smoothing = font_smoothing::FontSmoothingPolicy::default();
@@ -1904,8 +1890,7 @@ where
         // declaration could only contradict it.
         software_cpu_share =
             arcen_media::canvas::CpuShare::from_setting(file.video.software_cpu_share_percent());
-        hid_forward = file.usb.hid_forward_policy();
-        native_tablet = file.usb.native_tablet;
+        usb_passthrough = file.usb.passthrough();
         if let Some(value) = file.video.desktop_encoding {
             if arcen_media::video::DesktopSignalEncoding::from_token(&value.to_ascii_lowercase())
                 != Some(arcen_media::video::DesktopSignalEncoding::Sdr)
@@ -2357,8 +2342,7 @@ where
         deck_refine: None,
         deck_canvas: None,
         software_cpu_share,
-        hid_forward,
-        native_tablet,
+        usb_passthrough,
     };
     #[cfg(not(test))]
     resolve_multi_monitor_adapter_at_startup(&mut config)?;
@@ -3643,6 +3627,9 @@ where
     // requires it or turned it off (`privacy.desk`); the effective choice is
     // said once, at start (off at error level, so every log profile records
     // it).
+    for warning in &args.config.usb_passthrough.warnings {
+        tracing::warn!(target: crate::logging::SESSION, "{warning}");
+    }
     if args.config.desk_privacy.enabled() {
         tracing::info!(target: crate::logging::SESSION, "{}", args.config.desk_privacy.startup_line());
     } else {

@@ -277,12 +277,10 @@ pub struct Config {
     pub disconnected_idle_lifetime: Option<Duration>,
     /// Opt-in per-desktop process time-zone redirection.
     pub timezone_redirection: bool,
-    /// `usb.native_tablet`, the administrator's Native tablet choice
-    /// (`None`: the key is absent).
-    pub native_tablet: Option<arcen_session::pier_config::NativeTabletSetting>,
-    /// `usb.hid_devices`, the administrator's device-forwarding policy
-    /// (`None`: the key is absent, and forwarding is on).
-    pub hid_devices: Option<arcen_usb_bridge::HidForwardPolicy>,
+    /// `usb.passthrough` as the shared policy resolved it (deprecated keys
+    /// included), with the warnings to log: Native tablet and device
+    /// forwarding, enabled unless the administrator disabled it.
+    pub usb_passthrough: arcen_session::pier_config::ResolvedUsbPassthrough,
     /// Trusted system time-zone database used for semantic validation.
     pub zoneinfo_root: PathBuf,
     pub disclaimer: Option<Arc<arcen_identity::PreparedDisclaimer>>,
@@ -1715,8 +1713,7 @@ impl Default for Config {
                 arcen_session::direct_reconnect::DEFAULT_RECONNECT_WINDOW_SECONDS,
             disconnected_idle_lifetime: None,
             timezone_redirection: false,
-            native_tablet: None,
-            hid_devices: None,
+            usb_passthrough: arcen_session::pier_config::ResolvedUsbPassthrough::default(),
             zoneinfo_root: PathBuf::from("/usr/share/zoneinfo"),
             disclaimer: None,
             disclaimer_settings: arcen_session::pier_config::DisclaimerConfig::default(),
@@ -2534,8 +2531,7 @@ fn apply_file_config(cfg: &mut Config, file: crate::config::PierFileConfig) -> R
     if let Some(value) = file.redirection.timezone {
         cfg.timezone_redirection = value;
     }
-    cfg.native_tablet = file.usb.native_tablet;
-    cfg.hid_devices = file.usb.hid_devices.clone();
+    cfg.usb_passthrough = file.usb.passthrough();
     cfg.desk_privacy = file.privacy.desk_policy();
     // `LoggingConfig::deserialize` already validated the canonical/legacy
     // fields; `resolved_profile` is called here only as defense-in-depth so

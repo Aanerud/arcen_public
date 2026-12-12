@@ -563,16 +563,11 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<(PierFileConfig, StartupCon
 /// Returns an error when JSON, shared logging policy, or macOS platform
 /// configuration is invalid.
 pub fn parse_config(bytes: &[u8], path: &Path) -> Result<PierFileConfig, ConfigError> {
-    let config: PierFileConfig = serde_json::from_slice(bytes).map_err(|source| {
-        // Written before the log exists: the configuration names its level.
-        if let Some(line) = arcen_observability::usb_forward::hid_devices_config_refused(bytes) {
-            eprintln!("{line}");
-        }
-        ConfigError::Parse {
+    let config: PierFileConfig =
+        serde_json::from_slice(bytes).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
-        }
-    })?;
+        })?;
     config
         .platform
         .validate()

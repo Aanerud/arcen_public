@@ -16,7 +16,9 @@ gone. Decision 1 still holds for native-seat Wayland desktops.
 
 **0.19.0 status note (2026-11-12):** shipped in the public Linux Pier behind
 the administrator opt-in `usb.native_tablet` (see
-[ADR 0020](0020-linux-native-tablet-in-tree-vhci-hcd.md)'s status note). The
+[ADR 0020](0020-linux-native-tablet-in-tree-vhci-hcd.md)'s status note;
+since 2026-12-11 on by default, turned off with `usb.passthrough =
+"disabled"`, ADR 0020's amendment). The
 security model of this record is what an administrator enables: only a
 device classified as a pen tablet is attached, only to the signed-in user's
 own desktop (X11: tagged for that X server alone; native-seat Wayland: that

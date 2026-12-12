@@ -37,7 +37,7 @@ pub struct ForwardingTerms {
     pub records: bool,
     /// The Deck offered `usb_hid_forward_v1`.
     pub deck_forwards: bool,
-    /// The administrator's policy (`usb.hid_devices`, on when absent).
+    /// The forwarding policy `usb.passthrough` gives (on unless disabled).
     pub policy: HidForwardPolicy,
     /// The hello's device, when it is a forwarded device rather than a
     /// tablet: attached as device 0 at the start of the stream.

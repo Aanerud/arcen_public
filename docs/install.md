@@ -38,11 +38,13 @@ what to run next. A host with neither Xorg nor DRM is refused before
 anything is written, naming the driver to install (for NVIDIA, `nvidia-drm`
 with `modeset=1`). The one package the installer may install is `kernel-modules-internal` for
 the running kernel, which carries the `vhci-hcd` USB/IP controller Native
-tablet needs. It does so only when Native tablet is enabled (`--native-tablet`,
-or `usb.native_tablet` already `"enabled"` on an upgrade), the host is in the
+tablet and device forwarding need. It does so only when USB passthrough is
+enabled explicitly (`--usb-passthrough`, or `usb.passthrough` already
+`"enabled"`; passthrough on by default installs nothing), the host is in the
 Rocky Linux/RHEL family, and the running kernel has no `vhci-hcd` module; it
 installs the signed package with `dnf` and GPG checking on, and
-`--no-native-tablet-modules` skips it. `--no-native-tablet` removes the
+`--no-native-tablet-modules` skips it. `--no-usb-passthrough` turns USB
+passthrough off (`usb.passthrough = "disabled"`) and removes the
 package again if the installer installed it. Apart from that it
 installs no packages, and it never changes driver,
 kernel, device-permission or boot configuration, or the SELinux mode; where

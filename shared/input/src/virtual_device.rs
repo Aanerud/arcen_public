@@ -79,29 +79,19 @@ pub fn libinput_quirks() -> String {
     )
 }
 
-/// System-wide Xorg configuration that drives Arcen's virtual tablet pen with
-/// the Wacom X driver ([`xorg_wacom_pen_conf`]).
+/// Where Arcen 0.24.0's installer wrote [`xorg_wacom_pen_conf`] (legacy).
 pub const XORG_WACOM_PEN_PATH: &str = "/etc/X11/xorg.conf.d/95-arcen-virtual-pen-wacom.conf";
 
 /// Identifier of the Xorg class in [`XORG_WACOM_PEN_PATH`].
 pub const XORG_WACOM_PEN_CLASS: &str = "arcen-virtual-pen-wacom";
 
-/// Xorg class that drives Arcen's virtual tablet pen with the Wacom X driver
-/// (`xf86-input-wacom`) instead of libinput.
-///
-/// The pen then appears as a Wacom stylus and eraser (`xsetwacom`), as a
-/// local tablet does, for applications and tools that look for the Wacom
-/// driver's devices. The pen keeps Arcen's own identifiers; the class
-/// matches its name, never a vendor.
-///
-/// An application can now change the driver's area for the pen: Autodesk
-/// Flame's pointer margin shrinks it and scales a pen that reports screen
-/// positions, so Flame's margins must be 0 (issue #946).
-///
-/// The client decided contact, so the driver's press threshold sits at the
-/// pen's contact floor ([`PRESSURE_CONTACT_UPPER`]); its default (about
-/// 1.3 % of the range) drops a light stroke. Only for an X server that has
-/// the driver: the class names it, and Xorg cannot fall back to libinput.
+/// Legacy (#946): the Xorg class Arcen 0.24.0's installer wrote, byte for
+/// byte (sha256 `dae95c94d8d7ecfd21c9b73c70285037c8ca9dee049fbf0b5c776d758e6619cd`).
+/// It bound Arcen's virtual pen to the Wacom X driver, under which the pen
+/// lost tap, barrel buttons and pressure. Arcen's pen is a libinput tablet on
+/// X11: nothing installs this text. It is kept only so the installer
+/// recognises exactly that file and removes it, so it must never change
+/// (`xorg_wacom_pen_class_is_the_text_0_24_0_wrote` pins it).
 #[must_use]
 pub fn xorg_wacom_pen_conf() -> String {
     format!(
@@ -427,22 +417,28 @@ mod tests {
         assert!(SessionInputIdentity::for_x_display(":0").is_err());
     }
 
+    /// The legacy class is the exact text 0.24.0 installed: the installer
+    /// removes a file only when it holds these bytes.
     #[test]
-    fn xorg_wacom_pen_class_binds_only_the_virtual_pen_at_its_contact_floor() {
-        let conf = xorg_wacom_pen_conf();
-        assert!(XORG_WACOM_PEN_PATH.starts_with("/etc/X11/xorg.conf.d/"));
-        assert!(conf.contains(&format!("Identifier \"{XORG_WACOM_PEN_CLASS}\"\n")));
-        assert!(conf.contains("MatchProduct \"Arcen Virtual Tablet Pen\"\n"));
-        assert!(conf.contains("MatchIsTablet \"true\"\n"));
-        assert!(conf.contains("Driver \"wacom\"\n"));
-        assert!(conf.contains(&format!(
-            "Option \"Threshold\" \"{PRESSURE_CONTACT_UPPER}\"\n"
-        )));
-        // Matched by Arcen's own name, never by impersonating Wacom's ids.
-        assert!(!conf.contains("056a"));
-        assert!(!conf.contains("MatchUSBID"));
-        assert_eq!(conf.matches("Section \"InputClass\"").count(), 1);
-        assert!(conf.ends_with("EndSection\n"));
+    fn xorg_wacom_pen_class_is_the_text_0_24_0_wrote() {
+        assert_eq!(
+            xorg_wacom_pen_conf(),
+            concat!(
+                "# Arcen: drive Arcen's virtual tablet pen with the Wacom X driver, so it\n",
+                "# appears as a Wacom stylus and eraser, as a local tablet does. In Autodesk\n",
+                "# Flame set the tablet's pointer margins to 0: a margin scales the pen.\n",
+                "# Installed by the Arcen Pier installer and removed by its uninstall.\n",
+                "Section \"InputClass\"\n",
+                "    Identifier \"arcen-virtual-pen-wacom\"\n",
+                "    MatchProduct \"Arcen Virtual Tablet Pen\"\n",
+                "    MatchDevicePath \"/dev/input/event*\"\n",
+                "    MatchIsTablet \"true\"\n",
+                "    Driver \"wacom\"\n",
+                "    # The client decided contact: press at the pen's contact floor.\n",
+                "    Option \"Threshold\" \"2\"\n",
+                "EndSection\n"
+            )
+        );
     }
 
     #[test]

@@ -139,38 +139,33 @@ pub fn authorize_device(
 #[cfg(not(feature = "native-tablet"))]
 use arcen_usb_bridge::UsbSpeed;
 
-/// The administrator's effective Native tablet decision, fixed at Pier start
-/// ([`configure_native_tablet`]); the virtual host controller is loaded once,
-/// then, so a change needs a Pier restart.
-static NATIVE_TABLET: std::sync::OnceLock<arcen_session::pier_config::NativeTabletPolicy> =
+/// The administrator's effective USB passthrough decision (Native tablet
+/// and device forwarding), fixed at Pier start
+/// ([`configure_usb_passthrough`]); the virtual host controller is loaded
+/// once, then, so a change needs a Pier restart.
+static USB_PASSTHROUGH: std::sync::OnceLock<arcen_session::pier_config::UsbPassthroughPolicy> =
     std::sync::OnceLock::new();
 
-/// Fixes the Native tablet decision from `usb.native_tablet`. Call once,
+/// Fixes the USB passthrough decision the shared configuration resolved
+/// (`usb.passthrough`), and with it the device-forwarding policy. Call once,
 /// before [`prepare_backend`].
-pub fn configure_native_tablet(
-    setting: Option<arcen_session::pier_config::NativeTabletSetting>,
-) -> arcen_session::pier_config::NativeTabletPolicy {
-    let policy = arcen_session::pier_config::NativeTabletPolicy::resolve(
-        setting,
-        arcen_session::pier_config::NativeTabletDefault::Off,
-    );
-    *NATIVE_TABLET.get_or_init(|| policy)
+pub fn configure_usb_passthrough(
+    policy: arcen_session::pier_config::UsbPassthroughPolicy,
+) -> arcen_session::pier_config::UsbPassthroughPolicy {
+    let policy = *USB_PASSTHROUGH.get_or_init(|| policy);
+    forwarded::configure(policy);
+    policy
 }
 
 /// The effective decision; unconfigured processes (tests, helpers) see the
-/// configuration-less default.
+/// configuration-less default, which is enabled.
 #[must_use]
-pub fn native_tablet_policy() -> arcen_session::pier_config::NativeTabletPolicy {
-    *NATIVE_TABLET.get_or_init(|| {
-        arcen_session::pier_config::NativeTabletPolicy::resolve(
-            None,
-            arcen_session::pier_config::NativeTabletDefault::Off,
-        )
-    })
+pub fn usb_passthrough() -> arcen_session::pier_config::UsbPassthroughPolicy {
+    *USB_PASSTHROUGH.get_or_init(Default::default)
 }
 
-/// Whether this binary contains Native tablet, the administrator enabled it,
-/// and a virtual host controller is usable: the in-tree `vhci-hcd` (loaded
+/// Whether this binary contains Native tablet, the administrator has not
+/// disabled USB passthrough, and a virtual host controller is usable: the in-tree `vhci-hcd` (loaded
 /// at Pier start) or, as a development fallback, `/dev/usb-vhci`.
 #[must_use]
 pub fn runtime_available() -> bool {
@@ -183,7 +178,7 @@ pub fn runtime_available() -> bool {
 pub fn runtime_unavailable_reason() -> Option<String> {
     #[cfg(feature = "native-tablet")]
     {
-        if let Some(reason) = native_tablet_policy().disabled_reason() {
+        if let Some(reason) = usb_passthrough().disabled_reason() {
             return Some(reason.to_owned());
         }
         // Cheap and non-blocking: the module was loaded (if it could be) at
@@ -199,14 +194,14 @@ pub fn runtime_unavailable_reason() -> Option<String> {
 
 /// Why a joined console cannot take Native tablet's host-decoded route
 /// (`arcen_usb_bridge::joined_pen`) on this Pier: the build lacks Native
-/// tablet, or the administrator has not enabled it. The route needs no
+/// tablet, or the administrator disabled USB passthrough. The route needs no
 /// virtual host controller: the Pier reads the pen and posts it through its
 /// own typed pen device.
 #[must_use]
 pub fn host_decoded_unavailable_reason() -> Option<String> {
     #[cfg(feature = "native-tablet")]
     {
-        native_tablet_policy().disabled_reason().map(str::to_owned)
+        usb_passthrough().disabled_reason().map(str::to_owned)
     }
 
     #[cfg(not(feature = "native-tablet"))]
@@ -221,11 +216,11 @@ const NOT_BUILT: &str = "this Pier build does not contain Native tablet";
 
 /// Loads the bridge's virtual host controller once, at Pier start, so that
 /// connections only check sysfs ([`runtime_available`] never blocks). It is
-/// loaded when the administrator enabled Native tablet or left device
-/// forwarding on (the default, [`forwarded::configure`]).
+/// loaded unless the administrator disabled USB passthrough
+/// ([`configure_usb_passthrough`]).
 pub fn prepare_backend() {
     #[cfg(feature = "native-tablet")]
-    if native_tablet_policy().enabled || forwarded::policy().enabled() {
+    if usb_passthrough().enabled {
         match backend::prepare() {
             Ok(kind) => tracing::info!(
                 target: "arcen::usb",
@@ -249,8 +244,7 @@ pub fn native_tablet_status() -> Option<String> {
     if !cfg!(feature = "native-tablet") {
         return None;
     }
-    let policy = native_tablet_policy();
-    if let Some(reason) = policy.disabled_reason() {
+    if let Some(reason) = usb_passthrough().disabled_reason() {
         return Some(format!("Native tablet: off: {reason}"));
     }
     Some(native_tablet_line(&kmod::vhci_hcd_facts()))

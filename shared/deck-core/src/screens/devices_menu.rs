@@ -123,11 +123,17 @@ impl DevicesDriver {
             }
             self.last_read = Some(now);
         }
+        // Capture can take a device out of this computer's listing: the
+        // ones this connection asked for stay listed, on the host.
+        if let Some(session) = connection.as_deref() {
+            component.hold(self.devices.ticks().ticks(), self.devices.held(session));
+        }
         // Nothing is read on the UI thread, and a focus change reads nothing.
         let (stage, listing) = component.session_view(ctx, services, self.platform);
         if let Some(stage) = stage {
             self.devices.set_component(stage);
         }
+        self.devices.set_captured(component.captured_keys());
         if let DeviceListing::Listed(devices) = &listing {
             for command in self.devices.on_devices(devices, connection.as_deref_mut()) {
                 Self::carry(&command, send);

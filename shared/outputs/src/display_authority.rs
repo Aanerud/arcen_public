@@ -151,15 +151,18 @@ pub enum ApplyBasis {
 
 impl ApplyBasis {
     /// Whether the apply may go on holding the authority as `acquired`
-    /// says. One that sets the Deck's size goes on without it, as every
-    /// writer past [`Writer::longest_wait`] does. One built on the host's
-    /// desktop never does: unordered, another writer may change or restore
-    /// the desktop between the read and the apply, and the session would
-    /// admit its encoder and plan its displays on a size that no longer
-    /// holds.
+    /// says: only ordered against every other writer, whatever its basis.
+    /// One built on the host's desktop would plan on a size another writer
+    /// may change or restore under it. One that sets the Deck's size would
+    /// let a writer still running past its wait (an earlier session's
+    /// rollback worker, a watchdog) restore over the new layout (#969). A
+    /// session that cannot take the authority is refused before it reads,
+    /// replays or changes a display.
     #[must_use]
     pub const fn may_go_on(self, acquired: Acquired) -> bool {
-        acquired.ordered() || matches!(self, Self::DeckRequest)
+        match self {
+            Self::DeckRequest | Self::HostDesktop => acquired.ordered(),
+        }
     }
 }
 
@@ -314,10 +317,10 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_on_the_hosts_own_desktop_never_goes_on_unordered() {
+    fn an_apply_never_goes_on_unordered() {
         for unordered in [Acquired::TimedOut, Acquired::Unavailable] {
             assert!(!ApplyBasis::HostDesktop.may_go_on(unordered));
-            assert!(ApplyBasis::DeckRequest.may_go_on(unordered));
+            assert!(!ApplyBasis::DeckRequest.may_go_on(unordered));
         }
         for ordered in [Acquired::Free, Acquired::AfterWait, Acquired::HolderDied] {
             assert!(ApplyBasis::HostDesktop.may_go_on(ordered));

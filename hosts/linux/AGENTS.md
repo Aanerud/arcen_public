@@ -139,9 +139,10 @@ These are the rules. Why each holds, and how the code meets it, is in
 
 ## Native tablet: one path
 
-- `usb.native_tablet = "enabled"` is the only switch (the feature is
-  `native-tablet`, default); never add a lab feature or environment
-  variable that turns it on.
+- `usb.passthrough` is the only switch (enabled by default; `"disabled"`
+  turns off Native tablet and device forwarding alike, resolved in
+  `arcen_session::pier_config`; the feature is `native-tablet`, default);
+  never add a lab feature or environment variable that turns it on.
 - Where the bridged pen points is ADR 0023's one path, for X11 and Wayland
   alike: `usb_bridge::tablet_pointer` reads the pen's own evdev node
   (read-only, never grabbed, `O_NOFOLLOW`, device number and seat rule

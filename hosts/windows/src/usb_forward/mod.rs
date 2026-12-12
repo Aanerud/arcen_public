@@ -143,7 +143,8 @@ pub(crate) fn is_forwardable(device: &UsbHardDeviceMsg) -> bool {
 /// What an attachment knows about forwarding when its stream starts.
 #[derive(Debug, Clone)]
 pub(crate) struct ForwardPlan {
-    /// The administrator's effective `usb.hid_devices`.
+    /// The device-forwarding policy `usb.passthrough` gives (none when
+    /// disabled).
     pub policy: HidForwardPolicy,
     /// Why this Pier forwards nothing now (`None`: it forwards).
     pub unavailable: Option<String>,
@@ -158,19 +159,21 @@ pub(crate) struct ForwardPlan {
     pub others: usize,
 }
 
-/// Why this Pier forwards no device now, for the hello and the Deck:
-/// forwarding is off, or usbip-win2 is missing, unsigned or not a release
-/// Arcen qualified. Written at Level 2 once per attachment.
-pub(crate) async fn unavailable_reason(policy: &HidForwardPolicy) -> Option<String> {
+/// Why this Pier forwards no device now, for the hello and the Deck: the
+/// administrator disabled USB passthrough (the shared reason), or
+/// usbip-win2 is missing, unsigned or not a release Arcen qualified.
+/// Written at Level 2 once per attachment.
+pub(crate) async fn unavailable_reason(
+    passthrough: arcen_session::pier_config::UsbPassthroughPolicy,
+) -> Option<String> {
     use arcen_observability::usb_forward;
     use arcen_usb_bridge::forward_trace::ForwardSide;
-    let reason = if policy.enabled() {
-        client::qualify()
+    let reason = match passthrough.disabled_reason() {
+        Some(reason) => Some(reason.to_owned()),
+        None => client::qualify()
             .await
             .err()
-            .map(|unavailable| unavailable.to_string())
-    } else {
-        Some(arcen_usb_bridge::ForwardRefusal::Disabled.to_string())
+            .map(|unavailable| unavailable.to_string()),
     };
     usb_forward::session(
         ForwardSide::Pier,

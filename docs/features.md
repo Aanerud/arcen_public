@@ -114,7 +114,7 @@ at start (`capture.provider`, see [How Wayland support works](platforms/linux-wa
 | **Monitors** | One to four, one stream each; NVIDIA heads discovered at start. A joined console takes the Deck's layout while it is attached and gets its own back afterwards; a headless host needs `install-arcen-pier --console-outputs N` | One to four Mutter virtual outputs, Remote UI scale, Windowed resize; Speed, Grading and HDR on one output only |
 | **Cursor** | The Mac's own cursor drawing the host's cursor images (XFixes) | The Mac's own cursor drawing the host's cursor images, where qualification proves Mutter's cursor metadata; never a second cursor in the video |
 | **Pen (Tablet support)** | Virtual tablet: pressure, tilt, eraser, barrel buttons | Native desktop: a real pen with pressure and tilt in Wayland and Xwayland applications. Headless desktop: acts as a mouse until GNOME's EIS offers a stylus |
-| **Native tablet (USB bridged)** | Administrator opt-in (`usb.native_tablet = "enabled"`, or `install-arcen-pier --native-tablet`), on a LAN, through the distribution's in-tree USB/IP `vhci-hcd` (Rocky/RHEL: `kernel-modules-internal`, installed by the installer only when Native tablet is enabled). The tablet reaches only your desktop, never the login screen, and joins an X11 desktop on the first connection ([ADR 0021](adr/0021-bridged-usb-devices-on-their-own-seat.md)). The dot follows the pen's own evdev reports (a tablet remapped in X falls back to the X pointer); application ink follows xf86-input-wacom's smoothed X pointer | Native-seat desktops only (same opt-in and controller): the tablet joins the desktop's own seat and the Deck's pen dot follows the pen's own evdev reports. GNOME squares stylus pressure (raise the curve in Settings); a tablet remapped in GNOME Settings offsets the Deck's cursor; no cursor positions with several outputs. Headless desktops refuse it |
+| **Native tablet (USB bridged)** | On unless the administrator disabled USB passthrough (`usb.passthrough = "disabled"`, or `install-arcen-pier --no-usb-passthrough`), on a LAN, through the distribution's in-tree USB/IP `vhci-hcd` (Rocky/RHEL: `kernel-modules-internal`, installed by the installer with `--usb-passthrough`). The tablet reaches only your desktop, never the login screen, and joins an X11 desktop on the first connection ([ADR 0021](adr/0021-bridged-usb-devices-on-their-own-seat.md)). The dot follows the pen's own evdev reports (a tablet remapped in X falls back to the X pointer); application ink follows xf86-input-wacom's smoothed X pointer | Native-seat desktops only (same switch and controller): the tablet joins the desktop's own seat and the Deck's pen dot follows the pen's own evdev reports. GNOME squares stylus pressure (raise the curve in Settings); a tablet remapped in GNOME Settings offsets the Deck's cursor; no cursor positions with several outputs. Headless desktops refuse it |
 | **Keyboard** | Keys, plus typed text (input method, Characters mode, Paste as Keystrokes): by key where the session's layout has the character, any other character through a briefly borrowed unused key | Keys, plus typed text the session's keymap proves it can type, by key with Shift and AltGr; other characters (and, with several differing layouts, those they disagree on) are refused and counted until GNOME offers `ei_text` |
 | **Clipboard** | Both ways, text and PNG | Same, same policy |
 | **Audio and microphone** | An Arcen sink in the user's audio server; every other sink muted for the session | A private PipeWire graph per session with no speaker in it; native PipeWire and PulseAudio applications both heard |
@@ -184,12 +184,12 @@ close, not claimed bit-exact; bit-exact still frames are the job of lossless
 refinement ([ADR 0016](adr/0016-lossless-refinement.md), proposed). See
 the [colour check guide](operations/colour-check.md).
 
-**Linux hosts offer Native tablet when the administrator enables it** (`usb.native_tablet = "enabled"` in `pier.json`, or
-`install-arcen-pier --native-tablet`; every Linux Pier build carries it). It
+**Linux hosts offer Native tablet unless the administrator disabled USB passthrough** (`usb.passthrough = "disabled"` in `pier.json`, or
+`install-arcen-pier --no-usb-passthrough`; every Linux Pier build carries it). It
 presents the tablet on the distribution's own, signed USB/IP `vhci-hcd`, so
 the host's own driver claims it; on Rocky Linux and RHEL
-it ships in `kernel-modules-internal`, which the installer installs only when
-Native tablet is enabled, see [ADR 0020](adr/0020-linux-native-tablet-in-tree-vhci-hcd.md)
+it ships in `kernel-modules-internal`, which the installer installs when
+USB passthrough is enabled explicitly (`--usb-passthrough`), see [ADR 0020](adr/0020-linux-native-tablet-in-tree-vhci-hcd.md)
 and the security model in [ADR 0021](adr/0021-bridged-usb-devices-on-their-own-seat.md).
 **macOS hosts offer it, for any tablet with pressure**: the Deck captures
 the tablet with Apple's IOUSBHost, and a macOS Pier signed with

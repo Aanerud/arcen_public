@@ -556,7 +556,7 @@ impl std::fmt::Display for LaneTerminal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Disabled(role) => write!(formatter, "{role} lane disabled"),
-            Self::Ended(reason) => write!(formatter, "lane attachment ended: {}", reason.token()),
+            Self::Ended(reason) => write!(formatter, "lane attachment ended: {reason}"),
             Self::ConnectionLost(Some(mismatch)) => write!(formatter, "{mismatch}"),
             Self::ConnectionLost(None) => formatter.write_str("QUIC connection lost"),
             Self::Finished => formatter.write_str("lane finished"),
@@ -625,7 +625,7 @@ impl LocalLaneWriter {
                 };
                 match follow_lane_exit(lanes, &exit).await {
                     LaneRecoveryStep::Reopened { lane, .. } => lane,
-                    step => return Err(terminal_of(lanes, role, &step)),
+                    step => return Err(lane_terminal(lanes, role, &step)),
                 }
             }
             Err(LaneOpenFailure::Registry(_)) => {
@@ -734,7 +734,7 @@ impl LocalLaneWriter {
                 self.sender = Self::split_sender(lane, self.bounds, self.role)?;
                 Ok(LaneWriteOutcome::Reopened { request_keyframe })
             }
-            step => Err(terminal_of(&self.lanes, self.role, &step)),
+            step => Err(lane_terminal(&self.lanes, self.role, &step)),
         }
     }
 
@@ -779,10 +779,24 @@ async fn follow_role_exit(
     follow_lane_exit(lanes, exit).await
 }
 
-fn terminal_of(lanes: &LaneConnection, role: LaneRole, step: &LaneRecoveryStep) -> LaneTerminal {
+/// Why `role` stops after `step`: every lane owner's terminal, on both
+/// endpoints. A lost connection without a transport mismatch names how it
+/// ended ([`LaneConnection::close_cause`]).
+#[must_use]
+pub fn lane_terminal(
+    lanes: &LaneConnection,
+    role: LaneRole,
+    step: &LaneRecoveryStep,
+) -> LaneTerminal {
     match *step {
         LaneRecoveryStep::Disabled(role) => LaneTerminal::Disabled(role),
         LaneRecoveryStep::Ended(reason) => LaneTerminal::Ended(reason),
+        // A lost connection names its cause, as the attachment's end does.
+        LaneRecoveryStep::ConnectionLost(None) => lanes
+            .close_cause()
+            .map_or(LaneTerminal::ConnectionLost(None), |end| {
+                LaneTerminal::Ended(LaneEndReason::ConnectionEnded(end))
+            }),
         LaneRecoveryStep::ConnectionLost(mismatch) => LaneTerminal::ConnectionLost(mismatch),
         LaneRecoveryStep::Finished => LaneTerminal::Finished,
         LaneRecoveryStep::Reopened { .. }
@@ -931,7 +945,7 @@ impl PeerLaneReader {
                 Ok(())
             }
             LaneRecoveryStep::Superseded => Ok(()),
-            step => Err(terminal_of(&self.lanes, self.role, &step)),
+            step => Err(lane_terminal(&self.lanes, self.role, &step)),
         }
     }
 

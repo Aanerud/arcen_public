@@ -92,7 +92,7 @@ pub use lane_runtime::{
     LaneConnection, LaneDropCounts, LaneDuplex, LaneExit, LaneOpenFailure, LaneQueueBounds,
     LaneReceiver, LaneRoleStatus, LaneRuntimeConfig, LaneSendError, LaneSender, LaneStatusSnapshot,
     LaneTelemetrySink, LaneWaitError, MAX_CONCURRENT_PREFACE_READS, ObservabilityLaneSink,
-    classify_peer_close,
+    classify_peer_close, connection_end,
 };
 pub use liveness::{
     IncumbentAttachment, IncumbentOutcome, IncumbentRegistration, PEER_SILENT_CLOSE_CODE,
@@ -123,7 +123,7 @@ pub use session_lanes::{
     SESSION_CONTROL_LINGER, SESSION_LINGER_CAPACITY, SESSION_LINGER_DISCARD_BYTES, SessionLane,
     SessionLaneReader, SessionLaneSetupError, SessionLaneSocket, accept_attachment,
     accept_session_lanes, closed_in_order, connect_session_lanes, control_lane_end,
-    follow_lane_exit, grant_attachment, next_attachment_generation, preauth_end,
+    follow_lane_exit, grant_attachment, lane_terminal, next_attachment_generation, preauth_end,
     session_record_bytes,
 };
 #[cfg(feature = "session-message")]

@@ -2545,6 +2545,7 @@ mod tests {
             },
             original_edid: None,
             intended_edid_sha256: "0".repeat(64),
+            empty_baseline: None,
         }];
         let encoded = serde_json::to_vec(&value).unwrap();
         let decoded: DisplayRecoveryJournal = serde_json::from_slice(&encoded).unwrap();
@@ -2634,6 +2635,7 @@ mod tests {
             },
             original_edid: None,
             intended_edid_sha256: "0".repeat(64),
+            empty_baseline: None,
         }];
         value.advanced_color = vec![advanced_color_entry()];
 

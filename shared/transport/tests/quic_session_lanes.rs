@@ -386,6 +386,40 @@ async fn audio_is_disabled_visibly_after_its_recovery_budget() {
     assert!(session.pier.check_send(LaneRole::AudioOutput).is_err());
 }
 
+/// The relay reads a lane through a `PeerLaneReader`: a lane that is open
+/// when the connection ends reports how it ended, not only that it was lost.
+#[tokio::test]
+async fn an_open_lane_names_how_its_connection_ended() {
+    use arcen_transport::lanes::{ConnectionEnd, LaneEndReason};
+    use arcen_transport::quic::{LaneTerminal, PeerLaneEvent, PeerLaneReader};
+
+    let mut session = session().await;
+    attach(&mut session).await;
+    let _deck_input = timed(session.deck.open_lane(LaneRole::InputCursor))
+        .await
+        .unwrap();
+    let mut pier_input = PeerLaneReader::new(&session.pier, LaneRole::InputCursor);
+    assert!(matches!(
+        timed(pier_input.next()).await,
+        Ok(PeerLaneEvent::Opened { .. })
+    ));
+    session
+        .deck
+        .connection()
+        .close(quinn::VarInt::from_u32(7), b"deck closed");
+    let terminal = timed(pier_input.next()).await.unwrap_err();
+    assert_eq!(
+        terminal,
+        LaneTerminal::Ended(LaneEndReason::ConnectionEnded(ConnectionEnd::PeerClosed {
+            code: 7
+        }))
+    );
+    assert_eq!(
+        terminal.to_string(),
+        "lane attachment ended: peer_closed(7)"
+    );
+}
+
 #[tokio::test]
 async fn a_lane_deck_reaching_a_pre_lane_pier_reports_the_mismatch() {
     let endpoints = endpoints(false, true);

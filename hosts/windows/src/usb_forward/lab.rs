@@ -183,7 +183,7 @@ struct Tally {
 pub(crate) async fn run(seconds: u64) -> Result<(), String> {
     let policy = arcen_usb_bridge::HidForwardPolicy::default();
     let plan = ForwardPlan {
-        unavailable: super::unavailable_reason(&policy).await,
+        unavailable: super::unavailable_reason(Default::default()).await,
         policy,
         records: true,
         deck_forwards: true,
@@ -293,7 +293,7 @@ fn lab_message() -> UsbHardDeviceMsg {
 /// The session could not be read.
 pub(crate) async fn race(runs: u32) -> Result<(), String> {
     let policy = arcen_usb_bridge::HidForwardPolicy::default();
-    let unavailable = super::unavailable_reason(&policy).await;
+    let unavailable = super::unavailable_reason(Default::default()).await;
     println!(
         "usbip-win2: {}",
         unavailable.as_deref().unwrap_or("qualified")

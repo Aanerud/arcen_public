@@ -70,6 +70,13 @@ impl Transaction {
         work()
     }
 
+    /// A guard of its own on this transaction's hold, for a worker that
+    /// must keep the authority until it has finished, however long its
+    /// caller waits for it (#968). `None` when the hold is already gone.
+    pub(crate) fn guard(&self) -> Option<DisplayAuthority> {
+        self.join()
+    }
+
     /// A guard on this transaction's hold, while one of its guards is.
     fn join(&self) -> Option<DisplayAuthority> {
         self.0
