@@ -140,14 +140,10 @@ pub struct AgentConfig {
     /// as in `pier.json`.
     #[serde(default = "default_lossless_refinement")]
     lossless_refinement: bool,
-    /// `usb.hid_devices` as the service resolved it; the agent cannot read
-    /// `pier.json`. Absent (an older service): on.
+    /// `usb.passthrough` as the service resolved it; the agent cannot read
+    /// `pier.json`. Absent (an older service): enabled.
     #[serde(default)]
-    hid_forward: arcen_usb_bridge::HidForwardPolicy,
-    /// `usb.native_tablet` as written; absent (or an older service): the
-    /// Windows default, on where the session has a Windows Ink pen device.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    native_tablet: Option<arcen_session::pier_config::NativeTabletSetting>,
+    usb_passthrough: arcen_session::pier_config::UsbPassthroughPolicy,
 }
 
 const fn media_foundation_hardware_default() -> bool {
@@ -224,8 +220,7 @@ impl AgentConfig {
             desk_privacy_required: config.desk_privacy.required(),
             iddcx: config.iddcx.clone(),
             multi_monitor: config.multi_monitor.clone(),
-            hid_forward: config.hid_forward.clone(),
-            native_tablet: config.native_tablet,
+            usb_passthrough: config.usb_passthrough.policy,
         }
     }
 
@@ -365,8 +360,11 @@ impl AgentConfig {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
-            hid_forward: self.hid_forward,
-            native_tablet: self.native_tablet,
+            usb_passthrough: arcen_session::pier_config::ResolvedUsbPassthrough {
+                policy: self.usb_passthrough,
+                // Logged once by the service, at start.
+                warnings: Vec::new(),
+            },
         };
         config.apply_software_h264_backend(encoder)?;
         Ok(config)
@@ -4036,8 +4034,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         let decoded: AgentConfig =
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
@@ -5344,8 +5341,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         assert!(config.into_host().is_err());
     }
@@ -5387,8 +5383,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         assert!(config.into_host().is_err());
     }
@@ -5430,8 +5425,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         assert_eq!(
             software.into_host().unwrap().encoder,
@@ -5479,8 +5473,7 @@ mod tests {
             desk_privacy_required: false,
             iddcx: crate::config::WindowsIddCxConfig::default(),
             multi_monitor: crate::config::WindowsMultiMonitorConfig::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         let mode = |config: AgentConfig| {
             let decoded: AgentConfig =

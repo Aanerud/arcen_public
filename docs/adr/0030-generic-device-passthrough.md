@@ -11,6 +11,18 @@ forwarding through usbip-win2; the macOS Pier and both Decks' USB
 components are the remaining work. The design is
 [`device-passthrough.md`](../architecture/device-passthrough.md).
 
+**Amended 2026-12-11 (decision 7, #963):** the maintainers decided that one
+Pier setting, `usb.passthrough` (on by default on every Pier), turns all USB
+passthrough off when `"disabled"`: Native tablet and every forwarded
+device. `usb.hid_devices` and its `allow`, `deny` and `max_devices` are
+retired: the key is still accepted so an upgraded configuration loads
+(`enabled: false` turns passthrough off; an `allow`, `deny` or
+`max_devices` restriction, which the one switch cannot express, also holds
+passthrough off until the administrator writes `usb.passthrough =
+"enabled"`, so an upgrade never forwards a device the old policy refused;
+each with a warning), and the shared classifier is the only filter on what can be
+forwarded. The bound on devices at once stays 16 (`MAX_HID_FORWARD_DEVICES`).
+
 **Amended 2026-11-29 (decision 5):** the Windows Pier installer installs
 usbip-win2 itself, on by default, so a Windows Pier needs nothing else
 installed for forwarding: the unmodified upstream release, pinned by
@@ -142,9 +154,9 @@ Facts gathered (detail and sources in the design, §4 and §5):
 7. **On by default, with no device limit.** There is one capability flag,
    `usb_hid_forward_v1`, in both hellos. It is additive; a Deck sends a
    non-tablet device only to a Pier that advertised it. Forwarding needs no
-   setting on the Pier: absent `usb.hid_devices`, a Pier forwards every
-   device the classifier admits and its route publishes, and an
-   administrator can turn it off or deny devices there. A Windows Pier's one
+   setting on the Pier: unless `usb.passthrough` is `"disabled"` (amended
+   2026-12-11; was `usb.hid_devices`, which could also deny devices), a Pier
+   forwards every device the classifier admits and its route publishes. A Windows Pier's one
    prerequisite stays usbip-win2 (decision 5), which its installer adds,
    because Windows has no USB/IP client of its own. Several devices go to
    the host at once; any resource cap is a generous safety bound, not a

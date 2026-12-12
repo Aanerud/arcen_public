@@ -37,7 +37,7 @@ pub struct PierConfig<P> {
     /// Linux headless Wayland desktop policy.
     #[serde(default)]
     pub wayland: WaylandConfig,
-    /// Physical USB devices bridged from a Deck (Native tablet).
+    /// USB passthrough from a Deck: Native tablet and HID devices.
     #[serde(default)]
     pub usb: UsbConfig,
     /// What the desk shows and accepts while a Deck is attached.
@@ -90,131 +90,367 @@ impl PrivacyConfig {
     }
 }
 
-/// USB bridging policy (`usb`).
+/// USB passthrough policy (`usb`).
+///
+/// `usb.passthrough` is the one administrator switch: `"enabled"` (the
+/// default when absent, on every Pier) or `"disabled"`, which turns off all
+/// USB forwarding on the Pier: Native tablet and every forwarded HID device.
+/// Which devices can be forwarded is never configured: the shared classifier
+/// ([`arcen_usb_bridge::classify_claimed_device`]) is the only filter.
+/// Resolve with [`Self::passthrough`].
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UsbConfig {
-    /// `enabled`: the Pier offers Native tablet — a Deck's physical pen
-    /// tablet brought into the desktop — where the platform supports it
-    /// (ADR 0020, ADR 0021, ADR 0022, ADR 0023). `disabled`: never offered,
-    /// on every Pier. Absent: the Pier's own [`NativeTabletDefault`] (off on
-    /// Linux, which attaches a Deck-supplied USB device to the host kernel;
-    /// on where capable on Windows and macOS, which read the pen themselves).
-    pub native_tablet: Option<NativeTabletSetting>,
-    /// Device forwarding: which of a Deck's HID devices (colour panels, game
-    /// controllers, 3D mice, button boxes) the bridge carries beside a pen
-    /// tablet (ADR 0030). Absent: **on**, for every device the shared
-    /// classifier admits, with nothing to set up. Present:
-    /// `{"enabled": bool, "allow": [...], "deny": [...], "max_devices": n}`,
-    /// every key optional: `enabled: false` turns forwarding off; `allow`,
-    /// when written, forwards only what it names; an entry is a class
-    /// (`game_controller`, `multi_axis`, `consumer`, `vendor`), `vvvv:pppp`
-    /// or `vvvv:*`; `deny` wins; `max_devices` (default and ceiling 16, a
-    /// resource bound) bounds the devices attached at once. Keyboards, mice
-    /// and pens are never forwarded, whatever the lists say: they reach the
-    /// host through Arcen's own input. A malformed value fails configuration
-    /// loading. See [`arcen_usb_bridge::HidForwardPolicy`] and
-    /// [`Self::hid_forward_policy`].
-    pub hid_devices: Option<arcen_usb_bridge::HidForwardPolicy>,
+    /// `usb.passthrough`; absent: enabled.
+    pub passthrough: Option<UsbPassthroughSetting>,
+    /// Deprecated `usb.native_tablet` (0.24): still accepted so an upgraded
+    /// Pier parses its configuration; `"disabled"` turns passthrough off,
+    /// `"enabled"` has no effect. Read only through [`Self::passthrough`].
+    pub native_tablet: Option<UsbPassthroughSetting>,
+    /// Deprecated `usb.hid_devices` (0.24): `enabled: false` turns
+    /// passthrough off, and so does an `allow`, `deny` or `max_devices`
+    /// restriction `usb.passthrough` cannot express, unless
+    /// `usb.passthrough` is written. Read only through [`Self::passthrough`].
+    pub hid_devices: Option<DeprecatedHidDevices>,
 }
 
-impl UsbConfig {
-    /// The effective device-forwarding policy: `usb.hid_devices` as
-    /// written, or forwarding on when it is absent.
-    #[must_use]
-    pub fn hid_forward_policy(&self) -> arcen_usb_bridge::HidForwardPolicy {
-        arcen_usb_bridge::HidForwardPolicy::resolve(self.hid_devices.as_ref())
+/// The deprecated `usb.hid_devices` section, accepted for upgrades:
+/// `enabled`, and whether a restriction is written (its values are not
+/// read).
+/// A restriction key counts as written whatever its value, `null`
+/// included: a written restriction holds passthrough off.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeprecatedHidDevices {
+    pub enabled: Option<bool>,
+    #[serde(deserialize_with = "written")]
+    allow: bool,
+    #[serde(deserialize_with = "written")]
+    deny: bool,
+    #[serde(deserialize_with = "written")]
+    max_devices: bool,
+}
+
+/// `true` for any value, `null` included; an absent key keeps the default.
+fn written<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    UniqueKeys::deserialize(deserializer).map(|_| true)
+}
+
+/// Any value, read and discarded, refused when an object in it, at any
+/// depth, writes a key twice: a reader that kept the last value would see
+/// a document other than the one the Pier refuses.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = UniqueKeys;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any value without a key written twice")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_unit<E>(self) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_none<E>(self) -> Result<UniqueKeys, E> {
+                Ok(UniqueKeys)
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<UniqueKeys, D::Error> {
+                UniqueKeys::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<UniqueKeys, A::Error> {
+                while seq.next_element::<UniqueKeys>()?.is_some() {}
+                Ok(UniqueKeys)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<UniqueKeys, A::Error> {
+                let mut keys = std::collections::BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !keys.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!(
+                            "the key `{key}` is written twice"
+                        )));
+                    }
+                    map.next_value::<UniqueKeys>()?;
+                }
+                Ok(UniqueKeys)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
     }
 }
 
-/// The administrator's Native tablet choice.
+impl DeprecatedHidDevices {
+    /// The restrictions written (`allow`, `deny`, `max_devices`), which
+    /// `usb.passthrough` cannot express.
+    #[must_use]
+    pub fn restrictions(&self) -> Vec<&'static str> {
+        [
+            ("allow", self.allow),
+            ("deny", self.deny),
+            ("max_devices", self.max_devices),
+        ]
+        .into_iter()
+        .filter_map(|(key, written)| written.then_some(key))
+        .collect()
+    }
+}
+
+/// The administrator's USB passthrough choice (`usb.passthrough`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum NativeTabletSetting {
+pub enum UsbPassthroughSetting {
     Enabled,
     Disabled,
 }
 
-/// Where the effective Native tablet decision came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeTabletSource {
-    /// `usb.native_tablet` in the Pier configuration.
-    Config,
-    /// Not configured: the Pier's [`NativeTabletDefault`].
+/// Where the effective USB passthrough decision came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsbPassthroughSource {
+    /// Nothing configured: enabled, on every Pier.
+    #[default]
     Default,
+    /// `usb.passthrough` in the Pier configuration.
+    Config,
+    /// A deprecated key (`usb.native_tablet = "disabled"` or
+    /// `usb.hid_devices.enabled = false`) turned it off.
+    DeprecatedKey,
 }
 
-/// What a Pier does about Native tablet when `usb.native_tablet` is absent.
-/// The default is the only per-Pier difference (recorded in the
-/// earned-differences ledger); an explicit setting means the same on every
-/// Pier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeTabletDefault {
-    /// Off until the administrator enables it: the Linux Pier, whose host
-    /// driver route attaches a Deck-supplied USB device to the host kernel
-    /// (ADR 0020).
-    Off,
-    /// On wherever the Pier can provide it: the Windows and macOS Piers,
-    /// which read the bridged pen themselves and attach no USB device to the
-    /// kernel (ADR 0022, ADR 0023).
-    OnWhenCapable,
-}
+/// The reason a Deck is given, for Native tablet and for HID device
+/// forwarding alike, when an administrator turned USB passthrough off.
+pub const USB_PASSTHROUGH_DISABLED_REASON: &str = "USB passthrough is disabled on this host by \
+     its administrator (usb.passthrough is \"disabled\" in the Pier configuration)";
 
-/// The effective Native tablet decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NativeTabletPolicy {
-    /// The administrator permits Native tablet; whether this host can
-    /// provide it is a separate fact ([`Self::offer`]).
+/// The effective USB passthrough decision, the same on every Pier. Whether
+/// a host can provide Native tablet or device forwarding is a separate
+/// fact ([`Self::offer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct UsbPassthroughPolicy {
     pub enabled: bool,
-    pub source: NativeTabletSource,
+    pub source: UsbPassthroughSource,
 }
 
-impl NativeTabletPolicy {
-    /// Resolves `usb.native_tablet` against the Pier's `default`: the
-    /// configuration is the only switch (the 0.18 `ARCEN_USB_HARD_LAB=1`
-    /// environment is gone since 0.19.0).
-    #[must_use]
-    pub const fn resolve(
-        setting: Option<NativeTabletSetting>,
-        default: NativeTabletDefault,
-    ) -> Self {
-        match setting {
-            Some(setting) => Self {
-                enabled: matches!(setting, NativeTabletSetting::Enabled),
-                source: NativeTabletSource::Config,
-            },
-            None => Self {
-                enabled: matches!(default, NativeTabletDefault::OnWhenCapable),
-                source: NativeTabletSource::Default,
-            },
+impl Default for UsbPassthroughPolicy {
+    /// Enabled: no `usb` configuration.
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            source: UsbPassthroughSource::Default,
         }
     }
+}
 
-    /// Why Native tablet is off, in words shown to a Deck user and to the
-    /// administrator; `None` when it is on.
-    #[must_use]
-    pub fn disabled_reason(self) -> Option<&'static str> {
-        match (self.enabled, self.source) {
-            (true, _) => None,
-            (false, NativeTabletSource::Config) => Some(
-                "Native tablet is disabled on this host (usb.native_tablet is \"disabled\" in \
-                 the Pier configuration)",
-            ),
-            (false, _) => Some(
-                "Native tablet is not enabled on this host; an administrator enables it with \
-                 usb.native_tablet = \"enabled\" in the Pier configuration",
-            ),
-        }
-    }
+/// The resolved policy and the warnings a Pier logs once at start (each
+/// deprecated key present, a conflict between keys).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedUsbPassthrough {
+    pub policy: UsbPassthroughPolicy,
+    pub warnings: Vec<String>,
+}
 
-    /// What a Pier offers: the administrator's refusal when Native tablet
-    /// is off, otherwise whether this host can provide it (`capability`,
-    /// with its own reason). Every Pier advertises and negotiates exactly
-    /// this, so an administrator's `disabled` wins over any capability.
+impl UsbConfig {
+    /// The `usb` section of a whole Pier configuration document, read from
+    /// the document's own deserializer (for JSON, over its bytes) the way a
+    /// Pier reads it: typed, and a key written twice anywhere in the
+    /// document is refused, as the Pier refuses it, not resolved to its last
+    /// value. Other sections are otherwise not checked (their types are the
+    /// Pier's). Absent: the default.
     ///
     /// # Errors
     ///
-    /// The reason Native tablet is not offered, in words a Deck shows its
+    /// The document is not a map, or its `usb` section would make a Pier
+    /// refuse the configuration.
+    pub fn from_document<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        struct Document;
+        impl<'de> serde::de::Visitor<'de> for Document {
+            type Value = UsbConfig;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Pier configuration object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<UsbConfig, A::Error> {
+                let mut usb = None;
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "usb" {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "the key `{key}` is written twice"
+                            )));
+                        }
+                        map.next_value::<UniqueKeys>()?;
+                    } else if usb.is_some() {
+                        return Err(serde::de::Error::duplicate_field("usb"));
+                    } else {
+                        usb = Some(map.next_value::<UsbConfig>()?);
+                    }
+                }
+                Ok(usb.unwrap_or_default())
+            }
+        }
+        deserializer.deserialize_map(Document)
+    }
+
+    /// Resolves `usb.passthrough` and the deprecated keys once, for every
+    /// Pier: `usb.passthrough` wins when written; otherwise a deprecated
+    /// `usb.native_tablet = "disabled"` or `usb.hid_devices.enabled = false`
+    /// turns passthrough off, and so does a `usb.hid_devices` `allow`,
+    /// `deny` or `max_devices` restriction, because the one switch cannot
+    /// express it and an upgrade must never forward a device the
+    /// administrator restricted; otherwise it is enabled. Each deprecated
+    /// key present gives one warning naming `usb.passthrough`, and a
+    /// deprecated key whose `enabled` value disagrees with `usb.passthrough`
+    /// one more.
+    #[must_use]
+    pub fn passthrough(&self) -> ResolvedUsbPassthrough {
+        let mut warnings = Vec::new();
+        // What each deprecated key says: `Some(false)` turns passthrough
+        // off; `Some(true)` has no effect but can conflict.
+        let mut deprecated: Vec<(&str, Option<bool>)> = Vec::new();
+        // Restrictions the one switch cannot express hold passthrough off
+        // unless `usb.passthrough` is written.
+        let mut restricted = false;
+        if let Some(setting) = self.native_tablet {
+            let value = match setting {
+                UsbPassthroughSetting::Enabled => "enabled",
+                UsbPassthroughSetting::Disabled => "disabled",
+            };
+            warnings.push(format!(
+                "usb.native_tablet is deprecated: use usb.passthrough (\"enabled\" or \
+                 \"disabled\") instead; usb.native_tablet = \"{value}\" is read as {}",
+                if setting == UsbPassthroughSetting::Disabled {
+                    "usb.passthrough = \"disabled\""
+                } else {
+                    "no setting"
+                }
+            ));
+            deprecated.push((
+                "usb.native_tablet",
+                Some(setting == UsbPassthroughSetting::Enabled),
+            ));
+        }
+        if let Some(section) = self.hid_devices {
+            let restrictions = section.restrictions();
+            let off = section.enabled == Some(false);
+            let held = !off && !restrictions.is_empty() && self.passthrough.is_none();
+            restricted |= held;
+            warnings.push(format!(
+                "usb.hid_devices is deprecated: use usb.passthrough (\"enabled\" or \
+                 \"disabled\") instead; usb.hid_devices is read as {}{}",
+                if off || held {
+                    "usb.passthrough = \"disabled\""
+                } else {
+                    "no setting"
+                },
+                match (restrictions.is_empty(), held) {
+                    (true, _) => String::new(),
+                    (false, true) => format!(
+                        "; USB passthrough stays off because its {} restricted which devices \
+                         are forwarded, which usb.passthrough cannot express; to accept \
+                         forwarding every device the shared classifier admits (at most {}), \
+                         set usb.passthrough = \"enabled\"",
+                        restrictions.join(", "),
+                        arcen_usb_bridge::MAX_HID_FORWARD_DEVICES
+                    ),
+                    (false, false) => format!(
+                        "; its {} no longer apply (the shared classifier decides which devices \
+                         can be forwarded)",
+                        restrictions.join(", ")
+                    ),
+                }
+            ));
+            deprecated.push(("usb.hid_devices", section.enabled));
+        }
+        let policy = if let Some(setting) = self.passthrough {
+            let enabled = setting == UsbPassthroughSetting::Enabled;
+            for (key, asks) in &deprecated {
+                if asks.is_some_and(|asks| asks != enabled) {
+                    warnings.push(format!(
+                        "{key} conflicts with usb.passthrough = \"{}\"; usb.passthrough wins",
+                        if enabled { "enabled" } else { "disabled" }
+                    ));
+                }
+            }
+            UsbPassthroughPolicy {
+                enabled,
+                source: UsbPassthroughSource::Config,
+            }
+        } else if restricted || deprecated.iter().any(|(_, asks)| *asks == Some(false)) {
+            UsbPassthroughPolicy {
+                enabled: false,
+                source: UsbPassthroughSource::DeprecatedKey,
+            }
+        } else {
+            UsbPassthroughPolicy::default()
+        };
+        ResolvedUsbPassthrough { policy, warnings }
+    }
+}
+
+impl UsbPassthroughPolicy {
+    /// Why USB passthrough is off ([`USB_PASSTHROUGH_DISABLED_REASON`]),
+    /// in words shown to a Deck user for Native tablet and for HID device
+    /// forwarding alike; `None` when it is on.
+    #[must_use]
+    pub const fn disabled_reason(self) -> Option<&'static str> {
+        if self.enabled {
+            None
+        } else {
+            Some(USB_PASSTHROUGH_DISABLED_REASON)
+        }
+    }
+
+    /// What a Pier offers: the administrator's refusal when passthrough is
+    /// off, otherwise whether this host can provide the capability
+    /// (`capability`, with its own reason). Every Pier advertises and
+    /// negotiates exactly this for Native tablet and for device forwarding,
+    /// so an administrator's `disabled` wins over any capability.
+    ///
+    /// # Errors
+    ///
+    /// The reason the capability is not offered, in words a Deck shows its
     /// user.
     pub fn offer(self, capability: Result<(), String>) -> Result<(), String> {
         match self.disabled_reason() {
@@ -223,19 +459,80 @@ impl NativeTabletPolicy {
         }
     }
 
-    /// The warning a Pier logs when the administrator explicitly enabled
-    /// Native tablet and this host cannot provide it (`capability` holds
-    /// the reason); `None` otherwise, so an explicit setting is never
-    /// silently without effect.
+    /// The warning a Pier logs when the administrator explicitly wrote
+    /// `usb.passthrough = "enabled"` and this host cannot provide `what`
+    /// (`capability` holds the reason); `None` otherwise, so an explicit
+    /// setting is never silently without effect.
     #[must_use]
-    pub fn unprovidable_warning(self, capability: &Result<(), String>) -> Option<String> {
+    pub fn unprovidable_warning(
+        self,
+        what: &str,
+        capability: &Result<(), String>,
+    ) -> Option<String> {
         match (self.enabled, self.source, capability) {
-            (true, NativeTabletSource::Config, Err(reason)) => Some(format!(
-                "usb.native_tablet is \"enabled\" but this Pier cannot provide Native tablet: \
-                 {reason}"
+            (true, UsbPassthroughSource::Config, Err(reason)) => Some(format!(
+                "usb.passthrough is \"enabled\" but this Pier cannot provide {what}: {reason}"
             )),
             _ => None,
         }
+    }
+
+    /// The device-forwarding policy the shared admission applies: every
+    /// device the classifier admits, up to
+    /// [`arcen_usb_bridge::MAX_HID_FORWARD_DEVICES`] at once, or none when
+    /// passthrough is off.
+    ///
+    /// # Panics
+    ///
+    /// Never: `{"enabled": false}` is a valid policy (pinned by this
+    /// module's tests).
+    #[must_use]
+    pub fn hid_forward_policy(self) -> arcen_usb_bridge::HidForwardPolicy {
+        use serde::de::value::{Error, MapDeserializer};
+        if self.enabled {
+            return arcen_usb_bridge::HidForwardPolicy::default();
+        }
+        // The policy's own parser builds `{"enabled": false}`: the
+        // forwarding policy keeps its one definition in `arcen-usb-bridge`.
+        let fields = MapDeserializer::<_, Error>::new(std::iter::once(("enabled", Off)));
+        arcen_usb_bridge::HidForwardPolicy::deserialize(fields).unwrap_or_else(|error| {
+            unreachable!("a forwarding policy that is only disabled is always valid: {error}")
+        })
+    }
+}
+
+/// `false` for an `Option<bool>` field, without a JSON parser.
+struct Off;
+
+impl<'de> serde::Deserializer<'de> for Off {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_bool(false)
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier
+        ignored_any
+    }
+}
+
+impl serde::de::IntoDeserializer<'_, serde::de::value::Error> for Off {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
     }
 }
 
@@ -964,180 +1261,313 @@ mod tests {
         assert!(muted_but_disabled.audio.local_playback.requires_mute());
     }
 
-    #[test]
-    fn device_forwarding_is_on_unless_an_administrator_turns_it_off() {
-        let parse = |usb: &str| {
-            serde_json::from_str::<PierConfig<TestPlatform>>(&format!(
-                r#"{{"usb":{usb},"audio":{{"enabled":false,"compressed":false}},
-                    "microphone_input":{{"enabled":false}},
-                    "platform":{{"name":"test"}}}}"#
-            ))
-        };
-        let absent = parse("{}").expect("empty usb").usb;
-        assert!(absent.hid_devices.is_none());
-        let policy = absent.hid_forward_policy();
-        assert!(policy.enabled());
-        assert_eq!(policy.allow(), None);
-        assert_eq!(
-            policy.max_devices(),
-            arcen_usb_bridge::MAX_HID_FORWARD_DEVICES
-        );
-        assert!(
-            !parse(r#"{"hid_devices":{"enabled":false}}"#)
-                .expect("off")
-                .usb
-                .hid_forward_policy()
-                .enabled()
-        );
-        let configured = parse(
-            r#"{"native_tablet":"enabled","hid_devices":{"allow":["1edb:da0f","054c:*",
-                "game_controller"],"deny":["vendor"],"max_devices":2}}"#,
-        )
-        .expect("a complete policy parses");
-        let policy = configured.usb.hid_forward_policy();
-        assert_eq!(policy.allow().map(<[_]>::len), Some(3));
-        assert_eq!(policy.deny().len(), 1);
-        assert_eq!(policy.max_devices(), 2);
-        assert_eq!(
-            configured.usb.native_tablet,
-            Some(NativeTabletSetting::Enabled)
-        );
-        for (usb, max) in [
-            (r#"{"hid_devices":{"allow":["vendor"]}}"#, 16),
-            (r#"{"hid_devices":{}}"#, 16),
-            (r#"{"hid_devices":{"deny":["vendor"],"max_devices":9}}"#, 9),
-        ] {
-            assert_eq!(
-                parse(usb)
-                    .expect(usb)
-                    .usb
-                    .hid_forward_policy()
-                    .max_devices(),
-                max,
-                "{usb}"
-            );
-        }
-        for bad in [
-            r#"{"hid_devices":{"allow":[]}}"#,
-            r#"{"hid_devices":{"allow":["keyboard"]}}"#,
-            r#"{"hid_devices":{"allow":["1edb-da0f"]}}"#,
-            r#"{"hid_devices":{"allow":["vendor"],"deny":["mouse"]}}"#,
-            r#"{"hid_devices":{"allow":["vendor"],"max_devices":0}}"#,
-            r#"{"hid_devices":{"allow":["vendor"],"max_devices":17}}"#,
-            r#"{"hid_devices":{"allow":["vendor"],"max_device":1}}"#,
-            r#"{"hid_devices":{"enabled":"no"}}"#,
-            r#"{"hid_devices":true}"#,
-            r#"{"hid_devices":{"allow":"vendor"}}"#,
-        ] {
-            assert!(parse(bad).is_err(), "{bad} must fail configuration loading");
-        }
+    fn usb(usb: &str) -> Result<UsbConfig, serde_json::Error> {
+        serde_json::from_str::<PierConfig<TestPlatform>>(&format!(
+            r#"{{"usb":{usb},"audio":{{"enabled":false,"compressed":false}},
+                "microphone_input":{{"enabled":false}},
+                "platform":{{"name":"test"}}}}"#
+        ))
+        .map(|config| config.usb)
+    }
+
+    fn resolved(text: &str) -> ResolvedUsbPassthrough {
+        usb(text).expect(text).passthrough()
     }
 
     #[test]
-    fn native_tablet_is_an_administrator_opt_in_that_outranks_the_old_variable() {
-        let parse = |usb: &str| {
-            serde_json::from_str::<PierConfig<TestPlatform>>(&format!(
-                r#"{{{usb}"audio":{{"enabled":false,"compressed":false}},
-                    "microphone_input":{{"enabled":false}},
-                    "platform":{{"name":"test"}}}}"#
-            ))
-        };
-        let absent = parse("").expect("a configuration without usb parses");
-        assert_eq!(absent.usb.native_tablet, None);
-        let enabled = parse(r#""usb":{"native_tablet":"enabled"},"#).expect("enabled");
-        assert_eq!(
-            enabled.usb.native_tablet,
-            Some(NativeTabletSetting::Enabled)
-        );
-        for typo in [
-            r#""usb":{"native_tablet":"on"},"#,
-            r#""usb":{"native_tablet":true},"#,
-            r#""usb":{"native_tablets":"enabled"},"#,
-        ] {
-            assert!(
-                parse(typo).is_err(),
-                "{typo} must fail configuration loading"
-            );
-        }
+    fn usb_passthrough_is_enabled_unless_the_administrator_disables_it() {
+        let absent = serde_json::from_str::<PierConfig<TestPlatform>>(
+            r#"{"audio":{"enabled":false,"compressed":false},
+                "microphone_input":{"enabled":false},"platform":{"name":"test"}}"#,
+        )
+        .expect("a configuration without usb parses")
+        .usb
+        .passthrough();
+        assert_eq!(absent, ResolvedUsbPassthrough::default());
+        assert_eq!(absent.policy, UsbPassthroughPolicy::default());
+        assert!(absent.policy.enabled);
+        assert_eq!(absent.policy.source, UsbPassthroughSource::Default);
+        assert_eq!(resolved("{}"), absent);
 
-        let off = |setting| NativeTabletPolicy::resolve(setting, NativeTabletDefault::Off);
+        let enabled = resolved(r#"{"passthrough":"enabled"}"#);
+        assert!(enabled.warnings.is_empty());
         assert_eq!(
-            off(None),
-            NativeTabletPolicy {
-                enabled: false,
-                source: NativeTabletSource::Default
+            enabled.policy,
+            UsbPassthroughPolicy {
+                enabled: true,
+                source: UsbPassthroughSource::Config
             }
         );
-        assert!(
-            off(None)
-                .disabled_reason()
-                .is_some_and(|reason| reason.contains("usb.native_tablet"))
+
+        let disabled = resolved(r#"{"passthrough":"disabled"}"#);
+        assert!(disabled.warnings.is_empty());
+        assert_eq!(
+            disabled.policy,
+            UsbPassthroughPolicy {
+                enabled: false,
+                source: UsbPassthroughSource::Config
+            }
         );
-        let disabled = off(Some(NativeTabletSetting::Disabled));
-        assert!(!disabled.enabled);
-        assert_eq!(disabled.source, NativeTabletSource::Config);
-        assert!(
-            disabled
-                .disabled_reason()
-                .is_some_and(|reason| reason.contains("\"disabled\""))
+        assert_eq!(
+            disabled.policy.disabled_reason(),
+            Some(USB_PASSTHROUGH_DISABLED_REASON)
         );
-        let on = off(Some(NativeTabletSetting::Enabled));
-        assert!(on.enabled);
-        assert_eq!(on.disabled_reason(), None);
+        assert!(USB_PASSTHROUGH_DISABLED_REASON.contains("usb.passthrough"));
+
+        for typo in [
+            r#"{"passthrough":"on"}"#,
+            r#"{"passthrough":true}"#,
+            r#"{"pass_through":"disabled"}"#,
+            r#"{"native_tablet":"on"}"#,
+            r#"{"hid_devices":{"enabled":"no"}}"#,
+            r#"{"hid_devices":true}"#,
+            r#"{"hid_devices":{"max_device":1}}"#,
+        ] {
+            assert!(usb(typo).is_err(), "{typo} must fail configuration loading");
+        }
     }
 
     #[test]
-    fn native_tablet_defaults_differ_per_pier_but_disabled_means_off_everywhere() {
+    fn disabled_usb_passthrough_turns_off_native_tablet_and_device_forwarding_alike() {
         let capable = || Ok::<(), String>(());
         let incapable = || Err::<(), String>("no pen device".to_owned());
-        for default in [NativeTabletDefault::Off, NativeTabletDefault::OnWhenCapable] {
-            let resolve = |setting| NativeTabletPolicy::resolve(setting, default);
-            let disabled = resolve(Some(NativeTabletSetting::Disabled));
-            assert_eq!(
-                disabled,
-                NativeTabletPolicy {
-                    enabled: false,
-                    source: NativeTabletSource::Config
-                },
-                "{default:?}"
-            );
-            let administrator = disabled.disabled_reason().expect("disabled has a reason");
-            assert_eq!(disabled.offer(capable()), Err(administrator.to_owned()));
-            assert_eq!(disabled.offer(incapable()), Err(administrator.to_owned()));
-            assert_eq!(disabled.unprovidable_warning(&incapable()), None);
+        let disabled = resolved(r#"{"passthrough":"disabled"}"#).policy;
+        let reason = USB_PASSTHROUGH_DISABLED_REASON.to_owned();
+        assert_eq!(disabled.offer(capable()), Err(reason.clone()));
+        assert_eq!(disabled.offer(incapable()), Err(reason));
+        assert_eq!(
+            disabled.unprovidable_warning("Native tablet", &incapable()),
+            None
+        );
+        let forwarding = disabled.hid_forward_policy();
+        assert!(!forwarding.enabled());
+        assert_eq!(forwarding.allow(), None);
+        assert!(forwarding.deny().is_empty());
 
-            let enabled = resolve(Some(NativeTabletSetting::Enabled));
-            assert!(enabled.enabled, "{default:?}");
-            assert_eq!(enabled.source, NativeTabletSource::Config);
-            assert_eq!(enabled.offer(capable()), Ok(()));
-            assert_eq!(enabled.offer(incapable()), incapable());
-            assert_eq!(enabled.unprovidable_warning(&capable()), None);
-            assert!(
-                enabled
-                    .unprovidable_warning(&incapable())
-                    .is_some_and(|warning| warning.contains("no pen device")
-                        && warning.contains("usb.native_tablet"))
+        for on in [
+            UsbPassthroughPolicy::default(),
+            resolved(r#"{"passthrough":"enabled"}"#).policy,
+        ] {
+            assert_eq!(on.disabled_reason(), None);
+            assert_eq!(on.offer(capable()), Ok(()));
+            assert_eq!(on.offer(incapable()), incapable());
+            assert_eq!(on.unprovidable_warning("Native tablet", &capable()), None);
+            assert_eq!(
+                on.hid_forward_policy(),
+                arcen_usb_bridge::HidForwardPolicy::default()
+            );
+            assert_eq!(
+                on.hid_forward_policy().max_devices(),
+                arcen_usb_bridge::MAX_HID_FORWARD_DEVICES
             );
         }
-
-        let linux = NativeTabletPolicy::resolve(None, NativeTabletDefault::Off);
-        assert!(!linux.enabled);
-        assert_eq!(linux.source, NativeTabletSource::Default);
+        // Explicitly enabled on a host that cannot provide it: a warning.
+        let explicit = resolved(r#"{"passthrough":"enabled"}"#).policy;
         assert!(
-            linux
-                .offer(capable())
-                .is_err_and(|reason| reason.contains("\"enabled\""))
+            explicit
+                .unprovidable_warning("Native tablet", &incapable())
+                .is_some_and(|warning| warning.contains("no pen device")
+                    && warning.contains("usb.passthrough")
+                    && warning.contains("Native tablet"))
         );
-        assert_eq!(linux.unprovidable_warning(&incapable()), None);
-
-        let windows_or_macos =
-            NativeTabletPolicy::resolve(None, NativeTabletDefault::OnWhenCapable);
-        assert!(windows_or_macos.enabled);
-        assert_eq!(windows_or_macos.source, NativeTabletSource::Default);
-        assert_eq!(windows_or_macos.offer(capable()), Ok(()));
-        assert_eq!(windows_or_macos.offer(incapable()), incapable());
         // Not configured: an incapable host is not the administrator's doing.
-        assert_eq!(windows_or_macos.unprovidable_warning(&incapable()), None);
+        assert_eq!(
+            UsbPassthroughPolicy::default().unprovidable_warning("Native tablet", &incapable()),
+            None
+        );
+    }
+
+    #[test]
+    fn deprecated_usb_keys_still_parse_map_to_usb_passthrough_and_warn() {
+        let off = UsbPassthroughPolicy {
+            enabled: false,
+            source: UsbPassthroughSource::DeprecatedKey,
+        };
+        for (text, policy) in [
+            (r#"{"native_tablet":"disabled"}"#, off),
+            (
+                r#"{"native_tablet":"enabled"}"#,
+                UsbPassthroughPolicy::default(),
+            ),
+            (r#"{"hid_devices":{"enabled":false}}"#, off),
+            (
+                r#"{"hid_devices":{"enabled":true}}"#,
+                UsbPassthroughPolicy::default(),
+            ),
+            (r#"{"hid_devices":{}}"#, UsbPassthroughPolicy::default()),
+            (
+                r#"{"native_tablet":"enabled","hid_devices":{"enabled":false}}"#,
+                off,
+            ),
+        ] {
+            let resolved = resolved(text);
+            assert_eq!(resolved.policy, policy, "{text}");
+            let keys = usize::from(text.contains("native_tablet"))
+                + usize::from(text.contains("hid_devices"));
+            assert_eq!(
+                resolved.warnings.len(),
+                keys,
+                "{text}: {:?}",
+                resolved.warnings
+            );
+            assert!(
+                resolved
+                    .warnings
+                    .iter()
+                    .all(|warning| warning.contains("deprecated")
+                        && warning.contains("usb.passthrough")),
+                "{text}"
+            );
+        }
+        assert_eq!(off.disabled_reason(), Some(USB_PASSTHROUGH_DISABLED_REASON));
+
+        // Every 0.24 policy still parses. A restriction the one switch
+        // cannot express is never widened: passthrough stays off, and the
+        // warning names what was dropped and how to accept the broader
+        // policy.
+        for (text, named) in [
+            (
+                r#"{"hid_devices":{"allow":["1edb:da0f","054c:*","game_controller"],
+                    "deny":["vendor"],"max_devices":2}}"#,
+                "allow, deny, max_devices",
+            ),
+            (
+                r#"{"hid_devices":{"deny":["vendor"],"max_devices":9}}"#,
+                "deny, max_devices",
+            ),
+            (
+                r#"{"hid_devices":{"enabled":true,"allow":["vendor"]}}"#,
+                "allow",
+            ),
+            (r#"{"hid_devices":{"max_devices":99}}"#, "max_devices"),
+            (r#"{"hid_devices":{"allow":"not a list"}}"#, "allow"),
+            // An explicit null is written, not absent.
+            (r#"{"hid_devices":{"deny":null}}"#, "deny"),
+            (
+                r#"{"hid_devices":{"enabled":true,"allow":null,"max_devices":null}}"#,
+                "allow, max_devices",
+            ),
+        ] {
+            let resolved = resolved(text);
+            assert_eq!(resolved.policy, off, "{text}");
+            assert!(!resolved.policy.hid_forward_policy().enabled(), "{text}");
+            assert_eq!(resolved.warnings.len(), 1, "{text}");
+            let warning = &resolved.warnings[0];
+            assert!(
+                warning.contains(&format!("its {named} restricted"))
+                    && warning.contains("stays off")
+                    && warning.contains("set usb.passthrough = \"enabled\""),
+                "{text}: {warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_documents_usb_section_is_read_as_a_pier_reads_it() {
+        let read = |text: &str| {
+            let mut document = serde_json::Deserializer::from_str(text);
+            UsbConfig::from_document(&mut document).and_then(|usb| document.end().map(|()| usb))
+        };
+        assert!(
+            read(r#"{"audio":{}}"#)
+                .expect("absent")
+                .passthrough()
+                .policy
+                .enabled
+        );
+        assert!(
+            !read(r#"{"usb":{"passthrough":"disabled"},"audio":{"x":1}}"#)
+                .expect("disabled")
+                .passthrough()
+                .policy
+                .enabled
+        );
+        // A key written twice is refused, never resolved to its last value.
+        for duplicate in [
+            r#"{"usb":{"passthrough":"disabled","passthrough":"enabled"}}"#,
+            r#"{"usb":{"passthrough":"disabled"},"usb":{"passthrough":"enabled"}}"#,
+            r#"{"usb":{"hid_devices":{"enabled":false,"enabled":true}}}"#,
+            r#"{"audio":{"enabled":true,"enabled":false},"usb":{"passthrough":"enabled"}}"#,
+            r#"{"audio":{},"audio":{}}"#,
+            r#"{"platform":{"session":[{"a":1,"a":2}]}}"#,
+            r#"{"usb":{"hid_devices":{"allow":[{"x":1,"x":1}]}}}"#,
+        ] {
+            assert!(read(duplicate).is_err(), "{duplicate}");
+        }
+        // Other sections' types are the Pier's to check, not this reader's.
+        assert!(read(r#"{"audio":null,"listen":{"port":"x"},"a":[1,{"b":null}]}"#).is_ok());
+        for invalid in [
+            "[]",
+            "{",
+            r#"{"usb":null}"#,
+            r#"{"usb":{"passthrough":"on"}}"#,
+        ] {
+            assert!(read(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_usb_passthrough_accepts_the_broader_policy_over_old_restrictions() {
+        let on = resolved(
+            r#"{"passthrough":"enabled","hid_devices":{"allow":["vendor"],"max_devices":2}}"#,
+        );
+        assert!(on.policy.enabled);
+        assert_eq!(on.policy.source, UsbPassthroughSource::Config);
+        assert_eq!(
+            on.policy.hid_forward_policy(),
+            arcen_usb_bridge::HidForwardPolicy::default()
+        );
+        assert_eq!(on.warnings.len(), 1, "{:?}", on.warnings);
+        assert!(on.warnings[0].contains("its allow, max_devices no longer apply"));
+        let off = resolved(r#"{"passthrough":"disabled","hid_devices":{"deny":["vendor"]}}"#);
+        assert!(!off.policy.enabled);
+        assert_eq!(off.warnings.len(), 1, "{:?}", off.warnings);
+        // A disabled section with restrictions is simply off.
+        let disabled = resolved(r#"{"hid_devices":{"enabled":false,"deny":["vendor"]}}"#);
+        assert!(!disabled.policy.enabled);
+        assert_eq!(disabled.policy.source, UsbPassthroughSource::DeprecatedKey);
+    }
+
+    #[test]
+    fn usb_passthrough_wins_over_a_deprecated_key_and_a_conflict_is_logged() {
+        let conflicts = |resolved: &ResolvedUsbPassthrough| {
+            resolved
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("conflicts"))
+                .count()
+        };
+        let on = resolved(
+            r#"{"passthrough":"enabled","native_tablet":"disabled",
+                "hid_devices":{"enabled":false}}"#,
+        );
+        assert!(on.policy.enabled);
+        assert_eq!(on.policy.source, UsbPassthroughSource::Config);
+        assert_eq!(conflicts(&on), 2, "{:?}", on.warnings);
+        assert_eq!(on.warnings.len(), 4);
+
+        let off = resolved(r#"{"passthrough":"disabled","native_tablet":"enabled"}"#);
+        assert!(!off.policy.enabled);
+        assert_eq!(off.policy.source, UsbPassthroughSource::Config);
+        assert_eq!(conflicts(&off), 1, "{:?}", off.warnings);
+        assert!(
+            off.warnings
+                .iter()
+                .any(|warning| warning.contains("conflicts")
+                    && warning.contains("usb.native_tablet")
+                    && warning.contains("usb.passthrough wins"))
+        );
+
+        // Agreeing keys: only the deprecation warnings.
+        for text in [
+            r#"{"passthrough":"disabled","native_tablet":"disabled"}"#,
+            r#"{"passthrough":"enabled","hid_devices":{"enabled":true}}"#,
+            r#"{"passthrough":"disabled","hid_devices":{}}"#,
+        ] {
+            let agreed = resolved(text);
+            assert_eq!(conflicts(&agreed), 0, "{text}: {:?}", agreed.warnings);
+            assert_eq!(agreed.warnings.len(), 1, "{text}");
+        }
     }
 
     #[test]

@@ -16,6 +16,29 @@ use std::ffi::c_void;
 const NVAPI_OK: i32 = 0;
 const NVAPI_END_ENUMERATION: i32 = -7;
 const NVAPI_INSUFFICIENT_BUFFER: i32 = -174;
+/// How often an extended activation the driver answered with
+/// `NVAPI_INSUFFICIENT_BUFFER` is tried again after the first call, and how
+/// long apart (#968).
+const EXTENDED_ACTIVATION_RETRIES: u32 = 3;
+const EXTENDED_ACTIVATION_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Calls `call` once and again up to [`EXTENDED_ACTIVATION_RETRIES`] times
+/// while it answers `NVAPI_INSUFFICIENT_BUFFER`, waiting between calls; the
+/// last status and how many calls were made.
+fn retry_insufficient_buffer(
+    mut call: impl FnMut(u32) -> i32,
+    mut wait: impl FnMut(),
+) -> (i32, u32) {
+    let mut calls = 1_u32;
+    loop {
+        let status = call(calls);
+        if status != NVAPI_INSUFFICIENT_BUFFER || calls > EXTENDED_ACTIVATION_RETRIES {
+            return (status, calls);
+        }
+        wait();
+        calls += 1;
+    }
+}
 const NVAPI_DATA_NOT_FOUND: i32 = -121;
 const NVAPI_NVIDIA_DEVICE_NOT_FOUND: i32 = -6;
 const NVAPI_NOT_SUPPORTED: i32 = -104;
@@ -2369,9 +2392,30 @@ mod dynamic {
             // NVIDIA's DisplayConfiguration sample activates extended heads
             // with target-only paths first, allowing the driver to allocate
             // source IDs and modes before a second call positions them.
-            self.status("NvAPI_DISP_SetDisplayConfig(extended)", unsafe {
-                (self.api.set_display_config)(paths.len() as u32, paths.as_mut_ptr(), 0)
-            })
+            //
+            // A V100D-16Q guest answered NVAPI_INSUFFICIENT_BUFFER once in
+            // four four-head activations made right after the EDIDs were
+            // written, and the same request succeeded in the others (#968):
+            // the driver had not yet taken in the last head. That status is
+            // retried a bounded number of times; any other is final.
+            let (status, _) = retry_insufficient_buffer(
+                |attempt| {
+                    // SAFETY: paths and their target arrays live for this call.
+                    let status = unsafe {
+                        (self.api.set_display_config)(paths.len() as u32, paths.as_mut_ptr(), 0)
+                    };
+                    tracing::debug!(
+                        target: crate::logging::DISPLAY,
+                        status,
+                        attempt,
+                        heads = display_ids.len(),
+                        "NvAPI_DISP_SetDisplayConfig(extended) returned"
+                    );
+                    status
+                },
+                || std::thread::sleep(EXTENDED_ACTIVATION_RETRY),
+            );
+            self.status("NvAPI_DISP_SetDisplayConfig(extended)", status)
         }
 
         pub(super) fn set_display_config_with_flags(
@@ -2689,6 +2733,24 @@ mod tests {
         luid: AdapterLuid,
         #[serde(default, with = "optional_adapter_luid")]
         maybe: Option<AdapterLuid>,
+    }
+
+    /// #968: three `NVAPI_INSUFFICIENT_BUFFER` answers are retried and the
+    /// fourth call's OK wins; four are not retried a fourth time; any other
+    /// status is final at once.
+    #[test]
+    fn an_extended_activation_retries_insufficient_buffer_three_times() {
+        let run = |answers: &[i32]| {
+            let mut waits = 0;
+            let (status, calls) =
+                retry_insufficient_buffer(|call| answers[call as usize - 1], || waits += 1);
+            (status, calls, waits)
+        };
+        let busy = NVAPI_INSUFFICIENT_BUFFER;
+        assert_eq!(run(&[busy, busy, busy, NVAPI_OK]), (NVAPI_OK, 4, 3));
+        assert_eq!(run(&[busy, busy, busy, busy, NVAPI_OK]), (busy, 4, 3));
+        assert_eq!(run(&[NVAPI_OK]), (NVAPI_OK, 1, 0));
+        assert_eq!(run(&[-172]), (-172, 1, 0));
     }
 
     #[test]

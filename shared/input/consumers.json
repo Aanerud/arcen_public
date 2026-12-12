@@ -376,7 +376,7 @@
       "contracts": ["virtual_device"],
       "paths": [
         {
-          "id": "linux-installer-wacom-pen",
+          "id": "linux-installer-legacy-wacom-pen",
           "entry_points": ["packaging/linux/installer/src/main.rs"],
           "build_profiles": ["linux-pier-installer"],
           "validation": ["linux-pier-installer-build"],

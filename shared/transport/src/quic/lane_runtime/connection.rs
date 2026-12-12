@@ -22,9 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::BoundedTransportPolicy;
 use crate::lanes::{
-    LaneEndReason, LaneFailure, LaneOpenError, LaneRecoveryAction, LaneRegistry, LaneRegistryError,
-    LaneState, LaneUnavailable, PeerLaneAdmission, PendingResolution, SupersededLane,
-    lane_send_priority,
+    ConnectionEnd, LaneEndReason, LaneFailure, LaneOpenError, LaneRecoveryAction, LaneRegistry,
+    LaneRegistryError, LaneState, LaneUnavailable, PeerLaneAdmission, PendingResolution,
+    SupersededLane, lane_send_priority,
 };
 
 use super::lane::{Lane, LaneControl, LaneParts, RecvHalf, SendHalf, varint};
@@ -42,6 +42,25 @@ pub fn classify_peer_close(error: &ConnectionError) -> Option<PeerTransportMisma
             PeerTransportMismatch::from_peer_close(close.error_code.into_inner(), &close.reason)
         }
         _ => None,
+    }
+}
+
+/// How the QUIC connection ended, from its close reason.
+#[must_use]
+pub fn connection_end(error: &ConnectionError) -> ConnectionEnd {
+    match error {
+        ConnectionError::TimedOut => ConnectionEnd::IdleTimeout,
+        ConnectionError::ApplicationClosed(close) => ConnectionEnd::PeerClosed {
+            code: close.error_code.into_inner(),
+        },
+        ConnectionError::ConnectionClosed(close) => ConnectionEnd::PeerTransportClosed {
+            code: u64::from(close.error_code),
+        },
+        ConnectionError::Reset => ConnectionEnd::Reset,
+        ConnectionError::LocallyClosed => ConnectionEnd::LocalClose,
+        ConnectionError::VersionMismatch
+        | ConnectionError::TransportError(_)
+        | ConnectionError::CidsExhausted => ConnectionEnd::TransportError,
     }
 }
 
@@ -626,6 +645,7 @@ async fn dispatch(
     timeout: Duration,
 ) {
     let mut reads = JoinSet::new();
+    let mut reason = LaneEndReason::Closed;
     loop {
         tokio::select! {
             biased;
@@ -641,20 +661,26 @@ async fn dispatch(
                 Ok((send, recv)) => spawn_preface_read(
                     &mut reads, &weak, LaneShape::Bidirectional, Some(send), recv, timeout,
                 ),
-                Err(_) => break,
+                Err(error) => {
+                    reason = LaneEndReason::ConnectionEnded(connection_end(&error));
+                    break;
+                }
             },
             accepted = connection.accept_uni() => match accepted {
                 Ok(recv) => spawn_preface_read(
                     &mut reads, &weak, LaneShape::Unidirectional, None, recv, timeout,
                 ),
-                Err(_) => break,
+                Err(error) => {
+                    reason = LaneEndReason::ConnectionEnded(connection_end(&error));
+                    break;
+                }
             },
         }
     }
     reads.abort_all();
     if let Some(shared) = weak.upgrade() {
         let mut effects = Effects::default();
-        Shared::end_locked(&mut shared.state(), LaneEndReason::Closed, &mut effects);
+        Shared::end_locked(&mut shared.state(), reason, &mut effects);
         shared.apply(effects);
     }
 }
@@ -985,6 +1011,15 @@ impl LaneConnection {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// How the QUIC connection ended, once it has.
+    #[must_use]
+    pub fn close_cause(&self) -> Option<ConnectionEnd> {
+        self.shared
+            .connection
+            .close_reason()
+            .map(|error| connection_end(&error))
+    }
+
     /// Why the attachment ended, if it has.
     #[must_use]
     pub fn ended(&self) -> Option<LaneEndReason> {
@@ -1075,4 +1110,61 @@ async fn open_stream(
         })?;
     send.write_all(&preface.encode()).await?;
     Ok((send, recv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_quic_close_is_its_own_lane_end_token() {
+        let application = ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: VarInt::from_u32(2),
+            reason: bytes::Bytes::from_static(b"session closed"),
+        });
+        let transport = ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+            frame_type: None,
+            reason: bytes::Bytes::new(),
+        });
+        for (error, end, shown) in [
+            (
+                ConnectionError::TimedOut,
+                ConnectionEnd::IdleTimeout,
+                "idle_timeout",
+            ),
+            (
+                application,
+                ConnectionEnd::PeerClosed { code: 2 },
+                "peer_closed(2)",
+            ),
+            (
+                transport,
+                ConnectionEnd::PeerTransportClosed { code: 0xA },
+                "peer_transport_closed(10)",
+            ),
+            (ConnectionError::Reset, ConnectionEnd::Reset, "reset"),
+            (
+                ConnectionError::LocallyClosed,
+                ConnectionEnd::LocalClose,
+                "local_close",
+            ),
+            (
+                ConnectionError::VersionMismatch,
+                ConnectionEnd::TransportError,
+                "transport_error",
+            ),
+            (
+                ConnectionError::CidsExhausted,
+                ConnectionEnd::TransportError,
+                "transport_error",
+            ),
+        ] {
+            assert_eq!(connection_end(&error), end, "{error}");
+            let reason = LaneEndReason::ConnectionEnded(end);
+            assert_eq!(reason.to_string(), shown);
+            assert_eq!(shown.split('(').next(), Some(reason.token()));
+        }
+        assert_eq!(LaneEndReason::Closed.to_string(), "closed");
+    }
 }

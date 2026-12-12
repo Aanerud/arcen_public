@@ -343,10 +343,10 @@ XI2 valuators, the X server's view of them, or the application.
 
 Every release Deck carries Native tablet and its privileged helper (IOUSBHost
 capture, [ADR 0019](../adr/0019-iousbhost-usb-backend.md)); it needs macOS 13
-on the Deck, and on an Intel Deck it is untested on hardware. A Linux Pier offers it only when the administrator has enabled it
-(`usb.native_tablet = "enabled"`, `install-arcen-pier --native-tablet`; see
-[Native tablet in the administration guide](pier-administration.md#native-tablet-usbnative_tablet)),
-and refuses with "Native tablet is not enabled on this host…" otherwise. A
+on the Deck, and on an Intel Deck it is untested on hardware. Every Pier offers it unless its administrator disabled USB passthrough
+(`usb.passthrough = "disabled"`, `install-arcen-pier --no-usb-passthrough`; see
+[USB passthrough in the administration guide](pier-administration.md#usb-passthrough-usbpassthrough)),
+which refuses with "USB passthrough is disabled on this host by its administrator…"; a Linux Pier also needs the kernel's `vhci-hcd`. A
 macOS Pier offers it when signed with the virtual-HID entitlement: with
 pressure, tilt, eraser and barrel buttons for a model the Pier reads itself
 (the Wacom Intuos5 touch L and Intuos Pro M), buttons and proximity only for
@@ -438,15 +438,16 @@ Deck, which forwards them in `client_hello.usb_hard_device`.
 The Linux Pier presents the tablet on the distribution's in-tree USB/IP
 virtual host controller, `vhci-hcd` ([ADR 0020](../adr/0020-linux-native-tablet-in-tree-vhci-hcd.md)).
 On Rocky Linux and RHEL it ships only in `kernel-modules-internal`, which the
-installer installs for the running kernel when Native tablet is enabled (opt
-out with `--no-native-tablet-modules`). The out-of-tree `usb-vhci`
+installer installs for the running kernel when USB passthrough is enabled
+explicitly with `--usb-passthrough` (opt out with
+`--no-native-tablet-modules`); passthrough on by default installs nothing. The out-of-tree `usb-vhci`
 (`/dev/usb-vhci`) is used only as a development fallback when `vhci-hcd`
 cannot be loaded. An enabled Pier loads `vhci-hcd` once, when it starts; connections only check that
 it is present. After installing `kernel-modules-internal` on a running host,
 restart the Pier (or run `modprobe vhci-hcd`) before Native tablet is offered.
 
 1. `arcen-pier validate-config` prints `Native tablet: off: …` while
-   `usb.native_tablet` is not `"enabled"`; otherwise `Native tablet: vhci-hcd is loaded
+   `usb.passthrough` is `"disabled"`; otherwise `Native tablet: vhci-hcd is loaded
    for kernel …`, says it is installed but needs a Pier restart (or
    `modprobe vhci-hcd`), or gives the reason it is missing with the exact
    command, for example
@@ -589,11 +590,12 @@ implementation of "where the pen is"
 | Who leads | the pen while it is in proximity and the desktop maps the whole tablet to the whole desktop; otherwise the X pointer or GNOME's core pointer | the pen |
 | To the Deck | `CursorPosition` the moment each report arrives (shared `HostPointerFeed`) | the same |
 
-**Enabling it.** On Linux an administrator sets `usb.native_tablet` to
-`"enabled"` in `/etc/arcen/pier.json` (or runs `install-arcen-pier
---native-tablet`) and restarts the Pier; nothing else enables it. A macOS Pier
+**Enabling it.** It is on by default on every Pier; an administrator turns
+it off, with device forwarding, by setting `usb.passthrough` to `"disabled"`
+in `pier.json` (on Linux, `install-arcen-pier --no-usb-passthrough`) and
+restarting the Pier. A Linux Pier needs the kernel's `vhci-hcd`. A macOS Pier
 offers it when its signed build holds the virtual-HID entitlement. A Windows
-Pier offers it with nothing to enable. On the Deck, choose **Native tablet
+Pier offers it with nothing to install. On the Deck, choose **Native tablet
 (USB bridged)** for the connection.
 
 **What you see.** While the pen is near the tablet, the Deck draws a small

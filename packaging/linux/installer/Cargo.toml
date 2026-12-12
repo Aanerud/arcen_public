@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-linux-installer"
-version = "0.24.0"
+version = "0.24.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Single-file Linux installer for Arcen Pier."
@@ -24,4 +24,5 @@ arcen-usb-bridge.workspace = true
 arcen-transport = { workspace = true, default-features = false, features = ["issuer"] }
 rustix.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 zeroize.workspace = true

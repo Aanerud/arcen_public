@@ -1923,13 +1923,13 @@ impl DisplayManager {
         let session_windows =
             crate::window_layout::SessionWindows::capture(&crate::recovery::default_path());
         #[cfg(windows)]
-        let preparation = windows_backend::provision_nvidia_headless_outputs(
+        let (preparation, display_ids) = windows_backend::provision_nvidia_headless_outputs(
             adapter_name,
             &contracts,
             &session_log_id,
         )?;
         #[cfg(not(windows))]
-        let preparation = {
+        let (preparation, display_ids) = {
             let _ = (adapter_name, contracts, session_log_id);
             return Err(HeadlessProvisionError::NotApplicable(
                 "NVIDIA headless provisioning is only available on Windows".to_string(),
@@ -1937,6 +1937,7 @@ impl DisplayManager {
         };
         Ok(HeadlessPlanningLease {
             preparation,
+            display_ids,
             adapter_name: adapter_name.to_string(),
             restore_state: Arc::clone(&self.restore_state),
             windows: session_windows,
@@ -2240,6 +2241,9 @@ pub struct HeadlessPlanningLease {
     preparation: Option<windows_backend::HeadlessOutputPreparation>,
     #[cfg(not(windows))]
     preparation: Option<()>,
+    /// The NVIDIA display id provisioned for each requested monitor, in
+    /// request order.
+    display_ids: Vec<crate::nvapi_headless::NvidiaDisplayId>,
     adapter_name: String,
     restore_state: Arc<Mutex<RestoreJournal>>,
     windows: Option<crate::window_layout::SessionWindows>,
@@ -2247,6 +2251,10 @@ pub struct HeadlessPlanningLease {
 }
 
 impl HeadlessPlanningLease {
+    pub fn display_ids(&self) -> &[crate::nvapi_headless::NvidiaDisplayId] {
+        &self.display_ids
+    }
+
     pub fn acquire_single(
         mut self,
         selector: OutputSelector,
@@ -3397,7 +3405,13 @@ mod windows_backend {
         adapter_name: &str,
         contracts: &[crate::nvapi_headless::HeadlessDisplayContract],
         session_log_id: &arcen_telemetry::CorrelationId,
-    ) -> Result<Option<HeadlessOutputPreparation>, super::HeadlessProvisionError> {
+    ) -> Result<
+        (
+            Option<HeadlessOutputPreparation>,
+            Vec<crate::nvapi_headless::NvidiaDisplayId>,
+        ),
+        super::HeadlessProvisionError,
+    > {
         use super::HeadlessProvisionError::{EdidNotPermitted, Failed, NotApplicable};
         // Inventory and mapping only read the host. A GPU that may not have
         // an EDID written, or a display NVAPI does not drive, is refused
@@ -3412,7 +3426,7 @@ mod windows_backend {
         let prepared = crate::nvapi_headless::prepare_provisioning(adapter_name, contracts)
             .map_err(NotApplicable)?;
         if prepared.is_empty() {
-            return Ok(None);
+            return Ok((None, prepared.display_ids()));
         }
         // The recovery snapshot needs a stable identity for every active
         // output. A virtual display adapter's target can lack one, and this is
@@ -3439,14 +3453,17 @@ mod windows_backend {
             changed_edids = entries.len(),
             "NVIDIA headless outputs provisioned before topology planning"
         );
-        Ok(Some(HeadlessOutputPreparation {
-            original: Some(original),
-            original_stable: Some(original_stable),
-            journal_path,
-            entries,
-            armed: true,
-            transaction: crate::display_authority::Transaction::current(),
-        }))
+        Ok((
+            Some(HeadlessOutputPreparation {
+                original: Some(original),
+                original_stable: Some(original_stable),
+                journal_path,
+                entries,
+                armed: true,
+                transaction: crate::display_authority::Transaction::current(),
+            }),
+            prepared.display_ids(),
+        ))
     }
 
     impl arcen_outputs::OutputProvider for PhysicalOutputProvider {
@@ -4024,9 +4041,18 @@ mod windows_backend {
                 | SDC_ALLOW_CHANGES.0
                 | SDC_VIRTUAL_MODE_AWARE.0,
         );
+        let started = Instant::now();
         // SAFETY: the paths and modes are the queried topology with planned
         // sources, the mode indices kept, made one to one or invalidated.
         let rc = unsafe { SetDisplayConfig(Some(&planned.paths), Some(&planned.modes), flags) };
+        tracing::debug!(
+            target: DISPLAY,
+            rc,
+            paths = planned.paths.len(),
+            monitors = plan.monitors.len(),
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "SetDisplayConfig multi-monitor apply returned"
+        );
         if rc != 0 {
             return Err(format!(
                 "SetDisplayConfig multi-monitor apply returned {rc}"
@@ -4344,15 +4370,16 @@ mod windows_backend {
             if self.headless_entries.is_empty() {
                 return Ok(false);
             }
+            let started = Instant::now();
             if plan.monitors.len()
                 > usize::from(crate::multi_monitor_gate::MAX_NVIDIA_HEADLESS_MONITORS)
             {
-                return Err(
-                    "three-or-more NVIDIA headless displays are disabled: hardware validation \
-                     reproduced an uninterruptible Windows SetDisplayConfig call after NVAPI \
-                     activation; configure max_monitors=2 until DISPLAY-381 is resolved"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "more than {} NVIDIA headless displays are not qualified (DISPLAY-381, \
+                     #968); configure max_monitors={} or fewer",
+                    crate::multi_monitor_gate::MAX_NVIDIA_HEADLESS_MONITORS,
+                    crate::multi_monitor_gate::MAX_NVIDIA_HEADLESS_MONITORS
+                ));
             }
             let display_ids = if self.nvapi_modes.is_empty() {
                 let mut driver =
@@ -4421,6 +4448,7 @@ mod windows_backend {
                 desktop_y = plan.desktop_y,
                 desktop_width = plan.desktop_width,
                 desktop_height = plan.desktop_height,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "NVIDIA headless paths activated atomically before Windows geometry apply"
             );
             Ok(false)
@@ -4956,6 +4984,7 @@ mod windows_backend {
                 adapter_luid: crate::nvapi::AdapterLuid::default(),
                 original_edid: None,
                 intended_edid_sha256: "0".repeat(64),
+                empty_baseline: None,
             };
             let mut binding = PhysicalOutputBinding {
                 evidence: crate::output_provider::WindowsOutputEvidence::new(report, plan),
@@ -5040,6 +5069,7 @@ mod windows_backend {
                     adapter_luid: crate::nvapi::AdapterLuid::default(),
                     original_edid: None,
                     intended_edid_sha256: "0".repeat(64),
+                    empty_baseline: None,
                 });
             binding
                 .apply_requested_dpi_scales_where(|_| false)
@@ -5764,12 +5794,34 @@ mod windows_backend {
         plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
         timeout: Duration,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let mut attempts = 0_u32;
+        let mut last_mismatch = String::new();
         loop {
+            attempts += 1;
             match verify_multi_display_plan(plan) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    tracing::debug!(
+                        target: DISPLAY,
+                        attempts,
+                        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        last_mismatch = %last_mismatch,
+                        "Windows multi-monitor geometry settled to the plan"
+                    );
+                    return Ok(());
+                }
                 Err(error) if Instant::now() < deadline => {
-                    let _ = error;
+                    if error != last_mismatch {
+                        tracing::debug!(
+                            target: DISPLAY,
+                            attempts,
+                            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            %error,
+                            "Windows multi-monitor geometry not settled yet"
+                        );
+                        last_mismatch = error;
+                    }
                     std::thread::sleep(MODE_SETTLE_POLL);
                 }
                 Err(error) => return Err(error),
@@ -10346,10 +10398,14 @@ pub fn restore_from_journal(
     // #553: run by the service (LocalSystem, in the session's console) or
     // an operator; either way one writer of the session's displays, after a
     // watchdog or a session still changing them.
-    let (authority, _) = crate::display_authority::DisplayAuthority::acquire(
+    let (authority, acquired) = crate::display_authority::DisplayAuthority::acquire(
         crate::display_authority::Writer::ServiceReplay,
         crate::display_authority::Writer::ServiceReplay.longest_wait(),
     );
+    // A writer still running past the wait (#969) would restore over this
+    // replay, or this replay over its layout: the replay is deferred with
+    // the journal left as it is, for the next session's or service's replay.
+    defer_unordered_replay(acquired)?;
     let restored = windows_backend::restore_from_path(&path);
     if let Some(authority) = authority {
         authority.release();
@@ -10369,6 +10425,27 @@ pub fn restore_from_journal(
             Err(error)
         }
     }
+}
+
+/// The service's journal replay runs only ordered against every other
+/// writer of the session's displays; otherwise it is deferred, the journal
+/// untouched (#969).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn defer_unordered_replay(acquired: crate::display_authority::Acquired) -> Result<(), String> {
+    if acquired.ordered() {
+        return Ok(());
+    }
+    tracing::warn!(
+        target: DISPLAY,
+        acquired = acquired.token(),
+        "display journal replay deferred: another writer still holds the display authority; \
+         the journal is left for the next replay (#969)"
+    );
+    Err(format!(
+        "display journal replay deferred: the display authority could not be taken ({}); the \
+         journal is left for the next replay (#969)",
+        acquired.token()
+    ))
 }
 
 #[cfg(not(windows))]
@@ -10703,6 +10780,18 @@ impl DisplayBackend for NativeBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_service_replay_without_the_authority_is_deferred() {
+        use crate::display_authority::Acquired;
+        for unordered in [Acquired::TimedOut, Acquired::Unavailable] {
+            let error = super::defer_unordered_replay(unordered).unwrap_err();
+            assert!(error.contains("deferred"), "{error}");
+        }
+        for ordered in [Acquired::Free, Acquired::AfterWait, Acquired::HolderDied] {
+            assert!(super::defer_unordered_replay(ordered).is_ok());
+        }
+    }
+
     use super::*;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -11903,6 +11992,7 @@ mod tests {
             adapter_luid,
             original_edid: Some(vec![0xaa; 128]),
             intended_edid_sha256: "0".repeat(64),
+            empty_baseline: None,
         };
         let mut journal = crate::recovery::DisplayRecoveryJournal::new(
             r"\\.\DISPLAY6".to_string(),
@@ -12062,6 +12152,7 @@ mod tests {
             adapter_luid,
             original_edid: Some(vec![0xaa; 128]),
             intended_edid_sha256: "0".repeat(64),
+            empty_baseline: None,
         };
         let mut journal = crate::recovery::DisplayRecoveryJournal::new(
             r"\\.\DISPLAY6".to_string(),

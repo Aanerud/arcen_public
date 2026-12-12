@@ -17,11 +17,38 @@ only with Native tablet enabled (and `--no-native-tablet` removes a package
 it installed); it explains the package's origin and support status as
 decided below.
 
+**Amended 2026-12-11 (on by default, one switch; #963).** The maintainers decided
+on 2026-12-11 that USB passthrough (Native tablet and HID device forwarding)
+is **on by default on every Pier**, the Linux Pier included, and that the
+administrator's one control is `usb.passthrough = "disabled"` in
+`pier.json`, which turns off Native tablet and every forwarded device
+together. This replaces the opt-in in the 0.19.0 status note below: an
+enabled Linux Pier (now the default) runs `modprobe vhci-hcd` once at start.
+The installer's package step does **not** change: it installs
+`kernel-modules-internal` on a Rocky/RHEL host only when the administrator
+enables passthrough explicitly (`install-arcen-pier --usb-passthrough`, or
+`"enabled"` already written), as 0.24.0 did for `--native-tablet`; the
+default installs no package, and a default install without the module
+reports it unavailable with the reason below (an interim integration
+decision of 2026-12-11, recorded in ED-0002 and pending the project owner's
+confirmation; a default install of the package needs Release/Security
+review). `--no-native-tablet-modules` still
+opts out, and `--no-usb-passthrough` sets the key to `"disabled"`. A host without `vhci-hcd` still starts and serves; Native tablet and
+device forwarding are then unavailable, with the missing module named to
+the administrator and the Deck. The decision is resolved once, in shared
+code (`arcen_session::pier_config::UsbPassthroughPolicy`), so the Linux
+Pier no longer has its own default (platform difference PD-058 is retired).
+`usb.native_tablet` is deprecated: still accepted, `"disabled"` turns all
+passthrough off, `"enabled"` has no effect, with a warning naming
+`usb.passthrough`. The review of the package dependency below still holds;
+installing it is now the default rather than an opt-in.
+
 **Amended 2026-11-12 (one Native tablet way).** The old names are gone, not
 deprecated: the `usb-hard-lab` Cargo feature (Pier, macOS Pier and Deck; the
 lab-only `usb-emulate-lab` Deck feature stays as test tooling) and the 0.18
 `ARCEN_USB_HARD_LAB=1` service environment. A host that relied on the
-variable must set `usb.native_tablet` before upgrading.
+variable must set `usb.native_tablet` before upgrading (since 2026-12-11:
+nothing; `usb.passthrough` is on by default).
 Where the pen points is reported by the one path of
 [ADR 0023](0023-one-native-tablet-pen-position-path.md).
 
@@ -69,8 +96,9 @@ The alternatives were measured on Rocky Linux 9.7 (kernel 5.14.0-611.55.1) and
    signs or installs it. Without either, Native tablet is refused, and the
    reason names `kernel-modules-internal` and the exact `dnf` command.
 3. **The installer installs `kernel-modules-internal` on Rocky/RHEL-family
-   hosts** for the exact running kernel, unless `--no-native-tablet-modules` is
-   given:
+   hosts** for the exact running kernel, when Native tablet (since 2026-12-11:
+   USB passthrough) is enabled explicitly, unless `--no-native-tablet-modules`
+   is given:
    - `dnf --enablerepo=devel install kernel-modules-internal-$(uname -r)`, with
      `gpgcheck` and `localpkg_gpgcheck` on. For a Rocky kernel whose point
      release has moved to the vault, the exact package URL in Rocky's `devel`

@@ -300,16 +300,80 @@ pub enum LaneEndReason {
     LaneExhausted(LaneRole),
     /// The session closed normally.
     Closed,
+    /// The QUIC connection under the attachment ended.
+    ConnectionEnded(ConnectionEnd),
 }
 
 impl LaneEndReason {
-    /// Stable token.
+    /// Stable token; a [`Self::ConnectionEnded`] gives its cause's.
     #[must_use]
     pub const fn token(self) -> &'static str {
         match self {
             Self::ControlFailed => "control_failed",
             Self::LaneExhausted(_) => "lane_exhausted",
             Self::Closed => "closed",
+            Self::ConnectionEnded(end) => end.token(),
+        }
+    }
+}
+
+impl Display for LaneEndReason {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectionEnded(end) => write!(formatter, "{end}"),
+            _ => formatter.write_str(self.token()),
+        }
+    }
+}
+
+/// How the QUIC connection under an attachment ended, as QUIC reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionEnd {
+    /// Nothing arrived from the peer within the idle timeout: it stopped,
+    /// slept or lost its network.
+    IdleTimeout,
+    /// The peer closed it with this application close code.
+    PeerClosed {
+        /// The peer's application close code.
+        code: u64,
+    },
+    /// The peer closed it with this QUIC transport error code (0: no error).
+    PeerTransportClosed {
+        /// The QUIC transport error code.
+        code: u64,
+    },
+    /// The peer reset it: it no longer knew the connection (it restarted).
+    Reset,
+    /// This endpoint closed it.
+    LocalClose,
+    /// This endpoint's QUIC stack failed it: a protocol violation, a version
+    /// mismatch, or no connection ids left.
+    TransportError,
+}
+
+impl ConnectionEnd {
+    /// Stable token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::IdleTimeout => "idle_timeout",
+            Self::PeerClosed { .. } => "peer_closed",
+            Self::PeerTransportClosed { .. } => "peer_transport_closed",
+            Self::Reset => "reset",
+            Self::LocalClose => "local_close",
+            Self::TransportError => "transport_error",
+        }
+    }
+}
+
+/// The token, with the peer's code: `peer_closed(2)`.
+impl Display for ConnectionEnd {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PeerClosed { code } | Self::PeerTransportClosed { code } => {
+                write!(formatter, "{}({code})", self.token())
+            }
+            _ => formatter.write_str(self.token()),
         }
     }
 }

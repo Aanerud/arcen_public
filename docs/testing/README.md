@@ -156,6 +156,39 @@ printf '%s\n%s\n' "$ARCEN_TEST_USERNAME" "$ARCEN_TEST_PASSWORD" |
     --pipeline hdr --require-served-pipeline
 ```
 
+Synthetic layouts need no screens on the Deck. Each fixture below is in
+[`clients/macos/tests/data/`](../../clients/macos/tests/data/); run it with
+the installed Deck, without `--accept-host-layout`, against a Pier that
+offers at least that many monitors:
+
+| Fixture | Layout |
+| --- | --- |
+| `fixture-16x9-9x16.json` | 2560×1440 primary, 1692×3008 portrait to its right |
+| `fixture-9x16-16x9-16x9.json` | Portrait left, 16:9 primary at 120 Hz, 16:9 right (#968) |
+| `fixture-16x9-9x16-16x9.json` | Portrait in the middle |
+| `fixture-9x16-primary.json` | Portrait primary between two 16:9 screens |
+| `fixture-4-mixed.json` | Four screens: two 16:9, two 9:16 |
+| `fixture-4-landscape.json` | Four 1920×1080 screens in a row |
+| `fixture-mixed-scale.json` | Retina 2× 16:9 primary, 1× 9:16 secondary |
+| `fixture-rotated.json` | Native portrait primary, a 16:9 panel at `rotation_degrees: 90` |
+
+```sh
+DECK="/Applications/Arcen Deck.app/Contents/MacOS/arcen-deck"
+FIXTURES=clients/macos/tests/data
+for fixture in fixture-16x9-9x16 fixture-9x16-16x9-16x9 fixture-4-mixed; do
+  printf '%s\n%s\n' "$ARCEN_TEST_USERNAME" "$ARCEN_TEST_PASSWORD" |
+    ARCEN_MEDIA_SMOKE_SECONDS=15 ARCEN_AUDIO_SINK=discard \
+    "$DECK" multi-monitor-smoke 203.0.113.10 18444 --credentials-stdin \
+      --pin-sha256 FINGERPRINT --monitor-fixture "$FIXTURES/$fixture.json"
+done
+```
+
+A pass means every screen was served at its exact size and orientation,
+decoded, and took input. On a Windows Pier, check the session agent's log
+for each screen's pairing (`NVIDIA headless monitor paired with the output
+provisioned for it` on NVIDIA headless hosts) and that it does not say
+`Windows set the session displays differently from the plan`.
+
 `media-smoke` can drive the clipboard:
 
 - `ARCEN_MEDIA_SMOKE_CLIPBOARD_SEND=a.txt,b.png` offers each file as the

@@ -600,7 +600,8 @@
         "compositor_prefix",
         "wayland_qualification",
         "wayland_session",
-        "console_session"
+        "console_session",
+        "pier_config"
       ],
       "production_uses": [
         {
@@ -626,6 +627,12 @@
           "gate": 4,
           "symbol": "login_display_plan",
           "reason": "The Linux installer records a login display only through the shared decision on the display numbers it found read-only (one number from :10 up that every finding agrees on and a lasting finding names, never over the administrator's value, an earlier record or a decline), in its own record and never in pier.json, and moves a value the 0.23.1 preview put into pier.json out through the shared preview_migration, so a rollback to a Pier that refuses the key still starts (#581, #600)."
+        },
+        {
+          "id": "install-usb-passthrough-policy",
+          "gate": 4,
+          "symbol": "from_document",
+          "reason": "The Linux installer reads pier.json's USB passthrough policy with the shared typed reader, as the Pier reads it (a key written twice is refused, a written restriction counts whatever its value), and derives both what it reports and whether it may install kernel-modules-internal from that one parse, so it never acts on a policy the Pier would refuse or resolve differently."
         }
       ],
       "paths": [
@@ -634,7 +641,8 @@
           "entry_points": [
             "packaging/linux/installer/src/main.rs",
             "packaging/linux/installer/src/desktop.rs",
-            "packaging/linux/installer/src/display_convention.rs"
+            "packaging/linux/installer/src/display_convention.rs",
+            "packaging/linux/installer/src/native_tablet.rs"
           ],
           "build_profiles": [
             "linux-pier-installer"
@@ -1063,13 +1071,16 @@
           "id": "windows-multi-monitor",
           "entry_points": [
             "hosts/windows/src/multi_monitor_capenc.rs",
+            "hosts/windows/src/session.rs",
+            "hosts/windows/src/nvapi_headless.rs",
             "hosts/windows/src/main.rs"
           ],
           "build_profiles": [
             "windows-pier"
           ],
           "validation": [
-            "windows-pier-test"
+            "windows-pier-test",
+            "windows-multi-monitor-lab"
           ],
           "owner": "Windows Host"
         },

@@ -260,7 +260,7 @@ other device and the session running. The wire extension is additive:
 
 - **Capability.** `usb_hard_devices_v1` in both hellos. A Pier states the
   most devices it holds for one connection at once (a number; the Linux
-  Pier says `usb.hid_devices.max_devices`, 16 by default, a safety bound);
+  Pier says 16, `MAX_HID_FORWARD_DEVICES`, a safety bound);
   a Deck says `true`. Without it on both sides, one device rides in
   `usb_hard_device`, exactly as before.
 - **Handles.** The hello's device is device `0`; a Deck numbers the
@@ -303,7 +303,7 @@ with the device's `handle` ([Monitoring § 8](../operations/monitoring.md#8-usb-
 | --- | --- | --- | --- |
 | Shared `usb-bridge` | URB bridge, exporter, USB/IP server, guard, seat rules; admission = pen tablets | **Admission widened** to the admitted-HID policy ([§7](#7-admission)), with the administrator's policy, on by default; the **HID view** for composite devices ([§8](#8-composite-devices-the-hid-view)); the USB/IP **import exchange** ([§5](#5-one-usbip-path-for-the-linux-and-windows-piers)) | `CapturedUsbDevice`, `UsbExporter`'s URB engine, `BridgedDeviceGuard`'s checks, the URB ledger, the pen readers |
 | Shared protocol | `usb_hard_v1`, `usb_hard_device`, URB frames `0x40`–`0x42` | **One capability flag**, `usb_hid_forward_v1`, in both hellos. A Deck puts a non-tablet device in `usb_hard_device` only for a Pier that advertised it, beside `tablet_mode_requested = local_termination`: the pen stays on Tablet support while other devices are forwarded; the Pier's answer reuses the Native tablet result path. Several devices at once: `usb_hard_devices_v1` and the per-device records ([§5.1](#51-several-devices-on-one-connection)) | Lanes, priorities, timeouts, the tablet-mode values |
-| Shared session | `pier.json` `usb.native_tablet` | **`usb.hid_devices`**: absent = on, for every device the classifier admits and the route publishes; the administrator can turn it off or deny devices ([§7.3](#73-administrator-policy)) | `native_tablet` |
+| Shared session | `pier.json` `usb.passthrough` (on unless `"disabled"`) | **the same `usb.passthrough`**: absent = on, for every device the classifier admits and the route publishes; `"disabled"` turns it off with Native tablet ([§7.3](#73-administrator-policy)) | `UsbPassthroughPolicy` |
 | Shared deck-core | Settings › Tablet: the tablet mode picker (Tablet support, Native tablet, Mouse only), the component's row, the pen buttons | **Settings › USB forwarding** replaces Settings › Tablet: the component, then a device list with the shared verdict, any number ticked; ticking a tablet is Native tablet. The mode picker goes: Tablet support is always on, its pen buttons move to **Settings › Input › Pen**, and Mouse only is removed (saved Mouse only becomes Tablet support with a one-time notice). A ticked tablet the Pier cannot take, before or after its hello, falls back to Tablet support, not to a mouse ([§6.1](#61-the-decks-device-list)) | Tablet support's pen path, the wire values of the tablet mode, `tablet_mode_requested` still written for older Decks |
 | Linux Pier | `vhci-hcd` attach, seat rules (ADR 0021) | **Seat and udev rules** for the admitted classes: the session's seat, nodes owned by the session's user ([§9.1](#91-linux-pier)) | The attach mechanism, the kernel package, the tablet route |
 | Windows Pier | Reads the pen, publishes nothing | **A thin adapter**: a loopback USB/IP endpoint on the shared server plus attach and detach through usbip-win2, which the Pier installer installs ([§10](#10-the-windows-pier-adapter)). Offered when a qualified usbip-win2 is present; no Arcen setting is needed, and the administrator can turn it off | Tablets keep today's route (`HostPenBridge`, Windows Ink) |
@@ -468,31 +468,34 @@ Ink route), and the macOS route refuses Multi-axis Controller
 ### 7.3 Administrator policy
 
 Forwarding is **on by default**: nothing needs to be installed or set for
-it beyond usbip-win2 on a Windows Pier. The key exists so an administrator
-can turn it off or narrow it:
+it beyond usbip-win2 on a Windows Pier. One key, shared with Native tablet
+(#963), lets an administrator turn all USB passthrough off:
 
 ```json
 {
   "usb": {
-    "hid_devices": {
-      "deny": ["054c:*", "multi_axis"]
-    }
+    "passthrough": "disabled"
   }
 }
 ```
 
-- `hid_devices` absent: forwarding is on. The Pier forwards every device the
-  classifier calls `hid_device` and its route publishes.
-- `"enabled": false` turns forwarding off, and the Deck's row says the
-  host's administrator turned it off.
-- `deny` lists `vvvv:pppp`, `vvvv:*`, or a class (`game_controller`,
-  `multi_axis`, `vendor`); a matching device is refused, and its row says
-  so. `allow`, when written, narrows forwarding to the devices it names.
-  `input_path` and `refused` verdicts can never be allowed.
-- There is no device limit. Any cap on devices at once is a generous safety
-  bound against resource exhaustion, not a product limit.
-- `UsbConfig` denies unknown fields, so an older Pier refuses a file with
-  `hid_devices`; installers write it only for a Pier that knows it.
+- `passthrough` absent or `"enabled"`: forwarding is on. The Pier forwards
+  every device the classifier calls `hid_device` and its route publishes.
+- `"disabled"` turns forwarding and Native tablet off together: the hello
+  offers neither, and states the administrator's reason
+  (`usb_passthrough_disabled`), which the Deck shows on every device's row.
+- Nothing narrows forwarding by device: the classifier is the only filter.
+  `input_path` and `refused` verdicts are never forwarded.
+- There is no device limit. The cap on devices at once (16) is a generous
+  safety bound against resource exhaustion, not a product limit.
+- The resolution is shared (`arcen_session::pier_config::UsbConfig::passthrough`,
+  `UsbPassthroughPolicy`). The 0.21.7 to 0.24.0 keys `usb.hid_devices` and
+  `usb.native_tablet` are still accepted, so an upgraded configuration
+  loads: `enabled: false` or `"disabled"` turns passthrough off; an
+  `allow`, `deny` or `max_devices` restriction also holds passthrough off
+  (the one switch cannot express it, and an upgrade must not widen it)
+  until `usb.passthrough = "enabled"` accepts the broader policy; each logs
+  a warning naming `usb.passthrough`, which wins when both are written.
 
 ### 7.4 The macOS publish policy
 
@@ -725,8 +728,8 @@ operating system when the attachment ends.
    the Deck's row names the reason. No Arcen setting is needed; usbip-win2
    is the route's one prerequisite, because Windows has no USB/IP client of
    its own.
-2. **Admit.** The session owns the console; `hid_devices` does not turn
-   forwarding off or deny the device; the classifier, the route's policy (no
+2. **Admit.** The session owns the console; `usb.passthrough` does not
+   turn forwarding off; the classifier, the route's policy (no
    digitizer or pointer) and the guard pass.
 3. **Open the endpoint.** A TCP listener on `127.0.0.1` for this attachment
    only:
@@ -1011,9 +1014,9 @@ The typed gamepad path, Xbox pads included, has its own phases in ADR 0031
 **Decided at approval (2026-11-28).** ADR 0030 is accepted subject to these
 changes:
 
-- **On by default.** Forwarding needs nothing set up on the Pier. Absent
-  `usb.hid_devices`, a Pier forwards every device the classifier admits and
-  its route publishes; an administrator can turn it off or deny devices.
+- **On by default.** Forwarding needs nothing set up on the Pier. Unless
+  `usb.passthrough` is `"disabled"`, a Pier forwards every device the
+  classifier admits and its route publishes.
   The classifier's refusals are safety rules, not opt-ins. A Windows Pier
   still needs usbip-win2 ([§10](#10-the-windows-pier-adapter)).
 - **No device limit.** Several devices at once is the product; any cap is a

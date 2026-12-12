@@ -1,0 +1,7 @@
+{
+ "monitors": [
+  {"id": 1, "x": 0, "y": 0, "logical_width": 2560, "logical_height": 1440, "backing_width": 2560, "backing_height": 1440, "rotation_degrees": 0, "refresh_hz": 120, "primary": true, "name": "Fixture 16:9 Primary", "width_mm": 596.7, "height_mm": 335.7, "vendor": 1552, "model": 1, "serial": 101},
+  {"id": 2, "x": 2560, "y": 0, "logical_width": 1920, "logical_height": 1080, "backing_width": 1920, "backing_height": 1080, "rotation_degrees": 0, "refresh_hz": 60, "primary": false, "name": "Fixture 16:9 Right", "width_mm": 447.6, "height_mm": 251.7, "vendor": 1552, "model": 1, "serial": 102},
+  {"id": 3, "x": -1692, "y": -784, "logical_width": 1692, "logical_height": 3008, "backing_width": 1692, "backing_height": 3008, "rotation_degrees": 0, "refresh_hz": 60, "primary": false, "name": "Fixture 9:16 Left", "width_mm": 394.4, "height_mm": 701.2, "vendor": 1552, "model": 1, "serial": 103}
+ ]
+}

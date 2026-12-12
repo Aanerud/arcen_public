@@ -149,15 +149,18 @@ pub struct AdvertisedCapabilities {
     /// the HID-only login window) and holds the grant keyboard posting needs.
     pub text_input: bool,
     /// Whether Native tablet is offered (ADR 0022), or why not: the
-    /// administrator's `usb.native_tablet` first, then [`Self::virtual_hid`].
+    /// administrator's `usb.passthrough` first, then [`Self::virtual_hid`].
     pub native_tablet: Result<(), String>,
     /// Whether this session can create the virtual HID devices Native tablet
     /// and forwarded HID devices need, or why not. Forwarded devices are
-    /// offered only with it, whatever `usb.native_tablet` says.
+    /// offered only with it, whatever `usb.passthrough` says.
     pub virtual_hid: Result<(), String>,
-    /// The administrator's device-forwarding policy (`usb.hid_devices`, on
-    /// when absent; ADR 0030).
+    /// The device-forwarding policy `usb.passthrough` gives (ADR 0030): on
+    /// unless the administrator disabled USB passthrough.
     pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
+    /// The administrator's reason when USB passthrough is disabled: the one
+    /// reason the Deck shows for Native tablet and every device.
+    pub usb_passthrough_disabled: Option<&'static str>,
     /// What the desk shows while this Deck is attached, as the hello tells
     /// it (`SessionPolicy::desk_privacy_plan`).
     pub desk_privacy: Option<arcen_session::console_session::desk_privacy::DeskPrivacyStatus>,
@@ -221,11 +224,10 @@ pub struct SessionPolicy {
     /// `privacy.desk`: whether, and how, the desk is kept private while a
     /// Deck is attached to a signed-in user's session (`desk_privacy`).
     pub desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy,
-    /// `usb.hid_devices`: device forwarding (ADR 0030), on when absent.
-    pub hid_forward: arcen_usb_bridge::HidForwardPolicy,
-    /// `usb.native_tablet`: on where this session can create virtual HID
+    /// `usb.passthrough` (shared policy): Native tablet and device
+    /// forwarding (ADR 0030), on where this session can create virtual HID
     /// devices unless the administrator disabled it.
-    pub native_tablet: arcen_session::pier_config::NativeTabletPolicy,
+    pub usb_passthrough: arcen_session::pier_config::UsbPassthroughPolicy,
     /// The network service's id for this connection's relay, under the
     /// service: the session that takes the slot reports it
     /// (`SessionAdmissionRuntime::record_holder`), so a newcomer of the
@@ -274,18 +276,7 @@ impl SessionPolicy {
             ),
             fps_ceiling: config.video.fps,
             desk_privacy: config.privacy.desk_policy(),
-            hid_forward: {
-                let policy = config.usb.hid_forward_policy();
-                arcen_observability::usb_forward::policy(
-                    policy.enabled(),
-                    config.usb.hid_devices.is_some(),
-                    policy.allow().map(<[_]>::len),
-                    policy.deny().len(),
-                    policy.max_devices(),
-                );
-                policy
-            },
-            native_tablet: native_tablet_policy(config.usb.native_tablet),
+            usb_passthrough: usb_passthrough_policy(&config.usb),
             relay_carrier: None,
             service_checks_sign_in: false,
         })
@@ -323,42 +314,58 @@ fn desk_privacy_plan(
     users_desk_privacy.map(|policy| policy.plan(DeskExposure::PhysicalDesk, deck))
 }
 
-/// `usb.native_tablet` on the macOS Pier: the Pier reads the pen itself and
-/// publishes only pen and vendor interfaces (ADR 0022), so Native tablet is
-/// on by default wherever this session can create virtual HID devices. An
-/// explicit `enabled` in a build without the adapter is a warning; whether
-/// this Mac grants virtual HID devices is warned about at each hello
+/// `usb.passthrough` on the macOS Pier, as the shared policy resolves it
+/// (deprecated keys included, each warned about once here, at start). The
+/// Pier reads the pen itself and publishes only pen and vendor interfaces
+/// (ADR 0022), and forwards admitted HID devices the same way (ADR 0030),
+/// wherever this session can create virtual HID devices. An explicit
+/// `enabled` in a build without the adapter is a warning; whether this Mac
+/// grants virtual HID devices is warned about at each hello
 /// ([`native_tablet_offer`]).
 #[must_use]
-pub fn native_tablet_policy(
-    setting: Option<arcen_session::pier_config::NativeTabletSetting>,
-) -> arcen_session::pier_config::NativeTabletPolicy {
-    use arcen_session::pier_config::{NativeTabletDefault, NativeTabletPolicy};
-    let policy = NativeTabletPolicy::resolve(setting, NativeTabletDefault::OnWhenCapable);
+pub fn usb_passthrough_policy(
+    usb: &arcen_session::pier_config::UsbConfig,
+) -> arcen_session::pier_config::UsbPassthroughPolicy {
+    let resolved = usb.passthrough();
+    for warning in &resolved.warnings {
+        tracing::warn!(target: arcen_telemetry::names::target::HID, "{warning}");
+    }
+    let policy = resolved.policy;
     let built = if cfg!(feature = "native-tablet") {
         Ok(())
     } else {
         Err(crate::bridged_tablet::NOT_BUILT.to_owned())
     };
-    if let Some(warning) = policy.unprovidable_warning(&built) {
+    if let Some(warning) = policy.unprovidable_warning("Native tablet", &built) {
         tracing::warn!(target: arcen_telemetry::names::target::HID, "{warning}");
     }
+    let forwarding = policy.hid_forward_policy();
+    arcen_observability::usb_forward::policy(
+        forwarding.enabled(),
+        policy.source != arcen_session::pier_config::UsbPassthroughSource::Default,
+        forwarding.allow().map(<[_]>::len),
+        forwarding.deny().len(),
+        forwarding.max_devices(),
+    );
     policy
 }
 
 /// What this session's hello offers for Native tablet: the administrator's
-/// `usb.native_tablet` (shared policy) over `virtual_hid`. An explicit
+/// `usb.passthrough` (shared policy) over `virtual_hid`. An explicit
 /// `enabled` a desktop session cannot provide is logged as a warning.
 fn native_tablet_offer(
     policy: &SessionPolicy,
     virtual_hid: &Result<(), String>,
 ) -> Result<(), String> {
     if !policy.login_window {
-        if let Some(warning) = policy.native_tablet.unprovidable_warning(virtual_hid) {
+        if let Some(warning) = policy
+            .usb_passthrough
+            .unprovidable_warning("Native tablet and device forwarding", virtual_hid)
+        {
             tracing::warn!(target: arcen_telemetry::names::target::HID, "{warning}");
         }
     }
-    policy.native_tablet.offer(virtual_hid.clone())
+    policy.usb_passthrough.offer(virtual_hid.clone())
 }
 
 impl Default for SessionPolicy {
@@ -378,8 +385,7 @@ impl Default for SessionPolicy {
             fps_ceiling: None,
             desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default(
             ),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: native_tablet_policy(None),
+            usb_passthrough: arcen_session::pier_config::UsbPassthroughPolicy::default(),
             relay_carrier: None,
             service_checks_sign_in: false,
         }
@@ -1014,9 +1020,10 @@ pub fn advertise_with_config(
         // Measured at the handshake, in the process that will post the
         // events: the same Accessibility grant key events need.
         text_input: !policy.login_window && crate::input::text_injection_available(),
-        native_tablet: policy.native_tablet.offer(virtual_hid.clone()),
+        native_tablet: policy.usb_passthrough.offer(virtual_hid.clone()),
         virtual_hid,
-        hid_forward: policy.hid_forward.clone(),
+        hid_forward: policy.usb_passthrough.hid_forward_policy(),
+        usb_passthrough_disabled: policy.usb_passthrough.disabled_reason(),
         // Set once the Deck's choice is known (`perform_application_handshake`).
         desk_privacy: None,
     })
@@ -1491,6 +1498,11 @@ pub fn server_hello_json_for_multi(
         hello = hello.with_usb_hard_devices(capabilities.hid_forward.max_devices());
     }
     hello = hello.with_usb_hid_forward(forwarding_offered(capabilities));
+    // An administrator who disabled USB passthrough gives the Deck one
+    // reason for Native tablet and every device.
+    if let Some(reason) = capabilities.usb_passthrough_disabled {
+        hello = hello.with_usb_passthrough_disabled(reason);
+    }
     // The shared completion decoder reads OUT written counts (#718 R1-05).
     hello = hello.with_usb_out_written_v1();
 
@@ -2657,10 +2669,10 @@ pub fn forwarding_terms(
     client_hello: Option<&arcen_protocol::messages::ClientHelloMsg>,
     capabilities: &AdvertisedCapabilities,
 ) -> crate::forwarded_devices::ForwardingTerms {
-    let unavailable = if capabilities.hid_forward.enabled() {
-        capabilities.virtual_hid.clone().err()
-    } else {
-        Some(arcen_usb_bridge::ForwardRefusal::Disabled.to_string())
+    let unavailable = match capabilities.usb_passthrough_disabled {
+        Some(reason) => Some(reason.to_owned()),
+        None if capabilities.hid_forward.enabled() => capabilities.virtual_hid.clone().err(),
+        None => Some(arcen_usb_bridge::ForwardRefusal::Disabled.to_string()),
     };
     crate::forwarded_devices::ForwardingTerms {
         offered: forwarding_offered(capabilities),
@@ -4045,6 +4057,7 @@ mod tests {
             native_tablet: Err(crate::bridged_tablet::NOT_BUILT.to_owned()),
             virtual_hid: Err(crate::bridged_tablet::NOT_BUILT.to_owned()),
             hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
+            usb_passthrough_disabled: None,
             desk_privacy: None,
         }
     }
@@ -5058,27 +5071,35 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_native_tablet_is_not_offered_and_a_forwarded_tablet_hears_why() {
+    fn disabled_usb_passthrough_offers_neither_native_tablet_nor_devices_and_says_why() {
         use arcen_protocol::messages::InputCapabilityAvailability::{Available, Unavailable};
         use arcen_protocol::messages::{
             ClientHelloMsg, CursorMode, TabletModeCapabilitiesMsg, TabletModeMsg, UsbHardDeviceMsg,
             UsbHidReportDescriptorMsg,
         };
-        use arcen_session::pier_config::NativeTabletSetting;
+        use arcen_session::pier_config::{
+            USB_PASSTHROUGH_DISABLED_REASON, UsbPassthroughPolicy, UsbPassthroughSource,
+        };
         let policy = SessionPolicy {
-            native_tablet: native_tablet_policy(Some(NativeTabletSetting::Disabled)),
+            usb_passthrough: UsbPassthroughPolicy {
+                enabled: false,
+                source: UsbPassthroughSource::Config,
+            },
             ..SessionPolicy::default()
         };
         let reason = policy
-            .native_tablet
+            .usb_passthrough
             .disabled_reason()
             .expect("disabled has a reason");
+        assert_eq!(reason, USB_PASSTHROUGH_DISABLED_REASON);
         // This Mac could create virtual HID devices; the administrator said no.
         let offer = native_tablet_offer(&policy, &Ok(()));
         assert_eq!(offer, Err(reason.to_owned()));
         let offered = AdvertisedCapabilities {
             native_tablet: offer.clone(),
             virtual_hid: Ok(()),
+            hid_forward: policy.usb_passthrough.hid_forward_policy(),
+            usb_passthrough_disabled: policy.usb_passthrough.disabled_reason(),
             ..capabilities()
         };
         let hello = serde_json::from_str::<arcen_protocol::messages::ServerHelloMsg>(
@@ -5091,8 +5112,16 @@ mod tests {
             Unavailable
         );
         assert_eq!(hello.tablet_mode_capabilities.local_termination, Available);
-        // Device forwarding is its own switch (`usb.hid_devices`).
-        assert!(forwarding_offered(&offered));
+        // Device forwarding is off with it, for the same reason.
+        assert!(!forwarding_offered(&offered));
+        assert_eq!(
+            hello.usb_hid_forward(),
+            arcen_protocol::messages::UsbHidForward::Off
+        );
+        assert_eq!(hello.usb_passthrough_disabled(), Some(reason));
+        let terms = forwarding_terms(None, &offered);
+        assert!(!terms.offered);
+        assert_eq!(terms.unavailable.as_deref(), Some(reason));
 
         let intuos5 = UsbHardDeviceMsg {
             vendor_id: 0x056a,

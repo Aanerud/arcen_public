@@ -315,6 +315,20 @@ identical to Linux `/etc/arcen/pier.json`, with Windows-only values under
   display keeps the base block's
   limit, since its CTA-861 extension fills the 256 bytes NvAPI carries
   (`nvapi_headless::describable`, GAP-084).
+- Each NVIDIA headless monitor is planned onto the display whose EDID was
+  written for it, by identity (#968): `prepare_provisioning` returns the
+  display id per contract, the session names each output's display id from
+  its `\\.\DISPLAYn` (`nvapi_headless::provisioned_bindings`) and binds the
+  inventory (`PhysicalOutputInventory::with_bindings`). Never pair them by
+  list position: DXGI order is not NVIDIA output-id order. Three such
+  displays get a 60 s setup budget and four get 90 s, which the broker and
+  the agent each decide from the start packet (shared
+  `SetupBudget::for_plan`). On a vGPU guest every head without its own EDID
+  is a spare, even one the GRID driver reports physically connected
+  (`keeps_its_own_edid`); its rollback is settled once it is inactive with
+  no EDID again. Each Match My
+  Layout step runs `within_setup!`, so a step that runs out is refused by
+  name (`SetupOverrun`) before the broker stops waiting.
 - One Match My Layout monitor whose capenc engine exits is restarted alone
   (#685): its route reports the end with its run, the shared
   `MonitorRestarts` decides, the replacement starts beside the attachment

@@ -28,9 +28,9 @@ Free software under **AGPL-3.0-only** ([licence](#contributing-and-licence)).
 ### Steps
 
 1. **Download** from [Releases](https://github.com/Aanerud/arcen_public/releases):
-   the Deck — `Arcen-Deck-0.24.0-macOS.zip` on an Apple silicon Mac,
-   `Arcen-Deck-Intel-0.24.0-macOS.zip` on an Intel Mac (Apple menu → About
-   This Mac shows which), `Arcen-Deck-0.24.0-windows-x64.msi` on Windows —
+   the Deck — `Arcen-Deck-0.24.1-macOS.zip` on an Apple silicon Mac,
+   `Arcen-Deck-Intel-0.24.1-macOS.zip` on an Intel Mac (Apple menu → About
+   This Mac shows which), `Arcen-Deck-0.24.1-windows-x64.msi` on Windows —
    and the Pier installer for your host. Check them
    against the release's `SHA256SUMS.txt`:
    `shasum -a 256 -c SHA256SUMS.txt --ignore-missing`.
@@ -38,16 +38,16 @@ Free software under **AGPL-3.0-only** ([licence](#contributing-and-licence)).
    TLS identity and the firewall opening, and starts the Pier):
    - Linux, as root:
      ```sh
-     chmod +x install-arcen-pier-0.24.0-linux-x86_64
-     sudo ./install-arcen-pier-0.24.0-linux-x86_64
+     chmod +x install-arcen-pier-0.24.1-linux-x86_64
+     sudo ./install-arcen-pier-0.24.1-linux-x86_64
      ```
      `--check` first shows what it found and would do, and changes nothing.
    - Windows, in **PowerShell as Administrator**, then **reboot** (Windows
      loads Arcen's sign-in provider only at boot):
      ```powershell
-     .\install-arcen-pier-0.24.0-windows-x64.exe
+     .\install-arcen-pier-0.24.1-windows-x64.exe
      ```
-   - macOS: open `ArcenPier-0.24.0.pkg` in **Installer.app** on that Mac
+   - macOS: open `ArcenPier-0.24.1.pkg` in **Installer.app** on that Mac
      (not the `installer` command), then, signed in as the account that will
      be served, approve **Screen & System Audio Recording** and
      **Accessibility** for **Arcen Agent Helper**, and **System Audio
@@ -93,12 +93,15 @@ password and says what to fix. Then see
   tablet); a Windows Deck needs its USB support, which its installer
   includes (a Deck updated from one without it offers **Install USB
   support…** in Settings › USB forwarding). Linux, macOS and Windows
-  hosts offer it. On a Linux host it is off until you enable it, which restarts the
-  running Pier:
+  hosts offer it unless their administrator turned USB passthrough off
+  (`usb.passthrough = "disabled"` in `pier.json`, the one switch for the
+  tablet and every forwarded device). A Linux host needs the kernel's
+  `vhci-hcd`; on Rocky Linux/RHEL the installer installs it with
+  `--usb-passthrough`:
   ```sh
-  sudo ./install-arcen-pier-0.24.0-linux-x86_64 --native-tablet --restart
+  sudo ./install-arcen-pier-<version>-linux-x86_64 --usb-passthrough --restart
   ```
-  On an X11 host, also restart the display manager once while nobody is
+  On an X11 host, restart the display manager once after installing while nobody is
   signed in at the console (`sudo systemctl restart gdm`), or reboot.
   [Pen and tablet guide](docs/operations/pen-tablet-input.md).
 - **Tablet support** (default pen mode): pressure, tilt and eraser over any
@@ -126,7 +129,7 @@ lacks (Ctrl+Alt+Del, Print Screen, F13–F24) are in **Connection › Send Key**
 and **Help › Keyboard Shortcuts** lists the few keys the Deck keeps.
 [User guide: Keyboard](docs/user-guide.md#6-keyboard).
 
-## Status (0.24.0)
+## Status (0.24.1)
 
 | Platform | State |
 | --- | --- |

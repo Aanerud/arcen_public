@@ -6,6 +6,62 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.24.1] — 2026-12-12
+
+A pen and USB release. The pen works fully again on a Linux desktop with the
+Wacom X driver, one setting turns all USB passthrough on or off on every Pier,
+a Pier's log says how each connection ended without recording what a Deck
+sent, and a Windows Pier on an NVIDIA GPU serves up to four headless displays.
+
+### Windows Pier
+
+- On a host with an NVIDIA GPU and no monitors attached, Match My Layout
+  serves three or four displays, each in its place in your arrangement (#969).
+
+### Linux Pier
+
+- The pen has tap, barrel buttons and pressure again on an X11 desktop with
+  the Wacom X driver installed; the installer removes 0.24.0's pen setting and
+  keeps a file of that name an administrator wrote (#967).
+- USB passthrough is on by default; the installer adds the kernel package for
+  it only with `--usb-passthrough` (#964).
+- An upgrade keeps passthrough off where `pier.json` turned Native tablet off
+  or restricts devices, and says how to turn it on (#964, #979).
+- The installer's options are `--usb-passthrough` and `--no-usb-passthrough`;
+  `--native-tablet` still works and never lifts a restriction in `pier.json`
+  (#964, #979).
+- `--check` shows what the install will do, and the installer refuses a
+  `pier.json` the Pier would refuse before it changes anything (#979).
+
+### Every Pier
+
+- `usb.passthrough = "disabled"` in `pier.json` turns off Native tablet and
+  every forwarded USB device together (#964).
+- `usb.native_tablet` and `usb.hid_devices` still load, with a warning;
+  replace them with `usb.passthrough` (#964).
+- The Pier's log names how each connection ended, such as `idle_timeout` or
+  `peer_closed` (#974).
+- The Pier's log records only a known reason when a Deck resets its keys,
+  never text the Deck sent (#975, #978).
+
+### macOS Deck and Windows Deck
+
+- A USB device the host is using keeps its name and shows that it is on the
+  host, instead of "Not plugged in" (#973).
+- When the host has turned USB passthrough off, every device row and the
+  Devices menu give the administrator's reason (#964, #978).
+
+### Known limits
+
+- Linux installer: another root process that edits `pier.json` during an
+  install can change it between the installer's USB check and its write
+  (#980).
+- Linux installer: a wrong type outside the `usb` section of `pier.json`
+  passes the installer, and the Pier then refuses to start with the reason
+  (#981).
+- Windows Pier: two NVIDIA headless displays take 27–29 seconds to connect,
+  close to the 30-second setup limit, so a slower host may refuse them (#969).
+
 ## [0.24.0] — 2026-12-11
 
 A hardening release. Match My Layout serves your primary display and as
@@ -3620,7 +3676,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/Aanerud/arcen_public/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/Aanerud/arcen_public/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/Aanerud/arcen_public/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/Aanerud/arcen_public/compare/v0.23.0...v0.23.1

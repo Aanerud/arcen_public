@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-linux"
-version = "0.24.0"
+version = "0.24.1"
 edition = "2021"
 description = "Arcen Pier (Linux) — native Rust QUIC control plane, PAM auth, session/display management, and capenc supervision."
 publish.workspace = true
@@ -46,9 +46,9 @@ experimental-raw-hid = []
 # Native tablet (ADR 0020, ADR 0021) and device forwarding (ADR 0030): a
 # Deck's physical pen tablet, and its admitted HID devices, attached through
 # the in-tree USB/IP `vhci-hcd` and the fused bridge helper. On by default
-# and in release builds. At run time a tablet is offered only when the
-# administrator sets `usb.native_tablet = "enabled"` in pier.json; device
-# forwarding is on unless `usb.hid_devices.enabled` is `false`.
+# and in release builds. At run time both are offered unless the
+# administrator sets `usb.passthrough = "disabled"` in pier.json, and only
+# where the host has `vhci-hcd`.
 native-tablet = []
 # Builds the Arcen-managed headless GNOME/Mutter Wayland session adapter
 # (`session::wayland`): a private runtime directory, D-Bus session bus,

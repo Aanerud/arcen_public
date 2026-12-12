@@ -23,15 +23,18 @@ use arcen_usb_bridge::{HardUsbSessionSeat, HidForwardPolicy};
 /// ([`configure`]).
 static POLICY: std::sync::OnceLock<HidForwardPolicy> = std::sync::OnceLock::new();
 
-/// Fixes the forwarding policy from `usb.hid_devices` (absent: on) and
-/// writes it at Level 2. Call once, before [`super::prepare_backend`].
-pub fn configure(configured: Option<&HidForwardPolicy>) -> HidForwardPolicy {
+/// Fixes the forwarding policy from the USB passthrough decision (on unless
+/// the administrator disabled it) and writes it at Level 2. Called once by
+/// [`super::configure_usb_passthrough`].
+pub(super) fn configure(
+    passthrough: arcen_session::pier_config::UsbPassthroughPolicy,
+) -> HidForwardPolicy {
     let policy = POLICY
-        .get_or_init(|| HidForwardPolicy::resolve(configured))
+        .get_or_init(|| passthrough.hid_forward_policy())
         .clone();
     usb_forward::policy(
         policy.enabled(),
-        configured.is_some(),
+        passthrough.source != arcen_session::pier_config::UsbPassthroughSource::Default,
         policy.allow().map(<[_]>::len),
         policy.deny().len(),
         policy.max_devices(),
@@ -53,12 +56,15 @@ pub fn max_devices() -> u8 {
 }
 
 /// Why this Pier forwards no device now, whatever the session: the build
-/// lacks the bridge, the administrator turned forwarding off, or no virtual
+/// lacks the bridge, the administrator disabled USB passthrough, or no virtual
 /// host controller is usable. `None`: it forwards.
 #[must_use]
 pub fn unavailable_reason() -> Option<String> {
     if !cfg!(feature = "native-tablet") {
         return Some("this Pier build does not contain the USB bridge".to_owned());
+    }
+    if let Some(reason) = super::usb_passthrough().disabled_reason() {
+        return Some(reason.to_owned());
     }
     if !policy().enabled() {
         return Some(arcen_usb_bridge::ForwardRefusal::Disabled.to_string());
@@ -90,18 +96,11 @@ pub fn is_forwardable(device: &UsbHardDeviceMsg) -> bool {
 #[must_use]
 pub fn status_line() -> String {
     match unavailable_reason() {
-        None => {
-            let policy = policy();
-            let narrowed = if policy.allow().is_some() || !policy.deny().is_empty() {
-                ", as usb.hid_devices allows and denies"
-            } else {
-                ", every device the shared classifier admits"
-            };
-            format!(
-                "USB device forwarding: on{narrowed}, up to {} devices at once",
-                policy.max_devices()
-            )
-        }
+        None => format!(
+            "USB device forwarding: on, every device the shared classifier admits, up to {} \
+             devices at once",
+            policy().max_devices()
+        ),
         Some(reason) => format!("USB device forwarding: off: {reason}"),
     }
 }

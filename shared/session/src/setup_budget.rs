@@ -18,6 +18,15 @@
 //! ([`ReadinessWait::grant`]) lengthen their limits by the same amount, so the
 //! agent keeps its [`REFUSAL_MARGIN`], and neither ever waits past
 //! [`AGENT_READY_CEILING`].
+//!
+//! A session whose own plan needs longer gets a longer budget, decided once
+//! from facts the broker and the agent both have before the agent starts
+//! ([`SetupBudget::for_plan`]): three NVIDIA headless displays, which
+//! measured 38 to 43 s to set up, and four, which measured 33 to 65 s
+//! (#968). Nothing else changes: every other
+//! session keeps [`AGENT_READY_TIMEOUT`], and no budget exceeds
+//! [`AGENT_READY_HARD_CAP`]. A step that runs out of it is refused by name
+//! ([`SetupOverrun`]) before the broker gives up.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -25,12 +34,18 @@ use std::time::{Duration, Instant};
 const AGENT_READY_SECS: u64 = 30;
 const REFUSAL_MARGIN_SECS: u64 = 5;
 const REPLAN_EXTENSION_SECS: u64 = 15;
+const HEADLESS_MULTI_READY_SECS: u64 = 60;
+const HEADLESS_FOUR_READY_SECS: u64 = 90;
+const HARD_CAP_SECS: u64 = 105;
 
 /// How long a broker waits for its agent's readiness (or refusal) after it
 /// sends the start packet.
 pub const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(AGENT_READY_SECS);
 /// Kept back from the broker's wait for the agent to roll back and refuse.
 pub const REFUSAL_MARGIN: Duration = Duration::from_secs(REFUSAL_MARGIN_SECS);
+/// What an abandoned step leaves of the broker's wait for the agent's
+/// refusal to reach it over the local channel.
+pub const REFUSAL_SEND_MARGIN: Duration = Duration::from_secs(1);
 /// The longest any agent setup step may run, counted from the start packet.
 pub const AGENT_SETUP_BUDGET: Duration =
     Duration::from_secs(AGENT_READY_SECS - REFUSAL_MARGIN_SECS);
@@ -42,6 +57,145 @@ pub const REPLAN_EXTENSION: Duration = Duration::from_secs(REPLAN_EXTENSION_SECS
 /// The longest a broker ever waits for its agent, every extension included.
 pub const AGENT_READY_CEILING: Duration =
     Duration::from_secs(AGENT_READY_SECS + REPLAN_EXTENSION_SECS);
+/// The longest any setup budget, its extensions included, may ever be.
+pub const AGENT_READY_HARD_CAP: Duration = Duration::from_secs(HARD_CAP_SECS);
+/// From how many NVIDIA headless displays a session's setup needs the longer
+/// budget. Two measured 25.8 to 28.2 s, inside [`AGENT_READY_TIMEOUT`]; three
+/// measured 30 to 34 s to apply the layout and about 11 s more to start
+/// capture (#968).
+pub const HEADLESS_MULTI_MONITORS: usize = 3;
+/// From how many NVIDIA headless displays the four-display budget applies.
+/// Four measured 33 to 35 s (four landscape) and 59 to 65 s (two of them
+/// portrait) on a V100D-16Q guest (#968); 90 s keeps the same share of
+/// headroom three screens have under 60 s.
+pub const HEADLESS_FOUR_MONITORS: usize = 4;
+
+/// Who makes the displays a session is set up on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupDisplays {
+    /// Displays the host already has (attached outputs, the console).
+    Existing,
+    /// NVIDIA headless displays the Pier writes an EDID for and activates.
+    NvidiaHeadless,
+    /// Displays an indirect display driver creates (Arcen's `IddCx`).
+    IndirectDisplay,
+}
+
+/// The facts a session's setup budget is decided from: who makes its
+/// displays and how many the Deck may be served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupPlan {
+    pub displays: SetupDisplays,
+    pub monitors: usize,
+}
+
+/// How long one session's setup may take: the broker's readiness wait, and
+/// the agent's own budget [`REFUSAL_MARGIN`] inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupBudget {
+    ready: Duration,
+}
+
+impl SetupBudget {
+    /// Every session's budget unless its plan earns a longer one.
+    pub const BASE: Self = Self {
+        ready: AGENT_READY_TIMEOUT,
+    };
+
+    /// The budget for `plan`: [`Self::BASE`], 60 s for three NVIDIA
+    /// headless displays, 90 s for [`HEADLESS_FOUR_MONITORS`] or more.
+    #[must_use]
+    pub const fn for_plan(plan: SetupPlan) -> Self {
+        match plan.displays {
+            SetupDisplays::NvidiaHeadless if plan.monitors >= HEADLESS_FOUR_MONITORS => Self {
+                ready: Duration::from_secs(HEADLESS_FOUR_READY_SECS),
+            },
+            SetupDisplays::NvidiaHeadless if plan.monitors >= HEADLESS_MULTI_MONITORS => Self {
+                ready: Duration::from_secs(HEADLESS_MULTI_READY_SECS),
+            },
+            SetupDisplays::NvidiaHeadless
+            | SetupDisplays::Existing
+            | SetupDisplays::IndirectDisplay => Self::BASE,
+        }
+    }
+
+    /// How long the broker waits for its agent's readiness.
+    #[must_use]
+    pub const fn ready_timeout(self) -> Duration {
+        self.ready
+    }
+
+    /// How long the agent's setup may take, [`REFUSAL_MARGIN`] short of the
+    /// broker's wait.
+    #[must_use]
+    pub const fn agent_budget(self) -> Duration {
+        self.ready.saturating_sub(REFUSAL_MARGIN)
+    }
+
+    /// The longest the broker waits, every extension included.
+    #[must_use]
+    pub fn ceiling(self) -> Duration {
+        (self.ready + REPLAN_EXTENSION).min(AGENT_READY_HARD_CAP)
+    }
+}
+
+/// A step of a session's setup, named in the refusal when it runs out of
+/// the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    /// Writing and activating the displays a provider makes.
+    DisplayProvisioning,
+    /// Waiting for the operating system to list the session's displays.
+    DisplaySettle,
+    /// Naming which display was made for which Deck screen.
+    DisplayPairing,
+    /// Applying and verifying the session's display layout.
+    TopologyApply,
+    /// Starting capture and encoding.
+    CaptureStart,
+}
+
+impl SetupStep {
+    /// The step as the Deck reads it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DisplayProvisioning => "display provisioning",
+            Self::DisplaySettle => "waiting for the displays to settle",
+            Self::DisplayPairing => "pairing each screen with its display",
+            Self::TopologyApply => "applying the display layout",
+            Self::CaptureStart => "starting capture",
+        }
+    }
+}
+
+/// A setup step that did not finish inside the session's budget. The
+/// session is refused with it and its displays rolled back; it is not tried
+/// again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupOverrun {
+    pub step: SetupStep,
+    pub budget: SetupBudget,
+}
+
+impl SetupOverrun {
+    /// The refusal the Deck is shown (`multi_monitor_refused`).
+    #[must_use]
+    pub fn refusal(self) -> crate::session_setup::SetupRefusal {
+        crate::session_setup::SetupRefusal::multi_monitor(self)
+    }
+}
+
+impl std::fmt::Display for SetupOverrun {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} did not finish within this host's {} s setup budget",
+            self.step.label(),
+            self.budget.agent_budget().as_secs()
+        )
+    }
+}
 
 /// Work that may lengthen a session's setup, each at most once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +242,7 @@ impl SetupExtension {
 struct Setup {
     deadline: Instant,
     granted: u8,
+    budget: SetupBudget,
 }
 
 /// The agent's setup deadline while it is setting up, and nothing after.
@@ -106,10 +261,46 @@ impl SetupDeadline {
 
     /// The agent received its start packet at `started`.
     pub fn begin(&self, started: Instant) {
+        self.begin_with(started, SetupBudget::BASE);
+    }
+
+    /// The agent received its start packet at `started` for a session whose
+    /// plan has `budget` ([`SetupBudget::for_plan`], as its broker decided).
+    pub fn begin_with(&self, started: Instant, budget: SetupBudget) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Setup {
-            deadline: started + AGENT_SETUP_BUDGET,
+            deadline: started + budget.agent_budget(),
             granted: 0,
+            budget,
         });
+    }
+
+    /// `step` ran out of the budget when it ended at `now`; `None` while
+    /// time is left or outside setup.
+    #[must_use]
+    pub fn overrun(&self, step: SetupStep, now: Instant) -> Option<SetupOverrun> {
+        self.setup()
+            .filter(|setup| now >= setup.deadline)
+            .map(|setup| SetupOverrun {
+                step,
+                budget: setup.budget,
+            })
+    }
+
+    /// This setup's budget; `None` outside setup.
+    #[must_use]
+    pub fn budget(&self) -> Option<SetupBudget> {
+        self.setup().map(|setup| setup.budget)
+    }
+
+    /// When a step still running is given up and the session refused:
+    /// [`REFUSAL_SEND_MARGIN`] before the broker's wait ends, so a step that
+    /// finishes inside the broker's wait is never refused (two screens keep
+    /// all of their 30 s, #968) and the refusal still reaches the broker
+    /// first. `None` outside setup.
+    #[must_use]
+    pub fn abandon_at(&self) -> Option<Instant> {
+        self.setup()
+            .map(|setup| setup.deadline + REFUSAL_MARGIN.saturating_sub(REFUSAL_SEND_MARGIN))
     }
 
     /// The agent answered the broker; later waits (re-attachments) keep only
@@ -174,16 +365,25 @@ pub struct ReadinessWait {
     sent: Instant,
     deadline: Instant,
     granted: u8,
+    budget: SetupBudget,
 }
 
 impl ReadinessWait {
     /// The broker sent the start packet at `sent`.
     #[must_use]
     pub fn new(sent: Instant) -> Self {
+        Self::with_budget(sent, SetupBudget::BASE)
+    }
+
+    /// The broker sent the start packet at `sent` for a session whose plan
+    /// has `budget` ([`SetupBudget::for_plan`], as its agent decides it).
+    #[must_use]
+    pub fn with_budget(sent: Instant, budget: SetupBudget) -> Self {
         Self {
             sent,
-            deadline: sent + AGENT_READY_TIMEOUT,
+            deadline: sent + budget.ready_timeout(),
             granted: 0,
+            budget,
         }
     }
 
@@ -202,7 +402,7 @@ impl ReadinessWait {
     #[must_use]
     pub fn extended_by(&self) -> Duration {
         self.deadline
-            .saturating_duration_since(self.sent + AGENT_READY_TIMEOUT)
+            .saturating_duration_since(self.sent + self.budget.ready_timeout())
     }
 
     /// Grants the agent's claim of `extension`: the new deadline, or `None`
@@ -212,7 +412,7 @@ impl ReadinessWait {
             return None;
         }
         self.granted |= extension.bit();
-        self.deadline = (self.deadline + extension.grant()).min(self.sent + AGENT_READY_CEILING);
+        self.deadline = (self.deadline + extension.grant()).min(self.sent + self.budget.ceiling());
         Some(self.deadline)
     }
 
@@ -439,6 +639,106 @@ mod tests {
         let reason = broker.timed_out_reason(broker.deadline());
         assert!(reason.contains("within 45 s"), "{reason}");
         assert!(reason.contains("15 s of them"), "{reason}");
+    }
+
+    #[test]
+    fn only_three_or_more_nvidia_headless_displays_earn_a_longer_budget() {
+        use SetupDisplays::{Existing, IndirectDisplay, NvidiaHeadless};
+        let table = [
+            (Existing, [30, 30, 30, 30]),
+            (IndirectDisplay, [30, 30, 30, 30]),
+            (NvidiaHeadless, [30, 30, 60, 90]),
+        ];
+        for (displays, ready) in table {
+            for (monitors, seconds) in (1..=4).zip(ready) {
+                let budget = SetupBudget::for_plan(SetupPlan { displays, monitors });
+                assert_eq!(
+                    budget.ready_timeout(),
+                    Duration::from_secs(seconds),
+                    "{displays:?} x{monitors}"
+                );
+                // The agent always refuses a margin before the broker gives up,
+                // and no budget, extensions included, passes the hard cap.
+                assert_eq!(
+                    budget.agent_budget() + REFUSAL_MARGIN,
+                    budget.ready_timeout()
+                );
+                assert!(budget.ready_timeout() <= budget.ceiling());
+                assert!(budget.ceiling() <= AGENT_READY_HARD_CAP);
+            }
+        }
+        // What every other session had keeps exactly its old limits.
+        assert_eq!(SetupBudget::BASE.ready_timeout(), AGENT_READY_TIMEOUT);
+        assert_eq!(SetupBudget::BASE.agent_budget(), AGENT_SETUP_BUDGET);
+        assert_eq!(SetupBudget::BASE.ceiling(), AGENT_READY_CEILING);
+        assert_eq!(
+            ReadinessWait::new(Instant::now()).budget,
+            ReadinessWait::with_budget(Instant::now(), SetupBudget::BASE).budget
+        );
+    }
+
+    #[test]
+    fn a_longer_budget_keeps_both_sides_in_step_through_a_replan() {
+        let budget = SetupBudget::for_plan(SetupPlan {
+            displays: SetupDisplays::NvidiaHeadless,
+            monitors: 3,
+        });
+        let sent = Instant::now();
+        let mut broker = ReadinessWait::with_budget(sent, budget);
+        let agent = SetupDeadline::new();
+        agent.begin_with(sent, budget);
+        assert_eq!(broker.deadline(), sent + Duration::from_secs(60));
+        assert_eq!(
+            agent.wait_deadline(sent, Duration::from_secs(600)),
+            sent + Duration::from_secs(55)
+        );
+        let agent_deadline = agent.extend(SetupExtension::Replan).expect("first claim");
+        let broker_deadline = broker.grant(SetupExtension::Replan).expect("first grant");
+        assert_eq!(agent_deadline + REFUSAL_MARGIN, broker_deadline);
+        assert!(broker_deadline <= sent + AGENT_READY_HARD_CAP);
+        assert_eq!(broker.extended_by(), REPLAN_EXTENSION);
+    }
+
+    #[test]
+    fn a_step_that_runs_out_is_refused_by_name_before_the_broker_gives_up() {
+        let budget = SetupBudget::for_plan(SetupPlan {
+            displays: SetupDisplays::NvidiaHeadless,
+            monitors: 3,
+        });
+        let sent = Instant::now();
+        let agent = SetupDeadline::new();
+        assert_eq!(agent.overrun(SetupStep::TopologyApply, sent), None);
+        assert_eq!(agent.abandon_at(), None);
+        agent.begin_with(sent, budget);
+        let deadline = sent + budget.agent_budget();
+        assert_eq!(
+            agent.overrun(
+                SetupStep::TopologyApply,
+                sent + budget
+                    .agent_budget()
+                    .saturating_sub(Duration::from_millis(1))
+            ),
+            None
+        );
+        let overrun = agent
+            .overrun(SetupStep::TopologyApply, deadline)
+            .expect("ran out");
+        let abandon = agent.abandon_at().expect("in setup");
+        let broker = ReadinessWait::with_budget(sent, budget).deadline();
+        assert!(deadline < abandon);
+        assert_eq!(abandon + REFUSAL_SEND_MARGIN, broker);
+        let refusal = overrun.refusal();
+        assert_eq!(
+            refusal.message(),
+            "multi_monitor_refused: applying the display layout did not finish within this \
+             host's 55 s setup budget"
+        );
+        assert_eq!(
+            crate::session_setup::SetupRefusal::from_message(&refusal.message()),
+            Some(refusal)
+        );
+        agent.end();
+        assert_eq!(agent.overrun(SetupStep::CaptureStart, deadline), None);
     }
 
     #[test]

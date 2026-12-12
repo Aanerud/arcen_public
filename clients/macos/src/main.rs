@@ -1857,7 +1857,7 @@ async fn input_smoke(
         serde_json::json!({"type":"key_event","scan_code":16777248,"pressed":true,"modifiers":1,"server_x":-1,"server_y":-1,"sequence":6,"timestamp_ns":0,"coalescable":false}),
         serde_json::json!({"type":"key_event","scan_code":16777248,"pressed":false,"modifiers":1,"server_x":-1,"server_y":-1,"sequence":7,"timestamp_ns":0,"coalescable":false}),
         serde_json::json!({"type":"key_event","scan_code":16777249,"pressed":true,"modifiers":2,"server_x":-1,"server_y":-1,"sequence":8,"timestamp_ns":0,"coalescable":false}),
-        serde_json::json!({"type":"key_reset_modifiers","reason":"input-smoke held-state teardown"}),
+        serde_json::json!({"type":"key_reset_modifiers","reason":"input_smoke_teardown"}),
     ];
     for event in events {
         session
@@ -2178,7 +2178,7 @@ async fn keys_smoke(
                     .commands
                     .send(SessionCommand::Json(serde_json::json!({
                         "type": "key_reset_modifiers",
-                        "reason": "input-smoke keys reset",
+                        "reason": "input_smoke_keys_reset",
                     })))
                     .map_err(|_| "session closed while resetting keys".to_string())?;
             }
@@ -2661,7 +2661,7 @@ async fn paste_smoke(
     // key is released, as the Deck does before typing.
     for json in [
         serde_json::json!({"type":"mouse_move","x":0.5,"y":0.5,"server_x":-1,"server_y":-1,"sequence":1,"timestamp_ns":0,"coalescable":true}),
-        serde_json::json!({"type":"key_reset_modifiers","reason":"input-smoke paste"}),
+        serde_json::json!({"type":"key_reset_modifiers","reason":"input_smoke_paste"}),
     ] {
         session
             .commands
@@ -5014,6 +5014,33 @@ mod tests {
             arcen_protocol::messages::VideoSelectionIntent::AdaptivePerformance
         );
         assert_eq!(options.profile.pipeline, None);
+    }
+
+    #[test]
+    fn every_committed_monitor_fixture_makes_a_smoke_layout() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        let fixtures = [
+            ("fixture-16x9-9x16.json", 2),
+            ("fixture-9x16-16x9-16x9.json", 3),
+            ("fixture-16x9-9x16-16x9.json", 3),
+            ("fixture-9x16-primary.json", 3),
+            ("fixture-4-mixed.json", 4),
+            ("fixture-4-landscape.json", 4),
+            ("fixture-mixed-scale.json", 2),
+            ("fixture-rotated.json", 2),
+        ];
+        for (name, count) in fixtures {
+            let mut args = base_smoke_args();
+            args[1] = "multi-monitor-smoke".to_string();
+            args.extend(["--monitor-fixture".to_string(), format!("{data}/{name}")]);
+            let options = connect_options_from_cli_args(&args)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let selection = options
+                .multi_monitor_topology
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}: no multi-monitor selection"));
+            assert_eq!(selection.topology.monitors().len(), count, "{name}");
+        }
     }
 
     #[test]

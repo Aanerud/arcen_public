@@ -221,11 +221,13 @@ struct Options {
     disable_gdm: bool,
     /// Put back what `--disable-gdm` changed, then exit.
     restore_gdm: bool,
-    /// Do not install `kernel-modules-internal` (Native tablet's `vhci-hcd`)
-    /// on a Rocky/RHEL-family host, even with Native tablet enabled.
+    /// Do not install `kernel-modules-internal` (USB passthrough's
+    /// `vhci-hcd`) on a Rocky/RHEL-family host, even with passthrough
+    /// enabled explicitly.
     no_native_tablet_modules: bool,
-    /// `--native-tablet` / `--no-native-tablet`: the administrator's
-    /// `usb.native_tablet` choice; `None` keeps the configuration's.
+    /// `--usb-passthrough` / `--no-usb-passthrough` (or the deprecated
+    /// `--native-tablet` / `--no-native-tablet`): the administrator's
+    /// `usb.passthrough` choice; `None` keeps the configuration's.
     native_tablet: Option<native_tablet::Choice>,
     /// `--console-outputs` / `--no-console-outputs`: force virtual outputs
     /// on a headless console, or remove Arcen's; `None` keeps what is there.
@@ -334,15 +336,28 @@ fn parse_args() -> Result<Options, String> {
                 }
                 options.login_display_convention = Some(choice);
             }
-            "--native-tablet" | "--no-native-tablet" => {
-                let choice = if arg == "--native-tablet" {
-                    native_tablet::Choice::Enable
-                } else {
-                    native_tablet::Choice::Disable
+            "--usb-passthrough"
+            | "--no-usb-passthrough"
+            | "--native-tablet"
+            | "--no-native-tablet" => {
+                if arg.contains("native-tablet") {
+                    println!(
+                        "note: {arg} is deprecated: it sets usb.passthrough, which turns Native \
+                         tablet and device forwarding on or off together; use {}",
+                        arg.replace("native-tablet", "usb-passthrough")
+                    );
+                }
+                let choice = match arg.as_str() {
+                    "--usb-passthrough" => native_tablet::Choice::Enable,
+                    "--native-tablet" => native_tablet::Choice::LegacyEnable,
+                    _ => native_tablet::Choice::Disable,
                 };
-                if options.native_tablet.is_some_and(|chosen| chosen != choice) {
+                if options
+                    .native_tablet
+                    .is_some_and(|chosen| chosen.enables() != choice.enables())
+                {
                     return Err(
-                        "--native-tablet and --no-native-tablet exclude each other".to_string()
+                        "--usb-passthrough and --no-usb-passthrough exclude each other".to_string(),
                     );
                 }
                 options.native_tablet = Some(choice);
@@ -406,7 +421,7 @@ fn parse_args() -> Result<Options, String> {
                      \x20                        [--extra-san NAME-OR-IP] [--check]\n\
                      \x20                        [--qualify-output WIDTHxHEIGHT@HZ]\n\
                      \x20                        [--disable-gdm | --restore-gdm]\n\
-                     \x20                        [--native-tablet | --no-native-tablet]\n\
+                     \x20                        [--usb-passthrough | --no-usb-passthrough]\n\
                      \x20                        [--no-native-tablet-modules]\n\
                      \x20                        [--console-outputs N|HEADS | --no-console-outputs]\n\
                      \x20                        [--login-display-convention | --no-login-display-convention]\n\
@@ -434,18 +449,26 @@ fn parse_args() -> Result<Options, String> {
                      --restore-gdm  Put the display manager back as it was, then exit.\n\
                      \x20            --uninstall does this too.\n\
                      \n\
-                     --native-tablet  Enable Native tablet: a Deck's physical pen tablet\n\
-                     \x20            attached to the remote desktop as a virtual USB device\n\
-                     \x20            (sets usb.native_tablet = \"enabled\" in pier.json). On\n\
-                     \x20            Rocky Linux/RHEL the installer then installs\n\
-                     \x20            kernel-modules-internal for the running kernel (devel\n\
-                     \x20            repository, GPG checked), which carries the in-tree USB/IP\n\
-                     \x20            controller vhci-hcd; the Pier loads it when it starts.\n\
-                     \x20            Off unless chosen; an upgrade keeps the current choice.\n\
-                     --no-native-tablet  Disable it (usb.native_tablet = \"disabled\") and\n\
-                     \x20            remove the package if this installer installed it.\n\
+                     --usb-passthrough  USB passthrough, on by default: a Deck's pen\n\
+                     \x20            tablet (Native tablet) and its admitted HID devices attached\n\
+                     \x20            to the remote desktop as virtual USB devices (sets\n\
+                     \x20            usb.passthrough = \"enabled\" in pier.json). Only with\n\
+                     \x20            this option (or \"enabled\" already written), on Rocky\n\
+                     \x20            Linux/RHEL the installer installs kernel-modules-internal\n\
+                     \x20            for the running kernel (devel repository, GPG checked),\n\
+                     \x20            which carries the in-tree USB/IP controller vhci-hcd; the\n\
+                     \x20            Pier loads it when it starts. An upgrade keeps the current\n\
+                     \x20            choice, including the usb.native_tablet = \"disabled\"\n\
+                     \x20            that 0.19.0-0.24.0 wrote: run with this option to turn it on.\n\
+                     --no-usb-passthrough  Turn all USB passthrough off\n\
+                     \x20            (usb.passthrough = \"disabled\") and remove the package if\n\
+                     \x20            this installer installed it. --native-tablet and\n\
+                     \x20            --no-native-tablet are deprecated names for these two;\n\
+                     \x20            --native-tablet changes nothing where pier.json restricts\n\
+                     \x20            device forwarding (usb.hid_devices, or passthrough\n\
+                     \x20            \"disabled\"): only --usb-passthrough lifts that.\n\
                      --no-native-tablet-modules  Install no kernel package even with\n\
-                     \x20            Native tablet enabled (you provide vhci-hcd yourself).\n\
+                     \x20            USB passthrough enabled (you provide vhci-hcd yourself).\n\
                      \x20            --uninstall removes the package only if the installer\n\
                      \x20            installed it.\n\
                      \n\
@@ -659,16 +682,41 @@ fn existing_config(options: &Options, log: &mut desktop::InstallLog) -> desktop:
     if options.force {
         return desktop::ExistingConfig::default();
     }
-    match fs::read_to_string(&path) {
-        Ok(text) => desktop::parse_existing_config(&text).unwrap_or_else(|error| {
+    // Read as every other site-file read: no link followed, regular file
+    // only, never blocking on a FIFO.
+    match native_tablet::read_site(&path).map(|bytes| bytes.map(String::from_utf8)) {
+        Ok(Some(Ok(text))) => desktop::parse_existing_config(&text).unwrap_or_else(|error| {
             log.note(format!(
                 "warning: {}: {error}; deciding as for capture.provider = \"auto\"",
                 path.display()
             ));
             desktop::ExistingConfig::default()
         }),
-        Err(_) => desktop::ExistingConfig::default(),
+        Ok(Some(Err(error))) => {
+            log.note(format!(
+                "warning: {}: {error}; deciding as for capture.provider = \"auto\"",
+                path.display()
+            ));
+            desktop::ExistingConfig::default()
+        }
+        Ok(None) => desktop::ExistingConfig::default(),
+        Err(error) => {
+            log.note(format!(
+                "warning: {error}; deciding as for capture.provider = \"auto\""
+            ));
+            desktop::ExistingConfig::default()
+        }
     }
+}
+
+/// The configuration `--check` previews, read once: the packaged template
+/// under `--force` (the site file is not opened) or without a site file,
+/// otherwise one safe read of it (no link followed, regular file only,
+/// never blocking).
+fn config_snapshot(options: &Options) -> Result<String, String> {
+    let path = map_path(&options.prefix, "/etc/arcen/pier.json");
+    native_tablet::refuse_non_regular_site(&path)?;
+    native_tablet::kept_config(options.force, || native_tablet::read_site(&path))
 }
 
 /// `--check`: what this host has and what the installer would do. Writes
@@ -686,8 +734,17 @@ fn check(options: &Options) -> Result<(), String> {
     for absent in &recommended {
         println!("missing (recommended): {absent}");
     }
-    native_tablet::describe(options.native_tablet, options.no_native_tablet_modules);
-    display_convention::describe(matches!(plan, Some(InstallPlan::Xorg { .. })), &mut log);
+    let snapshot = config_snapshot(options);
+    let usb = native_tablet::describe(
+        options.native_tablet,
+        options.no_native_tablet_modules,
+        snapshot.as_deref().map_err(String::as_str),
+    );
+    display_convention::describe(
+        matches!(plan, Some(InstallPlan::Xorg { .. })),
+        snapshot.as_deref().ok(),
+        &mut log,
+    );
     println!();
     match plan {
         Some(InstallPlan::Xorg { .. }) => println!(
@@ -705,7 +762,11 @@ fn check(options: &Options) -> Result<(), String> {
         ),
         None => {}
     }
-    if missing.is_empty() {
+    if let Err(error) = usb {
+        Err(format!(
+            "the installer would stop: {error} (nothing was written)"
+        ))
+    } else if missing.is_empty() {
         println!("Nothing was written.");
         Ok(())
     } else {
@@ -1165,6 +1226,9 @@ fn install_logged(options: &Options, log: &mut desktop::InstallLog) -> Result<()
     let mut transaction = InstallTransaction::new();
     let plan = detect_desktop(options, log)?;
     preflight(options, plan)?;
+    // Decided from the site file's original bytes, before any write or
+    // migration re-serialises it: a file the Pier would refuse stops here.
+    let usb_decision = native_tablet::decide(options, options.native_tablet)?;
     transaction
         .apply(InstallEvent::PreflightPassed)
         .map_err(|error| format!("installer transaction: {error}"))?;
@@ -1246,10 +1310,17 @@ fn install_logged(options: &Options, log: &mut desktop::InstallLog) -> Result<()
     install_login_session(options, log)?;
     install_domain_logon(options, log)?;
     install_xorg_bridge_ignore(options, log)?;
-    install_xorg_wacom_pen(options, log)?;
+    retire_xorg_wacom_pen(options, log)?;
     console_outputs::install(options, log)?;
-    if native_tablet::apply_choice(options, options.native_tablet, log)? {
-        native_tablet::ensure(options, options.no_native_tablet_modules, log);
+    let passthrough =
+        native_tablet::apply_decision(options, options.native_tablet, usb_decision, log)?;
+    if passthrough.enabled {
+        native_tablet::ensure(
+            options,
+            options.no_native_tablet_modules,
+            passthrough.requested,
+            log,
+        );
     }
     display_convention::install(options, matches!(plan, Some(InstallPlan::Xorg { .. })), log)?;
     if options.dry_run {
@@ -2087,79 +2158,53 @@ fn remove_xorg_bridge_ignore(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Where distributions install the Wacom X driver (`xf86-input-wacom`): RHEL,
-/// Rocky and Fedora; Debian and Ubuntu; Arch.
-const WACOM_XORG_DRIVER_PATHS: &[&str] = &[
-    "/usr/lib64/xorg/modules/input/wacom_drv.so",
-    "/usr/lib/xorg/modules/input/wacom_drv.so",
-    "/usr/lib/x86_64-linux-gnu/xorg/modules/input/wacom_drv.so",
-];
-
-/// Installs the Xorg class that drives Arcen's virtual tablet pen with the
-/// Wacom X driver, so the pen appears as a Wacom stylus and eraser, as a
-/// local tablet does (#946). Only
-/// when the driver is installed: the class names it, and an X server without
-/// it would leave the pen with no driver. A file of the same name that is
-/// not Arcen's is kept; Arcen's own is removed once the driver is gone.
-fn install_xorg_wacom_pen(options: &Options, log: &mut desktop::InstallLog) -> Result<(), String> {
-    use arcen_input::virtual_device::{XORG_WACOM_PEN_PATH, xorg_wacom_pen_conf};
-    let driver = WACOM_XORG_DRIVER_PATHS
-        .iter()
-        .any(|path| map_path(&options.prefix, path).is_file());
-    let conf = xorg_wacom_pen_conf();
-    let existing = match xorg_wacom_pen_file(options) {
-        Ok(existing) => existing,
-        Err(error) => {
+/// Removes the Xorg class Arcen 0.24.0's installer wrote, which bound
+/// Arcen's pen to the Wacom X driver and lost its tap, barrel buttons and
+/// pressure (#946): Arcen's pen is a libinput tablet on X11. Only Arcen's
+/// exact bytes are removed; any other file of that name is an
+/// administrator's, kept and reported.
+fn retire_xorg_wacom_pen(options: &Options, log: &mut desktop::InstallLog) -> Result<(), String> {
+    use arcen_input::virtual_device::XORG_WACOM_PEN_PATH as PATH;
+    match xorg_wacom_pen_file(options) {
+        Ok(Some(true)) => {
+            remove_file(options, PATH)?;
             log.note(format!(
-                "warning: {XORG_WACOM_PEN_PATH} could not be read ({error}); kept"
+                "Pen (X11): removed {PATH}; Arcen's pen uses libinput again. A desktop that \
+                 is already running picks this up after its user signs out and in."
             ));
-            return Ok(());
         }
-    };
-    if !driver {
-        if existing == Some(true) {
-            remove_file(options, XORG_WACOM_PEN_PATH)?;
-        }
-        log.note(
-            "Pen (X11): the Wacom X driver is not installed, so Arcen's pen is a libinput \
-             tablet. To present it as a Wacom stylus, install xorg-x11-drv-wacom \
-             (xserver-xorg-input-wacom on Debian and Ubuntu) and run the installer again.",
-        );
-        return Ok(());
+        Ok(Some(false)) => log.note(format!(
+            "warning: {PATH} is not Arcen's; kept. It drives Arcen's pen with the Wacom X \
+             driver, under which the pen can lose tap, buttons and pressure"
+        )),
+        Ok(None) => {}
+        Err(error) => log.note(format!("warning: {PATH} could not be read ({error}); kept")),
     }
-    match existing {
-        Some(true) => return Ok(()),
-        Some(false) => {
-            log.note(format!(
-                "warning: {XORG_WACOM_PEN_PATH} exists and is not Arcen's; kept. Arcen's pen \
-                 stays a libinput tablet unless that file binds it"
-            ));
-            return Ok(());
-        }
-        None => {}
-    }
-    write_atomic(options, XORG_WACOM_PEN_PATH, conf.as_bytes(), 0o644, true)?;
-    log.note(format!(
-        "Pen (X11): installed {XORG_WACOM_PEN_PATH}, which drives Arcen's pen with the Wacom X \
-         driver, so it appears as a Wacom stylus and eraser. A desktop that is already running \
-         uses it after its user signs out and in again. In Autodesk Flame, set the tablet's \
-         pointer margins to 0: a margin scales the pen."
-    ));
     Ok(())
 }
 
 /// Whether the Wacom X driver class path holds exactly the bytes Arcen
-/// writes (`Some(true)`, Arcen's), anything else (`Some(false)`, an
+/// 0.24.0 wrote (`Some(true)`, Arcen's), anything else (`Some(false)`, an
 /// administrator's, kept), or nothing (`None`). A file is Arcen's only byte
 /// for byte: an administrator who edits it owns it. A later change to the
-/// class text must also recognise the text it replaces.
-fn xorg_wacom_pen_file(options: &Options) -> std::io::Result<Option<bool>> {
+/// class text must also recognise the text it replaces. The path is opened
+/// without following a link and without blocking ([`open_site_file`]): a
+/// link, FIFO or other non-regular entry is an error, so it is kept; at most
+/// one byte more than Arcen's text is read.
+fn xorg_wacom_pen_file(options: &Options) -> Result<Option<bool>, String> {
     use arcen_input::virtual_device::{XORG_WACOM_PEN_PATH, xorg_wacom_pen_conf};
-    match fs::read(map_path(&options.prefix, XORG_WACOM_PEN_PATH)) {
-        Ok(bytes) => Ok(Some(bytes == xorg_wacom_pen_conf().as_bytes())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    use std::io::Read as _;
+    let path = map_path(&options.prefix, XORG_WACOM_PEN_PATH);
+    let Some((file, _)) = open_site_file(&path)? else {
+        return Ok(None);
+    };
+    let expected = xorg_wacom_pen_conf();
+    let limit = u64::try_from(expected.len()).map_or(u64::MAX, |len| len.saturating_add(1));
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    Ok(Some(bytes == expected.as_bytes()))
 }
 
 /// Removes the Wacom X driver class for Arcen's pen, if it is Arcen's.
@@ -4497,12 +4542,249 @@ mod tests {
         let _ = fs::remove_dir_all(&prefix);
     }
 
-    /// The Wacom X driver class for Arcen's pen is installed only with the
-    /// driver, removed when the driver is gone and at uninstall, and a file
-    /// of the same name that is not Arcen's is never touched (#946).
+    /// The Wacom X driver class 0.24.0 installed is never written again and is
+    /// removed on upgrade only byte for byte; an administrator's file, or a
+    /// path that cannot be read, is kept (#946).
     #[test]
-    fn the_xorg_wacom_pen_class_follows_the_wacom_driver() {
+    fn an_upgrade_keeps_an_old_usb_opt_out_and_an_explicit_choice_keeps_file_access() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let prefix = test_prefix("usb-passthrough-upgrade");
+        let options = Options {
+            prefix: prefix.clone(),
+            dry_run: false,
+            uninstall: false,
+            purge: false,
+            force: false,
+            no_service: true,
+            restart: false,
+            check: false,
+            qualify_outputs: Vec::new(),
+            extra_sans: Vec::new(),
+            disable_gdm: false,
+            restore_gdm: false,
+            no_native_tablet_modules: false,
+            native_tablet: None,
+            console_outputs: None,
+            login_display_convention: None,
+        };
+        let path = map_path(&prefix, "/etc/arcen/pier.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // v0.24.0's file, unedited: possibly an administrator's
+        // --no-native-tablet, so passthrough stays off and nothing is
+        // rewritten.
+        let v0_24_0 = native_tablet::tests::v0_24_0_template();
+        fs::write(&path, &v0_24_0).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut log = desktop::InstallLog::default();
+        let outcome = native_tablet::apply_choice(&options, None, &mut log).expect("upgrade");
+        assert!(!outcome.enabled && !outcome.requested);
+        assert_eq!(fs::read_to_string(&path).unwrap(), v0_24_0);
+        // An edited file with the same setting: kept as well.
+        let edited = v0_24_0.replace("\"level\": 0", "\"level\": 2");
+        fs::write(&path, &edited).unwrap();
+        let outcome = native_tablet::apply_choice(&options, None, &mut log).expect("upgrade");
+        assert!(!outcome.enabled);
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        // An explicit choice rewrites the 0600 file without widening it.
+        let outcome =
+            native_tablet::apply_choice(&options, Some(native_tablet::Choice::Enable), &mut log)
+                .expect("enable");
+        assert!(outcome.enabled && outcome.requested);
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["usb"], serde_json::json!({"passthrough": "enabled"}));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        native_tablet::apply_choice(&options, Some(native_tablet::Choice::Disable), &mut log)
+            .expect("disable");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(&prefix).unwrap();
+    }
+
+    #[test]
+    fn an_install_refuses_a_pier_json_the_pier_refuses_before_migrating_it() {
+        let prefix = test_prefix("usb-duplicate-before-migration");
+        let mut options = Options {
+            prefix: prefix.clone(),
+            dry_run: false,
+            uninstall: false,
+            purge: false,
+            force: false,
+            no_service: true,
+            restart: false,
+            check: false,
+            qualify_outputs: Vec::new(),
+            extra_sans: Vec::new(),
+            disable_gdm: false,
+            restore_gdm: false,
+            no_native_tablet_modules: false,
+            native_tablet: None,
+            console_outputs: None,
+            login_display_convention: None,
+        };
+        let path = map_path(&prefix, "/etc/arcen/pier.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A pre-QUIC port the migration would rewrite, and a USB switch
+        // written twice that re-serialising would resolve to "enabled".
+        for site in [
+            "{\"listen\":{\"port\":18443},\"usb\":{\"passthrough\":\"disabled\",\
+             \"passthrough\":\"enabled\"}}\n",
+            "{\"listen\":{\"port\":18443},\"audio\":{\"enabled\":true,\"enabled\":false},\
+             \"usb\":{\"passthrough\":\"enabled\"}}\n",
+        ] {
+            fs::write(&path, site).unwrap();
+            let mut log = desktop::InstallLog::default();
+            let error = install_logged(&options, &mut log).expect_err("refused");
+            assert!(
+                error.contains("written twice") || error.contains("duplicate field"),
+                "{error}"
+            );
+            assert!(
+                error.contains("nothing was changed or installed"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                site,
+                "the file is untouched"
+            );
+            assert!(!map_path(&prefix, PIER_PATH).exists(), "nothing installed");
+            assert!(!map_path(&prefix, "/etc/arcen/pier.json.pre-quic").exists());
+        }
+        // --force replaces the file with the template, so it is not read.
+        options.force = true;
+        let decision = native_tablet::decide(&options, None).expect("force");
+        assert!(decision.outcome.enabled && !decision.outcome.requested);
+        let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn a_usb_decision_is_not_applied_over_a_file_changed_since() {
+        let prefix = test_prefix("usb-stale-decision");
+        let options = Options {
+            prefix: prefix.clone(),
+            dry_run: false,
+            uninstall: false,
+            purge: false,
+            force: false,
+            no_service: true,
+            restart: false,
+            check: false,
+            qualify_outputs: Vec::new(),
+            extra_sans: Vec::new(),
+            disable_gdm: false,
+            restore_gdm: false,
+            no_native_tablet_modules: false,
+            native_tablet: None,
+            console_outputs: None,
+            login_display_convention: None,
+        };
+        let path = map_path(&prefix, "/etc/arcen/pier.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut log = desktop::InstallLog::default();
+        // The opt-in revoked, and a deny rule added, after the decision.
+        for (before, after, choice) in [
+            (
+                "{\"usb\":{\"passthrough\":\"enabled\"}}\n",
+                "{\"audio\":{}}\n",
+                None,
+            ),
+            (
+                "{\"audio\":{}}\n",
+                "{\"usb\":{\"hid_devices\":{\"deny\":[\"vendor\"]}}}\n",
+                Some(native_tablet::Choice::Enable),
+            ),
+        ] {
+            fs::write(&path, before).unwrap();
+            let decision = native_tablet::decide(&options, choice).expect("decided");
+            assert!(decision.outcome.enabled && decision.outcome.requested);
+            fs::write(&path, after).unwrap();
+            let error = native_tablet::apply_decision(&options, choice, decision, &mut log)
+                .expect_err("stale");
+            assert!(error.contains("usb section changed"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), after, "not overwritten");
+        }
+        // Unchanged (other sections may change): applied.
+        fs::write(&path, "{\"usb\":{\"passthrough\":\"enabled\"}}\n").unwrap();
+        let decision = native_tablet::decide(&options, None).expect("decided");
+        fs::write(
+            &path,
+            "{\"audio\":{},\"usb\":{\"passthrough\":\"enabled\"}}\n",
+        )
+        .unwrap();
+        let outcome =
+            native_tablet::apply_decision(&options, None, decision, &mut log).expect("applied");
+        assert!(outcome.enabled && outcome.requested);
+        let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn force_refuses_a_pier_json_that_is_not_a_regular_file_before_writing() {
+        let prefix = test_prefix("force-non-regular-config");
+        let options = Options {
+            prefix: prefix.clone(),
+            dry_run: false,
+            uninstall: false,
+            purge: false,
+            force: true,
+            no_service: true,
+            restart: false,
+            check: true,
+            qualify_outputs: Vec::new(),
+            extra_sans: Vec::new(),
+            disable_gdm: false,
+            restore_gdm: false,
+            no_native_tablet_modules: false,
+            native_tablet: None,
+            console_outputs: None,
+            login_display_convention: None,
+        };
+        let path = map_path(&prefix, "/etc/arcen/pier.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = prefix.join("elsewhere.json");
+        fs::write(&target, b"{}").unwrap();
+        for make in ["symlink", "fifo"] {
+            if make == "symlink" {
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+            } else {
+                assert!(
+                    Command::new("mkfifo")
+                        .arg(&path)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            // --check --force: its snapshot, and the install's decision.
+            let error = config_snapshot(&options).expect_err(make);
+            assert!(error.contains("not a regular file"), "{make}: {error}");
+            assert!(native_tablet::decide(&options, None).is_err(), "{make}");
+            let mut log = desktop::InstallLog::default();
+            assert!(install_logged(&options, &mut log).is_err(), "{make}");
+            assert!(
+                !map_path(&prefix, PIER_PATH).exists(),
+                "{make}: nothing written"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"{}");
+        // A regular file, or none, is replaced under --force as before.
+        assert_eq!(config_snapshot(&options).unwrap(), CONFIG_TEMPLATE);
+        fs::write(&path, b"{\"usb\":{\"passthrough\":\"disabled\"}}").unwrap();
+        assert_eq!(config_snapshot(&options).unwrap(), CONFIG_TEMPLATE);
+        let _ = fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn the_legacy_xorg_wacom_pen_class_is_removed_only_when_it_is_arcens() {
         use arcen_input::virtual_device::{XORG_WACOM_PEN_PATH, xorg_wacom_pen_conf};
+        use std::os::unix::fs::FileTypeExt as _;
+        let conf = xorg_wacom_pen_conf();
         let prefix = test_prefix("xorg-wacom-pen");
         let options = Options {
             prefix: prefix.clone(),
@@ -4523,65 +4805,65 @@ mod tests {
             login_display_convention: None,
         };
         let path = map_path(&prefix, XORG_WACOM_PEN_PATH);
-        let driver = map_path(&prefix, WACOM_XORG_DRIVER_PATHS[0]);
         let mut log = desktop::InstallLog::default();
-
-        // No driver: nothing written.
-        install_xorg_wacom_pen(&options, &mut log).expect("install without driver");
-        assert!(!path.exists());
-
-        // Driver present: Arcen's class, idempotently.
+        // A fresh install writes nothing, with the Wacom X driver or without.
+        let driver = map_path(&prefix, "/usr/lib64/xorg/modules/input/wacom_drv.so");
         fs::create_dir_all(driver.parent().unwrap()).unwrap();
         fs::write(&driver, b"").unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install");
-        assert_eq!(fs::read_to_string(&path).unwrap(), xorg_wacom_pen_conf());
-        install_xorg_wacom_pen(&options, &mut log).expect("install again");
-        assert_eq!(fs::read_to_string(&path).unwrap(), xorg_wacom_pen_conf());
-
-        // Driver removed later: Arcen's class goes with it.
-        fs::remove_file(&driver).unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install after driver removal");
+        retire_xorg_wacom_pen(&options, &mut log).expect("fresh install");
         assert!(!path.exists());
-
-        // Uninstall removes Arcen's class.
-        fs::write(&driver, b"").unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install");
-        remove_xorg_wacom_pen(&options).expect("remove");
+        // An upgrade over 0.24.0's file removes it.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &conf).unwrap();
+        retire_xorg_wacom_pen(&options, &mut log).expect("upgrade");
         assert!(!path.exists());
-
-        // A site's own file is kept by install and uninstall alike.
-        fs::write(&path, "# site\n").unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install over site file");
-        remove_xorg_wacom_pen(&options).expect("remove");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "# site\n");
-
-        // So is Arcen's class an administrator changed: only the exact bytes
-        // Arcen writes are Arcen's.
-        let customised =
-            xorg_wacom_pen_conf().replace("\"Threshold\" \"2\"", "\"Threshold\" \"60\"");
-        assert_ne!(customised, xorg_wacom_pen_conf());
-        fs::write(&path, &customised).unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install over customised class");
-        assert_eq!(fs::read_to_string(&path).unwrap(), customised);
-        remove_xorg_wacom_pen(&options).expect("remove");
-        assert_eq!(fs::read_to_string(&path).unwrap(), customised);
-        fs::remove_file(&driver).unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install without driver");
-        assert_eq!(fs::read_to_string(&path).unwrap(), customised);
-        fs::write(&driver, b"").unwrap();
-
-        // And a file that is not text.
-        let binary = b"# site \xff\xfe\n".to_vec();
-        fs::write(&path, &binary).unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install over a non-UTF-8 file");
-        assert_eq!(fs::read(&path).unwrap(), binary);
-
-        // A path that cannot be read is kept and reported, never replaced.
+        // An administrator's file, even 0.24.0's class edited, is kept.
+        let edited = conf.replace("\"Threshold\" \"2\"", "\"Threshold\" \"60\"");
+        for site in [edited.as_bytes(), b"# site \xff\n".as_slice()] {
+            fs::write(&path, site).unwrap();
+            retire_xorg_wacom_pen(&options, &mut log).expect("site file");
+            assert_eq!(fs::read(&path).unwrap(), site);
+        }
+        // A path that cannot be read is kept.
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        install_xorg_wacom_pen(&options, &mut log).expect("install over an unreadable path");
-        remove_xorg_wacom_pen(&options).expect("remove an unreadable path");
+        retire_xorg_wacom_pen(&options, &mut log).expect("unreadable path");
         assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        // A link to Arcen's exact text is not followed: kept, and so is its
+        // target.
+        let target = prefix.join("elsewhere.conf");
+        fs::write(&target, &conf).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        retire_xorg_wacom_pen(&options, &mut log).expect("link");
+        remove_xorg_wacom_pen(&options).expect("uninstall keeps a link");
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), conf);
+        fs::remove_file(&path).unwrap();
+        // A FIFO is kept, and nothing blocks on it (no writer ever opens it).
+        let fifo = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+        assert!(fifo.success());
+        retire_xorg_wacom_pen(&options, &mut log).expect("fifo");
+        remove_xorg_wacom_pen(&options).expect("uninstall keeps a fifo");
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        fs::remove_file(&path).unwrap();
+        // Arcen's text followed by more is not Arcen's.
+        let longer = format!("{conf}# more\n");
+        fs::write(&path, &longer).unwrap();
+        retire_xorg_wacom_pen(&options, &mut log).expect("longer file");
+        assert_eq!(fs::read_to_string(&path).unwrap(), longer);
+        // Uninstall removes only Arcen's exact file.
+        fs::write(&path, &edited).unwrap();
+        remove_xorg_wacom_pen(&options).expect("uninstall keeps a site file");
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        fs::write(&path, &conf).unwrap();
+        remove_xorg_wacom_pen(&options).expect("uninstall");
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&prefix);
     }
 

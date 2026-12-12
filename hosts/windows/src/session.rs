@@ -116,7 +116,7 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 const CONTROL_QUEUE_CAPACITY: usize = 8;
 const VIDEO_QUEUE_CAPACITY: usize = 4;
 const AGENT_START_TIMEOUT: Duration = Duration::from_secs(10);
-use arcen_session::setup_budget::SetupExtension;
+use arcen_session::setup_budget::{SetupBudget, SetupExtension, SetupOverrun, SetupStep};
 /// This agent's setup deadline (one session per agent process); every setup
 /// wait is bounded by it so the agent refuses before the broker gives up.
 pub(crate) static AGENT_SETUP: arcen_session::setup_budget::SetupDeadline =
@@ -2522,6 +2522,11 @@ async fn run_correlated_broker(
             Some(internal_config),
         )
         .await;
+        let setup_budget = session_setup_budget(
+            &cfg,
+            &response,
+            sent_multi_monitor_offer.as_ref(),
+        );
         let start = AgentStart::new(
             peer.to_string(),
             &cfg,
@@ -2534,7 +2539,9 @@ async fn run_correlated_broker(
             sent_multi_monitor_offer,
         );
         send_json(&mut agent_ws, &start, "windows_session_agent_start").await?;
-        let ready_text = match recv_agent_readiness(&mut agent_ws, &session_log_id).await {
+        let ready_text = match recv_agent_readiness(&mut agent_ws, &session_log_id, setup_budget)
+            .await
+        {
             Ok(text) => text,
             Err(AgentReadiness::TimedOut(reason)) => {
                 send_session_setup_failure(&mut ws, &reason).await?;
@@ -5006,6 +5013,47 @@ macro_rules! or_report {
     };
 }
 
+/// [`ApplyPrologue::begin`]'s outcome: displays another writer still holds
+/// are a typed refusal the broker classifies; anything else a failure.
+macro_rules! or_refuse_prologue {
+    ($ws:expr, $result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(PrologueError::Contended(refusal)) => {
+                send_agent_refusal(&mut $ws, &refusal).await;
+                return Err(refusal.message());
+            }
+            Err(PrologueError::Failed(error)) => {
+                send_agent_failure(&mut $ws, &error).await;
+                return Err(error);
+            }
+        }
+    };
+}
+
+/// [`within_setup`], refusing the session by the step's name when it ran
+/// out of the setup budget.
+macro_rules! within_setup {
+    ($ws:expr, $step:expr, $work:expr) => {{
+        let outcome = within_setup($step, $work).await;
+        match outcome {
+            Ok(result) => result,
+            Err(overrun) => {
+                let refusal = overrun.refusal();
+                tracing::warn!(
+                    target: DISPLAY,
+                    step = overrun.step.label(),
+                    agent_budget_ms = overrun.budget.agent_budget().as_millis(),
+                    %refusal,
+                    "a setup step ran out of the session's setup budget; refused and rolled back"
+                );
+                send_agent_refusal(&mut $ws, &refusal).await;
+                return Err(refusal.message());
+            }
+        }
+    }};
+}
+
 pub async fn run_agent<S>(
     mut ws: WebSocketStream<S>,
     expected_session_log_id: CorrelationId,
@@ -5016,7 +5064,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let start_text = recv_text(&mut ws, AGENT_START_TIMEOUT).await?;
-    AGENT_SETUP.begin(std::time::Instant::now());
+    let setup_started = std::time::Instant::now();
+    AGENT_SETUP.begin(setup_started);
     let mut start: AgentStart = serde_json::from_str(&start_text)
         .map_err(|error| format!("decode session agent start: {error}"))?;
     if start.msg_type != AgentStart::TYPE {
@@ -5063,6 +5112,18 @@ where
             return Err(error);
         }
     };
+    // The budget its broker waits with, from the same start packet.
+    AGENT_SETUP.begin_with(
+        setup_started,
+        session_setup_budget(
+            &config,
+            &start.auth_response,
+            start
+                .sent_multi_monitor_offer
+                .as_ref()
+                .and_then(|sent| sent.offer.as_ref()),
+        ),
+    );
     // A fresh sign-in starts this agent while LogonUI still owns the session's
     // input desktop, and Windows refuses display changes from a process whose
     // desktop is not the input desktop (`SetDisplayConfig` returns
@@ -5084,7 +5145,7 @@ where
     // the apply: no other writer changes that size in between, and a
     // restore another writer finished first is read as it left it.
     let prologue = if deck_enumerated_no_display(&start.auth_response) {
-        Some(or_report!(
+        Some(or_refuse_prologue!(
             ws,
             ApplyPrologue::begin(ApplyBasis::HostDesktop).await
         ))
@@ -5120,11 +5181,18 @@ where
                     .saturating_duration_since(now);
                 ApplyPrologue::authority_for_change(prologue.as_ref(), longest).await
             };
+            // Never a replay without the authority: the journal is left to
+            // the writer still holding it (#969).
+            let Some(display_authority) = display_authority else {
+                let refusal = displays_contended(crate::display_authority::Acquired::TimedOut);
+                send_agent_refusal(&mut ws, &refusal).await;
+                return Err(refusal.message());
+            };
             let recovered = or_report!(
                 ws,
                 signed_in_display_read(
                     "display recovery before output selection",
-                    holding_authority(display_authority, move || Ok(
+                    holding_authority(Some(display_authority), move || Ok(
                         crate::display::recover_pending_display_journal()
                             .and_then(|()| crate::display::resolve_output_selector(&selector))
                     ))
@@ -6004,7 +6072,7 @@ where
         mut composed_baseline,
     } = match prologue {
         Some(prologue) => prologue,
-        None => or_report!(ws, ApplyPrologue::begin(ApplyBasis::DeckRequest).await),
+        None => or_refuse_prologue!(ws, ApplyPrologue::begin(ApplyBasis::DeckRequest).await),
     };
     // The display work below runs in this transaction: a lease it makes
     // rolls back inside this hold while it lasts, and nothing else in this
@@ -6128,14 +6196,22 @@ where
             let manager = Arc::clone(&display_manager);
             let owner = session_log_id.clone();
             let transaction = display_transaction.clone();
-            let lease = tokio::task::spawn_blocking(move || {
-                transaction
-                    .scope(|| manager.prepare_nvidia_headless_multi(&adapter, contracts, owner))
-            })
-            .await
-            .map_err(|error| format!("join NVIDIA headless provisioning: {error}"))
-            .and_then(|result| {
-                result.map_err(|error| format!("provision NVIDIA headless outputs: {error}"))
+            // The worker keeps the display authority until it has finished
+            // and anything it made has rolled back, even when the session
+            // gives it up and is refused first (#968).
+            let worker_hold = transaction.guard();
+            let lease = within_setup!(ws, SetupStep::DisplayProvisioning, async move {
+                tokio::task::spawn_blocking(move || {
+                    let made = transaction.scope(|| {
+                        manager.prepare_nvidia_headless_multi(&adapter, contracts, owner)
+                    });
+                    (made, worker_hold)
+                })
+                .await
+                .map_err(|error| format!("join NVIDIA headless provisioning: {error}"))
+                .and_then(|(result, _hold)| {
+                    result.map_err(|error| format!("provision NVIDIA headless outputs: {error}"))
+                })
             });
             let lease = or_report!(ws, lease);
             nvidia_headless_planning = Some(lease);
@@ -6155,14 +6231,17 @@ where
                 })
                 .await
             } else {
-                wait_for_previous_physical_topology_settle(
-                    cfg.multi_monitor.allowed_adapters.clone(),
-                    requested_multi_monitor
-                        .requested_topology()
-                        .monitors()
-                        .len(),
+                within_setup!(
+                    ws,
+                    SetupStep::DisplaySettle,
+                    wait_for_previous_physical_topology_settle(
+                        cfg.multi_monitor.allowed_adapters.clone(),
+                        requested_multi_monitor
+                            .requested_topology()
+                            .monitors()
+                            .len(),
+                    )
                 )
-                .await
             } {
                 Ok(inventory) => inventory,
                 Err(error) => {
@@ -6170,6 +6249,36 @@ where
                     send_agent_failure(&mut ws, &error).await;
                     return Err(error);
                 }
+            };
+            // Each monitor goes on the output whose EDID was written for it,
+            // not on the one Windows happens to list in its place (#968).
+            let inventory = match nvidia_headless_planning.as_ref() {
+                Some(lease) if !cfg.iddcx.enabled => {
+                    let provisioned = or_report!(
+                        ws,
+                        crate::nvapi_headless::provisioned_displays(
+                            requested_multi_monitor
+                                .requested_topology()
+                                .monitors()
+                                .iter()
+                                .map(|monitor| monitor.client_display_id.as_str()),
+                            lease.display_ids(),
+                        )
+                    );
+                    let outputs = inventory.clone();
+                    let bindings = within_setup!(
+                        ws,
+                        SetupStep::DisplayPairing,
+                        signed_in_display_read(
+                            "pairing monitors with their NVIDIA displays",
+                            move || {
+                                crate::nvapi_headless::provisioned_bindings(&outputs, &provisioned)
+                            },
+                        )
+                    );
+                    inventory.with_bindings(or_report!(ws, bindings))
+                }
+                _ => inventory,
             };
             match crate::multi_monitor_gate::admit_requested_topology(
                 &multi_monitor_gate,
@@ -6757,12 +6866,16 @@ where
     // transaction; the broker hears of it while the transaction runs (#609).
     let (setup_claims, mut setup_claims_rx) = tokio::sync::mpsc::unbounded_channel();
     let transaction = display_transaction.clone();
+    // The worker keeps the display authority until it has finished and a
+    // lease nobody awaits any more has rolled back (#968): the lease drops
+    // before the guard it is returned with.
+    let worker_hold = transaction.guard();
     #[allow(
         clippy::disallowed_methods,
         reason = "the display transaction runs to completion on a blocking worker and is awaited, as before; only its transaction scope is new"
     )]
     let acquiring = tokio::task::spawn_blocking(move || {
-        transaction.scope(|| match multi_plan_for_display {
+        let made = transaction.scope(|| match multi_plan_for_display {
             Some(plan) => match headless_planning_for_display {
                 Some(lease) => lease
                     .acquire(&plan, display_session_log_id)
@@ -6797,17 +6910,27 @@ where
                     )
                     .map(ActiveDisplayLease::Single),
             },
-        })
+        });
+        (made, worker_hold)
     });
-    let mut display = match forward_setup_claims(&mut ws, acquiring, &mut setup_claims_rx).await {
-        Ok(Ok(display)) => display,
-        Ok(Err(error)) => {
-            let error = format!("apply authenticated client display: {error}");
-            send_agent_failure(&mut ws, &error).await;
-            return Err(error);
+    let acquired = async {
+        match forward_setup_claims(&mut ws, acquiring, &mut setup_claims_rx)
+            .await
+            .map(|(made, _hold)| made)
+        {
+            Ok(Ok(display)) => Ok(display),
+            Ok(Err(error)) => Err(format!("apply authenticated client display: {error}")),
+            Err(error) => Err(format!("display transaction task failed: {error}")),
         }
+    };
+    let acquired = if multi_monitor_committed.is_some() {
+        within_setup!(ws, SetupStep::TopologyApply, acquired)
+    } else {
+        acquired.await
+    };
+    let mut display = match acquired {
+        Ok(display) => display,
         Err(error) => {
-            let error = format!("display transaction task failed: {error}");
             send_agent_failure(&mut ws, &error).await;
             return Err(error);
         }
@@ -7234,21 +7357,23 @@ where
         }
     }
     let initial_media = if let Some((multi_plan, carrier)) = multi_monitor_committed.as_ref() {
-        let media = match prepare_multi_monitor_media(
-            &cfg,
-            display_encoder,
-            multi_monitor_offer.as_ref(),
-            multi_plan,
-            *carrier,
-            multi_monitor_outputs,
-            authoritative_cursor,
-            &session_log_id,
-            &multi_monitor_quality,
-            &served_as_windows_set,
-            &emitter,
-        )
-        .await
-        {
+        let media = match within_setup!(
+            ws,
+            SetupStep::CaptureStart,
+            prepare_multi_monitor_media(
+                &cfg,
+                display_encoder,
+                multi_monitor_offer.as_ref(),
+                multi_plan,
+                *carrier,
+                multi_monitor_outputs,
+                authoritative_cursor,
+                &session_log_id,
+                &multi_monitor_quality,
+                &served_as_windows_set,
+                &emitter,
+            )
+        ) {
             Ok(media) => media,
             Err(error) => {
                 send_agent_failure(&mut ws, &error).await;
@@ -7876,13 +8001,19 @@ where
     // USB HID device forwarding (ADR 0030): offered when the policy is on
     // and usbip-win2 is installed, signed and qualified; the reason it is
     // not is written at Level 2 and given to each device the Deck offers.
-    let usb_forward_unavailable = crate::usb_forward::unavailable_reason(&cfg.hid_forward).await;
-    hello = hello
-        .with_usb_hid_forward(usb_forward_unavailable.is_none())
-        .with_usb_hard_devices(cfg.hid_forward.max_devices())
-        // The USB/IP reply carries an OUT transfer's count from the Deck's
-        // completion (#718 R1-05).
-        .with_usb_out_written_v1();
+    let usb_forward_unavailable =
+        crate::usb_forward::unavailable_reason(cfg.usb_passthrough.policy).await;
+    if let Some(warning) = cfg.usb_passthrough.policy.unprovidable_warning(
+        "device forwarding",
+        &usb_forward_unavailable.clone().map_or(Ok(()), Err),
+    ) {
+        tracing::warn!(target: SESSION, "{warning}");
+    }
+    hello = with_usb_forwarding(
+        hello,
+        cfg.usb_passthrough.policy,
+        usb_forward_unavailable.as_deref(),
+    );
     send_json(ws, &hello, "server_hello").await?;
     let client_hello: ClientHelloMsg =
         match recv_attachment_handshake(ws, CLIENT_HELLO, HANDSHAKE_MESSAGE_TIMEOUT).await? {
@@ -7936,10 +8067,7 @@ where
     // Native tablet needs the same Windows Ink pen device: the Pier reads
     // the bridged pen itself and injects it there (no driver), unless the
     // administrator turned it off.
-    let native_tablet_offer = native_tablet_availability(
-        crate::native_tablet_policy(cfg.native_tablet),
-        pen_available,
-    );
+    let native_tablet_offer = native_tablet_availability(cfg.usb_passthrough.policy, pen_available);
     let host_tablet_capabilities = TabletModeCapabilitiesMsg {
         local_termination: if pen_available {
             InputCapabilityAvailability::Available
@@ -8357,7 +8485,7 @@ where
             client_hello.input_capabilities,
         ),
         usb_forward: crate::usb_forward::ForwardPlan {
-            policy: cfg.hid_forward.clone(),
+            policy: cfg.usb_passthrough.policy.hid_forward_policy(),
             unavailable: usb_forward_unavailable,
             records: client_hello.usb_hard_devices_v1(),
             deck_forwards: client_hello.usb_hid_forward_v1(),
@@ -8789,6 +8917,82 @@ struct AttachedOutputsReplan {
     offer: Option<arcen_protocol::messages::AuthMultiMonitorOfferMsg>,
     request: Option<arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
     allowed_adapters: Vec<String>,
+}
+
+/// The setup budget of a session, decided the same way by the broker before
+/// it sends the start packet and by the agent from that packet: its
+/// configuration, the Deck's request and the offer this connection sent
+/// (#968). Three or more NVIDIA headless displays earn a longer one; every
+/// other session keeps [`SetupBudget::BASE`].
+fn session_setup_budget(
+    cfg: &crate::HostConfig,
+    response: &AuthResponse,
+    offer: Option<&AuthMultiMonitorOfferMsg>,
+) -> SetupBudget {
+    use arcen_session::setup_budget::{SetupDisplays, SetupPlan};
+    let monitors = match (response.multi_monitor_v1.as_ref(), offer) {
+        (Some(request), Some(offer)) => request
+            .requested_topology()
+            .monitors()
+            .len()
+            .min(usize::from(offer.max_monitors())),
+        _ => 1,
+    };
+    let displays = if cfg.iddcx.enabled {
+        SetupDisplays::IndirectDisplay
+    } else if cfg.multi_monitor.nvidia_headless_effective() {
+        SetupDisplays::NvidiaHeadless
+    } else {
+        SetupDisplays::Existing
+    };
+    SetupBudget::for_plan(SetupPlan { displays, monitors })
+}
+
+/// Runs one Match My Layout setup step inside the session's setup budget
+/// (#968). A step still running when the budget is spent is given up, and
+/// one that failed after it was spent is reported as having run out, so the
+/// Deck is refused with the step's name before the broker stops waiting. A
+/// step's own result inside the budget is passed on unchanged.
+async fn within_setup<T, E: std::fmt::Display>(
+    step: SetupStep,
+    work: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<Result<T, E>, SetupOverrun> {
+    tokio::pin!(work);
+    let finished = loop {
+        // Read again each time the timer fires: a re-plan the step claimed
+        // meanwhile moved the deadline (#968).
+        let Some(abandon) = AGENT_SETUP.abandon_at() else {
+            break work.as_mut().await;
+        };
+        match tokio::time::timeout_at(abandon.into(), work.as_mut()).await {
+            Ok(finished) => break finished,
+            Err(_)
+                if AGENT_SETUP
+                    .abandon_at()
+                    .is_some_and(|later| later > abandon) => {}
+            Err(_) => {
+                return Err(SetupOverrun {
+                    step,
+                    budget: AGENT_SETUP.budget().unwrap_or(SetupBudget::BASE),
+                })
+            }
+        }
+    };
+    match finished {
+        Err(error) => match AGENT_SETUP.overrun(step, Instant::now()) {
+            Some(overrun) => {
+                tracing::warn!(
+                    target: DISPLAY,
+                    step = step.label(),
+                    %error,
+                    "a setup step failed after the session's setup budget ran out"
+                );
+                Err(overrun)
+            }
+            None => Ok(Err(error)),
+        },
+        Ok(done) => Ok(Ok(done)),
+    }
 }
 
 /// Applies a multi-display `plan`; when Windows did not match it (a display
@@ -9887,12 +10091,33 @@ const NATIVE_TABLET_NOTICES: arcen_input::bridged_pen::HostPenNotices =
              not used.",
     };
 
+/// States device forwarding in `hello`: offered unless `unavailable` says
+/// why not, up to the policy's bound. An administrator who disabled USB
+/// passthrough gives the Deck one reason for Native tablet and every
+/// device.
+fn with_usb_forwarding(
+    hello: ServerHelloMsg,
+    passthrough: arcen_session::pier_config::UsbPassthroughPolicy,
+    unavailable: Option<&str>,
+) -> ServerHelloMsg {
+    let hello = hello
+        .with_usb_hid_forward(unavailable.is_none())
+        .with_usb_hard_devices(passthrough.hid_forward_policy().max_devices())
+        // The USB/IP reply carries an OUT transfer's count from the Deck's
+        // completion (#718 R1-05).
+        .with_usb_out_written_v1();
+    match passthrough.disabled_reason() {
+        Some(reason) => hello.with_usb_passthrough_disabled(reason),
+        None => hello,
+    }
+}
+
 /// Whether this attachment may offer Native tablet: the administrator's
-/// `usb.native_tablet` (shared policy, on unless `disabled`) and the
+/// `usb.passthrough` (shared policy, on unless `disabled`) and the
 /// session's Windows Ink pen device, nothing else. An explicit `enabled`
 /// this session cannot provide is logged as a warning.
 fn native_tablet_availability(
-    policy: arcen_session::pier_config::NativeTabletPolicy,
+    policy: arcen_session::pier_config::UsbPassthroughPolicy,
     pen_available: bool,
 ) -> Result<(), String> {
     let capability = if pen_available {
@@ -9900,7 +10125,7 @@ fn native_tablet_availability(
     } else {
         Err(NATIVE_TABLET_NO_PEN_DEVICE.to_owned())
     };
-    if let Some(warning) = policy.unprovidable_warning(&capability) {
+    if let Some(warning) = policy.unprovidable_warning("Native tablet", &capability) {
         tracing::warn!(target: INPUT, "{warning}");
     }
     policy.offer(capability)
@@ -10318,7 +10543,7 @@ fn build_server_hello_with_aggregate(
     } else {
         InputCapabilityAvailability::Unavailable
     };
-    let native_tablet = crate::native_tablet_policy(cfg.native_tablet).enabled && pen_available;
+    let native_tablet = cfg.usb_passthrough.policy.enabled && pen_available;
     let display_capability = serde_json::json!({
         "requested": {
             "width": display.requested.width,
@@ -10420,7 +10645,7 @@ fn build_server_hello_with_aggregate(
         // Native tablet: the Pier reads a bridged pen itself and injects it
         // through the Windows Ink pen device (`bridged_tablet`), so it is
         // offered exactly when that device exists and the administrator has
-        // not disabled it (`usb.native_tablet`). A Deck captures its tablet
+        // not disabled USB passthrough (`usb.passthrough`). A Deck captures its tablet
         // only for a host that says so.
         usb_hard_v1: native_tablet,
         supports_display_update: windows_display_update_supported(display),
@@ -11195,6 +11420,27 @@ async fn signed_in_display_read<T: Send + 'static>(
     })
 }
 
+/// Why [`ApplyPrologue::begin`] did not start the apply.
+#[derive(Debug)]
+enum PrologueError {
+    /// Another writer still holds the session's displays: refused typed,
+    /// nothing read, replayed or changed (#969).
+    Contended(SetupRefusal),
+    /// The journal replay failed.
+    Failed(String),
+}
+
+/// The refusal for a session whose displays another writer still holds
+/// past the wait: an earlier session restoring them, or the service's
+/// replay (#969).
+fn displays_contended(acquired: crate::display_authority::Acquired) -> SetupRefusal {
+    SetupRefusal::multi_monitor(format!(
+        "the host's displays could not be changed under the display authority ({}): an \
+         earlier session is still restoring them; connect again in a moment (#969)",
+        acquired.token()
+    ))
+}
+
 /// What a session holds before its first display change (#553): the
 /// display authority, held through the apply until its result is proved
 /// (the composed-desktop watch), and the desktop as it was before anything
@@ -11207,7 +11453,7 @@ struct ApplyPrologue {
 impl ApplyPrologue {
     /// Takes the authority, reads the desktop and replays a journal an
     /// earlier session left, for an apply on `basis`.
-    async fn begin(basis: ApplyBasis) -> Result<Self, String> {
+    async fn begin(basis: ApplyBasis) -> Result<Self, PrologueError> {
         let now = Instant::now();
         let longest = AGENT_SETUP
             .wait_deadline(now, crate::display_authority::Writer::Apply.longest_wait())
@@ -11227,28 +11473,31 @@ impl ApplyPrologue {
     /// agent) or the service's LocalSystem replay of its journal finishes
     /// before this session reads, replays or changes a display, and none of
     /// them starts until this change is proved. A wait past `longest` (the
-    /// setup budget) goes on without it, unless the apply is built on the
-    /// host's own desktop (shared `ApplyBasis::may_go_on`): that session is
-    /// refused before anything is read or changed.
+    /// setup budget) refuses the session before anything is read, replayed
+    /// or changed (shared `ApplyBasis::may_go_on`): a writer still running
+    /// could otherwise restore over the new layout (#969).
     async fn begin_with(
         basis: ApplyBasis,
         longest: Duration,
         read_baseline: impl FnOnce() -> crate::composed_desktop::PendingBaseline,
         journal_pending: impl FnOnce() -> bool,
         replay: impl FnOnce() -> Result<(), String> + Send + 'static,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PrologueError> {
         let (authority, acquired) = crate::display_authority::DisplayAuthority::acquire_async(
             crate::display_authority::Writer::Apply,
             longest,
         )
         .await;
         if !basis.may_go_on(acquired) {
-            return Err(format!(
-                "the host's own desktop could not be read under the display authority ({}): \
-                 another writer is changing it, and the session is not planned on a size that \
-                 may not hold (#553)",
-                acquired.token()
-            ));
+            return Err(PrologueError::Contended(match basis {
+                ApplyBasis::HostDesktop => SetupRefusal::multi_monitor(format!(
+                    "the host's own desktop could not be read under the display authority ({}): \
+                     another writer is changing it, and the session is not planned on a size \
+                     that may not hold (#553)",
+                    acquired.token()
+                )),
+                ApplyBasis::DeckRequest => displays_contended(acquired),
+            }));
         }
         // What the desktop shows before this session changes a display. A
         // desktop black after the change is judged only when it was lit
@@ -11274,7 +11523,8 @@ impl ApplyPrologue {
         replayed
             .await
             .map_err(|error| format!("display journal recovery task failed: {error}"))
-            .and_then(|recovered| recovered)?;
+            .and_then(|recovered| recovered)
+            .map_err(PrologueError::Failed)?;
         Ok(Self {
             authority,
             composed_baseline,
@@ -17037,7 +17287,8 @@ async fn handle_inbound(
             use arcen_protocol::refine::RefineControlMsg;
             match serde_json::from_str::<RefineControlMsg>(text) {
                 Ok(RefineControlMsg::RefineReset { reason, .. }) => {
-                    tracing::debug!(target: CAPENC, reason = %reason, "exact still image starts over");
+                    let reason = arcen_protocol::refine::refine_reset_reason_token(&reason);
+                    tracing::debug!(target: CAPENC, reason, "exact still image starts over");
                     video.request_refine(CapencControlCommand::RefineReset);
                 }
                 Ok(RefineControlMsg::RefineControl { enabled, .. }) => {
@@ -17049,12 +17300,19 @@ async fn handle_inbound(
                     });
                 }
                 Err(error) => {
-                    tracing::debug!(target: CAPENC, %error, "invalid refine control message");
+                    let error = arcen_protocol::messages::rejection_kind(&error);
+                    tracing::debug!(target: CAPENC, error, "invalid refine control message");
                 }
             }
         }
         KEY_RESET_MODIFIERS => {
             if let Ok(message) = serde_json::from_str::<KeyResetModifiersMsg>(text) {
+                // The Deck's own text is never logged: a known reason or `unknown`.
+                tracing::info!(
+                    target: INPUT,
+                    reason = message.reason_token(),
+                    "key_reset_modifiers received"
+                );
                 if releases_all_held_input(&message) {
                     // The broker's input lane was replaced or lost (ADR
                     // 0014): nothing the Deck held may stay down.
@@ -17520,17 +17778,28 @@ fn agent_setup_extension(
 }
 
 /// Waits for the agent's readiness (or refusal) after the start packet:
-/// `AGENT_READY_TIMEOUT`, lengthened once for each setup extension the
+/// `budget` (`AGENT_READY_TIMEOUT` unless the session's plan earns longer,
+/// [`session_setup_budget`]), lengthened once for each setup extension the
 /// agent claims on the way, never past `AGENT_READY_CEILING` (shared
 /// `ReadinessWait`, #609).
 async fn recv_agent_readiness<S>(
     agent_ws: &mut WebSocketStream<S>,
     session_log_id: &CorrelationId,
+    budget: SetupBudget,
 ) -> Result<String, AgentReadiness>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut readiness = arcen_session::setup_budget::ReadinessWait::new(Instant::now());
+    let mut readiness =
+        arcen_session::setup_budget::ReadinessWait::with_budget(Instant::now(), budget);
+    if budget != SetupBudget::BASE {
+        tracing::info!(
+            target: SESSION,
+            sid = %session_log_id,
+            ready_timeout_ms = budget.ready_timeout().as_millis(),
+            "this session's display plan earns a longer setup budget"
+        );
+    }
     loop {
         let remaining = readiness
             .deadline()
@@ -19150,9 +19419,12 @@ fn log_state(peer: &str, state: ServerState) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_disabled_native_tablet_refuses_a_forwarded_tablet_with_the_administrators_reason() {
-        use arcen_session::pier_config::NativeTabletSetting;
-        let disabled = crate::native_tablet_policy(Some(NativeTabletSetting::Disabled));
+    fn disabled_usb_passthrough_refuses_a_forwarded_tablet_with_the_administrators_reason() {
+        use arcen_session::pier_config::{UsbPassthroughPolicy, UsbPassthroughSource};
+        let disabled = UsbPassthroughPolicy {
+            enabled: false,
+            source: UsbPassthroughSource::Config,
+        };
         let reason = disabled.disabled_reason().expect("disabled has a reason");
         let offer = native_tablet_availability(disabled, true);
         assert_eq!(offer, Err(reason.to_owned()));
@@ -19183,7 +19455,10 @@ mod tests {
             result.reason.as_str()
         );
 
-        let enabled = crate::native_tablet_policy(Some(NativeTabletSetting::Enabled));
+        let enabled = UsbPassthroughPolicy {
+            enabled: true,
+            source: UsbPassthroughSource::Config,
+        };
         assert_eq!(native_tablet_availability(enabled, true), Ok(()));
         assert_eq!(
             native_tablet_availability(enabled, false),
@@ -19598,10 +19873,11 @@ mod tests {
     /// A Deck that enumerated no display is planned on the host's own
     /// desktop: while another writer keeps the authority, nothing is read
     /// or replayed and the session is refused. A Deck that asked for a size
-    /// goes on without it, as before.
+    /// is refused too: an earlier writer still running could restore over
+    /// its layout (#969).
     #[cfg(windows)]
     #[test]
-    fn a_host_chosen_size_is_never_read_without_the_authority() {
+    fn a_session_never_reads_or_changes_displays_without_the_authority() {
         use crate::display_authority::{test_support, DisplayAuthority, Writer};
         let _serial = test_support::serial();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -19636,9 +19912,15 @@ mod tests {
             !touched.load(std::sync::atomic::Ordering::SeqCst),
             "nothing is read or replayed without the authority"
         );
-        let unordered = begin(super::ApplyBasis::DeckRequest).expect("a Deck's size goes on");
-        assert!(unordered.authority.is_none());
-        drop(unordered);
+        let Err(super::PrologueError::Contended(refused)) = begin(super::ApplyBasis::DeckRequest)
+        else {
+            panic!("a Deck's size is refused, typed, without the authority");
+        };
+        assert!(refused.detail().contains("still restoring"), "{refused}");
+        assert!(
+            !touched.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing is read or replayed without the authority"
+        );
         other_writer.release();
         assert!(test_support::released_within(Duration::from_secs(2)));
         drop(runtime);
@@ -20667,7 +20949,7 @@ mod tests {
 
     #[test]
     fn native_tablet_needs_only_the_sessions_windows_ink_pen() {
-        let default = crate::native_tablet_policy(None);
+        let default = arcen_session::pier_config::UsbPassthroughPolicy::default();
         assert_eq!(native_tablet_availability(default, true), Ok(()));
         assert_eq!(
             native_tablet_availability(default, false),
@@ -20764,7 +21046,10 @@ mod tests {
         };
         assert!(negotiate_native_tablet(
             &native_hello(Some(native_intuos5())),
-            &native_tablet_availability(crate::native_tablet_policy(None), false),
+            &native_tablet_availability(
+                arcen_session::pier_config::UsbPassthroughPolicy::default(),
+                false
+            ),
             &mut result
         )
         .is_none());
@@ -21123,8 +21408,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         let start = AgentStart::new(
             "peer".to_string(),
@@ -21185,6 +21469,98 @@ mod tests {
         assert!(legacy.video_backlog_legacy);
     }
 
+    /// #968: the broker and its agent decide the session's setup budget from
+    /// the same facts, the agent's from the start packet's own copy of the
+    /// configuration; only three or more NVIDIA headless displays the offer
+    /// allows earn the longer one.
+    #[test]
+    fn broker_and_agent_decide_the_same_setup_budget() {
+        use arcen_protocol::messages::{
+            AuthMultiMonitorRequestMsg, ClientDisplayId, MonitorQualityIntentMsg,
+            MultiMonitorCarrierMsg, RequestedMonitorDescriptorMsg, RequestedMonitorTopologyMsg,
+            RotationMsg, SafeAreaPolicyMsg,
+        };
+        let mut cfg = crate::parse_args_from(
+            [
+                "--no-config",
+                "--tls-cert",
+                "host.crt",
+                "--tls-key",
+                "host.key",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("args")
+        .config;
+        let monitor = |index: i32| RequestedMonitorDescriptorMsg {
+            client_display_id: ClientDisplayId::new((index + 1).to_string()).expect("id"),
+            client_monitor_id: index.unsigned_abs(),
+            x: index * 1920,
+            y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale: 1.0,
+            refresh_hz: 60,
+            rotation: RotationMsg::Degrees0,
+            is_primary: index == 0,
+            name: index.to_string(),
+            width_mm: 0.0,
+            height_mm: 0.0,
+            vendor: 0,
+            model: 0,
+            serial: 0,
+            edid: String::new(),
+            color: None,
+            safe_area_policy: SafeAreaPolicyMsg::StandardFullscreen,
+            quality_intent: MonitorQualityIntentMsg::HostDefault,
+        };
+        let response = |count: i32| {
+            let mut response = AuthResponse::pam("user", "password");
+            response.multi_monitor_v1 = Some(
+                AuthMultiMonitorRequestMsg::new(
+                    RequestedMonitorTopologyMsg::new((0..count).map(monitor).collect())
+                        .expect("topology"),
+                    vec![MultiMonitorCarrierMsg::MuxedReliableStream],
+                )
+                .expect("request"),
+            );
+            response
+        };
+        let offer = |max: u8| {
+            AuthMultiMonitorOfferMsg::new(
+                max,
+                vec![RotationMsg::Degrees0],
+                vec![MultiMonitorCarrierMsg::MuxedReliableStream],
+            )
+            .expect("offer")
+        };
+        let both = |cfg: &crate::HostConfig, count: i32, max: u8| {
+            let agent_cfg = crate::windows_session::AgentConfig::from_host(cfg)
+                .into_host()
+                .expect("agent config");
+            let broker = session_setup_budget(cfg, &response(count), Some(&offer(max)));
+            let agent = session_setup_budget(&agent_cfg, &response(count), Some(&offer(max)));
+            assert_eq!(broker, agent, "{count} monitors, offer {max}");
+            broker.ready_timeout().as_secs()
+        };
+        cfg.iddcx.enabled = false;
+        cfg.multi_monitor.nvidia_headless_enabled = Some(true);
+        assert_eq!(both(&cfg, 2, 4), 30);
+        assert_eq!(both(&cfg, 3, 4), 60);
+        assert_eq!(both(&cfg, 4, 4), 90);
+        // More than the offer allows is refused at admission, on the base budget.
+        assert_eq!(both(&cfg, 3, 2), 30);
+        cfg.multi_monitor.nvidia_headless_enabled = Some(false);
+        assert_eq!(both(&cfg, 3, 4), 30);
+        assert_eq!(
+            session_setup_budget(&cfg, &AuthResponse::pam("user", "password"), None),
+            SetupBudget::BASE
+        );
+    }
+
     /// #626: the session agent admits a Deck's layout against the offer the
     /// broker sent, carried in the start packet, never one it builds again;
     /// a start packet without that record refuses a layout request.
@@ -21243,7 +21619,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let ready = recv_agent_readiness(&mut broker, &session_log_id)
+        let ready = recv_agent_readiness(&mut broker, &session_log_id, SetupBudget::BASE)
             .await
             .unwrap();
         assert_eq!(ready, r#"{"type":"ready"}"#);
@@ -22525,8 +22901,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         assert_eq!(next_adaptive_nvenc_codec(&config), Some(VideoCodec::H265));
         config.codec = VideoCodec::H265;
@@ -22939,8 +23314,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
 
         assert!(
@@ -23113,8 +23487,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -23544,10 +23917,25 @@ mod tests {
             InputCapabilityAvailability::Available
         );
 
-        // `usb.native_tablet = "disabled"`: the same session offers no
-        // Native tablet, and its pen stays on Tablet support.
+        let forwarding =
+            with_usb_forwarding(pen_hello.clone(), mf_cfg.usb_passthrough.policy, None);
+        assert_eq!(
+            forwarding.usb_hid_forward(),
+            arcen_protocol::messages::UsbHidForward::On
+        );
+        assert_eq!(forwarding.usb_passthrough_disabled(), None);
+
+        // `usb.passthrough = "disabled"`: the same session offers neither
+        // Native tablet nor device forwarding, gives the Deck the
+        // administrator's reason, and its pen stays on Tablet support.
         let disabled_cfg = HostConfig {
-            native_tablet: Some(arcen_session::pier_config::NativeTabletSetting::Disabled),
+            usb_passthrough: arcen_session::pier_config::ResolvedUsbPassthrough {
+                policy: arcen_session::pier_config::UsbPassthroughPolicy {
+                    enabled: false,
+                    source: arcen_session::pier_config::UsbPassthroughSource::Config,
+                },
+                warnings: Vec::new(),
+            },
             ..mf_cfg.clone()
         };
         let disabled_hello = build_server_hello(
@@ -23574,6 +23962,25 @@ mod tests {
             disabled_hello.input_capabilities.pen,
             InputCapabilityAvailability::Available
         );
+        let unavailable = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::usb_forward::unavailable_reason(
+                disabled_cfg.usb_passthrough.policy,
+            ));
+        let reason = arcen_session::pier_config::USB_PASSTHROUGH_DISABLED_REASON;
+        assert_eq!(unavailable.as_deref(), Some(reason));
+        let disabled_hello = with_usb_forwarding(
+            disabled_hello,
+            disabled_cfg.usb_passthrough.policy,
+            unavailable.as_deref(),
+        );
+        assert_eq!(
+            disabled_hello.usb_hid_forward(),
+            arcen_protocol::messages::UsbHidForward::Off
+        );
+        assert_eq!(disabled_hello.usb_passthrough_disabled(), Some(reason));
+        assert!(!disabled_hello.usb_hard_v1);
     }
 
     #[test]
@@ -23966,8 +24373,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         let report = DisplayReport {
             requested: DisplaySize {
@@ -24220,8 +24626,7 @@ mod tests {
             deck_refine: None,
             deck_canvas: None,
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
-            hid_forward: arcen_usb_bridge::HidForwardPolicy::default(),
-            native_tablet: None,
+            usb_passthrough: Default::default(),
         };
         let report = DisplayReport {
             requested: DisplaySize {

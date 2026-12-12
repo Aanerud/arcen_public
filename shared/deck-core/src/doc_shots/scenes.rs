@@ -767,6 +767,7 @@ fn session_devices(
         takes_tablets: true,
         forwarding: arcen_protocol::messages::UsbHidForward::On,
         takes_typed_pen: true,
+        passthrough_disabled: None,
     });
     session.on_connection_news(&connection);
     let generation = std::num::NonZeroU64::MIN;

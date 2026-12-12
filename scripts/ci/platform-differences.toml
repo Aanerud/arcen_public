@@ -844,19 +844,6 @@ code = [
   { path = "hosts/macos/src/input/mod.rs", symbol = "doubleClickInterval" },
 ]
 
-[[difference]]
-id = "PD-058"
-area = "Native tablet default"
-products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "What a Pier does about Native tablet when usb.native_tablet is absent. The resolution is shared (arcen_session::pier_config::NativeTabletPolicy::resolve with a NativeTabletDefault, then offer and unprovidable_warning), and an explicit setting means the same on every Pier: disabled is never offered and the Deck is given the administrator's reason; enabled is offered where the Pier can provide it and logged as a warning where it cannot. Only the default differs: the Linux Pier is off until enabled (NativeTabletDefault::Off); the Windows and macOS Piers are on wherever the session can provide it (NativeTabletDefault::OnWhenCapable)."
-earned_by = "The Linux host driver route attaches a Deck-supplied USB device to the host kernel through the in-tree USB/IP virtual host controller vhci-hcd, which Rocky Linux and RHEL ship only in the unsupported kernel-modules-internal package (ADR 0020), so it is an administrator opt-in. Windows has no virtual USB host controller without a kernel driver (ADR 0017) and the Pier injects the pen it reads through the session's synthetic Windows Ink pen (CreateSyntheticPointerDevice); macOS publishes pen and vendor interfaces only through IOHIDUserDevice under the virtual-HID entitlement (ADR 0022). Neither attaches a USB device to the kernel."
-code = [
-  { path = "shared/session/src/pier_config.rs", symbol = "pub enum NativeTabletDefault" },
-  { path = "hosts/linux/src/usb_bridge/mod.rs", symbol = "NativeTabletDefault::Off" },
-  { path = "hosts/windows/src/main.rs", symbol = "NativeTabletDefault::OnWhenCapable" },
-  { path = "hosts/macos/src/session.rs", symbol = "NativeTabletDefault::OnWhenCapable" },
-]
-decision = "docs/adr/0020-linux-native-tablet-in-tree-vhci-hcd.md"
 [[gap]]
 id = "GAP-053"
 area = "keyboard"
@@ -1124,7 +1111,7 @@ code = [{ path = "hosts/linux/src/session/diagnose.rs", symbol = "pub fn diagnos
 id = "GAP-061"
 area = "HID device forwarding"
 products = ["hosts/linux", "hosts/windows", "hosts/macos", "clients/macos", "clients/windows"]
-difference = "The Linux and Windows Piers forward HID devices that are not pen tablets (ADR 0030): on by default (usb.hid_devices absent), several at once, each attached and given back on its own over the per-device records (usb_hard_devices_v1: usb_device_attach, usb_device_detach, usb_device_result). The Linux Pier does so on every session with a user, the joined console included (arcen_usb_bridge::admit_forwarded_session, BridgeSeat::Forwarded); the Windows Pier through usbip-win2, which its installer installs, while the session owns the console unlocked (arcen_usb_bridge::windows_usbip). The macOS Pier does not advertise usb_hid_forward_v1 or usb_hard_devices_v1 yet, so a Deck offers it its tablet alone, as before. Neither Deck's USB component captures a device that is not a tablet yet (DeckServices::start_usb_device_responder refuses). The decisions are shared: the classifier and the HID view (arcen_usb_bridge::classify_captured_device, classify_claimed_device, HidView), the guard's report-descriptor re-check, the policy (HidForwardPolicy, on by default), the route rule that a Windows Pier presents no digitizer or pointer (ForwardRoute::WindowsUsbip, HidPublishPolicy::NoPointers), the capabilities and records (arcen_protocol::messages), the Deck's device list and session set (arcen_deck_core::hid_devices, runtime::usb::UsbDevices)."
+difference = "The Linux and Windows Piers forward HID devices that are not pen tablets (ADR 0030): on by default (usb.passthrough absent or enabled; disabled turns it off with Native tablet, arcen_session::pier_config::UsbPassthroughPolicy), several at once, each attached and given back on its own over the per-device records (usb_hard_devices_v1: usb_device_attach, usb_device_detach, usb_device_result). The Linux Pier does so on every session with a user, the joined console included (arcen_usb_bridge::admit_forwarded_session, BridgeSeat::Forwarded); the Windows Pier through usbip-win2, which its installer installs, while the session owns the console unlocked (arcen_usb_bridge::windows_usbip). The macOS Pier does not advertise usb_hid_forward_v1 or usb_hard_devices_v1 yet, so a Deck offers it its tablet alone, as before. Neither Deck's USB component captures a device that is not a tablet yet (DeckServices::start_usb_device_responder refuses). The decisions are shared: the classifier and the HID view (arcen_usb_bridge::classify_captured_device, classify_claimed_device, HidView), the guard's report-descriptor re-check, the policy (UsbPassthroughPolicy::hid_forward_policy, on by default), the route rule that a Windows Pier presents no digitizer or pointer (ForwardRoute::WindowsUsbip, HidPublishPolicy::NoPointers), the capabilities and records (arcen_protocol::messages), the Deck's device list and session set (arcen_deck_core::hid_devices, runtime::usb::UsbDevices)."
 why_open = "Not implemented yet on the other products. The macOS Pier its publish policy for the admitted classes and the per-device records; the macOS Deck's helper and the Windows Deck's USB service must capture admitted HID devices (several at once, by serial number) through start_usb_device_responder; both shells must feed usb_device_result to ForwardSession and offer Give back and Use on host. Admitting Xbox controllers (GIP and XUSB, not HID) is an open decision."
 owner = "Shared/Architecture"
 code = [

@@ -132,6 +132,7 @@ The record is PD-054 in the differences ledger.
 | Whether a Pier offers it, and for how many monitors | `admission::offer_max_monitors` | `arcen-outputs` |
 | Admitting a request against the offer this connection sent | `admission::{admit_offered, negotiate_offered, OfferedRegionPolicy}`; `negotiate_regions` | `arcen-outputs`; `arcen-media` |
 | Which monitors to serve when the whole layout cannot be | `closest_fit::{closest_fit, closest_fit_planned}` | `arcen-outputs` |
+| Which Windows output each monitor goes on when a provider made one for it (NVIDIA headless) | `windows_topology::{MonitorOutputBinding, PhysicalOutputInventory::with_bindings}` | `arcen-outputs` |
 | The applied per-region media plan in the hello | `video::ResolvedMediaPlan::applied_media_plan_msg` | `arcen-media` |
 | What a Deck asks a smaller offer for, and its notice | `runtime::multi_monitor::{bound_to_offer, negotiate_multi_monitor_v1}`; `display_note`, `multi_window::layout_note` | `arcen-deck-core` |
 | Whether the served layout is the one asked for | `served_layout::{LayoutRequest, served_layout}` | `arcen-protocol` |

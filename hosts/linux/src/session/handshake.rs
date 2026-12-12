@@ -94,7 +94,7 @@ pub fn build_server_hello(
     let usb_hard_offered = (crate::usb_bridge::runtime_available()
         && crate::usb_bridge::session_admission(session).is_ok())
         || crate::net::joined_pen::offered(session, pen);
-    ServerHelloMsg {
+    let hello = ServerHelloMsg {
         msg_type: SERVER_HELLO.to_string(),
         server_name: "Arcen Host (Rust, Linux)".to_string(),
         version: crate::VERSION.to_string(),
@@ -280,7 +280,26 @@ pub fn build_server_hello(
     .with_usb_hard_devices(crate::usb_bridge::forwarded::max_devices())
     // The bridge gives an OUT transfer back to the kernel with the count in
     // the Deck's completion (#718 R1-05).
-    .with_usb_out_written_v1()
+    .with_usb_out_written_v1();
+    gate_usb_passthrough(hello, crate::usb_bridge::usb_passthrough())
+}
+
+/// An administrator who disabled USB passthrough (`usb.passthrough`) is
+/// offered neither Native tablet nor device forwarding, whatever the host
+/// could provide, and the Deck is given the one shared reason for both.
+fn gate_usb_passthrough(
+    hello: ServerHelloMsg,
+    policy: arcen_session::pier_config::UsbPassthroughPolicy,
+) -> ServerHelloMsg {
+    let Some(reason) = policy.disabled_reason() else {
+        return hello;
+    };
+    let mut hello = hello
+        .with_usb_hid_forward(false)
+        .with_usb_passthrough_disabled(reason);
+    hello.usb_hard_v1 = false;
+    hello.tablet_mode_capabilities.usb_tablet_bridge = InputCapabilityAvailability::Unavailable;
+    hello
 }
 
 fn served_encoder_backend_label(
@@ -398,6 +417,52 @@ mod tests {
         assert_eq!(
             hello.input_capabilities.pen_rotation,
             InputCapabilityAvailability::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_pier_with_usb_passthrough_disabled_offers_neither_native_tablet_nor_devices() {
+        use arcen_session::pier_config::{
+            UsbPassthroughPolicy, UsbPassthroughSource, USB_PASSTHROUGH_DISABLED_REASON,
+        };
+        let plan = native_plan(VideoCodec::H264, false);
+        let mut capable = build_server_hello(
+            &Config::default(),
+            &plan,
+            Some(plan.backend.accelerator_class()),
+            None,
+            false,
+            false,
+            PenCapabilityTruth::UNAVAILABLE,
+            false,
+        )
+        .with_usb_hid_forward(true);
+        capable.usb_hard_v1 = true;
+        capable.tablet_mode_capabilities.usb_tablet_bridge = InputCapabilityAvailability::Available;
+
+        let enabled = gate_usb_passthrough(capable.clone(), UsbPassthroughPolicy::default());
+        assert_eq!(enabled, capable);
+        assert_eq!(enabled.usb_passthrough_disabled(), None);
+
+        let disabled = gate_usb_passthrough(
+            capable,
+            UsbPassthroughPolicy {
+                enabled: false,
+                source: UsbPassthroughSource::Config,
+            },
+        );
+        assert!(!disabled.usb_hard_v1);
+        assert_eq!(
+            disabled.tablet_mode_capabilities.usb_tablet_bridge,
+            InputCapabilityAvailability::Unavailable
+        );
+        assert_eq!(
+            disabled.usb_hid_forward(),
+            arcen_protocol::messages::UsbHidForward::Off
+        );
+        assert_eq!(
+            disabled.usb_passthrough_disabled(),
+            Some(USB_PASSTHROUGH_DISABLED_REASON)
         );
     }
 

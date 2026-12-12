@@ -444,6 +444,8 @@
             "hosts/windows/src/multi_monitor_capenc.rs",
             "hosts/windows/src/iddcx.rs",
             "hosts/windows/src/multi_monitor_gate.rs",
+            "hosts/windows/src/nvapi_headless.rs",
+            "hosts/windows/src/session.rs",
             "hosts/windows/src/main.rs"
           ],
           "build_profiles": ["windows-pier"],

@@ -841,9 +841,11 @@ fn effective_line(text: &str, record: Option<InstallerLoginDisplay>) -> String {
 
 /// `--check`: the probe, what the installer would do, and the login
 /// display the Pier uses now and where it comes from; read-only.
-pub fn describe(serves_login_sessions: bool, log: &mut InstallLog) {
-    let text =
-        fs::read_to_string(CONFIG_PATH).unwrap_or_else(|_| crate::CONFIG_TEMPLATE.to_owned());
+///
+/// `snapshot` is the configuration `--check` read once (the template under
+/// `--force`); `None` when it could not be read.
+pub fn describe(serves_login_sessions: bool, snapshot: Option<&str>, log: &mut InstallLog) {
+    let text = snapshot.unwrap_or_default().to_owned();
     let current = read_record(Path::new(RECORD));
     let current_record = current.as_ref().ok().copied().unwrap_or(RecordRead::Absent);
     let preview = fs::read_to_string(LEGACY_MARKER)

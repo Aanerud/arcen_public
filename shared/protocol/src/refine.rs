@@ -807,9 +807,49 @@ pub enum RefineControlMsg {
     },
 }
 
+/// The `RefineReset` reasons Decks and Pier relays send. A Pier logs a
+/// reason only as one of these ([`refine_reset_reason_token`]).
+pub const REFINE_RESET_REASONS: [&str; 13] = [
+    "video_lane_lost",
+    "refine_lane_lost",
+    "refine_lane_ended",
+    "refine_lane_reopened",
+    "relay_refine_backlog",
+    "relay_refine_carry",
+    "block_budget",
+    "generation_geometry_reuse",
+    "fence_mismatch",
+    "digest_incomplete",
+    "digest_mismatch",
+    "overlay_frame_failed",
+    "overlay_upload_failed",
+];
+
+/// A `RefineReset` reason as a bounded token: one of
+/// [`REFINE_RESET_REASONS`], or `unknown`.
+#[must_use]
+pub fn refine_reset_reason_token(reason: &str) -> &'static str {
+    crate::messages::known_token(reason, &REFINE_RESET_REASONS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refine_reset_reason_is_logged_only_as_a_known_token() {
+        for known in REFINE_RESET_REASONS {
+            assert_eq!(refine_reset_reason_token(known), known);
+        }
+        for text in [
+            "",
+            "Digest_Mismatch",
+            "digest_mismatch\nforged",
+            "x".repeat(4096).as_str(),
+        ] {
+            assert_eq!(refine_reset_reason_token(text), "unknown");
+        }
+    }
 
     fn scope() -> RefineScope {
         RefineScope {

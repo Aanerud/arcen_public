@@ -139,11 +139,15 @@ fn main() -> ExitCode {
                     println!("warning: {problem}");
                 }
                 print_legacy_keys(&config.multi_monitor_policy, &config.log_policy);
-                arcen_pier_linux::usb_bridge::configure_native_tablet(config.native_tablet);
+                for warning in &config.usb_passthrough.warnings {
+                    println!("warning: {warning}");
+                }
+                arcen_pier_linux::usb_bridge::configure_usb_passthrough(
+                    config.usb_passthrough.policy,
+                );
                 if let Some(line) = arcen_pier_linux::usb_bridge::native_tablet_status() {
                     println!("{line}");
                 }
-                arcen_pier_linux::usb_bridge::forwarded::configure(config.hid_devices.as_ref());
                 println!("{}", arcen_pier_linux::usb_bridge::forwarded::status_line());
                 println!(
                     "{}",
@@ -318,14 +322,25 @@ fn main() -> ExitCode {
     } else {
         tracing::error!(target: target::SESSION, "{}", config.desk_privacy.startup_line());
     }
-    // Native tablet is the administrator's choice (`usb.native_tablet`),
-    // fixed for this Pier's lifetime.
-    let native_tablet = arcen_pier_linux::usb_bridge::configure_native_tablet(config.native_tablet);
-    // Device forwarding is on unless `usb.hid_devices` turns it off.
-    arcen_pier_linux::usb_bridge::forwarded::configure(config.hid_devices.as_ref());
+    // USB passthrough (Native tablet and device forwarding) is on unless
+    // the administrator disabled it (`usb.passthrough`), fixed for this
+    // Pier's lifetime.
+    for warning in &config.usb_passthrough.warnings {
+        tracing::warn!(target: target::SESSION, "{warning}");
+    }
+    let usb_passthrough =
+        arcen_pier_linux::usb_bridge::configure_usb_passthrough(config.usb_passthrough.policy);
     // Load the bridge's controller once, before serving: connections only
-    // check sysfs, never run modprobe on an async task.
+    // check sysfs, never run modprobe on an async task. A missing
+    // controller leaves passthrough unavailable, with its reason; it never
+    // stops the Pier.
     arcen_pier_linux::usb_bridge::prepare_backend();
+    if let Some(warning) = usb_passthrough.unprovidable_warning(
+        "Native tablet or device forwarding",
+        &arcen_pier_linux::usb_bridge::runtime_unavailable_reason().map_or(Ok(()), Err),
+    ) {
+        tracing::warn!(target: target::SESSION, "{warning}");
+    }
     tracing::info!(
         target: target::SESSION,
         "{}",
@@ -334,7 +349,7 @@ fn main() -> ExitCode {
     // Native tablet's controller belongs to one kernel release: after a
     // kernel update the operator is told the exact package to install.
     if let Some(line) = arcen_pier_linux::usb_bridge::native_tablet_status().filter(|_| {
-        native_tablet.enabled
+        usb_passthrough.enabled
             && arcen_pier_linux::usb_bridge::kmod::kernel_mismatch_warning().is_some()
     }) {
         tracing::warn!(target: target::SESSION, "{line}");

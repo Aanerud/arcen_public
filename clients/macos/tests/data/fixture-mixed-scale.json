@@ -1,0 +1,6 @@
+{
+ "monitors": [
+  {"id": 1, "x": 0, "y": 0, "logical_width": 1512, "logical_height": 982, "backing_width": 3024, "backing_height": 1964, "rotation_degrees": 0, "refresh_hz": 60, "primary": true, "name": "Fixture Retina 2x Primary", "width_mm": 302.0, "height_mm": 196.0, "vendor": 1552, "model": 1, "serial": 101},
+  {"id": 2, "x": 1512, "y": 0, "logical_width": 1080, "logical_height": 1920, "backing_width": 1080, "backing_height": 1920, "rotation_degrees": 0, "refresh_hz": 60, "primary": false, "name": "Fixture 1x 9:16 Right", "width_mm": 251.7, "height_mm": 447.6, "vendor": 1552, "model": 1, "serial": 102}
+ ]
+}

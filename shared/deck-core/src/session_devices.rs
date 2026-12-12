@@ -211,6 +211,14 @@ fn names_list(names: &[String]) -> String {
     }
 }
 
+/// The host administrator's reason, as the host gave it, when it turned
+/// USB passthrough off for every device
+/// ([`crate::hid_devices::HostFacts::passthrough_disabled`]).
+fn passthrough_disabled(connection: Option<&ForwardSession>) -> Option<&str> {
+    let facts = connection?.host.as_ref()?;
+    Some(facts.passthrough_disabled.as_deref()?.trim_end_matches('.'))
+}
+
 /// A plugged-in device the user may tick: admitted, a tablet or a HID
 /// device, on a cable.
 #[must_use]
@@ -276,6 +284,9 @@ pub struct SessionDevices {
     local: Vec<(ForwardTick, Local)>,
     ids: BTreeMap<String, u16>,
     names: Vec<(ForwardTick, String)>,
+    /// The keys of the devices this Deck's component captured
+    /// ([`crate::hid_devices::HeldDevices::captured_keys`]).
+    captured: Vec<String>,
     notices: Vec<DeviceNotice>,
     /// The host's answers seen, so each move is told once.
     told: Vec<(ForwardTick, ToldPhase)>,
@@ -324,6 +335,7 @@ impl SessionDevices {
             local: Vec::new(),
             ids: BTreeMap::new(),
             names: Vec::new(),
+            captured: Vec::new(),
             notices: Vec::new(),
             told: Vec::new(),
             hello_told: false,
@@ -365,6 +377,27 @@ impl SessionDevices {
             }
         }
         choice
+    }
+
+    /// The session's ticks this Deck's component captured for `connection`:
+    /// on the host, or asked for under a handle (asked only once captured).
+    /// A tick only requested is not held.
+    #[must_use]
+    pub fn held(&self, connection: &ForwardSession) -> Vec<ForwardTick> {
+        let held = |tick: &&ForwardTick| match connection.phase_of_tick(tick) {
+            Some(ForwardPhase::Active { .. }) => true,
+            Some(ForwardPhase::Connecting) => connection
+                .devices
+                .iter()
+                .any(|device| device.tick == **tick && device.handle.is_some()),
+            _ => false,
+        };
+        self.ticks.ticks().iter().filter(held).cloned().collect()
+    }
+
+    /// The keys of the devices this Deck's component captured, as listed.
+    pub fn set_captured(&mut self, keys: Vec<String>) {
+        self.captured = keys;
     }
 
     /// Where the component stands.
@@ -913,14 +946,26 @@ impl SessionDevices {
         let Some(attached) = self.attached.as_deref() else {
             return DevicesMenu { lead, devices };
         };
-        let ticked_tablet = attached.iter().find(|device| {
+        // The tablet the component captured, by its key: a tick without a
+        // serial number names every tablet of that model.
+        let ticked = |device: &&AttachedDevice| {
             matches!(device.admission, DeviceAdmission::Tablet(_)) && self.ticks.matches(device)
-        });
+        };
+        let ticked_tablet = (attached.iter().filter(ticked))
+            .find(|device| self.captured.contains(&device.key))
+            .or_else(|| attached.iter().find(ticked));
+        let held = connection.map_or_else(Vec::new, |session| self.held(session));
+        // A captured tablet whose device is not known: no named tablet is it.
+        let unnamed = |tick: &ForwardTick| {
+            tick.is_tablet()
+                && held.contains(tick)
+                && !(attached.iter()).any(|d| tick.matches(d) && self.captured.contains(&d.key))
+        };
         for device in attached.iter().filter(|device| compatible(device)) {
             let tick = self.tick_for(device);
             let id = self.ids.get(&device.key).copied().unwrap_or(u16::MAX);
-            let other_tablet =
-                ticked_tablet.is_some_and(|tablet| tick.is_tablet() && tablet.key != device.key);
+            let other_tablet = unnamed(&tick)
+                || ticked_tablet.is_some_and(|tablet| tick.is_tablet() && tablet.key != device.key);
             let mut row = if tick.is_tablet() {
                 self.tablet_row(&tick, other_tablet, connection)
             } else {
@@ -932,18 +977,29 @@ impl SessionDevices {
         }
         // Ticked and not plugged in.
         for tick in self.ticks.ticks() {
-            if attached.iter().any(|device| tick.matches(device)) {
+            if !unnamed(tick) && attached.iter().any(|device| tick.matches(device)) {
                 continue;
             }
             let key = Self::unplugged_key(tick);
             let id = self.ids.get(&key).copied().unwrap_or(u16::MAX);
+            // An unnamed capture says no device's name.
+            let name = self.name_of(if unnamed(tick) {
+                &ForwardTick::FirstTablet
+            } else {
+                tick
+            });
+            let held = held.contains(tick);
             devices.push(MenuDevice {
                 id,
-                name: self.name_of(tick),
+                name,
                 ticked: true,
                 enabled: false,
-                line: Some("Not plugged in.".to_owned()),
-                ink: RowInk::Note,
+                line: Some(if held {
+                    format!("On {}.", self.host)
+                } else {
+                    "Not plugged in.".to_owned()
+                }),
+                ink: if held { RowInk::Quiet } else { RowInk::Note },
             });
         }
         DevicesMenu { lead, devices }
@@ -960,6 +1016,10 @@ impl SessionDevices {
         let host = &self.host;
         let here = self.this_computer();
         let phase = connection.and_then(|session| session.phase_of_tick(tick));
+        if let Some(reason) = passthrough_disabled(connection) {
+            let line = format!("{reason}. Your pen works as a pen.");
+            return menu_row(false, false, Some(line), RowInk::Note);
+        }
         if other_tablet {
             return menu_row(
                 false,
@@ -1040,6 +1100,9 @@ impl SessionDevices {
                 ));
             }
             Some(Local::Moving { .. } | Local::Unplugged) | None => {}
+        }
+        if let Some(reason) = passthrough_disabled(connection) {
+            return line(false, format!("{reason}."));
         }
         match connection
             .and_then(|session| session.host.as_ref())
@@ -1144,6 +1207,7 @@ mod tests {
             takes_tablets: true,
             forwarding,
             takes_typed_pen: true,
+            passthrough_disabled: None,
         }
     }
 
@@ -1219,6 +1283,49 @@ mod tests {
             .iter()
             .find(|device| device.name == name)
             .unwrap_or_else(|| panic!("{name}: {menu:?}"))
+    }
+
+    /// A host whose administrator turned USB passthrough off: every live
+    /// row gives the administrator's reason, the tablet's with the pen note.
+    #[test]
+    fn every_menu_row_gives_the_administrators_reason() {
+        const REASON: &str = "USB passthrough is turned off on this host.";
+        let devices = devices();
+        let default = ForwardChoice::of(&devices[3]).with(ForwardTick::of(&devices[0]));
+        let mut session = SessionDevices::new(DeckPlatform::MacOs, HOST, default, true);
+        session.on_devices(&devices, None);
+        let mut connection = ForwardSession::start(session.connection_choice());
+        connection.on_hello(HostFacts {
+            passthrough_disabled: Some(REASON.to_owned()),
+            ..facts(UsbHidForward::Off)
+        });
+        session.on_connection_news(&connection);
+        let menu = session.menu(Some(&connection));
+        assert_eq!(
+            row(&menu, "Tablet").line.as_deref(),
+            Some("USB passthrough is turned off on this host. Your pen works as a pen.")
+        );
+        for name in ["Colour panel", "Game pad"] {
+            let device = row(&menu, name);
+            assert_eq!(device.line.as_deref(), Some(REASON), "{name}");
+            assert!(!device.enabled);
+        }
+        // No tablet ticked: the plugged-in tablet gives the reason too, not
+        // "It moves when you connect".
+        let mut session =
+            SessionDevices::new(DeckPlatform::MacOs, HOST, ForwardChoice::nothing(), true);
+        session.on_devices(&devices, None);
+        let mut connection = ForwardSession::start(session.connection_choice());
+        connection.on_hello(HostFacts {
+            passthrough_disabled: Some(REASON.to_owned()),
+            ..facts(UsbHidForward::Off)
+        });
+        let tablet = row(&session.menu(Some(&connection)), "Tablet").clone();
+        assert_eq!(
+            tablet.line.as_deref(),
+            Some("USB passthrough is turned off on this host. Your pen works as a pen.")
+        );
+        assert!(!tablet.ticked && !tablet.enabled);
     }
 
     #[test]
@@ -1344,6 +1451,119 @@ mod tests {
             session.default,
             ForwardChoice::of(&devices[0]).with(ForwardTick::of(&devices[1]))
         );
+    }
+
+    #[test]
+    fn a_device_the_component_holds_is_on_the_host_not_unplugged() {
+        let devices = devices();
+        let mut session = SessionDevices::new(
+            DeckPlatform::MacOs,
+            HOST,
+            ForwardChoice::of(&devices[0]),
+            true,
+        );
+        let mut connection = ForwardSession::start(session.connection_choice());
+        connection.on_hello(facts(UsbHidForward::On));
+        // Requested, not captured yet: nothing is held.
+        assert!(session.held(&connection).is_empty());
+        session.on_news(&asked(&devices[0]), &mut connection);
+        assert_eq!(session.held(&connection), [ForwardTick::of(&devices[0])]);
+        session.on_news(&attached(&devices[0]), &mut connection);
+        assert_eq!(session.held(&connection), [ForwardTick::of(&devices[0])]);
+        // Captured before this computer's devices were first read: it is
+        // not listed, and it is on the host.
+        session.on_devices(&devices[1..], Some(&mut connection));
+        let menu = session.menu(Some(&connection));
+        let held = row(&menu, "USB device 1234:0001");
+        assert!(held.ticked);
+        assert_eq!(held.line.as_deref(), Some("On Grade 1."));
+        // The host stopped it: it is back here, held no longer.
+        session.on_news(&refused(&devices[0], "stopped"), &mut connection);
+        assert!(session.held(&connection).is_empty());
+        let menu = session.menu(Some(&connection));
+        assert!(
+            menu.devices
+                .iter()
+                .all(|device| device.line.as_deref() != Some("On Grade 1.")),
+            "{menu:?}"
+        );
+    }
+
+    /// Two tablets of one model without serial numbers: the menu's tablet is
+    /// the one the component captured, by its key.
+    #[test]
+    fn the_menu_marks_the_captured_twin_not_the_first_one() {
+        let twin = |key: &str, name: &str| AttachedDevice {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            ..devices()[3].clone()
+        };
+        let (a, b) = (twin("a", "Tablet A"), twin("b", "Tablet B"));
+        let mut session =
+            SessionDevices::new(DeckPlatform::MacOs, HOST, ForwardChoice::of(&a), true);
+        session.on_devices(&[a, b], None);
+        let mut connection = ForwardSession::start(session.connection_choice());
+        connection.on_hello(facts(UsbHidForward::On));
+        connection.phase = ForwardPhase::Active {
+            notice: String::new(),
+        };
+        session.set_captured(vec!["b".to_owned()]);
+        let menu = session.menu(Some(&connection));
+        let captured = row(&menu, "Tablet B");
+        assert!(captured.ticked, "{menu:?}");
+        assert_eq!(
+            captured.line.as_deref(),
+            Some("Your pen works on Grade 1 either way.")
+        );
+        let other = row(&menu, "Tablet A");
+        assert!(!other.ticked);
+        assert_eq!(other.line.as_deref(), Some("One tablet at a time."));
+    }
+
+    /// The captured twin is not known: neither named tablet is on the host;
+    /// one unnamed row is.
+    #[test]
+    fn the_menu_marks_no_twin_when_the_capture_is_unnamed() {
+        let twin = |key: &str, name: &str| AttachedDevice {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            ..devices()[3].clone()
+        };
+        let (a, b) = (twin("a", "Tablet A"), twin("b", "Tablet B"));
+        let mut session =
+            SessionDevices::new(DeckPlatform::MacOs, HOST, ForwardChoice::of(&a), true);
+        session.on_devices(&[a, b], None);
+        let mut connection = ForwardSession::start(session.connection_choice());
+        connection.on_hello(facts(UsbHidForward::On));
+        connection.phase = ForwardPhase::Active {
+            notice: String::new(),
+        };
+        let menu = session.menu(Some(&connection));
+        for name in ["Tablet A", "Tablet B"] {
+            assert!(!row(&menu, name).ticked, "{menu:?}");
+        }
+        let unnamed = row(&menu, "Your tablet");
+        assert!(unnamed.ticked);
+        assert_eq!(unnamed.line.as_deref(), Some("On Grade 1."));
+    }
+
+    #[test]
+    fn a_tablet_is_held_only_once_the_host_has_it() {
+        let devices = devices();
+        let session = SessionDevices::new(
+            DeckPlatform::MacOs,
+            HOST,
+            ForwardChoice::of(&devices[3]),
+            true,
+        );
+        let mut connection = ForwardSession::start(session.connection_choice());
+        connection.on_hello(facts(UsbHidForward::On));
+        assert_eq!(connection.phase, ForwardPhase::Connecting);
+        assert!(session.held(&connection).is_empty());
+        connection.phase = ForwardPhase::Active {
+            notice: String::new(),
+        };
+        assert_eq!(session.held(&connection), [ForwardTick::of(&devices[3])]);
     }
 
     #[test]

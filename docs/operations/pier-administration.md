@@ -863,11 +863,12 @@ Desktop provider detection:
 
 The one package the installer may install is `kernel-modules-internal` for
 the running kernel, which carries the `vhci-hcd` USB/IP controller Native
-tablet needs. It does so only when Native tablet is enabled (`--native-tablet`,
-or `usb.native_tablet` already `"enabled"` on an upgrade), the host is in the
+tablet and device forwarding need. It does so only when USB passthrough is
+enabled explicitly (`--usb-passthrough`, or `usb.passthrough` already
+`"enabled"`; passthrough on by default installs nothing), the host is in the
 Rocky Linux/RHEL family, and the running kernel has no `vhci-hcd` module; it
 installs the signed package with `dnf` and GPG checking on, and
-`--no-native-tablet-modules` skips it. `--no-native-tablet` removes the
+`--no-native-tablet-modules` skips it. `--no-usb-passthrough` removes the
 package again if the installer installed it.
 Apart from that, the installer installs no packages and never changes
 driver, kernel, Secure Boot, display-manager (except with `--disable-gdm`,
@@ -1264,50 +1265,87 @@ The installer explains this and offers:
 
 Nothing is disabled without the option.
 
-#### Native tablet (`usb.native_tablet`)
+#### USB passthrough (`usb.passthrough`)
 
-Native tablet attaches a Deck user's own pen tablet to their remote desktop
-as if it were plugged into this host: the Deck's privileged helper captures
-the tablet on the Mac and forwards its USB traffic, and the Pier presents it
-on the kernel's USB/IP virtual host controller `vhci-hcd`, where the host's
-own tablet driver (`wacom`, `hid-uclogic`, `usbhid`) binds it. Every Linux
-Pier build carries it; it is **off until you enable it**, because it attaches
-a device supplied by a remote user to this host's kernel.
+USB passthrough brings a Deck user's own USB devices into their remote
+desktop as if they were plugged into this host: their pen tablet (Native
+tablet) and their other admitted HID devices (colour panels, game
+controllers, 3D mice, button boxes; device forwarding, ADR 0030). The Deck's
+privileged helper captures the device and forwards its USB traffic, and the
+Pier presents it on the kernel's USB/IP virtual host controller `vhci-hcd`,
+where the host's own driver (`wacom`, `hid-uclogic`, `usbhid`) binds it. It is
+**on by default on every Pier** (since 0.24.1; before, Native tablet was off
+on Linux until enabled). Which devices can be forwarded is never configured:
+the shared classifier admits HID devices only, never keyboards, mice, pens,
+storage, audio or cameras.
+
+**`usb.passthrough = "disabled"` is the one switch** that turns all of it
+off: an administrator of a locked-down workstation sets it, and the Pier
+offers neither Native tablet nor device forwarding; every Deck shows the same
+administrator's reason on each device's row, keeps its devices, and its pen
+uses Tablet support.
 
 ```sh
-sudo install-arcen-pier --native-tablet --restart      # enable (and install vhci-hcd's package)
-sudo install-arcen-pier --no-native-tablet --restart   # disable (and remove that package if the installer installed it)
+sudo install-arcen-pier --no-usb-passthrough --restart   # disable (and remove vhci-hcd's package if the installer installed it)
+sudo install-arcen-pier --usb-passthrough --restart      # enable again (and install that package)
 ```
 
 A running Pier picks the change up only when it restarts: `--restart` does
 that now (it ends the sessions in progress); without it, restart
-`arcen-pier` in a maintenance window. On an X11 host, enabling it for the
-first time also needs one display-manager restart while nobody is signed in
-at the console (`systemctl restart gdm`), or a reboot.
+`arcen-pier` in a maintenance window. On an X11 host, the first time
+passthrough is used also needs one display-manager restart while nobody is
+signed in at the console (`systemctl restart gdm`), or a reboot, so the X
+server reads the bridge's classes.
 
 or set the key yourself and restart the Pier:
 
 ```json
-"usb": { "native_tablet": "enabled" }
+"usb": { "passthrough": "disabled" }
 ```
 
 `sudo arcen-pier validate-config` prints `Native tablet: off: …` or the state
 of the controller (`vhci-hcd is loaded for kernel …`, installed but not
-loaded, or the exact `dnf` command that installs it). The choice is read at
-start; a reload does not change it.
+loaded, or the exact `dnf` command that installs it), and the device
+forwarding line. The choice is read at start; a reload does not change it.
+Without `vhci-hcd` the Pier still starts and serves; it logs why passthrough
+is unavailable and tells the Deck.
+
+**Upgrading from 0.24.0 or earlier.** An upgrade never turns passthrough
+on, or widens it, over a setting that may be yours. `usb.native_tablet` and
+`usb.hid_devices` are deprecated but still read, so an upgraded
+configuration loads: `usb.native_tablet = "disabled"` or
+`usb.hid_devices.enabled = false` now turns **all** passthrough off, device
+forwarding included. An `allow`, `deny` or `max_devices` restriction in
+`usb.hid_devices` cannot be expressed by the one switch, so it also keeps
+passthrough off, and the Pier names the restrictions it no longer applies;
+write `usb.passthrough = "enabled"` to accept forwarding every device the
+shared classifier admits (at most 16). Every Linux installer from 0.19.0 to
+0.24.0 wrote `usb.native_tablet = "disabled"` into a new `pier.json`, and
+0.24.0's `--no-native-tablet` left that file unchanged, so the installer
+cannot tell whether you chose it: passthrough stays off, and the installer
+says so in one line. Turn it on with `--usb-passthrough` (or
+`usb.passthrough = "enabled"` and a Pier restart); `--no-usb-passthrough`
+replaces the old key with `"disabled"`. A new install has passthrough on. The 0.24.0 option `--native-tablet` still
+enables passthrough, but never over a restriction: where `pier.json` has a
+`usb.hid_devices` restriction, `usb.hid_devices.enabled = false` or
+`usb.passthrough = "disabled"`, it leaves the file as it is and says so;
+only `--usb-passthrough` accepts the broader policy.
 
 **The kernel module (ADR 0020).** Rocky Linux and RHEL build `vhci-hcd` but
 ship it only in `kernel-modules-internal`, from the distribution's `devel`
 repository, one package per kernel release; Red Hat labels the package
-internal and unsupported. With Native tablet enabled, the installer installs
-it for the running kernel with GPG checking on, checks that the module is
+internal and unsupported. When you enable passthrough explicitly
+(`--usb-passthrough`, or `usb.passthrough = "enabled"` already written), the
+installer installs it for the running kernel with GPG checking on, checks that the module is
 signed by the same key as the kernel's own modules (so Secure Boot is
 unaffected and no machine owner key is enrolled), and records that it did so;
-`--uninstall` and `--no-native-tablet` remove only a package it installed.
-Nothing is loaded at install time: an enabled Pier runs `modprobe vhci-hcd`
+`--uninstall` and `--no-usb-passthrough` remove only a package it installed.
+Nothing is loaded at install time: the Pier runs `modprobe vhci-hcd`
 once when it starts. `--no-native-tablet-modules` installs nothing (you
-provide the module). Other distributions are told where the module would come
-from, and Native tablet stays unavailable until it exists. After a kernel
+provide the module). Passthrough on by default installs nothing: without the
+module the installer, the Pier and the Deck say it is unavailable and name
+the package. Other distributions are told where the module would come
+from, and passthrough stays unavailable until it exists. After a kernel
 update see [Native tablet after a kernel update](#8-upgrade-and-rollback).
 
 **Security model (ADR 0021).** What you enable is bounded:
@@ -1328,23 +1366,18 @@ update see [Native tablet after a kernel update](#8-upgrade-and-rollback).
 - The bridge ends with the attachment; a starting Pier removes rules a
   crashed one left.
 
-**Arcen's pen and the Wacom X driver (X11).** When the Wacom X driver
-(`xorg-x11-drv-wacom`, `xserver-xorg-input-wacom`) is installed, the installer
-writes `/etc/X11/xorg.conf.d/95-arcen-virtual-pen-wacom.conf`: Arcen's virtual
-tablet pen is then driven by that driver and appears as a Wacom stylus and
-eraser (`xsetwacom --list devices`), as a local tablet does. It matches the
-pen by Arcen's name, never by a vendor id; a file of that name that is not
-Arcen's is kept, and uninstall removes Arcen's. A desktop that is already
-running uses it after its user signs out and in. In Autodesk Flame set the
-tablet's pointer margins to 0: Flame shrinks a Wacom pen's area by its
-margin, which scales a pen that reports screen positions. To keep the pen on
-libinput, replace the file with your own (any content without Arcen's class
-identifier is kept by later installs) and sign out and in.
+**Arcen's pen on X11 uses libinput.** Arcen's virtual tablet pen is a
+libinput tablet on every X server. Arcen 0.24.0's installer bound it to the
+Wacom X driver (`/etc/X11/xorg.conf.d/95-arcen-virtual-pen-wacom.conf`) when
+that driver was installed, and under it the pen lost tap, barrel buttons and
+pressure. The installer now removes that file on upgrade, only when it is
+exactly what 0.24.0 wrote; a file of that name you wrote yourself is kept and
+reported. A running desktop picks the change up after its user signs out and
+in.
 
 **Upgrading from 0.18.** The 0.18 switch, `Environment=ARCEN_USB_HARD_LAB=1`
-in a service drop-in, is no longer read (since 0.19.0): `usb.native_tablet`
-is the only switch. Before upgrading such a host, run the installer with
-`--native-tablet`, then remove the drop-in and `systemctl daemon-reload`.
+in a service drop-in, is no longer read (since 0.19.0): `usb.passthrough`
+is the only switch. Remove the drop-in and `systemctl daemon-reload`.
 
 **What users see.** While the bridged pen is near the tablet the Deck draws
 a white pen dot where it points, on X11 and Wayland alike; the Pier reads the
@@ -1379,8 +1412,8 @@ attaches no device to Windows and installs no driver: it reads the bridged
 pen's reports itself, with the same shared readers as a macOS Pier (the
 Intuos family by a dedicated reader, any standard HID pen by its own report
 descriptor), and injects each sample through the session's synthetic Windows
-Ink pen, the device Tablet support uses. By default it offers Native tablet
-exactly when that pen device exists (Windows 10 version 1809 or later). The
+Ink pen, the device Tablet support uses. Unless USB passthrough is disabled
+it offers Native tablet exactly when that pen device exists (Windows 10 version 1809 or later). The
 pen reaches only the signed-in session it serves:
 Windows delivers synthetic pointer input to the calling session's input
 desktop, a locked session's secure desktop refuses it, and the Pier ends the
@@ -1388,24 +1421,26 @@ attachment when the session locks or disconnects. The tablet's touch,
 ExpressKeys and its maker's driver settings are not used; applications must
 use Windows Ink (not Wintab), as with Tablet support.
 
-**Turning Native tablet off on Windows and macOS.** Both Piers offer Native
-tablet by default where they can (Windows: the session's Windows Ink pen
-device; macOS: the virtual-HID entitlement, ADR 0022). An administrator of a
-locked-down workstation turns it off in `pier.json` and restarts the Pier:
+**Turning USB passthrough off on Windows and macOS.** Both Piers offer
+Native tablet and device forwarding by default where they can (Windows: the
+session's Windows Ink pen device, and a qualified usbip-win2 for devices;
+macOS: the virtual-HID entitlement, ADR 0022). An administrator of a
+locked-down workstation turns both off in `pier.json` and restarts the
+Pier:
 
 ```json
-"usb": { "native_tablet": "disabled" }
+"usb": { "passthrough": "disabled" }
 ```
 
-`disabled` means the same on every Pier: the hello offers no Native tablet,
-a Deck that forwards its tablet shows the reason on the tablet's row
-(`usb.native_tablet is "disabled"`), keeps the tablet, and its pen uses
-Tablet support. Device forwarding (`usb.hid_devices`) is a separate switch.
-Neither installer has an option for it; both keep `pier.json` on upgrade
-(Windows: `%ProgramData%\Arcen\pier.json`; macOS:
-`/Library/Application Support/Arcen/pier.json`). The Pier logs its decision
-(`Native tablet policy`) when it starts; an explicit `"enabled"` on a Pier
-that cannot provide it is logged as a warning with the reason.
+`disabled` means the same on every Pier: the hello offers neither Native
+tablet nor device forwarding, a Deck shows the administrator's reason on
+each device's row (`usb.passthrough is "disabled"`), keeps its devices, and
+its pen uses Tablet support. Neither installer has an option for it; both
+keep `pier.json` on upgrade (Windows: `%ProgramData%\Arcen\pier.json`; macOS:
+`/Library/Application Support/Arcen/pier.json`). The deprecated
+`usb.native_tablet` and `usb.hid_devices` are still read as on Linux, with
+a warning each at start; an explicit `"enabled"` on a Pier that cannot
+provide passthrough is logged as a warning with the reason.
 
 ### Windows
 
@@ -2252,12 +2287,12 @@ host's speakers playing, opt out before or after the upgrade:
 then `sudo arcen-pier validate-config --config /etc/arcen/pier.json` and
 restart the service. See [Local playback](pier-configuration.md#local-playback).
 
-**Native tablet after a kernel update (Rocky Linux/RHEL).** Native tablet
-(when enabled) uses the distribution's in-tree USB/IP controller `vhci-hcd`,
+**Native tablet after a kernel update (Rocky Linux/RHEL).** USB passthrough
+(Native tablet and device forwarding, unless disabled) uses the distribution's in-tree USB/IP controller `vhci-hcd`,
 which Rocky Linux and RHEL ship only in `kernel-modules-internal`, one package
 per kernel release ([ADR 0020](../adr/0020-linux-native-tablet-in-tree-vhci-hcd.md);
-Red Hat labels the package internal and unsupported). With Native tablet
-enabled, the installer installs it for the kernel running at install time, with GPG checking on, and checks
+Red Hat labels the package internal and unsupported). With
+`--usb-passthrough`, the installer installs it for the kernel running at install time, with GPG checking on, and checks
 that the module is signed by the kernel's own key; `--no-native-tablet-modules`
 skips it. dnf does not install it for a new kernel, so after a kernel update
 and reboot install the matching package:
@@ -2274,7 +2309,7 @@ once, when it starts: after installing the package on a host whose Pier is
 already running, restart the Pier (or run `modprobe vhci-hcd`).
 `validate-config` says whether the module is loaded, or installed but not
 loaded.
-`--uninstall` and `--no-native-tablet` remove the package only if the
+`--uninstall` and `--no-usb-passthrough` remove the package only if the
 installer installed it.
 
 ### Windows
@@ -2964,18 +2999,18 @@ These are open findings, listed so an administrator is not surprised by them.
   and Windows native-NVIDIA EDID provisioning are implemented. Release closure
   still requires authenticated physical pointer, keyboard, Wacom, mixed-DPI,
   encoder-load, and reconnect evidence across the complete 1–4 display matrix.
-- **DISPLAY-381, Windows ongoing** — the native-NVIDIA source can activate
-  spare display IDs. A two-output V100D transaction now passes:
-  NVAPI activates both extended heads, Windows applies the 4072x1700 geometry,
-  two NVENC pipelines start, Deck decodes both streams, and all eight region
-  input events complete. Three outputs remain blocked: after all three NVAPI
-  heads activate, Windows `SetDisplayConfig` can block indefinitely applying
-  the mixed landscape/portrait 6632x2820 geometry. The watchdog journal
-  restores after reboot, but the call is not safely interruptible. Pier
-  therefore refuses three-or-more headless NVIDIA displays before that call.
-  Keep `max_monitors` at 2 or lower when enabling
-  `platform.multi_monitor.nvidia_headless_enabled`; three-output support
-  remains a release blocker.
+- **DISPLAY-381, Windows: up to four outputs qualified (#968)** — the
+  native-NVIDIA source writes an EDID on each spare head and plans each Deck
+  screen onto the display whose EDID was written for it. On a V100D-16Q vGPU
+  guest, whose profile gives four virtual heads, every three- and
+  four-screen layout passed end to end three times (portraits included).
+  Setup takes up to 43 s for three screens (60 s budget) and up to 65 s for
+  four with two portrait screens (90 s budget). Windows applied every plan
+  exactly, and the `SetDisplayConfig` block seen before pairing was fixed
+  did not recur. The Pier offers at most four; `max_monitors` lowers it.
+  On a vGPU guest every head without an EDID of its own is a spare, even
+  one the GRID driver reports physically connected; on a GPU with real
+  connectors a physically connected head is left alone.
 - **SEC-367** — after a clean disconnect, the session launcher, `Xorg` and the
   session agent have been observed still running well beyond the reconnect
   window. Check for orphaned `Xorg` processes when decommissioning a host.

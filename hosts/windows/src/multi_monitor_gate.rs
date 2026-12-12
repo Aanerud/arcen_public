@@ -73,10 +73,14 @@ const OFFERED_CARRIERS: [MultiMonitorCarrierMsg; 1] = [MultiMonitorCarrierMsg::M
 
 /// Hardware-validated safety ceiling for the native NVIDIA headless provider.
 ///
-/// Two V100D heads pass end to end. A three-head mixed-orientation topology
-/// can block indefinitely inside Windows `SetDisplayConfig`, so the offer must
-/// never promise more than the provider can safely attempt.
-pub const MAX_NVIDIA_HEADLESS_MONITORS: u8 = 2;
+/// Four V100D-16Q heads pass end to end, the profile's four virtual
+/// displays (NVIDIA vGPU User Guide, V100D-16Q: four at 5120x2880 or lower):
+/// every three- and four-screen fixture, three runs each, mixed orientations
+/// included, once each screen is planned onto its own display, a vGPU's
+/// virtual heads count as spares, and the setup budget covers them (#968).
+/// The DISPLAY-381 `SetDisplayConfig` block was not reproduced. Four is also
+/// the protocol's maximum.
+pub const MAX_NVIDIA_HEADLESS_MONITORS: u8 = 4;
 
 /// Explicit operator-facing gate for `multi_monitor_v1`. Defaults to fully
 /// disabled; an operator must explicitly set `advertise_enabled` for this
@@ -1368,25 +1372,39 @@ mod tests {
     }
 
     /// #626: a provider that creates its outputs (NVIDIA headless) checks the
-    /// Deck's request against the offer it sent before it creates any. The
-    /// headless offer is capped at two, so three monitors are refused here,
-    /// with the reason admission gives, before an output exists.
+    /// Deck's request against the offer it sent before it creates any. An
+    /// operator who caps the headless offer at three has four monitors
+    /// refused here, with the reason admission gives, before an output
+    /// exists.
     #[test]
     fn a_request_the_offer_never_allowed_is_refused_before_outputs_are_created() {
         let config = WindowsMultiMonitorConfig {
             nvidia_headless_enabled: Some(true),
+            max_monitors: Some(3),
             ..WindowsMultiMonitorConfig::default()
         };
         let gate = MultiMonitorGate::from_config(&config, EncoderRequest::Auto);
         let offer = build_offer(&gate).expect("headless offer");
-        assert_eq!(offer.max_monitors(), MAX_NVIDIA_HEADLESS_MONITORS);
-        let three = row_request(3);
-        let refused = negotiate_before_creating_outputs(&gate, Some(&offer), &three)
+        assert_eq!(offer.max_monitors(), 3);
+        assert_eq!(
+            build_offer(&MultiMonitorGate::from_config(
+                &WindowsMultiMonitorConfig {
+                    nvidia_headless_enabled: Some(true),
+                    ..WindowsMultiMonitorConfig::default()
+                },
+                EncoderRequest::Auto
+            ))
+            .expect("headless offer")
+            .max_monitors(),
+            MAX_NVIDIA_HEADLESS_MONITORS
+        );
+        let four = row_request(4);
+        let refused = negotiate_before_creating_outputs(&gate, Some(&offer), &four)
             .expect_err("over the offer");
         assert!(matches!(
             refused,
             MultiMonitorDegradeReason::ExceedsAdvertisedOffer(
-                MultiMonitorValidationError::RequestedMonitorCountExceedsMax { count: 3, .. }
+                MultiMonitorValidationError::RequestedMonitorCountExceedsMax { count: 4, .. }
             )
         ));
         assert_eq!(
@@ -1394,7 +1412,7 @@ mod tests {
             Err(MultiMonitorDegradeReason::NotAdvertised)
         );
         assert_eq!(
-            negotiate_before_creating_outputs(&gate, Some(&offer), &row_request(2)),
+            negotiate_before_creating_outputs(&gate, Some(&offer), &row_request(3)),
             Ok(())
         );
     }

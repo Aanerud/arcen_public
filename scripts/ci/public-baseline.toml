@@ -4,4 +4,4 @@
 # The baseline every change is measured against: the release that is public
 # (the latest public release). The release that publishes a new version
 # updates this tag in the same change. See AGENTS.md, "Earned differences".
-tag = "v0.23.2"
+tag = "v0.24.0"

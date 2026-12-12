@@ -451,8 +451,8 @@ Known limits:
   console to a text VT during a session, remote keystrokes reach that console.
 - An experimental raw-HID device (absent from release builds) is not
   admitted by the dedicated Xorg on X11.
-- A bridged Native tablet (`usb.native_tablet`, off unless the administrator
-  enables it) reaches only its own desktop. Before its virtual port is connected, the helper installs a
+- A bridged Native tablet (on unless the administrator disabled USB
+  passthrough, `usb.passthrough`) reaches only its own desktop. Before its virtual port is connected, the helper installs a
   volatile udev rule for that port's subtree without `uaccess`, so no logind
   ACL reaches it. On a native-seat Wayland desktop the rule puts it on that
   desktop's seat. For a dedicated Xorg desktop it stays on `seat0` (a `seat0`

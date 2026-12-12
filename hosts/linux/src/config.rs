@@ -199,13 +199,8 @@ pub fn load(explicit_path: Option<PathBuf>) -> Result<Option<LoadedConfig>, Stri
     }
     let bytes = std::fs::read(&path)
         .map_err(|error| format!("read Pier config {}: {error}", path.display()))?;
-    let mut value: PierFileConfig = serde_json::from_slice(&bytes).map_err(|error| {
-        // Written before the log exists: the configuration names its level.
-        if let Some(line) = arcen_observability::usb_forward::hid_devices_config_refused(&bytes) {
-            eprintln!("{line}");
-        }
-        format!("parse Pier config {}: {error}", path.display())
-    })?;
+    let mut value: PierFileConfig = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse Pier config {}: {error}", path.display()))?;
     value
         .capture
         .desktop_provider_for(arcen_session::desktop_provider::PierPlatform::Linux {

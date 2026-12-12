@@ -10,8 +10,12 @@ Pier (Cargo feature `native-tablet`, default) and is offered when the Pier is
 signed with the virtual-HID entitlement (`build-pier-pkg.sh
 --with-virtual-hid`, as release packages are) and its probe passes; the
 entitlement is the capability. Since #947 (2026-12-10) the Pier also reads
-`usb.native_tablet` through the shared `NativeTabletPolicy`: absent, it is
-offered wherever the entitlement and probe allow; `disabled` turns it off.
+the administrator's switch; since #963 (2026-12-11) that is `usb.passthrough`
+through the shared `UsbPassthroughPolicy`: absent or `"enabled"`, it is
+offered wherever the entitlement and probe allow; `"disabled"` turns it off
+together with HID device forwarding, and the Deck is given one reason for
+both. The 0.24.0 key `usb.native_tablet` is deprecated and still read
+(`"disabled"` turns all passthrough off).
 Pressure: since 0.19.0 (§14.1) the Pier reads the pen itself for a model
 whose packets Arcen knows (the Intuos5 touch L) and posts CoreGraphics
 tablet events with pressure, which reverses this record's "never interpret"

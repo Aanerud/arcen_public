@@ -748,6 +748,10 @@ pub struct HostFacts {
     pub forwarding: UsbHidForward,
     /// The host takes a typed pen (input protocol v3, pen `Available`).
     pub takes_typed_pen: bool,
+    /// The administrator's reason when the host turned USB passthrough off
+    /// (`usb_passthrough_disabled`): the one reason for tablets and every
+    /// other device.
+    pub passthrough_disabled: Option<String>,
 }
 
 impl HostFacts {
@@ -760,6 +764,7 @@ impl HostFacts {
             takes_tablets: hello.usb_hard_v1,
             forwarding: hello.usb_hid_forward(),
             takes_typed_pen: crate::settings::host_takes_typed_pen(hello),
+            passthrough_disabled: hello.usb_passthrough_disabled().map(str::to_owned),
         }
     }
 
@@ -767,6 +772,9 @@ impl HostFacts {
     #[must_use]
     pub fn refusal(&self, device_is_tablet: bool) -> Option<String> {
         let host = &self.name;
+        if let Some(reason) = &self.passthrough_disabled {
+            return Some(format!("{host}: {reason}"));
+        }
         if device_is_tablet {
             return (!self.takes_tablets).then(|| format!("{host} can't take USB devices."));
         }
@@ -1242,6 +1250,118 @@ pub struct ListContext<'a> {
     /// Whether this Deck can send a device that is not a pen tablet
     /// ([`crate::DeckServices::forwards_usb_devices`]).
     pub forwards_devices: bool,
+    /// The devices this Deck's component holds for a session.
+    pub held: &'a HeldDevices,
+}
+
+/// A Settings row's note for a device this Deck's component holds.
+pub const ON_THE_HOST: &str = "On the host while you're connected.";
+
+/// This computer's devices with the ones this Deck's component captured for
+/// a session kept. Capturing a device can take it out of the system's
+/// listing (macOS unloads its HID driver), so a captured device is listed
+/// as it was last seen: named and plugged in, never "Not plugged in".
+/// Each held tick is bound to the one device it captured, only on evidence
+/// of the capture: the one device it named in a listing while it was
+/// ticked and not yet held (before capture began), the one of those that
+/// has left the listing since, or the one that leaves the listing while it
+/// is held. Without it (two devices with its ids) the capture is unnamed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldDevices {
+    listed: Vec<AttachedDevice>,
+    /// Each ticked device and the devices it named before capture began.
+    before: Vec<(ForwardTick, Vec<AttachedDevice>)>,
+    held: Vec<(ForwardTick, Option<AttachedDevice>)>,
+}
+
+impl HeldDevices {
+    /// The session ticks `ticked`, and the component holds the devices
+    /// `held` ticks now; any other device it held is let go.
+    pub fn hold(&mut self, ticked: &[ForwardTick], held: Vec<ForwardTick>) {
+        self.before.retain(|(tick, _)| ticked.contains(tick));
+        for tick in ticked.iter().filter(|tick| !held.contains(tick)) {
+            let named = self.listed.iter().filter(|d| tick.matches(d));
+            if !self.before.iter().any(|(known, _)| known == tick) && named.clone().count() > 0 {
+                self.before.push((tick.clone(), named.cloned().collect()));
+            }
+        }
+        let next = held
+            .into_iter()
+            .map(|tick| {
+                let kept = self.held.iter().find(|(known, _)| *known == tick);
+                let device = kept.map_or_else(|| self.captured_of(&tick), |(_, d)| d.clone());
+                (tick, device)
+            })
+            .collect();
+        self.held = next;
+    }
+
+    /// The device `tick` captured, on evidence from before the capture: the
+    /// one it named then, or the one of those that has left the listing.
+    fn captured_of(&self, tick: &ForwardTick) -> Option<AttachedDevice> {
+        let (_, named) = self.before.iter().find(|(known, _)| known == tick)?;
+        let gone: Vec<_> = (named.iter())
+            .filter(|device| self.listed.iter().all(|now| now.key != device.key))
+            .cloned()
+            .collect();
+        only(named, tick).or_else(|| only(&gone, tick))
+    }
+
+    /// Whether `device` is a captured device, by its key: two devices
+    /// without serial numbers have the same tick.
+    #[must_use]
+    pub fn holds(&self, device: &AttachedDevice) -> bool {
+        self.held
+            .iter()
+            .any(|(_, held)| held.as_ref().is_some_and(|held| held.key == device.key))
+    }
+
+    /// The keys of the captured devices that are known.
+    #[must_use]
+    pub fn captured_keys(&self) -> Vec<String> {
+        let keys = self.held.iter().filter_map(|(_, device)| device.as_ref());
+        keys.map(|device| device.key.clone()).collect()
+    }
+
+    /// Whether `tick` is held and the device it captured is not known: an
+    /// unnamed capture.
+    #[must_use]
+    pub fn holds_unnamed(&self, tick: &ForwardTick) -> bool {
+        self.held
+            .iter()
+            .any(|(held, device)| held == tick && device.is_none())
+    }
+
+    /// `listed`, with each captured device it lacks added as last seen.
+    #[must_use]
+    pub fn complete(&mut self, listed: Vec<AttachedDevice>) -> Vec<AttachedDevice> {
+        let gone: Vec<AttachedDevice> = (self.listed.iter())
+            .filter(|seen| !listed.iter().any(|device| device.key == seen.key))
+            .cloned()
+            .collect();
+        for (tick, device) in &mut self.held {
+            if device.is_none() {
+                *device = only(&gone, tick);
+            }
+        }
+        self.listed.clone_from(&listed);
+        let mut listed = listed;
+        for device in self.held.iter().filter_map(|(_, device)| device.as_ref()) {
+            if !listed.iter().any(|d| d.key == device.key) {
+                listed.push(device.clone());
+            }
+        }
+        listed
+    }
+}
+
+/// The one device in `devices` that `tick` names, if exactly one.
+fn only(devices: &[AttachedDevice], tick: &ForwardTick) -> Option<AttachedDevice> {
+    let mut named = devices.iter().filter(|device| tick.matches(device));
+    match (named.next(), named.next()) {
+        (Some(device), None) => Some(device.clone()),
+        _ => None,
+    }
 }
 
 /// The list as Settings › USB forwarding shows it.
@@ -1335,7 +1455,8 @@ pub fn device_list(listing: &DeviceListing, context: ListContext<'_>) -> DeviceL
         else {
             continue;
         };
-        if devices.iter().any(|device| tick.matches(device)) {
+        let held = context.held.holds_unnamed(tick);
+        if !held && devices.iter().any(|device| tick.matches(device)) {
             continue;
         }
         list.rows.push(DeviceRow {
@@ -1344,8 +1465,12 @@ pub fn device_list(listing: &DeviceListing, context: ListContext<'_>) -> DeviceL
             kind: if *tablet { "Pen tablet" } else { "USB device" },
             ticked: true,
             tickable: context.component == ComponentStage::Running,
-            note: Some("Not plugged in. It moves to the host once you plug it in.".to_owned()),
-            ink: RowInk::Note,
+            note: Some(if held {
+                ON_THE_HOST.to_owned()
+            } else {
+                "Not plugged in. It moves to the host once you plug it in.".to_owned()
+            }),
+            ink: if held { RowInk::Quiet } else { RowInk::Note },
             action: None,
         });
     }
@@ -1393,6 +1518,10 @@ fn device_row(
         ink: RowInk::Quiet,
         action: None,
     };
+    if context.held.holds(device) {
+        row.note = Some(ON_THE_HOST.to_owned());
+        return row;
+    }
     if let Some(note) = blocked {
         row.note = Some(note.to_owned());
         return row;
@@ -1689,8 +1818,15 @@ pub(crate) mod tests {
             component: ComponentStage::Running,
             platform: DeckPlatform::MacOs,
             forwards_devices: true,
+            held: &NOTHING_HELD,
         }
     }
+
+    static NOTHING_HELD: HeldDevices = HeldDevices {
+        listed: Vec::new(),
+        before: Vec::new(),
+        held: Vec::new(),
+    };
 
     fn host(forwarding: UsbHidForward, takes_tablets: bool) -> HostFacts {
         HostFacts {
@@ -1699,6 +1835,7 @@ pub(crate) mod tests {
             takes_tablets,
             forwarding,
             takes_typed_pen: true,
+            passthrough_disabled: None,
         }
     }
 
@@ -1931,6 +2068,204 @@ pub(crate) mod tests {
         let absent = list.rows.last().unwrap();
         assert!(absent.ticked && absent.tickable && absent.key.is_empty());
         assert_eq!(absent.name, "1234:0004");
+    }
+
+    #[test]
+    fn a_device_the_component_holds_keeps_its_name_and_is_on_the_host() {
+        let devices = devices();
+        let choice = ForwardChoice::of(&devices[3]);
+        let tick = ForwardTick::of(&devices[3]);
+        let mut held = HeldDevices::default();
+        assert_eq!(held.complete(devices.clone()), devices);
+        // The bridge captured the tablet: the system lists it no more.
+        capture(&mut held, &tick);
+        let listed = held.complete(devices[..3].to_vec());
+        assert_eq!(listed.last(), Some(&devices[3]));
+        let list = device_list(
+            &DeviceListing::Listed(listed),
+            ListContext {
+                held: &held,
+                ..context(&choice)
+            },
+        );
+        let row = list.rows.last().unwrap();
+        assert_eq!(row.name, "Tablet");
+        assert_eq!(row.key, "tablet");
+        assert!(row.ticked);
+        assert_eq!(row.note.as_deref(), Some(ON_THE_HOST));
+        // Held but never listed: no name to keep, and still on the host.
+        let mut unnamed = HeldDevices::default();
+        unnamed.hold(std::slice::from_ref(&tick), vec![tick.clone()]);
+        let list = device_list(
+            &DeviceListing::Listed(devices[..3].to_vec()),
+            ListContext {
+                held: &unnamed,
+                ..context(&choice)
+            },
+        );
+        let row = list.rows.last().unwrap();
+        assert_eq!(row.name, "1234:0004");
+        assert_eq!(row.note.as_deref(), Some(ON_THE_HOST));
+        assert_eq!(row.ink, RowInk::Quiet);
+        // Given back and then unplugged: not plugged in.
+        held.hold(&[], Vec::new());
+        let listed = held.complete(devices[..3].to_vec());
+        assert_eq!(listed.len(), 3);
+        let list = device_list(&DeviceListing::Listed(listed), context(&choice));
+        let row = list.rows.last().unwrap();
+        assert_eq!(row.name, "1234:0004");
+        assert!(row.note.as_deref().unwrap().starts_with("Not plugged in"));
+    }
+
+    /// The session asks for `tick` (this Deck has its listing), then the
+    /// component captures it.
+    fn capture(held: &mut HeldDevices, tick: &ForwardTick) {
+        held.hold(std::slice::from_ref(tick), Vec::new());
+        held.hold(std::slice::from_ref(tick), vec![tick.clone()]);
+    }
+
+    /// A scan after the capture began, before the hold, lists only the twin
+    /// left behind: the capture is the one that left, never the one still
+    /// listed; without a listing from before, it stays unnamed.
+    #[test]
+    fn a_scan_after_capture_never_binds_the_twin_left_behind() {
+        let twin = |key: &str| AttachedDevice {
+            key: key.to_owned(),
+            ..devices()[3].clone()
+        };
+        let (a, b) = (twin("a"), twin("b"));
+        let wildcard = model_tick(&a);
+        let mut held = HeldDevices::default();
+        let _ = held.complete(vec![a.clone(), b.clone()]);
+        held.hold(std::slice::from_ref(&wildcard), Vec::new());
+        let _ = held.complete(vec![a.clone()]);
+        held.hold(std::slice::from_ref(&wildcard), vec![wildcard.clone()]);
+        assert!(held.holds(&b) && !held.holds(&a));
+        // No listing from before the capture: unnamed.
+        let mut held = HeldDevices::default();
+        let listed = held.complete(vec![a.clone()]);
+        held.hold(std::slice::from_ref(&wildcard), vec![wildcard.clone()]);
+        assert!(!held.holds(&a) && held.holds_unnamed(&wildcard));
+        let choice = ForwardChoice::nothing().with(wildcard);
+        let list = device_list(
+            &DeviceListing::Listed(held.complete(listed)),
+            ListContext {
+                held: &held,
+                ..context(&choice)
+            },
+        );
+        assert_eq!(list.rows.len(), 2);
+        assert_eq!(
+            (list.rows[0].key.as_str(), list.rows[0].note.as_deref()),
+            ("a", None)
+        );
+        assert_eq!(list.rows[1].note.as_deref(), Some(ON_THE_HOST));
+        assert!(list.rows[1].key.is_empty());
+    }
+
+    fn model_tick(device: &AttachedDevice) -> ForwardTick {
+        ForwardTick::Device {
+            vendor_id: device.vendor_id,
+            product_id: device.product_id,
+            serial: None,
+            tablet: true,
+        }
+    }
+
+    /// A tick saved without a serial number names every tablet of that
+    /// model: what is kept is the one tablet this session captured.
+    #[test]
+    fn a_held_tick_keeps_only_the_device_it_captured() {
+        let tablet = |key: &str, serial: &str| AttachedDevice {
+            key: key.to_owned(),
+            name: format!("Tablet {serial}"),
+            serial: Some(serial.to_owned()),
+            ..devices()[3].clone()
+        };
+        let (a, b) = (tablet("a", "A"), tablet("b", "B"));
+        let wildcard = model_tick(&a);
+        let choice = ForwardChoice::nothing().with(wildcard.clone());
+        let mut held = HeldDevices::default();
+        // One session captures A; its release forgets it.
+        let _ = held.complete(vec![a.clone()]);
+        capture(&mut held, &wildcard);
+        assert_eq!(held.complete(Vec::new()), [a.clone()]);
+        held.hold(&[], Vec::new());
+        assert!(held.complete(Vec::new()).is_empty());
+        // A later session captures B: A's row does not come back.
+        let _ = held.complete(vec![b.clone()]);
+        capture(&mut held, &wildcard);
+        assert_eq!(held.complete(Vec::new()), [b.clone()]);
+        held.hold(&[], Vec::new());
+        // Both plugged in: unknown until one leaves the listing. Neither
+        // named row is on the host meanwhile; one unnamed row is.
+        let both = held.complete(vec![a.clone(), b.clone()]);
+        capture(&mut held, &wildcard);
+        assert!(held.holds_unnamed(&wildcard));
+        let unknown = ListContext {
+            held: &held,
+            ..context(&choice)
+        };
+        let list = device_list(&DeviceListing::Listed(both), unknown);
+        let on_host: Vec<_> = (list.rows.iter())
+            .filter(|row| row.note.as_deref() == Some(ON_THE_HOST))
+            .collect();
+        assert_eq!(on_host.len(), 1);
+        assert!(on_host[0].key.is_empty());
+        assert_eq!(held.complete(vec![a.clone()]), [a.clone(), b.clone()]);
+        assert!(held.holds(&b) && !held.holds(&a) && !held.holds_unnamed(&wildcard));
+        // Both leave at once: one unnamed row, on the host.
+        held.hold(&[], Vec::new());
+        let _ = held.complete(vec![a, b]);
+        capture(&mut held, &wildcard);
+        assert!(held.complete(Vec::new()).is_empty());
+        let list = device_list(
+            &DeviceListing::Listed(Vec::new()),
+            ListContext {
+                held: &held,
+                ..context(&choice)
+            },
+        );
+        assert_eq!(list.rows.len(), 1);
+        assert_eq!(list.rows[0].name, "1234:0004");
+        assert_eq!(list.rows[0].note.as_deref(), Some(ON_THE_HOST));
+    }
+
+    /// Two tablets of one model without serial numbers have the same tick:
+    /// the captured one is told apart by its key.
+    #[test]
+    fn two_tablets_without_serial_numbers_stay_two_rows() {
+        let tablet = |key: &str| AttachedDevice {
+            key: key.to_owned(),
+            ..devices()[3].clone()
+        };
+        let (a, b) = (tablet("a"), tablet("b"));
+        let wildcard = model_tick(&a);
+        assert_eq!(ForwardTick::of(&a), ForwardTick::of(&b));
+        let mut held = HeldDevices::default();
+        let _ = held.complete(vec![a.clone(), b.clone()]);
+        capture(&mut held, &wildcard);
+        // B is captured and leaves the listing; A stays.
+        let listed = held.complete(vec![a.clone()]);
+        assert_eq!(listed, [a.clone(), b.clone()]);
+        assert!(held.holds(&b) && !held.holds(&a));
+        let choice = ForwardChoice::nothing().with(wildcard);
+        let list = device_list(
+            &DeviceListing::Listed(listed),
+            ListContext {
+                held: &held,
+                ..context(&choice)
+            },
+        );
+        assert_eq!(list.rows.len(), 2);
+        assert_eq!(
+            (list.rows[0].key.as_str(), list.rows[0].note.as_deref()),
+            ("a", None)
+        );
+        assert_eq!(
+            (list.rows[1].key.as_str(), list.rows[1].note.as_deref()),
+            ("b", Some(ON_THE_HOST))
+        );
     }
 
     #[test]
@@ -2309,4 +2644,33 @@ pub(crate) mod tests {
                 .all(|device| device.phase == ForwardPhase::HostCannot)
         );
     }
+
+    #[test]
+    fn a_host_with_usb_passthrough_disabled_gives_its_reason_for_tablets_and_devices() {
+        let reason = PIER_REASON;
+        let hello =
+            serde_json::from_str::<ServerHelloMsg>(r#"{"type":"server_hello","codec":"h264"}"#)
+                .unwrap()
+                .with_usb_hid_forward(false)
+                .with_usb_passthrough_disabled(reason);
+        let facts = HostFacts::from_hello("Studio", &hello);
+        assert_eq!(facts.passthrough_disabled.as_deref(), Some(reason));
+        let expected = format!("Studio: {reason}");
+        assert_eq!(facts.refusal(true), Some(expected.clone()));
+        assert_eq!(facts.refusal(false), Some(expected));
+        // A host that did not say so keeps the Deck's own wording.
+        let off = host(UsbHidForward::Off, false);
+        assert!(
+            off.refusal(false)
+                .is_some_and(|line| line.contains("administrator"))
+        );
+        assert_eq!(
+            off.refusal(true).as_deref(),
+            Some("Studio can't take USB devices.")
+        );
+    }
+
+    /// The words a Pier sends (`arcen_session::pier_config`).
+    const PIER_REASON: &str = "USB passthrough is disabled on this host by its administrator \
+         (usb.passthrough is \"disabled\" in the Pier configuration)";
 }

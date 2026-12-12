@@ -363,6 +363,9 @@ pub struct UsbForwardingView {
     /// This Deck can send devices that are not pen tablets
     /// ([`crate::DeckServices::forwards_usb_devices`]).
     pub forwards_devices: bool,
+    /// The devices a session's component holds
+    /// ([`crate::hid_devices::HeldDevices`]).
+    pub held: crate::hid_devices::HeldDevices,
 }
 
 /// The Arcen USB component's control and the device list for the Settings
@@ -378,6 +381,18 @@ pub struct NativeTabletComponent {
     running: Option<(arcen_usb_bridge::NativeComponentAction, ActionSlot)>,
     devices: DeviceReading,
     focused: Option<bool>,
+    held: crate::hid_devices::HeldDevices,
+    /// [`crate::runtime::usb::hold_epoch`] when `held` was told.
+    held_epoch: u64,
+}
+
+/// The session's release count ([`crate::runtime::usb::hold_epoch`]): a
+/// session's held devices are let go when it changes.
+fn hold_epoch() -> u64 {
+    #[cfg(feature = "runtime")]
+    return crate::runtime::usb::hold_epoch();
+    #[cfg(not(feature = "runtime"))]
+    0
 }
 
 /// Where a finished action leaves its result.
@@ -414,6 +429,37 @@ enum DeviceReading {
 }
 
 impl NativeTabletComponent {
+    /// The session's component holds the devices `held` ticks now: until
+    /// the session ends ([`crate::runtime::usb::release_held_devices`]),
+    /// each is listed as last seen.
+    pub fn hold(
+        &mut self,
+        ticked: &[crate::hid_devices::ForwardTick],
+        held: Vec<crate::hid_devices::ForwardTick>,
+    ) {
+        self.held().hold(ticked, held);
+    }
+
+    /// The held devices of this session: a new release count drops every
+    /// binding and the listing they were bound from, so a session binds
+    /// only to what it listed itself.
+    fn held(&mut self) -> &mut crate::hid_devices::HeldDevices {
+        let epoch = hold_epoch();
+        if self.held_epoch != epoch {
+            self.held = crate::hid_devices::HeldDevices::default();
+            self.held_epoch = epoch;
+            // A read from before, done or in flight, is the last session's:
+            // its slot is dropped and the devices are read again.
+            self.devices = DeviceReading::Unread;
+        }
+        &mut self.held
+    }
+
+    /// The keys of the devices the session's component captured.
+    pub fn captured_keys(&mut self) -> Vec<String> {
+        self.held().captured_keys()
+    }
+
     /// The component's control, or `None` without a bridge.
     pub fn control(
         &mut self,
@@ -462,6 +508,7 @@ impl NativeTabletComponent {
             component,
             devices: self.devices(ctx, services),
             forwards_devices: services.forwards_usb_devices(),
+            held: self.held().clone(),
         })
     }
 
@@ -538,6 +585,7 @@ impl NativeTabletComponent {
         services: &std::sync::Arc<dyn crate::DeckServices>,
     ) -> crate::hid_devices::DeviceListing {
         use crate::hid_devices::DeviceListing;
+        let _ = self.held();
         if let DeviceReading::Reading(slot) = &self.devices
             && let Some(read) = slot.lock().ok().and_then(|mut read| read.take())
         {
@@ -567,6 +615,10 @@ impl NativeTabletComponent {
                     DeviceReading::Read(DeviceListing::Failed(format!("could not start: {error}")))
                 }
             };
+        }
+        if let DeviceReading::Read(DeviceListing::Listed(devices)) = &self.devices {
+            let devices = devices.clone();
+            return DeviceListing::Listed(self.held().complete(devices));
         }
         match &self.devices {
             DeviceReading::Read(listing) => listing.clone(),
@@ -1944,6 +1996,7 @@ fn usb_forwarding_page(
             component: view.component.stage,
             platform: usb,
             forwards_devices: view.forwards_devices,
+            held: &view.held,
         },
     );
     group_heading(ui, &list.title);
@@ -2419,6 +2472,7 @@ mod tests {
             reads: AtomicUsize,
             installed: Mutex<bool>,
             fail: bool,
+            devices: Mutex<Vec<crate::hid_devices::AttachedDevice>>,
         }
 
         macro_rules! delegate {
@@ -2455,6 +2509,12 @@ mod tests {
                 UnavailableServices.start_microphone(sink, cancel)
             }
 
+            fn usb_devices(
+                &self,
+            ) -> Option<Result<Vec<crate::hid_devices::AttachedDevice>, String>> {
+                Some(Ok(self.devices.lock().unwrap().clone()))
+            }
+
             fn native_usb_component_state(&self) -> Option<State> {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 Some(if *self.installed.lock().unwrap() {
@@ -2485,6 +2545,55 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             panic!("the action never finished");
+        }
+
+        /// The devices a session reads, once a read has finished.
+        fn read_devices(
+            control: &mut NativeTabletComponent,
+            services: &Arc<dyn DeckServices>,
+        ) -> Vec<crate::hid_devices::AttachedDevice> {
+            let ctx = egui::Context::default();
+            for _ in 0..500 {
+                let (_, listing) = control.session_view(
+                    &ctx,
+                    services,
+                    crate::screens::wording::DeckPlatform::Mac,
+                );
+                if let crate::hid_devices::DeviceListing::Listed(devices) = listing {
+                    return devices;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the devices were never read");
+        }
+
+        /// A session's hold binds only to what that session read: the last
+        /// session's read, cached or in flight, is dropped with its release.
+        #[test]
+        fn a_new_session_binds_nothing_from_the_last_sessions_reads() {
+            let tablet = super::tablet_device();
+            let component = Arc::new(Component::default());
+            *component.devices.lock().unwrap() = vec![tablet.clone()];
+            let services: Arc<dyn DeckServices> = component.clone();
+            let mut control = NativeTabletComponent::default();
+            assert_eq!(read_devices(&mut control, &services), [tablet.clone()]);
+            // The session ends and the tablet is unplugged; the next session
+            // shows its devices, then captures a tablet of that model.
+            crate::runtime::usb::release_held_devices();
+            component.devices.lock().unwrap().clear();
+            let ctx = egui::Context::default();
+            let _ =
+                control.session_view(&ctx, &services, crate::screens::wording::DeckPlatform::Mac);
+            let model = crate::hid_devices::ForwardTick::Device {
+                vendor_id: tablet.vendor_id,
+                product_id: tablet.product_id,
+                serial: None,
+                tablet: true,
+            };
+            control.hold(std::slice::from_ref(&model), Vec::new());
+            control.hold(std::slice::from_ref(&model), vec![model.clone()]);
+            assert!(read_devices(&mut control, &services).is_empty());
+            assert!(control.captured_keys().is_empty());
         }
 
         #[test]
@@ -3014,6 +3123,7 @@ mod tests {
             ),
             devices,
             forwards_devices: false,
+            held: crate::hid_devices::HeldDevices::default(),
         }
     }
 
@@ -3328,6 +3438,7 @@ mod tests {
                 ),
                 devices: crate::hid_devices::DeviceListing::Listed(vec![tablet_device()]),
                 forwards_devices: false,
+                held: crate::hid_devices::HeldDevices::default(),
             }),
             system_shortcut_permission: Some(false),
             canvas_available: true,

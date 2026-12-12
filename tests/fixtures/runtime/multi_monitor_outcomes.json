@@ -309,7 +309,7 @@
       },
       "expect": {
         "linux": "n/a: no Pier-created NVIDIA headless outputs",
-        "windows": "offer max=2 rotations=all",
+        "windows": "offer max=4 rotations=all",
         "macos": "n/a: no Pier-created NVIDIA headless outputs"
       }
     },

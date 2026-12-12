@@ -125,10 +125,6 @@ ignore = [
   # Linux only: the Linux Pier writes the log file it is told to; the
   # Windows and macOS Piers write to their native log directories.
   "logging.managed_log",
-  # Platform-owned (usb.native_tablet): the Linux template names the opt-in
-  # (off) because only the Linux Pier reads it; Windows never offers Native
-  # tablet (ADR 0017) and the macOS Pier gates it on its signing (ADR 0022).
-  "usb",
 ]
 
 # --- One Match My Layout decision (#626) -------------------------------------

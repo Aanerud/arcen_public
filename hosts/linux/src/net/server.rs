@@ -9505,8 +9505,8 @@ async fn run_attachment(
                 TabletModeReason::try_from(denial.reason().to_owned()).unwrap_or_default();
         }
     }
-    // A host that has not enabled Native tablet, or has no controller,
-    // says which, rather than the generic backend sentence.
+    // A host whose administrator disabled USB passthrough, or that has no
+    // controller, says which, rather than the generic backend sentence.
     if let Some(reason) = usb_hard_host_reason(
         client_hello.tablet_mode_requested,
         tablet_mode_result.accepted,
@@ -13196,7 +13196,7 @@ fn authoritative_display_update_result_json(
 }
 
 /// The host-side reason for a refused Native tablet request in an admitted
-/// session: the administrator has not enabled it (`usb.native_tablet`), or
+/// session: the administrator disabled USB passthrough (`usb.passthrough`), or
 /// the virtual host controller is missing. `None` when the reason does not
 /// fit the wire bound: the generic one stays.
 fn usb_hard_host_reason(
@@ -15645,7 +15645,7 @@ fn handle_control_json(
             use arcen_protocol::refine::RefineControlMsg;
             let command = match serde_json::from_str::<RefineControlMsg>(text) {
                 Ok(RefineControlMsg::RefineReset { reason, .. }) => {
-                    debug!(target: MEDIA, reason = %reason.chars().take(64).collect::<String>(), "Deck asked exact still image to start over");
+                    debug!(target: MEDIA, reason = arcen_protocol::refine::refine_reset_reason_token(&reason), "Deck asked exact still image to start over");
                     CapencControlCommand::RefineReset
                 }
                 Ok(RefineControlMsg::RefineControl { enabled, .. }) => {
@@ -15657,7 +15657,8 @@ fn handle_control_json(
                     }
                 }
                 Err(error) => {
-                    debug!(target: NET, %error, "invalid refine control message");
+                    let error = arcen_protocol::messages::rejection_kind(&error);
+                    debug!(target: NET, error, "invalid refine control message");
                     return;
                 }
             };
@@ -16001,12 +16002,16 @@ fn handle_input_json(
             };
             match serde_json::from_str::<KeyResetModifiersMsg>(text) {
                 Ok(message) => {
-                    debug!(target: INPUT, reason = %message.reason, "releasing held input state");
+                    debug!(target: INPUT, reason = message.reason_token(), "releasing held input state");
                     if let Err(error) = apply_input_reset(input, &message) {
                         report_injection_error(&error, "held input reset failed");
                     }
                 }
-                Err(error) => debug!(target: INPUT, %error, "invalid key_reset_modifiers"),
+                Err(error) => debug!(
+                    target: INPUT,
+                    error = arcen_protocol::messages::rejection_kind(&error),
+                    "invalid key_reset_modifiers"
+                ),
             }
         }
         REGION_POINTER_ENTER => {
@@ -17003,22 +17008,18 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_native_tablet_enabled_tells_the_deck_how_to_enable_it() {
-        let not_enabled = arcen_session::pier_config::NativeTabletPolicy::resolve(
-            None,
-            arcen_session::pier_config::NativeTabletDefault::Off,
-        )
+    fn a_host_with_usb_passthrough_disabled_tells_the_deck_the_administrators_reason() {
+        let disabled = arcen_session::pier_config::UsbPassthroughPolicy {
+            enabled: false,
+            source: arcen_session::pier_config::UsbPassthroughSource::Config,
+        }
         .disabled_reason()
-        .expect("off by default");
-        let reason = usb_hard_host_reason(
-            TabletModeMsg::UsbTabletBridge,
-            false,
-            true,
-            Some(not_enabled),
-        )
-        .expect("the administrator's switch is the reason");
+        .expect("disabled has a reason");
+        let reason =
+            usb_hard_host_reason(TabletModeMsg::UsbTabletBridge, false, true, Some(disabled))
+                .expect("the administrator's switch is the reason");
         assert!(
-            reason.as_str().contains("usb.native_tablet"),
+            reason.as_str().contains("usb.passthrough"),
             "{}",
             reason.as_str()
         );
@@ -17026,27 +17027,18 @@ mod tests {
         assert_reason_reaches_the_operator(reason.as_str());
         // An accepted bridge, another request, a refused session or an
         // available backend keep their own reasons.
-        assert!(usb_hard_host_reason(
-            TabletModeMsg::UsbTabletBridge,
-            true,
-            true,
-            Some(not_enabled)
-        )
-        .is_none());
-        assert!(usb_hard_host_reason(
-            TabletModeMsg::LocalTermination,
-            false,
-            true,
-            Some(not_enabled)
-        )
-        .is_none());
-        assert!(usb_hard_host_reason(
-            TabletModeMsg::UsbTabletBridge,
-            false,
-            false,
-            Some(not_enabled)
-        )
-        .is_none());
+        assert!(
+            usb_hard_host_reason(TabletModeMsg::UsbTabletBridge, true, true, Some(disabled))
+                .is_none()
+        );
+        assert!(
+            usb_hard_host_reason(TabletModeMsg::LocalTermination, false, true, Some(disabled))
+                .is_none()
+        );
+        assert!(
+            usb_hard_host_reason(TabletModeMsg::UsbTabletBridge, false, false, Some(disabled))
+                .is_none()
+        );
         assert!(usb_hard_host_reason(TabletModeMsg::UsbTabletBridge, false, true, None).is_none());
         // A reason past the wire bound leaves the generic sentence.
         assert!(usb_hard_host_reason(
